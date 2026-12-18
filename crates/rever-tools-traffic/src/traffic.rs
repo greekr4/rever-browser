@@ -9,13 +9,13 @@ use rever_analysis::endpoints::{
     EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
 };
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
-use rever_tools_api::tool::{ToolContext, ToolDef};
+use rever_tools_api::tool::{TabRef, ToolContext, ToolDef};
 use rever_tools_api::utils::{ResultStore, ToolResult, ok};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::args::{Args, int_prop, limit_prop, prop, schema};
+use crate::args::{Args, limit_prop, prop, schema, tab_prop};
 use crate::js::{js_key_order, utf16_len};
 use crate::{lock, ok_pretty, store};
 
@@ -119,18 +119,14 @@ pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
     }
 }
 
-// The agent addresses tabs by the index it sees in browser_tabs; resolve that
-// index to the tab's stable id (the `tab_id` stamped on captured requests).
-async fn resolve_tab(ctx: &ToolContext, args: &Args<'_>) -> Result<Option<u64>, String> {
-    let Some(index) = args.any_int("tab")? else {
+// The agent addresses tabs by the index or the `t<number>` it sees in browser_tabs;
+// resolve that to the tab's engine id (the `tab_id` stamped on captured requests).
+pub(crate) async fn resolve_tab(ctx: &ToolContext, args: &Args<'_>) -> Result<Option<u64>, String> {
+    let Some(tab) = TabRef::parse(args.get("tab"))? else {
         return Ok(None);
     };
-    let index = usize::try_from(index).map_err(|_| format!("invalid tab index: {index}"))?;
     let tabs = ctx.browser.tabs().await?;
-    let tab = tabs
-        .get(index)
-        .ok_or_else(|| format!("no tab at index {index} (there are {} tabs)", tabs.len()))?;
-    Ok(Some(tab.id))
+    Ok(Some(tabs[tab.index_in(&tabs)?].id))
 }
 
 tool!(
@@ -146,7 +142,7 @@ tool!(
                     "Substring match against HTTP method (GET/POST...) or ResourceType (XHR/Fetch/Document...)"
                 ),
                 "since": prop("number", "Only include requests started after this epoch ms"),
-                "tab": int_prop("Only this tab, by its index in browser_tabs (default: all tabs)"),
+                "tab": tab_prop("Only this tab, by its browser_tabs index or id like t3 (default: all tabs)"),
                 "limit": limit_prop("Max items (default 50)", 200),
                 "source": {
                     "description": "live = captured in this app (default), import = loaded with import_har, all = both",
@@ -196,7 +192,7 @@ tool!(
                     "Substring host filter (e.g. \"api.example.com\"); replaces the current-site default"
                 ),
                 "all": prop("boolean", "Include every site in the store, not just the current page's"),
-                "tab": int_prop("Only endpoints captured in this tab, by its browser_tabs index"),
+                "tab": tab_prop("Only endpoints captured in this tab, by its browser_tabs index or id like t3"),
                 "limit": limit_prop("Max endpoints listed (default 50)", 200)
             }),
             &[],
@@ -728,6 +724,7 @@ mod tests {
                 },
                 TabInfo {
                     id: 20,
+                    number: 2,
                     ..TabInfo::default()
                 },
             ],
@@ -752,6 +749,9 @@ mod tests {
         assert_eq!(ids, ["a"]);
         // tab:1 → id 20 → only "b".
         let rows = call_json(&ListRequests, &ctx, json!({ "tab": 1 })).await;
+        assert_eq!(rows[0]["requestId"], "b");
+        // A stable id finds its tab by number.
+        let rows = call_json(&ListRequests, &ctx, json!({ "tab": "t2" })).await;
         assert_eq!(rows[0]["requestId"], "b");
         // Out-of-range index errors.
         assert!(

@@ -17,7 +17,10 @@ use rever_snapshot::snapshot::{
     RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
 };
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{BoxFuture, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{
+    BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
+    ToolRegistry, one_line, outside_may_load,
+};
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
 
@@ -34,7 +37,7 @@ use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
 use crate::ui_crawl::was_blocked;
 use crate::{
-    Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema, tab_schema,
+    Args, Tab, js_number, js_round, js_space, lock, no_tab, now_ms, pretty, schema, tab_ref_schema,
     tab_target, utf16_len, utf16_prefix,
 };
 
@@ -115,6 +118,32 @@ pub(crate) async fn snapshot_after(ctx: &ToolContext, action_result: &str) -> St
     snapshot_after_in(ctx, None, action_result).await
 }
 
+/// A URL as the caller may see it: whole inside the app, with credential values
+/// masked for a caller outside it.
+pub(crate) fn url_for_caller(url: &str) -> std::borrow::Cow<'_, str> {
+    if is_external() {
+        rever_core::secret_scan::mask_url_secrets(url)
+    } else {
+        std::borrow::Cow::Borrowed(url)
+    }
+}
+
+/// The triggered request lines (`#id METHOD STATUS URL`) with each URL as the
+/// caller may see it.
+fn triggered_for_caller(block: String) -> String {
+    if !is_external() {
+        return block;
+    }
+    block
+        .split('\n')
+        .map(|line| match line.rsplit_once(' ') {
+            Some((head, url)) if line.starts_with('#') => format!("{head} {}", url_for_caller(url)),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// [`snapshot_after`] for the tab named, or for the active tab without one.
 pub(crate) async fn snapshot_after_in(
     ctx: &ToolContext,
@@ -162,10 +191,11 @@ async fn snapshot_after_reporting(
         };
         let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap).unwrap_or(snap.tree);
         let text = format!(
-            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{triggered}",
-            snap.url,
+            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{}",
+            url_for_caller(&snap.url),
             snap.title,
-            filter_note(&snap.stats)
+            filter_note(&snap.stats),
+            triggered_for_caller(triggered)
         );
         Ok((text, called))
     }
@@ -365,8 +395,9 @@ fn strings(description: &str) -> Value {
     json!({ "type": "array", "items": { "type": "string" }, "description": description })
 }
 
-const TAB: &str = "Tab index from browser_tabs (default: the selected tab)";
-const REF_TAB: &str = "Tab the ref belongs to (browser_tabs index; default: the selected tab)";
+const TAB: &str = "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)";
+const REF_TAB: &str =
+    "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)";
 
 tool!(
     BrowserNavigate,
@@ -376,17 +407,18 @@ tool!(
         schema(
             json!({
                 "url": req("string", "Absolute URL (must include scheme, e.g. https://...)"),
-                "tab": tab_schema(TAB),
+                "tab": tab_ref_schema(TAB),
             }),
             &["url"]
         )
     ),
     |ctx, args| {
         let url = args.str("url");
+        outside_url_check(url)?;
         if let Some(block) = scope_block_for_url(Some(url)) {
             return Err(block);
         }
-        let tab = tab_target(ctx, args)?;
+        let tab = tab_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -396,7 +428,13 @@ tool!(
             return Ok(text);
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
-        browser.navigate(url).await?;
+        // Not while a gesture in that tab is between its check and its keys.
+        let tab_index = tab.as_ref().map(|tab| tab.index);
+        crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            browser.navigate(url).await
+        })
+        .await?;
         // The TypeScript swept as soon as the new document was parsed. `Browser`
         // has no such moment to hook, so the sweep is fired once the navigation
         // has been handed over; it is cosmetic either way.
@@ -420,13 +458,13 @@ tool!(
                     "boolean",
                     "Also return the page body as Markdown text under the tree (reads the active tab; default false)"
                 ),
-                "tab": tab_schema(TAB),
+                "tab": tab_ref_schema(TAB),
             }),
             &[]
         )
     ),
     |ctx, args| {
-        let tab = tab_target(ctx, args)?;
+        let tab = tab_target(ctx, args).await?;
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
@@ -438,7 +476,7 @@ tool!(
         let tree = marked_tree(ctx, index, &snap).unwrap_or(snap.tree);
         let mut text = format!(
             "url: {}\ntitle: {}\n\n{tree}{}",
-            snap.url,
+            url_for_caller(&snap.url),
             snap.title,
             filter_note(&snap.stats)
         );
@@ -458,7 +496,7 @@ const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it end
 /// an API scan explores, on any host, they act on the scan's worker tabs only. A call
 /// with no `tab` lands in the owner's active tab, signed in, where a typed newline is
 /// an Enter key. Any caller is held to it, as under a public exploration.
-fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
+pub(crate) fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
     let share = ctx.state::<ExploreShare>();
     let own = tab.is_some_and(|tab| share.is_worker(tab.index));
     (share.active() && !own).then(|| SCAN_TAB_ONLY.to_owned())
@@ -542,7 +580,7 @@ fn sends_pays_or_leaves(name: &str) -> bool {
     sends_or_leaves || pay_verb || (pay_noun && !views)
 }
 
-tool!(
+gesture_tool!(
     BrowserClick,
     ToolDef::new(
         "browser_click",
@@ -550,14 +588,14 @@ tool!(
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
-                "tab": tab_schema(REF_TAB),
+                "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
         )
     ),
     |ctx, args| {
         let r = args.str("ref");
-        let tab = tab_target(ctx, args)?;
+        let tab = tab_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -587,7 +625,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserHover,
     ToolDef::new(
         "browser_hover",
@@ -595,7 +633,7 @@ tool!(
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
-                "tab": tab_schema(REF_TAB),
+                "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
         )
@@ -608,7 +646,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserType,
     ToolDef::new(
         "browser_type",
@@ -621,7 +659,7 @@ tool!(
                     "boolean",
                     "If true, dispatches an Enter keydown after typing (default false)"
                 ),
-                "tab": tab_schema(REF_TAB),
+                "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref", "text"]
         )
@@ -629,7 +667,7 @@ tool!(
     |ctx, args| {
         let (r, submit) = (args.str("ref"), args.opt_bool("submit").unwrap_or(false));
         let suffix = if submit { " + submit" } else { "" };
-        let tab = tab_target(ctx, args)?;
+        let tab = tab_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -672,7 +710,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserScrollElement,
     ToolDef::new(
         "browser_scroll_element",
@@ -688,6 +726,7 @@ tool!(
     |ctx, args| {
         let r = args.str("ref");
         let delta_y = args.opt_number("deltaY").unwrap_or(0.0);
+        let _held = crate::gestures::hold_tab(ctx, None).await?;
         let top = snapshotter(ctx)
             .scroll_ref_by(ctx.browser.as_ref(), r, delta_y)
             .await?;
@@ -713,7 +752,7 @@ fn point_arg(args: &crate::Args, key: &str) -> Point {
     }
 }
 
-tool!(
+gesture_tool!(
     BrowserDraw,
     ToolDef::new(
         "browser_draw",
@@ -736,86 +775,129 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserPaste,
-    ToolDef::new(
+    crate::insert_text::def(
         "browser_paste",
-        "Put text on the clipboard and paste it into the element identified by ref. A page that reads clipboardData on a paste event sees nothing when the text is typed instead — the two are different events. Overwrites the real clipboard. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
-        schema(
-            json!({
-                "ref": req("string", "Ref of the field to paste into, e.g. \"r22\""),
-                "text": req("string", "Text to place on the clipboard and paste"),
-            }),
-            &["ref", "text"]
-        )
+        "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The event is untrusted, so a page that ignores untrusted paste events gets the text as plain input instead: check the snapshot. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+        "Text to paste",
     ),
-    |ctx, args| {
-        let (r, text) = (args.str("ref"), args.str("text"));
-        ctx.browser.write_clipboard(text).await?;
-        snapshotter(ctx).focus_ref(ctx.browser.as_ref(), r).await?;
-        // The paste itself is a key with the platform's accelerator held.
-        let accelerator = if cfg!(target_os = "macos") {
-            "Meta"
-        } else {
-            "Control"
-        };
-        ctx.state::<HumanInput>()
-            .press_key(&ctx.browser, "v", &[accelerator], None)
-            .await?;
-        let pasted = format!("pasted {} char(s) into {r}", utf16_len(text));
-        Ok(snapshot_after(ctx, &pasted).await)
-    }
+    |ctx, args| { crate::insert_text::commit(ctx, args, true, "pasted").await }
 );
+
+/// One `browser_tabs` row: index, selected mark, stable id, owner, URL and title. The
+/// page's own text comes last, on one line and cut short.
+fn tab_rows(tabs: &[TabInfo]) -> String {
+    let rows: Vec<String> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mark = if t.active { " *" } else { "  " };
+            let title = if t.title.is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                one_line(&t.title)
+            };
+            let owner = t.opened_by.as_str();
+            format!(
+                "{i}{mark} t{} {owner} {} {title}",
+                t.number,
+                one_line(&url_for_caller(&t.url))
+            )
+        })
+        .collect();
+    rows.join("\n")
+}
+
+/// The `selector` argument of the `*_selector` tools.
+const SELECTOR: &str = "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q";
+
+const TABS_LEGEND: &str =
+    "* = selected. Use the id (t3) as `tab`: it stays the same when other tabs close.";
+
+/// An outside caller opens only http, https and `about:blank`. The app checks the
+/// parsed address again, for every tool that loads one.
+fn outside_url_check(url: &str) -> Result<(), String> {
+    if is_external() && !outside_may_load(url) {
+        return Err(OUTSIDE_URL_REFUSAL.to_owned());
+    }
+    Ok(())
+}
+
+/// Why the caller may not run `close` or `finish`: they are for outside agents only.
+fn closing_refusal() -> Option<String> {
+    (!is_external()).then(|| rever_tools_api::tool::CLOSE_IS_FOR_OUTSIDE_AGENTS.to_owned())
+}
 
 tool!(
     BrowserTabs,
     ToolDef::new(
         "browser_tabs",
-        "List the open browser tabs, switch to one, or open a new background tab. A window.open popup becomes a tab, and its content is unreachable until the tools are pointed at it — every other browser tool acts on the selected tab only. Select by index from the list. open loads a URL in a new tab WITHOUT switching to it, so several same-site pages can load in parallel; read each with list_endpoints({tab}) / list_requests({tab}).",
+        "List the open browser tabs, switch to one, open a new background tab, close an agent tab, or finish. Each row shows the tab's index, a stable id like t3, and who opened it (agent or user). Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes an agent tab, and a result says so once. close takes an id (t3) and closes one agent tab; the user's tabs cannot be closed. finish closes the tabs of every outside agent except the ids in `keep`, and never a user tab: call it when your task is done, and list in `keep` the tabs another agent is still working in. Agents may have 6 tabs open at once; reuse or close one before opening more.",
         schema(
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "select", "open"],
+                    "enum": ["list", "select", "open", "close", "finish"],
                     "description": "What to do",
                 },
                 "index": opt("number", "Tab index to select, from the list output"),
+                "tab": tab_ref_schema("For select: an index or an id like t3. For close: the id (t3) only"),
                 "url": opt("string", "URL to load for action \"open\""),
+                "keep": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^t[0-9]+$" },
+                    "description": "For finish: ids of agent tabs to leave open, like [\"t3\"]",
+                },
             }),
             &["action"]
         )
     ),
     |ctx, args| {
-        let rows = |tabs: &[TabInfo]| {
-            let rows: Vec<String> = tabs
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let mark = if t.active { " *" } else { "  " };
-                    let title = if t.title.is_empty() {
-                        "(untitled)"
-                    } else {
-                        &t.title
-                    };
-                    format!("{i}{mark} {title} — {}", t.url)
-                })
-                .collect();
-            rows.join("\n")
-        };
         let action = args.str("action");
         if action == "open" {
             let url = args.opt_str("url").unwrap_or_default();
             if url.is_empty() {
                 return Err("url required for action \"open\"".to_owned());
             }
+            outside_url_check(url)?;
             if let Some(blocked) = scope_block_for_url(Some(url)) {
                 return Err(blocked);
             }
             let index = ctx.browser.open_tab(url).await?;
             let after = ctx.browser.tabs().await?;
+            let id = after
+                .get(index)
+                .map_or_else(|| index.to_string(), |tab| format!("t{}", tab.number));
             return Ok(format!(
-                "opened background tab {index}: {url}\n{}\n\n* = selected. Read this tab with list_endpoints({{tab: {index}}}).",
-                rows(&after)
+                "opened background tab {id}: {}\n{}\n\n{TABS_LEGEND} Read this tab with list_endpoints({{tab: \"{id}\"}}).",
+                one_line(url),
+                tab_rows(&after)
+            ));
+        }
+        if action == "finish" {
+            if let Some(refusal) = closing_refusal() {
+                return Err(refusal);
+            }
+            return finish_tabs(ctx, args).await;
+        }
+        if action == "close" {
+            if let Some(refusal) = closing_refusal() {
+                return Err(refusal);
+            }
+            let tab = args
+                .0
+                .get("tab")
+                .ok_or("tab required for action \"close\"")?;
+            let number = TabRef::parse_id(tab)?;
+            let tabs = ctx.browser.tabs().await?;
+            let index = TabRef::Number(number).index_in(&tabs)?;
+            ctx.browser.close_tab(number).await?;
+            let after = ctx.browser.tabs().await?;
+            return Ok(format!(
+                "closed tab t{number}: {}\n{}\n\n{TABS_LEGEND}",
+                one_line(&tabs[index].url),
+                tab_rows(&after)
             ));
         }
         let tabs = ctx.browser.tabs().await?;
@@ -823,19 +905,94 @@ tool!(
             if tabs.is_empty() {
                 return Ok("no attached tabs".to_owned());
             }
-            return Ok(format!("{}\n\n* = selected", rows(&tabs)));
+            return Ok(format!("{}\n\n{TABS_LEGEND}", tab_rows(&tabs)));
         }
-        let index = args.0.get("index").and_then(Value::as_f64);
-        let Some(index) =
-            index.filter(|i| i.fract() == 0.0 && *i >= 0.0 && (*i as usize) < tabs.len())
-        else {
-            return Err(format!("index must be 0..{}", tabs.len() as i64 - 1));
+        let index = match TabRef::parse(args.0.get("tab"))? {
+            Some(tab) => tab.index_in(&tabs)?,
+            None => {
+                let index = args.0.get("index").and_then(Value::as_f64);
+                let Some(index) =
+                    index.filter(|i| i.fract() == 0.0 && *i >= 0.0 && (*i as usize) < tabs.len())
+                else {
+                    return Err(format!("index must be 0..{}", tabs.len() as i64 - 1));
+                };
+                index as usize
+            }
         };
-        let index = index as usize;
-        ctx.browser.select_tab(index).await?;
-        Ok(snapshot_after(ctx, &format!("selected tab {index}: {}", tabs[index].url)).await)
+        // The tab by its stable number: a tab before it may close while this waits.
+        let number = tabs[index].number;
+        // Not while a gesture in the selected tab is between its check and its keys.
+        let (index, url) = crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, None).await?;
+            let tabs = ctx.browser.tabs().await?;
+            let index = if number == 0 {
+                index
+            } else {
+                TabRef::Number(number).index_in(&tabs)?
+            };
+            let url = tabs
+                .get(index)
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default();
+            ctx.browser.select_tab(index).await?;
+            Ok::<_, String>((index, url))
+        })
+        .await?;
+        let url = one_line(&url_for_caller(&url));
+        Ok(snapshot_after(ctx, &format!("selected tab {index}: {url}")).await)
     }
 );
+
+/// `browser_tabs finish`: close every agent tab but the kept ones, never a user's tab,
+/// and say what stayed open.
+async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
+    let tabs = ctx.browser.tabs().await?;
+    let mut keep = Vec::new();
+    for item in args
+        .0
+        .get("keep")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let number = TabRef::parse_id(item)?;
+        TabRef::Number(number).index_in(&tabs)?;
+        keep.push(number);
+    }
+    let mut closed = Vec::new();
+    let mut failed = Vec::new();
+    for tab in &tabs {
+        if tab.opened_by != TabOwner::Agent || keep.contains(&tab.number) {
+            continue;
+        }
+        match ctx.browser.close_tab(tab.number).await {
+            Ok(()) => closed.push(format!("t{}", tab.number)),
+            Err(error) => failed.push(format!("t{}: {error}", tab.number)),
+        }
+    }
+    let after = ctx.browser.tabs().await?;
+    let mut text = if closed.is_empty() {
+        "No agent tabs to close.".to_owned()
+    } else {
+        format!(
+            "Closed {} agent tab(s): {}.",
+            closed.len(),
+            closed.join(" ")
+        )
+    };
+    for failure in failed {
+        text.push_str(&format!("\nCould not close {failure}"));
+    }
+    let users = after
+        .iter()
+        .filter(|tab| tab.opened_by == TabOwner::User)
+        .count();
+    text.push_str(&format!(
+        "\nStill open: {users} user tab(s), which agents never close, and the kept tabs below.\n{}",
+        tab_rows(&after)
+    ));
+    Ok(text)
+}
 
 tool!(
     BrowserHandleDialog,
@@ -871,7 +1028,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserFileUpload,
     ToolDef::new(
         "browser_file_upload",
@@ -912,7 +1069,12 @@ tool!(
     ),
     |ctx, args| {
         let direction = args.str("direction");
-        navigate_history(ctx, direction).await?;
+        // Not while a gesture in the selected tab is between its check and its keys.
+        crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, None).await?;
+            navigate_history(ctx, direction).await
+        })
+        .await?;
         let settle = Settle {
             idle_ms: 300,
             timeout_ms: 3000,
@@ -926,7 +1088,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserClickModified,
     ToolDef::new(
         "browser_click_modified",
@@ -960,7 +1122,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserDrag,
     ToolDef::new(
         "browser_drag",
@@ -980,7 +1142,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserPressKey,
     ToolDef::new(
         "browser_press_key",
@@ -1031,7 +1193,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserSelectOption,
     ToolDef::new(
         "browser_select_option",
@@ -1045,7 +1207,7 @@ tool!(
                 "values": strings(
                     "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
                 ),
-                "tab": tab_schema(REF_TAB),
+                "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref", "values"]
         )
@@ -1058,10 +1220,11 @@ tool!(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let tab = tab_target(ctx, args)?;
+        let tab = tab_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
+        let _held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
         let Some(tab) = tab else {
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
@@ -1085,17 +1248,14 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserClickSelector,
     ToolDef::new(
         "browser_click_selector",
-        "Click the first element matching a CSS selector, using the SAME human-shaped cursor move + click as browser_click (visualised on the page, fires trusted events). Use this to interact when you located an element via dom_extract / browser_evaluate and have no snapshot ref — NEVER poke the DOM with raw JS (.click()/dispatchEvent) to interact, as that skips the cursor animation and trips bot detection. Returns a fresh snapshot.",
+        "Click the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Returns a fresh snapshot.",
         schema(
             json!({
-                "selector": req(
-                    "string",
-                    "CSS selector for the target, e.g. \"#q\" or \"button.search-btn\""
-                ),
+                "selector": req("string", SELECTOR),
             }),
             &["selector"]
         )
@@ -1107,17 +1267,14 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserHoverSelector,
     ToolDef::new(
         "browser_hover_selector",
-        "Hover over the first element matching a CSS selector, using the SAME human-shaped cursor move as browser_hover (no click). Use when you have a selector but no snapshot ref — NEVER fake hover with raw JS dispatchEvent, as that skips the cursor animation and fires untrusted events. Returns a fresh snapshot.",
+        "Hover over the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Returns a fresh snapshot.",
         schema(
             json!({
-                "selector": req(
-                    "string",
-                    "CSS selector for the target, e.g. \"nav .menu-item\""
-                ),
+                "selector": req("string", SELECTOR),
             }),
             &["selector"]
         )
@@ -1129,14 +1286,14 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserTypeSelector,
     ToolDef::new(
         "browser_type_selector",
-        "Type into the first element matching a CSS selector, using the SAME human-shaped focus + per-keystroke timing as browser_type (visualised, fires real trusted key events that survive bot detection). Use when you have a selector but no snapshot ref. Set submit=true to press Enter after typing. Returns a fresh snapshot — do NOT set the value with raw JS.",
+        "Type into the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Set submit=true to press Enter after typing. Returns a fresh snapshot.",
         schema(
             json!({
-                "selector": req("string", "CSS selector for the input/textarea, e.g. \"#q\""),
+                "selector": req("string", SELECTOR),
                 "text": req("string", "Text to type into the field"),
                 "submit": opt("boolean", "If true, presses Enter after typing (default false)"),
             }),
@@ -1157,7 +1314,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserScroll,
     ToolDef::new(
         "browser_scroll",
@@ -1214,13 +1371,13 @@ tool!(
                     "string",
                     "JavaScript expression to evaluate (must return a value)"
                 ),
-                "tab": tab_schema(TAB),
+                "tab": tab_ref_schema(TAB),
             }),
             &["expression"]
         )
     ),
     |ctx, args| {
-        let browser = crate::tab_browser(ctx, args)?;
+        let browser = crate::tab_browser(ctx, args).await?;
         let expression = args.str("expression");
         visualize(
             &browser,
@@ -1244,12 +1401,12 @@ tool!(
     DomExtract,
     ToolDef::new(
         "dom_extract",
-        "Extract structured data from the rendered DOM by CSS selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
+        "Extract structured data from the rendered DOM by selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
         schema(
             json!({
                 "selector": req(
                     "string",
-                    "CSS selector, e.g. \"a.result__title\" or \"ul.list > li\""
+                    "Selector in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref), e.g. \"a.result__title\" or \"ul.list > li\". Every match counts, hidden ones too"
                 ),
                 "fields": {
                     "description": "Built-in fields to pull per node. Default ['text'].",
@@ -1273,62 +1430,210 @@ tool!(
     ),
     |ctx, args| {
         let selector = args.str("selector");
+        // The one selector check of every tool (grammar, limits and the attribute
+        // guard for outside callers), without the one-match rule: many matches are
+        // the point of a list.
+        let select = rever_snapshot::snapshot::select_all_expression(selector)?;
         let fields = args
             .opt_strings("fields")
             .filter(|fields| !fields.is_empty());
         let fields = fields.unwrap_or_else(|| vec!["text"]);
         let attrs = args.opt_strings("attrs").unwrap_or_default();
         let cap = args.opt_number("limit").unwrap_or(50.0);
-        const PER_NODE_CHARS: usize = 500;
-        // Build an in-page expression with all params embedded as JSON literals so
-        // the selector/attribute names can't break out of the string.
-        // An outside agent never reads what was typed into a secret field.
-        let mask = is_external();
-        let expr = format!(
-            "(() => {{
-  const selector = {};
+        let expr = extract_expression(&select, &fields, &attrs, cap, is_external());
+        let mut result =
+            rever_snapshot::within_selector_time(eval_in_page(ctx.browser.as_ref(), &expr)).await?;
+        if let Some(error) = result.get("error").and_then(Value::as_str) {
+            return Err(error.to_owned());
+        }
+        if !result.is_object() {
+            return Err("the page returned no result for the extraction".to_owned());
+        }
+        // The highlight runs the selector as css: the other forms get none.
+        let css_only = !["text=", "role=", "xpath=", "@"]
+            .iter()
+            .any(|form| selector.trim_start().starts_with(form))
+            && !selector
+                .trim()
+                .strip_prefix('r')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if css_only {
+            let css = selector
+                .trim_start()
+                .strip_prefix("css=")
+                .unwrap_or(selector);
+            visualize(
+                &ctx.browser,
+                "extractHighlight",
+                &[json!(css), result["matched"].clone()],
+            );
+        }
+        // Links and sources as the caller may see them.
+        if is_external() {
+            mask_extracted_urls(&mut result);
+        }
+        Ok(pretty(&result))
+    }
+);
+
+/// The credential values in every address of a `dom_extract` result, for an outside
+/// caller: `href` and `src`, every attribute read (relative addresses, `srcset`
+/// lists and a meta refresh too) and every attribute inside `html`.
+fn mask_extracted_urls(result: &mut Value) {
+    use rever_core::secret_scan::{mask_html_urls, mask_url_pieces};
+    let mask = |text: &mut String, html: bool| {
+        let masked = if html {
+            mask_html_urls(text)
+        } else {
+            mask_url_pieces(text)
+        };
+        if let std::borrow::Cow::Owned(masked) = masked {
+            *text = masked;
+        }
+    };
+    let items = result.get_mut("items").and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        for key in ["href", "src", "html"] {
+            if let Some(Value::String(text)) = item.get_mut(key) {
+                mask(text, key == "html");
+            }
+        }
+        let attrs = item.get_mut("attrs").and_then(Value::as_object_mut);
+        for value in attrs.into_iter().flat_map(|attrs| attrs.values_mut()) {
+            if let Value::String(text) = value {
+                mask(text, false);
+            }
+        }
+    }
+}
+
+/// The in-page expression of `dom_extract`: every parameter goes in as a JSON
+/// literal, so a name cannot break out of its string. `mask`: the caller is outside
+/// the app and reads no secret (see `hides`).
+fn extract_expression(
+    select: &str,
+    fields: &[&str],
+    attrs: &[&str],
+    cap: f64,
+    mask: bool,
+) -> String {
+    const PER_NODE_CHARS: usize = 500;
+    format!(
+        "(() => {{
+  const found = {select};
+  if (found.error) return {{ error: found.error }};
   const fields = {};
   const attrs = {};
   const limit = {};
   const CAP = {PER_NODE_CHARS};
   const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
   const secretKind = {SECRET_KIND_JS};
-  const shown = (el, v) => {mask} && secretKind(el) ? '•'.repeat(String(v).length) : v;
-  const nodes = Array.from(document.querySelectorAll(selector));
+  // What an outside caller may not read, one rule for every output. Near a secret
+  // field (the field, what holds it, and everything in its wrapper: the nearest
+  // form, fieldset or label, else its parent) only attributes a page sets itself
+  // show (the list the selector guard trusts). Attributes named like a token, the
+  // value of a hidden input or of an input named like a token, and the content of a
+  // meta tag named like one show as dots everywhere. Open shadow roots and template
+  // contents count. Dots are a fixed count, so they do not tell a length.
+  const STATIC = {never_mirrored};
+  const TOKEN = /csrf|xsrf|token|nonce|authenticity/i;
+  const DOTS = '••••••••';
+  const tokenNamed = (el) => TOKEN.test(['name', 'id', 'property', 'http-equiv'].map((a) => el.getAttribute(a) || '').join(' '));
+  const hides = (el, name, near) => {{
+    if (!{mask}) return false;
+    const n = String(name).toLowerCase();
+    const tag = el.tagName.toUpperCase();
+    if (TOKEN.test(n)) return true;
+    if (near && !STATIC.includes(n)) return true;
+    if (n === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA')) {{
+      return String(el.getAttribute('type') || '').toLowerCase() === 'hidden' || tokenNamed(el);
+    }}
+    return n === 'content' && tag === 'META' && tokenNamed(el);
+  }};
+  // Every element under `root`, into open shadow roots and template contents.
+  const owner = new Map();
+  const each = (root, fn) => {{
+    for (const el of Array.from(root.children || [])) {{
+      fn(el);
+      if (el.shadowRoot) {{ owner.set(el.shadowRoot, el); each(el.shadowRoot, fn); }}
+      if (el.content && el.content.nodeType === 11) {{ owner.set(el.content, el); each(el.content, fn); }}
+      each(el, fn);
+    }}
+  }};
+  const up = (n) => owner.get(n.parentNode) || (n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
+  const WRAP = ['FORM', 'FIELDSET', 'LABEL'];
+  const near = new Set();
+  if ({mask}) {{
+    const fields = [];
+    each(document, (el) => {{ if (secretKind(el)) fields.push(el); }});
+    for (const field of fields) {{
+      let wrap = null;
+      for (let p = field; p; p = up(p)) {{
+        near.add(p);
+        if (!wrap && p !== field && WRAP.includes(p.tagName.toUpperCase())) wrap = p;
+      }}
+      wrap = wrap || up(field);
+      if (wrap) each(wrap, (el) => near.add(el));
+    }}
+  }}
+  // A copy of `live` with the rule applied, element by element; the copy has the
+  // same shape, template contents included.
+  const clean = (live) => {{
+    const copy = live.cloneNode(true);
+    const pair = (l, c) => {{
+      const ls = Array.from(l.children || []);
+      const cs = Array.from(c.children || []);
+      ls.forEach((le, i) => {{
+        const ce = cs[i];
+        if (!ce) return;
+        for (const a of Array.from(ce.attributes)) {{
+          if (hides(le, a.name, near.has(le))) ce.setAttribute(a.name, DOTS);
+        }}
+        if (le.tagName.toUpperCase() === 'TEXTAREA' && hides(le, 'value', near.has(le))) ce.textContent = DOTS;
+        if (le.content && ce.content) pair(le.content, ce.content);
+        pair(le, ce);
+      }});
+    }};
+    pair(live, copy);
+    if (live.content && copy.content) pair(live.content, copy.content);
+    return copy;
+  }};
+  const htmlOf = (el) => {{
+    // A textarea's markup is its text.
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
+    return ({mask} ? clean(el) : el).innerHTML || '';
+  }};
+  const textOf = (el) => {{
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
+    const seen = el.innerText;
+    if (seen || !{mask}) return seen || el.textContent || '';
+    return clean(el).textContent || '';
+  }};
+  const nodes = found.els;
   const matched = nodes.length;
   const items = nodes.slice(0, limit).map((el, index) => {{
     const out = {{ index }};
-    if (fields.includes('text')) out.text = clip((el.innerText || el.textContent || '').trim());
+    const shown = (name, v) => hides(el, name, near.has(el)) ? DOTS : v;
+    if (fields.includes('text')) out.text = clip(textOf(el).trim());
     if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
     if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
-    if (fields.includes('value') && 'value' in el) out.value = shown(el, el.value);
-    if (fields.includes('html')) out.html = clip(el.innerHTML || '');
+    if (fields.includes('value') && 'value' in el) out.value = shown('value', el.value);
+    if (fields.includes('html')) out.html = clip(htmlOf(el));
     if (attrs.length) {{
       const a = {{}};
-      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = name === 'value' ? shown(el, v) : v; }}
+      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = shown(name, v); }}
       if (Object.keys(a).length) out.attrs = a;
     }}
     return out;
   }});
   return {{ matched, count: items.length, truncated: matched > items.length, items }};
 }})()",
-            js_str(selector),
-            json!(fields),
-            json!(attrs),
-            js_number(cap)
-        );
-        let result = eval_in_page(ctx.browser.as_ref(), &expr).await?;
-        if !result.is_object() {
-            return Err("the page returned no result for the extraction".to_owned());
-        }
-        visualize(
-            &ctx.browser,
-            "extractHighlight",
-            &[json!(selector), result["matched"].clone()],
-        );
-        Ok(pretty(&result))
-    }
-);
+        json!(fields),
+        json!(attrs),
+        js_number(cap),
+        never_mirrored = json!(rever_snapshot::NEVER_MIRRORED_ATTRIBUTES),
+    )
+}
 
 pub struct BrowserScreenshot;
 
@@ -1337,7 +1642,7 @@ impl Tool for BrowserScreenshot {
         ToolDef::new(
             "browser_screenshot",
             "Capture a PNG screenshot of the current page (visible area). Returned as image content. Pass `tab` (browser_tabs index) to shoot a background tab without selecting it.",
-            schema(json!({ "tab": tab_schema(TAB) }), &[]),
+            schema(json!({ "tab": tab_ref_schema(TAB) }), &[]),
         )
     }
 
@@ -1346,7 +1651,7 @@ impl Tool for BrowserScreenshot {
             if let Err(text) = crate::validate(&self.def(), &args) {
                 return err(text);
             }
-            let browser = match crate::tab_browser(ctx, &crate::Args(args)) {
+            let browser = match crate::tab_browser(ctx, &crate::Args(args)).await {
                 Ok(browser) => browser,
                 Err(text) => return err(text),
             };
@@ -1477,6 +1782,43 @@ mod tests {
         );
         assert!(text.contains("button \"Save\" [ref=r1]"), "{text}");
         assert!(browser.calls()[0].starts_with("script:(\"capture\""));
+    }
+
+    /// The page address and tab rows keep their secrets for the app and lose them
+    /// for an outside caller.
+    #[tokio::test(start_paused = true)]
+    async fn page_and_tab_addresses_mask_secrets_for_an_outside_caller_only() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        let mut page = crate::test_support::one_button();
+        page["meta"]["url"] = json!("https://a.test/cb?code=c1&state=s");
+        *browser.capture.lock().unwrap() = Some(page);
+        let mut secret_tab = tab(1, TabOwner::User);
+        secret_tab.url = "https://a.test/p?token=t1".to_owned();
+        secret_tab.active = true;
+        *browser.tabs.lock().unwrap() = vec![secret_tab];
+
+        let outside = as_external(call(&BrowserSnapshot, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(
+            outside.starts_with("url: https://a.test/cb?code=****&state=s\n"),
+            "{outside}"
+        );
+        let app = call(&BrowserSnapshot, &ctx, json!({})).await.unwrap();
+        assert!(
+            app.starts_with("url: https://a.test/cb?code=c1&state=s\n"),
+            "{app}"
+        );
+
+        let list = json!({ "action": "list" });
+        let outside = as_external(call(&BrowserTabs, &ctx, list.clone()))
+            .await
+            .unwrap();
+        assert!(outside.contains("https://a.test/p?token=****"), "{outside}");
+        assert!(!outside.contains("token=t1"), "{outside}");
+        let app = call(&BrowserTabs, &ctx, list).await.unwrap();
+        assert!(app.contains("https://a.test/p?token=t1"), "{app}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1610,7 +1952,7 @@ mod tests {
         // In scope: the tab opens.
         assert!(
             allowed.is_ok_and(
-                |text| text.starts_with("opened background tab 0: https://allowed.test/")
+                |text| text.starts_with("opened background tab t1: https://allowed.test/")
             )
         );
         assert!(browser.calls().is_empty());
@@ -2917,7 +3259,9 @@ mod tests {
         assert!(!asked(&browser, "secret") && !asked(&browser, "focusSecret"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real time: the wheel steps pause on rever-snapshot's thread timer, which a
+    // paused clock does not see, so the gesture time limit would fire at once.
+    #[tokio::test]
     async fn container_scroll_writes_rounded_landing_position() {
         let browser = FakeBrowser::new().with_actions([
             json!({ "ok": { "canScroll": true, "scrollTop": 0 } }),
@@ -2986,12 +3330,7 @@ mod tests {
         snapshot(&browser, &ctx).await;
         for (tool, args, what) in [
             (
-                &BrowserPaste as &dyn rever_tools_api::tool::Tool,
-                json!({ "ref": "r1", "text": "x" }),
-                "writing the clipboard",
-            ),
-            (
-                &BrowserHandleDialog,
+                &BrowserHandleDialog as &dyn rever_tools_api::tool::Tool,
                 json!({ "accept": false, "promptText": "x" }),
                 "answering native dialogs",
             ),
@@ -3162,19 +3501,20 @@ mod tests {
                 url: "https://a.test/".to_owned(),
                 title: "A".to_owned(),
                 active: true,
+                number: 1,
                 ..TabInfo::default()
             },
             TabInfo {
                 url: "https://b.test/".to_owned(),
+                number: 2,
                 ..TabInfo::default()
             },
         ];
         assert_eq!(
             call(&BrowserTabs, &ctx, json!({ "action": "list" })).await,
-            Ok(
-                "0 * A — https://a.test/\n1   (untitled) — https://b.test/\n\n* = selected"
-                    .to_owned()
-            )
+            Ok(format!(
+                "0 * t1 user https://a.test/ A\n1   t2 user https://b.test/ (untitled)\n\n{TABS_LEGEND}"
+            ))
         );
         for index in [json!(2), json!(-1), json!(0.5), Value::Null] {
             let mut args = json!({ "action": "select" });
@@ -3207,12 +3547,243 @@ mod tests {
         .await;
         assert_eq!(
             opened,
-            Ok("opened background tab 2: https://c.test/\n0   A — https://a.test/\n1 * (untitled) — https://b.test/\n2   (untitled) — https://c.test/\n\n* = selected. Read this tab with list_endpoints({tab: 2}).".to_owned())
+            Ok(format!(
+                "opened background tab t3: https://c.test/\n0   t1 user https://a.test/ A\n1 * t2 user https://b.test/ (untitled)\n2   t3 agent https://c.test/ (untitled)\n\n{TABS_LEGEND} Read this tab with list_endpoints({{tab: \"t3\"}})."
+            ))
         );
         assert_eq!(
             call(&BrowserTabs, &ctx, json!({ "action": "open" })).await,
             Err("url required for action \"open\"".to_owned())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_reaches_the_shared_selector_check() {
+        use rever_tools_api::caller::as_external;
+        let page = json!({ "matched": 0, "items": [] });
+        let (browser, ctx) = context(FakeBrowser::answering([Ok(page)]));
+        let args = json!({ "selector": "input[type=password][value^=\"h\"]" });
+        let refused = as_external(call(&DomExtract, &ctx, args.clone()))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("value or content attribute"), "{refused}");
+        assert!(browser.calls().is_empty());
+        // The app's own agents keep their selectors.
+        assert!(call(&DomExtract, &ctx, args).await.is_ok());
+    }
+
+    fn tab(number: u32, owner: TabOwner) -> TabInfo {
+        TabInfo {
+            url: format!("https://{number}.test/"),
+            number,
+            opened_by: owner,
+            ..TabInfo::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_closes_its_own_tab_but_not_the_users() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![tab(1, TabOwner::User), tab(2, TabOwner::Agent)];
+        let refused = as_external(call(
+            &BrowserTabs,
+            &ctx,
+            json!({ "action": "close", "tab": "t1" }),
+        ))
+        .await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|text| text.contains("user's tab")),
+            "{refused:?}"
+        );
+        let closed = as_external(call(
+            &BrowserTabs,
+            &ctx,
+            json!({ "action": "close", "tab": "t2" }),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            closed.starts_with("closed tab t2: https://2.test/\n0   t1 user"),
+            "{closed}"
+        );
+        assert_eq!(browser.calls(), ["close:t2"]);
+        let outside = |args| as_external(call(&BrowserTabs, &ctx, args));
+        assert_eq!(
+            outside(json!({ "action": "close" })).await,
+            Err("tab required for action \"close\"".to_owned())
+        );
+        // An index is never taken for an id: it may have moved.
+        for index in [json!("1"), json!(1)] {
+            let refused = outside(json!({ "action": "close", "tab": index })).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|text| text.contains("not a tab id")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(browser.calls(), ["close:t2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_apps_own_agents_neither_close_nor_finish() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![tab(1, TabOwner::User), tab(2, TabOwner::Agent)];
+        for args in [
+            json!({ "action": "close", "tab": "t2" }),
+            json!({ "action": "finish" }),
+        ] {
+            assert_eq!(
+                call(&BrowserTabs, &ctx, args).await,
+                Err(rever_tools_api::tool::CLOSE_IS_FOR_OUTSIDE_AGENTS.to_owned())
+            );
+        }
+        assert!(browser.calls().is_empty());
+        assert_eq!(browser.tabs.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_caller_may_not_open_a_file_or_script_address() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        for (tool, args) in [
+            (
+                &BrowserNavigate as &dyn Tool,
+                json!({ "url": " javascript:alert(1)" }),
+            ),
+            (
+                &BrowserNavigate as &dyn Tool,
+                json!({ "url": "File:///etc/passwd" }),
+            ),
+            (
+                &BrowserTabs,
+                json!({ "action": "open", "url": "JAVA\tSCRIPT:alert(1)" }),
+            ),
+            (
+                &BrowserTabs,
+                json!({ "action": "open", "url": "view-source:https://a.test/" }),
+            ),
+        ] {
+            assert_eq!(
+                as_external(call(tool, &ctx, args)).await,
+                Err(OUTSIDE_URL_REFUSAL.to_owned())
+            );
+        }
+        assert!(browser.calls().is_empty());
+        assert!(browser.tabs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_id_finds_its_tab_after_an_earlier_tab_closed() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![
+            tab(1, TabOwner::Agent),
+            tab(2, TabOwner::User),
+            tab(3, TabOwner::Agent),
+        ];
+        as_external(call(
+            &BrowserTabs,
+            &ctx,
+            json!({ "action": "close", "tab": "t1" }),
+        ))
+        .await
+        .unwrap();
+        // t3 was at index 2 and is at 1 now; the id still names it.
+        let selected = call(
+            &BrowserTabs,
+            &ctx,
+            json!({ "action": "select", "tab": "t3" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            selected.starts_with("selected tab 1: https://3.test/"),
+            "{selected}"
+        );
+        assert!(browser.tabs.lock().unwrap()[1].active);
+        assert_eq!(
+            as_external(call(
+                &BrowserTabs,
+                &ctx,
+                json!({ "action": "close", "tab": "t1" })
+            ))
+            .await,
+            Err("no open tab t1. Call browser_tabs to see the open tabs.".to_owned())
+        );
+    }
+
+    /// A tab before the one asked for closes while select waits for the lock: it
+    /// still selects the tab asked for.
+    #[tokio::test(start_paused = true)]
+    async fn tab_select_finds_its_tab_after_waiting_for_the_lock() {
+        use rever_tools_api::caller::as_external;
+        for outside in [false, true] {
+            let (browser, ctx) = context(FakeBrowser::new());
+            *browser.tabs.lock().unwrap() = vec![
+                tab(1, TabOwner::Agent),
+                tab(2, TabOwner::User),
+                tab(3, TabOwner::Agent),
+            ];
+            let held = crate::gestures::hold_tab(&ctx, None).await.unwrap();
+            let select = async {
+                let select = call(
+                    &BrowserTabs,
+                    &ctx,
+                    json!({ "action": "select", "index": 2 }),
+                );
+                if outside {
+                    as_external(select).await
+                } else {
+                    select.await
+                }
+            };
+            let close_first = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                browser.tabs.lock().unwrap().remove(0);
+                drop(held);
+            };
+            let (selected, ()) = tokio::join!(select, close_first);
+            let selected = selected.unwrap();
+            assert!(
+                selected.starts_with("selected tab 1: https://3.test/"),
+                "{outside} {selected}"
+            );
+            assert!(browser.tabs.lock().unwrap()[1].active);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_closes_agent_tabs_but_the_kept_ones_and_never_a_users() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![
+            tab(1, TabOwner::User),
+            tab(2, TabOwner::Agent),
+            tab(3, TabOwner::Agent),
+            tab(4, TabOwner::Agent),
+        ];
+        let text = as_external(call(
+            &BrowserTabs,
+            &ctx,
+            json!({ "action": "finish", "keep": ["t3"] }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(browser.calls(), ["close:t2", "close:t4"]);
+        assert_eq!(
+            text,
+            "Closed 2 agent tab(s): t2 t4.\nStill open: 1 user tab(s), which agents never close, and the kept tabs below.\n0   t1 user https://1.test/ (untitled)\n1   t3 agent https://3.test/ (untitled)"
+        );
+        // An unknown id or a bare index in keep closes nothing.
+        for keep in [json!(["t9"]), json!(["3"])] {
+            let args = json!({ "action": "finish", "keep": keep });
+            assert!(as_external(call(&BrowserTabs, &ctx, args)).await.is_err());
+        }
+        assert_eq!(browser.calls(), ["close:t2", "close:t4"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3366,8 +3937,13 @@ mod tests {
             Ok("{\n  \"matched\": 1,\n  \"count\": 1,\n  \"truncated\": false,\n  \"items\": [\n    {\n      \"index\": 0,\n      \"text\": \"Hi\"\n    }\n  ]\n}".to_owned())
         );
         let expr = &browser.calls()[0];
-        assert!(expr.starts_with(
-            "evaluate:(() => {\n  const selector = \"a[title=\\\"x\\\"]\";\n  const fields = [\"text\",\"href\"];\n  const attrs = [\"data-id\"];\n  const limit = 3;\n  const CAP = 500;\n  const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;\n"
+        assert!(
+            expr.starts_with("evaluate:(() => {\n  const found = "),
+            "{expr}"
+        );
+        assert!(expr.contains("(\"selectAll\","), "{expr}");
+        assert!(expr.contains(
+            "  if (found.error) return { error: found.error };\n  const fields = [\"text\",\"href\"];\n  const attrs = [\"data-id\"];\n  const limit = 3;\n  const CAP = 500;\n"
         ), "{expr}");
         assert!(expr.ends_with(
             "  return { matched, count: items.length, truncated: matched > items.length, items };\n})()"
@@ -3379,27 +3955,122 @@ mod tests {
         );
     }
 
-    /// An outside agent reads password, one-time code and card values as dots.
-    #[tokio::test(start_paused = true)]
-    async fn dom_extract_masks_secret_values_for_an_outside_agent_only() {
-        use rever_tools_api::caller::as_external;
-        let reply = || Ok(json!({ "matched": 0, "count": 0, "truncated": false, "items": [] }));
-        let args = json!({ "selector": "input", "fields": ["value"], "attrs": ["value"] });
-        let (browser, ctx) = context(FakeBrowser::answering([reply(), reply()]));
-        as_external(call(&DomExtract, &ctx, args.clone()))
-            .await
-            .unwrap();
-        call(&DomExtract, &ctx, args).await.unwrap();
-        let calls = browser.calls();
+    /// Runs the extraction in node over the stand-in page of
+    /// `tests/dom_extract_harness.cjs`, every element of it, every field and the
+    /// attributes a page may mirror a secret into. `None` without node or bun.
+    fn extract_from_stub_page(mask: bool) -> Option<Value> {
+        let attrs = [
+            "data-mirror",
+            "data-csrf",
+            "data-token",
+            "data-echo",
+            "data-id",
+            "pattern",
+            "title",
+            "data-value",
+            "value",
+            "content",
+            "href",
+            "data-url",
+            "src",
+            "srcset",
+            "nonce",
+            "name",
+            "action",
+        ];
+        let fields = ["text", "href", "src", "value", "html"];
+        let select = "({ els: [__page, ...__page.querySelectorAll('*')] })";
+        let expr = extract_expression(select, &fields, &attrs, 500.0, mask);
+        let file = std::env::temp_dir().join(format!(
+            "rever-dom-extract-{}-{mask}.js",
+            std::process::id()
+        ));
+        std::fs::write(&file, expr).unwrap();
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let output = ["node", "bun"].iter().find_map(|runtime| {
+            std::process::Command::new(runtime)
+                .arg(format!("{dir}/tests/dom_extract_harness.cjs"))
+                .arg(&file)
+                .output()
+                .ok()
+        });
+        let _ = std::fs::remove_file(&file);
+        let Some(output) = output else {
+            eprintln!("skipped: neither node nor bun is installed");
+            return None;
+        };
         assert!(
-            calls[0].contains("const shown = (el, v) => true && secretKind(el)"),
-            "{}",
-            calls[0]
+            output.status.success(),
+            "the extraction failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert!(calls[1].contains("const shown = (el, v) => false && secretKind(el)"));
-        for expr in &calls {
-            assert!(expr.contains("out.value = shown(el, el.value)"));
-            assert!(expr.contains("one-time-code") && expr.contains("startsWith('cc-')"));
+        let mut result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if mask {
+            mask_extracted_urls(&mut result);
+        }
+        Some(result)
+    }
+
+    /// Every secret of the stand-in page: typed into a password field and mirrored
+    /// into its attributes and its wrapper, hidden and token inputs, a CSRF meta tag,
+    /// credentials in addresses (relative, srcset, meta refresh) and a CSP nonce.
+    const STUB_SECRETS: [&str; 19] = [
+        "siblingvalue12",
+        "cousinvalue13",
+        "tokenvalue14",
+        "tokenvalue15",
+        "shadowvalue16",
+        "templatevalue17",
+        "templatevalue18",
+        "templatevalue19",
+        "hunter2",
+        "hiddenvalue1",
+        "tokenvalue2",
+        "tokenvalue3",
+        "tokenvalue4",
+        "urlvalue5",
+        "urlvalue6",
+        "urlvalue7",
+        "urlvalue8",
+        "urlvalue9",
+        "noncevalue11",
+    ];
+
+    /// An outside caller reads none of them through any field, attribute or the
+    /// markup; the app's own agents read them all.
+    #[test]
+    fn dom_extract_hides_every_secret_from_an_outside_caller_only() {
+        let Some(outside) = extract_from_stub_page(true) else {
+            return;
+        };
+        let outside = outside.to_string();
+        for secret in STUB_SECRETS.iter().chain(&["urlvalue10"]) {
+            assert!(!outside.contains(secret), "{secret} in {outside}");
+        }
+        // Dots are a fixed count: no run of them tells a length.
+        let runs = outside.split(|c| c != '•').filter(|run| !run.is_empty());
+        for run in runs {
+            assert_eq!(run.chars().count(), 8, "{run} in {outside}");
+        }
+        // What is not secret stays readable.
+        for open in [
+            "A shop",
+            "shoes",
+            "/login?next=/home",
+            "https://shop.test/reset?token=****",
+            "/r?token=****",
+            "/a.png?token=**** 1x, /b.png?token=**** 2x",
+            "0; url=/next?access_token=****",
+            "Reset",
+            "\"pw\"",
+            "\"data-id\":\"42\"",
+            "Card",
+        ] {
+            assert!(outside.contains(open), "{open} not in {outside}");
+        }
+        let app = extract_from_stub_page(false).unwrap().to_string();
+        for secret in STUB_SECRETS {
+            assert!(app.contains(secret), "{secret} not in {app}");
         }
     }
 
@@ -3424,8 +4095,54 @@ mod tests {
             Err("the page returned no result for the extraction".to_owned())
         );
         assert_eq!(
-            call(&DomExtract, &ctx, json!({ "selector": "[" })).await,
+            call(&DomExtract, &ctx, json!({ "selector": "li" })).await,
             Err("SyntaxError: bad selector".to_owned())
+        );
+    }
+
+    /// The page's own refusal (a selector it cannot run) comes back as the error.
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_returns_the_page_refusal() {
+        let (_, ctx) = context(FakeBrowser::answering([Ok(
+            json!({ "error": "the selector does not parse" }),
+        )]));
+        assert_eq!(
+            call(&DomExtract, &ctx, json!({ "selector": "li" })).await,
+            Err("the selector does not parse".to_owned())
+        );
+    }
+
+    /// Links and sources keep their secrets for the app and lose them for an outside caller.
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_masks_url_secrets_for_an_outside_caller_only() {
+        use rever_tools_api::caller::as_external;
+        let reply = || {
+            Ok(
+                json!({ "matched": 1, "count": 1, "truncated": false, "items": [{
+                "index": 0,
+                "href": "https://a.test/p?token=t1&q=x",
+                "attrs": { "data-url": "https://a.test/cb#access_token=t2" },
+            }] }),
+            )
+        };
+        let args = json!({ "selector": "a", "fields": ["href"], "attrs": ["data-url"] });
+        let (_, ctx) = context(FakeBrowser::answering([reply(), reply()]));
+        let outside = as_external(call(&DomExtract, &ctx, args.clone()))
+            .await
+            .unwrap();
+        assert!(
+            outside.contains("https://a.test/p?token=****&q=x"),
+            "{outside}"
+        );
+        assert!(outside.contains("#access_token=****"), "{outside}");
+        assert!(
+            !outside.contains("t1") && !outside.contains("t2"),
+            "{outside}"
+        );
+        let app = call(&DomExtract, &ctx, args).await.unwrap();
+        assert!(
+            app.contains("token=t1") && app.contains("access_token=t2"),
+            "{app}"
         );
     }
 }

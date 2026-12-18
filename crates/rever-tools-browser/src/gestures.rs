@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use rever_core::traffic::ListFilter;
 use rever_snapshot::snapshot::{
-    RefAction, RefEntry, RefPoint, Snapshotter, focus_secret, point_for_selector,
+    RefAction, RefEntry, RefPoint, SecretField, Snapshotter, focus_secret, focus_selector,
+    focus_selector_secret, point_for_selector, point_to_type_into,
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, ToolContext};
@@ -23,7 +24,9 @@ use tokio::time::Instant;
 
 use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
 use crate::cdp_eval::fire;
-use crate::human_input::{HumanInput, Mouse, Point};
+use crate::human_input::{
+    HumanInput, Mouse, Point, TabHold, TabKey, outside_typing_limit, selected_tab,
+};
 use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
 
 pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
@@ -46,6 +49,66 @@ fn human(ctx: &ToolContext) -> Arc<HumanInput> {
     ctx.state::<HumanInput>()
 }
 
+/// How long an outside agent's call may hold the gesture locks, its wait included.
+const OUTSIDE_CALL: Duration = Duration::from_secs(30);
+
+/// The same for the app's own agent.
+const APP_CALL: Duration = Duration::from_secs(120);
+
+/// Run a call that takes the gesture locks within a time limit. A page that never
+/// answers would keep them, and the input lock is shared by every tab. When the
+/// limit cuts the call, a button it held down is let go while it still holds its
+/// locks, then the locks drop.
+pub(crate) async fn bounded<T>(
+    ctx: &ToolContext,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let limit = if is_external() {
+        OUTSIDE_CALL
+    } else {
+        APP_CALL
+    };
+    let human = human(ctx);
+    let mut call = std::pin::pin!(crate::human_input::CALL.scope(id, call));
+    let result = match tokio::time::timeout(limit, &mut call).await {
+        Ok(result) => result,
+        Err(_) => {
+            // `call`, and the locks it holds, drop only after the release went out.
+            human.let_go(&ctx.browser, Some(id)).await;
+            Err(format!(
+                "Stopped after {} seconds: the page may not answer. The action may already have happened, so take a snapshot before you try again.",
+                limit.as_secs()
+            ))
+        }
+    };
+    // Every exit: a release this call left behind is not for a later call to send.
+    human.forget(Some(id));
+    result
+}
+
+/// Resolve the tab a gesture acts in and take its locks ([`HumanInput::hold_tab`]).
+pub(crate) async fn hold_tab(ctx: &ToolContext, tab: Option<usize>) -> Result<TabHold, String> {
+    human(ctx).hold_tab(ctx.browser.as_ref(), tab).await
+}
+
+/// What an outside agent is told when the selected tab changed under its keys.
+pub(crate) const TAB_CHANGED: &str =
+    "Refused: the selected tab changed during the action. Select the tab again and retry.";
+
+/// Input goes to whichever tab is selected, so before a key of an outside agent the
+/// selected tab must still be the one the gesture resolved at its start.
+pub(crate) async fn still_selected(
+    browser: &dyn Browser,
+    tab: Option<TabKey>,
+) -> Result<(), String> {
+    if !is_external() || tab.is_none() || selected_tab(browser).await == tab {
+        return Ok(());
+    }
+    Err(TAB_CHANGED.to_owned())
+}
+
 /// The element behind a ref, as a page expression. The snapshot script keeps the
 /// elements of the current snapshot in `window.__reverSnapshot.refs`; the few
 /// things it has no action for (the overlay flash, the drag fallbacks) read them
@@ -57,9 +120,13 @@ fn ref_element(r: &str) -> String {
     )
 }
 
-fn selector_element(selector: &str) -> String {
-    format!("document.querySelector({})", js_str(selector))
-}
+/// The element the last selector named, for the overlay flash only. The page
+/// script keeps it in `picked` when `point_for_selector` resolves the selector;
+/// this reads it once and lets it go. Querying the selector again here would throw
+/// on `text=`, `role=` and the other forms that are not CSS.
+/// shortcut: two selector tools on one tab at once can swap `picked`, so a flash
+/// can mark the other call's element. It is cosmetic; keys never go by `picked`.
+const SELECTOR_ELEMENT: &str = "(() => { const s = window.__reverSnapshot; const el = s && s.picked; if (s) s.picked = null; return el })()";
 
 fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
     entry_of(&snapshotter(ctx), r)
@@ -83,6 +150,7 @@ fn described(entry: &RefEntry) -> String {
 /// Click a ref of a background tab from script. `Browser::input` reaches only
 /// the active tab. Returns what was clicked.
 pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
+    let _held = hold_tab(ctx, Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
@@ -101,6 +169,7 @@ pub(crate) async fn type_ref_in(
     text: &str,
     submit: bool,
 ) -> Result<String, String> {
+    let _held = hold_tab(ctx, Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
@@ -219,6 +288,7 @@ async fn click_at(
 }
 
 pub(crate) async fn click_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let label = named("AI click", &entry(ctx, r)?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
@@ -232,6 +302,7 @@ pub(crate) async fn click_ref_with(
     r: &str,
     mouse: Mouse<'_>,
 ) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let entry = entry(ctx, r)?;
     let kind = if mouse.click_count == Some(2.0) {
         "double-click".to_owned()
@@ -248,6 +319,7 @@ pub(crate) async fn click_ref_with(
 /// Same sequence as a click WITHOUT the press/release — the cursor just arrives
 /// and stays, so :hover styles / mouseover-driven menus stay open.
 pub(crate) async fn hover_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let label = named("AI hover", &entry(ctx, r)?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
@@ -262,6 +334,8 @@ pub(crate) async fn type_ref(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
+    outside_typing_limit(text)?;
+    let held = hold_tab(ctx, None).await?;
     let label = named("AI type →", &entry(ctx, r)?, 24);
     let snapshotter = snapshotter(ctx);
     let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
@@ -272,21 +346,22 @@ pub(crate) async fn type_ref(
         .await?;
     // Focus the target element. Required so the key events land in it.
     snapshotter.focus_ref(ctx.browser.as_ref(), r).await?;
-    refuse_secret_focus(ctx.browser.as_ref()).await?;
-    human.type_text(&ctx.browser, text, submit).await
+    refuse_secret_focus_in(ctx.browser.as_ref(), held.key).await?;
+    human.type_text(&ctx.browser, text, submit, held.key).await
 }
 
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
-    approach(ctx, point, &selector_element(selector), &label, "hover").await
+    approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
 }
 
 pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
-    let element = selector_element(selector);
-    click_at(ctx, point, &element, &label, Mouse::default()).await
+    click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
 }
 
 /// Refuse an outside agent's keys when the element that would receive them is a
@@ -294,10 +369,24 @@ pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<
 /// focusing, since a click on a wrapper or a label lands in the field inside it.
 /// A check that fails refuses too.
 pub(crate) async fn refuse_secret_focus(browser: &dyn Browser) -> Result<(), String> {
+    refuse_secret_focus_in(browser, None).await
+}
+
+/// [`refuse_secret_focus`] in the tab a gesture resolved: refused too when the
+/// selected tab is no longer that one.
+pub(crate) async fn refuse_secret_focus_in(
+    browser: &dyn Browser,
+    tab: Option<TabKey>,
+) -> Result<(), String> {
     if !is_external() {
         return Ok(());
     }
-    match focus_secret(browser).await {
+    still_selected(browser, tab).await?;
+    secret_verdict(focus_secret(browser).await)
+}
+
+fn secret_verdict(found: Result<Option<SecretField>, String>) -> Result<(), String> {
+    match found {
         Ok(None) => Ok(()),
         Ok(Some(field)) => Err(field.refusal().to_owned()),
         Err(error) => Err(format!(
@@ -312,18 +401,26 @@ pub(crate) async fn type_selector(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
-    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
+    outside_typing_limit(text)?;
+    let held = hold_tab(ctx, None).await?;
+    let point = point_to_type_into(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
-    let element = selector_element(selector);
-    approach(ctx, point, &element, &label, "type").await?;
+    approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
     let human = human(ctx);
     human
         .press_release(&ctx.browser, point.x, point.y, Mouse::default())
         .await?;
-    let focus = format!("(() => {{ const el = {element}; if (el && el.focus) el.focus() }})()");
-    ctx.browser.evaluate(&focus).await?;
-    refuse_secret_focus(ctx.browser.as_ref()).await?;
-    human.type_text(&ctx.browser, text, submit).await
+    // Found again by the page script, not by `picked`, which the page or another
+    // call could have changed since the point was measured. An outside agent's
+    // focus and secret check go in one call.
+    let browser = ctx.browser.as_ref();
+    if is_external() {
+        still_selected(browser, held.key).await?;
+        secret_verdict(focus_selector_secret(browser, selector).await)?;
+    } else {
+        focus_selector(browser, selector).await?;
+    }
+    human.type_text(&ctx.browser, text, submit, held.key).await
 }
 
 /// Press, move and release inside one element — a canvas stroke, a signature
@@ -337,6 +434,7 @@ pub(crate) async fn draw_on_ref(
     from: Point,
     to: Point,
 ) -> Result<(), String> {
+    let _held = hold_tab(ctx, None).await?;
     let bounds = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
@@ -408,6 +506,7 @@ pub(crate) async fn drag_ref(
     from_ref: &str,
     to_ref: &str,
 ) -> Result<&'static str, String> {
+    let _held = hold_tab(ctx, None).await?;
     let snapshotter = snapshotter(ctx);
     let point = async |r: &str| -> Result<Point, String> {
         let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
@@ -613,6 +712,8 @@ mod tests {
     use serde_json::json;
 
     use rever_tools_api::tool::unsupported;
+
+    use rever_tools_api::caller::as_external;
 
     use super::*;
     use crate::test_support::{FakeBrowser, context, settle_overlay};
@@ -824,16 +925,409 @@ mod tests {
     async fn selector_typing_focuses_element_then_types() {
         let (browser, ctx) = context(FakeBrowser::new());
         type_selector(&ctx, "#q", "a", false).await.unwrap();
-        assert_eq!(
-            browser.calls()[1],
-            "evaluate:(() => { const el = document.querySelector(\"#q\"); if (el && el.focus) el.focus() })()"
-        );
+        assert_eq!(browser.calls()[1], focus_call("#q"));
         assert_eq!(
             presses(&browser.inputs()).last(),
             Some(&Input::Text {
                 text: "a".to_owned()
             })
         );
+    }
+
+    /// Every form of the selector grammar. Bare CSS last: it is the old form.
+    const SELECTOR_FORMS: [&str; 7] = [
+        "r1",
+        "@r1",
+        "text=Save",
+        "role=button[name=\"Save\"]",
+        "xpath=//button[@id='q']",
+        "css=#q",
+        "#q",
+    ];
+
+    /// The page script call that resolves `selector`: it is only inside the JSON argument.
+    fn point_call(selector: &str) -> String {
+        format!(
+            "script:(\"act\", {{\"selector\":{},\"action\":\"point\",\"value\":null}})",
+            serde_json::to_string(selector).unwrap()
+        )
+    }
+
+    /// The point a typing gesture asks for: a cover inside the field is fine there.
+    fn type_point_call(selector: &str) -> String {
+        point_call(selector).replace(",\"action\"", ",\"cover\":\"layer\",\"action\"")
+    }
+
+    /// The focus step: the page script finds the selector again.
+    fn focus_call(selector: &str) -> String {
+        point_call(selector).replace("\"point\"", "\"focus\"")
+    }
+
+    const FOCUS_SECRET: &str = "script:(\"act\", {\"action\":\"focusSecret\"})";
+
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_clicks_and_flashes_the_element_it_named() {
+        for selector in SELECTOR_FORMS {
+            let (browser, ctx) = context(FakeBrowser::new());
+            click_selector(&ctx, selector).await.unwrap();
+            assert_eq!(browser.calls(), [point_call(selector)], "{selector}");
+            assert_eq!(presses(&browser.inputs()).len(), 2, "{selector}");
+            settle_overlay().await;
+            let flash = format!(
+                "(() => {{ const el = {SELECTOR_ELEMENT}; if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, 'click') }})()",
+                js_str(&format!("AI click \"{selector}\""))
+            );
+            assert!(browser.overlay().contains(&flash), "{selector}");
+            assert!(
+                !browser
+                    .overlay()
+                    .iter()
+                    .any(|call| call.contains("querySelector")),
+                "{selector}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_types_into_the_element_it_named() {
+        for selector in SELECTOR_FORMS {
+            let (browser, ctx) = context(FakeBrowser::new());
+            as_external(type_selector(&ctx, selector, "hi", false))
+                .await
+                .unwrap();
+            // Focused and checked in one call, then checked again before each later key.
+            assert_eq!(
+                browser.calls(),
+                [
+                    type_point_call(selector),
+                    point_call(selector).replace("\"point\",\"value\":null", "\"focusSecret\""),
+                    FOCUS_SECRET.to_owned()
+                ],
+                "{selector}"
+            );
+            assert_eq!(
+                presses(&browser.inputs())[2..],
+                [
+                    Input::Text {
+                        text: "h".to_owned()
+                    },
+                    Input::Text {
+                        text: "i".to_owned()
+                    }
+                ],
+                "{selector}"
+            );
+            settle_overlay().await;
+            assert!(
+                browser
+                    .overlay()
+                    .iter()
+                    .any(|call| call.contains("s.picked = null") && call.contains("'type'")),
+                "{selector}"
+            );
+        }
+    }
+
+    /// A selector of any form can land on a secret field, also through a label or
+    /// a wrapper: the field that ends up with the focus is what an outside agent's
+    /// keys are refused for.
+    #[tokio::test(start_paused = true)]
+    async fn every_selector_form_is_refused_on_a_secret_field() {
+        let point = json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } });
+        for (kind, field) in [
+            ("password", SecretField::Password),
+            ("otp", SecretField::OneTimeCode),
+            ("card", SecretField::Card),
+        ] {
+            for selector in SELECTOR_FORMS {
+                let browser =
+                    FakeBrowser::new().with_actions([point.clone(), json!({ "ok": kind })]);
+                let (browser, ctx) = context(browser);
+                assert_eq!(
+                    as_external(type_selector(&ctx, selector, "secret", false)).await,
+                    Err(field.refusal().to_owned()),
+                    "{selector} on {kind}"
+                );
+                assert!(
+                    !browser
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input, Input::Text { .. })),
+                    "{selector} on {kind}"
+                );
+            }
+        }
+    }
+
+    /// An Enter in the text can move the focus to a password field (a sign-in form
+    /// that jumps to the next field). The keys after it are refused there.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_cannot_type_on_into_a_secret_field_after_enter() {
+        let ordinary = json!({ "ok": "" });
+        let browser = FakeBrowser::new().with_actions([
+            json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } }),
+            ordinary.clone(),
+            ordinary.clone(),
+            ordinary,
+            json!({ "ok": "password" }),
+        ]);
+        let (browser, ctx) = context(browser);
+        assert_eq!(
+            as_external(type_selector(&ctx, "text=Email", "me\nhunter2", false)).await,
+            Err(SecretField::Password.refusal().to_owned())
+        );
+        let typed: Vec<Input> = presses(&browser.inputs())[2..].to_vec();
+        assert_eq!(
+            typed,
+            [
+                Input::Text {
+                    text: "m".to_owned()
+                },
+                Input::Text {
+                    text: "e".to_owned()
+                },
+                Input::Key {
+                    key: "Enter".to_owned()
+                }
+            ]
+        );
+    }
+
+    /// The submit Enter is checked like every other key.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_cannot_submit_after_the_focus_moved_to_a_secret_field() {
+        let browser = FakeBrowser::new().with_actions([
+            json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } }),
+            json!({ "ok": "" }),
+            json!({ "ok": "password" }),
+        ]);
+        let (browser, ctx) = context(browser);
+        assert_eq!(
+            as_external(type_selector(&ctx, "#q", "a", true)).await,
+            Err(SecretField::Password.refusal().to_owned())
+        );
+        assert!(
+            !browser
+                .inputs()
+                .iter()
+                .any(|input| matches!(input, Input::Key { .. }))
+        );
+    }
+
+    /// Two calls at once in one tab: the second waits for the first to end, so its
+    /// check and keys never fall between the first one's check and keys.
+    #[tokio::test(start_paused = true)]
+    async fn gestures_in_one_tab_take_turns() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let (first, second) = tokio::join!(
+            type_ref(&ctx, "r1", "aaaa", false),
+            type_ref(&ctx, "r1", "bbbb", false)
+        );
+        first.unwrap();
+        second.unwrap();
+        let typed: String = browser
+            .inputs()
+            .iter()
+            .filter_map(|input| match input {
+                Input::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, "aaaabbbb");
+    }
+
+    /// An outside agent's call that waits longer than a few seconds gives up and
+    /// says why. The app's own agent waits longer. A background tab does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_call_waits_a_few_seconds_then_fails() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        two_tabs(&browser, 0);
+        let first = hold_tab(&ctx, None).await.unwrap();
+        let (outside, app, other_tab, ()) = tokio::join!(
+            as_external(hold_tab(&ctx, None)),
+            hold_tab(&ctx, None),
+            hold_tab(&ctx, Some(1)),
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(first);
+            }
+        );
+        assert_eq!(
+            outside.err(),
+            Some(crate::human_input::GESTURE_BUSY.to_owned())
+        );
+        assert_eq!(app.map(|held| held.key).ok(), Some(Some(TabKey::Number(1))));
+        assert_eq!(
+            other_tab.map(|held| held.key).ok(),
+            Some(Some(TabKey::Number(2)))
+        );
+    }
+
+    /// An outside agent cannot hold the lock long: long text and many presses are
+    /// refused up front, and a gesture that runs too long stops.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_gesture_is_short() {
+        use crate::human_input::{OUTSIDE_TYPED_CHARS, TOO_LONG};
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let long = "a".repeat(OUTSIDE_TYPED_CHARS + 1);
+        let typed = as_external(type_ref(&ctx, "r1", &long, false)).await;
+        assert!(typed.unwrap_err().contains("browser_insert_text"));
+        let human = human(&ctx);
+        let pressed = as_external(human.press_key(&ctx.browser, "a", &[], Some(51.0))).await;
+        assert!(pressed.unwrap_err().contains("at most 50 times"));
+        assert!(browser.inputs().is_empty());
+        let scrolled = as_external(human.scroll(&ctx.browser, 1_000_000.0, None)).await;
+        assert_eq!(scrolled, Err(TOO_LONG.to_owned()));
+        // The app's own agent scrolls the whole way.
+        let wheels = browser.inputs().len();
+        let scrolled = human.scroll(&ctx.browser, 100_000.0, None).await;
+        assert_ne!(scrolled, Err(TOO_LONG.to_owned()));
+        assert!(browser.inputs().len() - wheels >= 900);
+    }
+
+    /// A call whose page never answers stops at the limit: its locks drop and the
+    /// button it held down is let go. Outside agents get a shorter limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_gesture_stops_and_lets_go() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let human = human(&ctx);
+        let stuck = || async {
+            let _held = hold_tab(&ctx, None).await?;
+            let down = Input::MouseDown { x: 5.0, y: 6.0 };
+            human
+                .press(&ctx.browser, down, Input::MouseUp { x: 5.0, y: 6.0 })
+                .await?;
+            std::future::pending::<Result<(), String>>().await
+        };
+        let start = tokio::time::Instant::now();
+        let app = bounded(&ctx, stuck()).await.unwrap_err();
+        assert!(app.starts_with("Stopped after 120 seconds"), "{app}");
+        assert!(start.elapsed() >= Duration::from_secs(120));
+        assert_eq!(
+            browser.inputs().last(),
+            Some(&Input::MouseUp { x: 5.0, y: 6.0 })
+        );
+        assert!(hold_tab(&ctx, None).await.is_ok());
+        let outside = as_external(bounded(&ctx, stuck())).await.unwrap_err();
+        assert!(outside.starts_with("Stopped after 30 seconds"), "{outside}");
+    }
+
+    /// Tabs t1 and t2, one of them selected.
+    fn two_tabs(browser: &FakeBrowser, active: usize) {
+        set_tabs(browser, &[1, 2], active);
+    }
+
+    fn set_tabs(browser: &FakeBrowser, numbers: &[u32], active: usize) {
+        *browser.tabs.lock().unwrap() = numbers
+            .iter()
+            .enumerate()
+            .map(|(index, &number)| rever_tools_api::tool::TabInfo {
+                active: index == active,
+                number,
+                ..Default::default()
+            })
+            .collect();
+    }
+
+    /// A tab's lock follows its stable number, not its place in the list: once the
+    /// tab before it closes, the same tab at a new index still waits on its lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_lock_follows_the_tab_number() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        set_tabs(&browser, &[4, 9, 7], 0);
+        let held = hold_tab(&ctx, Some(2)).await.unwrap();
+        assert_eq!(held.key, Some(TabKey::Number(7)));
+        // t9 closes: t7 moves to index 1 and t4 stays selected.
+        set_tabs(&browser, &[4, 7], 0);
+        assert_eq!(
+            hold_tab(&ctx, Some(1)).await.err(),
+            Some(crate::human_input::GESTURE_BUSY.to_owned())
+        );
+        drop(held);
+        assert!(hold_tab(&ctx, Some(1)).await.is_ok());
+    }
+
+    /// A call with no tab and a call that names the selected tab by index wait on one
+    /// lock; the other tab does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn the_selected_tab_has_one_lock_by_index_or_without_one() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        two_tabs(&browser, 1);
+        let first = hold_tab(&ctx, None).await.unwrap();
+        assert_eq!(first.key, Some(TabKey::Number(2)));
+        assert_eq!(
+            hold_tab(&ctx, Some(1)).await.err(),
+            Some(crate::human_input::GESTURE_BUSY.to_owned())
+        );
+        assert_eq!(
+            hold_tab(&ctx, Some(0)).await.map(|held| held.key).ok(),
+            Some(Some(TabKey::Number(1)))
+        );
+        drop(first);
+        assert!(hold_tab(&ctx, Some(1)).await.is_ok());
+    }
+
+    /// Keys go to whichever tab is selected: an outside agent's typing stops when the
+    /// selected tab changes under it.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_stops_typing_when_the_selected_tab_changes() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        two_tabs(&browser, 0);
+        snapshot(&browser, &ctx).await;
+        let switch = async {
+            while !browser
+                .inputs()
+                .iter()
+                .any(|input| matches!(input, Input::Text { .. }))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            two_tabs(&browser, 1);
+        };
+        let (typed, ()) = tokio::join!(as_external(type_ref(&ctx, "r1", "abcdef", false)), switch);
+        assert_eq!(typed, Err(TAB_CHANGED.to_owned()));
+        let keys = browser
+            .inputs()
+            .iter()
+            .filter(|input| matches!(input, Input::Text { .. }))
+            .count();
+        assert!(keys < 6, "{keys}");
+    }
+
+    /// Every tool that acts in the selected tab or changes it waits for the
+    /// gesture there.
+    #[tokio::test(start_paused = true)]
+    async fn scroll_select_navigate_and_tab_switch_wait_for_the_gesture() {
+        use crate::browser::{
+            BrowserHistory, BrowserNavigate, BrowserScrollElement, BrowserSelectOption, BrowserTabs,
+        };
+        use crate::test_support::call;
+        let (browser, ctx) = context(FakeBrowser::new());
+        two_tabs(&browser, 0);
+        snapshot(&browser, &ctx).await;
+        let held = hold_tab(&ctx, None).await.unwrap();
+        let busy = Err(crate::human_input::GESTURE_BUSY.to_owned());
+        let scroll = json!({ "ref": "r1", "deltaY": 100 });
+        assert_eq!(call(&BrowserScrollElement, &ctx, scroll).await, busy);
+        let select = json!({ "ref": "r1", "values": ["a"] });
+        assert_eq!(call(&BrowserSelectOption, &ctx, select).await, busy);
+        let switch = json!({ "action": "select", "index": 1 });
+        assert_eq!(call(&BrowserTabs, &ctx, switch).await, busy);
+        let go = json!({ "url": "https://b.test/x" });
+        assert_eq!(call(&BrowserNavigate, &ctx, go).await, busy);
+        let back = json!({ "direction": "back" });
+        assert_eq!(call(&BrowserHistory, &ctx, back).await, busy);
+        assert!(browser.calls().is_empty());
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_app_types_without_a_check_per_key() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        type_selector(&ctx, "#q", "abc", false).await.unwrap();
+        assert!(!browser.calls().iter().any(|call| call == FOCUS_SECRET));
     }
 
     #[tokio::test(start_paused = true)]

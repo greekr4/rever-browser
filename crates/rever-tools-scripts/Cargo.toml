@@ -12,6 +12,8 @@ rever-core = { path = "../rever-core" }
 rever-analysis = { path = "../rever-analysis" }
 # exec-trace and listener formatting, and the script registry.
 rever-formats = { path = "../rever-formats" }
+# The selector rules every selector tool shares.
+rever-snapshot = { path = "../rever-snapshot" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Agent-supplied JavaScript patterns are translated to this engine.

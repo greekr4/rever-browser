@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_tools_api::tool::{Browser, ToolContext, ToolDef, ToolRegistry, unsupported};
+use rever_tools_api::tool::{Browser, TabRef, ToolContext, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
@@ -39,6 +39,16 @@ macro_rules! tool {
     };
 }
 
+/// [`tool!`] for a tool that holds the gesture locks: the body runs within
+/// [`gestures::bounded`], so a page that never answers cannot keep them.
+macro_rules! gesture_tool {
+    ($name:ident, $def:expr, |$ctx:ident, $args:ident| $body:block) => {
+        tool!($name, $def, |$ctx, $args| {
+            $crate::gestures::bounded($ctx, async { $body }).await
+        });
+    };
+}
+
 pub mod action_marks;
 pub mod browser;
 pub mod cdp_eval;
@@ -46,6 +56,7 @@ pub mod explore_ledger;
 pub mod explore_share;
 pub mod gestures;
 pub mod human_input;
+pub mod insert_text;
 pub mod markdown;
 pub mod ui_crawl;
 pub mod wait;
@@ -55,6 +66,7 @@ pub fn register(registry: &mut ToolRegistry) {
     browser::register(registry);
     ui_crawl::register(registry);
     wait::register(registry);
+    insert_text::register(registry);
 }
 
 pub(crate) fn done(result: Result<String, String>) -> ToolResult {
@@ -87,6 +99,21 @@ pub(crate) fn tab_schema(description: &str) -> Value {
     })
 }
 
+/// The optional `tab` argument of a tool that acts on a page: an index from
+/// `browser_tabs`, or the stable id `t<number>` it lists. No `type`, so revb hands
+/// the flag's text through and [`TabRef::parse`] reads both forms.
+pub(crate) fn tab_ref_schema(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            // The safe range like a bare zod `.int()`, so a number keeps the zod text
+            // the TypeScript tools answered; a negative index fails in TabRef::parse.
+            { "type": "integer", "minimum": -MAX_SAFE_INTEGER, "maximum": MAX_SAFE_INTEGER },
+            { "type": "string", "pattern": "^t?[0-9]+$" },
+        ],
+    })
+}
+
 /// `Browser` addresses the one tab the agent works in, so a call that names
 /// another tab by index cannot be routed. Used by the interaction tools that
 /// still need `Browser::input`, which reaches only the active tab.
@@ -105,25 +132,56 @@ pub(crate) struct Tab {
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
-pub(crate) fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
-    match args.0.get("tab").and_then(Value::as_i64) {
-        None => Ok(None),
-        Some(index) if index >= 0 => {
-            let index = index as usize;
-            let browser = ctx
-                .browser
-                .for_tab(index)
-                .ok_or_else(|| unsupported("driving a tab by index"))?;
-            Ok(Some(Tab { index, browser }))
+/// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
+/// another tab when the list shrinks; its index now keys the snapshot refs.
+pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
+    let (index, number) = match TabRef::parse(args.0.get("tab"))? {
+        None => return Ok(None),
+        Some(TabRef::Index(index)) => (index, None),
+        Some(TabRef::Number(number)) => {
+            let tabs = ctx.browser.tabs().await?;
+            (TabRef::Number(number).index_in(&tabs)?, Some(number))
         }
-        Some(_) => Err("tab index must be >= 0".to_owned()),
-    }
+    };
+    let browser = number
+        .and_then(|number| ctx.browser.for_tab_number(number))
+        .or_else(|| ctx.browser.for_tab(index))
+        .ok_or_else(|| unsupported("driving a tab by index"))?;
+    Ok(Some(Tab { index, browser }))
 }
 
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the
 /// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
-pub(crate) fn tab_browser(ctx: &ToolContext, args: &Args) -> Result<Arc<dyn Browser>, String> {
-    Ok(tab_target(ctx, args)?.map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
+pub(crate) async fn tab_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    Ok(tab_target(ctx, args)
+        .await?
+        .map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
+}
+
+/// The tab a call that polls stays on: the `tab` arg, or the tab selected when the
+/// call starts, resolved once to its stable number so the call never moves to
+/// another tab and fails once that tab closes. A backend that cannot list tabs or
+/// address them by number gives the handle [`tab_browser`] gives.
+pub(crate) async fn pinned_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    let named = TabRef::parse(args.0.get("tab"))?;
+    if let Ok(tabs) = ctx.browser.tabs().await {
+        let index = match named {
+            Some(tab) => Some(tab.index_in(&tabs)?),
+            None => tabs.iter().position(|tab| tab.active),
+        };
+        if let Some(number) = index.map(|index| tabs[index].number).filter(|n| *n != 0)
+            && let Some(browser) = ctx.browser.for_tab_number(number)
+        {
+            return Ok(browser);
+        }
+    }
+    tab_browser(ctx, args).await
 }
 
 /// A panic in another call must not take the tool state down with it.
@@ -406,6 +464,17 @@ fn check(schema: &Value, value: Option<&Value>, path: &mut Vec<Value>, issues: &
         }
         ("array", value) => issues.push(invalid_type("array", value, path)),
         ("object", value) => check_object(schema, value, path, issues),
+        // A tab ref: a number is checked by the integer branch, text by TabRef::parse.
+        ("", Some(number @ Value::Number(_))) => {
+            let branches = schema.get("anyOf").and_then(Value::as_array);
+            let integer = branches
+                .into_iter()
+                .flatten()
+                .find(|branch| branch["type"] == "integer");
+            if let Some(integer) = integer {
+                check(integer, Some(number), path, issues);
+            }
+        }
         _ => {}
     }
 }
@@ -705,15 +774,48 @@ pub(crate) mod test_support {
         fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
             Box::pin(async move {
                 let mut tabs = self.tabs.lock().unwrap();
+                let number = tabs.iter().map(|tab| tab.number).max().unwrap_or(0) + 1;
                 tabs.push(TabInfo {
                     url: url.to_owned(),
+                    number,
+                    opened_by: rever_tools_api::tool::TabOwner::Agent,
                     ..TabInfo::default()
                 });
                 Ok(tabs.len() - 1)
             })
         }
 
+        /// The app's rule: an outside caller may close only an agent's tab.
+        fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                let mut tabs = self.tabs.lock().unwrap();
+                let index = tabs
+                    .iter()
+                    .position(|tab| tab.number == number)
+                    .ok_or_else(|| format!("no open tab t{number}"))?;
+                let external = rever_tools_api::caller::is_external();
+                if let Some(refusal) = tabs[index].opened_by.close_refusal(external) {
+                    return Err(refusal.to_owned());
+                }
+                tabs.remove(index);
+                self.record(format!("close:t{number}"));
+                Ok(())
+            })
+        }
+
         fn for_tab(&self, index: usize) -> Option<Arc<dyn Browser>> {
+            let page = self.tab_pages.get(index)?.clone();
+            Some(page)
+        }
+
+        /// The page of the tab with this number now: `tab_pages` lines up with `tabs`.
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            let index = self
+                .tabs
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|tab| tab.number == number)?;
             let page = self.tab_pages.get(index)?.clone();
             Some(page)
         }
@@ -808,12 +910,16 @@ mod tests {
     }
 
     #[test]
-    fn registers_26_tools_in_server_registration_order() {
+    fn registers_27_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
-        assert_eq!(names.last().map(String::as_str), Some("browser_wait_for"));
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.get(25).map(String::as_str), Some("browser_wait_for"));
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("browser_insert_text")
+        );
+        assert_eq!(names.len(), 27);
     }
 
     #[tokio::test]

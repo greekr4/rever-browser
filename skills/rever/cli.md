@@ -92,6 +92,95 @@ click the old page is still loaded, so `--loadState` alone holds at once. The
 wait lasts 8 seconds by default and `--timeoutMs` goes up to 30000. A timeout is
 not an error: check `ready`, and `unmet` names what did not hold.
 
+`--selector` takes the forms below and waits until exactly one element matches.
+Several matches are not yet unique: the timeout names the candidates. A wait
+stays on the tab it started in, even when another tab is selected. Pass `--tab t3`
+to wait in another tab. If that tab closes the wait ends with "the tab is closed".
+A click that opens a new tab says so in a `[popup]` note. Wait in that tab by
+its id.
+
+### Selectors
+
+Every `*_selector` tool takes one of these forms:
+
+- `r12` or `@r12`: a ref from the last snapshot
+- `text=save`: visible text, any case, anywhere in the text
+- `text="Save"`: the exact visible text
+- `role=button[name="Save"]`: the role the snapshot prints and its name
+- `xpath=//button`
+- `css=#q` or plain CSS such as `#q`. Open shadow roots are searched too.
+
+The browser does not support `:has()` yet. Use xpath with a predicate such as
+`xpath=//li[a]` instead, or `role=` or `text=`.
+
+`dom_extract` and `browser_wait_for --selector` take the same forms and follow
+the same rules. `dom_extract` returns every match, hidden ones too, so many
+matches are fine there.
+
+A selector must match exactly one visible element. If it matches none or
+several, the error lists up to 5 candidates with their refs. Pick one of those
+refs instead of taking another snapshot. A candidate shown as `no ref` has no
+ref yet: narrow the selector or take a snapshot.
+
+`text=` lands on the nearest button, link or field around the text. Visible
+means the element has a box that is not empty or transparent. It can still be
+scrolled out of view. A native checkbox, radio or file input hidden with
+opacity 0 under a styled label is not visible: reach it through its label or
+`role=checkbox[name="..."]`. A click is refused when something else covers the
+element's centre. Typing is refused when something that is not part of the
+field covers it. A dialog does, and so do a sticky header and a banner. A
+placeholder or a label inside the field does not. Selectors do not look inside
+frames: use a ref from a snapshot there.
+
+Outside Rever a css selector may test the `value` or `content` attribute only
+for an exact value such as `[value="pro"]`, and only once in a selector. Xpath
+may not test them. On a page with a password, one-time code or card field, a selector may not
+test an attribute that field or an element around it carries, such as
+`data-value`. Names and test hooks such as `id` or `data-test` stay open. So do
+widget state such as `data-state` and ARIA state such as `aria-expanded`. When
+the password field has a `value` attribute, even an empty one, `[value="pro"]`
+is refused there: pick a radio with `role=radio[name="Pro"]`. Escapes such
+as `.md\:flex` and comments work. Costly xpath is refused: keep paths and axes
+out of `[ ]`, leave out `following::` and `preceding::`, and use at most 4
+descendant steps (`//` or `descendant::`). A name with `]` in it works when
+quoted: `role=button[name="a]b"]`.
+
+### Typing text
+
+`browser_type` presses one key at a time. Use it when the page must see each
+key, such as a search box that suggests as you type. `browser_insert_text` puts
+the whole text in at once, the way a Korean input method does. Use it for Korean,
+for long text and for rich editors that break on key by key typing. New lines
+stay new lines. `browser_paste` sends the page a paste event that carries the
+text. Use it when the page acts on paste. Neither of the last two uses the
+clipboard. Both take `--ref` or `--selector`. All three refuse password,
+one-time code and card fields. The paste event is untrusted, so a page that
+ignores untrusted paste events gets the text as plain input instead. Check the
+snapshot.
+
+One action at a time drives the selected tab. A call that comes while another
+one runs waits a few seconds, then says "Another action is still running in
+this tab". Wait for it to end, then try again. Outside Rever `browser_type`
+takes at most 200 characters and `browser_press_key` at most 50 presses. An
+action stops after 15 seconds. Use `browser_insert_text` for longer text. A
+call that takes longer than 30 seconds stops, since the page may not answer.
+
+## Your tabs
+
+Each row of `browser_tabs --action list` shows an id like `t3` and who opened
+the tab (`agent` or `user`). Pass the id as `--tab t3` to any tool. It stays
+the same when another tab closes. An index does not. Tabs you open are
+`agent` tabs. A popup your action opens is one too, and the result says
+`[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
+Agents may keep 6 tabs open. Reuse one or close one with
+`browser_tabs --action close --tab t3`. Close and keep take ids only, never
+an index. You cannot close the user's tabs. Outside agents open only `http`
+and `https` addresses and `about:blank`.
+
+When your task is done, call `browser_tabs --action finish --keep t3`. Finish
+closes the tabs of every outside agent, not only yours. List in `--keep` the
+tabs the user should see and the tabs another agent still works in.
+
 ## Reverse an API only when asked
 
 ```sh
@@ -110,7 +199,9 @@ polling: `t=$(date +%s000)`, click, then
 `revb call wait_for_request --path /api/orders --method POST --since $t`. It
 returns the `list_requests` row of the first match. Its `status` is missing
 while the response is still on its way. For the next call pass a `--since`
-greater than the `startedAt` you got. A timeout is not an error: check
+greater than the `startedAt` you got. Without `--tab` it matches requests of
+the tab selected when the wait starts and of your own tabs. It does not match
+the user's other tabs. `--tab t3` matches one tab only. A timeout is not an error: check
 `matched`, and `arrived` says how many requests came in meanwhile. The same
 8 second default and 30000 ms cap apply.
 
@@ -124,6 +215,16 @@ write them to files or put them in commands. Prefer `export_client` and
 describe auth by header name. Never read or copy `control-endpoint.json`.
 `****` in a URL, header, path, body or websocket frame is a mask Rever put
 there. It is not the real value, so do not send it back in a request.
+
+Outside Rever, addresses in snapshots, markdown, `dom_extract` results and tab
+rows show `****` in place of a token. A link whose address shows `****` cannot
+be opened by its URL. Click the link instead. A wait `--url` and a selector on `href`,
+`src` or `action` may not name a token value such as `token=ab`. On a page
+where an address carries a token, a selector may test those attributes only
+for one whole value with `=`. Test the path or use a ref instead. `dom_extract`
+also shows hidden fields, token fields and CSRF meta tags as dots. It does the
+same for attributes named like a token. It also hides what a page copies from
+a password field into the attributes around it.
 
 ## Commands
 
@@ -142,8 +243,10 @@ values starting with `{` or `[` are JSON. A step file stops at the first failed
 step, prints the results so far and exits 1 (3 for a refused call). Long
 results are joined for up to 200 pages; if a footer remains, pass its resultId
 and offset to `tool_result_more`. Screenshots are saved to `REVER_SHOT_DIR` or
-the temp folder and the path goes to stderr. If the app and revb versions
-differ, check names with `revb list`.
+the temp folder and the path goes to stderr. Notes after the result (a
+`[popup]` or a dialog the page opened) print after it on stdout, or under
+`notes` when the result is JSON. If the app and revb versions differ, check
+names with `revb list`.
 
 Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in

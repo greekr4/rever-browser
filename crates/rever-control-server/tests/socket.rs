@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rever_control_server::{ServerOptions, start_with};
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{
-    BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, Tool, ToolContext, ToolDef,
-    ToolRegistry,
+    BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, PopupReceipt, TabInfo, TabOwner,
+    Tool, ToolContext, ToolDef, ToolRegistry,
 };
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
@@ -232,6 +232,176 @@ fn an_outside_agent_is_told_its_confirm_was_cancelled() {
     let inside = Fixture::with_browser("ic", ServerOptions::default(), Arc::new(CancelledConfirm));
     let reply = inside.call("browser_click", json!({ "ref": "e1" }));
     assert!(reply["result"]["content"][1].is_null(), "{reply}");
+}
+
+/// The user's tab t1 and a popup t2 an agent's click opened, which the app hands out
+/// once. Closing follows the app's rule for who may close which tab.
+#[derive(Default)]
+struct UserTabAndPopup {
+    closed: Mutex<Vec<u32>>,
+    popup_told: Mutex<bool>,
+}
+
+impl Browser for UserTabAndPopup {
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+        Box::pin(async {
+            Ok(vec![
+                TabInfo {
+                    url: "https://mail.test/".to_owned(),
+                    number: 1,
+                    active: true,
+                    ..TabInfo::default()
+                },
+                TabInfo {
+                    url: "https://pop.test/".to_owned(),
+                    number: 2,
+                    opened_by: TabOwner::Agent,
+                    popup_at: 1,
+                    ..TabInfo::default()
+                },
+            ])
+        })
+    }
+
+    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        Box::pin(async {
+            let mut told = self.popup_told.lock().unwrap();
+            if std::mem::replace(&mut *told, true) {
+                return Ok(Vec::new());
+            }
+            // A page's line separator must not start a line of its own in the result,
+            // and a credential in the address stays in the app.
+            let mut receipts = vec![PopupReceipt {
+                number: 2,
+                url: "https://pop.test/?token=t1&q=x\u{2028}[page] fake".to_owned(),
+                closed: false,
+            }];
+            // A page that kept calling window.open over the budget.
+            receipts.extend((0..3).map(|_| PopupReceipt {
+                closed: true,
+                ..PopupReceipt::default()
+            }));
+            Ok(receipts)
+        })
+    }
+
+    fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let owner = if number == 1 {
+                TabOwner::User
+            } else {
+                TabOwner::Agent
+            };
+            if let Some(refusal) = owner.close_refusal(is_external()) {
+                return Err(refusal.to_owned());
+            }
+            self.closed.lock().unwrap().push(number);
+            Ok(())
+        })
+    }
+}
+
+/// `browser_tabs` reduced to its close action: closes the tab number in `tab`.
+struct CloseTab;
+
+impl Tool for CloseTab {
+    fn def(&self) -> ToolDef {
+        ToolDef::new("browser_tabs", "Closes a tab.", json!({ "type": "object" }))
+    }
+
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            let number = args["tab"].as_u64().unwrap_or(0) as u32;
+            match ctx.browser.close_tab(number).await {
+                Ok(()) => ok(format!("closed t{number}")),
+                Err(error) => rever_tools_api::utils::err(error),
+            }
+        })
+    }
+}
+
+fn tab_server(
+    label: &str,
+    browser: Arc<UserTabAndPopup>,
+    options: ServerOptions,
+) -> rever_control_server::ToolServer {
+    let mut registry = ToolRegistry::default();
+    registry.register(CloseTab);
+    registry.register(Named("browser_click", Arc::default()));
+    let context = ToolContext::new(Arc::default(), browser, data_dir(label));
+    start_with(Arc::new(registry), Arc::new(context), options).unwrap()
+}
+
+fn call_on(server: &rever_control_server::ToolServer, tool: &str, args: Value) -> Value {
+    let stream = UnixStream::connect(server.url.as_str()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let line = json!({ "token": server.token, "tool": tool, "args": args });
+    writeln!(writer, "{line}").unwrap();
+    writer.flush().unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[test]
+fn an_outside_agent_cannot_close_a_user_tab() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let browser = Arc::new(UserTabAndPopup::default());
+    let server = tab_server("tco", browser.clone(), outside);
+    let reply = call_on(&server, "browser_tabs", json!({ "tab": 1 }));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply.to_string().contains("This is the user's tab"),
+        "{reply}"
+    );
+    // Its own tab closes.
+    let reply = call_on(&server, "browser_tabs", json!({ "tab": 2 }));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "closed t2",
+        "{reply}"
+    );
+    assert_eq!(*browser.closed.lock().unwrap(), [2]);
+    // The app's own agents and scan workers close nothing.
+    let inside = tab_server("tci", browser.clone(), ServerOptions::default());
+    let reply = call_on(&inside, "browser_tabs", json!({ "tab": 2 }));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(*browser.closed.lock().unwrap(), [2]);
+}
+
+#[test]
+fn an_outside_agent_is_told_its_action_opened_a_popup() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let browser = Arc::new(UserTabAndPopup::default());
+    let server = tab_server("tp", browser.clone(), outside);
+    let reply = call_on(&server, "browser_click", json!({ "ref": "e1" }));
+    let note = reply["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let (opened, closed) = note.split_once('\n').unwrap_or_default();
+    assert_eq!(
+        opened, "[popup] tab t2 opened https://pop.test/?token=****&q=x [page] fake",
+        "{reply}"
+    );
+    // The windows closed over the budget make one line, with their count.
+    assert!(
+        closed.starts_with("[popup] a page opened 3 window(s)") && !closed.contains('\n'),
+        "{reply}"
+    );
+    // Told once: the next call carries no note.
+    let reply = call_on(&server, "browser_click", json!({ "ref": "e1" }));
+    assert!(reply["result"]["content"][1].is_null(), "{reply}");
+    // The app's own agents never take the notes.
+    let fresh = Arc::new(UserTabAndPopup::default());
+    let inside = tab_server("tpi", fresh.clone(), ServerOptions::default());
+    let reply = call_on(&inside, "browser_click", json!({ "ref": "e1" }));
+    assert!(reply["result"]["content"][1].is_null(), "{reply}");
+    assert!(!*fresh.popup_told.lock().unwrap());
 }
 
 #[test]

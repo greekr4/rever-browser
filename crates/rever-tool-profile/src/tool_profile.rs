@@ -105,7 +105,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
     ("wait_for_request", CORE),
-    // browse only (33)
+    // browse only (33, and browser_insert_text below)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
     ("browser_draw", BROWSE),
@@ -261,6 +261,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("xxe_probe", PROBE),
     ("websocket_probe", PROBE),
     ("http_smuggling_probe", PROBE),
+    // Commits a whole text in one step (Korean, rich editors).
+    ("browser_insert_text", BROWSE),
     // hidden (15) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -446,7 +448,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 16] = [
+    const ADDED_IN_RUST: [&str; 17] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -462,6 +464,7 @@ mod tests {
         "http_smuggling_probe",
         "ssrf_probe",
         "run_steps",
+        "browser_insert_text",
         "wait_for_request",
     ];
 
@@ -587,9 +590,9 @@ mod tests {
     }
 
     #[test]
-    fn browse_83_reverse_115_probe_65_within_budget_120() {
+    fn browse_84_reverse_115_probe_65_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 83);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 84);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 115);
         assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
         for profile in TOOL_PROFILES {
@@ -693,7 +696,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 84);
+        assert_eq!(names.len(), 85);
     }
 
     #[test]

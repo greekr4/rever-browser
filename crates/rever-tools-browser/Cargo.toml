@@ -23,7 +23,8 @@ base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 # time: the pauses of human-shaped input and the polling waits.
 # rt: overlay calls are spawned so they never hold up an input event.
-tokio = { version = "1", features = ["rt", "time"] }
+# sync: one gesture at a time in a tab.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 # WHATWG URL parsing, standing in for JavaScript's `new URL()`.
 url = "2"
 

@@ -6,4 +6,9 @@
 
 pub mod frames;
 pub mod layout;
+mod selector;
+
+pub use selector::STATIC_ATTRIBUTES as NEVER_MIRRORED_ATTRIBUTES;
+pub use selector::check as check_selector;
+pub use selector::within_time as within_selector_time;
 pub mod snapshot;
