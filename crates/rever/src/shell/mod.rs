@@ -482,6 +482,8 @@ impl Render for Browser {
             // The first run: the import offer under the agent guide it waits for.
             .child(self.browser_import.clone())
             .child(self.onboarding.clone())
+            // An agent's cookie import and other notices, in the bottom right corner.
+            .child(self.page_toast.clone())
             // The command palette and the two on-demand tools it opens, over all.
             .children(self.palette_overlay(&theme, cx))
             .children(self.decoder_overlay(&theme, cx))

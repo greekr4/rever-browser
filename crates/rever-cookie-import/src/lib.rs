@@ -241,6 +241,9 @@ pub struct ImportSummary {
     /// Rows that had already expired; they are left out.
     pub expired: u64,
     pub total: u64,
+    /// The `host_key` of every row left out (undecryptable or expired), one
+    /// entry per row, so a caller can count them per site.
+    pub left_out: Vec<String>,
 }
 
 /// Derive the AES-128 key from the keychain "<Browser> Safe Storage" password:
@@ -619,11 +622,13 @@ pub fn import(
         };
         let Ok(value) = value else {
             summary.undecryptable += 1;
+            summary.left_out.push(row.host);
             continue;
         };
         let expires = chrome_time_to_unix(row.expires_utc);
         if expires.is_some_and(|at| at <= now) {
             summary.expired += 1;
+            summary.left_out.push(row.host);
             continue;
         }
         summary.cookies.push(ImportedCookie {
@@ -974,6 +979,7 @@ mod tests {
         );
         let summary = import(&home.0, Browser::Chrome, None, None, &FixedKey::ok()).unwrap();
         assert_eq!(summary.expired, 1);
+        assert_eq!(summary.left_out, [".a.test"]);
         assert_eq!(summary.cookies.len(), 1);
         assert_eq!(summary.cookies[0].name, "kept");
     }
@@ -1014,6 +1020,7 @@ mod tests {
         let keys = FixedKey::answering(Ok(b"not the password".to_vec()));
         let summary = import(&home.0, Browser::Chrome, None, None, &keys).unwrap();
         assert_eq!((summary.total, summary.undecryptable), (2, 2));
+        assert_eq!(summary.left_out, [".a.test", ".b.test"]);
         assert!(summary.cookies.is_empty());
     }
 

@@ -106,20 +106,7 @@ pub(crate) fn read_browser(
         &rever_cookie_import::Keychain,
     )
     .map_err(|error| format!("{}\n{error}", error.code()))?;
-    let cookies = summary
-        .cookies
-        .into_iter()
-        .map(|c| Cookie {
-            name: c.name,
-            value: c.value,
-            domain: c.host,
-            path: c.path,
-            expires: c.expires,
-            http_only: c.http_only,
-            secure: c.secure,
-            same_site: c.same_site.map(str::to_owned),
-        })
-        .collect();
+    let cookies = summary.cookies.into_iter().map(engine_cookie).collect();
     let result = BrowserImportResult {
         ok: true,
         imported: 0,
@@ -131,11 +118,25 @@ pub(crate) fn read_browser(
     Ok((cookies, result))
 }
 
+/// A decrypted browser cookie in the engine's shape.
+pub(crate) fn engine_cookie(c: rever_cookie_import::ImportedCookie) -> Cookie {
+    Cookie {
+        name: c.name,
+        value: c.value,
+        domain: c.host,
+        path: c.path,
+        expires: c.expires,
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: c.same_site.map(str::to_owned),
+    }
+}
+
 /// The cookie as `set_cookie` takes it for an import, and the URL it is set from.
 /// A browser's `host_key` without a leading dot is a host-only cookie: it must
 /// reach the engine without a Domain attribute, or the engine widens it to every
 /// subdomain and drops `__Host-` cookies outright.
-fn import_target(cookie: &Cookie) -> (String, Cookie) {
+pub(crate) fn import_target(cookie: &Cookie) -> (String, Cookie) {
     let url = cookie_url(&cookie.domain, &cookie.path);
     let mut cookie = cookie.clone();
     if !cookie.domain.starts_with('.') {
