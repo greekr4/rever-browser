@@ -167,6 +167,40 @@ mod tests {
         }
     }
 
+    /// `tab` takes the stable id `t2` and an index, like the other gesture tools.
+    #[tokio::test(start_paused = true)]
+    async fn both_tools_take_a_tab_id_or_an_index() {
+        use std::sync::Arc;
+
+        use rever_tools_api::tool::{TabInfo, Tool};
+        let second = Arc::new(FakeBrowser::new().with_actions((0..4).map(|_| json!({ "ok": "" }))));
+        let browser = FakeBrowser {
+            tab_pages: vec![Arc::new(FakeBrowser::new()), second.clone()],
+            ..FakeBrowser::new()
+        };
+        *browser.tabs.lock().unwrap() = vec![
+            TabInfo {
+                number: 1,
+                active: true,
+                ..TabInfo::default()
+            },
+            TabInfo {
+                number: 2,
+                ..TabInfo::default()
+            },
+        ];
+        let (first, ctx) = context(browser);
+        let tools: [&dyn Tool; 2] = [&BrowserInsertText, &BrowserPaste];
+        for tool in tools {
+            for tab in [json!("t2"), json!(1)] {
+                let args = json!({ "selector": "#box", "text": "x", "tab": tab });
+                call(tool, &ctx, args).await.unwrap();
+            }
+        }
+        assert_eq!(acts(&second).len(), 4);
+        assert!(acts(&first).is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn outside_selectors_keep_the_selector_rules() {
         let (browser, ctx) = ready([]).await;
