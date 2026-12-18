@@ -743,8 +743,15 @@ function (command, arg) {
   // It must name exactly one element that is shown. Otherwise the error lists up to
   // five candidates by ref, role and name, never by a field's value.
   // shortcut: frames are not searched; a target inside a frame needs its ref from a snapshot.
+  // The page can rewrite every built-in this code calls, so the Rust side cuts the
+  // error text again; the limits here keep an honest page fast.
 
+  // Keep in step with MAX_SELECTOR_CHARS in snapshot.rs.
+  const MAX_SELECTOR = 500
+  // Elements one search may visit before it gives up.
+  const MAX_VISITED = 20000
   const MAX_CANDIDATES = 5
+  const TOO_BIG = { tooBig: true }
   // Roles a click or keys are meant for. text= lands on the nearest of these above
   // the text, so the text inside a button's span names the button.
   const ACTIONABLE_ROLES = new Set([
@@ -757,6 +764,11 @@ function (command, arg) {
 
   // Any whitespace, a no-break space included: a typed space matches a page's &nbsp;.
   const normalize = (s) => String(s).replace(/\s+/g, ' ').trim()
+  // The start of a text, cut between characters rather than inside a surrogate pair.
+  const cut = (s, max) => {
+    const chars = Array.from(s)
+    return chars.length > max ? chars.slice(0, max).join('') + '…' : s
+  }
   const unquote = (s) => {
     const q = s[0]
     if (s.length < 2 || (q !== '"' && q !== "'") || s[s.length - 1] !== q) return null
@@ -774,10 +786,19 @@ function (command, arg) {
   }
 
   const parentOf = (el) => el.parentElement || (el.parentNode && el.parentNode.host) || null
+  // Shown: a box that is not empty, not hidden and not fully transparent. It can
+  // still be scrolled out of view or covered; `point` checks for a cover.
   const shownEl = (el) => {
     if (!el.getClientRects || el.getClientRects().length === 0) return false
+    const r = el.getBoundingClientRect()
+    if (!(r.width > 0 && r.height > 0)) return false
     const cs = styleOf(el)
-    return !!cs && cs.visibility === 'visible'
+    if (!cs || cs.visibility !== 'visible') return false
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) {
+      const ps = styleOf(p)
+      if (ps && parseFloat(ps.opacity) === 0) return false
+    }
+    return true
   }
   const actionableOf = (el) => {
     for (let p = el, i = 0; p && i < 32; p = parentOf(p), i++) {
@@ -788,7 +809,9 @@ function (command, arg) {
 
   // Every rendered element, open shadow roots and slotted children included.
   const eachRendered = (fn) => {
+    let visited = 0
     const walk = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
       const tag = el.tagName.toUpperCase()
       if (SKIP_TAGS.has(tag)) return
       const cs = styleOf(el)
@@ -805,7 +828,9 @@ function (command, arg) {
   // count, so text= cannot tell what is typed in a field.
   const byText = (test) => {
     const found = []
+    let visited = 0
     const walk = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
       const tag = el.tagName.toUpperCase()
       if (SKIP_TAGS.has(tag) || tag === 'SELECT' || tag === 'TEXTAREA') return ''
       const cs = styleOf(el)
@@ -857,39 +882,64 @@ function (command, arg) {
     // 7: ORDERED_NODE_SNAPSHOT_TYPE.
     const result = document.evaluate(expr, document, null, 7, null)
     const found = []
-    for (let i = 0; i < result.snapshotLength; i++) {
+    for (let i = 0; i < result.snapshotLength && i < MAX_VISITED; i++) {
       const node = result.snapshotItem(i)
       if (node && node.nodeType === 1) found.push(node)
     }
     return found
   }
 
-  // One line per candidate: its ref when the last snapshot gave it one, its role and name.
-  const describeCandidates = (els) => {
+  // A candidate as one line: its ref when the last snapshot gave it one, its role and
+  // name. A ref key is page-owned state, so only the shape a snapshot gives is printed.
+  const candidateLine = (el, refOf) => {
+    const tag = el.tagName.toUpperCase()
+    const role = roleOf(el, tag)
+    const name = cut(normalize(nameOf(el, tag, role)), 40)
+    const ref = refOf.get(el)
+    const shown = typeof ref === 'string' && /^r\d{1,9}$/.test(ref) ? ref : 'no ref'
+    return shown + ' ' + role + (name ? ' ' + JSON.stringify(name) : '')
+  }
+  const refsByElement = () => {
     const refOf = new Map()
     for (const [ref, node] of state.refs) refOf.set(node, ref)
-    const lines = els.slice(0, MAX_CANDIDATES).map((el) => {
-      const tag = el.tagName.toUpperCase()
-      const role = roleOf(el, tag)
-      let name = normalize(nameOf(el, tag, role))
-      if (name.length > 40) name = name.slice(0, 40) + '…'
-      return (refOf.has(el) ? refOf.get(el) : 'no ref') + ' ' + role + (name ? ' ' + JSON.stringify(name) : '')
-    })
+    return refOf
+  }
+  const describeCandidates = (els) => {
+    const refOf = refsByElement()
+    const lines = els.slice(0, MAX_CANDIDATES).map((el) => candidateLine(el, refOf))
     if (els.length > MAX_CANDIDATES) lines.push('and ' + (els.length - MAX_CANDIDATES) + ' more')
     return lines.join('\n')
   }
 
+  // What is on top at the centre of `r` when that is not `el`, something inside it,
+  // something it sits in, or its own label. null when the engine cannot tell.
+  const coverOf = (el, r) => {
+    const root = el.getRootNode ? el.getRootNode() : el.ownerDocument
+    const probe = root && typeof root.elementFromPoint === 'function' ? root : el.ownerDocument
+    if (!probe || typeof probe.elementFromPoint !== 'function') return null
+    const top = probe.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    if (!top || top === el || (el.contains && el.contains(top))) return null
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) if (p === top) return null
+    for (let p = top, i = 0; p && i < 64; p = parentOf(p), i++) {
+      if (p.tagName && p.tagName.toUpperCase() === 'LABEL' && p.control === el) return null
+    }
+    return top
+  }
+
   // The one element a selector names, or an error that says why there is not exactly one.
   function resolveSelector(selector) {
+    if (selector.length > MAX_SELECTOR) {
+      return { error: 'the selector is too long (' + selector.length + ' characters, at most ' + MAX_SELECTOR + ')' }
+    }
+    // Errors repeat only the start of the selector.
+    const said = cut(selector, 80)
     const s = selector.trim()
     const ref = /^@?(r\d+)$/.exec(s)
     if (ref) {
-      // picked: the element the last selector named, for a caller that needs it again.
       const el = state.refs.get(ref[1])
       if (!el || !el.isConnected) {
-        return { error: 'ref "' + ref[1] + '" is not on the page. Call browser_snapshot again. A ref inside a frame works only with the ref tools.' }
+        return { error: 'ref "' + cut(ref[1], 12) + '" is not on the page. Call browser_snapshot again. A ref inside a frame works only with the ref tools.' }
       }
-      state.picked = el
       return { el: el }
     }
     const prefix = /^(text|role|xpath|css)=/.exec(s)
@@ -904,35 +954,38 @@ function (command, arg) {
         matches = byText(textTest(body))
         if (unquote(body.trim()) !== null) near = () => byText(textTest(unquote(body.trim())))
       } else if (kind === 'role') {
-        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=\s*([\s\S]*?)\s*\])?$/.exec(body)
-        if (!m) return { error: 'role selector not understood: ' + selector + '. Write role=button or role=button[name="Save"]' }
-        matches = byRole(m[1], m[2] === undefined ? null : textTest(m[2]))
-        if (m[2] !== undefined) near = () => byRole(m[1], null)
+        // Linear: no two adjacent parts can take the same characters.
+        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=([^\]]*)\])?\s*$/.exec(body)
+        if (!m) return { error: 'role selector not understood: ' + said + '. Write role=button or role=button[name="Save"]' }
+        const name = m[2] === undefined ? undefined : m[2].trim()
+        matches = byRole(m[1], name === undefined ? null : textTest(name))
+        if (name !== undefined) near = () => byRole(m[1], null)
       } else if (kind === 'xpath') {
         matches = byXpath(body)
       } else {
         matches = byCss(body)
       }
     } catch (e) {
+      if (e === TOO_BIG) return { error: 'the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot.' }
       const why = e && e.message && /not available/.test(e.message) ? e.message : 'the selector is not valid ' + kind
-      return { error: why + ': ' + selector }
+      return { error: why + ': ' + said }
     }
     const unique = Array.from(new Set(matches))
     const shown = unique.filter(shownEl)
-    if (shown.length === 1) {
-      state.picked = shown[0]
-      return { el: shown[0] }
-    }
+    if (shown.length === 1) return { el: shown[0] }
     if (shown.length > 1) {
       return {
-        error: shown.length + ' elements match selector: ' + selector + '. It must match exactly one. Pick a ref below or narrow the selector.\n' +
+        error: shown.length + ' elements match selector: ' + said + '. It must match exactly one. Pick a ref below or narrow the selector.\n' +
           describeCandidates(shown)
       }
     }
     const hidden = unique.length ? ' (' + unique.length + ' hidden)' : ''
-    const others = Array.from(new Set(near())).filter(shownEl)
+    let others = []
+    try {
+      others = Array.from(new Set(near())).filter(shownEl)
+    } catch (e) { /* too big for a second pass: no close matches */ }
     return {
-      error: 'no element matches selector: ' + selector + hidden +
+      error: 'no element matches selector: ' + said + hidden +
         (others.length ? '\nClose matches:\n' + describeCandidates(others) : '')
     }
   }
@@ -960,6 +1013,12 @@ function (command, arg) {
     // The kind of secret field that has keyboard focus, or 'frame' when focus is in
     // a frame of another origin, which the caller checks from inside that frame.
     if (a.action === 'focusSecret') {
+      // With a selector: focus that element first, in this same call.
+      if (a.selector != null) {
+        const found = resolveSelector(String(a.selector))
+        if (found.error) return { error: found.error }
+        if (found.el.focus) found.el.focus()
+      }
       const leaf = focusLeaf()
       if (!leaf) return { ok: '' }
       const tag = leaf.tagName.toUpperCase()
@@ -984,6 +1043,18 @@ function (command, arg) {
         const scrolled = a.value !== false && scrollIntoViewIfNeeded(el)
         const r = el.getBoundingClientRect()
         const off = frameOffset(el)
+        if (a.selector != null) {
+          // A selector names an element, not a place: a click at a covered centre
+          // would land on the cover.
+          const cover = coverOf(el, r)
+          if (cover) {
+            const line = candidateLine(cover, refsByElement())
+            const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
+            return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
+          }
+          // picked: what the overlay flash reads back once. The caller clears it.
+          state.picked = el
+        }
         return {
           ok: {
             scrolled,

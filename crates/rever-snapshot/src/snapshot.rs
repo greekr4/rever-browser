@@ -33,6 +33,7 @@ use crate::layout::{
     CaptureResult, ClickScanPayload, MAX_SCANNED_ELEMENTS, MAX_SHADOW_DEPTH, NodeLayout,
     PageLayout, Viewport, capture_page_layout, scan_clickable,
 };
+use crate::selector;
 
 /// The page-side half: a function expression called as `(script)(command, argument)`.
 const PAGE_SCRIPT: &str = include_str!("page_script.js");
@@ -1117,6 +1118,17 @@ struct ActionReply {
     options: Vec<String>,
 }
 
+/// The most of a page's error text that reaches the caller. The page script keeps
+/// its own errors short, but a page can rewrite the built-ins it uses.
+const MAX_ERROR_CHARS: usize = 2_000;
+
+fn cut_error(error: String) -> String {
+    match error.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((at, _)) => format!("{}… (cut)", &error[..at]),
+        None => error,
+    }
+}
+
 /// Run one action of the page script on the element `target` names.
 async fn run_action(
     browser: &dyn Browser,
@@ -1134,8 +1146,11 @@ async fn run_action(
     match reply.error {
         // On no match the available options come back in the error, so the
         // caller can retry without another snapshot.
-        Some(error) if reply.options.is_empty() => Err(error),
-        Some(error) => Err(format!("{error} — options: {}", reply.options.join(" | "))),
+        Some(error) if reply.options.is_empty() => Err(cut_error(error)),
+        Some(error) => Err(cut_error(format!(
+            "{error} — options: {}",
+            reply.options.join(" | ")
+        ))),
         None => Ok(reply.ok.unwrap_or(Value::Null)),
     }
 }
@@ -1185,6 +1200,7 @@ pub async fn selector_secret(
     browser: &dyn Browser,
     selector: &str,
 ) -> Result<Option<SecretField>, String> {
+    selector::check(selector)?;
     let target = json!({ "selector": selector });
     SecretField::from_reply(&run_action(browser, &[], target, "secret", Value::Null).await?)
 }
@@ -1193,18 +1209,42 @@ pub async fn selector_secret(
 /// open shadow roots and into frames, those of another origin included.
 pub async fn focus_secret(browser: &dyn Browser) -> Result<Option<SecretField>, String> {
     let check = script_call("act", &json!({ "action": "focusSecret" }));
+    secret_of_focus(browser, &check).await
+}
+
+/// Focus the one element a selector names, then say which secret field has the
+/// focus, as [`focus_secret`] does. One call into the page for both, so nothing
+/// the page does in between can move the focus unseen.
+pub async fn focus_selector_secret(
+    browser: &dyn Browser,
+    selector: &str,
+) -> Result<Option<SecretField>, String> {
+    selector::check(selector)?;
+    let first = script_call(
+        "act",
+        &json!({ "selector": selector, "action": "focusSecret" }),
+    );
+    secret_of_focus(browser, &first).await
+}
+
+/// `first` asks the top document; frames of another origin are then asked in turn.
+async fn secret_of_focus(
+    browser: &dyn Browser,
+    first: &str,
+) -> Result<Option<SecretField>, String> {
+    let check = script_call("act", &json!({ "action": "focusSecret" }));
     // In each document, the frame of another origin that holds the focus.
     let leaf = format!("({PAGE_SCRIPT})(\"focusLeaf\")");
     let mut frames: Vec<String> = Vec::new();
     while frames.len() <= frames::MAX_DEPTH {
         let reply = if frames.is_empty() {
-            browser.evaluate(&check).await?
+            browser.evaluate(first).await?
         } else {
             browser.evaluate_in_frame(&frames, &check).await?
         };
         let reply: ActionReply = script_result(reply)?;
         if let Some(error) = reply.error {
-            return Err(error);
+            return Err(cut_error(error));
         }
         let kind = reply.ok.unwrap_or(Value::Null);
         if kind != "frame" {
@@ -1227,8 +1267,18 @@ pub async fn focus_secret(browser: &dyn Browser) -> Result<Option<SecretField>, 
 /// candidates by ref, role and name, comes back as is. The selector reaches the
 /// page as a JSON literal inside the call's argument, never as script text.
 pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result<RefPoint, String> {
+    selector::check(selector)?;
     let target = json!({ "selector": selector });
     script_result(run_action(browser, &[], target, "point", Value::Null).await?)
+}
+
+/// Give the one element a selector names keyboard focus, resolving the selector
+/// again rather than trusting what the page kept from an earlier call.
+pub async fn focus_selector(browser: &dyn Browser, selector: &str) -> Result<(), String> {
+    selector::check(selector)?;
+    let target = json!({ "selector": selector });
+    run_action(browser, &[], target, "focus", Value::Null).await?;
+    Ok(())
 }
 
 // Refs are namespaced per tab: a "r3" from tab A must never resolve against
@@ -2951,6 +3001,57 @@ mod tests {
     }
 
     #[test]
+    fn selector_limits_hold_before_the_page_is_asked() {
+        let browser = FakeBrowser::default();
+        let long = "a".repeat(501);
+        assert_eq!(
+            block_on(point_for_selector(&browser, &long)).unwrap_err(),
+            "the selector is too long (501 characters, at most 500)"
+        );
+        let oracle = "input[type=password][value^=\"h\"]";
+        let outside = rever_tools_api::caller::as_external(async {
+            (
+                block_on(point_for_selector(&browser, oracle)),
+                block_on(selector_secret(&browser, oracle)),
+                block_on(focus_selector(&browser, oracle)),
+                block_on(focus_selector_secret(&browser, oracle)),
+            )
+        });
+        let (point, secret, focus, focus_secret) = block_on(outside);
+        for refused in [
+            point.map(|_| ()),
+            secret.map(|_| ()),
+            focus,
+            focus_secret.map(|_| ()),
+        ] {
+            assert!(
+                refused
+                    .unwrap_err()
+                    .starts_with("Refused: a css or xpath selector")
+            );
+        }
+        assert!(browser.calls().is_empty());
+    }
+
+    #[test]
+    fn a_page_error_is_cut_before_it_reaches_the_caller() {
+        let browser = FakeBrowser::default().with_actions([json!({ "error": "x".repeat(5_000) })]);
+        let error = block_on(point_for_selector(&browser, "#a")).unwrap_err();
+        assert_eq!(error.chars().count(), 2_000 + "… (cut)".chars().count());
+        assert!(error.ends_with("… (cut)"));
+    }
+
+    #[test]
+    fn focus_by_selector_resolves_it_again_in_the_page() {
+        let browser = FakeBrowser::default().with_actions([json!({ "ok": true })]);
+        block_on(focus_selector(&browser, "text=Save")).unwrap();
+        assert_eq!(
+            browser.calls(),
+            ["(\"act\", {\"selector\":\"text=Save\",\"action\":\"focus\",\"value\":null})"]
+        );
+    }
+
+    #[test]
     fn selector_reaches_the_page_as_a_json_literal() {
         let hostile = "text=\"); alert(1); (\" </script>\u{2028}";
         let browser = FakeBrowser::default().with_actions([json!({ "error": "none" })]);
@@ -3673,5 +3774,65 @@ mod tests {
             assert_eq!(picked, &json!(true), "{form}");
         }
         assert_eq!(run["grammarPickedKept"], json!(true));
+
+        let guard = &run["guard"];
+        let said =
+            |key: &str| -> Value { serde_json::from_str(guard[key].as_str().unwrap()).unwrap() };
+        let fails = |key: &str| -> String { said(key)["error"].as_str().unwrap().to_owned() };
+        // An unclosed role filter is linear now, and an over-long selector stops at once.
+        assert!(guard["unclosedMs"].as_u64().unwrap() < 200);
+        assert!(fails("unclosed").starts_with("role selector not understood"));
+        assert_eq!(
+            fails("overLong"),
+            "the selector is too long (5017 characters, at most 500)"
+        );
+        // Errors repeat only the start of a selector.
+        assert!(fails("echo").chars().count() < 120);
+        // A ref key the page planted is not printed.
+        let hostile = fails("hostileRef");
+        assert!(
+            !hostile.contains("SYSTEM") && hostile.contains("\nno ref link \"Save for later\"")
+        );
+        // A button under a banner is refused; under its own label it is fine.
+        assert_eq!(
+            fails("covered"),
+            "the element is covered by dialog \"Cookies\" at its centre. \
+             Close that first or pick another element."
+        );
+        assert_eq!(run["coveredLeftPicked"], json!(true));
+        assert_eq!(said("focusSecretBySelector"), json!({ "ok": "password" }));
+        assert_eq!(run["focusedBySelector"], json!(true));
+        assert_eq!(said("focusSecretOrdinary"), json!({ "ok": "" }));
+        assert!(said("coverIsLabel")["ok"].is_object());
+        // Transparent and empty boxes do not count as shown.
+        assert_eq!(said("decoy")["ok"]["top"], json!(560));
+        assert_eq!(
+            fails("zero"),
+            "no element matches selector: text=Zero (1 hidden)"
+        );
+        // Closed shadow roots and frames are out of reach.
+        assert_eq!(
+            fails("closedCss"),
+            "no element matches selector: css=.inside-closed"
+        );
+        assert_eq!(
+            fails("closedText"),
+            "no element matches selector: text=Private"
+        );
+        assert_eq!(
+            fails("frameText"),
+            "no element matches selector: text=In frame"
+        );
+        assert_eq!(fails("frameCss"), "no element matches selector: #inframe");
+        // A name is cut between characters, never inside an emoji.
+        let surrogate = fails("surrogate");
+        assert!(surrogate.contains(&format!("\"{}\u{1F600}…\"", "A".repeat(39))));
+        // Past 20,000 elements a search stops.
+        for key in ["hugeText", "hugeRole"] {
+            assert_eq!(
+                fails(key),
+                "the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot."
+            );
+        }
     }
 }

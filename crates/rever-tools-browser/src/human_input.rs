@@ -293,7 +293,13 @@ impl HumanInput {
         text: &str,
         submit: bool,
     ) -> Result<(), String> {
-        for ch in text.chars() {
+        for (i, ch) in text.chars().enumerate() {
+            // The caller checked the field before the first key. The focus can move
+            // while typing (an Enter in the text, a page that jumps to the next
+            // field), so an outside agent's keys are checked again before each one.
+            if i > 0 {
+                crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
+            }
             let k = key_params_for(ch);
             // A printable character is text (which is also how non-Latin input
             // reaches the page); a line break is the Enter key.

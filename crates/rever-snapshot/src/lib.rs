@@ -6,4 +6,5 @@
 
 pub mod frames;
 pub mod layout;
+mod selector;
 pub mod snapshot;

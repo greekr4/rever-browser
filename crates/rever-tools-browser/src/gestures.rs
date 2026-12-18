@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use rever_core::traffic::ListFilter;
 use rever_snapshot::snapshot::{
-    RefAction, RefEntry, RefPoint, Snapshotter, focus_secret, point_for_selector,
+    RefAction, RefEntry, RefPoint, SecretField, Snapshotter, focus_secret, focus_selector,
+    focus_selector_secret, point_for_selector,
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, ToolContext};
@@ -57,13 +58,27 @@ fn ref_element(r: &str) -> String {
     )
 }
 
-/// The element the last selector named, as a page expression. `point_for_selector`
-/// resolves the selector in the page script, which keeps the element it found in
-/// `picked`; querying the selector again here would throw on `text=`, `role=` and
-/// the other forms that are not CSS.
-/// shortcut: two selector tools on one tab at once can swap `picked` between them;
-/// pass the selector to a focus action of the page script if that ever happens.
-const SELECTOR_ELEMENT: &str = "(window.__reverSnapshot && window.__reverSnapshot.picked)";
+/// The element the last selector named, for the overlay flash only. The page
+/// script keeps it in `picked` when `point_for_selector` resolves the selector;
+/// this reads it once and lets it go. Querying the selector again here would throw
+/// on `text=`, `role=` and the other forms that are not CSS.
+/// shortcut: two selector tools on one tab at once can swap `picked`, so a flash
+/// can mark the other call's element. It is cosmetic; keys never go by `picked`.
+const SELECTOR_ELEMENT: &str = "(() => { const s = window.__reverSnapshot; const el = s && s.picked; if (s) s.picked = null; return el })()";
+
+/// How long a selector may take in the page. The script thread of a page that is
+/// stuck in a costly selector stays stuck, but the tool call comes back.
+const SELECTOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn within_selector_time<T>(
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(SELECTOR_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
+        })
+}
 
 fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
     entry_of(&snapshotter(ctx), r)
@@ -281,13 +296,13 @@ pub(crate) async fn type_ref(
 }
 
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
+    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
 }
 
 pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
+    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
     click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
 }
@@ -300,7 +315,11 @@ pub(crate) async fn refuse_secret_focus(browser: &dyn Browser) -> Result<(), Str
     if !is_external() {
         return Ok(());
     }
-    match focus_secret(browser).await {
+    secret_verdict(focus_secret(browser).await)
+}
+
+fn secret_verdict(found: Result<Option<SecretField>, String>) -> Result<(), String> {
+    match found {
         Ok(None) => Ok(()),
         Ok(Some(field)) => Err(field.refusal().to_owned()),
         Err(error) => Err(format!(
@@ -315,17 +334,22 @@ pub(crate) async fn type_selector(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
-    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
+    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
     let human = human(ctx);
     human
         .press_release(&ctx.browser, point.x, point.y, Mouse::default())
         .await?;
-    let focus =
-        format!("(() => {{ const el = {SELECTOR_ELEMENT}; if (el && el.focus) el.focus() }})()");
-    ctx.browser.evaluate(&focus).await?;
-    refuse_secret_focus(ctx.browser.as_ref()).await?;
+    // Found again by the page script, not by `picked`, which the page or another
+    // call could have changed since the point was measured. An outside agent's
+    // focus and secret check go in one call.
+    let browser = ctx.browser.as_ref();
+    if is_external() {
+        secret_verdict(within_selector_time(focus_selector_secret(browser, selector)).await)?;
+    } else {
+        within_selector_time(focus_selector(browser, selector)).await?;
+    }
     human.type_text(&ctx.browser, text, submit).await
 }
 
@@ -617,7 +641,6 @@ mod tests {
 
     use rever_tools_api::tool::unsupported;
 
-    use rever_snapshot::snapshot::SecretField;
     use rever_tools_api::caller::as_external;
 
     use super::*;
@@ -830,10 +853,7 @@ mod tests {
     async fn selector_typing_focuses_element_then_types() {
         let (browser, ctx) = context(FakeBrowser::new());
         type_selector(&ctx, "#q", "a", false).await.unwrap();
-        assert_eq!(
-            browser.calls()[1],
-            "evaluate:(() => { const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && el.focus) el.focus() })()"
-        );
+        assert_eq!(browser.calls()[1], focus_call("#q"));
         assert_eq!(
             presses(&browser.inputs()).last(),
             Some(&Input::Text {
@@ -861,7 +881,12 @@ mod tests {
         )
     }
 
-    const FOCUS_PICKED: &str = "evaluate:(() => { const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && el.focus) el.focus() })()";
+    /// The focus step: the page script finds the selector again.
+    fn focus_call(selector: &str) -> String {
+        point_call(selector).replace("\"point\"", "\"focus\"")
+    }
+
+    const FOCUS_SECRET: &str = "script:(\"act\", {\"action\":\"focusSecret\"})";
 
     #[tokio::test(start_paused = true)]
     async fn every_selector_form_clicks_and_flashes_the_element_it_named() {
@@ -872,7 +897,7 @@ mod tests {
             assert_eq!(presses(&browser.inputs()).len(), 2, "{selector}");
             settle_overlay().await;
             let flash = format!(
-                "(() => {{ const el = (window.__reverSnapshot && window.__reverSnapshot.picked); if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, 'click') }})()",
+                "(() => {{ const el = {SELECTOR_ELEMENT}; if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, 'click') }})()",
                 js_str(&format!("AI click \"{selector}\""))
             );
             assert!(browser.overlay().contains(&flash), "{selector}");
@@ -893,12 +918,13 @@ mod tests {
             as_external(type_selector(&ctx, selector, "hi", false))
                 .await
                 .unwrap();
+            // Focused and checked in one call, then checked again before each later key.
             assert_eq!(
                 browser.calls(),
                 [
                     point_call(selector),
-                    FOCUS_PICKED.to_owned(),
-                    "script:(\"act\", {\"action\":\"focusSecret\"})".to_owned()
+                    point_call(selector).replace("\"point\",\"value\":null", "\"focusSecret\""),
+                    FOCUS_SECRET.to_owned()
                 ],
                 "{selector}"
             );
@@ -919,7 +945,7 @@ mod tests {
                 browser
                     .overlay()
                     .iter()
-                    .any(|call| call.contains(".picked)") && call.contains("'type'")),
+                    .any(|call| call.contains("s.picked = null") && call.contains("'type'")),
                 "{selector}"
             );
         }
@@ -954,6 +980,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An Enter in the text can move the focus to a password field (a sign-in form
+    /// that jumps to the next field). The keys after it are refused there.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_cannot_type_on_into_a_secret_field_after_enter() {
+        let ordinary = json!({ "ok": "" });
+        let browser = FakeBrowser::new().with_actions([
+            json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } }),
+            ordinary.clone(),
+            ordinary.clone(),
+            ordinary,
+            json!({ "ok": "password" }),
+        ]);
+        let (browser, ctx) = context(browser);
+        assert_eq!(
+            as_external(type_selector(&ctx, "text=Email", "me\nhunter2", false)).await,
+            Err(SecretField::Password.refusal().to_owned())
+        );
+        let typed: Vec<Input> = presses(&browser.inputs())[2..].to_vec();
+        assert_eq!(
+            typed,
+            [
+                Input::Text {
+                    text: "m".to_owned()
+                },
+                Input::Text {
+                    text: "e".to_owned()
+                },
+                Input::Key {
+                    key: "Enter".to_owned()
+                }
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_app_types_without_a_check_per_key() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        type_selector(&ctx, "#q", "abc", false).await.unwrap();
+        assert!(!browser.calls().iter().any(|call| call == FOCUS_SECRET));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_selector_the_page_never_answers_returns_after_ten_seconds() {
+        let stuck = std::future::pending::<Result<RefPoint, String>>();
+        assert_eq!(
+            within_selector_time(stuck).await,
+            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -96,7 +96,14 @@ Every `*_selector` tool takes one of these forms:
 
 A selector must match exactly one visible element. If it matches none or
 several, the error lists up to 5 candidates with their refs. Pick one of those
-refs instead of taking another snapshot.
+refs instead of taking another snapshot. A candidate shown as `no ref` has no
+ref yet: narrow the selector or take a snapshot.
+
+`text=` lands on the nearest button, link or field around the text. Visible
+means the element has a box that is not empty or transparent. It can still be
+scrolled out of view. A click is refused when something else covers the
+element's centre. Selectors do not look inside frames: use a ref from a
+snapshot there. A css or xpath selector may not test the `value` attribute.
 
 ## Reverse an API only when asked
 
