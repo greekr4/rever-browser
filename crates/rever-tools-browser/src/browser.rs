@@ -772,9 +772,10 @@ tool!(
     }
 );
 
-/// One `browser_tabs` row: index, selected mark, stable id, owner, URL and title. The
-/// page's own text comes last, on one line and cut short.
+/// One `browser_tabs` row: index, selected mark, stable id, owner as the caller sees
+/// it, URL and title. The page's own text comes last, on one line and cut short.
 fn tab_rows(tabs: &[TabInfo]) -> String {
+    let caller = rever_tools_api::caller::agent();
     let rows: Vec<String> = tabs
         .iter()
         .enumerate()
@@ -785,7 +786,7 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
             } else {
                 one_line(&t.title)
             };
-            let owner = t.opened_by.as_str();
+            let owner = t.owner_text(caller.as_ref());
             format!(
                 "{i}{mark} t{} {owner} {} {title}",
                 t.number,
@@ -799,8 +800,8 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
 /// The `selector` argument of the `*_selector` tools.
 const SELECTOR: &str = "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q";
 
-const TABS_LEGEND: &str =
-    "* = selected. Use the id (t3) as `tab`: it stays the same when other tabs close.";
+const TABS_LEGEND: &str = "* = selected. Use the id (t3) as `tab`: it stays the same when other tabs close. \
+     agent = your tab, other agent = another agent's tab (leave it alone), agent (gone) = its agent ended.";
 
 /// An outside caller opens only http, https and `about:blank`. The app checks the
 /// parsed address again, for every tool that loads one.
@@ -820,7 +821,7 @@ tool!(
     BrowserTabs,
     ToolDef::new(
         "browser_tabs",
-        "List the open browser tabs, switch to one, open a new background tab, close an agent tab, or finish. Each row shows the tab's index, a stable id like t3, and who opened it (agent or user). Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes an agent tab, and a result says so once. close takes an id (t3) and closes one agent tab; the user's tabs cannot be closed. finish closes the tabs of every outside agent except the ids in `keep`, and never a user tab: call it when your task is done, and list in `keep` the tabs another agent is still working in. Agents may have 6 tabs open at once; reuse or close one before opening more.",
+        "List the open browser tabs, switch to one, open a new background tab, close one of your tabs, or finish. Each row shows the tab's index, a stable id like t3, and who opened it: agent (you), other agent (another agent working in this browser at the same time; do not drive or close its tabs), agent (gone) (its agent ended; you may close it) or user. Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes your tab, and a result says so once. close takes an id (t3) and closes one of your tabs or a gone agent's; the user's tabs cannot be closed. finish closes your own tabs except the ids in `keep`, never another agent's or the user's: call it when your task is done. You may have 6 tabs open at once and all agents together 18; reuse or close one before opening more.",
         schema(
             json!({
                 "action": {
@@ -834,7 +835,7 @@ tool!(
                 "keep": {
                     "type": "array",
                     "items": { "type": "string", "pattern": "^t[0-9]+$" },
-                    "description": "For finish: ids of agent tabs to leave open, like [\"t3\"]",
+                    "description": "For finish: ids of your tabs to leave open, like [\"t3\"]",
                 },
             }),
             &["action"]
@@ -912,9 +913,10 @@ tool!(
     }
 );
 
-/// `browser_tabs finish`: close every agent tab but the kept ones, never a user's tab,
-/// and say what stayed open.
+/// `browser_tabs finish`: close the caller's own tabs but the kept ones, never another
+/// agent's or a user's tab, and say what stayed open.
 async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
+    let caller = rever_tools_api::caller::agent();
     let tabs = ctx.browser.tabs().await?;
     let mut keep = Vec::new();
     for item in args
@@ -931,7 +933,7 @@ async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     let mut closed = Vec::new();
     let mut failed = Vec::new();
     for tab in &tabs {
-        if tab.opened_by != TabOwner::Agent || keep.contains(&tab.number) {
+        if tab.owner_agent() != caller || caller.is_none() || keep.contains(&tab.number) {
             continue;
         }
         match ctx.browser.close_tab(tab.number).await {
@@ -941,10 +943,10 @@ async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     }
     let after = ctx.browser.tabs().await?;
     let mut text = if closed.is_empty() {
-        "No agent tabs to close.".to_owned()
+        "None of your tabs to close.".to_owned()
     } else {
         format!(
-            "Closed {} agent tab(s): {}.",
+            "Closed {} of your tab(s): {}.",
             closed.len(),
             closed.join(" ")
         )
@@ -956,8 +958,12 @@ async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         .iter()
         .filter(|tab| tab.opened_by == TabOwner::User)
         .count();
+    let others = after
+        .iter()
+        .filter(|tab| tab.owner_agent().is_some() && tab.owner_agent() != caller)
+        .count();
     text.push_str(&format!(
-        "\nStill open: {users} user tab(s), which agents never close, and the kept tabs below.\n{}",
+        "\nStill open: {users} user tab(s), which agents never close, {others} tab(s) of other agents, and the kept tabs below.\n{}",
         tab_rows(&after)
     ));
     Ok(text)
@@ -3591,7 +3597,7 @@ mod tests {
         assert_eq!(browser.calls(), ["close:t2", "close:t4"]);
         assert_eq!(
             text,
-            "Closed 2 agent tab(s): t2 t4.\nStill open: 1 user tab(s), which agents never close, and the kept tabs below.\n0   t1 user https://1.test/ (untitled)\n1   t3 agent https://3.test/ (untitled)"
+            "Closed 2 of your tab(s): t2 t4.\nStill open: 1 user tab(s), which agents never close, 0 tab(s) of other agents, and the kept tabs below.\n0   t1 user https://1.test/ (untitled)\n1   t3 agent https://3.test/ (untitled)"
         );
         // An unknown id or a bare index in keep closes nothing.
         for keep in [json!(["t9"]), json!(["3"])] {
@@ -3599,6 +3605,52 @@ mod tests {
             assert!(as_external(call(&BrowserTabs, &ctx, args)).await.is_err());
         }
         assert_eq!(browser.calls(), ["close:t2", "close:t4"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_closes_only_the_callers_own_tabs_when_two_agents_share_the_app() {
+        use rever_tools_api::caller::{AgentId, as_external, as_external_agent};
+        use rever_tools_api::tool::TabAgent;
+        let claude = AgentId::from_wire(Some("pid:1:1"));
+        let codex = AgentId::from_wire(Some("pid:2:2"));
+        let owned = |number, id: &AgentId, label: &str, gone| TabInfo {
+            agent: Some(TabAgent {
+                id: id.clone(),
+                label: label.to_owned(),
+                gone,
+            }),
+            ..tab(number, TabOwner::Agent)
+        };
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![
+            tab(1, TabOwner::User),
+            owned(2, &claude, "claude", false),
+            owned(3, &codex, "codex", false),
+            owned(4, &codex, "codex", true),
+        ];
+        let list = json!({ "action": "list" });
+        let rows = as_external_agent(claude.clone(), call(&BrowserTabs, &ctx, list))
+            .await
+            .unwrap();
+        assert!(rows.contains("t2 agent https://2.test/"), "{rows}");
+        assert!(
+            rows.contains("t3 other agent (codex) https://3.test/"),
+            "{rows}"
+        );
+        assert!(rows.contains("t4 agent (gone) https://4.test/"), "{rows}");
+        let finish = json!({ "action": "finish" });
+        let text = as_external_agent(claude, call(&BrowserTabs, &ctx, finish))
+            .await
+            .unwrap();
+        // Codex's tab and the gone agent's tab stay: finish is for the caller's own.
+        assert_eq!(browser.calls(), ["close:t2"]);
+        assert!(text.contains("2 tab(s) of other agents"), "{text}");
+        // An old revb is the shared legacy agent: it owns none of these.
+        let text = as_external(call(&BrowserTabs, &ctx, json!({ "action": "finish" })))
+            .await
+            .unwrap();
+        assert!(text.starts_with("None of your tabs to close."), "{text}");
+        assert_eq!(browser.calls(), ["close:t2"]);
     }
 
     #[tokio::test(start_paused = true)]

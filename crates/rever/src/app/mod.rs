@@ -1742,8 +1742,11 @@ pub(crate) struct Browser {
     pub preedit: crate::shell::preedit::Preedit,
     /// Addresses of closed tabs, newest last, for Cmd+Shift+T.
     closed_tabs: Vec<String>,
-    /// Popups of agents' actions closed at once over the tab budget, not reported yet.
-    agent_popups_closed: usize,
+    /// Popups of agents' actions closed at once over the tab budget, not reported yet:
+    /// the agent each was for.
+    agent_popups_closed: Vec<Option<tab_control::Slot>>,
+    /// The outside agents seen since start; agent tabs name theirs by its slot.
+    agents: tab_control::Agents,
     /// The open tabs as last written for the next start.
     saved_session: String,
     /// The spaces the tabs are grouped in; never empty.
@@ -3190,7 +3193,8 @@ impl Browser {
             composing: None,
             preedit: Default::default(),
             closed_tabs: Vec::new(),
-            agent_popups_closed: 0,
+            agent_popups_closed: Vec::new(),
+            agents: tab_control::Agents::default(),
             chat_scroll: {
                 // The conversation that came back is shown from its newest line.
                 let scroll = gpui::ScrollHandle::new();
@@ -3589,6 +3593,7 @@ impl Browser {
                 EngineEvent::Opened { id, opener } => {
                     // A window an explore worker's click opened closes with the scan.
                     // One the user opens from a tab of theirs is never the scan's.
+                    self.agents.refresh();
                     let opener = self.tabs.iter().find(|tab| tab.id == opener);
                     let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
                     if space == SCAN_SPACE {
@@ -3600,13 +3605,17 @@ impl Browser {
                     let control = tab_control::popup_control(
                         opener.map(|tab| &tab.control),
                         space == SCAN_SPACE,
-                        tab_control::agent_tabs(&self.tabs),
+                        &|agent| {
+                            tab_control::open_refusal(Some(agent), &self.tabs, &self.agents)
+                                .is_some()
+                        },
                         now_ms(),
                     );
                     let Some(control) = control else {
                         // Over the budget: the window closes before anyone sees it.
                         self.engine.close(id);
-                        self.agent_popups_closed += 1;
+                        let agent = opener.and_then(|tab| tab.control.agent);
+                        self.agent_popups_closed.push(agent);
                         continue;
                     };
                     let mut tab = Tab::new(id, space, String::new(), "".into());
@@ -4897,11 +4906,19 @@ impl Browser {
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
-            let external = matches!(command, Command::ByAgent(_, true));
+            let caller = match &command {
+                Command::ByAgent(_, Some(agent)) => Some(self.agents.caller(agent)),
+                _ => None,
+            };
+            let external = caller.is_some();
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
-                Command::ByAgent(command, external) => {
+                Command::ByAgent(command, _) => {
                     if let Some(error) = self.public_refusal(&command) {
+                        command.refuse(error);
+                        continue;
+                    }
+                    if let Some(error) = self.agent_refusal(caller, &command) {
                         command.refuse(error);
                         continue;
                     }
@@ -4913,6 +4930,7 @@ impl Browser {
                         self.tabs[index].agent_acted = Some(now);
                         if external && acts {
                             self.tabs[index].control.outside_acted = Some(now);
+                            self.tabs[index].control.acted_by = caller;
                         }
                         self.watch_agent_marks(cx);
                     }
@@ -5046,6 +5064,7 @@ impl Browser {
                             number: tab.id.0,
                             opened_by: tab.control.opened_by,
                             popup_at: tab.control.popup_at,
+                            agent: self.agents.tag(&tab.control),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5067,7 +5086,8 @@ impl Browser {
                     let _ = answer.send(selected);
                 }
                 Command::OpenTab(url, scan_tab, answer) => {
-                    if let Err(refusal) = tab_control::open_check(&self.tabs, external) {
+                    if let Err(refusal) = tab_control::open_check(&self.tabs, &self.agents, caller)
+                    {
                         let _ = answer.send(Err(refusal));
                         continue;
                     }
@@ -5097,7 +5117,7 @@ impl Browser {
                             let space = if scan_tab { SCAN_SPACE } else { self.space };
                             // Not selected: the agent reads it by index while it loads.
                             let mut tab = Tab::new(id, space, address, "".into());
-                            tab.control = tab_control::TabControl::opened(external);
+                            tab.control = tab_control::TabControl::opened(caller);
                             self.tabs.push(tab);
                             // Enrolled before Servo runs again: a window it opens and
                             // its first request already count as the scan's.
@@ -5204,11 +5224,11 @@ impl Browser {
                     })
                 }
                 Command::CloseTab(number, answer) => {
-                    let _ = answer.send(self.close_numbered_tab(number, external, window, cx));
+                    let _ = answer.send(self.close_numbered_tab(number, caller, window, cx));
                     cx.notify();
                 }
-                Command::TakePopups(answer) => {
-                    let _ = answer.send(Ok(self.take_popups()));
+                Command::TakePopups(agent, answer) => {
+                    let _ = answer.send(Ok(self.take_popups(agent.as_ref())));
                 }
                 // Unwrapped above; a mark is never nested.
                 Command::ByAgent(..) => {}
