@@ -136,7 +136,9 @@ cookies it reads (`.example.com` for `www.example.com`). Other sub-domains keep
 their own cookies but lose a shared parent domain cookie too. Cookies scoped to
 a deeper path may remain. Outside Rever the owner is asked on the pill of the
 tab they are looking at, every time. Nothing is cleared unless they press
-Allow. After a Deny the same origin is refused for 5 minutes without asking.
+Allow. After a Deny the whole site (every port, scheme and sub-domain of
+`example.com`) is refused for 5 minutes without asking. After a question
+nobody answered it is refused for 2 minutes.
 The reply gives counts only. Open tabs keep their page
 state, so reload them yourself to see the signed-out state. A sign-in wall alone
 is no reason to clear: hand the tab to the user instead. The whole profile

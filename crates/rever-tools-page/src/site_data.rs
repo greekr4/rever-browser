@@ -26,29 +26,54 @@ use crate::{Args, schema};
 /// How long the owner has to answer the pill.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long a Deny keeps the tool from asking again about the same origin.
+/// How long a Deny keeps the tool from asking again about the same site.
 const DENY_HOLD: Duration = Duration::from_secs(300);
+
+/// How long an unanswered question does: the owner may have been away.
+const TIMEOUT_HOLD: Duration = Duration::from_secs(120);
 
 const TYPES: [&str; 3] = ["cookies", "localStorage", "sessionStorage"];
 
-/// When the owner last denied clearing each origin.
+/// Sites an outside caller may not ask about now, by [`hold_key`]: until when, and
+/// whether the owner denied (else the question went unanswered).
 #[derive(Default)]
-struct Denials(Mutex<HashMap<String, Instant>>);
+struct Holds(Mutex<HashMap<String, (Instant, bool)>>);
 
-impl Denials {
-    fn recent(&self, origin: &str) -> bool {
-        let denied = self.0.lock().unwrap();
-        denied
-            .get(origin)
-            .is_some_and(|at| at.elapsed() < DENY_HOLD)
+impl Holds {
+    /// Why `key` may not be asked about now, if it is held.
+    fn refusal(&self, key: &str) -> Option<String> {
+        let holds = self.0.lock().unwrap();
+        let (_, denied) = holds
+            .get(key)
+            .filter(|(until, _)| Instant::now() < *until)?;
+        Some(if *denied {
+            format!(
+                "The owner denied clearing site data of {key} less than 5 minutes ago. Nothing was asked or cleared."
+            )
+        } else {
+            format!(
+                "The owner did not answer about {key} less than 2 minutes ago. Nothing was asked or cleared."
+            )
+        })
     }
 
-    fn note(&self, origin: &str) {
+    fn hold(&self, key: &str, denied: bool) {
+        let span = if denied { DENY_HOLD } else { TIMEOUT_HOLD };
         self.0
             .lock()
             .unwrap()
-            .insert(origin.to_owned(), Instant::now());
+            .insert(key.to_owned(), (Instant::now() + span, denied));
     }
+}
+
+/// What a hold covers: the registrable domain, so another port, scheme or
+/// sub-domain (`api.example.com` after `mail.example.com:8443`) does not ask about
+/// the same shared cookies again. An IP address or a one-label host stands alone.
+fn hold_key(host: &str) -> String {
+    if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return host.to_owned();
+    }
+    psl::domain_str(host).unwrap_or(host).to_owned()
 }
 
 /// The origin the agent named, checked: exactly one http or https origin.
@@ -169,7 +194,8 @@ pub fn approval_detail(
         }
     }
     if storage.local || storage.session {
-        lines.push(format!("{} of {origin}", storage_text(storage)));
+        // The origin leads, so a long one cut in the middle on the pill keeps its scheme.
+        lines.push(format!("{origin}: {}", storage_text(storage)));
     }
     lines.join("\n")
 }
@@ -241,8 +267,9 @@ tool!(
          Cookies are not split by port, so every port of the host loses them; an http origin \
          does not reach Secure cookies. Cookies of sub-domains and sibling hosts stay, but they \
          lose a shared parent domain cookie too. A cookie scoped to a deeper path may stay. \
-         Storage is cleared for that exact origin only. After a Deny the same origin is refused \
-         for 5 minutes without asking. The reply gives counts, never cookie names, values or \
+         Storage is cleared for that exact origin only. After a Deny the whole site (every port, \
+         scheme and sub-domain of example.com) is refused for 5 minutes without asking, and for \
+         2 minutes after a question nobody answered. The reply gives counts, never cookie names, values or \
          storage keys. Open tabs keep their page state: reload them to see the signed-out state.",
         schema(
             json!({
@@ -279,11 +306,11 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     };
 
     let external = is_external();
-    let denials = ctx.state::<Denials>();
-    if external && denials.recent(&origin) {
-        return Err(format!(
-            "The owner denied clearing {origin} less than 5 minutes ago. Nothing was asked or cleared."
-        ));
+    let holds = ctx.state::<Holds>();
+    let site = hold_key(&host);
+    // Only outside callers are held: the owner's own clears in the app never are.
+    if external && let Some(refusal) = holds.refusal(&site) {
+        return Err(refusal);
     }
     let tabs = match ctx.browser.tabs().await {
         Ok(tabs) => tabs,
@@ -313,12 +340,13 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         match answer {
             Approval::Allowed => {}
             Approval::Denied => {
-                denials.note(&origin);
+                holds.hold(&site, true);
                 return Err(format!(
                     "The owner denied clearing {origin}. Nothing was cleared. Do not ask again for this task."
                 ));
             }
             Approval::TimedOut => {
+                holds.hold(&site, false);
                 return Err(format!(
                     "The owner did not answer in 2 minutes. Nothing was cleared for {origin}."
                 ));
@@ -413,6 +441,8 @@ mod tests {
         /// Set: the storage clear fails, as when the storage thread does not answer.
         storage_fails: bool,
         approvals: Mutex<VecDeque<Approval>>,
+        /// Set: the app refuses to show the question, as on a Client or Scan tab.
+        approval_refusal: Option<String>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -554,6 +584,9 @@ mod tests {
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
+                if let Some(refusal) = &self.approval_refusal {
+                    return Err(refusal.clone());
+                }
                 self.asked
                     .lock()
                     .unwrap()
@@ -674,7 +707,7 @@ mod tests {
             *jar.asked.lock().unwrap(),
             [concat!(
                 "t3:ClearSiteData:4 cookies of example.com (all ports)\n",
-                "local and session storage of https://example.com"
+                "https://example.com: local and session storage"
             )]
         );
         assert!(
@@ -848,7 +881,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_holds_for_that_origin_and_asks_nothing() {
+    async fn a_deny_holds_the_whole_site_and_asks_nothing() {
         let jar = Jar {
             tabs: vec![agent_tab(2, "https://example.com/", true)],
             approvals: Mutex::new(VecDeque::from([Approval::Denied, Approval::Allowed])),
@@ -856,28 +889,90 @@ mod tests {
         };
         let (jar, ctx) = context(jar);
         let ask = |origin: &str| as_external(call(&ClearSiteData, &ctx, all_types(origin)));
-        assert!(ask("https://example.com").await.is_err());
-        let again = ask("https://example.com").await.unwrap_err();
-        assert!(again.contains("less than 5 minutes ago"), "{again}");
+        assert!(ask("https://mail.example.com").await.is_err());
+        // Another port, scheme or sub-domain of the site reaches the same cookies.
+        for origin in [
+            "https://mail.example.com",
+            "https://mail.example.com:444",
+            "http://mail.example.com",
+            "https://a.mail.example.com",
+            "https://api.example.com",
+            "https://example.com",
+        ] {
+            let again = ask(origin).await.unwrap_err();
+            assert!(
+                again.contains("denied clearing site data of example.com less than 5 minutes ago"),
+                "{origin}: {again}"
+            );
+        }
         assert_eq!(jar.asked.lock().unwrap().len(), 1, "asked again");
+        assert_eq!(jar.names().len(), 9);
         assert_eq!(jar.storage("https://example.com"), (true, true));
-        // Another origin is still asked, and the next answer allows it.
-        ask("https://api.example.com").await.unwrap();
+        // The owner's own clear in the app is never held.
+        let in_app = json!({ "origin": "https://example.com", "types": ["localStorage"] });
+        call(&ClearSiteData, &ctx, in_app).await.unwrap();
+        assert_eq!(jar.storage("https://example.com"), (false, true));
+        // Another site is still asked, and the next answer allows it.
+        ask("https://notexample.com").await.unwrap();
         assert_eq!(jar.asked.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
-    async fn no_answer_does_not_hold_the_origin() {
+    async fn no_answer_holds_the_site_for_a_shorter_time() {
         let jar = Jar {
             tabs: vec![agent_tab(2, "https://example.com/", true)],
             approvals: Mutex::new(VecDeque::from([Approval::TimedOut, Approval::Allowed])),
             ..Jar::site()
         };
         let (jar, ctx) = context(jar);
+        let ask = |origin: &str| as_external(call(&ClearSiteData, &ctx, all_types(origin)));
+        assert!(ask("https://example.com").await.is_err());
+        let again = ask("https://www.example.com:8443").await.unwrap_err();
+        assert!(
+            again.contains("did not answer about example.com less than 2 minutes ago"),
+            "{again}"
+        );
+        assert_eq!(jar.asked.lock().unwrap().len(), 1, "asked again");
+        // The owner's own clear in the app is not held.
+        let in_app = json!({ "origin": "https://example.com", "types": ["sessionStorage"] });
+        call(&ClearSiteData, &ctx, in_app).await.unwrap();
+        assert_eq!(jar.storage("https://example.com"), (true, false));
+    }
+
+    #[test]
+    fn a_hold_covers_the_registrable_domain_and_an_address_alone() {
+        for (host, key) in [
+            ("mail.example.com", "example.com"),
+            ("example.com", "example.com"),
+            ("a.b.example.co.kr", "example.co.kr"),
+            ("shop.test", "shop.test"),
+            ("localhost", "localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("[::1]", "[::1]"),
+        ] {
+            assert_eq!(hold_key(host), key, "{host}");
+        }
+    }
+
+    /// The app refuses an approval at once where no pill can draw (a Client or Scan
+    /// tab on screen): that refusal reaches the caller, nothing clears and nothing
+    /// is held.
+    #[tokio::test]
+    async fn a_refused_approval_clears_nothing_and_holds_nothing() {
+        let jar = Jar {
+            tabs: vec![agent_tab(2, "", true)],
+            approval_refusal: Some("t2 is not a web page, so no approval can show there.".into()),
+            ..Jar::site()
+        };
+        let (jar, ctx) = context(jar);
         let ask = || as_external(call(&ClearSiteData, &ctx, all_types("https://example.com")));
-        assert!(ask().await.is_err());
-        ask().await.unwrap();
-        assert_eq!(jar.asked.lock().unwrap().len(), 2);
+        for _ in 0..2 {
+            let error = ask().await.unwrap_err();
+            assert!(error.contains("not a web page"), "{error}");
+        }
+        assert_eq!(jar.names().len(), 9);
+        assert_eq!(jar.storage("https://example.com"), (true, true));
     }
 
     /// The engine does not split cookies by port: clearing one port takes the
@@ -969,7 +1064,7 @@ mod tests {
             concat!(
                 "12345 cookies of accounts.example.co.kr (all ports)\n",
                 "6172 of them are shared with all of example.co.kr\n",
-                "local and session storage of https://accounts.example.co.kr:8443"
+                "https://accounts.example.co.kr:8443: local and session storage"
             )
         );
         for line in detail.lines() {
