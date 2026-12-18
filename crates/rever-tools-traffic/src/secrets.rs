@@ -7,7 +7,7 @@ use rever_tools_api::utils::ToolResult;
 use serde_json::{Value, json};
 
 use crate::args::{Args, prop, schema};
-use crate::{ok_pretty, store};
+use crate::{held, ok_pretty, store};
 
 tool!(
     ScanSecrets,
@@ -33,7 +33,11 @@ fn scan_secrets(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         ..ListFilter::default()
     };
     let store = store(ctx);
-    let rows = store.list(&filter);
+    let rows: Vec<_> = store
+        .list(&filter)
+        .into_iter()
+        .map(held::for_caller)
+        .collect();
     let mut total = 0;
     let mut results: Vec<Value> = Vec::new();
     for e in &rows {
