@@ -718,14 +718,14 @@ mod tests {
         let en = pill_content(Lang::En, &clear);
         assert_eq!(
             en.text,
-            "Let the agent clear this site's cookies and storage? You will be signed out of it."
+            "Let the agent clear the cookies and storage of the site below? You will be signed out of it."
         );
         assert_eq!(en.detail, vec!["nid.naver.com"]);
         assert_eq!(en.primary, ("Allow", HandoffAction::Allow));
         let ko = pill_content(Lang::Ko, &clear);
         assert_eq!(
             ko.text,
-            "에이전트가 이 사이트의 쿠키와 저장소를 지워도 될까요? 이 사이트에서 로그아웃됩니다."
+            "에이전트가 아래 사이트의 쿠키와 저장소를 지워도 될까요? 그 사이트에서 로그아웃됩니다."
         );
         // Stop stays next to Allow and Deny, as the quiet last button.
         assert_eq!(

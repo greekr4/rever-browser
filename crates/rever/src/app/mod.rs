@@ -5583,7 +5583,7 @@ mod tests {
             [
                 "3 cookies of accounts.example.co.kr (all ports)",
                 "2 of them are shared with all of example.co.kr",
-                "local and session storage of https://accounts.example.co.kr:8443"
+                "https://accounts.example.co.kr:8443: local and session storage"
             ]
         );
         let storage_only = rever_tools_page::site_data::approval_detail(
@@ -5594,8 +5594,20 @@ mod tests {
         );
         assert_eq!(
             rever_ui_menus::handoff_pill::approval_lines(&storage_only),
-            ["local and session storage of http://127.0.0.1:8099"]
+            ["http://127.0.0.1:8099: local and session storage"]
         );
+        // A long origin is cut in the middle: its scheme stays on screen.
+        let long = rever_tools_page::site_data::approval_detail(
+            "http://customer-accounts.service.example.co.kr:8443",
+            "customer-accounts.service.example.co.kr",
+            None,
+            all,
+        );
+        let lines = rever_ui_menus::handoff_pill::approval_lines(&long);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("http://customer"), "{}", lines[0]);
+        assert!(lines[0].ends_with("session storage"), "{}", lines[0]);
+        assert!(lines[0].chars().count() <= 64, "{}", lines[0]);
     }
 
     /// Fails when a tool is added without saying whether an external agent may

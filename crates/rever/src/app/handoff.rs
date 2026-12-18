@@ -356,9 +356,16 @@ fn stopped_site_refusal(tabs: &[Tab], url: &str) -> Option<String> {
 }
 
 /// Whether an approval may show on `tab`: an agent tab the user did not stop, or
-/// the user's own tab while it is the shown one.
+/// the user's own tab while it is the shown one. Only a web page draws the pill: a
+/// Client or Scan tab is refused at once rather than left to time out.
 fn approval_refusal(tab: &Tab, shown: bool) -> Option<String> {
     use rever_tools_api::tool::TabOwner;
+    if tab.kind != TabKind::Web {
+        return Some(format!(
+            "t{} is not a web page, so no approval can show there. Ask again when a web page is on screen.",
+            tab.id.0
+        ));
+    }
     let agents = tab.control.opened_by == TabOwner::Agent;
     let stopped = tab.control.state == Some(ControlState::Stopped);
     if stopped {
@@ -817,6 +824,17 @@ mod tests {
             users.control.opened_by = TabOwner::User;
             assert_eq!(approval_refusal(&users, true), None);
             assert!(approval_refusal(&users, false).is_some());
+        }
+
+        #[test]
+        fn a_client_or_scan_tab_on_screen_refuses_an_approval_at_once() {
+            for kind in [TabKind::Client, TabKind::ScanSetup, TabKind::Scan] {
+                let mut shown = tab(1, "", None);
+                shown.control.opened_by = TabOwner::User;
+                shown.kind = kind;
+                let refused = approval_refusal(&shown, true).unwrap_or_default();
+                assert!(refused.contains("not a web page"), "{kind:?}: {refused}");
+            }
         }
 
         #[test]

@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_reverse_overlap_excluding_core_is_fixed_at_21_names() {
+    fn browse_reverse_overlap_excluding_core_is_fixed_at_22_names() {
         let overlap = TOOL_BUCKETS
             .iter()
             .filter(|(name, spec)| {
