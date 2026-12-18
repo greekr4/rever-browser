@@ -747,6 +747,111 @@ fn looks_like_form(body: &str) -> bool {
             .all(|pair| pair.split_once('=').is_none_or(|(name, _)| plain(name)))
 }
 
+/// A form body with its secret pairs masked, `None` when nothing is masked.
+fn mask_form(form: &str) -> Option<String> {
+    mask_url_parts(&format!("?{form}"), false).map(|masked| masked[1..].to_owned())
+}
+
+/// A script key with a quoted string value: `password: 'p'`, `'token': "t"`.
+static SCRIPT_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(\b[A-Za-z_][A-Za-z0-9_]*|'[^'\n]*')\s*:\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")"#,
+    )
+    .expect("the pattern is a constant")
+});
+/// An `input` or `meta` tag, and one attribute of a tag.
+static FIELD_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:input|meta)\b[^>]*>").expect("the pattern is a constant")
+});
+static TAG_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+        .expect("the pattern is a constant")
+});
+/// A quoted attribute value that is a relative URL: `href='/reset?token=…'`.
+static ATTR_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"=\s*(?:"(/[^"]*)"|'(/[^']*)')"#).expect("the pattern is a constant")
+});
+
+/// Values of secret-named keys in script text (`{password: 'p'}`), and the
+/// secret pairs of a form held in a script string (`body: 'user=a&password=p'`).
+fn mask_script_secrets(text: &str) -> Cow<'_, str> {
+    let a_string = Value::String("x".to_owned());
+    SCRIPT_PAIR.replace_all(text, |found: &Captures| {
+        let key = found[1].trim_matches('\'');
+        let quoted = &found[2];
+        let (quote, inner) = (&quoted[..1], &quoted[1..quoted.len() - 1]);
+        let value = if !inner.is_empty() && is_secret_body_field(key, &[], &a_string) {
+            "****".to_owned()
+        } else if looks_like_form(inner) {
+            mask_form(inner).unwrap_or_else(|| inner.to_owned())
+        } else {
+            inner.to_owned()
+        };
+        let head = &found[0][..found[0].len() - quoted.len()];
+        format!("{head}{quote}{value}{quote}")
+    })
+}
+
+/// HTML: the `value` and `content` of a secret-named or password `input` or
+/// `meta` (`<meta name="csrf-token" content="…">`), and the credentials of
+/// relative URLs in attributes (`href="/welcome?token=…&amp;page=1"`).
+fn mask_markup_secrets(text: &str) -> Cow<'_, str> {
+    let a_string = Value::String("x".to_owned());
+    let fields = FIELD_TAG.replace_all(text, |tag: &Captures| {
+        let tag = &tag[0];
+        let attrs: Vec<(String, regex::Match)> = TAG_ATTR
+            .captures_iter(tag)
+            .filter_map(|attr| {
+                let value = attr
+                    .get(2)
+                    .or_else(|| attr.get(3))
+                    .or_else(|| attr.get(4))?;
+                Some((attr[1].to_ascii_lowercase(), value))
+            })
+            .collect();
+        let secret = attrs.iter().any(|(name, value)| match name.as_str() {
+            "name" | "id" | "property" => is_secret_body_field(value.as_str(), &[], &a_string),
+            "type" => value.as_str().eq_ignore_ascii_case("password"),
+            _ => false,
+        });
+        let mut out = String::with_capacity(tag.len());
+        let mut at = 0;
+        for (name, value) in &attrs {
+            if secret && matches!(name.as_str(), "value" | "content") && !value.is_empty() {
+                out.push_str(&tag[at..value.start()]);
+                out.push_str("****");
+                at = value.end();
+            }
+        }
+        out.push_str(&tag[at..]);
+        out
+    });
+    let paths = ATTR_PATH.replace_all(&fields, |found: &Captures| {
+        let Some(path) = found.get(1).or_else(|| found.get(2)) else {
+            return found[0].to_owned();
+        };
+        // `&amp;` is the HTML spelling of the pair separator.
+        let decoded = path.as_str().replace("&amp;", "&");
+        let masked = match mask_url_secrets(&decoded) {
+            Cow::Owned(masked) if path.as_str().contains("&amp;") => masked.replace('&', "&amp;"),
+            Cow::Owned(masked) => masked,
+            Cow::Borrowed(_) => return found[0].to_owned(),
+        };
+        let whole = found.get_match();
+        let start = path.start() - whole.start();
+        let whole = whole.as_str();
+        format!(
+            "{}{masked}{}",
+            &whole[..start],
+            &whole[start + path.len()..]
+        )
+    });
+    if matches!((&fields, &paths), (Cow::Borrowed(_), Cow::Borrowed(_))) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(paths.into_owned())
+}
+
 static URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'<>\\]+"#).expect("the pattern is a constant")
 });
@@ -1082,16 +1187,26 @@ pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
     if let Some(masked) = mask_json_body(body) {
         return masked;
     }
-    if looks_like_form(body) {
-        return match mask_url_parts(&format!("?{body}"), false) {
-            Some(masked) => Cow::Owned(masked[1..].to_owned()),
+    // A form body may end in a newline: the pairs are judged without it and
+    // the whitespace around them comes back as it was.
+    let form = body.trim();
+    if looks_like_form(form) {
+        let start = body.len() - body.trim_start().len();
+        return match mask_form(form) {
+            Some(masked) => Cow::Owned(format!(
+                "{}{masked}{}",
+                &body[..start],
+                &body[start + form.len()..]
+            )),
             None => Cow::Borrowed(body),
         };
     }
     let multipart = mask_multipart(body);
     let text = multipart.as_deref().unwrap_or(body);
     let quoted = mask_quoted_secrets(text);
-    let urls = URL_IN_TEXT.replace_all(&quoted, |found: &Captures| {
+    let script = mask_script_secrets(&quoted);
+    let markup = mask_markup_secrets(&script);
+    let urls = URL_IN_TEXT.replace_all(&markup, |found: &Captures| {
         mask_url_secrets(&found[0]).into_owned()
     });
     let jwts = JWT_IN_TEXT.replace_all(&urls, |found: &Captures| {
@@ -2201,6 +2316,45 @@ mod tests {
             mask_body_secrets(html),
             r#"<script id="__NEXT_DATA__">{"props":{"accessToken":"****","max_tokens":5}}</script>"#
         );
+    }
+
+    #[test]
+    fn form_body_with_a_line_ending_is_still_a_form() {
+        assert_eq!(
+            mask_body_secrets("api_key=k-1&page=2\n"),
+            "api_key=****&page=2\n"
+        );
+        assert_eq!(
+            mask_body_secrets(" user=kim&password=p-1\r\n"),
+            " user=kim&password=****\r\n"
+        );
+        let plain = "page=2&sort=new\r\n";
+        assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn html_fields_relative_links_and_script_values_are_masked() {
+        let html = concat!(
+            "<meta name='csrf-token' content='c-1'><meta name='viewport' content='w'>",
+            "<a href='/welcome?token=t-1&amp;page=1'>Open</a>",
+            "<form action=\"/login?state=x&amp;access_token=t-1\">",
+            "<input type='hidden' name='csrf_token' value='c-1'>",
+            "<input type=password value=p-1><input name=q value=shoes></form>",
+            "<script>send({password: 'p-1', note: 'n'}, {body: 'user=kit&password=p-1'});</script>",
+        );
+        assert_eq!(
+            mask_body_secrets(html),
+            concat!(
+                "<meta name='csrf-token' content='****'><meta name='viewport' content='w'>",
+                "<a href='/welcome?token=****&amp;page=1'>Open</a>",
+                "<form action=\"/login?state=x&amp;access_token=****\">",
+                "<input type='hidden' name='csrf_token' value='****'>",
+                "<input type=password value=****><input name=q value=shoes></form>",
+                "<script>send({password: '****', note: 'n'}, {body: 'user=kit&password=****'});</script>",
+            )
+        );
+        let plain = "<a href='/items?page=2&amp;sort=new'>Next</a><script>go({note: 'n'})</script>";
+        assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
     }
 
     #[test]
