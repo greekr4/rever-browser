@@ -2,6 +2,7 @@ mod flags;
 mod install;
 mod launch;
 mod result;
+mod upgrade;
 
 use launch::Endpoint;
 use rever_control::{
@@ -22,13 +23,16 @@ const USAGE: &str = "revb: drive Rever Browser
   revb list                       list tools (--list works too)
   revb describe <tool>            show a tool and its input schema
   revb call <tool> [JSON]         pass an object or --key value flags
-  revb run <steps.json | ->      execute a JSON array of calls
+  revb run [--last] <steps.json | ->
+                                 execute a JSON array of calls; --last prints
+                                 only the final result or the failed step
   revb eval <file.js | ->        evaluate JavaScript in the current page
   revb md <url>                  open a page and print Markdown
   revb endpoint                  show socket path, version and pid
   revb install [--dry-run]       link ~/.local/bin/revb to this app's revb and
                                  write the rever skill for Claude Code and Codex
   revb uninstall [--dry-run]     remove only what revb install wrote
+  revb upgrade                   download the newest signed dmg and open it
 
 Agents outside Rever may read and drive pages, not run script or send requests.
 A refused call exits with status 3.
@@ -39,7 +43,8 @@ first tab (30 s). Only one of several parallel calls starts it.
   REVER_APP=<path.app>            app to start (default: the bundle holding revb,
                                   else /Applications/Rever Browser.app)
   REVER_LAUNCH_TIMEOUT=<seconds>  how long to wait for the app
-  REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too";
+  REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too
+  REVER_NO_UPDATE_CHECK=1         skip the daily check for a new release";
 
 fn data_dir() -> std::path::PathBuf {
     user_data_dir(
@@ -188,7 +193,9 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
             result::call(&mut client, name, input, &ep.token)?
         }
         "run" => {
-            let steps: Vec<Call> = serde_json::from_str(&input(arg.unwrap_or("-"))?)
+            let last = args.iter().any(|arg| arg == "--last");
+            let file = args.iter().find(|arg| *arg != "--last");
+            let steps: Vec<Call> = serde_json::from_str(&input(file.map_or("-", String::as_str))?)
                 .map_err(|e| format!("invalid JSON step list: {e}"))?;
             if steps
                 .iter()
@@ -201,13 +208,19 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                 match result::call(&mut client, &step.tool, step.args, &ep.token) {
                     Ok(value) => results.push(value),
                     Err(error) => {
-                        let partial = format_value(&Value::Array(results));
-                        println!("{}", partial.replace(&ep.token, "[redacted]"));
+                        if !last {
+                            let partial = format_value(&Value::Array(results));
+                            println!("{}", partial.replace(&ep.token, "[redacted]"));
+                        }
                         return Err(format!("step {} ({}): {error}", index + 1, step.tool));
                     }
                 }
             }
-            Value::Array(results)
+            if last {
+                results.pop().unwrap_or_else(|| json!([]))
+            } else {
+                Value::Array(results)
+            }
         }
         "eval" => {
             let code = input(arg.ok_or("usage: revb eval <file.js | ->")?)?;
@@ -273,6 +286,10 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         "install" | "uninstall" => return setup(cmd, &args[1..]),
+        "upgrade" if args.len() == 1 => {
+            println!("{}", upgrade::upgrade()?);
+            return Ok(());
+        }
         "list" | "--list" | "endpoint" | "run" => (),
         "call" | "describe" | "md" | "eval" if args.len() > 1 => (),
         _ => return Err(USAGE.into()),
@@ -333,8 +350,24 @@ fn exit_code(message: &str) -> i32 {
     }
 }
 
+/// The daily release check runs beside the command; `revb upgrade` checks itself.
+fn update_notice() -> Option<std::thread::JoinHandle<Option<String>>> {
+    let cache = upgrade::cache_dir()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    (upgrade::check_enabled() && env::args().nth(1).as_deref() != Some("upgrade"))
+        .then(|| std::thread::spawn(move || upgrade::notice(&cache, now)))
+}
+
 fn main() {
-    if let Err(message) = run() {
+    let notice = update_notice();
+    let result = run();
+    if let Some(line) = notice.and_then(|check| check.join().ok().flatten()) {
+        eprintln!("{line}");
+    }
+    if let Err(message) = result {
         eprintln!("revb: {message}");
         std::process::exit(exit_code(&message));
     }

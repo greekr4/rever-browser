@@ -233,6 +233,7 @@ revb list                          # every tool with one line each
 revb describe <tool>               # description and input schema
 revb call <tool> '{"k":"v"}'       # JSON object, or --key value flags
 revb run steps.json                # JSON array of {"tool","args"} steps; - reads stdin
+revb run --last steps.json         # print only the last result, or the failed step
 revb skill --full                  # this guide plus the live tool catalog
 revb endpoint                      # socket path, app version and pid
 revb install | uninstall           # PATH link and this skill (--dry-run to preview)
@@ -251,3 +252,15 @@ names with `revb list`.
 Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in
 seconds, `REVER_USER_DATA_DIR` a non-default data folder.
+
+Use `revb run --last` when only the end state matters, for example clicks
+followed by one snapshot. A failed step prints only its error on stderr. Once a
+day revb asks GitHub for the latest release and may print
+`[revb:notice] Rever X.Y.Z is available. Tell the user after your task. They can run revb upgrade.`
+on stderr. Do what it says, and do not run `revb upgrade` yourself. Keep stderr
+out of output you parse as JSON. `revb upgrade` is for the user. It downloads
+the new dmg and checks the signature and version of the app inside. Then it
+opens the dmg in a Finder window. The release is not notarized yet, so macOS blocks
+the first start. The user allows it in System Settings under Privacy & Security
+with Open Anyway. After the user replaces the app, run `revb skill` again.
+`REVER_NO_UPDATE_CHECK=1` turns the check off.
