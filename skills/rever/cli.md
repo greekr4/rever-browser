@@ -104,7 +104,8 @@ means the element has a box that is not empty or transparent. It can still be
 scrolled out of view. A click is refused when something else covers the
 element's centre. Selectors do not look inside frames: use a ref from a
 snapshot there. Outside Rever a css selector may test the `value` attribute
-only for an exact value such as `[value="pro"]`, and xpath may not test it.
+only for an exact value such as `[value="pro"]`, and only once in a selector.
+Xpath may not test it.
 Escapes such as `.md\:flex` work. Costly xpath is refused: keep paths out of
 `[ ]` and use at most 4 `//`.
 

@@ -45,6 +45,7 @@ pub(crate) fn check(selector: &str) -> Result<(), String> {
 const CSS_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute only for an exact value, such as [value=\"pro\"]. Or use text=, role= or a ref.";
 const XPATH_VALUE_REFUSAL: &str = "Refused: an xpath from outside Rever may not test the value attribute. Use css such as [value=\"pro\"], text=, role= or a ref.";
 const XPATH_COST_REFUSAL: &str = "Refused: this xpath costs too much to run for an agent outside Rever. Keep paths and axes out of [ ], leave out following:: and preceding::, and use at most 4 descendant steps (// or descendant::). Or use text=, role= or a ref.";
+const CSS_ONE_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute once at most. Pick one value per call. Or use text=, role= or a ref.";
 const CSS_COST_REFUSAL: &str = "Refused: a css selector from outside Rever may use :has() once at most. Or use text=, role= or a ref.";
 
 /// How long a selector may take in the page. A page stuck in a costly selector
@@ -73,7 +74,8 @@ pub(crate) async fn within_time<T>(
 /// flags, and every XPath way to an attribute's text. An exact CSS test
 /// (`[value="pro"]`) stays open: it answers only whether the whole value is one the
 /// caller already names, which is how radio buttons and submit inputs are picked,
-/// and guessing a whole secret that way is hopeless. CSS escapes and comments are
+/// and guessing a whole secret that way is hopeless. One such test per selector, so a
+/// comma list or `:is()` cannot pack many guesses into one call. CSS escapes and comments are
 /// undone before the check, so they cannot hide the attribute name.
 /// text=, role= and refs never read attributes and pass untouched.
 fn refuse_for_outside(selector: &str) -> Result<(), String> {
@@ -98,6 +100,8 @@ fn refuse_for_outside(selector: &str) -> Result<(), String> {
 /// The selector as the CSS tokenizer sees it: escapes decoded, comments dropped and
 /// each string emptied to `""`, so only syntax is left to look at.
 fn css_syntax(css: &str) -> String {
+    // The CSS input preprocessing: CR LF, CR and FF are one line feed.
+    let css = css.replace("\r\n", "\n").replace(['\r', '\u{c}'], "\n");
     let mut out = String::new();
     let mut chars = css.chars().peekable();
     // `\` then hex digits (up to 6, one whitespace after) or any other character.
@@ -148,7 +152,9 @@ fn css_syntax(css: &str) -> String {
                 if chars.peek().is_none() {
                     out.push('\u{fffd}');
                 } else if let Some(decoded) = escape(&mut chars) {
-                    out.push(decoded);
+                    // An escaped syntax character is a name character in CSS.
+                    let syntax = "[]=~|^$*!\"'".contains(decoded);
+                    out.push(if syntax { '_' } else { decoded });
                 }
             }
             '/' if chars.peek() == Some(&'*') => {
@@ -186,6 +192,7 @@ fn check_css(css: &str) -> Result<(), String> {
     let space = |c: char| c.is_whitespace();
     let name_char = |c: char| !space(c) && !"[]=~|^$*!\"".contains(c);
     let mut at = 0;
+    let mut value_tests = 0;
     while at < chars.len() {
         if chars[at] != '[' {
             at += 1;
@@ -217,6 +224,11 @@ fn check_css(css: &str) -> Result<(), String> {
         at = i;
         if name != "value" {
             continue;
+        }
+        // A comma list or :is() would fit dozens of guesses in one call.
+        value_tests += 1;
+        if value_tests > 1 {
+            return Err(CSS_ONE_VALUE_REFUSAL.to_owned());
         }
         skip(&mut i);
         // Only the plain `=`, a value, and the closing bracket.
@@ -375,6 +387,10 @@ mod tests {
             // A string cannot hide what follows it.
             "[title=\"/*\"][value^=a]",
             "[title='a\\'b'][value^=a]",
+            "[value=a\\] i]",
+            // A backslash before CR LF in a string keeps the string open.
+            "x-none[title=\"\\\r\n\"],input[type=password][value^=a]",
+            "x-none[title='\\\r\n'],input[type=password][value^=a]",
         ] {
             assert_eq!(
                 outside(selector),
@@ -430,6 +446,26 @@ mod tests {
         assert_eq!(css_syntax("a/* x */b"), "ab");
         assert_eq!(css_syntax("[t=\"q\\\"[\"]"), "[t=\"\"]");
         assert_eq!(css_syntax("\\0 x"), "\u{fffd}x");
+        // An escaped syntax character stays a name character.
+        assert_eq!(css_syntax("[value=a\\] i]"), "[value=a_ i]");
+        assert_eq!(css_syntax("a\r\nb\rc\u{c}d"), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn outside_callers_may_test_the_value_attribute_once() {
+        for selector in [
+            "[value=\"000\"],[value=\"001\"]",
+            "[value=000],[value=001],[value=002]",
+            "input:is([value=\"1\"],[value=\"2\"])",
+            "input[value=a]:not([value=b])",
+        ] {
+            assert_eq!(
+                outside(selector),
+                Err(CSS_ONE_VALUE_REFUSAL.to_owned()),
+                "{selector}"
+            );
+        }
+        assert_eq!(outside("input:is([value=\"1\"])"), Ok(()));
     }
 
     #[test]
