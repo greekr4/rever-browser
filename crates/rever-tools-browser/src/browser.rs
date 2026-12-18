@@ -919,13 +919,26 @@ tool!(
                 index as usize
             }
         };
+        // The tab by its stable number: a tab before it may close while this waits.
+        let number = tabs[index].number;
         // Not while a gesture in the selected tab is between its check and its keys.
-        crate::gestures::bounded(ctx, async {
+        let (index, url) = crate::gestures::bounded(ctx, async {
             let _held = crate::gestures::hold_tab(ctx, None).await?;
-            ctx.browser.select_tab(index).await
+            let tabs = ctx.browser.tabs().await?;
+            let index = if number == 0 {
+                index
+            } else {
+                TabRef::Number(number).index_in(&tabs)?
+            };
+            let url = tabs
+                .get(index)
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default();
+            ctx.browser.select_tab(index).await?;
+            Ok::<_, String>((index, url))
         })
         .await?;
-        let url = one_line(&url_for_caller(&tabs[index].url));
+        let url = one_line(&url_for_caller(&url));
         Ok(snapshot_after(ctx, &format!("selected tab {index}: {url}")).await)
     }
 );
@@ -1427,57 +1440,7 @@ tool!(
         let fields = fields.unwrap_or_else(|| vec!["text"]);
         let attrs = args.opt_strings("attrs").unwrap_or_default();
         let cap = args.opt_number("limit").unwrap_or(50.0);
-        const PER_NODE_CHARS: usize = 500;
-        // Build an in-page expression with all params embedded as JSON literals so
-        // the selector/attribute names can't break out of the string.
-        // An outside agent never reads what was typed into a secret field.
-        let mask = is_external();
-        let expr = format!(
-            "(() => {{
-  const found = {select};
-  if (found.error) return {{ error: found.error }};
-  const fields = {};
-  const attrs = {};
-  const limit = {};
-  const CAP = {PER_NODE_CHARS};
-  const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
-  const secretKind = {SECRET_KIND_JS};
-  const shown = (el, v) => {mask} && secretKind(el) ? '•'.repeat(String(v).length) : v;
-  // The markup of a secret or hidden field's value attribute, hidden from an outside caller.
-  const htmlOf = (el) => {{
-    if (!{mask}) return el.innerHTML || '';
-    const copy = el.cloneNode(true);
-    for (const field of copy.querySelectorAll('input, textarea')) {{
-      const hidden = String(field.getAttribute('type') || '').toLowerCase() === 'hidden';
-      if (!hidden && !secretKind(field)) continue;
-      const v = field.getAttribute('value');
-      if (v != null) field.setAttribute('value', '•'.repeat(v.length));
-      if (field.tagName.toUpperCase() === 'TEXTAREA') field.textContent = '•'.repeat(field.textContent.length);
-    }}
-    return copy.innerHTML || '';
-  }};
-  const nodes = found.els;
-  const matched = nodes.length;
-  const items = nodes.slice(0, limit).map((el, index) => {{
-    const out = {{ index }};
-    if (fields.includes('text')) out.text = clip((el.innerText || el.textContent || '').trim());
-    if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
-    if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
-    if (fields.includes('value') && 'value' in el) out.value = shown(el, el.value);
-    if (fields.includes('html')) out.html = clip(htmlOf(el));
-    if (attrs.length) {{
-      const a = {{}};
-      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = String(name).toLowerCase() === 'value' ? shown(el, v) : v; }}
-      if (Object.keys(a).length) out.attrs = a;
-    }}
-    return out;
-  }});
-  return {{ matched, count: items.length, truncated: matched > items.length, items }};
-}})()",
-            json!(fields),
-            json!(attrs),
-            js_number(cap)
-        );
+        let expr = extract_expression(&select, &fields, &attrs, cap, is_external());
         let mut result =
             rever_snapshot::within_selector_time(eval_in_page(ctx.browser.as_ref(), &expr)).await?;
         if let Some(error) = result.get("error").and_then(Value::as_str) {
@@ -1507,11 +1470,136 @@ tool!(
         }
         // Links and sources as the caller may see them.
         if is_external() {
-            rever_core::secret_scan::mask_urls_in(&mut result);
+            mask_extracted_urls(&mut result);
         }
         Ok(pretty(&result))
     }
 );
+
+/// The credential values in every address of a `dom_extract` result, for an outside
+/// caller: `href` and `src`, every attribute read (relative addresses, `srcset`
+/// lists and a meta refresh too) and every attribute inside `html`.
+fn mask_extracted_urls(result: &mut Value) {
+    use rever_core::secret_scan::{mask_html_urls, mask_url_pieces};
+    let mask = |text: &mut String, html: bool| {
+        let masked = if html {
+            mask_html_urls(text)
+        } else {
+            mask_url_pieces(text)
+        };
+        if let std::borrow::Cow::Owned(masked) = masked {
+            *text = masked;
+        }
+    };
+    let items = result.get_mut("items").and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        for key in ["href", "src", "html"] {
+            if let Some(Value::String(text)) = item.get_mut(key) {
+                mask(text, key == "html");
+            }
+        }
+        let attrs = item.get_mut("attrs").and_then(Value::as_object_mut);
+        for value in attrs.into_iter().flat_map(|attrs| attrs.values_mut()) {
+            if let Value::String(text) = value {
+                mask(text, false);
+            }
+        }
+    }
+}
+
+/// The in-page expression of `dom_extract`: every parameter goes in as a JSON
+/// literal, so a name cannot break out of its string. `mask`: the caller is outside
+/// the app and reads no secret (see `hides`).
+fn extract_expression(
+    select: &str,
+    fields: &[&str],
+    attrs: &[&str],
+    cap: f64,
+    mask: bool,
+) -> String {
+    const PER_NODE_CHARS: usize = 500;
+    format!(
+        "(() => {{
+  const found = {select};
+  if (found.error) return {{ error: found.error }};
+  const fields = {};
+  const attrs = {};
+  const limit = {};
+  const CAP = {PER_NODE_CHARS};
+  const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
+  const secretKind = {SECRET_KIND_JS};
+  // What an outside caller may not read, one rule for every output. A secret field,
+  // or an element around one, shows only attributes a page sets itself (the list the
+  // selector guard trusts). A hidden input and an input or meta tag named like a
+  // token hide their value. A CSP nonce hides too.
+  const STATIC = {never_mirrored};
+  const TOKEN = /csrf|xsrf|token|nonce|authenticity/i;
+  const tokenNamed = (el) => TOKEN.test(['name', 'id', 'property', 'http-equiv'].map((a) => el.getAttribute(a) || '').join(' '));
+  const holdsSecret = (el) => !!secretKind(el) || Array.from(el.querySelectorAll('input, textarea')).some((f) => !!secretKind(f));
+  const hides = (el, name, near) => {{
+    if (!{mask}) return false;
+    const n = String(name).toLowerCase();
+    const tag = el.tagName.toUpperCase();
+    if (n === 'nonce') return true;
+    if (near && !STATIC.includes(n)) return true;
+    if (n === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA')) {{
+      return String(el.getAttribute('type') || '').toLowerCase() === 'hidden' || tokenNamed(el);
+    }}
+    return n === 'content' && tag === 'META' && tokenNamed(el);
+  }};
+  const dots = (v) => '•'.repeat(String(v).length);
+  // The same rule over a copy: every attribute of every element in it, and the text of a hidden textarea.
+  const clean = (root) => {{
+    const near = new Set();
+    for (const f of root.querySelectorAll('input, textarea')) {{
+      if (!secretKind(f)) continue;
+      for (let n = f; n && n !== root; n = n.parentNode) near.add(n);
+    }}
+    for (const node of root.querySelectorAll('*')) {{
+      for (const a of Array.from(node.attributes)) {{
+        if (hides(node, a.name, near.has(node))) node.setAttribute(a.name, dots(a.value));
+      }}
+      if (node.tagName.toUpperCase() === 'TEXTAREA' && hides(node, 'value', near.has(node))) node.textContent = dots(node.textContent);
+    }}
+    return root;
+  }};
+  const htmlOf = (el, near) => {{
+    // A textarea's markup is its text.
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near)) return dots(el.textContent);
+    return ({mask} ? clean(el.cloneNode(true)) : el).innerHTML || '';
+  }};
+  const textOf = (el, near) => {{
+    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near)) return dots(el.value);
+    const seen = el.innerText;
+    if (seen || !{mask}) return seen || el.textContent || '';
+    return clean(el.cloneNode(true)).textContent || '';
+  }};
+  const nodes = found.els;
+  const matched = nodes.length;
+  const items = nodes.slice(0, limit).map((el, index) => {{
+    const out = {{ index }};
+    const near = {mask} && holdsSecret(el);
+    const shown = (name, v) => hides(el, name, near) ? dots(v) : v;
+    if (fields.includes('text')) out.text = clip(textOf(el, near).trim());
+    if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
+    if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
+    if (fields.includes('value') && 'value' in el) out.value = shown('value', el.value);
+    if (fields.includes('html')) out.html = clip(htmlOf(el, near));
+    if (attrs.length) {{
+      const a = {{}};
+      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = shown(name, v); }}
+      if (Object.keys(a).length) out.attrs = a;
+    }}
+    return out;
+  }});
+  return {{ matched, count: items.length, truncated: matched > items.length, items }};
+}})()",
+        json!(fields),
+        json!(attrs),
+        js_number(cap),
+        never_mirrored = json!(rever_snapshot::NEVER_MIRRORED_ATTRIBUTES),
+    )
+}
 
 pub struct BrowserScreenshot;
 
@@ -3586,6 +3674,46 @@ mod tests {
         );
     }
 
+    /// A tab before the one asked for closes while select waits for the lock: it
+    /// still selects the tab asked for.
+    #[tokio::test(start_paused = true)]
+    async fn tab_select_finds_its_tab_after_waiting_for_the_lock() {
+        use rever_tools_api::caller::as_external;
+        for outside in [false, true] {
+            let (browser, ctx) = context(FakeBrowser::new());
+            *browser.tabs.lock().unwrap() = vec![
+                tab(1, TabOwner::Agent),
+                tab(2, TabOwner::User),
+                tab(3, TabOwner::Agent),
+            ];
+            let held = crate::gestures::hold_tab(&ctx, None).await.unwrap();
+            let select = async {
+                let select = call(
+                    &BrowserTabs,
+                    &ctx,
+                    json!({ "action": "select", "index": 2 }),
+                );
+                if outside {
+                    as_external(select).await
+                } else {
+                    select.await
+                }
+            };
+            let close_first = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                browser.tabs.lock().unwrap().remove(0);
+                drop(held);
+            };
+            let (selected, ()) = tokio::join!(select, close_first);
+            let selected = selected.unwrap();
+            assert!(
+                selected.starts_with("selected tab 1: https://3.test/"),
+                "{outside} {selected}"
+            );
+            assert!(browser.tabs.lock().unwrap()[1].active);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn finish_closes_agent_tabs_but_the_kept_ones_and_never_a_users() {
         use rever_tools_api::caller::as_external;
@@ -3785,34 +3913,102 @@ mod tests {
         );
     }
 
-    /// An outside agent reads password, one-time code and card values as dots.
-    #[tokio::test(start_paused = true)]
-    async fn dom_extract_masks_secret_values_for_an_outside_agent_only() {
-        use rever_tools_api::caller::as_external;
-        let reply = || Ok(json!({ "matched": 0, "count": 0, "truncated": false, "items": [] }));
-        let args = json!({ "selector": "input", "fields": ["value"], "attrs": ["value"] });
-        let (browser, ctx) = context(FakeBrowser::answering([reply(), reply()]));
-        as_external(call(&DomExtract, &ctx, args.clone()))
-            .await
-            .unwrap();
-        call(&DomExtract, &ctx, args).await.unwrap();
-        let calls = browser.calls();
+    /// Runs the extraction in node over the stand-in page of
+    /// `tests/dom_extract_harness.cjs`, every element of it, every field and the
+    /// attributes a page may mirror a secret into. `None` without node or bun.
+    fn extract_from_stub_page(mask: bool) -> Option<Value> {
+        let attrs = [
+            "pattern",
+            "title",
+            "data-value",
+            "value",
+            "content",
+            "href",
+            "data-url",
+            "src",
+            "srcset",
+            "nonce",
+            "name",
+            "action",
+        ];
+        let fields = ["text", "href", "src", "value", "html"];
+        let select = "({ els: [__page, ...__page.querySelectorAll('*')] })";
+        let expr = extract_expression(select, &fields, &attrs, 500.0, mask);
+        let file = std::env::temp_dir().join(format!(
+            "rever-dom-extract-{}-{mask}.js",
+            std::process::id()
+        ));
+        std::fs::write(&file, expr).unwrap();
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let output = ["node", "bun"].iter().find_map(|runtime| {
+            std::process::Command::new(runtime)
+                .arg(format!("{dir}/tests/dom_extract_harness.cjs"))
+                .arg(&file)
+                .output()
+                .ok()
+        });
+        let _ = std::fs::remove_file(&file);
+        let Some(output) = output else {
+            eprintln!("skipped: neither node nor bun is installed");
+            return None;
+        };
         assert!(
-            calls[0].contains("const shown = (el, v) => true && secretKind(el)"),
-            "{}",
-            calls[0]
+            output.status.success(),
+            "the extraction failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert!(calls[1].contains("const shown = (el, v) => false && secretKind(el)"));
-        // The markup an outside agent gets has secret and hidden values as dots too.
-        assert!(calls[0].contains("if (!true) return el.innerHTML || '';"));
-        assert!(calls[1].contains("if (!false) return el.innerHTML || '';"));
-        for expr in &calls {
-            assert!(expr.contains("out.value = shown(el, el.value)"));
-            assert!(expr.contains("one-time-code") && expr.contains("startsWith('cc-')"));
-            assert!(expr.contains("out.html = clip(htmlOf(el))"));
-            assert!(expr.contains("=== 'hidden'"));
-            // VALUE is the same attribute as value.
-            assert!(expr.contains("String(name).toLowerCase() === 'value' ? shown(el, v)"));
+        let mut result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if mask {
+            mask_extracted_urls(&mut result);
+        }
+        Some(result)
+    }
+
+    /// Every secret of the stand-in page: typed into a password field and mirrored
+    /// into its attributes and its wrapper, hidden and token inputs, a CSRF meta tag,
+    /// credentials in addresses (relative, srcset, meta refresh) and a CSP nonce.
+    const STUB_SECRETS: [&str; 11] = [
+        "hunter2",
+        "hiddenvalue1",
+        "tokenvalue2",
+        "tokenvalue3",
+        "tokenvalue4",
+        "urlvalue5",
+        "urlvalue6",
+        "urlvalue7",
+        "urlvalue8",
+        "urlvalue9",
+        "noncevalue11",
+    ];
+
+    /// An outside caller reads none of them through any field, attribute or the
+    /// markup; the app's own agents read them all.
+    #[test]
+    fn dom_extract_hides_every_secret_from_an_outside_caller_only() {
+        let Some(outside) = extract_from_stub_page(true) else {
+            return;
+        };
+        let outside = outside.to_string();
+        for secret in STUB_SECRETS.iter().chain(&["urlvalue10"]) {
+            assert!(!outside.contains(secret), "{secret} in {outside}");
+        }
+        // What is not secret stays readable.
+        for open in [
+            "A shop",
+            "shoes",
+            "/login?next=/home",
+            "https://shop.test/reset?token=****",
+            "/r?token=****",
+            "/a.png?token=**** 1x, /b.png?token=**** 2x",
+            "0; url=/next?access_token=****",
+            "Reset",
+            "\"pw\"",
+        ] {
+            assert!(outside.contains(open), "{open} not in {outside}");
+        }
+        let app = extract_from_stub_page(false).unwrap().to_string();
+        for secret in STUB_SECRETS {
+            assert!(app.contains(secret), "{secret} not in {app}");
         }
     }
 

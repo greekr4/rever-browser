@@ -51,9 +51,7 @@ fn mask_link_targets(markdown: &str) -> String {
     while let Some(at) = rest.find("](") {
         let (head, tail) = rest.split_at(at + 2);
         out.push_str(head);
-        let end = tail
-            .find(|c: char| c == ')' || c.is_whitespace())
-            .unwrap_or(tail.len());
+        let end = target_end(tail);
         // The converter writes `&` as `&amp;`, which would hide the next name.
         let target = tail[..end].replace("&amp;", "&");
         out.push_str(&rever_core::secret_scan::mask_url_secrets(&target));
@@ -61,6 +59,23 @@ fn mask_link_targets(markdown: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where a link target written by the converter ends: at the first `)` or space
+/// (a title follows) that no backslash escapes. The converter encodes the ASCII
+/// spaces of an address, so any other space is part of it.
+fn target_end(tail: &str) -> usize {
+    let mut chars = tail.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            ')' | ' ' | '\t' | '\n' => return at,
+            _ => {}
+        }
+    }
+    tail.len()
 }
 
 fn truncate(markdown: &str) -> String {
@@ -216,6 +231,34 @@ mod tests {
         let html = format!("<p>{}</p>", "긴글".repeat(20_000));
         let markdown = html_to_markdown(&html);
         assert!(markdown.contains("[markdown truncated"), "{markdown}");
+    }
+
+    /// A `)` escaped inside an address, or a non-ASCII space, does not end it early.
+    #[tokio::test]
+    async fn link_targets_with_parens_and_odd_spaces_are_masked_whole() {
+        use crate::test_support::FakeBrowser;
+        use rever_tools_api::caller::as_external;
+        let html = "<p><a href='https://x.test/a_(1)?token=t1'>one</a> \
+            <a href='https://x.test/b\u{a0}c?q=1&amp;token=t2' title='T'>two</a></p>";
+        let browser = FakeBrowser::answering([
+            Ok(Value::String(html.into())),
+            Ok(Value::String(html.into())),
+        ]);
+        let outside = as_external(markdown_section(&browser)).await;
+        assert!(
+            outside.contains("[one](https://x.test/a_\\(1\\)?token=****)"),
+            "{outside}"
+        );
+        assert!(outside.contains("token=****"), "{outside}");
+        assert!(
+            !outside.contains("t1") && !outside.contains("t2"),
+            "{outside}"
+        );
+        let app = markdown_section(&browser).await;
+        assert!(
+            app.contains("token=t1") && app.contains("token=t2"),
+            "{app}"
+        );
     }
 
     /// Link targets keep their secrets for the app and lose them for an outside caller.
