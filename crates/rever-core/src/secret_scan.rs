@@ -397,6 +397,83 @@ pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// Each whitespace-separated piece of `text` with its URL credentials masked, so a
+/// relative address, every candidate of a `srcset` and a meta refresh
+/// (`0; url=/p?token=…`) are covered as well as one absolute URL. A relative
+/// address needs no base: the names in its query decide, as in an absolute one.
+/// Text with no `?`, `#` or `@` comes back as it is.
+pub fn mask_url_pieces(text: &str) -> Cow<'_, str> {
+    if !text.contains(['?', '#', '@']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        let word = chunk.trim_end_matches(char::is_whitespace);
+        // A `srcset` comma after an address without a descriptor.
+        let core = word.trim_end_matches(',');
+        // `//host/p` has no scheme for the user information check.
+        match core.strip_prefix("//") {
+            Some(rest) => {
+                let masked = mask_url_secrets(&format!("x://{rest}")).into_owned();
+                out.push_str("//");
+                out.push_str(masked.strip_prefix("x://").unwrap_or(&masked));
+            }
+            None => out.push_str(&mask_url_secrets(core)),
+        }
+        out.push_str(&chunk[core.len()..]);
+    }
+    if out == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+/// Serialized HTML with the URL credentials in every double-quoted attribute value
+/// masked by [`mask_url_pieces`] (`innerHTML` quotes every value that way and writes
+/// `&` as `&amp;`). Text that only looks like `x="…"` is masked too, which can only
+/// hide more.
+pub fn mask_html_urls(html: &str) -> Cow<'_, str> {
+    let mut out = String::with_capacity(html.len());
+    let mut changed = false;
+    let mut rest = html;
+    while let Some(at) = rest.find("=\"") {
+        let (head, tail) = rest.split_at(at + 2);
+        out.push_str(head);
+        let end = tail.find('"').unwrap_or(tail.len());
+        let value = &tail[..end];
+        let plain = value.replace("&amp;", "&");
+        match mask_url_pieces(&plain) {
+            Cow::Owned(masked) => {
+                out.push_str(&masked.replace('&', "&amp;"));
+                changed = true;
+            }
+            Cow::Borrowed(_) => out.push_str(value),
+        }
+        rest = &tail[end..];
+    }
+    if !changed {
+        return Cow::Borrowed(html);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Whether `text` names a value for a credential parameter, as `token=ab` or
+/// `?access_token=x*` do: a test of it would read a value the masks hide. Decided
+/// by the parameter name alone. A value of only `*` names nothing.
+pub fn names_secret_value(text: &str) -> bool {
+    text.split(['?', '&', '#', ';', '*', '/', ' ', '\t', '\n'])
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(name, value)| {
+            let name = url::form_urlencoded::parse(name.trim().as_bytes())
+                .next()
+                .map(|(name, _)| name.into_owned())
+                .unwrap_or_default();
+            !value.trim().is_empty() && is_secret_param(&name)
+        })
+}
+
 /// Headers whose value is a URL that can carry the same credentials.
 fn is_url_header(name: &str) -> bool {
     ["referer", "location", "content-location"]
@@ -601,6 +678,67 @@ pub fn scan_request(entry: &StoredRequest) -> Vec<Hit> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_pieces_cover_relative_addresses_srcset_and_refresh() {
+        assert_eq!(mask_url_pieces("/reset?token=abc"), "/reset?token=****");
+        assert_eq!(
+            mask_url_pieces("a.jpg?token=1 1x, b.jpg?token=2 2x,c.jpg?token=3"),
+            "a.jpg?token=**** 1x, b.jpg?token=**** 2x,c.jpg?token=****"
+        );
+        assert_eq!(
+            mask_url_pieces("0; url=/p?q=1&access_token=x"),
+            "0; url=/p?q=1&access_token=****"
+        );
+        assert_eq!(
+            mask_url_pieces("//u:p@h.test/p?token=t"),
+            "//****@h.test/p?token=****"
+        );
+        assert_eq!(
+            mask_url_pieces("a.jpg?token=1, b.jpg"),
+            "a.jpg?token=****, b.jpg"
+        );
+        for plain in ["Hello there", "What? key=value", "a@b.test", "?q=1&page=2"] {
+            assert!(
+                matches!(mask_url_pieces(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_urls_are_masked_in_every_attribute() {
+        let html = "<a href=\"/r?q=1&amp;token=t1\">x</a><img srcset=\"a.jpg?sig=1&amp;token=t2 2x\" alt=\"a=b\"><meta content=\"0;url=/p?code=c&amp;state=s\">";
+        assert_eq!(
+            mask_html_urls(html),
+            "<a href=\"/r?q=1&amp;token=****\">x</a><img srcset=\"a.jpg?sig=1&amp;token=**** 2x\" alt=\"a=b\"><meta content=\"0;url=/p?code=****&amp;state=s\">"
+        );
+        let plain = "<a href=\"/x?q=1&amp;page=2\">y</a>";
+        assert!(matches!(mask_html_urls(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_pattern_that_names_a_credential_value_is_spotted() {
+        for text in [
+            "token=ab",
+            "*?access_token=x*",
+            "/r?q=1&Token=1",
+            "acc%65ss_token=z",
+            "x#id_token=a",
+        ] {
+            assert!(names_secret_value(text), "{text}");
+        }
+        for text in [
+            "token=",
+            "token=****",
+            "*/order/*",
+            "q=token",
+            "page=2&sort=a",
+            "code=a",
+        ] {
+            assert!(!names_secret_value(text), "{text}");
+        }
+    }
+
     use serde_json::json;
 
     use super::*;

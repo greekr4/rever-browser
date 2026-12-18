@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use rever_core::secret_scan::names_secret_value;
 use rever_tools_api::caller::is_external;
 use serde_json::{Value, json};
 
@@ -72,7 +73,7 @@ pub(crate) fn target(selector: &str) -> Result<Value, String> {
 /// secret field. Any other attribute may mirror typed text and is guarded:
 /// `pattern` (a confirm field gets the password as its pattern) and `title` (a
 /// field that shows its own text as a tooltip) among them.
-const STATIC_ATTRIBUTES: &[&str] = &[
+pub const STATIC_ATTRIBUTES: &[&str] = &[
     "accept",
     "action",
     "alt",
@@ -131,6 +132,12 @@ const XPATH_COST_REFUSAL: &str = "Refused: this xpath costs too much to run for 
 const CSS_ONE_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value or content attribute once at most. Pick one value per call. Or use text=, role= or a ref.";
 const CSS_COST_REFUSAL: &str = "Refused: a css selector from outside Rever may use :has() once at most. Or use text=, role= or a ref.";
 
+/// Address attributes: snapshots show them with credential values masked, so a
+/// test of a credential value in them would read what the mask hides.
+const URL_ATTRIBUTES: [&str; 4] = ["href", "src", "action", "formaction"];
+
+const URL_SECRET_REFUSAL: &str = "Refused: a selector from outside Rever may not test a credential value in an address, such as [href*=\"token=ab\"]. Test the path or another part of the address, or use text=, role= or a ref.";
+
 /// Attributes that hold a value the page does not show: what was typed into a
 /// field or a hidden token (`value`), and a CSRF meta tag (`content`).
 const HIDDEN_VALUE_ATTRIBUTES: [&str; 2] = ["value", "content"];
@@ -187,7 +194,15 @@ fn refuse_for_outside(selector: &str) -> Result<Vec<String>, String> {
 
 /// The selector as the CSS tokenizer sees it: escapes decoded, comments dropped and
 /// each string emptied to `""`, so only syntax is left to look at.
+#[cfg(test)]
 fn css_syntax(css: &str) -> String {
+    css_syntax_and_strings(css).0
+}
+
+/// [`css_syntax`] and the decoded text of each string, in order: the n-th `""` of
+/// the syntax held the n-th string.
+fn css_syntax_and_strings(css: &str) -> (String, Vec<String>) {
+    let mut strings = Vec::new();
     // The CSS input preprocessing: CR LF, CR and FF are one line feed.
     let css = css.replace("\r\n", "\n").replace(['\r', '\u{c}'], "\n");
     let mut out = String::new();
@@ -256,27 +271,27 @@ fn css_syntax(css: &str) -> String {
                 }
             }
             '"' | '\'' => {
+                let mut text = String::new();
                 while let Some(inner) = chars.next() {
                     match inner {
-                        '\\' => {
-                            let _ = escape(&mut chars);
-                        }
+                        '\\' => text.extend(escape(&mut chars)),
                         q if q == c => break,
                         '\n' => break,
-                        _ => {}
+                        _ => text.push(inner),
                     }
                 }
+                strings.push(text);
                 out.push_str("\"\"");
             }
             _ => out.push(c),
         }
     }
-    out.to_lowercase()
+    (out.to_lowercase(), strings)
 }
 
 /// Answers the attributes the selector tests for a value.
 fn check_css(css: &str) -> Result<Vec<String>, String> {
-    let syntax = css_syntax(css);
+    let (syntax, strings) = css_syntax_and_strings(css);
     let mut tested = Vec::new();
     let chars: Vec<char> = syntax.chars().collect();
     let space = |c: char| c.is_whitespace();
@@ -320,6 +335,26 @@ fn check_css(css: &str) -> Result<Vec<String>, String> {
         if chars.get(after).is_some_and(|&c| c != ']') && !name.is_empty() {
             tested.push(name.clone());
         }
+        if URL_ATTRIBUTES.contains(&name.as_str()) {
+            // The operand: the string after the operator, the n-th one of the selector.
+            let mut j = after;
+            while chars.get(j).is_some_and(|c| "~|^$*".contains(*c)) {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'=') {
+                j += 1;
+                skip(&mut j);
+                if chars.get(j) == Some(&'"') {
+                    let nth = chars[..j].iter().filter(|c| **c == '"').count() / 2;
+                    if strings
+                        .get(nth)
+                        .is_some_and(|text| names_secret_value(text))
+                    {
+                        return Err(URL_SECRET_REFUSAL.to_owned());
+                    }
+                }
+            }
+        }
         // `value` holds what was typed or a hidden token, `content` a CSRF meta tag.
         if !HIDDEN_VALUE_ATTRIBUTES.contains(&name.as_str()) {
             continue;
@@ -359,14 +394,20 @@ fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
     let lower = xpath.to_lowercase();
     // Outside string literals, with the spaces XPath allows between tokens removed.
     let mut code = String::new();
+    let mut literals: Vec<String> = Vec::new();
     let mut quote = None;
     let mut depth = 0usize;
     for c in lower.chars() {
         match quote {
             Some(q) if c == q => quote = None,
-            Some(_) => {}
+            Some(_) => {
+                if let Some(literal) = literals.last_mut() {
+                    literal.push(c);
+                }
+            }
             None if c == '\'' || c == '"' => {
                 quote = Some(c);
+                literals.push(String::new());
                 code.push(' ');
             }
             None if c.is_whitespace() => {}
@@ -399,6 +440,13 @@ fn check_xpath(xpath: &str) -> Result<Vec<String>, String> {
         if !local.is_empty() {
             tested.push(local);
         }
+    }
+    if tested
+        .iter()
+        .any(|name| URL_ATTRIBUTES.contains(&name.as_str()))
+        && literals.iter().any(|text| names_secret_value(text))
+    {
+        return Err(URL_SECRET_REFUSAL.to_owned());
     }
     // Axes inside a predicate run once per node it tests; siblings nest to s^n.
     let nested_axis = [
@@ -523,6 +571,35 @@ mod tests {
         );
         // Counted in characters, not bytes.
         assert!(check(&"한".repeat(MAX_SELECTOR_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn outside_callers_cannot_test_a_credential_value_in_an_address() {
+        for selector in [
+            "a[href*=\"token=ab\"]",
+            "a[href^='/reset?access_token=x']",
+            "form[ACTION$=\"?Token=1\"]",
+            "button[formaction*=\"t\\6f ken=a\"]",
+            "img[src~=\"x?token=1\"]",
+            "xpath=//a[contains(@href,'token=ab')]",
+        ] {
+            assert_eq!(
+                outside(selector),
+                Err(URL_SECRET_REFUSAL.to_owned()),
+                "{selector}"
+            );
+            // The app's own agents keep them.
+            assert_eq!(check(selector), Ok(()), "{selector}");
+        }
+        for selector in [
+            "a[href*=\"/order/\"]",
+            "a[href*=\"token=\"]",
+            "a[href*=\"page=2\"]",
+            "a[title=\"token=ab\"][href]",
+            "xpath=//a[contains(@href,'/order/')]",
+        ] {
+            assert_eq!(outside(selector), Ok(()), "{selector}");
+        }
     }
 
     #[test]

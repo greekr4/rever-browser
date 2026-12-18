@@ -59,6 +59,52 @@ let d = h; try {{ d = decodeURI(h); }} catch (e) {{}} return m(h) || m(d); }})({
     )
 }
 
+/// [`url_check`] in Rust, for an outside caller: the page hands over its address
+/// and the pattern is matched against it with credential values masked, as every
+/// address an outside caller reads is. Tried encoded and decoded.
+fn url_matches(pattern: &str, href: &str) -> bool {
+    let pieces = url_pieces(pattern);
+    let matches = |u: &str| {
+        if pieces.len() == 1 {
+            return u.contains(pieces[0]);
+        }
+        let Some(mut rest) = u.strip_prefix(pieces[0]) else {
+            return false;
+        };
+        for piece in &pieces[1..pieces.len() - 1] {
+            let Some(at) = rest.find(piece) else {
+                return false;
+            };
+            rest = &rest[at + piece.len()..];
+        }
+        rest.ends_with(pieces[pieces.len() - 1])
+    };
+    let masked = rever_core::secret_scan::mask_url_secrets(href);
+    let decoded = percent_decode(&masked);
+    matches(&masked) || decoded.as_deref().is_some_and(matches)
+}
+
+/// `decodeURI` near enough: `%XX` sequences that make UTF-8. `None` when they do not.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = text
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The check for a load state: `domcontentloaded` holds once the document is
 /// parsed and `load` once every subresource is in too. The schema enum has
 /// already refused any other value.
@@ -69,6 +115,8 @@ fn load_state_check(state: &str) -> &'static str {
         "document.readyState !== 'loading'"
     }
 }
+
+const URL_SECRET_REFUSAL: &str = "Refused: `url` may not name a credential value such as token=ab from outside Rever. Addresses show those values as ****. Wait for the path instead.";
 
 /// What the engine answers for a tab that closed while a wait polled it.
 const TAB_CLOSED: &str = "the tab is closed";
@@ -126,6 +174,8 @@ tool!(
             rever_snapshot::check_selector(selector)?;
         }
         // Script checks for the other conditions, one answer each.
+        let outside = rever_tools_api::caller::is_external();
+        let url_pattern = wanted("url");
         let mut checks: Vec<String> = Vec::new();
         for (key, value) in &given {
             checks.push(match *key {
@@ -140,7 +190,15 @@ tool!(
                             "`url` is longer than {MAX_URL_PATTERN_CHARS} characters"
                         ));
                     }
-                    url_check(value)
+                    if outside {
+                        if rever_core::secret_scan::names_secret_value(value) {
+                            return Err(URL_SECRET_REFUSAL.to_owned());
+                        }
+                        // Matched here against the masked address.
+                        "location.href".to_owned()
+                    } else {
+                        url_check(value)
+                    }
                 }
                 _ => load_state_check(value).to_owned(),
             });
@@ -173,7 +231,19 @@ tool!(
             if !checks.is_empty() {
                 match eval_in_page(browser.as_ref(), &expr).await {
                     Ok(Value::Array(found)) if found.len() == checks.len() => {
-                        answers = Some(found.iter().map(truthy).collect());
+                        let script_keys = given.iter().filter(|(key, _)| *key != "selector");
+                        answers = Some(
+                            found
+                                .iter()
+                                .zip(script_keys)
+                                .map(|(answer, (key, _))| match (*key, url_pattern) {
+                                    ("url", Some(pattern)) if outside => answer
+                                        .as_str()
+                                        .is_some_and(|href| url_matches(pattern, href)),
+                                    _ => truthy(answer),
+                                })
+                                .collect(),
+                        );
                     }
                     Ok(_) => {}
                     Err(error) if ENGINE_BUSY.contains(&error.as_str()) => {
@@ -410,6 +480,50 @@ mod tests {
             [format!(
                 "evaluate:[{}]",
                 url_call("[\"/a\\\\b\u{2028}</script>\\\"\"]")
+            )]
+        );
+    }
+
+    /// An outside caller's pattern is matched against the address with credential
+    /// values masked, so a wait cannot read them one guess at a time.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_url_wait_sees_the_masked_address() {
+        let href = || Ok(json!(["https://a.test/cb?code=abc&state=s&q=%ED%95%9C"]));
+        let (browser, ctx) = context(FakeBrowser::answering((0..6).map(|_| href())));
+        let ready = |out: Result<String, String>| {
+            serde_json::from_str::<Value>(&out.unwrap()).unwrap()["ready"] == true
+        };
+        let guess = json!({ "url": "*code=a*", "timeoutMs": 100 });
+        assert!(!ready(
+            as_external(call(&BrowserWaitFor, &ctx, guess)).await
+        ));
+        assert_eq!(browser.calls()[0], "evaluate:[location.href]");
+        let path = json!({ "url": "*/cb?code=****&state=s*" });
+        assert!(ready(as_external(call(&BrowserWaitFor, &ctx, path)).await));
+        let decoded = json!({ "url": "q=\u{d55c}" });
+        assert!(ready(
+            as_external(call(&BrowserWaitFor, &ctx, decoded)).await
+        ));
+        // A pattern naming a credential value is refused before the page.
+        let calls = browser.calls().len();
+        let named = json!({ "url": "*?token=ab*" });
+        let refused = as_external(call(&BrowserWaitFor, &ctx, named)).await;
+        assert_eq!(refused, Err(URL_SECRET_REFUSAL.to_owned()));
+        assert_eq!(browser.calls().len(), calls);
+    }
+
+    /// The app's own agents match the page's own address, credentials and all.
+    #[tokio::test(start_paused = true)]
+    async fn an_in_app_url_wait_matches_in_the_page() {
+        let (browser, ctx) = context(FakeBrowser::answering([Ok(json!([true]))]));
+        call(&BrowserWaitFor, &ctx, json!({ "url": "*?token=ab*" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            browser.calls(),
+            [format!(
+                "evaluate:[{}]",
+                url_call("[\"\",\"?token=ab\",\"\"]")
             )]
         );
     }
