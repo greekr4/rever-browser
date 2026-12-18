@@ -2,9 +2,12 @@
 //! in a sidebar. Either one is also the window's title bar, as in Chrome: the traffic
 //! lights sit at its left end and its empty part drags the window.
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString,
-    TextRun, Window, div, img, prelude::*, px,
+    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, FontWeight,
+    MouseButton, MouseDownEvent, Rgba, SharedString, TextRun, Window, div, img, point, prelude::*,
+    px, rgb,
 };
 use rever_ui_kit::theme::Theme;
 
@@ -19,6 +22,50 @@ pub(crate) const STRIP_HEIGHT: f32 = 40.0;
 /// start at x=14 (main.rs) and span ~54px at the native 20px pitch, so the green button
 /// ends near 68px; 90 leaves a ~22px gap after it, the clear space Chrome and Safari keep.
 const TRAFFIC_LIGHTS_WIDTH: f32 = 90.0;
+
+/// The ring of an agent tab's favicon, as the pill's edge glow.
+const AGENT_RING: u32 = 0x3ddc84;
+
+/// An agent tab's favicon in a 1.5px green ring 2px out; the gap shows the tab's own
+/// color. The ring pulses while the tab waits for the user (`Some(true)`). Drawn over
+/// the tab's padding, so the tab keeps its width.
+fn agent_ring(ring: Option<bool>, favicon: AnyElement) -> AnyElement {
+    let Some(pulsing) = ring else {
+        return favicon;
+    };
+    let ring = div()
+        .flex_none()
+        .m(px(-3.5))
+        .p(px(2.0))
+        .border(px(1.5))
+        .border_color(rgb(AGENT_RING))
+        .rounded(px(5.5))
+        .debug_selector(|| "agent-ring".to_owned())
+        .child(favicon);
+    if !pulsing {
+        return ring.into_any_element();
+    }
+    // The pill dot's pulse: a halo grows and fades once every 1.6 seconds.
+    ring.with_animation(
+        "agent-ring-pulse",
+        Animation::new(Duration::from_millis(1600)).repeat(),
+        |ring, progress| {
+            let eased = 1.0 - (1.0 - progress).powi(2);
+            ring.shadow(vec![BoxShadow {
+                color: Rgba {
+                    a: 0.55 * (1.0 - eased),
+                    ..rgb(AGENT_RING)
+                }
+                .into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(6.5 * eased),
+                inset: false,
+            }])
+        },
+    )
+    .into_any_element()
+}
 
 /// Width of the sidebar the tabs are listed in.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
@@ -429,19 +476,24 @@ impl Browser {
                 let browser = browser.clone();
                 cx.new(|_| TabCard { browser, tab: id }).into()
             })
-            .child(match tab.favicon.clone() {
-                Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
-                None if tab.kind == TabKind::Client => icon("client", 16.0, dim).into_any_element(),
-                None if tab.kind.is_scan() => div()
-                    .w(px(16.0))
-                    .flex_none()
-                    .font_family(super::redteam::MONO)
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(gpui::rgb(super::redteam::CRT_GREEN))
-                    .child("❯")
-                    .into_any_element(),
-                None => icon("globe", 16.0, dim).into_any_element(),
-            })
+            .child(agent_ring(
+                self.favicon_ring(index),
+                match tab.favicon.clone() {
+                    Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
+                    None if tab.kind == TabKind::Client => {
+                        icon("client", 16.0, dim).into_any_element()
+                    }
+                    None if tab.kind.is_scan() => div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .font_family(super::redteam::MONO)
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(gpui::rgb(super::redteam::CRT_GREEN))
+                        .child("❯")
+                        .into_any_element(),
+                    None => icon("globe", 16.0, dim).into_any_element(),
+                },
+            ))
             // The title, unless the tab is too narrow and shows its favicon only.
             // Right padding keeps the ellipsis off the tab's edge and the close
             // button, so a long title fades out with clear space instead of a hard cut.

@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
+use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
 use rever_tools_api::tool::{BoxFuture, Browser, Cookie, DialogRecord, Input, PageInfo, TabInfo};
 use serde_json::Value;
 use servo::{
@@ -53,6 +54,18 @@ pub enum Command {
     OpenTab(String, bool, Answer<(usize, crate::engine::TabId)>),
     /// Close the tab with this `TabInfo::number`.
     CloseTab(u32, Answer<()>),
+    /// Give the tab with this number to the user, with the agent's reason.
+    HandOff(u32, String, Answer<()>),
+    /// Answered when the user gives the tab with this number back, stops or closes it.
+    WaitForUser(u32, Answer<UserOutcome>),
+    /// An approval on the pill of the tab with this number, for at most the duration.
+    AskApproval(
+        u32,
+        ApprovalKind,
+        String,
+        std::time::Duration,
+        Answer<Approval>,
+    ),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -289,6 +302,24 @@ impl Browser for AppBrowser {
 
     fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
         self.ask(|answer| Command::CloseTab(number, answer))
+    }
+
+    fn hand_off(&self, number: u32, reason: String) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::HandOff(number, reason, answer))
+    }
+
+    fn wait_for_user(&self, number: u32) -> BoxFuture<'_, Result<UserOutcome, String>> {
+        self.ask(|answer| Command::WaitForUser(number, answer))
+    }
+
+    fn request_user_approval(
+        &self,
+        number: u32,
+        kind: ApprovalKind,
+        detail: String,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'_, Result<Approval, String>> {
+        self.ask(|answer| Command::AskApproval(number, kind, detail, timeout, answer))
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {

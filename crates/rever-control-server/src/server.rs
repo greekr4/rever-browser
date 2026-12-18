@@ -9,8 +9,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_scope::scope::scope_off_warning;
-use rever_tool_profile::external_access::{APPROVAL_REQUIRED, external_may_call, refusal_message};
+use rever_tool_profile::external_access::{
+    APPROVAL_REQUIRED, DRIVE_TOOLS, external_may_call, refusal_message,
+};
 use rever_tools_api::caller::as_external;
+use rever_tools_api::handoff::held_refusal;
 use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -437,8 +440,17 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let runtime = shared.runtime.clone();
         let inner = shared.clone();
         // A socket thread is not a runtime thread, so blocking here is safe.
-        let result = runtime
-            .block_on(async move { inner.call_with_activity(tool, &name, args, access).await });
+        let result = runtime.block_on(async move {
+            // The user holds the tab this drive call acts on: only their button on
+            // the pill gives it back. Reading the page stays open.
+            if access == Access::ReadOnly && DRIVE_TOOLS.contains(&name.as_str()) {
+                let tabs = inner.context.browser.tabs().await.unwrap_or_default();
+                if let Some(refusal) = held_refusal(&name, &args, &tabs) {
+                    return err(refusal);
+                }
+            }
+            inner.call_with_activity(tool, &name, args, access).await
+        });
         match serde_json::to_value(result) {
             Ok(value) => rever_control::socket::Reply::result(value),
             Err(e) => rever_control::socket::Reply::error(e.to_string()),

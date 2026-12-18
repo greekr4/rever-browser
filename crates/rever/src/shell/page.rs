@@ -86,6 +86,7 @@ impl Browser {
                 if types_text(&event.keystroke) && input_method_active() {
                     return;
                 }
+                this.user_touched_page(cx);
                 this.on_key(KeyState::Down, &event.keystroke);
                 // Handled: otherwise the system types the same character again
                 // through the input handler.
@@ -115,7 +116,18 @@ impl Browser {
             .children(self.color_overlay(theme, cx))
             .children(self.memory_overlay(theme))
             .children(self.preedit_overlay(theme))
+            .children(self.handoff_overlay(cx))
             .into_any_element()
+    }
+
+    /// The hand-off pill and the agent's edge glow, drawn by the app over the page so
+    /// a page can neither fake them nor press them. None on a tab no agent holds.
+    fn handoff_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.handoff_pill_state();
+        let shown = state.is_some();
+        self.handoff_pill
+            .update(cx, |pill, cx| pill.set_state(state, cx));
+        shown.then(|| self.handoff_pill.clone().into_any_element())
     }
 
     /// The development build's memory and frame rate readout, in the page's bottom-left corner. It
@@ -444,6 +456,7 @@ impl Browser {
             return self.choose_context(None, cx);
         }
         window.focus(&self.page_focus, cx);
+        self.user_touched_page(cx);
         let point = self.page_point(event.position);
         let tab = self.active_id();
         // Cmd and a click on a link opens it in a new tab behind this one, as in Chrome;
@@ -603,6 +616,7 @@ impl EntityInputHandler for Browser {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.user_touched_page(cx);
         let form = self.engine.ime_is_form_control();
         let steps = plan_commit(form, &mut self.composing, text);
         self.hide_preedit(cx);

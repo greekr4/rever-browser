@@ -104,6 +104,9 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("dialog_history", CORE),
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
+    // Added in this build: an agent hands a sign in or a CAPTCHA to the user in any profile.
+    ("browser_hand_off", CORE),
+    ("browser_wait_for_user", CORE),
     // browse only (33)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
@@ -445,7 +448,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 15] = [
+    const ADDED_IN_RUST: [&str; 17] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -461,6 +464,8 @@ mod tests {
         "http_smuggling_probe",
         "ssrf_probe",
         "run_steps",
+        "browser_hand_off",
+        "browser_wait_for_user",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
@@ -585,11 +590,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_64_within_budget_120() {
+    fn browse_84_reverse_116_probe_66_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 64);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 84);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 116);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 66);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -691,7 +696,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 83);
+        assert_eq!(names.len(), 85);
     }
 
     #[test]

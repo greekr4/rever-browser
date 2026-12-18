@@ -88,6 +88,7 @@ use space::{SCAN_SPACE, Space, SpaceId};
 mod agent;
 mod chat;
 pub(crate) mod discoveries;
+mod handoff;
 pub(crate) mod redteam;
 mod space;
 mod tab_control;
@@ -1766,6 +1767,10 @@ pub(crate) struct Browser {
     pub browser_import: Entity<BrowserImportModal>,
     /// Notices in the window's corner, such as an agent's cookie import.
     pub page_toast: Entity<rever_ui_menus::page_event_toast::PageEventToast>,
+    /// The hand-off pill over the page: who drives the shown tab, and the user's buttons.
+    pub handoff_pill: Entity<rever_ui_menus::handoff_pill::HandoffPill>,
+    /// Agents waiting for tabs the user holds, and approvals waiting for the user.
+    handoffs: handoff::Handoffs,
     /// The profiles, each a window of its own. Only the app's first window lists them.
     // shortcut: its toolbar button is off screen on the owner's request, so the menu
     // cannot be opened; give it a place (the ⋮ menu) before profiles are needed again.
@@ -2020,6 +2025,21 @@ impl Browser {
                 let settle = |ms| executor.timer(Duration::from_millis(ms));
                 // Let the first frame paint before touching anything.
                 settle(1800).await;
+                // The hand-off pill and the favicon ring: no agent (as before this
+                // feature), the agent driving, waiting for the user, taken over, and
+                // an approval.
+                for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+                    for scene in ["none", "driving", "waiting", "took-over", "approval"] {
+                        let _ = this.update(cx, |this, cx| {
+                            this.theme_mode = mode;
+                            this.rebuild_views(cx);
+                            this.ui_shot_handoff(scene, cx);
+                        });
+                        settle(900).await;
+                        report_shot(&dir, &format!("handoff-{scene}-{suffix}.png"));
+                    }
+                }
+                let _ = this.update(cx, |this, cx| this.ui_shot_handoff("none", cx));
                 // Seed two captured requests for the Comparer and a sample rule for
                 // the Match & Replace editor, once, so both shots have content.
                 let _ = this.update(cx, |this, _| {
@@ -2908,6 +2928,15 @@ impl Browser {
         let page_toast = cx.new(|_| {
             rever_ui_menus::page_event_toast::PageEventToast::new(|_, _, _| {}, look.clone())
         });
+        let handoff_pill = cx.new(|_| {
+            let this = this.clone();
+            rever_ui_menus::handoff_pill::HandoffPill::new(
+                move |action, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.press_pill(action, cx));
+                },
+                look.clone(),
+            )
+        });
         // The conversation the app was closed with comes back, and the rest is one
         // click away in the history menu.
         let chat_history = ChatHistory::load(stores.storage.as_ref());
@@ -3070,6 +3099,8 @@ impl Browser {
             onboarding,
             browser_import,
             page_toast,
+            handoff_pill,
+            handoffs: handoff::Handoffs::default(),
             profile_menu,
             proxy_button,
             window_label,
@@ -4122,6 +4153,8 @@ impl Browser {
 
     /// Take the tab at `index` out of the list and end its page.
     fn drop_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // An agent waiting for this tab learns it closed; its approval is denied.
+        self.handoffs.closed(self.tabs[index].id);
         let mut tab = take_tab(
             &mut self.tabs,
             index,
@@ -4877,6 +4910,10 @@ impl Browser {
                         command.refuse(error);
                         continue;
                     }
+                    if let Some(error) = self.held_refusal(&command).filter(|_| external) {
+                        command.refuse(error);
+                        continue;
+                    }
                     self.tool_acted = Some(Instant::now());
                     self.tool_external = external;
                     let driven = match &*command {
@@ -5013,6 +5050,7 @@ impl Browser {
                             number: tab.id.0,
                             opened_by: tab.control.opened_by,
                             popup_at: tab.control.popup_at,
+                            control: tab.control.state.clone(),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5167,6 +5205,13 @@ impl Browser {
                 Command::CloseTab(number, answer) => {
                     let _ = answer.send(self.close_numbered_tab(number, external, window, cx));
                     cx.notify();
+                }
+                Command::HandOff(number, reason, answer) => {
+                    let _ = answer.send(self.hand_off(number, &reason, cx));
+                }
+                Command::WaitForUser(number, answer) => self.wait_for_user(number, answer),
+                Command::AskApproval(number, kind, detail, timeout, answer) => {
+                    self.ask_approval(number, kind, detail, timeout, answer, cx);
                 }
                 // Unwrapped above; a mark is never nested.
                 Command::ByAgent(..) => {}

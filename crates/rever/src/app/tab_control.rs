@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use gpui::{Context, Window};
+use rever_tools_api::handoff::{ControlState, user_control_refusal};
 use rever_tools_api::tool::TabOwner;
 
 use super::space::SCAN_SPACE;
@@ -18,12 +19,16 @@ pub(crate) const AGENT_TAB_BUDGET: usize = 6;
 // each call from start to end if a user's popup gets counted as the agent's.
 pub(crate) const ACTING_WINDOW: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TabControl {
     pub opened_by: TabOwner,
     /// Epoch milliseconds when an outside agent's action opened this tab as a popup;
     /// 0 for any other tab.
     pub popup_at: u64,
+    /// Who holds the tab while an agent works in it: the agent, or the user it was
+    /// handed to. `None` for the user's own tab until an agent hands it off. Only the
+    /// user's buttons on the pill give a held tab back (see `handoff`).
+    pub state: Option<ControlState>,
 }
 
 impl TabControl {
@@ -37,6 +42,7 @@ impl TabControl {
                 TabOwner::User
             },
             popup_at: 0,
+            state: external.then_some(ControlState::Agent),
         }
     }
 
@@ -46,6 +52,7 @@ impl TabControl {
             Self {
                 opened_by: TabOwner::Agent,
                 popup_at: now_ms,
+                state: Some(ControlState::Agent),
             }
         } else {
             Self::default()
@@ -72,6 +79,16 @@ pub(crate) fn close_refusal(tab: &Tab, external: bool) -> Option<String> {
     }
     if tab.space == SCAN_SPACE {
         return Some("This tab belongs to the scan. It closes when the scan ends.".to_owned());
+    }
+    // The user holds it: an outside agent may not close it under them.
+    if let Some(state) = tab
+        .control
+        .state
+        .as_ref()
+        .filter(|state| state.user_has_it())
+        && external
+    {
+        return Some(user_control_refusal(tab.id.0, state));
     }
     tab.control
         .opened_by
@@ -131,9 +148,12 @@ mod tests {
             TabControl::popup(true, 5),
             TabControl {
                 opened_by: TabOwner::Agent,
-                popup_at: 5
+                popup_at: 5,
+                state: Some(ControlState::Agent),
             }
         );
+        assert_eq!(TabControl::opened(true).state, Some(ControlState::Agent));
+        assert_eq!(TabControl::opened(false).state, None);
         assert_eq!(TabControl::popup(false, 5), TabControl::default());
     }
 
@@ -155,6 +175,18 @@ mod tests {
         let mut scan = tab(TabOwner::Agent);
         scan.space = SCAN_SPACE;
         assert!(close_refusal(&scan, false).is_some());
+    }
+
+    #[test]
+    fn an_outside_caller_never_closes_a_tab_the_user_holds() {
+        let mut held = tab(TabOwner::Agent);
+        held.control.state = Some(ControlState::UserTookOver);
+        let refusal = close_refusal(&held, true).unwrap_or_default();
+        assert!(refusal.contains("the user has control"), "{refusal}");
+        // The app's own agent and the agent's own tab otherwise close as before.
+        assert_eq!(close_refusal(&held, false), None);
+        held.control.state = Some(ControlState::Agent);
+        assert_eq!(close_refusal(&held, true), None);
     }
 
     #[test]
