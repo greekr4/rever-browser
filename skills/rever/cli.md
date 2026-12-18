@@ -169,8 +169,10 @@ call that takes longer than 30 seconds stops, since the page may not answer.
 
 Each row of `browser_tabs --action list` shows an id like `t3` and who opened
 the tab (`agent` or `user`). Pass the id as `--tab t3` to any tool. It stays
-the same when another tab closes. An index does not. Tabs you open are
-`agent` tabs. A popup your action opens is one too, and the result says
+the same when another tab closes. An index does not. `browser_click_selector`
+and its hover and type forms are the exception. They act in the selected tab
+only and refuse `--tab`, so select the tab first. Tabs you open are `agent`
+tabs. A popup your action opens is one too, and the result says
 `[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
 Agents may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never

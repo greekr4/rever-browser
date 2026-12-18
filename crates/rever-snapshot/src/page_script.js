@@ -995,7 +995,7 @@ function (command, arg) {
     const parts = g.parts || []
     const words = g.cursorWords || []
     const cursor = (lower) => {
-      let rest = lower.replace(/[_.-]/g, '')
+      let rest = lower.replace(/[_.$-]/g, '')
       let paging = false
       for (const word of words) {
         paging = paging || (word !== 'token' && rest.includes(word))
