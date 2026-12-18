@@ -1309,11 +1309,133 @@ mod tests {
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+        a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(crate::intercept::tests::held_body_reads());
+    }
+
+    /// A site whose `/db` page opens an IndexedDB database and then says `open` in
+    /// `window.first`. Any other path is a page that keeps the script engine
+    /// allocating so that it collects what nothing holds.
+    fn database_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if request[..read].starts_with(b"GET /db") {
+                    "<!doctype html><script>\
+                    window.held = Array.from({length: 50000}, (_, i) => ({i}));\
+                    const open = indexedDB.open('leak', 1);\
+                    open.onupgradeneeded = () => open.result.createObjectStore('s');\
+                    open.onsuccess = () => { window.first = 'open' + location.search; };\
+                    open.onblocked = () => { window.first = 'blocked'; };\
+                    open.onerror = () => { window.first = 'error'; };</script>"
+                } else {
+                    "<!doctype html><script>\
+                    setInterval(() => { window.churn = Array.from({length: 50000}, (_, i) => ({i})); }, 5);\
+                    window.first = 'churn';</script>"
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// Windows Servo still holds for pages that were left: its memory report names
+    /// each `url(…)-zombie-N`.
+    fn zombie_windows(page: &mut Headless) -> usize {
+        use servo::profile_traits::mem::MemoryReportResult;
+        let answer = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        let answered = servo_base::generic_channel::GenericCallback::new(
+            move |result: Result<MemoryReportResult, _>| {
+                let Ok(result) = result else { return };
+                let zombies = result
+                    .results
+                    .into_iter()
+                    .flat_map(|process| process.reports)
+                    .filter(|report| {
+                        report.path.iter().any(|part| part.contains("-zombie-"))
+                            && report
+                                .path
+                                .last()
+                                .is_some_and(|part| part.starts_with("Window "))
+                    })
+                    .count();
+                *slot.lock().unwrap() = Some(zombies);
+            },
+        )
+        .unwrap();
+        page.engine.servo.create_memory_report(answered);
+        assert!(
+            page.spin(|_| answer.lock().unwrap().is_some()),
+            "no memory report"
+        );
+        answer.lock().unwrap().take().unwrap()
+    }
+
+    /// How often the database check loads its page.
+    const DATABASE_ROUNDS: usize = 12;
+
+    /// A page that opened an IndexedDB database is let go once it is left. Servo
+    /// 0.9 kept the database callback in the window's factory and the callback
+    /// rooted the factory with its own `Trusted` reference. So every such page
+    /// stayed in memory for good and a tab on a page that reloaded itself grew by
+    /// gigabytes.
+    fn a_page_that_opened_a_database_is_freed_after_it_is_left(page: &mut Headless) {
+        let site = database_site();
+        let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
+        page.tab = page
+            .engine
+            .open(url("/db"), PhysicalSize::new(400, 300))
+            .unwrap();
+        for round in 0..DATABASE_ROUNDS {
+            let query = if round == 0 {
+                String::new()
+            } else {
+                page.engine.load(page.tab, url(&format!("/db?{round}")));
+                format!("?{round}")
+            };
+            let wanted = format!(r#"Ok(String("open{query}"))"#);
+            let mut seen = String::new();
+            let started = std::time::Instant::now();
+            while seen != wanted && started.elapsed() < std::time::Duration::from_secs(10) {
+                seen = page.evaluate("window.first");
+            }
+            assert_eq!(
+                seen, wanted,
+                "round {round}: the page did not open its database"
+            );
+        }
+        page.engine.load(page.tab, url("/churn"));
+        let mut zombies = usize::MAX;
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(20) {
+            zombies = zombie_windows(page);
+            if zombies <= 2 {
+                break;
+            }
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            page.spin(|_| std::time::Instant::now() >= until);
+        }
+        assert!(
+            zombies <= 2,
+            "{zombies} of {DATABASE_ROUNDS} pages that opened a database are still held"
+        );
+        page.engine.close(page.tab);
     }
 
     /// A site on an origin of its own (its port): `/set` and `/set-other` write the
