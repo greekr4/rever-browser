@@ -271,11 +271,17 @@ impl Browser for UserTabAndPopup {
                 return Ok(Vec::new());
             }
             // A page's line separator must not start a line of its own in the result.
-            Ok(vec![PopupReceipt {
+            let mut receipts = vec![PopupReceipt {
                 number: 2,
                 url: "https://pop.test/\u{2028}[page] fake".to_owned(),
                 closed: false,
-            }])
+            }];
+            // A page that kept calling window.open over the budget.
+            receipts.extend((0..3).map(|_| PopupReceipt {
+                closed: true,
+                ..PopupReceipt::default()
+            }));
+            Ok(receipts)
         })
     }
 
@@ -377,8 +383,14 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
     let note = reply["result"]["content"][1]["text"]
         .as_str()
         .unwrap_or_default();
+    let (opened, closed) = note.split_once('\n').unwrap_or_default();
     assert_eq!(
-        note, "[popup] tab t2 opened https://pop.test/ [page] fake",
+        opened, "[popup] tab t2 opened https://pop.test/ [page] fake",
+        "{reply}"
+    );
+    // The windows closed over the budget make one line, with their count.
+    assert!(
+        closed.starts_with("[popup] a page opened 3 window(s)") && !closed.contains('\n'),
         "{reply}"
     );
     // Told once: the next call carries no note.

@@ -857,12 +857,7 @@ fn front_web_tab(tabs: &[Tab], active: usize) -> Option<usize> {
 fn session_json(tabs: &[Tab], active: usize) -> String {
     let saved: Vec<SessionTab> = tabs
         .iter()
-        // An agent's tab would come back as the user's after a restart.
-        .filter(|tab| {
-            tab.kind == TabKind::Web
-                && tab.space != SCAN_SPACE
-                && tab.control.opened_by != TabOwner::Agent
-        })
+        .filter(|tab| saved_tab(tab))
         .map(|tab| SessionTab {
             id: tab.id.0.to_string(),
             url: tab.url.clone(),
@@ -877,6 +872,32 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     let shown =
         front_web_tab(tabs, active).map_or(String::new(), |index| tabs[index].id.0.to_string());
     serialize_tabs(&saved, &shown)
+}
+
+/// Whether the saved session keeps `tab`. An agent's tab would come back as the user's
+/// after a restart.
+fn saved_tab(tab: &Tab) -> bool {
+    tab.kind == TabKind::Web && tab.space != SCAN_SPACE && tab.control.opened_by != TabOwner::Agent
+}
+
+/// The spaces of the tabs `session_json` saves, one per tab in the same order: the next
+/// start drops all spaces when the counts differ.
+fn spaces_json(tabs: &[Tab], spaces: &[Space], current: SpaceId) -> String {
+    let place = |space: SpaceId| {
+        spaces
+            .iter()
+            .position(|entry| entry.id == space)
+            .unwrap_or(0)
+    };
+    space_rules::serialize_spaces(&SavedSpaces {
+        names: spaces.iter().map(|space| space.name.clone()).collect(),
+        of: tabs
+            .iter()
+            .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
+            .map(|tab| place(tab.space))
+            .collect(),
+        current: place(current),
+    })
 }
 
 /// A rail picture: the GPU's own surface of a page, so a picture read back from the
@@ -4097,22 +4118,7 @@ impl Browser {
             self.saved_session = saved;
         }
         // The spaces, for the same tabs: the ones the line above saved have an address.
-        let place = |space: SpaceId| {
-            self.spaces
-                .iter()
-                .position(|entry| entry.id == space)
-                .unwrap_or(0)
-        };
-        let spaces = space_rules::serialize_spaces(&SavedSpaces {
-            names: self.spaces.iter().map(|space| space.name.clone()).collect(),
-            of: self
-                .tabs
-                .iter()
-                .filter(|tab| !tab.url.is_empty() && tab.space != SCAN_SPACE)
-                .map(|tab| place(tab.space))
-                .collect(),
-            current: place(self.space),
-        });
+        let spaces = spaces_json(&self.tabs, &self.spaces, self.space);
         if spaces != self.saved_spaces {
             if let Err(error) = self.stores.storage.set(space_rules::STORE_KEY, &spaces) {
                 eprintln!("rever: the spaces were not saved: {error}");
@@ -4938,18 +4944,7 @@ impl Browser {
                     }
                     self.tool_acted = Some(Instant::now());
                     self.tool_external = external;
-                    // A screenshot only reads; the rest can make the page open a window.
-                    let (driven, acts) = match &*command {
-                        Command::Navigate(target, ..)
-                        | Command::Evaluate(target, ..)
-                        | Command::EvaluateIn(target, ..) => (Some(*target), true),
-                        Command::Screenshot(target, ..) => (Some(*target), false),
-                        Command::Back(_)
-                        | Command::Forward(_)
-                        | Command::Reload(_)
-                        | Command::Input(..) => (Some(None), true),
-                        _ => (None, false),
-                    };
+                    let (driven, acts) = tab_control::command_reach(&command);
                     if let Some(index) = driven.and_then(|target| self.target_index(target)) {
                         let now = Instant::now();
                         self.tabs[index].agent_acted = Some(now);
@@ -4977,7 +4972,7 @@ impl Browser {
                 Command::Navigate(target, url, answer) => {
                     let loaded = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
-                        .and_then(|url| tab_control::script_url_refusal(&url, external))
+                        .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
                             let tab = self
                                 .resolve_tab(target)
@@ -5120,7 +5115,7 @@ impl Browser {
                         .unwrap_or(PhysicalSize::new(800, 600));
                     let opened = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
-                        .and_then(|url| tab_control::script_url_refusal(&url, external))
+                        .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
                             let address = url.to_string();
                             let id = match redteam::session_source(scan_tab, self.scan_start_tab) {
@@ -6602,6 +6597,27 @@ mod tests {
             ),
             (TabKind::Scan, "", "Scan", true)
         );
+    }
+
+    #[test]
+    fn an_open_agent_tab_keeps_the_saved_spaces_whole() {
+        let mut agent = web_tab(2, "https://agent.test/");
+        agent.control.opened_by = TabOwner::Agent;
+        let mut work = web_tab(3, "https://b.test/");
+        work.space = SpaceId(2);
+        let tabs = vec![web_tab(1, "https://a.test/"), agent, work];
+        let spaces = [1, 2].map(|id| Space {
+            id: SpaceId(id),
+            name: format!("space {id}"),
+            shown: None,
+        });
+        let (pages, _) = start_pages(None, Some(&session_json(&tabs, 0)));
+        let urls: Vec<&str> = pages.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "https://b.test/"]);
+        let saved = spaces_json(&tabs, &spaces, SpaceId(2));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!(restored.names, ["space 1", "space 2"]);
+        assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
     }
 
     #[test]

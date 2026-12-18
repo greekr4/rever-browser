@@ -18,8 +18,8 @@ use rever_snapshot::snapshot::{
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{
-    BoxFuture, SCRIPT_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
-    ToolRegistry, is_script_url, one_line,
+    BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
+    ToolRegistry, one_line, outside_may_load,
 };
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -387,7 +387,7 @@ tool!(
     ),
     |ctx, args| {
         let url = args.str("url");
-        script_url_check(url)?;
+        outside_url_check(url)?;
         if let Some(block) = scope_block_for_url(Some(url)) {
             return Err(block);
         }
@@ -802,11 +802,11 @@ const SELECTOR: &str = "Selector: a ref (r12), text=Save, text=\"Save\" (exact),
 const TABS_LEGEND: &str =
     "* = selected. Use the id (t3) as `tab`: it stays the same when other tabs close.";
 
-/// An outside caller's `javascript:` address is refused: it would run script of its
-/// choosing in the page. The app checks the parsed address again.
-fn script_url_check(url: &str) -> Result<(), String> {
-    if is_external() && is_script_url(url) {
-        return Err(SCRIPT_URL_REFUSAL.to_owned());
+/// An outside caller opens only http, https and `about:blank`. The app checks the
+/// parsed address again, for every tool that loads one.
+fn outside_url_check(url: &str) -> Result<(), String> {
+    if is_external() && !outside_may_load(url) {
+        return Err(OUTSIDE_URL_REFUSAL.to_owned());
     }
     Ok(())
 }
@@ -847,7 +847,7 @@ tool!(
             if url.is_empty() {
                 return Err("url required for action \"open\"".to_owned());
             }
-            script_url_check(url)?;
+            outside_url_check(url)?;
             if let Some(blocked) = scope_block_for_url(Some(url)) {
                 return Err(blocked);
             }
@@ -1447,7 +1447,10 @@ tool!(
   const CAP = {PER_NODE_CHARS};
   const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
   const secretKind = {SECRET_KIND_JS};
-  const shown = (el, v) => {mask} && secretKind(el) ? '•'.repeat(String(v).length) : v;
+  const hiddenInput = (el) => el.tagName.toUpperCase() === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'hidden';
+  // What an outside caller reads as dots: secret fields and hidden inputs, as in htmlOf.
+  const masked = (el) => {mask} && (secretKind(el) !== '' || hiddenInput(el));
+  const shown = (el, v) => masked(el) ? '•'.repeat(String(v).length) : v;
   // The markup of a secret or hidden field's value attribute, hidden from an outside caller.
   const htmlOf = (el) => {{
     if (!{mask}) return el.innerHTML || '';
@@ -1465,7 +1468,7 @@ tool!(
   const matched = nodes.length;
   const items = nodes.slice(0, limit).map((el, index) => {{
     const out = {{ index }};
-    if (fields.includes('text')) out.text = clip((el.innerText || el.textContent || '').trim());
+    if (fields.includes('text')) out.text = clip(shown(el, (el.innerText || el.textContent || '').trim()));
     if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
     if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
     if (fields.includes('value') && 'value' in el) out.value = shown(el, el.value);
@@ -3498,7 +3501,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_outside_caller_may_not_open_a_javascript_address() {
+    async fn an_outside_caller_may_not_open_a_file_or_script_address() {
         use rever_tools_api::caller::as_external;
         let (browser, ctx) = context(FakeBrowser::new());
         for (tool, args) in [
@@ -3507,13 +3510,21 @@ mod tests {
                 json!({ "url": " javascript:alert(1)" }),
             ),
             (
+                &BrowserNavigate as &dyn Tool,
+                json!({ "url": "File:///etc/passwd" }),
+            ),
+            (
                 &BrowserTabs,
                 json!({ "action": "open", "url": "JAVA\tSCRIPT:alert(1)" }),
+            ),
+            (
+                &BrowserTabs,
+                json!({ "action": "open", "url": "view-source:https://a.test/" }),
             ),
         ] {
             assert_eq!(
                 as_external(call(tool, &ctx, args)).await,
-                Err(SCRIPT_URL_REFUSAL.to_owned())
+                Err(OUTSIDE_URL_REFUSAL.to_owned())
             );
         }
         assert!(browser.calls().is_empty());
@@ -3767,16 +3778,21 @@ mod tests {
         call(&DomExtract, &ctx, args).await.unwrap();
         let calls = browser.calls();
         assert!(
-            calls[0].contains("const shown = (el, v) => true && secretKind(el)"),
+            calls[0].contains(
+                "const masked = (el) => true && (secretKind(el) !== '' || hiddenInput(el));"
+            ),
             "{}",
             calls[0]
         );
-        assert!(calls[1].contains("const shown = (el, v) => false && secretKind(el)"));
+        assert!(calls[1].contains("const masked = (el) => false && ("));
         // The markup an outside agent gets has secret and hidden values as dots too.
         assert!(calls[0].contains("if (!true) return el.innerHTML || '';"));
         assert!(calls[1].contains("if (!false) return el.innerHTML || '';"));
         for expr in &calls {
             assert!(expr.contains("out.value = shown(el, el.value)"));
+            // A hidden input's value attribute and a secret textarea's text too.
+            assert!(expr.contains("=== 'value' ? shown(el, v) : v"));
+            assert!(expr.contains("out.text = clip(shown(el, "));
             assert!(expr.contains("one-time-code") && expr.contains("startsWith('cc-')"));
             assert!(expr.contains("out.html = clip(htmlOf(el))"));
             assert!(expr.contains("=== 'hidden'"));

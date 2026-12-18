@@ -92,8 +92,8 @@ the same when another tab closes. An index does not. Tabs you open are
 `[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
 Agents may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
-an index. You cannot close the user's tabs. Outside agents cannot open
-`javascript:` addresses.
+an index. You cannot close the user's tabs. Outside agents open only `http`
+and `https` addresses and `about:blank`.
 
 When your task is done, call `browser_tabs --action finish --keep t3`. Finish
 closes the tabs of every outside agent, not only yours. List in `--keep` the
@@ -152,8 +152,10 @@ values starting with `{` or `[` are JSON. A step file stops at the first failed
 step, prints the results so far and exits 1 (3 for a refused call). Long
 results are joined for up to 200 pages; if a footer remains, pass its resultId
 and offset to `tool_result_more`. Screenshots are saved to `REVER_SHOT_DIR` or
-the temp folder and the path goes to stderr. If the app and revb versions
-differ, check names with `revb list`.
+the temp folder and the path goes to stderr. Notes after the result (a
+`[popup]` or a dialog the page opened) print after it on stdout, or under
+`notes` when the result is JSON. If the app and revb versions differ, check
+names with `revb list`.
 
 Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in
