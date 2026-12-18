@@ -47,6 +47,36 @@ fn human(ctx: &ToolContext) -> Arc<HumanInput> {
     ctx.state::<HumanInput>()
 }
 
+/// How long an outside agent's call may hold the gesture locks, its wait included.
+const OUTSIDE_CALL: Duration = Duration::from_secs(30);
+
+/// The same for the app's own agent.
+const APP_CALL: Duration = Duration::from_secs(120);
+
+/// Run a call that takes the gesture locks within a time limit. A page that never
+/// answers would keep them, and the input lock is shared by every tab. When the
+/// limit cuts the call, its locks drop and a button it held down is let go.
+pub(crate) async fn bounded<T>(
+    ctx: &ToolContext,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let limit = if is_external() {
+        OUTSIDE_CALL
+    } else {
+        APP_CALL
+    };
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result,
+        Err(_) => {
+            human(ctx).let_go(&ctx.browser).await;
+            Err(format!(
+                "Stopped: the action took longer than {} seconds, so the page may not answer. Take a snapshot, then try again.",
+                limit.as_secs()
+            ))
+        }
+    }
+}
+
 /// Resolve the tab a gesture acts in and take its locks ([`HumanInput::hold_tab`]).
 pub(crate) async fn hold_tab(ctx: &ToolContext, tab: Option<usize>) -> Result<TabHold, String> {
     human(ctx).hold_tab(ctx.browser.as_ref(), tab).await
@@ -1145,6 +1175,33 @@ mod tests {
         let scrolled = human.scroll(&ctx.browser, 100_000.0, None).await;
         assert_ne!(scrolled, Err(TOO_LONG.to_owned()));
         assert!(browser.inputs().len() - wheels >= 900);
+    }
+
+    /// A call whose page never answers stops at the limit: its locks drop and the
+    /// button it held down is let go. Outside agents get a shorter limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_gesture_stops_and_lets_go() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let human = human(&ctx);
+        let stuck = || async {
+            let _held = hold_tab(&ctx, None).await?;
+            let down = Input::MouseDown { x: 5.0, y: 6.0 };
+            human
+                .press(&ctx.browser, down, Input::MouseUp { x: 5.0, y: 6.0 })
+                .await?;
+            std::future::pending::<Result<(), String>>().await
+        };
+        let start = tokio::time::Instant::now();
+        let app = bounded(&ctx, stuck()).await.unwrap_err();
+        assert!(app.contains("longer than 120 seconds"), "{app}");
+        assert!(start.elapsed() >= Duration::from_secs(120));
+        assert_eq!(
+            browser.inputs().last(),
+            Some(&Input::MouseUp { x: 5.0, y: 6.0 })
+        );
+        assert!(hold_tab(&ctx, None).await.is_ok());
+        let outside = as_external(bounded(&ctx, stuck())).await.unwrap_err();
+        assert!(outside.contains("longer than 30 seconds"), "{outside}");
     }
 
     fn two_tabs(browser: &FakeBrowser, active: usize) {

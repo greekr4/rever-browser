@@ -402,9 +402,12 @@ tool!(
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         // Not while a gesture in that tab is between its check and its keys.
-        let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
-        browser.navigate(url).await?;
-        drop(held);
+        let tab_index = tab.as_ref().map(|tab| tab.index);
+        crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            browser.navigate(url).await
+        })
+        .await?;
         // The TypeScript swept as soon as the new document was parsed. `Browser`
         // has no such moment to hook, so the sweep is fired once the navigation
         // has been handed over; it is cosmetic either way.
@@ -550,7 +553,7 @@ fn sends_pays_or_leaves(name: &str) -> bool {
     sends_or_leaves || pay_verb || (pay_noun && !views)
 }
 
-tool!(
+gesture_tool!(
     BrowserClick,
     ToolDef::new(
         "browser_click",
@@ -595,7 +598,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserHover,
     ToolDef::new(
         "browser_hover",
@@ -616,7 +619,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserType,
     ToolDef::new(
         "browser_type",
@@ -680,7 +683,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserScrollElement,
     ToolDef::new(
         "browser_scroll_element",
@@ -722,7 +725,7 @@ fn point_arg(args: &crate::Args, key: &str) -> Point {
     }
 }
 
-tool!(
+gesture_tool!(
     BrowserDraw,
     ToolDef::new(
         "browser_draw",
@@ -745,7 +748,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserPaste,
     crate::insert_text::def(
         "browser_paste",
@@ -890,9 +893,11 @@ tool!(
             }
         };
         // Not while a gesture in the selected tab is between its check and its keys.
-        let held = crate::gestures::hold_tab(ctx, None).await?;
-        ctx.browser.select_tab(index).await?;
-        drop(held);
+        crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, None).await?;
+            ctx.browser.select_tab(index).await
+        })
+        .await?;
         let url = one_line(&tabs[index].url);
         Ok(snapshot_after(ctx, &format!("selected tab {index}: {url}")).await)
     }
@@ -983,7 +988,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserFileUpload,
     ToolDef::new(
         "browser_file_upload",
@@ -1025,9 +1030,11 @@ tool!(
     |ctx, args| {
         let direction = args.str("direction");
         // Not while a gesture in the selected tab is between its check and its keys.
-        let held = crate::gestures::hold_tab(ctx, None).await?;
-        navigate_history(ctx, direction).await?;
-        drop(held);
+        crate::gestures::bounded(ctx, async {
+            let _held = crate::gestures::hold_tab(ctx, None).await?;
+            navigate_history(ctx, direction).await
+        })
+        .await?;
         let settle = Settle {
             idle_ms: 300,
             timeout_ms: 3000,
@@ -1041,7 +1048,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserClickModified,
     ToolDef::new(
         "browser_click_modified",
@@ -1075,7 +1082,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserDrag,
     ToolDef::new(
         "browser_drag",
@@ -1095,7 +1102,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserPressKey,
     ToolDef::new(
         "browser_press_key",
@@ -1146,7 +1153,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserSelectOption,
     ToolDef::new(
         "browser_select_option",
@@ -1201,7 +1208,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserClickSelector,
     ToolDef::new(
         "browser_click_selector",
@@ -1220,7 +1227,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserHoverSelector,
     ToolDef::new(
         "browser_hover_selector",
@@ -1239,7 +1246,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserTypeSelector,
     ToolDef::new(
         "browser_type_selector",
@@ -1267,7 +1274,7 @@ tool!(
     }
 );
 
-tool!(
+gesture_tool!(
     BrowserScroll,
     ToolDef::new(
         "browser_scroll",
@@ -3074,7 +3081,9 @@ mod tests {
         assert!(!asked(&browser, "secret") && !asked(&browser, "focusSecret"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real time: the wheel steps pause on rever-snapshot's thread timer, which a
+    // paused clock does not see, so the gesture time limit would fire at once.
+    #[tokio::test]
     async fn container_scroll_writes_rounded_landing_position() {
         let browser = FakeBrowser::new().with_actions([
             json!({ "ok": { "canScroll": true, "scrollTop": 0 } }),

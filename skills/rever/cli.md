@@ -126,7 +126,9 @@ value such as `[value="pro"]`, and only once in a selector. Xpath may not test
 it. On a page with a password, one-time code or card field, a selector may not
 test an attribute that field or an element around it carries, such as
 `data-value`. Names and test hooks such as `id` or `data-test` stay open. So do
-widget state such as `data-state` and ARIA state such as `aria-expanded`. Escapes such
+widget state such as `data-state` and ARIA state such as `aria-expanded`. When
+the password field has a `value` attribute, even an empty one, `[value="pro"]`
+is refused there: pick a radio with `role=radio[name="Pro"]`. Escapes such
 as `.md\:flex` and comments work. Costly xpath is refused: keep paths and axes
 out of `[ ]`, leave out `following::` and `preceding::`, and use at most 4
 descendant steps (`//` or `descendant::`). A name with `]` in it works when
@@ -149,7 +151,8 @@ One action at a time drives the selected tab. A call that comes while another
 one runs waits a few seconds, then says "Another action is still running in
 this tab". Wait for it to end, then try again. Outside Rever `browser_type`
 takes at most 200 characters and `browser_press_key` at most 50 presses. An
-action stops after 15 seconds. Use `browser_insert_text` for longer text.
+action stops after 15 seconds. Use `browser_insert_text` for longer text. A
+call that takes longer than 30 seconds stops, since the page may not answer.
 
 ## Your tabs
 

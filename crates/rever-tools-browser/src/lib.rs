@@ -39,6 +39,16 @@ macro_rules! tool {
     };
 }
 
+/// [`tool!`] for a tool that holds the gesture locks: the body runs within
+/// [`gestures::bounded`], so a page that never answers cannot keep them.
+macro_rules! gesture_tool {
+    ($name:ident, $def:expr, |$ctx:ident, $args:ident| $body:block) => {
+        tool!($name, $def, |$ctx, $args| {
+            $crate::gestures::bounded($ctx, async { $body }).await
+        });
+    };
+}
+
 pub mod action_marks;
 pub mod browser;
 pub mod cdp_eval;

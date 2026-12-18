@@ -1106,19 +1106,32 @@ function (command, arg) {
   const partOfField = (cover, el) => {
     if (isOtherLayer(cover, el)) return false
     const wrapper = parentOf(el) && (parentOf(parentOf(el)) || parentOf(el))
-    let control = false
+    const f = el.getBoundingClientRect()
+    const inField = (node) => {
+      const c = node.getBoundingClientRect()
+      return c.left >= f.left - 4 && c.top >= f.top - 4 &&
+        c.left + c.width <= f.left + f.width + 4 && c.top + c.height <= f.top + f.height + 4
+    }
+    // A label of the field focuses it. Any other label works its own control.
+    const ownLabel = (label) => {
+      for (let p = el; p; p = parentOf(p)) if (p === label) return true
+      const id = attr(label, 'for')
+      return !!id && id === attr(el, 'id')
+    }
     let p = cover
     for (let i = 0; p && p !== wrapper && i < 64; p = parentOf(p), i++) {
+      // Every box from the cover up to the wrapper sits in the field's box, so a
+      // small piece of a header or banner around the field does not pass.
+      if (!inField(p)) return false
       const tag = p.tagName.toUpperCase()
       const role = attr(p, 'role').toLowerCase()
-      if (/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(tag) || role === 'button' || role === 'link') control = true
+      if (/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(tag)) return false
+      if (tag === 'LABEL' && !ownLabel(p)) return false
+      if (/^(button|link|checkbox|radio|switch|tab|menuitem|menuitemcheckbox|menuitemradio|option)$/.test(role)) return false
     }
-    if (!wrapper || p !== wrapper || control) return false
-    const f = el.getBoundingClientRect()
-    const c = cover.getBoundingClientRect()
-    return c.left >= f.left - 4 && c.top >= f.top - 4 &&
-      c.left + c.width <= f.left + f.width + 4 && c.top + c.height <= f.top + f.height + 4
+    return !!wrapper && p === wrapper
   }
+
 
   // Commit text into the editable `el` names in one step, as an IME commit or a paste
   // does: no key events, and the system clipboard is never read or written. With

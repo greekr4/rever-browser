@@ -3965,7 +3965,15 @@ mod tests {
                 .starts_with("the element is covered by dialog \"Promo\"")
         );
         // Typing does not press through a sticky header or a banner over the field.
-        for key in ["headerForTyping", "bannerForTyping"] {
+        // Nor through a small piece of a header over flat markup, or a label of
+        // another control. The field's own label is part of it.
+        assert!(said("ownLabelForTyping")["ok"].is_object());
+        for key in [
+            "headerForTyping",
+            "bannerForTyping",
+            "flatHeaderForTyping",
+            "otherLabelForTyping",
+        ] {
             let error = said(key)["error"].as_str().unwrap().to_owned();
             assert!(error.starts_with("the element is covered by"), "{key}");
         }

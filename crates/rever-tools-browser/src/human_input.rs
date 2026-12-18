@@ -55,6 +55,8 @@ pub struct HumanInput {
     /// The locks a gesture holds from its secret check to its last key, so no
     /// other call acts in between.
     gestures: Mutex<HashMap<Lane, Arc<tokio::sync::Mutex<()>>>>,
+    /// The release of a button a gesture holds down, sent if the gesture is cut short.
+    release: Mutex<Option<Input>>,
 }
 
 /// What a gesture lock guards. `Browser::input` has no tab: keys, presses and the
@@ -71,8 +73,8 @@ enum Lane {
 const OUTSIDE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a call of the app's own agent waits: longer than an outside agent's
-/// gesture may run ([`OUTSIDE_HOLD`]), so one never fails the other.
-const APP_WAIT: Duration = Duration::from_secs(20);
+/// gesture may run ([`OUTSIDE_HOLD`]) and its setup, so one never fails the other.
+const APP_WAIT: Duration = Duration::from_secs(35);
 
 /// How long an outside agent's keys, presses or wheel steps run under the lock.
 pub(crate) const OUTSIDE_HOLD: Duration = Duration::from_secs(15);
@@ -145,6 +147,7 @@ impl Default for HumanInput {
             // xorshift never leaves zero.
             rng: Mutex::new((now_ms() ^ nanos.rotate_left(32) ^ here) | 1),
             gestures: Mutex::default(),
+            release: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -178,13 +181,16 @@ impl HumanInput {
         browser: &dyn Browser,
         tab: Option<usize>,
     ) -> Result<TabHold, String> {
-        let selected = active_index(browser).await;
-        let index = tab.or(selected);
+        let mut selected = active_index(browser).await;
         let input = if tab.is_none() || tab == selected {
-            Some(self.wait(Lane::Input).await?)
+            let input = self.wait(Lane::Input).await?;
+            // The selected tab could change while this call waited.
+            selected = active_index(browser).await;
+            Some(input)
         } else {
             None
         };
+        let index = tab.or(selected);
         let tab = match index {
             Some(index) => Some(self.wait(Lane::Tab(index)).await?),
             None => None,
@@ -194,6 +200,33 @@ impl HumanInput {
             _input: input,
             _tab: tab,
         })
+    }
+
+    /// Send a press and remember its release, so a gesture cut short can let go.
+    pub(crate) async fn press(
+        &self,
+        browser: &Arc<dyn Browser>,
+        down: Input,
+        up: Input,
+    ) -> Result<(), String> {
+        *lock(&self.release) = Some(up);
+        browser.input(down).await
+    }
+
+    /// Send the release of [`Self::press`].
+    async fn release(&self, browser: &Arc<dyn Browser>, up: Input) -> Result<(), String> {
+        *lock(&self.release) = None;
+        browser.input(up).await
+    }
+
+    /// Let go of a button a gesture cut short still holds down.
+    pub(crate) async fn let_go(&self, browser: &Arc<dyn Browser>) {
+        let up = lock(&self.release).take();
+        if let Some(up) = up {
+            // shortcut: a page that does not answer the release either keeps the
+            // button down; the next press sends a new one.
+            let _ = tokio::time::timeout(Duration::from_secs(2), browser.input(up)).await;
+        }
     }
 
     /// `Math.random()`: uniform in [0, 1).
@@ -280,8 +313,18 @@ impl HumanInput {
             };
             for _ in 0..pairs {
                 for (down, low, high) in [(true, 30.0, 70.0), (false, 30.0, 60.0)] {
-                    let press = Input::MouseButton { x, y, down, button };
-                    browser.input(press).await?;
+                    let input = Input::MouseButton { x, y, down, button };
+                    if down {
+                        let up = Input::MouseButton {
+                            x,
+                            y,
+                            down: false,
+                            button,
+                        };
+                        self.press(browser, input, up).await?;
+                    } else {
+                        self.release(browser, input).await?;
+                    }
                     self.pause(low, high).await;
                 }
             }
@@ -298,10 +341,12 @@ impl HumanInput {
             );
         };
         press(true);
-        browser.input(Input::MouseDown { x, y }).await?;
+        let up = Input::MouseUp { x, y };
+        self.press(browser, Input::MouseDown { x, y }, up.clone())
+            .await?;
         self.pause(45.0, 95.0).await;
         press(false);
-        browser.input(Input::MouseUp { x, y }).await
+        self.release(browser, up).await
     }
 
     /// Press at one point, move while held, release at another — one gesture.
@@ -320,7 +365,8 @@ impl HumanInput {
             x: from.x,
             y: from.y,
         };
-        browser.input(down).await?;
+        let up = Input::MouseUp { x: to.x, y: to.y };
+        self.press(browser, down, up.clone()).await?;
         self.pause(80.0, 160.0).await;
 
         // Intermediate moves with the button held. A single jump to the target is
@@ -335,7 +381,7 @@ impl HumanInput {
         }
 
         self.pause(60.0, 140.0).await;
-        browser.input(Input::MouseUp { x: to.x, y: to.y }).await?;
+        self.release(browser, up).await?;
         *lock(&self.cursor) = to;
         Ok(())
     }

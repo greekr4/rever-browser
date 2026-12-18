@@ -69,7 +69,9 @@ pub(crate) fn target(selector: &str) -> Result<Value, String> {
 
 /// Attributes a page sets itself and never from what a person types (names, test
 /// hooks, widget and ARIA state), so a test of their value says nothing about a
-/// secret field. Any other attribute may mirror typed text and is guarded.
+/// secret field. Any other attribute may mirror typed text and is guarded:
+/// `pattern` (a confirm field gets the password as its pattern) and `title` (a
+/// field that shows its own text as a tooltip) among them.
 const STATIC_ATTRIBUTES: &[&str] = &[
     "accept",
     "action",
@@ -111,7 +113,6 @@ const STATIC_ATTRIBUTES: &[&str] = &[
     "method",
     "minlength",
     "name",
-    "pattern",
     "placeholder",
     "readonly",
     "rel",
@@ -121,7 +122,6 @@ const STATIC_ATTRIBUTES: &[&str] = &[
     "src",
     "tabindex",
     "target",
-    "title",
     "type",
 ];
 
@@ -467,6 +467,12 @@ mod tests {
             json!(["aria-valuetext", "data-initial-value"])
         );
         assert_eq!(guarded("xpath=//div[@data-v='1']"), json!(["data-v"]));
+        // A confirm field whose pattern is the typed password, a tooltip of the text.
+        assert_eq!(
+            guarded("input[type=password][pattern^=h]"),
+            json!(["pattern"])
+        );
+        assert_eq!(guarded("input[title*=\"a\"]"), json!(["title"]));
         // Attributes a person never types into, and a bare presence test, need no guard.
         for selector in [
             "input[type=email][name=q]",
