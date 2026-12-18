@@ -3835,6 +3835,10 @@ mod tests {
         assert_eq!(at("bareShadow"), (400., 60.));
         assert!(error("cssMany").ends_with("no ref button \"Item 4\"\nand 1 more"));
         assert_eq!(error("cssInvalid"), "the selector is not valid css: div >");
+        // The engine does not parse :has() yet: the error says what to use instead.
+        assert!(error("cssHas").ends_with(
+            "The browser does not support :has() yet. Use xpath with a predicate such as xpath=//li[a], or role= or text="
+        ));
         assert_eq!(
             error("cssHidden"),
             "no element matches selector: #archive (1 hidden)"
@@ -3933,7 +3937,9 @@ mod tests {
         // refused whatever the selector guesses, matched or not.
         assert_eq!(said("mirrored"), refused("data-value"));
         assert_eq!(said("valueOnSecretPage"), refused("value"));
-        assert_eq!(said("aroundTheField"), refused("data-state"));
+        assert_eq!(said("aroundTheField"), refused("data-mirror"));
+        // By name: an empty attribute is refused too, so a value never decides.
+        assert_eq!(said("emptyOnTheField"), refused("data-echo"));
         assert_eq!(said("inShadow"), refused("data-value"));
         // Other elements, and pages with no secret field, keep their attribute selectors.
         for key in ["otherElement", "noGuard", "noSecretField"] {
@@ -3958,6 +3964,11 @@ mod tests {
                 .unwrap()
                 .starts_with("the element is covered by dialog \"Promo\"")
         );
+        // Typing does not press through a sticky header or a banner over the field.
+        for key in ["headerForTyping", "bannerForTyping"] {
+            let error = said(key)["error"].as_str().unwrap().to_owned();
+            assert!(error.starts_with("the element is covered by"), "{key}");
+        }
     }
 
     #[test]

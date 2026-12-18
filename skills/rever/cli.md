@@ -94,6 +94,9 @@ Every `*_selector` tool takes one of these forms:
 - `xpath=//button`
 - `css=#q` or plain CSS such as `#q`. Open shadow roots are searched too.
 
+The browser does not support `:has()` yet. Use xpath with a predicate such as
+`xpath=//li[a]` instead, or `role=` or `text=`.
+
 A selector must match exactly one visible element. If it matches none or
 several, the error lists up to 5 candidates with their refs. Pick one of those
 refs instead of taking another snapshot. A candidate shown as `no ref` has no
@@ -104,15 +107,17 @@ means the element has a box that is not empty or transparent. It can still be
 scrolled out of view. A native checkbox, radio or file input hidden with
 opacity 0 under a styled label is not visible: reach it through its label or
 `role=checkbox[name="..."]`. A click is refused when something else covers the
-element's centre. Typing is refused only when another layer such as a dialog
-covers the field, not for a placeholder inside it. Selectors do not look inside
+element's centre. Typing is refused when something that is not part of the
+field covers it. A dialog does, and so do a sticky header and a banner. A
+placeholder or a label inside the field does not. Selectors do not look inside
 frames: use a ref from a snapshot there.
 
 Outside Rever a css selector may test the `value` attribute only for an exact
 value such as `[value="pro"]`, and only once in a selector. Xpath may not test
 it. On a page with a password, one-time code or card field, a selector may not
 test an attribute that field or an element around it carries, such as
-`data-value`. `id`, `class`, `name`, `type` and the like stay open. Escapes such
+`data-value`. Names and test hooks such as `id` or `data-test` stay open. So do
+widget state such as `data-state` and ARIA state such as `aria-expanded`. Escapes such
 as `.md\:flex` and comments work. Costly xpath is refused: keep paths and axes
 out of `[ ]`, leave out `following::` and `preceding::`, and use at most 4
 descendant steps (`//` or `descendant::`). A name with `]` in it works when
@@ -130,6 +135,12 @@ clipboard. Both take `--ref` or `--selector`. All three refuse password,
 one-time code and card fields. The paste event is untrusted, so a page that
 ignores untrusted paste events gets the text as plain input instead. Check the
 snapshot.
+
+One action at a time drives the selected tab. A call that comes while another
+one runs waits a few seconds, then says "Another action is still running in
+this tab". Wait for it to end, then try again. Outside Rever `browser_type`
+takes at most 200 characters and `browser_press_key` at most 50 presses. An
+action stops after 15 seconds. Use `browser_insert_text` for longer text.
 
 ## Reverse an API only when asked
 

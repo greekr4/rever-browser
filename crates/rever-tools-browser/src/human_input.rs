@@ -52,20 +52,85 @@ pub struct HumanInput {
     // "was" rather than warping from the corner each time.
     cursor: Mutex<Point>,
     rng: Mutex<u64>,
-    /// One lock per tab (`None`: the active tab) that a gesture holds from its secret
-    /// check to its last key, so no other call acts in that tab in between.
-    gestures: Mutex<HashMap<Option<usize>, Arc<tokio::sync::Mutex<()>>>>,
+    /// The locks a gesture holds from its secret check to its last key, so no
+    /// other call acts in between.
+    gestures: Mutex<HashMap<Lane, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-/// How long a gesture waits for the one before it in the same tab.
-const GESTURE_WAIT: Duration = Duration::from_secs(5);
+/// What a gesture lock guards. `Browser::input` has no tab: keys, presses and the
+/// wheel all go to the selected tab, so everything that uses that channel or
+/// changes the selected tab shares the one `Input` lock. Script that acts in a
+/// tab takes that tab's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Lane {
+    Input,
+    Tab(usize),
+}
 
-/// What a gesture says when the one before it in the tab did not end in time.
+/// How long an outside agent's call waits for the gesture before it.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a call of the app's own agent waits: longer than an outside agent's
+/// gesture may run ([`OUTSIDE_HOLD`]), so one never fails the other.
+const APP_WAIT: Duration = Duration::from_secs(20);
+
+/// How long an outside agent's keys, presses or wheel steps run under the lock.
+pub(crate) const OUTSIDE_HOLD: Duration = Duration::from_secs(15);
+
+/// What a gesture says when the one before it did not end in time.
 pub(crate) const GESTURE_BUSY: &str =
     "Another action is still running in this tab. Wait for it to end, then try again.";
 
-/// Held for one gesture; dropping it lets the next one in the tab go.
-pub(crate) type GestureHold = tokio::sync::OwnedMutexGuard<()>;
+/// What an outside agent's gesture says when it ran past [`OUTSIDE_HOLD`].
+pub(crate) const TOO_LONG: &str = "Stopped after 15 seconds so the app's own agent is not kept waiting. Split the action into smaller steps.";
+
+/// The most characters an outside agent types key by key in one call.
+pub(crate) const OUTSIDE_TYPED_CHARS: usize = 200;
+
+/// The most times an outside agent presses one key in one call.
+const OUTSIDE_REPEAT: f64 = 50.0;
+
+/// Refuse an outside agent's text that would type for too long.
+pub(crate) fn outside_typing_limit(text: &str) -> Result<(), String> {
+    if is_external() && text.chars().count() > OUTSIDE_TYPED_CHARS {
+        return Err(format!(
+            "Type at most {OUTSIDE_TYPED_CHARS} characters at a time. Use browser_insert_text for longer text."
+        ));
+    }
+    Ok(())
+}
+
+/// When an outside agent's gesture must stop; `None` for the app's own agent.
+fn outside_deadline() -> Option<tokio::time::Instant> {
+    is_external().then(|| tokio::time::Instant::now() + OUTSIDE_HOLD)
+}
+
+fn in_time(deadline: Option<tokio::time::Instant>) -> Result<(), String> {
+    match deadline {
+        Some(deadline) if tokio::time::Instant::now() >= deadline => Err(TOO_LONG.to_owned()),
+        _ => Ok(()),
+    }
+}
+
+type Held = tokio::sync::OwnedMutexGuard<()>;
+
+/// A gesture's locks and the tab it acts in, resolved once at its start and kept
+/// for the whole call. Dropping it lets the next gesture go.
+pub(crate) struct TabHold {
+    /// The tab named, or the selected tab when none is. `None` only when the
+    /// backend cannot list tabs.
+    pub index: Option<usize>,
+    _input: Option<Held>,
+    _tab: Option<Held>,
+}
+
+/// The index of the tab input goes to, or `None` when the backend cannot list tabs.
+/// Every gesture resolves it once at its start: a call with no tab and a call that
+/// names the selected tab by index then share one lock.
+/// The key moves to the stable tab number (t<n>, PR #280) once both are on main.
+pub(crate) async fn active_index(browser: &dyn Browser) -> Option<usize> {
+    browser.tabs().await.ok()?.iter().position(|tab| tab.active)
+}
 
 impl Default for HumanInput {
     fn default() -> Self {
@@ -91,16 +156,44 @@ impl Default for HumanInput {
 }
 
 impl HumanInput {
-    /// Wait for `tab`'s gesture lock, at most [`GESTURE_WAIT`]. Not reentrant: a
-    /// gesture takes it once, at its start. Locks of different tabs never wait on
-    /// each other.
-    /// shortcut: the active tab is `None` even when a call names it by index; key
-    /// by the webview id if both kinds of call ever meet on one tab.
-    pub(crate) async fn hold(&self, tab: Option<usize>) -> Result<GestureHold, String> {
-        let gate = lock(&self.gestures).entry(tab).or_default().clone();
-        tokio::time::timeout(GESTURE_WAIT, gate.lock_owned())
+    async fn wait(&self, lane: Lane) -> Result<Held, String> {
+        let gate = lock(&self.gestures).entry(lane).or_default().clone();
+        let wait = if is_external() {
+            OUTSIDE_WAIT
+        } else {
+            APP_WAIT
+        };
+        tokio::time::timeout(wait, gate.lock_owned())
             .await
             .map_err(|_| GESTURE_BUSY.to_owned())
+    }
+
+    /// Resolve the tab a gesture acts in and take its locks. No tab means the
+    /// selected one. A call in the selected tab (named or not) takes the input
+    /// lock, then the tab's lock; script in a background tab takes only its tab's
+    /// lock. Always in that order, so two gestures never wait on each other. Not
+    /// reentrant: a gesture takes it once, at its start.
+    pub(crate) async fn hold_tab(
+        &self,
+        browser: &dyn Browser,
+        tab: Option<usize>,
+    ) -> Result<TabHold, String> {
+        let selected = active_index(browser).await;
+        let index = tab.or(selected);
+        let input = if tab.is_none() || tab == selected {
+            Some(self.wait(Lane::Input).await?)
+        } else {
+            None
+        };
+        let tab = match index {
+            Some(index) => Some(self.wait(Lane::Tab(index)).await?),
+            None => None,
+        };
+        Ok(TabHold {
+            index,
+            _input: input,
+            _tab: tab,
+        })
     }
 
     /// `Math.random()`: uniform in [0, 1).
@@ -282,7 +375,14 @@ impl HumanInput {
         if is_external() && clipboard_chord(key, modifiers) {
             return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
         }
-        let _held = self.hold(None).await?;
+        if is_external() && repeat.unwrap_or(1.0) > OUTSIDE_REPEAT {
+            return Err(format!(
+                "Press a key at most {OUTSIDE_REPEAT} times in one call."
+            ));
+        }
+        let held = self.hold_tab(browser.as_ref(), None).await?;
+        let tab = held.index;
+        let deadline = outside_deadline();
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
         // nothing. Only a real mouse press or focusing an element grants the
@@ -300,9 +400,10 @@ impl HumanInput {
         let times = repeat.unwrap_or(1.0).max(1.0);
         let mut i = 0.0;
         while i < times {
+            in_time(deadline)?;
             // Under the lock: no other call can move the focus to a secret field
             // between this check and the key.
-            crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
+            crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
             let key = press.key.clone();
             let input = match press.modifiers {
                 0 => Input::Key { key },
@@ -322,20 +423,23 @@ impl HumanInput {
     /// character at a time, so behaviour-based bot detectors see authentic
     /// keystroke timing instead of a script-dispatched event burst.
     ///
-    /// The caller focuses the element first, holding the tab's gesture lock; per-char
+    /// The caller focuses the element first, holding the lock of `tab`; per-char
     /// timing uses the same jitter profile as `mouse_move`.
     pub async fn type_text(
         &self,
         browser: &Arc<dyn Browser>,
         text: &str,
         submit: bool,
+        tab: Option<usize>,
     ) -> Result<(), String> {
+        let deadline = outside_deadline();
         for (i, ch) in text.chars().enumerate() {
+            in_time(deadline)?;
             // The caller checked the field before the first key. The focus can move
             // while typing (an Enter in the text, a page that jumps to the next
             // field), so an outside agent's keys are checked again before each one.
             if i > 0 {
-                crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
+                crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
             }
             let k = key_params_for(ch);
             // A printable character is text (which is also how non-Latin input
@@ -361,7 +465,7 @@ impl HumanInput {
         if submit {
             self.pause(220.0, 480.0).await;
             // The submit Enter is a key too: no key goes to a secret field.
-            crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
+            crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
             let key = "Enter".to_owned();
             browser.input(Input::Key { key }).await?;
         }
@@ -377,7 +481,8 @@ impl HumanInput {
         total_delta_y: f64,
         absolute_y: Option<f64>,
     ) -> Result<f64, String> {
-        let _held = self.hold(None).await?;
+        let _held = self.hold_tab(browser.as_ref(), None).await?;
+        let deadline = outside_deadline();
         // Resolve to a concrete delta. If absolute_y supplied, compute current Y first.
         let mut delta = total_delta_y;
         if let Some(absolute_y) = absolute_y {
@@ -397,6 +502,7 @@ impl HumanInput {
         let sign = if delta >= 0.0 { 1.0 } else { -1.0 };
         let mut remaining = delta.abs();
         while remaining > 0.0 {
+            in_time(deadline)?;
             let chunk = remaining.min(100.0 + self.rand(-15.0, 15.0));
             let wheel = Input::Wheel {
                 x,
@@ -1034,7 +1140,7 @@ mod tests {
         };
 
         human
-            .type_text(&ctx.browser, "a 한😀\n", true)
+            .type_text(&ctx.browser, "a 한😀\n", true, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1052,7 +1158,10 @@ mod tests {
         assert_eq!(browser.overlay().len(), 5);
 
         let (browser, ctx) = context(FakeBrowser::new());
-        human.type_text(&ctx.browser, "", false).await.unwrap();
+        human
+            .type_text(&ctx.browser, "", false, None)
+            .await
+            .unwrap();
         assert!(browser.inputs().is_empty());
     }
 
@@ -1140,7 +1249,10 @@ mod tests {
                 .await,
             failed
         );
-        assert_eq!(human.type_text(&ctx.browser, "a", false).await, failed);
+        assert_eq!(
+            human.type_text(&ctx.browser, "a", false, None).await,
+            failed
+        );
         assert_eq!(
             human.scroll(&ctx.browser, 10.0, None).await,
             Err("input is broken".to_owned())

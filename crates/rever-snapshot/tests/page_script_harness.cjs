@@ -488,6 +488,7 @@ out.grammar = {
   bareShadow: pick('.only-in-shadow'),
   cssMany: pick('button.item'),
   cssInvalid: pick('div >'),
+  cssHas: pick('div >:has(a)'),
   cssHidden: pick('#archive'),
   xpath: pick('xpath=//a'),
   xpathInvalid: pick('xpath=(('),
@@ -727,17 +728,18 @@ globalThis.document = doc
   const page = (...kids) => makeDocument('Guard', 'https://shop.test/guard', win, el('html', { rect: [0, 0, 1000, 800] }, body(...kids)))
   const plan = el('input', { attrs: { id: 'plan', type: 'radio', value: 'pro' }, rect: [0, 0, 20, 20], props: { type: 'radio', value: 'pro' } })
   const mirror = el('input', {
-    attrs: { id: 'pw', type: 'password', value: 'hunter2', 'data-value': '123' }, rect: [0, 30, 200, 20],
+    attrs: { id: 'pw', type: 'password', value: 'hunter2', 'data-value': '123', 'data-echo': '' }, rect: [0, 30, 200, 20],
     props: { type: 'password', value: 'hunter2' }
   })
-  const form = el('form', { attrs: { 'data-state': 'typed:1' }, rect: [0, 30, 300, 60] }, mirror)
+  const form = el('form', { attrs: { 'data-mirror': 'typed:1' }, rect: [0, 30, 300, 60] }, mirror)
   const counter = el('div', { attrs: { id: 'counter', 'data-count': '3' }, rect: [0, 100, 100, 20] }, '3')
   const point = (selector, guardAttrs, cover) => act(Object.assign({ selector, guardAttrs }, cover ? { cover } : {}), 'point')
   globalThis.document = page(plan, form, counter)
   out.attrGuard = {
     mirrored: point('#pw', ['data-value']),
     valueOnSecretPage: point('#plan', ['value']),
-    aroundTheField: point('#plan', ['data-state']),
+    aroundTheField: point('#plan', ['data-mirror']),
+    emptyOnTheField: point('#plan', ['data-echo']),
     otherElement: point('#counter', ['data-count']),
     noGuard: point('#plan')
   }
@@ -754,14 +756,23 @@ globalThis.document = doc
   const placeholder = el('div', { rect: [0, 40, 200, 20], style: { position: 'absolute' } }, 'Select...')
   const under = el('input', { attrs: { id: 'under2' }, rect: [0, 100, 200, 20], props: { type: 'text' } })
   const modal = el('div', { attrs: { role: 'dialog', 'aria-label': 'Promo' }, rect: [0, 90, 300, 60], style: { position: 'fixed' } })
-  const typingDoc = page(odd, el('div', { rect: [0, 40, 200, 20] }, placeholder, pick), under, modal)
-  typingDoc.elementFromPoint = (x, y) => (y >= 90 && y < 150 ? modal : y >= 40 && y < 60 ? placeholder : null)
+  // A sticky header over a field, and a wide banner laid over a field in its wrapper.
+  const header = el('div', { rect: [0, 160, 1000, 40], style: { position: 'sticky' } }, 'Header')
+  const underHeader = el('input', { attrs: { id: 'under3' }, rect: [0, 170, 200, 20], props: { type: 'text' } })
+  const banner = el('div', { rect: [0, 220, 600, 30], style: { position: 'absolute' } }, 'Sale')
+  const underBanner = el('input', { attrs: { id: 'under4' }, rect: [0, 225, 200, 20], props: { type: 'text' } })
+  const typingDoc = page(odd, el('div', { rect: [0, 40, 200, 20] }, placeholder, pick), under, modal,
+    header, el('form', { rect: [0, 170, 300, 20] }, underHeader), el('div', { rect: [0, 220, 600, 30] }, banner, underBanner))
+  typingDoc.elementFromPoint = (x, y) => (y >= 90 && y < 150 ? modal : y >= 40 && y < 60 ? placeholder
+    : y >= 160 && y < 200 ? header : y >= 220 && y < 250 ? banner : null)
   globalThis.document = typingDoc
   out.typing = {
     oddName: act({ selector: 'role=button[name="a]b"]' }, 'point'),
     placeholderForTyping: point('#pick2', undefined, 'layer'),
     placeholderForClick: point('#pick2'),
-    modalForTyping: point('#under2', undefined, 'layer')
+    modalForTyping: point('#under2', undefined, 'layer'),
+    headerForTyping: point('#under3', undefined, 'layer'),
+    bannerForTyping: point('#under4', undefined, 'layer')
   }
   globalThis.document = doc
 }

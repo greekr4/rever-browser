@@ -396,7 +396,10 @@ tool!(
             return Ok(text);
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+        // Not while a gesture in that tab is between its check and its keys.
+        let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
         browser.navigate(url).await?;
+        drop(held);
         // The TypeScript swept as soon as the new document was parsed. `Browser`
         // has no such moment to hook, so the sweep is fired once the navigation
         // has been handed over; it is cosmetic either way.
@@ -688,6 +691,7 @@ tool!(
     |ctx, args| {
         let r = args.str("ref");
         let delta_y = args.opt_number("deltaY").unwrap_or(0.0);
+        let _held = crate::gestures::hold_tab(ctx, None).await?;
         let top = snapshotter(ctx)
             .scroll_ref_by(ctx.browser.as_ref(), r, delta_y)
             .await?;
@@ -811,7 +815,10 @@ tool!(
             return Err(format!("index must be 0..{}", tabs.len() as i64 - 1));
         };
         let index = index as usize;
+        // Not while a gesture in the selected tab is between its check and its keys.
+        let held = crate::gestures::hold_tab(ctx, None).await?;
         ctx.browser.select_tab(index).await?;
+        drop(held);
         Ok(snapshot_after(ctx, &format!("selected tab {index}: {}", tabs[index].url)).await)
     }
 );
@@ -891,7 +898,10 @@ tool!(
     ),
     |ctx, args| {
         let direction = args.str("direction");
+        // Not while a gesture in the selected tab is between its check and its keys.
+        let held = crate::gestures::hold_tab(ctx, None).await?;
         navigate_history(ctx, direction).await?;
+        drop(held);
         let settle = Settle {
             idle_ms: 300,
             timeout_ms: 3000,
@@ -1041,6 +1051,7 @@ tool!(
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
+        let _held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
         let Some(tab) = tab else {
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)

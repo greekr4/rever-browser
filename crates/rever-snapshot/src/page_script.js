@@ -928,7 +928,7 @@ function (command, arg) {
 
   // For an outside caller's selector that tests the value of one of `names`: refuse
   // when a password, one-time code or card field, an element around it or one inside
-  // it, has one of those attributes with a value. The answer depends only on which
+  // it, has one of those attributes. The answer depends only on which
   // attributes are there, never on the value the selector guesses, so a page that
   // mirrors typed text into an attribute answers no guesses about it.
   const guardRefusal = (names) => {
@@ -948,8 +948,8 @@ function (command, arg) {
     }
     const carried = (el) => {
       for (const name of names) {
-        const v = el.getAttribute ? el.getAttribute(String(name)) : null
-        if (v != null && v !== '') return String(name)
+        // By name alone: whether the attribute has a value would answer a guess.
+        if (el.hasAttribute && el.hasAttribute(String(name))) return String(name)
       }
       return null
     }
@@ -1030,7 +1030,11 @@ function (command, arg) {
     } catch (e) {
       if (e === TOO_BIG) return { error: 'the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot.' }
       const why = e && e.message && /not available/.test(e.message) ? e.message : 'the selector is not valid ' + kind
-      return { error: why + ': ' + said }
+      // Servo 0.9 does not parse :has() yet.
+      const has = kind === 'css' && /:has\(/i.test(body)
+        ? '. The browser does not support :has() yet. Use xpath with a predicate such as xpath=//li[a], or role= or text='
+        : ''
+      return { error: why + ': ' + said + has }
     }
     const unique = Array.from(new Set(matches))
     const shown = unique.filter(shownEl)
@@ -1092,6 +1096,28 @@ function (command, arg) {
         attr(p, 'aria-modal') === 'true' || (cs && cs.position === 'fixed')) return true
     }
     return false
+  }
+
+  // Whether `cover`, on top of the field `el`, is part of the field: inside the
+  // field's wrapper (its parent or grandparent), within the field's box and not a
+  // control of its own, such as the placeholder of a custom select or a floating
+  // label. A sticky header, a banner or a dialog over the field is not, and the
+  // press that starts typing would land on it.
+  const partOfField = (cover, el) => {
+    if (isOtherLayer(cover, el)) return false
+    const wrapper = parentOf(el) && (parentOf(parentOf(el)) || parentOf(el))
+    let control = false
+    let p = cover
+    for (let i = 0; p && p !== wrapper && i < 64; p = parentOf(p), i++) {
+      const tag = p.tagName.toUpperCase()
+      const role = attr(p, 'role').toLowerCase()
+      if (/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(tag) || role === 'button' || role === 'link') control = true
+    }
+    if (!wrapper || p !== wrapper || control) return false
+    const f = el.getBoundingClientRect()
+    const c = cover.getBoundingClientRect()
+    return c.left >= f.left - 4 && c.top >= f.top - 4 &&
+      c.left + c.width <= f.left + f.width + 4 && c.top + c.height <= f.top + f.height + 4
   }
 
   // Commit text into the editable `el` names in one step, as an IME commit or a paste
@@ -1265,9 +1291,9 @@ function (command, arg) {
         if (a.selector != null) {
           // A selector names an element, not a place: a click at a covered centre
           // would land on the cover. Typing focuses the field itself afterwards, so
-          // there only another layer counts (a dialog), not a placeholder in the field.
+          // there a cover that is part of the field (a placeholder) may take the press.
           const cover = coverOf(el, r)
-          if (cover && (a.cover !== 'layer' || isOtherLayer(cover, el))) {
+          if (cover && (a.cover !== 'layer' || !partOfField(cover, el))) {
             const line = candidateLine(cover, refsByElement())
             const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
             return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }

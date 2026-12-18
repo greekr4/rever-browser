@@ -55,9 +55,8 @@ fn guarded_attributes(selector: &str) -> Result<Vec<String>, String> {
 
 /// The page script's argument for a selector: the selector and the attributes to
 /// guard. The page refuses the selector when a password, one-time code or card
-/// field, or one of its ancestors or descendants, has one of those attributes with
-/// a value. That answer depends only on which attributes are there, never on the
-/// value guessed, so a page that mirrors typed text into an attribute (`value`,
+/// field, or one of its ancestors or descendants, has one of those attributes.
+/// That answer depends only on which attribute names are there, never on a value, so a page that mirrors typed text into an attribute (`value`,
 /// `data-value`, `aria-valuetext`) answers no guesses about it.
 pub(crate) fn target(selector: &str) -> Result<Value, String> {
     let attributes = guarded_attributes(selector)?;
@@ -68,19 +67,40 @@ pub(crate) fn target(selector: &str) -> Result<Value, String> {
     Ok(target)
 }
 
-/// Attributes a page sets itself and never from what a person types, so a test of
-/// their value says nothing about a secret field.
+/// Attributes a page sets itself and never from what a person types (names, test
+/// hooks, widget and ARIA state), so a test of their value says nothing about a
+/// secret field. Any other attribute may mirror typed text and is guarded.
 const STATIC_ATTRIBUTES: &[&str] = &[
     "accept",
     "action",
     "alt",
+    "aria-checked",
+    "aria-controls",
+    "aria-current",
     "aria-describedby",
+    "aria-disabled",
+    "aria-expanded",
+    "aria-haspopup",
+    "aria-hidden",
+    "aria-invalid",
     "aria-label",
     "aria-labelledby",
+    "aria-modal",
+    "aria-pressed",
+    "aria-required",
+    "aria-selected",
     "autocomplete",
+    "autofocus",
     "class",
+    "data-cy",
+    "data-qa",
+    "data-slot",
+    "data-state",
+    "data-test",
+    "data-test-id",
     "data-testid",
     "dir",
+    "disabled",
     "for",
     "form",
     "href",
@@ -91,9 +111,13 @@ const STATIC_ATTRIBUTES: &[&str] = &[
     "method",
     "minlength",
     "name",
+    "pattern",
     "placeholder",
+    "readonly",
     "rel",
+    "required",
     "role",
+    "size",
     "src",
     "tabindex",
     "target",
@@ -451,6 +475,24 @@ mod tests {
             "#q",
             "text=save",
             "r12",
+        ] {
+            assert_eq!(guarded(selector), Value::Null, "{selector}");
+        }
+        // Common selectors of login pages stay open: test hooks, widget state and
+        // ARIA state are set by the page, never from what a person types.
+        for selector in [
+            "[data-test=\"submit\"]",
+            "button[data-testid=login-button]",
+            "[data-cy=email]",
+            "[data-qa='password-input']",
+            "[data-test-id=sign-in]",
+            "div[data-state=\"open\"] [data-slot=input]",
+            "[aria-expanded=\"true\"]",
+            "input[aria-invalid=true][aria-required=true]",
+            "[aria-hidden=false] input[required][autocomplete=username]",
+            "form[action=\"/login\"] button[type=submit][disabled]",
+            "input[name=email][placeholder=\"Email\"][inputmode=email]",
+            "xpath=//button[@data-test='login']",
         ] {
             assert_eq!(guarded(selector), Value::Null, "{selector}");
         }
