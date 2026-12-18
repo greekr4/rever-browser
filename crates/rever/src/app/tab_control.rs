@@ -283,18 +283,55 @@ pub(crate) fn popup_control(
 /// it acts there. Scripts and screenshots of tools mostly read (snapshot, extract,
 /// wait); a load or an input is what makes a page open a window.
 pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool) {
+    // Exhaustive on purpose: a new command must say which tab it touches, or none.
     match command {
         Command::Navigate(target, ..) => (Some(*target), true),
-        Command::Evaluate(target, ..)
+        Command::NavigateTab(id, ..) => (Some(Some(Target::Number(id.0))), true),
+        Command::Page(target, ..)
+        | Command::Evaluate(target, ..)
         | Command::EvaluateIn(target, ..)
+        | Command::FrameOf(target, ..)
         | Command::Screenshot(target, ..) => (Some(*target), false),
+        Command::EvaluateTab(id, ..) => (Some(Some(Target::Number(id.0))), false),
         // A viewport change reloads the tab in front.
         Command::Back(_)
         | Command::Forward(_)
         | Command::Reload(_)
         | Command::Input(..)
         | Command::SetViewport(..) => (Some(None), true),
-        _ => (None, false),
+        // Handing a tab to the user, waiting on it and a question on its pill all act
+        // on that tab, so they stay with the agent that owns it.
+        Command::HandOff(number, ..)
+        | Command::WaitForUser(number, ..)
+        | Command::AskApproval(number, ..) => (Some(Some(Target::Number(*number))), true),
+        // Armed files go to one tab's picker; with no tab, to the tab in front.
+        Command::ArmFiles(_, target, _) => (
+            Some(target.as_ref().map(|(number, _)| Target::Number(*number))),
+            true,
+        ),
+        // The owner is asked on the tab in front before a site is cleared.
+        Command::ClearOriginStorage(..) => (Some(None), true),
+        // Tab lists, opening, selecting and closing (each with its own rules), and
+        // the profile-wide state no single tab holds.
+        Command::Viewport(_)
+        | Command::AddInitScript(..)
+        | Command::RemoveInitScript(..)
+        | Command::Decide(..)
+        | Command::WriteClipboard(..)
+        | Command::Tabs(_)
+        | Command::SelectTab(..)
+        | Command::OpenTab(..)
+        | Command::CloseTab(..)
+        | Command::TakePopups(..)
+        | Command::ArmDialog(..)
+        | Command::DialogHistory(..)
+        | Command::ClearDialogs(_)
+        | Command::SetDialogAutoDismiss(..)
+        | Command::InterfaceAsk(..)
+        | Command::Cookies(..)
+        | Command::SetCookie(..)
+        | Command::Toast(_)
+        | Command::ByAgent(..) => (None, false),
     }
 }
 
@@ -982,6 +1019,70 @@ mod tests {
         assert!(agent_refusal(&tabs, 2, &agents, Some(CLAUDE), &viewport, false).is_some());
         assert_eq!(
             agent_refusal(&tabs, 0, &agents, Some(CLAUDE), &viewport, false),
+            None
+        );
+    }
+
+    #[test]
+    fn hand_off_wait_approval_armed_files_and_site_clear_act_on_their_tab() {
+        use rever_tools_api::handoff::ApprovalKind;
+        let agents = two_agents();
+        let tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
+        let hand_off = |number| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::HandOff(number, "Sign in".into(), answer)
+        };
+        let wait = |number| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::WaitForUser(number, answer)
+        };
+        let ask = |number| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::AskApproval(
+                number,
+                ApprovalKind::UploadFile,
+                "report.pdf".into(),
+                Duration::from_secs(120),
+                answer,
+            )
+        };
+        let arm = |target: Option<u32>| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::ArmFiles(
+                vec!["/tmp/a".into()],
+                target.map(|number| (number, "https://a.test".to_owned())),
+                answer,
+            )
+        };
+        let clear = || {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::ClearOriginStorage(
+                "https://a.test".into(),
+                rever_tools_api::tool::OriginStorage::default(),
+                answer,
+            )
+        };
+        // Called by a read tool (not acting): these still act, so they are refused.
+        let refused = |caller, active, command: &Command| {
+            agent_refusal(&tabs, active, &agents, Some(caller), command, false).is_some()
+        };
+        for command in [hand_off(3), wait(3), ask(3), arm(Some(3))] {
+            assert!(refused(CLAUDE, 0, &command), "Claude in Codex's tab");
+            assert!(!refused(CODEX, 0, &command), "Codex in its own tab");
+        }
+        for command in [hand_off(1), wait(2), ask(1), arm(Some(2))] {
+            assert!(
+                !refused(CLAUDE, 0, &command),
+                "the user's tab or Claude's own"
+            );
+        }
+        // No tab of their own: the tab in front decides.
+        assert!(refused(CLAUDE, 2, &arm(None)));
+        assert!(refused(CLAUDE, 2, &clear()));
+        assert!(!refused(CLAUDE, 0, &clear()));
+        // The app's own callers are not held to it.
+        assert_eq!(
+            agent_refusal(&tabs, 2, &agents, None, &hand_off(3), true),
             None
         );
     }
