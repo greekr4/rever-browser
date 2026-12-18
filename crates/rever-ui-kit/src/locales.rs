@@ -235,6 +235,43 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("drawer.response", "Response", "응답"),
     ("drawer.responseBody", "Response body", "응답 본문"),
     ("drawer.sendToChat", "Send to chat", "채팅으로 보내기"),
+    ("handoff.done", "Done", "완료"),
+    (
+        "handoff.giveBack",
+        "Give back to agent",
+        "에이전트에게 돌려주기",
+    ),
+    (
+        "handoff.reason",
+        "Reason from the agent:",
+        "에이전트가 남긴 이유:",
+    ),
+    ("handoff.stop", "Stop agent", "에이전트 중지"),
+    (
+        "handoff.tookOver",
+        "You took over. The agent is paused.",
+        "직접 조작해서 에이전트가 멈췄습니다.",
+    ),
+    (
+        "handoff.tookOverNamed",
+        "You took over. {agent} is paused.",
+        "직접 조작해서 에이전트({agent})가 멈췄습니다.",
+    ),
+    (
+        "handoff.waiting",
+        "The agent is waiting for you.",
+        "에이전트가 기다립니다.",
+    ),
+    (
+        "handoff.waitingHint",
+        "Finish it yourself, then click Done.",
+        "직접 마친 뒤 완료를 눌러 주세요.",
+    ),
+    (
+        "handoff.waitingNamed",
+        "{agent} is waiting for you.",
+        "에이전트({agent})가 기다립니다.",
+    ),
     (
         "history.filter",
         "Filter by URL or title",
