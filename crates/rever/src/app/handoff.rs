@@ -346,7 +346,7 @@ impl Browser {
             self.handoffs.ask(
                 id,
                 ApprovalKind::UploadFile,
-                "report.pdf".to_owned(),
+                "report.pdf\nfrom ~/Downloads to shop.test".to_owned(),
                 answer,
             );
         }
