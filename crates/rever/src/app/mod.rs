@@ -186,6 +186,8 @@ fn start_control(
     // Verified-owned hosts the user proved they control join the fence's trusted
     // set, so active probes run on them exactly as on a lab host.
     rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();
+    // Upload copies of an earlier run: no page of this run can read them.
+    rever_tools_browser::upload::clear_copies(&data_dir);
     let context = Arc::new(ToolContext::new(traffic, browser.clone(), data_dir));
     {
         let browser = browser.clone();

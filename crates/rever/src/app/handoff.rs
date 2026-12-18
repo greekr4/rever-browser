@@ -26,6 +26,8 @@ pub(crate) struct PendingApproval {
     kind: ApprovalKind,
     /// Agent text: cleaned by the pill before it shows.
     detail: String,
+    /// The tab's origin when it asked, for the quiet time after a Deny.
+    origin: String,
     answer: Answer<Approval>,
 }
 
@@ -35,11 +37,12 @@ pub(crate) struct Handoffs {
     waits: Vec<(TabId, Answer<UserOutcome>)>,
     approvals: Vec<PendingApproval>,
     tickets: u64,
-    /// When the user last denied an upload on a tab.
-    upload_denied: Vec<(TabId, Instant)>,
+    /// When the user last denied an upload, on which tab and which origin.
+    upload_denied: Vec<(TabId, String, Instant)>,
 }
 
-/// After a Deny, uploads on that tab are refused this long without a question.
+/// After a Deny, uploads on that tab or to that origin are refused this long without
+/// a question.
 const UPLOAD_DENY_QUIET: Duration = Duration::from_secs(30);
 
 impl Handoffs {
@@ -69,6 +72,7 @@ impl Handoffs {
     fn ask(
         &mut self,
         tab: TabId,
+        origin: String,
         kind: ApprovalKind,
         detail: String,
         answer: Answer<Approval>,
@@ -79,10 +83,15 @@ impl Handoffs {
             ));
             return None;
         }
-        // An agent must not wear the user down by asking again right after a Deny.
+        // An agent must not wear the user down by asking again right after a Deny,
+        // in that tab or in a new tab of the same site.
         self.upload_denied
-            .retain(|(_, at)| at.elapsed() < UPLOAD_DENY_QUIET);
-        if kind == ApprovalKind::UploadFile && self.upload_denied.iter().any(|(id, _)| *id == tab) {
+            .retain(|(_, _, at)| at.elapsed() < UPLOAD_DENY_QUIET);
+        let denied = self
+            .upload_denied
+            .iter()
+            .any(|(id, from, _)| *id == tab || (!origin.is_empty() && *from == origin));
+        if kind == ApprovalKind::UploadFile && denied {
             let _ = answer.send(Ok(Approval::Denied));
             return None;
         }
@@ -92,6 +101,7 @@ impl Handoffs {
             ticket: self.tickets,
             kind,
             detail,
+            origin,
             answer,
         });
         Some(self.tickets)
@@ -103,7 +113,8 @@ impl Handoffs {
         };
         let asked = self.approvals.remove(at);
         if approval == Approval::Denied && asked.kind == ApprovalKind::UploadFile {
-            self.upload_denied.push((tab, Instant::now()));
+            self.upload_denied
+                .push((tab, asked.origin.clone(), Instant::now()));
         }
         let _ = asked.answer.send(Ok(approval));
         true
@@ -317,7 +328,13 @@ impl Browser {
             return;
         };
         let id = self.tabs[index].id;
-        let Some(ticket) = self.handoffs.ask(id, kind, detail, answer) else {
+        let origin = url::Url::parse(&self.tabs[index].url)
+            .map(|url| url.origin())
+            .ok()
+            .filter(url::Origin::is_tuple)
+            .map(|origin| origin.ascii_serialization())
+            .unwrap_or_default();
+        let Some(ticket) = self.handoffs.ask(id, origin, kind, detail, answer) else {
             return;
         };
         cx.notify();
@@ -361,6 +378,7 @@ impl Browser {
             let (answer, _) = oneshot::channel();
             self.handoffs.ask(
                 id,
+                String::new(),
                 ApprovalKind::UploadFile,
                 "report.pdf".to_owned(),
                 answer,
@@ -482,7 +500,13 @@ mod tests {
             let mut handoffs = Handoffs::default();
             let (sender, mut answered) = oneshot::channel();
             let ticket = handoffs
-                .ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), sender)
+                .ask(
+                    TabId(3),
+                    "https://a.test".into(),
+                    ApprovalKind::UploadFile,
+                    "a.pdf".into(),
+                    sender,
+                )
                 .unwrap();
             assert!(handoffs.approval_on(TabId(3)).is_some());
             match answer {
@@ -500,20 +524,51 @@ mod tests {
     fn after_a_deny_uploads_on_that_tab_are_refused_for_a_while() {
         let mut handoffs = Handoffs::default();
         let (sender, _) = oneshot::channel();
-        handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), sender);
+        handoffs.ask(
+            TabId(3),
+            "https://a.test".into(),
+            ApprovalKind::UploadFile,
+            "a.pdf".into(),
+            sender,
+        );
         assert!(handoffs.answer_approval(TabId(3), Approval::Denied));
         let (again, mut again_answer) = oneshot::channel();
         assert_eq!(
-            handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), again),
+            handoffs.ask(
+                TabId(3),
+                "https://a.test".into(),
+                ApprovalKind::UploadFile,
+                "a.pdf".into(),
+                again
+            ),
             None
         );
         assert_eq!(again_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
         assert!(handoffs.approval_on(TabId(3)).is_none());
-        // Another tab, and another kind on the same tab, still ask.
+        // A new tab of the same site is refused too.
+        let (same_site, mut same_site_answer) = oneshot::channel();
+        assert_eq!(
+            handoffs.ask(
+                TabId(5),
+                "https://a.test".into(),
+                ApprovalKind::UploadFile,
+                "a.pdf".into(),
+                same_site
+            ),
+            None
+        );
+        assert_eq!(same_site_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
+        // Another tab of another site, and another kind on the same tab, still ask.
         let (other, _) = oneshot::channel();
         assert!(
             handoffs
-                .ask(TabId(4), ApprovalKind::UploadFile, "a.pdf".into(), other)
+                .ask(
+                    TabId(4),
+                    "https://b.test".into(),
+                    ApprovalKind::UploadFile,
+                    "a.pdf".into(),
+                    other
+                )
                 .is_some()
         );
         let (clear, _) = oneshot::channel();
@@ -521,6 +576,7 @@ mod tests {
             handoffs
                 .ask(
                     TabId(3),
+                    "https://a.test".into(),
                     ApprovalKind::ClearSiteData,
                     "a.test".into(),
                     clear
@@ -529,11 +585,19 @@ mod tests {
         );
         handoffs.answer_approval(TabId(3), Approval::Denied);
         // 30 seconds later the tab asks again.
-        handoffs.upload_denied[0].1 -= UPLOAD_DENY_QUIET;
+        for denied in &mut handoffs.upload_denied {
+            denied.2 -= UPLOAD_DENY_QUIET;
+        }
         let (later, _) = oneshot::channel();
         assert!(
             handoffs
-                .ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), later)
+                .ask(
+                    TabId(3),
+                    "https://a.test".into(),
+                    ApprovalKind::UploadFile,
+                    "a.pdf".into(),
+                    later
+                )
                 .is_some()
         );
     }
@@ -544,13 +608,20 @@ mod tests {
         let (first, mut first_answer) = oneshot::channel();
         handoffs.ask(
             TabId(3),
+            "https://a.test".into(),
             ApprovalKind::ClearSiteData,
             "a.test".into(),
             first,
         );
         let (second, mut second_answer) = oneshot::channel();
         assert_eq!(
-            handoffs.ask(TabId(3), ApprovalKind::UploadFile, "b.pdf".into(), second),
+            handoffs.ask(
+                TabId(3),
+                "https://a.test".into(),
+                ApprovalKind::UploadFile,
+                "b.pdf".into(),
+                second
+            ),
             None
         );
         assert!(matches!(second_answer.try_recv(), Ok(Some(Err(_)))));
@@ -562,7 +633,13 @@ mod tests {
     fn the_pill_shows_an_approval_first_then_who_holds_the_tab() {
         let (sender, _answered) = oneshot::channel();
         let mut handoffs = Handoffs::default();
-        handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), sender);
+        handoffs.ask(
+            TabId(3),
+            "https://a.test".into(),
+            ApprovalKind::UploadFile,
+            "a.pdf".into(),
+            sender,
+        );
         let asked = handoffs.approval_on(TabId(3));
         assert_eq!(
             pill_state(Some(&held()), asked, true),

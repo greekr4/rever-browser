@@ -1,9 +1,10 @@
 //! `browser_file_upload` for an outside caller. A page that gets a file can send it
 //! anywhere, so every upload waits for the user's Allow on the pill of that tab, and
 //! a guard refuses hidden, system, app and secret files before the user is asked.
-//! The bytes the user allowed are the bytes that are sent: the file is copied from
-//! one open handle into a folder of the app before the question, and the engine gets
-//! that copy, only for a picker of the tab and the site the pill named.
+//! The file is copied from one open handle into a folder of the app before the
+//! question, and the engine gets that copy, only for a picker of the tab and the site
+//! the pill named. A process of the same macOS user can still change the copy until
+//! the page reads it, so against such a process the bytes sent may differ.
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -47,6 +48,8 @@ const SECRET_NAMES: &[&str] = &[
     "key3.db",
     "key4.db",
     "cert9.db",
+    "credentials",
+    "kubeconfig",
 ];
 
 /// Extensions of key, certificate, password store and secret files.
@@ -60,6 +63,10 @@ const SECRET_EXTENSIONS: &[&str] = &[
     "keychain-db",
     "ovpn",
     "env",
+    "ppk",
+    "jks",
+    "gpg",
+    "asc",
 ];
 
 /// Folder names refused on an external disk: another system's or user's data.
@@ -266,6 +273,12 @@ fn copies_root(data_dir: &Path) -> PathBuf {
     data_dir.join("upload-copies")
 }
 
+/// Remove every copy left by an earlier run: no page of this run can read them.
+/// The app calls it at start.
+pub fn clear_copies(data_dir: &Path) {
+    let _ = std::fs::remove_dir_all(copies_root(data_dir));
+}
+
 /// Remove copies older than [`COPY_KEEP`], also those of an earlier run.
 fn sweep(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -438,38 +451,6 @@ fn short_name(name: &str, max: usize) -> String {
     format!("{}…{}{ext}", head.trim_end(), tail.trim_start())
 }
 
-/// An origin cut to `max` characters: whole labels go from the left of the host so
-/// its registrable domain stays.
-fn short_site(origin: &str, max: usize) -> String {
-    if chars(origin) <= max {
-        return origin.to_owned();
-    }
-    let Ok(url) = url::Url::parse(origin) else {
-        return keep_end(origin, max);
-    };
-    let host = url.host_str().unwrap_or_default();
-    let port = url
-        .port()
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
-    let scheme = format!("{}://", url.scheme());
-    let labels: Vec<&str> = host.split('.').collect();
-    // shortcut: no public suffix list here, so a short second level (co.uk, com.au)
-    // keeps one label more; use the list if a site still loses its name.
-    let keep = if labels.len() >= 3 && chars(labels[labels.len() - 2]) <= 3 {
-        3
-    } else {
-        2
-    };
-    for from in 1..=labels.len().saturating_sub(keep) {
-        let site = format!("{scheme}….{}{port}", labels[from..].join("."));
-        if chars(&site) <= max {
-            return site;
-        }
-    }
-    keep_end(origin, max)
-}
-
 /// The folder of `real` with the home folder written as `~`.
 fn short_folder(real: &Path, home: Option<&Path>) -> String {
     let folder = real.parent().unwrap_or(real);
@@ -492,8 +473,7 @@ pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> Strin
     let size = format!(" ({})", size_text(file.stamp.len));
     let name = short_name(&name, LINE_LIMIT - chars(&size));
     let folder = keep_end(&plain(&short_folder(&file.real, home)), LINE_LIMIT - 3);
-    let site = short_site(&plain(site), LINE_LIMIT - 3);
-    format!("{name}{size}\nin {folder}\nto {site}")
+    format!("{name}{size}\nin {folder}\nto {}", plain(site))
 }
 
 /// The selected tab's number and the site it shows, from the app's own tab list and
@@ -538,6 +518,14 @@ pub async fn upload_for_outside(
         return Err("the file is over the limit of 200 MB per call".to_owned());
     }
     let (number, site) = selected_site(ctx).await?;
+    // Cutting a host could hide the name that matters, so a site too long for its
+    // line is never shown at all.
+    if chars(&site) > LINE_LIMIT - 3 {
+        return Err(
+            "this site's address is too long to show to the user. Ask the user to choose the file in Rever"
+                .to_owned(),
+        );
+    }
     let copy = copy_out(path, &file, &copies_root(&ctx.data_dir))?;
     let detail = approval_detail(&file, guard.home.as_deref(), &site);
     let answer = ctx
@@ -704,6 +692,12 @@ mod tests {
             "Login Data",
             "logins.json",
             "key4.db",
+            "putty.ppk",
+            "store.jks",
+            "secret.gpg",
+            "private.asc",
+            "credentials",
+            "kubeconfig",
         ] {
             let path = home.file(&format!("Desktop/{name}"), "x");
             assert_eq!(guard.check(&path), Err(refusal(&path)), "{name}");
@@ -824,8 +818,7 @@ mod tests {
                 "x",
             ))
             .unwrap();
-        let site = "https://login.accounts.service.example-bank-of-somewhere.co.uk:8443";
-        let detail = approval_detail(&odd, Some(&home.0), site);
+        let detail = approval_detail(&odd, Some(&home.0), "https://shop.test");
         let lines: Vec<&str> = detail.lines().collect();
         assert_eq!(lines.len(), 3, "{detail}");
         for line in &lines {
@@ -838,10 +831,7 @@ mod tests {
         assert!(lines[0].ends_with("on.pdf (1 byte)"), "{detail}");
         assert!(lines[1].starts_with("in …"), "{detail}");
         assert!(lines[1].ends_with("/and on and on"), "{detail}");
-        assert_eq!(
-            lines[2],
-            "to https://….service.example-bank-of-somewhere.co.uk:8443"
-        );
+        assert_eq!(lines[2], "to https://shop.test");
     }
 
     #[test]
@@ -1064,6 +1054,52 @@ mod tests {
         }
         assert!(approvals(&browser).is_empty());
         assert_eq!(copies(&ctx), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_site_too_long_to_show_whole_is_refused_without_a_question() {
+        let long = "a".repeat(52);
+        for url in [
+            // A shared hosting suffix: cutting would leave only vercel.app.
+            format!("https://{long}.vercel.app/upload"),
+            // Two labels: cutting would lose the front of the registered name.
+            format!("https://{long}-google.com/upload"),
+        ] {
+            let (browser, ctx, home) = page().await;
+            browser.tabs.lock().unwrap()[0].url = url.clone();
+            let file = home.file("Downloads/report.pdf", "pdf");
+            let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+                .await
+                .unwrap_err();
+            assert!(error.contains("address is too long"), "{url}: {error}");
+            assert!(approvals(&browser).is_empty());
+            assert_eq!(copies(&ctx), 0);
+        }
+        // 61 characters still fit on the line whole.
+        let (browser, ctx, home) = page().await;
+        let host = format!(
+            "{}.vercel.app",
+            "b".repeat(61 - "https://.vercel.app".len())
+        );
+        browser.tabs.lock().unwrap()[0].url = format!("https://{host}/");
+        answer(&browser, Approval::Denied);
+        let file = home.file("Downloads/report.pdf", "pdf");
+        let _ = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+        let asked = approvals(&browser);
+        assert!(
+            asked[0].ends_with(&format!("\nto https://{host}")),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn copies_of_an_earlier_run_are_cleared() {
+        let home = Home::new();
+        let root = copies_root(&home.0);
+        std::fs::create_dir_all(root.join("1-2-3")).unwrap();
+        std::fs::write(root.join("1-2-3/report.pdf"), "x").unwrap();
+        clear_copies(&home.0);
+        assert!(!root.exists());
     }
 
     #[tokio::test(start_paused = true)]
