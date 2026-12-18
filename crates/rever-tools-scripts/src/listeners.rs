@@ -102,7 +102,7 @@ pub fn listeners_report(
         }
     }
     let searched: Vec<&str> = chain.iter().map(|node| node.label.as_str()).collect();
-    serde_json::to_string_pretty(&json!({
+    crate::pretty(&json!({
         "element": searched.first(),
         "searched": searched,
         "count": listeners.len(),

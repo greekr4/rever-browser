@@ -90,8 +90,14 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `JSON.stringify(value, null, 2)`.
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
+/// credentials masked (download URLs are often signed).
 pub(crate) fn pretty(value: &Value) -> String {
+    if rever_tools_api::caller::is_external() {
+        let mut value = value.clone();
+        rever_core::secret_scan::mask_urls_in(&mut value);
+        return serde_json::to_string_pretty(&value).unwrap_or_default();
+    }
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 

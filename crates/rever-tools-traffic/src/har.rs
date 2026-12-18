@@ -228,9 +228,11 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
 
     // A caller outside the app gets header names, not session secrets.
     if rever_tools_api::caller::is_external() {
-        har_entries
-            .iter_mut()
-            .for_each(rever_core::secret_scan::mask_credential_headers);
+        for entry in &mut har_entries {
+            rever_core::secret_scan::mask_credential_headers(entry);
+            // request.url, queryString pairs, Referer and Location values.
+            rever_core::secret_scan::mask_urls_in(entry);
+        }
     }
 
     let mut extra = Map::new();
@@ -1201,5 +1203,63 @@ mod tests {
         let store = lock(&ctx.traffic);
         assert_eq!(store.import_count(), 0);
         assert_eq!(store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn masks_url_and_query_string_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/api?page=2&api_key=s3cr3t-key",
+                "GET",
+                "XHR",
+            ),
+            0,
+        );
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-key"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-key"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let request = &entries(&har)[0]["request"];
+        assert_eq!(request["url"], "https://a.test/api?page=2&api_key=****");
+        let pairs = request["queryString"].as_array().unwrap();
+        assert!(
+            pairs.contains(&json!({ "name": "api_key", "value": "****" })),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&json!({ "name": "page", "value": "2" })),
+            "{pairs:?}"
+        );
+    }
+
+    /// `queryString` names are decoded (`query_pairs`), so an encoded `c%6Fde`
+    /// beside `st%61te` is still an OAuth code to the pair rule.
+    #[tokio::test]
+    async fn query_string_names_are_decoded_before_the_pair_rule() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/cb?c%6Fde=s3cr3t-c&st%61te=s";
+        put(&ctx, request("1", url, "GET", "Document"), 0);
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-c"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let pairs = entries(&har)[0]["request"]["queryString"]
+            .as_array()
+            .unwrap();
+        assert!(
+            pairs.contains(&json!({ "name": "code", "value": "****" })),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&json!({ "name": "state", "value": "s" })),
+            "{pairs:?}"
+        );
     }
 }

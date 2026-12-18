@@ -96,7 +96,7 @@ impl Tool for HeaderPresetList {
     // schema, so whatever was sent was accepted.
     fn call<'a>(&'a self, ctx: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
-            let list: Vec<Value> = ctx.state::<HeaderPresets>().with(|presets| {
+            let mut list: Vec<Value> = ctx.state::<HeaderPresets>().with(|presets| {
                 presets
                     .iter()
                     .map(|p| {
@@ -110,6 +110,14 @@ impl Tool for HeaderPresetList {
                     })
                     .collect()
             });
+            // A preset can hold a bearer token or a cookie the user typed in.
+            // A JWT under a custom header name is masked as well.
+            if rever_tools_api::caller::is_external() {
+                for preset in &mut list {
+                    rever_core::secret_scan::mask_credential_headers(preset);
+                    rever_core::secret_scan::mask_urls_in(preset);
+                }
+            }
             ok(json_stringify(&Value::Array(list), true))
         })
     }

@@ -77,6 +77,24 @@ fn saved_cli(ctx: &ToolContext, id: &str) -> Result<CliData, String> {
     serde_json::from_value(row["data"].clone()).map_err(|e| e.to_string())
 }
 
+/// A captured path as the caller may see it: a token in it (`/reset/<token>`,
+/// a JWT segment) masked for a caller outside the app.
+fn shown_path(path: &mut String) {
+    if rever_tools_api::caller::is_external() {
+        *path = rever_core::secret_scan::mask_url_secrets(path).into_owned();
+    }
+}
+
+/// [`saved_cli`] for a reply to read: paths shown as [`shown_path`] shows them.
+/// `cli_run` keeps the saved paths, which it sends.
+fn shown_cli(ctx: &ToolContext, id: &str) -> Result<CliData, String> {
+    let mut data = saved_cli(ctx, id)?;
+    data.commands
+        .iter_mut()
+        .for_each(|command| shown_path(&mut command.path));
+    Ok(data)
+}
+
 tool!(
     CliArmTool,
     ToolDef::new(
@@ -177,7 +195,20 @@ tool!(
         "List saved site CLIs: id, site, command names, effects, and whether writes are on. No header values or secrets.",
         schema(json!({}), &[]),
     ),
-    |ctx, _args| { Ok(pretty(&ask(ctx, "cli:list", json!({}))?)) }
+    |ctx, _args| {
+        let mut listed = ask(ctx, "cli:list", json!({}))?;
+        let commands = listed
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|cli| cli.get_mut("commands").and_then(Value::as_array_mut));
+        for command in commands.flatten() {
+            if let Some(Value::String(path)) = command.get_mut("path") {
+                shown_path(path);
+            }
+        }
+        Ok(pretty(&listed))
+    }
 );
 
 tool!(
@@ -196,7 +227,7 @@ tool!(
     |ctx, args| {
         let id = text(args, "id").unwrap_or("");
         let command = text(args, "command").filter(|command| !command.is_empty());
-        let data = saved_cli(ctx, id)?;
+        let data = shown_cli(ctx, id)?;
         let described = describe_cli(&data, command);
         let commands = data
             .commands
@@ -305,7 +336,7 @@ tool!(
         schema(json!({ "id": cli_id() }), &["id"]),
     ),
     |ctx, args| {
-        Ok(export_curl(&saved_cli(
+        Ok(export_curl(&shown_cli(
             ctx,
             text(args, "id").unwrap_or(""),
         )?))
@@ -688,5 +719,33 @@ mod tests {
             call(&CliExport, &ctx, json!({ "id": "nope" })).await,
             Err("No CLI with id \"nope\"".to_owned())
         );
+    }
+
+    /// `cli_list`, `cli_describe` and `cli_export` show a token in a saved path
+    /// masked to an outside caller; `cli_run` still sends the saved path.
+    #[tokio::test]
+    async fn path_tokens_are_masked_for_external_callers() {
+        let ctx = context();
+        let url = "https://shop.test/api/reset-password/k3j9x2m8q7w1e5r6t4y0";
+        crate::test_support::capture(&ctx, "r9", "GET", url, |_| {});
+        let args = json!({ "requestIds": ["r9"], "name": "Reset", "names": { "r9": "reset" } });
+        let id = call_json(&CliCompile, &ctx, args).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let calls = [
+            (&CliList as &dyn rever_tools_api::tool::Tool, json!({})),
+            (&CliDescribe, json!({ "id": id })),
+            (&CliExport, json!({ "id": id })),
+        ];
+        for (tool, args) in calls {
+            let inside = call(tool, &ctx, args.clone()).await.unwrap();
+            assert!(inside.contains("k3j9x2m8q7w1e5r6t4y0"), "{inside}");
+            let outside = rever_tools_api::caller::as_external(call(tool, &ctx, args))
+                .await
+                .unwrap();
+            assert!(!outside.contains("k3j9x2m8q7w1e5r6t4y0"), "{outside}");
+            assert!(outside.contains("/api/reset-password/****"), "{outside}");
+        }
     }
 }

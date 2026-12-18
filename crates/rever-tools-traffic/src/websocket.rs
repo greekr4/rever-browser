@@ -109,9 +109,15 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             if let Some(mask) = f.mask {
                 frame.insert("mask".to_owned(), mask.into());
             }
+            // Masked before the cut: a cut-off JSON frame no longer parses.
+            let payload = if rever_tools_api::caller::is_external() {
+                rever_core::secret_scan::mask_body_secrets(&f.payload_data)
+            } else {
+                f.payload_data.as_str().into()
+            };
             frame.insert(
                 "payload".to_owned(),
-                utf16_prefix(&f.payload_data, MAX_PAYLOAD_BYTES).into(),
+                utf16_prefix(&payload, MAX_PAYLOAD_BYTES).into(),
             );
             if truncated {
                 frame.insert("truncated".to_owned(), true.into());
@@ -791,5 +797,73 @@ mod tests {
             build_send_expression(7, "AAEC", true),
             "(() => {\n        const e = (window.__revWSCapture || [])[7];\n        if (!e) return 'no-such-capture';\n        if (e.ws.readyState !== 1) return 'not-open:' + e.ws.readyState;\n        const raw = atob(\"AAEC\");\n        const buf = new Uint8Array(raw.length);\n        for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);\n        e.ws.send(buf);\n        return 'ok';\n      })()"
         );
+    }
+
+    #[tokio::test]
+    async fn list_websockets_masks_url_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "wss://a.test/ws?token=s3cr3t-ticket",
+                "GET",
+                "WebSocket",
+            ),
+            0,
+        );
+        let inside = call(&ListWebsockets, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-ticket"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListWebsockets, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn ws_capture_list_masks_url_credentials_for_external_callers() {
+        let rows = json!([{ "id": 0, "url": "wss://a.test/ws?token=s3cr3t-token" }]).to_string();
+        let ctx = ctx_with(Arc::new(FakeBrowser {
+            evaluate: Some(Ok(Value::String(rows))),
+            ..FakeBrowser::default()
+        }));
+        let outside = rever_tools_api::caller::as_external(call(&WsCaptureList, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn get_ws_frames_masks_secret_fields_in_frames_for_external_callers() {
+        let ctx = socket_ctx();
+        let payload = r#"{"type":"auth","password":"s3cr3t-ws","room":"lobby"}"#;
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-ws"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-ws"), "{outside}");
+        assert!(outside.contains(r#"\"room\":\"lobby\""#), "{outside}");
+    }
+
+    /// A frame longer than the 1KB cut is masked before it is cut.
+    #[tokio::test]
+    async fn get_ws_frames_masks_a_long_frame_before_cutting_it() {
+        let ctx = socket_ctx();
+        let payload = format!(
+            r#"{{"type":"auth","password":"s3cr3t-long","pad":"{}"}}"#,
+            "x".repeat(2_000)
+        );
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, &payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-long"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-long"), "{outside}");
+        assert!(outside.contains("\"truncated\": true"), "{outside}");
     }
 }

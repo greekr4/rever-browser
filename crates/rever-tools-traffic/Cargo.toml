@@ -19,6 +19,7 @@ base64 = "0.22"
 # fetch_body's re-fetch, standing in for Node's fetch(), which asks for and
 # decodes gzip, deflate and brotli.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli"] }
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }

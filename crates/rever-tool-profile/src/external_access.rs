@@ -34,6 +34,8 @@ pub const READ_TOOLS: &[&str] = &[
     "request_diff",
     "scan_secrets",
     "ws_capture_list",
+    // Waits, then returns a row list_requests already gives.
+    "wait_for_request",
     // Offline decoding and analysis.
     "crypto_chain",
     "decode_token",
@@ -69,6 +71,8 @@ pub const READ_TOOLS: &[&str] = &[
     // The page as it is.
     "browser_screenshot",
     "browser_snapshot",
+    // Its url and loadState checks are fixed app scripts and the caller's
+    // value only enters them as a JSON literal.
     "browser_wait_for",
     "dom_extract",
     "dialog_history",
@@ -376,5 +380,16 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a tool is listed twice");
+    }
+
+    /// wait_for_request only waits, then returns the row list_requests already
+    /// gives for the same request: it sends nothing and reads no header or
+    /// body. `returns_first_match_as_its_list_requests_row` in
+    /// rever-tools-traffic checks the row is the same.
+    #[test]
+    fn wait_for_request_reads_no_more_than_list_requests() {
+        assert!(READ_TOOLS.contains(&"list_requests"));
+        assert!(READ_TOOLS.contains(&"wait_for_request"));
+        assert!(external_may_call("wait_for_request"));
     }
 }

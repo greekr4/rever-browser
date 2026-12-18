@@ -886,7 +886,16 @@ pub fn export_findings(
     if let Some(error) = error.filter(|error| !error.is_empty()) {
         return Err(error);
     }
-    let list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
+    let mut list = filter_by_origin(list_findings(ctx), scope.as_deref(), all);
+    if rever_tools_api::caller::is_external() {
+        for finding in &mut list {
+            let mut value = Value::Object(std::mem::take(&mut finding.0));
+            rever_core::secret_scan::mask_urls_in(&mut value);
+            if let Value::Object(fields) = value {
+                finding.0 = fields;
+            }
+        }
+    }
     let scope = scope.filter(|scope| !scope.is_empty());
     if list.is_empty() {
         return Ok(match scope {
@@ -1375,6 +1384,37 @@ mod tests {
         let report = export_findings(&ctx, Some(site), None, false).unwrap();
         assert!(report.contains("XSS in q"), "{report}");
         assert_ne!(report, "No findings recorded yet for localhost:8099.");
+    }
+
+    /// `finding_list` and `finding_export` hand an outside caller no credential
+    /// value of a finding URL (the report prints no `url` field, so its body is
+    /// a bare URL here); the app keeps the whole URL for its report.
+    #[tokio::test]
+    async fn finding_urls_are_masked_for_external_callers_only() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some("http://127.0.0.1:8099/"));
+        let url = "http://127.0.0.1:8099/cb?access_token=s3cr3t-t&q=1";
+        let args = json!({
+            "title": "Open redirect",
+            "body": url,
+            "category": "vuln",
+            "severity": "high",
+            "url": url
+        });
+        assert!(!call(&FindingAdd, &ctx, args).await.0);
+        async fn check(tool: &impl Tool, ctx: &ToolContext) {
+            let (failed, inside) = call(tool, ctx, json!({})).await;
+            assert!(!failed, "{inside}");
+            assert!(inside.contains("s3cr3t-t"), "{inside}");
+            let (_, outside) =
+                rever_tools_api::caller::as_external(call(tool, ctx, json!({}))).await;
+            assert!(!outside.contains("s3cr3t-t"), "{outside}");
+            assert!(outside.contains("access_token=****&q=1"), "{outside}");
+        }
+        check(&FindingList, &ctx).await;
+        check(&FindingExport, &ctx).await;
+        let report = export_findings(&ctx, Some("http://127.0.0.1:8099/"), None, false).unwrap();
+        assert!(report.contains("s3cr3t-t"), "{report}");
     }
 
     // A machine check that fired must persist as a candidate without a model

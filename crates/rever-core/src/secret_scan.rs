@@ -1,6 +1,7 @@
 //! Port of `secret-scan.ts`: credential and PII patterns, masking,
 //! and the per-request scan behind the secret tools and session-log redaction.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -209,6 +210,880 @@ pub fn mask_credential_headers(value: &mut Value) {
     }
 }
 
+/// Query parameter names whose values are credentials. Kept narrow on
+/// purpose: an outside agent reads parameter values to document an API, so
+/// a page cursor, a country code or a request signature it studies stays
+/// visible. Names that are secret only next to others (`code` beside
+/// `state`, `sig` in a pre-signed URL) are in [`is_secret_param_among`].
+pub fn is_secret_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // Pre-signed cloud URLs: the signature and its companions grant access on
+    // their own. A plain `sig` or `signature` stays visible for studying how a
+    // site signs its requests, as an `x-signature` header does.
+    const EXACT: [&str; 23] = [
+        "pin",
+        "pincode",
+        "otp",
+        "otpcode",
+        "pwd",
+        "pass",
+        "passphrase",
+        "key",
+        "sid",
+        "jwt",
+        "auth",
+        "authorization",
+        "bearer",
+        "assertion",
+        "client_assertion",
+        "samlresponse",
+        "oobcode",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+        "x-api-key",
+    ];
+    const ANYWHERE: [&str; 13] = [
+        "password",
+        "passwd",
+        "secret",
+        "apikey",
+        "api_key",
+        "api-key",
+        "subscription-key",
+        "auth_key",
+        "authkey",
+        "session",
+        "sessid",
+        "private_key",
+        "privatekey",
+    ];
+    EXACT.contains(&lower.as_str())
+        || ANYWHERE.iter().any(|part| lower.contains(part))
+        || (lower.contains("token") && !is_page_cursor(&lower))
+}
+
+/// A page cursor such as `pageToken`, `nextPageToken`, `continuation_token`
+/// or the OData `$skiptoken` and `$deltatoken`: nothing is left once separators, cursor words and `token` are taken out.
+/// `page_access_token` keeps `access`, so it is a real token.
+fn is_page_cursor(lower: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "continuation",
+        "paging",
+        "cursor",
+        "token",
+        "page",
+        "next",
+        "prev",
+        "sync",
+        "skip",
+        "delta",
+    ];
+    let mut rest: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.' | '$'))
+        .collect();
+    let mut paging = false;
+    for word in WORDS {
+        // A bare `token` names a credential, so a cursor needs one paging word too.
+        paging |= word != "token" && rest.contains(word);
+        rest = rest.replace(word, "");
+    }
+    paging && rest.is_empty()
+}
+
+/// [`is_secret_param`], plus the names that are secret only next to others in
+/// the same query (`names`, lowercased): `code`, `auth_code` and `authcode`
+/// beside `state` are an OAuth redirect, and `sig` or `signature` beside the
+/// companions of a pre-signed URL (S3 v2 and the stores shaped like it,
+/// CloudFront, Google Cloud CDN, Azure SAS) grant access
+/// to an object. A country `code` or a signature under study stays visible.
+pub fn is_secret_param_among(name: &str, names: &[String]) -> bool {
+    if is_secret_param(name) || is_secret_field_words(name) {
+        return true;
+    }
+    let has = |wanted: &str| names.iter().any(|name| name == wanted);
+    match name.to_ascii_lowercase().as_str() {
+        "code" | "auth_code" | "authcode" => has("state"),
+        "sig" | "signature" => {
+            let expires = has("expires");
+            // S3 v2, GCS v2, Alibaba OSS and Google Cloud CDN.
+            (expires && ["awsaccesskeyid", "googleaccessid", "ossaccesskeyid", "keyname"].iter().any(|key| has(key)))
+                || (has("key-pair-id") && (expires || has("policy")))
+                // Azure SAS, with its own times or a stored access policy (`si`).
+                || (has("sv") && (has("se") || has("sp") || (has("si") && has("sr"))))
+        }
+        _ => false,
+    }
+}
+
+/// The lowercased words of a name: `otpCode` and `otp_code` are `otp code`.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut previous_lower = false;
+    for c in name.chars() {
+        if (!c.is_ascii_alphanumeric() || (previous_lower && c.is_ascii_uppercase()))
+            && !word.is_empty()
+        {
+            words.push(std::mem::take(&mut word));
+        }
+        if c.is_ascii_alphanumeric() {
+            word.push(c.to_ascii_lowercase());
+        }
+        previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// Field names of a one-time code, a PIN or a card, word by word: `otp_code`,
+/// `verificationCode`, `pinNumber`, `cardNumber`, `cvc`, `userPwd`, `mb_pw`,
+/// `ssn`. Whole words only, so `footprint` or `shipping` stay visible.
+fn is_secret_field_words(name: &str) -> bool {
+    const SECRET: [&str; 14] = [
+        "otp",
+        "totp",
+        "hotp",
+        "mfa",
+        "2fa",
+        "passcode",
+        "pin",
+        "cvv",
+        "cvc",
+        "csc",
+        "pw",
+        "pwd",
+        "ssn",
+        "cardnumber",
+    ];
+    const CODE_OF: [&str; 8] = [
+        "verification",
+        "verify",
+        "sms",
+        "security",
+        "one",
+        "confirmation",
+        "otp",
+        "mfa",
+    ];
+    let words = name_words(name);
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    has(&SECRET)
+        || (has(&["code"]) && has(&CODE_OF))
+        || (has(&["card", "cc"]) && has(&["number", "num", "no"]))
+}
+
+/// The decoded, lowercased parameter names of a query or fragment.
+fn param_names(params: &str) -> Vec<String> {
+    url::form_urlencoded::parse(params.as_bytes())
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// The decoded, lowercased parameter names of the query and fragment of `url`.
+pub fn url_param_names(url: &str) -> Vec<String> {
+    let (before, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let query = before.split_once('?').map_or("", |(_, query)| query);
+    let mut names = param_names(query);
+    names.extend(param_names(fragment));
+    names
+}
+
+/// A JSON Web Token, signed (three base64url parts, JWS) or encrypted (five,
+/// JWE), whose first part is a JSON header with `alg`. A leading `Bearer ` is
+/// skipped, as in an `Authorization` value.
+pub fn is_jwt(text: &str) -> bool {
+    use base64::Engine as _;
+    let token = match text.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("bearer ") => text[7..].trim_start(),
+        _ => text,
+    };
+    // At most six pieces: a body with many dots costs nothing more.
+    let parts: Vec<&str> = token.splitn(6, '.').collect();
+    let base64url = |part: &&str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let filled = match parts[..] {
+        [header, payload, _] => !header.is_empty() && !payload.is_empty(),
+        // The encrypted key is empty for direct encryption; the ciphertext is not.
+        [header, _, _, ciphertext, _] => !header.is_empty() && !ciphertext.is_empty(),
+        _ => false,
+    };
+    filled
+        && parts.iter().all(base64url)
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[0])
+            .ok()
+            .and_then(|json| serde_json::from_slice::<Value>(&json).ok())
+            .is_some_and(|header| header.get("alg").is_some())
+}
+
+/// Words of a path segment after which a long segment is a one-time token, as
+/// in `/reset/<token>`, `/reset-password/<token>` or `/reset/<uid>/<token>`.
+const TOKEN_PATH_WORDS: [&str; 8] = [
+    "token",
+    "reset",
+    "verify",
+    "magic",
+    "invit",
+    "unsubscribe",
+    "confirm",
+    "activat",
+];
+
+/// A path segment that reads as a one-time token: 20 or more characters with
+/// both letters and digits. A slug has no digits; a chain address (`0x…`) is
+/// public.
+fn looks_like_path_token(segment: &str) -> bool {
+    segment.chars().count() >= 20
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && !segment.starts_with("0x")
+}
+
+/// One byte of URL text, or one `%XX` escape when `escaped` is set (inside a
+/// parameter value), with its byte range and the byte it stands for.
+#[derive(Clone, Copy)]
+struct Unit {
+    start: usize,
+    end: usize,
+    byte: u8,
+}
+
+fn units(text: &str, escaped: bool) -> Vec<Unit> {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if escaped
+            && bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(Unit {
+                start: i,
+                end: i + 3,
+                byte: (high * 16 + low) as u8,
+            });
+            i += 3;
+            continue;
+        }
+        out.push(Unit {
+            start: i,
+            end: i + 1,
+            byte: bytes[i],
+        });
+        i += 1;
+    }
+    out
+}
+
+/// The text the units stand for, percent-decoded once more with `+` as a space.
+fn decoded(units_of: &[Unit]) -> String {
+    let raw: Vec<u8> = units_of.iter().map(|unit| unit.byte).collect();
+    let once = String::from_utf8_lossy(&raw);
+    let bytes: Vec<u8> = units(&once, true)
+        .iter()
+        .map(|unit| if unit.byte == b'+' { b' ' } else { unit.byte })
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Byte range of a run of units, empty when the run is.
+fn span(run: &[Unit]) -> Option<(usize, usize)> {
+    Some((run.first()?.start, run.last()?.end))
+}
+
+/// `text` with every credential part masked: user information, token path
+/// segments, credential parameters and JWT values in the query and fragment.
+/// `inner` is set for a URL that is itself a parameter value: its delimiters
+/// may be percent-encoded, and a URL inside it is not looked into again.
+/// `None` when nothing is masked.
+fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
+    let all = units(text, inner);
+    let is = |byte: u8| move |unit: &Unit| unit.byte == byte;
+    let fragment = all.iter().position(is(b'#')).unwrap_or(all.len());
+    let query = all[..fragment]
+        .iter()
+        .position(is(b'?'))
+        .unwrap_or(fragment);
+    let head = &all[..query];
+    let mut masks: Vec<(usize, usize, String)> = Vec::new();
+
+    // `scheme://user:pass@host`, then the path.
+    let scheme_end = head
+        .windows(3)
+        .position(|w| w[0].byte == b':' && w[1].byte == b'/' && w[2].byte == b'/')
+        .map(|at| at + 3);
+    let path_start = match scheme_end {
+        Some(authority) => {
+            let end = head[authority..]
+                .iter()
+                .position(is(b'/'))
+                .map_or(head.len(), |at| authority + at);
+            if let Some(at) = head[authority..end].iter().rposition(is(b'@')) {
+                let user = span(&head[authority..authority + at]);
+                masks.extend(user.map(|(start, end)| (start, end, "****".to_owned())));
+            }
+            end
+        }
+        None => 0,
+    };
+    // How many segments after a token word may still be its token: two, for
+    // `/reset/<uid>/<token>`.
+    let mut after_word: u8 = 0;
+    for segment in head[path_start..].split(is(b'/')) {
+        let text_of = decoded(segment);
+        let lower = text_of.to_ascii_lowercase();
+        if TOKEN_PATH_WORDS.iter().any(|word| lower.contains(word)) {
+            after_word = 2;
+            continue;
+        }
+        if is_jwt(&text_of) || (after_word > 0 && looks_like_path_token(&text_of)) {
+            masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
+        }
+        after_word = after_word.saturating_sub(1);
+    }
+
+    // `name=value` pairs of the query and the fragment.
+    let sections = [
+        &all[(query + 1).min(fragment)..fragment],
+        &all[(fragment + 1).min(all.len())..],
+    ];
+    for section in sections {
+        let pairs: Vec<&[Unit]> = section.split(is(b'&')).collect();
+        let split = |pair: &&[Unit]| pair.iter().position(is(b'='));
+        let names: Vec<String> = pairs
+            .iter()
+            .map(|pair| decoded(&pair[..split(pair).unwrap_or(pair.len())]).to_ascii_lowercase())
+            .collect();
+        for (pair, name) in pairs.iter().zip(&names) {
+            let Some(eq) = split(pair) else { continue };
+            let Some((start, end)) = span(&pair[eq + 1..]) else {
+                continue;
+            };
+            let value = decoded(&pair[eq + 1..]);
+            if is_secret_param_among(name, &names) || is_jwt(&value) {
+                // No head or tail kept: a URL is copied around more than a header.
+                masks.push((start, end, "****".to_owned()));
+            } else if !inner && (looks_like_url(&value) || value.starts_with('/')) {
+                // A URL as a value (`redirect_uri`, `next`), one level deep and left
+                // encoded as it came apart from what is masked.
+                if let Some(masked) = mask_url_parts(&text[start..end], true) {
+                    masks.push((start, end, masked));
+                }
+            }
+        }
+    }
+
+    if masks.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end, with) in masks {
+        out.push_str(&text[at..start]);
+        out.push_str(&with);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
+}
+
+/// The URL with credential values masked: user information, credential
+/// parameters and JWT values in its query and fragment (`?access_token=…`,
+/// `#id_token=…`), the same inside a URL that is a parameter value, and token
+/// path segments (a JWT, or 20 or more characters after `/reset/` and the
+/// like). A relative URL works too.
+pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
+    match mask_url_parts(url, false) {
+        Some(masked) => Cow::Owned(masked),
+        None => Cow::Borrowed(url),
+    }
+}
+
+/// Headers whose value is a URL that can carry the same credentials.
+fn is_url_header(name: &str) -> bool {
+    ["referer", "location", "content-location"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// A whole string that is one absolute URL: a scheme, `://` and no spaces.
+/// Free text that only mentions a URL is left alone.
+fn looks_like_url(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }) && !text.chars().any(char::is_whitespace)
+}
+
+/// Masks URL credentials at any depth of a tool result for a caller outside
+/// the app: every string that is a URL, `Referer` and `Location` values in
+/// header maps and in `{name, value}` pairs, and the value of a pair whose
+/// name is a credential parameter (HAR `queryString`, `cookies`, `params`),
+/// and every string that is a JWT, whatever its key.
+pub fn mask_urls_in(value: &mut Value) {
+    mask_urls_at(value, &[]);
+}
+
+/// Keys whose string value is a request or response body or a websocket frame:
+/// `get_request`, HAR `postData.text` and `content.text`, frames.
+const BODY_KEYS: [&str; 7] = [
+    "requestPostData",
+    "responseBody",
+    "postData",
+    "text",
+    "payloadData",
+    "payload",
+    "body",
+];
+
+/// A form-encoded body: no whitespace, and `name=value` pairs with plain names.
+fn looks_like_form(body: &str) -> bool {
+    let plain = |name: &str| {
+        // A long "name" is data, as a base64 body with `=` padding is.
+        (1..=256).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.[]%+*~".contains(&b))
+    };
+    !body.contains(char::is_whitespace)
+        && body.contains('=')
+        && body
+            .split('&')
+            .all(|pair| pair.split_once('=').is_none_or(|(name, _)| plain(name)))
+}
+
+static URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'<>\\]+"#).expect("the pattern is a constant")
+});
+static JWT_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+        .expect("the pattern is a constant")
+});
+
+/// Whether a body field holds a secret. A credential header name (`cookie`,
+/// `authorization`, `cookies`) holds one whatever its value. Otherwise the name
+/// rules decide for a string. A number counts only under a name that is a
+/// secret by itself, so `max_tokens: 1024`, `session_count: 3` and `code: 404`
+/// stay visible.
+fn is_secret_body_field(key: &str, names: &[String], value: &Value) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if is_credential_header(key) || lower == "cookies" {
+        return !value.is_null();
+    }
+    let named = || is_secret_param_among(key, names);
+    match value {
+        Value::String(text) => !text.is_empty() && named(),
+        Value::Number(_) => named() && !is_loose_secret_name(&lower),
+        _ => false,
+    }
+}
+
+/// Names that are secrets only as text: `token` and `session` in a longer
+/// name, a bare `key`, and the sibling rules (`code`, `sig`).
+fn is_loose_secret_name(lower: &str) -> bool {
+    lower.contains("token")
+        || lower.contains("session")
+        || matches!(
+            lower,
+            "key" | "code" | "auth_code" | "authcode" | "sig" | "signature"
+        )
+}
+
+/// Every string at any depth masked, keys and numbers kept: the content of a
+/// secret-named object or array (`{"tokens": ["…"]}`, `{"session": {"id": "…"}}`).
+fn mask_strings(value: &mut Value) {
+    match value {
+        Value::String(text) if !text.is_empty() => "****".clone_into(text),
+        Value::Object(map) => map.values_mut().for_each(mask_strings),
+        Value::Array(items) => items.iter_mut().for_each(mask_strings),
+        _ => {}
+    }
+}
+
+/// Masks secret-named fields at any depth of a JSON body (`password`,
+/// `access_token`, `otp_code`, `code` beside `state`), keeping keys and
+/// structure, then JWTs and URL credentials as [`mask_urls_in`] does. A
+/// `{"key": "password", "value": "…"}` pair masks its value, not its name.
+pub fn mask_body_fields(value: &mut Value) {
+    fn fields(value: &mut Value, parent: &str) {
+        match value {
+            Value::Object(map) => {
+                let names: Vec<String> = map.keys().map(|key| key.to_ascii_lowercase()).collect();
+                let pair = ["key", "field", "name"]
+                    .into_iter()
+                    .find_map(|key| Some((key, map.get(key)?.as_str()?.to_owned())))
+                    .filter(|_| map.contains_key("value"));
+                for (key, child) in map.iter_mut() {
+                    if let Some((name_key, name)) = &pair {
+                        if key == name_key {
+                            continue;
+                        }
+                        if key == "value" {
+                            if is_secret_param_among(name, &[]) || is_credential_header(name) {
+                                match child {
+                                    Value::Number(_) => *child = "****".into(),
+                                    other => mask_strings(other),
+                                }
+                            } else {
+                                fields(child, key);
+                            }
+                            continue;
+                        }
+                    }
+                    // Stripe and the like: `{"card": {"number": "…"}}`.
+                    let card_number = parent.eq_ignore_ascii_case("card") && key == "number";
+                    let lower = key.to_ascii_lowercase();
+                    if card_number || is_secret_body_field(key, &names, child) {
+                        *child = "****".into();
+                    } else if (child.is_object() || child.is_array())
+                        && (is_credential_header(key)
+                            || (is_secret_param_among(key, &names)
+                                && !is_loose_secret_name(&lower))
+                            || lower.contains("token")
+                            || lower.contains("session"))
+                    {
+                        // Secret-named numbers first (`otpCode` under `mfa`), then every string.
+                        fields(child, key);
+                        mask_strings(child);
+                    } else {
+                        fields(child, key);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| fields(item, parent)),
+            _ => {}
+        }
+    }
+    fields(value, "");
+    mask_urls_in(value);
+}
+
+/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
+/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
+fn masked_json(text: &str) -> Option<Option<String>> {
+    if !text.trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+    let mut parsed = serde_json::from_str::<Value>(text).ok()?;
+    let before = parsed.clone();
+    mask_body_fields(&mut parsed);
+    Some((parsed != before).then(|| parsed.to_string()))
+}
+
+/// A JSON body, also behind a BOM, an XSSI guard (`)]}'`, `for(;;);`), inside a
+/// JSONP call (`cb({...});`) or as JSON lines, masked by [`masked_json`].
+/// `None` when the body is none of these.
+fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
+    let done = |masked: Option<String>, wrap: &dyn Fn(String) -> String| match masked {
+        Some(masked) => Cow::Owned(wrap(masked)),
+        None => Cow::Borrowed(body),
+    };
+    let text = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let head = &body[..body.len() - text.len()];
+    if let Some(masked) = masked_json(text) {
+        return Some(done(masked, &|json| format!("{head}{json}")));
+    }
+    // Guards that keep a JSON reply from running as a script.
+    let trimmed = text.trim_start();
+    for guard in [")]}'", "for(;;);", "while(1);"] {
+        if let Some(rest) = trimmed.strip_prefix(guard) {
+            let json = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+            let prefix = &body[..body.len() - json.len()];
+            return masked_json(json).map(|masked| done(masked, &|json| format!("{prefix}{json}")));
+        }
+    }
+    // JSONP: `callback({...});`.
+    let call = text.trim_end();
+    if let Some(open) = call.find('(')
+        && let Some(inner) = call.strip_suffix(");").or_else(|| call.strip_suffix(')'))
+        && open < inner.len()
+    {
+        let name = call[..open].trim();
+        let callable = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_$.".contains(&b));
+        if callable && let Some(masked) = masked_json(&inner[open + 1..]) {
+            let (prefix, suffix) = (
+                &body[..body.len() - text.len() + open + 1],
+                &call[inner.len()..],
+            );
+            return Some(done(masked, &|json| format!("{prefix}{json}{suffix}")));
+        }
+    }
+    // JSON lines: every line one JSON value.
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let filled = lines.iter().filter(|line| !line.trim().is_empty()).count();
+    if filled >= 2 {
+        let mut out = String::with_capacity(body.len());
+        let mut changed = false;
+        out.push_str(head);
+        for line in &lines {
+            let bare = line.trim_end_matches(['\r', '\n']);
+            if bare.trim().is_empty() {
+                out.push_str(line);
+                continue;
+            }
+            match masked_json(bare)? {
+                Some(masked) => {
+                    changed = true;
+                    out.push_str(&masked);
+                    out.push_str(&line[bare.len()..]);
+                }
+                None => out.push_str(line),
+            }
+        }
+        return Some(if changed {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(body)
+        });
+    }
+    None
+}
+
+/// The values that follow a quoted secret-named key in text that looks like
+/// JSON but does not parse: a frame or body cut short, SSE `data:` lines, state
+/// inlined in HTML. One pass over the bytes, no backtracking.
+fn mask_quoted_secrets(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    // The index after the string that opens with the quote at `start`, or the
+    // end of the text when the string is cut off.
+    let string_end = |start: usize| {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        bytes.len()
+    };
+    let skip_space = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    // Stand-ins for the value kinds the field rule tells apart.
+    let (a_string, a_number) = (Value::String("x".to_owned()), Value::from(0));
+    let mut out = String::new();
+    let mut at = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_end = string_end(i);
+        let key = text
+            .get(i + 1..key_end.saturating_sub(1))
+            .unwrap_or_default();
+        let colon = skip_space(key_end);
+        if bytes.get(colon) != Some(&b':') {
+            i = key_end;
+            continue;
+        }
+        let start = skip_space(colon + 1);
+        let (end, number) = match bytes.get(start) {
+            Some(b'"') => (string_end(start), false),
+            Some(b) if b.is_ascii_digit() || *b == b'-' => {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_digit() || b".eE+-".contains(&bytes[end]))
+                {
+                    end += 1;
+                }
+                (end, true)
+            }
+            _ => {
+                i = start;
+                continue;
+            }
+        };
+        let (value, empty) = if number {
+            (&a_number, start)
+        } else {
+            (&a_string, start + 2)
+        };
+        if end > empty && is_secret_body_field(key, &[], value) {
+            out.push_str(&text[at..start]);
+            out.push_str("\"****\"");
+            at = end;
+        }
+        i = end;
+    }
+    if at == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// A `multipart/form-data` body with the content of every secret-named part
+/// masked; part headers and file parts stay. `None` when the body is not
+/// multipart or nothing was masked.
+fn mask_multipart(body: &str) -> Option<String> {
+    let boundary = body.lines().next()?.trim_end();
+    if boundary.len() < 3 || !boundary.starts_with("--") {
+        return None;
+    }
+    let secret_part = |disposition: &str| {
+        let mut name = None;
+        for piece in disposition.split(';').map(str::trim) {
+            if piece
+                .get(..9)
+                .is_some_and(|head| head.eq_ignore_ascii_case("filename="))
+            {
+                return false;
+            }
+            if piece
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("name="))
+            {
+                name = Some(piece[5..].trim_matches('"'));
+            }
+        }
+        name.is_some_and(|name| is_secret_param_among(name, &[]) || is_credential_header(name))
+    };
+    let mut out = String::with_capacity(body.len());
+    let (mut in_headers, mut secret, mut masked, mut changed) = (false, false, false, false);
+    for line in body.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare == boundary || bare.strip_prefix(boundary) == Some("--") {
+            (in_headers, secret) = (true, false);
+        } else if in_headers {
+            if bare.is_empty() {
+                (in_headers, masked) = (false, false);
+            } else if bare
+                .get(..20)
+                .is_some_and(|head| head.eq_ignore_ascii_case("content-disposition:"))
+            {
+                secret = secret_part(&bare[20..]);
+            }
+        } else if secret {
+            // The part's value: one `****`, whatever its length in lines.
+            if !masked {
+                out.push_str("****");
+                out.push_str(&line[bare.len()..]);
+                (masked, changed) = (true, true);
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
+/// A request or response body or a websocket frame as a caller outside the app
+/// may see it. JSON (also behind an XSSI guard, in JSONP or as JSON lines):
+/// [`mask_body_fields`], re-serialized only when something was masked.
+/// Form-encoded: secret-named values, JWTs and URLs inside values. Multipart:
+/// the content of secret-named parts. Any other text (a cut-off JSON frame,
+/// HTML, script): values after a quoted secret-named key, JWTs and URL
+/// credentials, the rest left alone.
+pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
+    if let Some(masked) = mask_json_body(body) {
+        return masked;
+    }
+    if looks_like_form(body) {
+        return match mask_url_parts(&format!("?{body}"), false) {
+            Some(masked) => Cow::Owned(masked[1..].to_owned()),
+            None => Cow::Borrowed(body),
+        };
+    }
+    let multipart = mask_multipart(body);
+    let text = multipart.as_deref().unwrap_or(body);
+    let quoted = mask_quoted_secrets(text);
+    let urls = URL_IN_TEXT.replace_all(&quoted, |found: &Captures| {
+        mask_url_secrets(&found[0]).into_owned()
+    });
+    let jwts = JWT_IN_TEXT.replace_all(&urls, |found: &Captures| {
+        if is_jwt(&found[0]) {
+            "****".to_owned()
+        } else {
+            found[0].to_owned()
+        }
+    });
+    let masked = jwts.into_owned();
+    if masked == body {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
+/// Longest pair value starting with `/` that is still read as a relative URL.
+const MAX_RELATIVE_URL: usize = 8_192;
+
+/// `names`: the lowercased names of the `{name, value}` pairs in the same array.
+fn mask_urls_at(value: &mut Value, names: &[String]) {
+    match value {
+        Value::Object(map) => {
+            let pair = map.get("name").and_then(Value::as_str).map(str::to_owned);
+            for (key, child) in map.iter_mut() {
+                match child {
+                    // A body: secret-named fields and the same URL and JWT rules.
+                    Value::String(text) if BODY_KEYS.contains(&key.as_str()) => {
+                        if let Cow::Owned(masked) = mask_body_secrets(text) {
+                            *text = masked;
+                        }
+                    }
+                    Value::String(text) => {
+                        let pair_name = pair.as_deref().filter(|_| key == "value");
+                        // A JWT under any key, as in a custom header map.
+                        let secret = is_jwt(text)
+                            || pair_name.is_some_and(|name| is_secret_param_among(name, names));
+                        if secret && !text.is_empty() {
+                            "****".clone_into(text);
+                        } else if is_url_header(key)
+                            || pair_name.is_some_and(is_url_header)
+                            || looks_like_url(text)
+                            // A relative URL as a pair value, as in HAR `next=/cb?token=…`.
+                            // A long one is data (a base64 JPEG starts with `/9j/`).
+                            || (pair_name.is_some()
+                                && text.starts_with('/')
+                                && text.len() <= MAX_RELATIVE_URL)
+                        {
+                            *text = mask_url_secrets(text).into_owned();
+                        }
+                    }
+                    _ => mask_urls_at(child, &[]),
+                }
+            }
+        }
+        Value::Array(items) => {
+            let names: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+                .collect();
+            for item in items {
+                mask_urls_at(item, &names);
+            }
+        }
+        Value::String(text) if is_jwt(text) => "****".clone_into(text),
+        // A bare URL, as in an array of URLs.
+        Value::String(text) if looks_like_url(text) => {
+            *text = mask_url_secrets(text).into_owned();
+        }
+        _ => {}
+    }
+}
+
 /// PII beyond credentials. Session logs persist to disk, so we also strip the
 /// user data (emails, phones, OAuth refresh/access tokens) that reversing
 /// transcripts routinely carry. Best-effort — not a guarantee no secret leaks.
@@ -348,6 +1223,306 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn url_secrets_are_masked_by_parameter_name() {
+        for (url, masked) in [
+            ("https://a.test/p", "https://a.test/p"),
+            (
+                "https://a.test/p?q=shoes&page=2",
+                "https://a.test/p?q=shoes&page=2",
+            ),
+            (
+                "https://a.test/p?access_token=abc&q=x&API_KEY=1&sig=2&X-Amz-Signature=3",
+                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=2&X-Amz-Signature=****",
+            ),
+            // An encoded name is read decoded; an empty value has nothing to hide.
+            (
+                "https://a.test/p?acc%65ss_token=abc&token=&flag",
+                "https://a.test/p?acc%65ss_token=****&token=&flag",
+            ),
+            (
+                "https://a.test/cb#id_token=abc&state=s",
+                "https://a.test/cb#id_token=****&state=s",
+            ),
+            // A code alone is a country or product code; next to state it is OAuth.
+            (
+                "https://a.test/p?code=KR#frag",
+                "https://a.test/p?code=KR#frag",
+            ),
+            (
+                "https://a.test/cb?state=s#code=x",
+                "https://a.test/cb?state=s#code=x",
+            ),
+            (
+                "https://a.test/cb#code=x&state=s",
+                "https://a.test/cb#code=****&state=s",
+            ),
+            ("/cb?code=abc&state=s", "/cb?code=****&state=s"),
+            (
+                "https://user:pa%40ss@a.test/p?q=1",
+                "https://****@a.test/p?q=1",
+            ),
+            ("ftp://anon@a.test", "ftp://****@a.test"),
+            ("https://a.test/@me?q=1", "https://a.test/@me?q=1"),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_ascii_lowercase()).collect()
+    }
+
+    #[test]
+    fn plain_parameter_names_stay_visible() {
+        for name in [
+            // pin, otp, auth and credential inside a longer word.
+            "shipping",
+            "mapping",
+            "ping",
+            "spin",
+            "opinion",
+            "grouping",
+            "hotplug",
+            "author",
+            "authuser",
+            "authority",
+            "withCredentials",
+            "passenger",
+            "keyword",
+            // Page cursors.
+            "pageToken",
+            "nextPageToken",
+            "prevPageToken",
+            "continuationToken",
+            "continuation_token",
+            "syncToken",
+            "cursorToken",
+            "page_token",
+            "paging.token",
+            // Codes and tickets that sign nobody in.
+            "code",
+            "countryCode",
+            "auth_code",
+            "ticket",
+            // Request signatures the agent studies; an x-signature header shows too.
+            "sig",
+            "signature",
+            "Signature",
+            "cookie",
+            "proxy-authorization",
+        ] {
+            assert!(!is_secret_param(name), "{name}");
+            assert!(
+                !is_secret_param_among(name, &names(&["q", "page"])),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_parameter_names_stay_hidden() {
+        for name in [
+            "pin",
+            "PIN",
+            "pincode",
+            "otp",
+            "otpcode",
+            "pwd",
+            "pass",
+            "passphrase",
+            "password",
+            "new_password",
+            "passwd",
+            "client_secret",
+            "apikey",
+            "api_key",
+            "api-key",
+            "subscription-key",
+            "Ocp-Apim-Subscription-Key",
+            "auth_key",
+            "authkey",
+            "key",
+            "x-api-key",
+            "sid",
+            "session",
+            "sessionid",
+            "JSESSIONID",
+            "PHPSESSID",
+            "jwt",
+            "auth",
+            "authorization",
+            "bearer",
+            "assertion",
+            "client_assertion",
+            "SAMLResponse",
+            "oobCode",
+            "private_key",
+            "privateKey",
+            "token",
+            "access_token",
+            "id_token",
+            "refresh_token",
+            "reset_token",
+            "confirmation_token",
+            "csrf_token",
+            // A cursor word next to a real token is not a cursor.
+            "page_access_token",
+            "next_access_token",
+            "sync_access_token",
+            "next-auth.csrf-token",
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "X-Goog-Credential",
+        ] {
+            assert!(is_secret_param(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn oauth_codes_are_hidden_only_next_to_state() {
+        for name in ["code", "Code", "auth_code", "authcode"] {
+            assert!(
+                is_secret_param_among(name, &names(&["code", "state"])),
+                "{name}"
+            );
+            assert!(
+                !is_secret_param_among(name, &names(&["code", "statement"])),
+                "{name}"
+            );
+        }
+        assert!(!is_secret_param_among("countryCode", &names(&["state"])));
+    }
+
+    #[test]
+    fn signatures_are_hidden_only_in_pre_signed_urls() {
+        for companions in [
+            &["AWSAccessKeyId", "Expires"][..],
+            &["GoogleAccessId", "Expires"],
+            &["OSSAccessKeyId", "Expires"],
+            &["KeyName", "Expires"],
+            &["Key-Pair-Id", "Expires"],
+            &["Key-Pair-Id", "Policy"],
+            &["sv", "se"],
+            &["sv", "sp"],
+            &["sv", "si", "sr"],
+        ] {
+            for name in ["sig", "Signature"] {
+                assert!(
+                    is_secret_param_among(name, &names(companions)),
+                    "{name} {companions:?}"
+                );
+            }
+        }
+        // One companion alone, or a request-signing query, keeps them visible.
+        for companions in [
+            &["Expires"][..],
+            &["sv"],
+            &["sv", "si"],
+            &["KeyName"],
+            &["timestamp", "nonce"],
+        ] {
+            assert!(
+                !is_secret_param_among("sig", &names(companions)),
+                "{companions:?}"
+            );
+            assert!(
+                !is_secret_param_among("signature", &names(companions)),
+                "{companions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_signed_and_oauth_urls_are_masked_by_their_siblings() {
+        for (url, masked) in [
+            (
+                "https://b.s3.amazonaws.com/f?AWSAccessKeyId=AK&Expires=1&Signature=s1",
+                "https://b.s3.amazonaws.com/f?AWSAccessKeyId=AK&Expires=1&Signature=****",
+            ),
+            (
+                "https://d.cloudfront.net/f?Policy=p&Signature=s1&Key-Pair-Id=K",
+                "https://d.cloudfront.net/f?Policy=p&Signature=****&Key-Pair-Id=K",
+            ),
+            (
+                "https://a.blob.core.windows.net/c/f?sv=2022&se=2026&sp=r&sig=s1",
+                "https://a.blob.core.windows.net/c/f?sv=2022&se=2026&sp=r&sig=****",
+            ),
+            (
+                "https://api.test/v1?ts=1&nonce=n&sig=s1",
+                "https://api.test/v1?ts=1&nonce=n&sig=s1",
+            ),
+            (
+                "https://a.test/cb?auth_code=c1&state=s",
+                "https://a.test/cb?auth_code=****&state=s",
+            ),
+            // The state name is read decoded.
+            (
+                "https://a.test/cb?c%6Fde=c1&st%61te=s",
+                "https://a.test/cb?c%6Fde=****&st%61te=s",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        assert_eq!(
+            url_param_names("https://a.test/cb?C%6Fde=1#State=s"),
+            ["code", "state"]
+        );
+    }
+
+    #[test]
+    fn har_pairs_mask_code_only_when_state_is_in_the_same_array() {
+        let mut oauth = json!([
+            { "name": "code", "value": "c1" },
+            { "name": "state", "value": "s1" },
+        ]);
+        mask_urls_in(&mut oauth);
+        assert_eq!(oauth[0]["value"], "****");
+        assert_eq!(oauth[1]["value"], "s1");
+        let mut country =
+            json!([{ "name": "code", "value": "KR" }, { "name": "page", "value": "2" }]);
+        mask_urls_in(&mut country);
+        assert_eq!(country[0]["value"], "KR");
+    }
+
+    #[test]
+    fn masks_urls_at_any_depth_and_leaves_free_text() {
+        let mut value = json!({
+            "url": "https://a.test/api?token=t1",
+            "initiatorUrl": "https://a.test/page?sid=s1",
+            "headers": { "Referer": "https://a.test/r?key=k1", "Location": "/cb?code=c1&state=s", "accept": "*/*" },
+            "har": [
+                { "name": "access_token", "value": "t2" },
+                { "name": "page", "value": "2" },
+                { "name": "Location", "value": "https://a.test/cb?code=c2&state=s" },
+            ],
+            "message": "GET https://a.test/api?token=t3 failed",
+            "body": "{\"next\":\"https://a.test/x?token=t4\"}",
+            "frames": ["wss://a.test/ws?token=t5"],
+        });
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "url": "https://a.test/api?token=****",
+                "initiatorUrl": "https://a.test/page?sid=****",
+                "headers": { "Referer": "https://a.test/r?key=****", "Location": "/cb?code=****&state=s", "accept": "*/*" },
+                "har": [
+                    { "name": "access_token", "value": "****" },
+                    { "name": "page", "value": "2" },
+                    { "name": "Location", "value": "https://a.test/cb?code=****&state=s" },
+                ],
+                // Text that only mentions a URL is not rewritten.
+                "message": "GET https://a.test/api?token=t3 failed",
+                // A body is read as JSON, so the URL inside it is masked.
+                "body": "{\"next\":\"https://a.test/x?token=****\"}",
+                "frames": ["wss://a.test/ws?token=****"],
+            })
+        );
+    }
 
     #[test]
     fn masks_credential_header_values_in_maps_and_name_value_pairs() {
@@ -554,5 +1729,407 @@ mod tests {
             ..entry
         };
         assert_eq!(scan_request(&base64).len(), 3);
+    }
+
+    const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.c2ln";
+
+    #[test]
+    fn odata_cursors_stay_visible() {
+        for name in ["$skiptoken", "$deltatoken", "skipToken", "delta_token"] {
+            assert!(!is_secret_param(name), "{name}");
+        }
+        for name in ["skip_access_token", "delta_auth_token"] {
+            assert!(is_secret_param(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn jwt_values_are_masked_under_any_name() {
+        assert!(is_jwt(JWT));
+        // `alg: none` has an empty signature and is still a token.
+        assert!(is_jwt("eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0."));
+        assert_eq!(
+            mask_url_secrets(&format!("https://a.test/x?t={JWT}&q=1#s={JWT}")),
+            "https://a.test/x?t=****&q=1#s=****"
+        );
+        // Ordinary ids, versions, hashes and images stay visible.
+        for plain in [
+            "https://a.test/x?id=550e8400-e29b-41d4-a716-446655440000",
+            "https://a.test/x?v=1.2.3",
+            "https://a.test/x?h=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "https://a.test/x?ref=a.b.c",
+            "https://a.test/x?img=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+            // Three parts whose first is not a JSON header with `alg`.
+            "https://a.test/x?t=eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxIn0.c2ln",
+        ] {
+            assert!(
+                matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn urls_inside_parameter_values_are_masked_one_level_deep() {
+        for (url, masked) in [
+            (
+                "https://a.test/login?redirect_uri=https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3Dabc%26x%3D1",
+                "https://a.test/login?redirect_uri=https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3D****%26x%3D1",
+            ),
+            (
+                "https://a.test/login?next=/cb?token=abc&q=1",
+                "https://a.test/login?next=/cb?token=****&q=1",
+            ),
+            (
+                "https://a.test/login?returnTo=%2Fcb%23id_token%3Dabc",
+                "https://a.test/login?returnTo=%2Fcb%23id_token%3D****",
+            ),
+            (
+                "https://a.test/go?url=https%3A%2F%2Fu%3Ap%40b.test%2F",
+                "https://a.test/go?url=https%3A%2F%2F****%40b.test%2F",
+            ),
+            (
+                "https://a.test/cb?continue=https%3A%2F%2Fb.test%2Fdone%3Fcode%3Dc1%26state%3Ds",
+                "https://a.test/cb?continue=https%3A%2F%2Fb.test%2Fdone%3Fcode%3D****%26state%3Ds",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        // A URL value with nothing to hide is left as it came.
+        let plain = "https://a.test/login?continue=https%3A%2F%2Fb.test%2Fx%3Fq%3D1";
+        assert!(matches!(mask_url_secrets(plain), Cow::Borrowed(_)));
+        // A URL two levels down is not looked into.
+        let deep = "https://a.test/a?next=https%3A%2F%2Fb.test%2F%3Fnext%3Dhttps%253A%252F%252Fc.test%252F%253Fq%253D1";
+        assert!(matches!(mask_url_secrets(deep), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn token_path_segments_are_masked() {
+        for (url, masked) in [
+            (
+                "https://a.test/reset/AbCdEfGh1jKlMnOpQrStUv?lang=ko",
+                "https://a.test/reset/****?lang=ko",
+            ),
+            (
+                "https://a.test/auth/Magic/0123456789abcdefghij/confirm",
+                "https://a.test/auth/Magic/****/confirm",
+            ),
+            ("/invite/0123456789abcdefghij", "/invite/****"),
+            (
+                &format!("https://a.test/users/{JWT}/profile"),
+                "https://a.test/users/****/profile",
+            ),
+            (
+                "https://a.test/email/unsubscribe/0123456789abcdefghij0",
+                "https://a.test/email/unsubscribe/****",
+            ),
+            // Django: the uid first, the token after it.
+            (
+                "https://a.test/reset/MQ/c4f5ki-0123456789abcdef0123/",
+                "https://a.test/reset/MQ/****/",
+            ),
+            (
+                "https://a.test/reset-password/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/reset-password/****",
+            ),
+            (
+                "https://a.test/account/confirm-email/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/account/confirm-email/****",
+            ),
+            (
+                "https://a.test/activate/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/activate/****",
+            ),
+            (
+                "https://a.test/invitations/k3j9x2m8q7w1e5r6t4y0",
+                "https://a.test/invitations/****",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        for plain in [
+            "https://a.test/reset/short-one",
+            "https://a.test/api/0123456789abcdefghijklmnop",
+            "https://a.test/token/",
+            "https://a.test/verify",
+            "https://a.test/static/js/main.0123456789abcdef.chunk.js",
+            // A chain address is public, a slug has no digits.
+            "https://a.test/token/0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "https://a.test/verify/how-to-verify-your-account-email",
+            "https://a.test/magic/the-gathering-card-names",
+            // Three segments past the word is out of reach.
+            "https://a.test/reset/a/b/k3j9x2m8q7w1e5r6t4y0",
+        ] {
+            assert!(
+                matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn jwt_under_any_key_with_a_bearer_prefix_or_encrypted_is_masked() {
+        let jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY.Y2lwaGVy.dGFn";
+        assert!(is_jwt(jwe));
+        assert!(is_jwt(&format!("Bearer {JWT}")));
+        assert!(is_jwt(&format!("bearer {JWT}")));
+        // Four parts, or a JWE with no ciphertext, is not a token.
+        assert!(!is_jwt(&format!("{JWT}.x")));
+        assert!(!is_jwt(
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXY..dGFn"
+        ));
+        let mut value = serde_json::json!({
+            "requestHeaders": {
+                "x-session-jwt": JWT,
+                "authorization-ish": format!("Bearer {JWT}"),
+                "x-enc": jwe,
+                "accept": "*/*",
+            },
+            "list": [JWT],
+        });
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "requestHeaders": {
+                    "x-session-jwt": "****",
+                    "authorization-ish": "****",
+                    "x-enc": "****",
+                    "accept": "*/*",
+                },
+                "list": ["****"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_long_pair_value_starting_with_a_slash_is_not_read_as_a_url() {
+        let jpeg = format!("/9j/{}?token=x", "A".repeat(MAX_RELATIVE_URL));
+        let mut value = serde_json::json!([{ "name": "img", "value": jpeg }]);
+        mask_urls_in(&mut value);
+        assert_eq!(value[0]["value"], jpeg.as_str());
+    }
+
+    #[test]
+    fn pairs_mask_jwt_values_and_relative_urls() {
+        let mut value = serde_json::json!([
+            { "name": "t", "value": JWT },
+            { "name": "next", "value": "/cb?token=abc" },
+            { "name": "q", "value": "1" },
+        ]);
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!([
+                { "name": "t", "value": "****" },
+                { "name": "next", "value": "/cb?token=****" },
+                { "name": "q", "value": "1" },
+            ])
+        );
+    }
+
+    #[test]
+    fn secret_field_words_are_whole_words() {
+        for name in [
+            "otp_code",
+            "otpCode",
+            "verificationCode",
+            "sms_code",
+            "pinNumber",
+            "cardNumber",
+            "card_no",
+            "cvc",
+            "mfa_token",
+            "oneTimeCode",
+            "pw",
+            "userPw",
+            "mb_pw",
+            "userPwd",
+            "user_pwd",
+            "ssn",
+            "cardnumber",
+            "ccNumber",
+            "cc_number",
+        ] {
+            assert!(is_secret_param_among(name, &[]), "{name}");
+        }
+        for name in [
+            "footprint",
+            "shipping",
+            "countryCode",
+            "code",
+            "card_type",
+            "promo_code",
+            "opinion",
+            "withCredentials",
+            "pwa",
+            "cc_email",
+        ] {
+            assert!(!is_secret_param_among(name, &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn form_and_json_login_bodies_keep_their_shape() {
+        assert_eq!(
+            mask_body_secrets("username=kim&password=hunter2&remember=1"),
+            "username=kim&password=****&remember=1"
+        );
+        assert_eq!(
+            mask_body_secrets("email=a%40b.test&otp_code=482193"),
+            "email=a%40b.test&otp_code=****"
+        );
+        let json = r#"{"user":{"email":"a@b.test","password":"hunter2","mfa":{"code":"1","otpCode":482193}},"items":[{"accessToken":"t-1"}],"page":2}"#;
+        assert_eq!(
+            mask_body_secrets(json),
+            r#"{"user":{"email":"a@b.test","password":"****","mfa":{"code":"****","otpCode":"****"}},"items":[{"accessToken":"****"}],"page":2}"#
+        );
+        // A token response.
+        assert_eq!(
+            mask_body_secrets(
+                r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"id_token":"x"}"#
+            ),
+            r#"{"access_token":"****","refresh_token":"****","expires_in":3600,"id_token":"****"}"#
+        );
+        // Nothing to hide: the same text, not a re-serialized copy.
+        let plain = "{ \"q\": \"shoes\",  \"page\": 2 }";
+        assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn text_bodies_get_the_url_and_jwt_rules_and_nothing_else() {
+        let text = format!(
+            "<a href=\"https://a.test/cb?access_token=s3cr3t\">x</a> {JWT} password: hunter2"
+        );
+        assert_eq!(
+            mask_body_secrets(&text),
+            "<a href=\"https://a.test/cb?access_token=****\">x</a> **** password: hunter2"
+        );
+        let multipart = "--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nabc\r\n--b--";
+        assert!(matches!(mask_body_secrets(multipart), Cow::Borrowed(_)));
+        // Base64 with `=` padding is not a form.
+        let binary = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        assert!(matches!(mask_body_secrets(binary), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn bodies_and_frames_are_masked_by_key_in_a_tool_result() {
+        let mut value = serde_json::json!({
+            "requestPostData": "password=hunter2&user=kim",
+            "responseBody": r#"{"token":"t-1","ok":true}"#,
+            "frames": [{ "opcode": 1, "payloadData": r#"{"type":"auth","password":"p-1"}"# }],
+            "content": { "text": r#"{"session":"s-1"}"# },
+            "title": "password=visible-in-a-title",
+        });
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "requestPostData": "password=****&user=kim",
+                "responseBody": r#"{"token":"****","ok":true}"#,
+                "frames": [{ "opcode": 1, "payloadData": r#"{"type":"auth","password":"****"}"# }],
+                "content": { "text": r#"{"session":"****"}"# },
+                "title": "password=visible-in-a-title",
+            })
+        );
+    }
+
+    #[test]
+    fn json_that_does_not_parse_still_masks_quoted_secret_keys() {
+        // A frame cut at 1KB, SSE lines and state inlined in HTML.
+        let cut = r#"{"type":"auth","password":"hunter2","note":"aaaa"#;
+        assert_eq!(
+            mask_body_secrets(cut),
+            r#"{"type":"auth","password":"****","note":"aaaa"#
+        );
+        let cut_inside = r#"{"user":"kim","password":"hunt"#;
+        assert_eq!(
+            mask_body_secrets(cut_inside),
+            r#"{"user":"kim","password":"****""#
+        );
+        let sse = "data: {\"access_token\": \"at-1\", \"n\": 1}\n\ndata: {\"pin\": 1234}\n";
+        assert_eq!(
+            mask_body_secrets(sse),
+            "data: {\"access_token\": \"****\", \"n\": 1}\n\ndata: {\"pin\": \"****\"}\n"
+        );
+        let html = r#"<script id="__NEXT_DATA__">{"props":{"accessToken":"at-2","max_tokens":5}}</script>"#;
+        assert_eq!(
+            mask_body_secrets(html),
+            r#"<script id="__NEXT_DATA__">{"props":{"accessToken":"****","max_tokens":5}}</script>"#
+        );
+    }
+
+    #[test]
+    fn xssi_jsonp_and_json_lines_are_unwrapped() {
+        assert_eq!(
+            mask_body_secrets(")]}',\n{\"token\":\"t-1\",\"q\":1}"),
+            ")]}',\n{\"token\":\"****\",\"q\":1}"
+        );
+        assert_eq!(
+            mask_body_secrets("for(;;);{\"session\":{\"id\":\"s-1\"}}"),
+            "for(;;);{\"session\":{\"id\":\"****\"}}"
+        );
+        assert_eq!(
+            mask_body_secrets("cb_1({\"password\":\"p-1\",\"ok\":true});"),
+            "cb_1({\"password\":\"****\",\"ok\":true});"
+        );
+        assert_eq!(
+            mask_body_secrets("{\"a\":1}\r\n{\"token\":\"t-1\"}\r\n"),
+            "{\"a\":1}\r\n{\"token\":\"****\"}\r\n"
+        );
+        assert_eq!(
+            mask_body_secrets("\u{feff}{\"password\":\"p\"}"),
+            "\u{feff}{\"password\":\"****\"}"
+        );
+        // Nothing to hide: the same text back.
+        let plain = ")]}'\n{\"q\":1}";
+        assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn multipart_masks_secret_parts_and_keeps_headers_and_files() {
+        let body = "------b1\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nkim\r\n------b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter2\r\n------b1\r\nContent-Disposition: form-data; name=\"token\"; filename=\"token.txt\"\r\nContent-Type: text/plain\r\n\r\nfile body\r\n------b1--\r\n";
+        assert_eq!(
+            mask_body_secrets(body),
+            "------b1\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nkim\r\n------b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n****\r\n------b1\r\nContent-Disposition: form-data; name=\"token\"; filename=\"token.txt\"\r\nContent-Type: text/plain\r\n\r\nfile body\r\n------b1--\r\n"
+        );
+    }
+
+    #[test]
+    fn secret_containers_pairs_numbers_and_cookies_in_json_bodies() {
+        let mut value = serde_json::json!({
+            "tokens": ["t-1", "t-2"],
+            "token": { "value": "t-3", "expires": 3600 },
+            "card": { "number": "4111111111111111", "brand": "visa" },
+            "fields": [
+                { "key": "password", "value": "p-1" },
+                { "key": "sort_order", "value": "asc" },
+                { "field": "pin", "value": 1234 },
+            ],
+            "headers": { "cookie": "sid=s-1", "Set-Cookie": ["a=1"] },
+            "cookies": [{ "name": "sid", "value": "s-2" }],
+            "usage": { "max_tokens": 1024, "prompt_tokens": 12, "session_count": 3 },
+            "error": { "code": 404, "state": "missing" },
+            "key": "k-1",
+        });
+        mask_body_fields(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "tokens": ["****", "****"],
+                "token": { "value": "****", "expires": 3600 },
+                "card": { "number": "****", "brand": "visa" },
+                "fields": [
+                    { "key": "password", "value": "****" },
+                    { "key": "sort_order", "value": "asc" },
+                    { "field": "pin", "value": "****" },
+                ],
+                "headers": { "cookie": "****", "Set-Cookie": "****" },
+                "cookies": "****",
+                "usage": { "max_tokens": 1024, "prompt_tokens": 12, "session_count": 3 },
+                "error": { "code": 404, "state": "missing" },
+                "key": "****",
+            })
+        );
     }
 }

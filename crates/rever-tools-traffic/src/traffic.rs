@@ -1,11 +1,12 @@
 //! `list_requests`, `list_endpoints`,
 //! `get_request` and `get_request_initiator`.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Mutex;
 
 use rever_analysis::endpoints::{
-    EndpointScope, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
+    EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
 };
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
@@ -79,10 +80,10 @@ fn top_level_json_keys(entry: &StoredRequest) -> Option<Vec<String>> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary<'a> {
+pub(crate) struct Summary<'a> {
     request_id: &'a str,
     method: &'a str,
-    url: &'a str,
+    url: Cow<'a, str>,
     host: &'a str,
     resource_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,11 +95,21 @@ struct Summary<'a> {
     started_at: u64,
 }
 
-fn to_summary(e: &StoredRequest) -> Summary<'_> {
+/// The URL as a caller may see it: whole inside the app, with credential
+/// parameter values masked for a caller outside it.
+fn url_for_caller(url: &str) -> Cow<'_, str> {
+    if rever_tools_api::caller::is_external() {
+        rever_core::secret_scan::mask_url_secrets(url)
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
+pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
     Summary {
         request_id: &e.request_id,
         method: &e.method,
-        url: &e.url,
+        url: url_for_caller(&e.url),
         host: &e.host,
         resource_type: &e.resource_type,
         status: e.status,
@@ -218,7 +229,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
     });
     if every_site {
         return Ok(ok(format_endpoints(
-            &summarize_endpoints(rows),
+            &shown_endpoints(summarize_endpoints(rows)),
             limit,
             None,
         )));
@@ -229,10 +240,21 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
         other_sites: summarize_endpoints(other).len(),
     });
     Ok(ok(format_endpoints(
-        &summarize_endpoints(same),
+        &shown_endpoints(summarize_endpoints(same)),
         limit,
         scope.as_ref(),
     )))
+}
+
+/// Endpoints as the caller may see them: a token in a path (`/reset/<token>`,
+/// a JWT segment) masked for a caller outside the app.
+fn shown_endpoints(mut endpoints: Vec<EndpointSummary>) -> Vec<EndpointSummary> {
+    if rever_tools_api::caller::is_external() {
+        for endpoint in &mut endpoints {
+            endpoint.path = rever_core::secret_scan::mask_url_secrets(&endpoint.path).into_owned();
+        }
+    }
+    endpoints
 }
 
 #[derive(Serialize)]
@@ -240,7 +262,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
 struct LargeEntrySummary<'a> {
     request_id: &'a str,
     method: &'a str,
-    url: &'a str,
+    url: Cow<'a, str>,
     host: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
@@ -284,6 +306,8 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
         rever_core::secret_scan::mask_credential_headers(&mut value);
+        // The URL, Referer and Location carry the same credentials in a query.
+        rever_core::secret_scan::mask_urls_in(&mut value);
         serde_json::to_string_pretty(&value)
     } else {
         serde_json::to_string_pretty(entry)
@@ -292,7 +316,7 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let summarize = || LargeEntrySummary {
         request_id: &entry.request_id,
         method: &entry.method,
-        url: &entry.url,
+        url: url_for_caller(&entry.url),
         host: &entry.host,
         status: entry.status,
         mime_type: entry.mime_type.as_deref(),
@@ -524,6 +548,38 @@ mod tests {
         assert_eq!(keys("\"str\""), None);
         assert_eq!(keys("true"), None);
         assert_eq!(keys("1e999"), None);
+    }
+
+    #[tokio::test]
+    async fn list_requests_masks_credential_query_values_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api?q=1&access_token=s3cr3t-token-value";
+        put(&ctx, request("1", url, "GET", "XHR"), 0);
+        let inside = call(&ListRequests, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-token-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListRequests, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-token-value"), "{outside}");
+        assert!(
+            outside.contains("https://a.test/api?q=1&access_token=****"),
+            "{outside}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_request_masks_credential_query_values_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api?apikey=s3cr3t-key-value";
+        put(&ctx, request("1", url, "GET", "XHR"), 0);
+        let args = json!({ "requestId": "1" });
+        let inside = call(&GetRequest, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-key-value"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetRequest, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-key-value"), "{outside}");
+        assert!(outside.contains("apikey=****"), "{outside}");
     }
 
     #[tokio::test]
@@ -960,5 +1016,146 @@ mod tests {
             call(&GetRequestInitiator, &ctx, json!({ "requestId": "x" })).await,
             Err("unknown requestId: x".to_owned())
         );
+    }
+
+    /// The secret is in the text for the agent inside Rever and gone for a
+    /// caller outside it, which sees `****` instead.
+    async fn assert_masked_outside(
+        tool: &dyn rever_tools_api::tool::Tool,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+        secrets: &[&str],
+    ) -> String {
+        let inside = call(tool, ctx, args.clone()).await.unwrap();
+        let outside = rever_tools_api::caller::as_external(call(tool, ctx, args))
+            .await
+            .unwrap();
+        for secret in secrets {
+            assert!(inside.contains(secret), "{secret} {inside}");
+            assert!(!outside.contains(secret), "{secret} {outside}");
+        }
+        assert!(outside.contains("****"), "{outside}");
+        outside
+    }
+
+    #[tokio::test]
+    async fn get_request_initiator_masks_url_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request(
+            "1",
+            "https://a.test/api?access_token=s3cr3t-a",
+            "GET",
+            "XHR",
+        );
+        patch.initiator_url = Some("https://a.test/page?sid=s3cr3t-b".to_owned());
+        put(&ctx, patch, 0);
+        let args = json!({ "requestId": "1" });
+        assert_masked_outside(&GetRequestInitiator, &ctx, args, &["s3cr3t-a", "s3cr3t-b"]).await;
+    }
+
+    #[tokio::test]
+    async fn get_request_masks_referer_location_and_userinfo_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request(
+            "1",
+            "https://bob:s3cr3t-pass@a.test/login",
+            "GET",
+            "Document",
+        );
+        patch.request_headers = Some(
+            [
+                ("Referer", "https://a.test/r?token=s3cr3t-ref"),
+                // A JWT under a header name no list knows.
+                (
+                    "x-app-session",
+                    "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        patch.response_headers = Some(
+            [("location", "/cb?code=s3cr3t-code&state=s1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        put(&ctx, patch, 0);
+        let args = json!({ "requestId": "1" });
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            args,
+            &[
+                "s3cr3t-pass",
+                "s3cr3t-ref",
+                "s3cr3t-code",
+                "eyJzdWIiOiIxIn0",
+            ],
+        )
+        .await;
+        assert!(outside.contains("https://****@a.test/login"), "{outside}");
+        assert!(outside.contains("/cb?code=****&state=s1"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn list_endpoints_masks_path_tokens_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/api/reset-password/k3j9x2m8q7w1e5r6t4y0";
+        put(&ctx, request("1", url, "POST", "XHR"), 0);
+        let outside = assert_masked_outside(
+            &ListEndpoints,
+            &ctx,
+            json!({ "all": true }),
+            &["k3j9x2m8q7w1e5r6t4y0"],
+        )
+        .await;
+        assert!(outside.contains("/api/reset-password/****"), "{outside}");
+    }
+
+    /// A form login with a token response and a JSON login with a nested token:
+    /// an outside caller reads the shape, not the secrets; the app reads all.
+    #[tokio::test]
+    async fn get_request_masks_secret_body_fields_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut form = request("1", "https://a.test/login", "POST", "Document");
+        form.request_post_data = Some("username=kim&password=s3cr3t-pw&otp_code=s3cr3t-otp".into());
+        form.response_body = Some(
+            r#"{"access_token":"s3cr3t-at","refresh_token":"s3cr3t-rt","expires_in":3600}"#.into(),
+        );
+        put(&ctx, form, 0);
+        let mut json_login = request("2", "https://a.test/api/login", "POST", "XHR");
+        json_login.request_post_data =
+            Some(r#"{"user":{"email":"a@b.test","credentials":{"password":"s3cr3t-pw2"}}}"#.into());
+        json_login.response_body =
+            Some(r#"{"data":{"session":{"token":"s3cr3t-tok"}},"ok":true}"#.into());
+        put(&ctx, json_login, 1);
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            json!({ "requestId": "1" }),
+            &["s3cr3t-pw", "s3cr3t-otp", "s3cr3t-at", "s3cr3t-rt"],
+        )
+        .await;
+        assert!(outside.contains("username=kim&password=****"), "{outside}");
+        assert!(outside.contains(r#"\"expires_in\":3600"#), "{outside}");
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            json!({ "requestId": "2" }),
+            &["s3cr3t-pw2", "s3cr3t-tok"],
+        )
+        .await;
+        assert!(outside.contains("a@b.test"), "{outside}");
+        assert!(outside.contains(r#"\"ok\":true"#), "{outside}");
+        let har = assert_masked_outside(
+            &crate::har::HarExport,
+            &ctx,
+            json!({}),
+            &["s3cr3t-pw", "s3cr3t-at", "s3cr3t-tok"],
+        )
+        .await;
+        assert!(har.contains("username"), "{har}");
     }
 }
