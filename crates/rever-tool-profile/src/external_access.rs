@@ -412,6 +412,13 @@ mod tests {
                 "wipe",
                 "purge",
                 "reset",
+                "forget",
+                "flush",
+                "erase",
+                "evict",
+                "empty",
+                "logout",
+                "signout",
             ]
             .iter()
             .any(|word| name.split('_').any(|part| part == *word))
