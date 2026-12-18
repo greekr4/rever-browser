@@ -812,20 +812,40 @@ fn upgrade_opens_only_a_dmg_signed_by_the_rever_team() {
         std::fs::remove_dir_all(entry.unwrap().path()).unwrap();
     }
 
-    // Links outside GitHub's release downloads are never fetched.
+    // Only plain release download links are fetched, and errors never
+    // echo the link from the reply.
+    let page = "https://github.com/greekr4/rever-browser/releases/tag/v99.0.0";
+    let downloads = "https://github.com/greekr4/rever-browser/releases/download/";
     for link in [
-        "-o/tmp/revb-x",
-        "http://github.com/greekr4/rever-browser/releases/download/v99.0.0/a.dmg",
-        "https://evil.example/greekr4/rever-browser/releases/download/a.dmg",
+        "-o/tmp/revb-x".to_owned(),
+        "http://github.com/greekr4/rever-browser/releases/download/v99.0.0/a.dmg".into(),
+        "https://evil.example/greekr4/rever-browser/releases/download/v99.0.0/a.dmg".into(),
+        format!("{downloads}v99.0.0/../../../../other/repo/releases/download/v99.0.0/a.dmg"),
+        format!("{downloads}v99.0.0/a.dmg?evil=1"),
+        format!("{downloads}v99.0.0/a.dmg#evil"),
+        format!("{downloads}v1.0.0/a.dmg"),
     ] {
-        let release = release_fixture(dir.path(), "v99.0.0", Some(link));
+        let release = release_fixture(dir.path(), "v99.0.0", Some(&link));
         let (code, _, err, calls, left) = upgrade(&release, &[]);
         assert_eq!((code, calls.as_str(), left), (1, "", 0), "{link}: {err}");
         assert!(
-            err.contains("not under https://github.com/greekr4/rever-browser/releases/download/"),
+            err.contains("refused the release") && err.contains(page),
             "{err}"
         );
+        assert!(!err.contains(&link) && !err.contains("evil"), "{err}");
     }
+    let missing = release_fixture(
+        dir.path(),
+        "v99.0.0",
+        Some("file:///nonexistent/secret-link.dmg"),
+    );
+    let (code, _, err, calls, left) = upgrade(&missing, &[]);
+    assert_eq!((code, calls.as_str(), left), (1, "", 0), "{err}");
+    assert!(
+        err.contains("could not download the dmg") && err.contains(page),
+        "{err}"
+    );
+    assert!(!err.contains("secret-link"), "{err}");
 
     // No dmg: the page comes from the version, never from html_url.
     let no_dmg = release_fixture(dir.path(), "v99.0.1", None);

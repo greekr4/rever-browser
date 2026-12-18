@@ -137,6 +137,7 @@ day revb asks GitHub for the latest release and may print
 on stderr. Do what it says, and do not run `revb upgrade` yourself. Keep stderr
 out of output you parse as JSON. `revb upgrade` is for the user. It downloads
 the new dmg and checks the signature and version of the app inside. Then it
-opens the dmg in a Finder window. The release is not notarized yet, so macOS may ask before
-the first start. After the user replaces the app, run `revb skill` again.
+opens the dmg in a Finder window. The release is not notarized yet, so macOS blocks
+the first start. The user allows it in System Settings under Privacy & Security
+with Open Anyway. After the user replaces the app, run `revb skill` again.
 `REVER_NO_UPDATE_CHECK=1` turns the check off.

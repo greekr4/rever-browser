@@ -70,10 +70,25 @@ fn tool(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Whether revb may fetch `url`: GitHub over https, plus `file://`
-/// fixtures in debug builds.
-fn allowed(url: &str, prefix: &str) -> bool {
-    url.starts_with(prefix) || (cfg!(debug_assertions) && url.starts_with("file:///"))
+/// Whether revb may fetch `url` as the dmg of `version`: exactly
+/// `<DOWNLOADS>v<version>/<name>.dmg` with a plain asset name, so no `..`,
+/// query, fragment or escape. Debug builds also take `file:///` fixtures.
+fn dmg_link_ok(url: &str, version: Version) -> bool {
+    if cfg!(debug_assertions) && url.starts_with("file:///") {
+        return true;
+    }
+    let Some((tag, name)) = url
+        .strip_prefix(DOWNLOADS)
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    tag == format!("v{}", show(version))
+        && name.ends_with(".dmg")
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// A plain https GET that sends nothing but the URL and `revb/<version>`
@@ -94,7 +109,7 @@ fn curl(url: &str, max_secs: u32, max_bytes: u64, out: Option<&Path>) -> Result<
     }
     let done = output(cmd.arg("--").arg(url))?;
     if !done.status.success() {
-        return Err(format!("could not download {url}"));
+        return Err("the download failed".into());
     }
     Ok(done.stdout)
 }
@@ -105,8 +120,10 @@ fn latest(max_secs: u32) -> Result<Release, String> {
         .ok()
         .filter(|_| cfg!(debug_assertions))
         .unwrap_or_else(|| LATEST.into());
-    let release: Value = serde_json::from_slice(&curl(&url, max_secs, 5_000_000, None)?)
-        .map_err(|e| format!("unexpected release reply: {e}"))?;
+    let reply = curl(&url, max_secs, 5_000_000, None)
+        .map_err(|_| "could not get the latest release from GitHub")?;
+    let release: Value =
+        serde_json::from_slice(&reply).map_err(|e| format!("unexpected release reply: {e}"))?;
     let tag = release["tag_name"].as_str().unwrap_or_default();
     let version = parse_version(tag).ok_or_else(|| format!("unexpected release tag {tag:?}"))?;
     let suffix = format!("-{}.dmg", arch());
@@ -340,12 +357,14 @@ pub fn upgrade() -> Result<String, String> {
 }
 
 fn download(url: &str, version: Version) -> Result<String, String> {
-    if !allowed(url, DOWNLOADS) {
+    // The link comes from the reply, so errors name the built page instead.
+    let shown = show(version);
+    let page = release_page(version);
+    if !dmg_link_ok(url, version) {
         return Err(format!(
-            "refused the release: its dmg link is not under {DOWNLOADS}"
+            "refused the release: its dmg link is not a plain GitHub release download. Get Rever {shown} from {page}"
         ));
     }
-    let shown = show(version);
     // Every early return drops `dir`, which deletes the download.
     let dir = tempfile::Builder::new()
         .prefix("revb-upgrade-")
@@ -353,7 +372,8 @@ fn download(url: &str, version: Version) -> Result<String, String> {
         .map_err(|e| format!("cannot make a temp folder: {e}"))?;
     let dmg = dir.path().join(format!("Rever-Browser-{shown}.dmg"));
     println!("Downloading Rever {shown}...");
-    curl(url, 900, 1_000_000_000, Some(&dmg))?;
+    curl(url, 900, 1_000_000_000, Some(&dmg))
+        .map_err(|_| format!("could not download the dmg. Get Rever {shown} from {page}"))?;
     let mount = dir.path().join("mount");
     verify(&dmg, &mount, version)?;
     let _ = fs::remove_dir(&mount);
@@ -367,7 +387,8 @@ fn download(url: &str, version: Version) -> Result<String, String> {
         "Rever {shown} is open in a Finder window: {}\n\
          revb checked three things. Its app is signed with an Apple developer certificate of team {TEAM_ID}. \
          Its bundle id is io.greekr4.reverbrowser. Its version is {shown}.\n\
-         The release is not notarized yet, so macOS may ask before its first start.\n\
+         The release is not notarized yet, so macOS blocks its first start.\n\
+         To allow it, open System Settings, go to Privacy & Security and click Open Anyway.\n\
          Finish your task, quit Rever, drag Rever Browser onto Applications to replace the old app and start it again.\n\
          Then run revb skill again to read the guide for the new version.",
         dmg.display()
@@ -406,16 +427,26 @@ mod tests {
     }
 
     #[test]
-    fn only_github_download_links_are_fetched() {
-        let ok = "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg";
-        assert!(allowed(ok, DOWNLOADS));
+    fn only_plain_github_download_links_are_fetched() {
+        let v = [1, 2, 3];
+        let ok = format!("{DOWNLOADS}v1.2.3/Rever-Browser-1.2.3-macos-arm64.dmg");
+        assert!(dmg_link_ok(&ok, v));
         for bad in [
             "http://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg",
-            "-o/tmp/x https://github.com/greekr4/rever-browser/releases/download/",
-            "https://github.com/greekr4/rever-browser/releases/downloadx",
-            "https://evil.example/greekr4/rever-browser/releases/download/a.dmg",
+            "-o/tmp/x https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg",
+            "https://github.com/greekr4/rever-browser/releases/downloadx/v1.2.3/a.dmg",
+            "https://evil.example/greekr4/rever-browser/releases/download/v1.2.3/a.dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/../../../../x/y/releases/download/v1.2.3/a.dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/../v1.2.3/a.dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg?x=1",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg#x",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a%2e.dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a b.dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/..dmg",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.zip",
+            "https://github.com/greekr4/rever-browser/releases/download/v1.2.4/a.dmg",
         ] {
-            assert!(!allowed(bad, DOWNLOADS), "{bad}");
+            assert!(!dmg_link_ok(bad, v), "{bad}");
         }
     }
 }
