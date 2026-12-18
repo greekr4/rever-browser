@@ -11,7 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_control_server::{ServerOptions, start_with};
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{BoxFuture, NoBrowser, Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{
+    BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, Tool, ToolContext, ToolDef,
+    ToolRegistry,
+};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
 
@@ -59,8 +62,6 @@ impl Tool for Who {
     }
 }
 
-const REFUSAL: &str = "This action needs approval in Rever. External agents are read-only for now.";
-
 fn data_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -93,6 +94,10 @@ impl Fixture {
     }
 
     fn with(label: &str, options: ServerOptions) -> Self {
+        Self::with_browser(label, options, Arc::new(NoBrowser))
+    }
+
+    fn with_browser(label: &str, options: ServerOptions, browser: Arc<dyn Browser>) -> Self {
         let dir = data_dir(label);
         let mut registry = ToolRegistry::default();
         registry.register(Echo);
@@ -101,14 +106,17 @@ impl Fixture {
         for name in [
             "list_requests",
             "browser_click",
+            "browser_navigate",
+            "browser_type",
             "browser_tabs",
+            "browser_evaluate",
             "cookie_list",
         ] {
             registry.register(Named(name, runs.clone()));
         }
         let context = ToolContext::new(
             Arc::new(Mutex::new(Default::default())),
-            Arc::new(NoBrowser),
+            browser,
             dir.clone(),
         );
         let server = start_with(Arc::new(registry), Arc::new(context), options).unwrap();
@@ -135,9 +143,12 @@ impl Fixture {
     }
 }
 
-fn assert_refused(reply: &Value) {
+fn assert_refused(reply: &Value, tool: &str) {
     assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["error"], REFUSAL);
+    assert_eq!(
+        reply["error"],
+        rever_tool_profile::external_access::refusal_message(tool)
+    );
     assert_eq!(reply["code"], "approval_required");
 }
 
@@ -150,35 +161,99 @@ fn external_caller_runs_read_tools() {
 }
 
 #[test]
-fn external_caller_is_refused_a_write_and_it_never_runs() {
+fn external_caller_drives_the_page() {
+    let fixture = Fixture::external("xd");
+    for (tool, args) in [
+        ("browser_navigate", json!({ "url": "https://example.com" })),
+        ("browser_click", json!({ "ref": "e1" })),
+        ("browser_type", json!({ "ref": "e2", "text": "red shoes" })),
+        ("browser_tabs", json!({ "action": "list" })),
+        ("browser_tabs", json!({ "action": "select", "index": 1 })),
+        (
+            "browser_tabs",
+            json!({ "action": "open", "url": "https://example.com" }),
+        ),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], true, "{tool}: {reply}");
+    }
+    assert_eq!(fixture.runs(), 6);
+}
+
+/// A page whose last dialog, a confirm, the app cancelled for the agent just now.
+struct CancelledConfirm;
+
+impl Browser for CancelledConfirm {
+    fn dialog_history(&self, _: usize) -> BoxFuture<'_, Result<(bool, Vec<DialogRecord>), String>> {
+        Box::pin(async {
+            // Ahead of the clock, so it counts as raised during the call.
+            let at = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 60_000;
+            let answer = DialogAnswer {
+                by: "agent".to_owned(),
+                accept: false,
+                at,
+            };
+            let dialog = DialogRecord {
+                ts: at,
+                kind: "confirm".to_owned(),
+                message: "Delete this item?".to_owned(),
+                url: String::new(),
+                answer: Some(answer),
+            };
+            Ok((true, vec![dialog]))
+        })
+    }
+}
+
+#[test]
+fn an_outside_agent_is_told_its_confirm_was_cancelled() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser("xc", outside, Arc::new(CancelledConfirm));
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    let note = reply["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        note.starts_with("[page confirm] \"Delete this item?\" was cancelled. Ask the user.")
+            && note.contains("browser_handle_dialog with accept true"),
+        "{reply}"
+    );
+    // The app's own agent gets no such note.
+    let inside = Fixture::with_browser("ic", ServerOptions::default(), Arc::new(CancelledConfirm));
+    let reply = inside.call("browser_click", json!({ "ref": "e1" }));
+    assert!(reply["result"]["content"][1].is_null(), "{reply}");
+}
+
+#[test]
+fn external_caller_is_refused_script_and_it_never_runs() {
     let fixture = Fixture::external("xw");
-    assert_refused(&fixture.call("browser_click", json!({ "ref": "e1" })));
+    assert_refused(
+        &fixture.call("browser_evaluate", json!({ "expression": "1" })),
+        "browser_evaluate",
+    );
     assert_eq!(fixture.runs(), 0);
 }
 
 #[test]
 fn external_caller_is_refused_a_tool_with_no_class() {
     let fixture = Fixture::external("xu");
-    assert_refused(&fixture.call("echo", json!({})));
-}
-
-#[test]
-fn external_caller_lists_tabs_but_cannot_switch_or_open_them() {
-    let fixture = Fixture::external("xt");
-    let reply = fixture.call("browser_tabs", json!({ "action": "list" }));
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_refused(&fixture.call("browser_tabs", json!({ "action": "select", "index": 1 })));
-    assert_refused(&fixture.call(
-        "browser_tabs",
-        json!({ "action": "open", "url": "https://example.com" }),
-    ));
-    assert_eq!(fixture.runs(), 1);
+    assert_refused(&fixture.call("echo", json!({})), "echo");
 }
 
 #[test]
 fn the_app_process_tree_runs_writes() {
     let fixture = Fixture::new("aw");
-    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    let reply = fixture.call("browser_evaluate", json!({ "expression": "1" }));
     assert_eq!(reply["ok"], true, "{reply}");
     let reply = fixture.call("browser_tabs", json!({ "action": "select", "index": 1 }));
     assert_eq!(reply["ok"], true, "{reply}");
@@ -204,7 +279,10 @@ fn tools_learn_whether_the_caller_is_external() {
 #[test]
 fn approval_tools_are_refused_from_outside() {
     let fixture = Fixture::external("xa");
-    assert_refused(&fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })));
+    assert_refused(
+        &fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })),
+        "cookie_list",
+    );
     assert_eq!(fixture.runs(), 0);
     let inside = Fixture::new("ia");
     assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);

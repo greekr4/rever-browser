@@ -626,6 +626,18 @@ pub(crate) mod test_support {
             })
         }
 
+        /// Records how deep it went, then answers like the page.
+        fn evaluate_in_frame<'a>(
+            &'a self,
+            frames: &'a [String],
+            expression: &'a str,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                self.record(format!("frame:{}", frames.len()));
+                self.evaluate(expression).await
+            })
+        }
+
         fn evaluate<'a>(&'a self, expression: &'a str) -> BoxFuture<'a, Result<Value, String>> {
             Box::pin(async move {
                 // The snapshot script is called as `(<source>)("command", argument)`.
@@ -655,6 +667,10 @@ pub(crate) mod test_support {
                     }
                     return Ok(if call.contains("\"action\":\"point\"") {
                         json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } })
+                    } else if call.contains("\"action\":\"secret\"")
+                        || call.contains("\"action\":\"focusSecret\"")
+                    {
+                        json!({ "ok": "" })
                     } else {
                         json!({ "ok": true })
                     });

@@ -311,4 +311,54 @@ out.crossFrameKept = state.crossFrames.get(id(adsFrame)) === adsFrame
 out.frameOrigin = act({ frame: id(adsFrame) }, 'frameOrigin')
 out.frameOriginMissing = act({ frame: 99999 }, 'frameOrigin')
 
+// ---- secret fields: what each is, and which one the keys would go to --------
+
+const field = (attrs, value) => el('input', { attrs, props: { type: attrs.type || 'text', value: value || '' } })
+const focusOn = (node) => {
+  doc.activeElement = node
+  return script('act', { action: 'focusSecret' })
+}
+const shadowHost = el('my-field', {})
+shadowHost.shadowRoot = { nodeType: 11, activeElement: field({ type: 'password' }) }
+const sameOriginFrame = el('iframe', {
+  props: { contentDocument: { activeElement: field({ autocomplete: 'one-time-code' }) } }
+})
+out.focusSecret = {
+  none: focusOn(null),
+  text: focusOn(field({ type: 'text' })),
+  wrapper: focusOn(el('div', {})),
+  password: focusOn(field({ type: 'password' })),
+  newPassword: focusOn(field({ autocomplete: 'section-a new-password' })),
+  currentPassword: focusOn(field({ autocomplete: 'CURRENT-PASSWORD' })),
+  otp: focusOn(field({ autocomplete: 'one-time-code' })),
+  card: focusOn(field({ autocomplete: 'billing cc-number' })),
+  cardCode: focusOn(field({ autocomplete: 'cc-csc' })),
+  username: focusOn(field({ autocomplete: 'username' })),
+  shadow: focusOn(shadowHost),
+  sameOriginFrame: focusOn(sameOriginFrame),
+  otherOriginFrame: focusOn(adsFrame)
+}
+doc.activeElement = adsFrame
+out.focusLeafIsTheFrame = script('focusLeaf') === adsFrame
+doc.activeElement = null
+// Refs are taken from the capture just before them.
+const limits = { maxShadowDepth: 5, maxScannedElements: 10000, maxFrameDepth: 5, maxFrames: 24 }
+script('capture', limits)
+script('setRefs', { r3: id(search), r20: id(password) })
+out.secretOfSearch = act({ ref: 'r3' }, 'secret')
+out.secretOfPassword = act({ ref: 'r20' }, 'secret')
+
+// An outside agent's capture masks a one-time code; the app's own does not.
+const otp = el('input', {
+  attrs: { autocomplete: 'one-time-code', 'aria-label': 'Code' }, rect: [0, 0, 100, 20],
+  props: { type: 'text', value: '123456' }
+})
+globalThis.document = makeDocument('Mini', 'https://shop.test/mini', win,
+  el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] }, otp)))
+out.otpInPlainCapture = script('capture', limits).includes('123456')
+const masked = script('capture', Object.assign({ maskSecrets: true }, limits))
+out.otpInMaskedCapture = masked.includes('123456')
+out.otpMaskedAsDots = masked.includes('••••••')
+globalThis.document = doc
+
 process.stdout.write(JSON.stringify(out))
