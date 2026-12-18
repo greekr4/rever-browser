@@ -52,10 +52,31 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
                 || change.key.strip_prefix("query.").is_some_and(|name| {
                     rever_core::secret_scan::is_secret_param_among(name, &names)
                 });
+            // `body.<path>`: a JSON body field; `body`: a body that is not JSON.
+            let body_field = change
+                .key
+                .strip_prefix("body.")
+                .map(|path| path.rsplit('.').next().unwrap_or(path));
+            let values = [&mut change.from, &mut change.to].into_iter().flatten();
             if credential {
-                for value in [&mut change.from, &mut change.to].into_iter().flatten() {
+                for value in values {
                     if let Some(text) = value.as_str() {
                         *value = rever_core::secret_scan::mask(text).into();
+                    }
+                }
+            } else if body_field
+                .is_some_and(|name| rever_core::secret_scan::is_secret_param_among(name, &[]))
+            {
+                for value in values.filter(|value| !value.is_null()) {
+                    *value = "****".into();
+                }
+            } else if body_field.is_some() || change.key == "body" {
+                for value in values {
+                    match value {
+                        serde_json::Value::String(text) => {
+                            *text = rever_core::secret_scan::mask_body_secrets(text).into_owned();
+                        }
+                        other => rever_core::secret_scan::mask_body_fields(other),
                     }
                 }
             }

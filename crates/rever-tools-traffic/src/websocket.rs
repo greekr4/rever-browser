@@ -826,4 +826,19 @@ mod tests {
             .unwrap();
         assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
     }
+
+    #[tokio::test]
+    async fn get_ws_frames_masks_secret_fields_in_frames_for_external_callers() {
+        let ctx = socket_ctx();
+        let payload = r#"{"type":"auth","password":"s3cr3t-ws","room":"lobby"}"#;
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-ws"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-ws"), "{outside}");
+        assert!(outside.contains(r#"\"room\":\"lobby\""#), "{outside}");
+    }
 }

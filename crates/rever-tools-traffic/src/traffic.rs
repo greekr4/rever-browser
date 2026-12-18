@@ -1113,4 +1113,49 @@ mod tests {
         .await;
         assert!(outside.contains("/api/reset-password/****"), "{outside}");
     }
+
+    /// A form login with a token response and a JSON login with a nested token:
+    /// an outside caller reads the shape, not the secrets; the app reads all.
+    #[tokio::test]
+    async fn get_request_masks_secret_body_fields_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut form = request("1", "https://a.test/login", "POST", "Document");
+        form.request_post_data = Some("username=kim&password=s3cr3t-pw&otp_code=s3cr3t-otp".into());
+        form.response_body = Some(
+            r#"{"access_token":"s3cr3t-at","refresh_token":"s3cr3t-rt","expires_in":3600}"#.into(),
+        );
+        put(&ctx, form, 0);
+        let mut json_login = request("2", "https://a.test/api/login", "POST", "XHR");
+        json_login.request_post_data =
+            Some(r#"{"user":{"email":"a@b.test","credentials":{"password":"s3cr3t-pw2"}}}"#.into());
+        json_login.response_body =
+            Some(r#"{"data":{"session":{"token":"s3cr3t-tok"}},"ok":true}"#.into());
+        put(&ctx, json_login, 1);
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            json!({ "requestId": "1" }),
+            &["s3cr3t-pw", "s3cr3t-otp", "s3cr3t-at", "s3cr3t-rt"],
+        )
+        .await;
+        assert!(outside.contains("username=kim&password=****"), "{outside}");
+        assert!(outside.contains(r#"\"expires_in\":3600"#), "{outside}");
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            json!({ "requestId": "2" }),
+            &["s3cr3t-pw2", "s3cr3t-tok"],
+        )
+        .await;
+        assert!(outside.contains("a@b.test"), "{outside}");
+        assert!(outside.contains(r#"\"ok\":true"#), "{outside}");
+        let har = assert_masked_outside(
+            &crate::har::HarExport,
+            &ctx,
+            json!({}),
+            &["s3cr3t-pw", "s3cr3t-at", "s3cr3t-tok"],
+        )
+        .await;
+        assert!(har.contains("username"), "{har}");
+    }
 }
