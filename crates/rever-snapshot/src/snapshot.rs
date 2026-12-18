@@ -1202,7 +1202,9 @@ pub async fn selector_secret(
 ) -> Result<Option<SecretField>, String> {
     selector::check(selector)?;
     let target = json!({ "selector": selector });
-    SecretField::from_reply(&run_action(browser, &[], target, "secret", Value::Null).await?)
+    let reply =
+        selector::within_time(run_action(browser, &[], target, "secret", Value::Null)).await?;
+    SecretField::from_reply(&reply)
 }
 
 /// Which secret field has keyboard focus: the element keys go to, followed into
@@ -1224,7 +1226,7 @@ pub async fn focus_selector_secret(
         "act",
         &json!({ "selector": selector, "action": "focusSecret" }),
     );
-    secret_of_focus(browser, &first).await
+    selector::within_time(secret_of_focus(browser, &first)).await
 }
 
 /// `first` asks the top document; frames of another origin are then asked in turn.
@@ -1269,7 +1271,9 @@ async fn secret_of_focus(
 pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result<RefPoint, String> {
     selector::check(selector)?;
     let target = json!({ "selector": selector });
-    script_result(run_action(browser, &[], target, "point", Value::Null).await?)
+    let reply =
+        selector::within_time(run_action(browser, &[], target, "point", Value::Null)).await?;
+    script_result(reply)
 }
 
 /// Give the one element a selector names keyboard focus, resolving the selector
@@ -1277,7 +1281,7 @@ pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result
 pub async fn focus_selector(browser: &dyn Browser, selector: &str) -> Result<(), String> {
     selector::check(selector)?;
     let target = json!({ "selector": selector });
-    run_action(browser, &[], target, "focus", Value::Null).await?;
+    selector::within_time(run_action(browser, &[], target, "focus", Value::Null)).await?;
     Ok(())
 }
 
@@ -3024,11 +3028,7 @@ mod tests {
             focus,
             focus_secret.map(|_| ()),
         ] {
-            assert!(
-                refused
-                    .unwrap_err()
-                    .starts_with("Refused: a css or xpath selector")
-            );
+            assert!(refused.unwrap_err().starts_with("Refused: a css selector"));
         }
         assert!(browser.calls().is_empty());
     }

@@ -5,6 +5,8 @@
 //! the CSS and XPath that would turn "one match or none" into a yes or no answer
 //! about a field's `value` attribute, or that cost more than a page can bound.
 
+use std::time::Duration;
+
 use rever_tools_api::caller::is_external;
 
 /// Keep in step with MAX_SELECTOR in page_script.js.
@@ -40,13 +42,40 @@ pub(crate) fn check(selector: &str) -> Result<(), String> {
     Ok(())
 }
 
-const VALUE_REFUSAL: &str = "Refused: a css or xpath selector from outside Rever may not test the value attribute. Use text=, role= or a ref.";
-const XPATH_COST_REFUSAL: &str = "Refused: this xpath costs too much to run for an agent outside Rever. Keep paths out of [ ], leave out following:: and preceding::, and use at most 4 //. Or use text=, role= or a ref.";
+const CSS_VALUE_REFUSAL: &str = "Refused: a css selector from outside Rever may test the value attribute only for an exact value, such as [value=\"pro\"]. Or use text=, role= or a ref.";
+const XPATH_VALUE_REFUSAL: &str = "Refused: an xpath from outside Rever may not test the value attribute. Use css such as [value=\"pro\"], text=, role= or a ref.";
+const XPATH_COST_REFUSAL: &str = "Refused: this xpath costs too much to run for an agent outside Rever. Keep paths and axes out of [ ], leave out following:: and preceding::, and use at most 4 descendant steps (// or descendant::). Or use text=, role= or a ref.";
 const CSS_COST_REFUSAL: &str = "Refused: a css selector from outside Rever may use :has() once at most. Or use text=, role= or a ref.";
 
-/// A deny list, so it is not complete: it stops the plain ways of testing `value`
-/// (`[value^=a]`, `@value`, `@*`, `attribute::`) and the escapes and comments that
-/// hide them. text=, role= and refs never read attributes and pass untouched.
+/// How long a selector may take in the page. A page stuck in a costly selector
+/// stays stuck, but the call comes back.
+pub const SELECTOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a selector call within [`SELECTOR_TIMEOUT`].
+/// shortcut: without a Tokio runtime (the plain executor of this crate's tests)
+/// the call runs unbounded; every tool call runs inside one.
+pub(crate) async fn within_time<T>(
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return call.await;
+    }
+    tokio::time::timeout(SELECTOR_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
+        })
+}
+
+/// A deny list, so it is not complete. It stops what turns "one match or none"
+/// into a character by character answer about a field's `value` attribute:
+/// prefix, suffix, substring and word tests (`^=`, `$=`, `*=`, `~=`, `|=`), case
+/// flags, and every XPath way to an attribute's text. An exact CSS test
+/// (`[value="pro"]`) stays open: it answers only whether the whole value is one the
+/// caller already names, which is how radio buttons and submit inputs are picked,
+/// and guessing a whole secret that way is hopeless. CSS escapes and comments are
+/// undone before the check, so they cannot hide the attribute name.
+/// text=, role= and refs never read attributes and pass untouched.
 fn refuse_for_outside(selector: &str) -> Result<(), String> {
     let trimmed = selector.trim_matches(js_space);
     for safe in ["text=", "role="] {
@@ -66,30 +95,148 @@ fn refuse_for_outside(selector: &str) -> Result<(), String> {
     }
 }
 
-fn check_css(css: &str) -> Result<(), String> {
-    let lower = css.to_lowercase();
-    if lower.contains('\\') || lower.contains("/*") {
-        return Err(VALUE_REFUSAL.to_owned());
-    }
-    let tight: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    // `[value`, `[ns|value`, `[*|value` or `[|value`, then an operator or `]`.
-    let bytes = tight.as_bytes();
-    let mut from = 0;
-    while let Some(at) = tight[from..].find("value") {
-        let start = from + at;
-        let end = start + "value".len();
-        let before = start.checked_sub(1).map(|i| bytes[i]);
-        let after = bytes.get(end).copied();
-        let opens = matches!(before, Some(b'[' | b'|'));
-        let closes = matches!(
-            after,
-            None | Some(b']' | b'=' | b'~' | b'|' | b'^' | b'$' | b'*' | b'!')
-        );
-        if opens && closes {
-            return Err(VALUE_REFUSAL.to_owned());
+/// The selector as the CSS tokenizer sees it: escapes decoded, comments dropped and
+/// each string emptied to `""`, so only syntax is left to look at.
+fn css_syntax(css: &str) -> String {
+    let mut out = String::new();
+    let mut chars = css.chars().peekable();
+    // `\` then hex digits (up to 6, one whitespace after) or any other character.
+    let escape = |chars: &mut std::iter::Peekable<std::str::Chars>| -> Option<char> {
+        let first = *chars.peek()?;
+        if first.is_ascii_hexdigit() {
+            let mut code = 0u32;
+            let mut digits = 0;
+            while digits < 6 {
+                match chars.peek() {
+                    Some(c) if c.is_ascii_hexdigit() => {
+                        code = code * 16 + c.to_digit(16).unwrap_or(0);
+                        chars.next();
+                        digits += 1;
+                    }
+                    _ => break,
+                }
+            }
+            match chars.peek() {
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some(' ' | '\t' | '\n' | '\u{c}') => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            return Some(
+                char::from_u32(code)
+                    .filter(|&c| c != '\0')
+                    .unwrap_or('\u{fffd}'),
+            );
         }
-        from = end;
+        chars.next();
+        // An escaped line break joins what is around it.
+        if matches!(first, '\n' | '\r' | '\u{c}') {
+            None
+        } else {
+            Some(first)
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if chars.peek().is_none() {
+                    out.push('\u{fffd}');
+                } else if let Some(decoded) = escape(&mut chars) {
+                    out.push(decoded);
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            '"' | '\'' => {
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '\\' => {
+                            let _ = escape(&mut chars);
+                        }
+                        q if q == c => break,
+                        '\n' => break,
+                        _ => {}
+                    }
+                }
+                out.push_str("\"\"");
+            }
+            _ => out.push(c),
+        }
     }
+    out.to_lowercase()
+}
+
+fn check_css(css: &str) -> Result<(), String> {
+    let syntax = css_syntax(css);
+    let chars: Vec<char> = syntax.chars().collect();
+    let space = |c: char| c.is_whitespace();
+    let name_char = |c: char| !space(c) && !"[]=~|^$*!\"".contains(c);
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] != '[' {
+            at += 1;
+            continue;
+        }
+        let mut i = at + 1;
+        let skip = |i: &mut usize| {
+            while *i < chars.len() && space(chars[*i]) {
+                *i += 1;
+            }
+        };
+        let read = |i: &mut usize| -> String {
+            let from = *i;
+            while *i < chars.len() && name_char(chars[*i]) {
+                *i += 1;
+            }
+            chars[from..*i].iter().collect()
+        };
+        skip(&mut i);
+        let mut name = read(&mut i);
+        // A namespace in front: `ns|value`, `*|value` or `|value`.
+        if chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'|') {
+            i += 2;
+            name = read(&mut i);
+        } else if chars.get(i) == Some(&'|') && chars.get(i + 1) != Some(&'=') {
+            i += 1;
+            name = read(&mut i);
+        }
+        at = i;
+        if name != "value" {
+            continue;
+        }
+        skip(&mut i);
+        // Only the plain `=`, a value, and the closing bracket.
+        if chars.get(i) != Some(&'=') {
+            return Err(CSS_VALUE_REFUSAL.to_owned());
+        }
+        i += 1;
+        skip(&mut i);
+        if chars.get(i) == Some(&'"') {
+            i += 2;
+        } else {
+            read(&mut i);
+        }
+        skip(&mut i);
+        if chars.get(i) != Some(&']') {
+            return Err(CSS_VALUE_REFUSAL.to_owned());
+        }
+        at = i;
+    }
+    let tight: String = syntax.chars().filter(|c| !c.is_whitespace()).collect();
     if tight.matches(":has(").count() > 1 {
         return Err(CSS_COST_REFUSAL.to_owned());
     }
@@ -98,9 +245,6 @@ fn check_css(css: &str) -> Result<(), String> {
 
 fn check_xpath(xpath: &str) -> Result<(), String> {
     let lower = xpath.to_lowercase();
-    if lower.contains('\\') {
-        return Err(VALUE_REFUSAL.to_owned());
-    }
     // Outside string literals, with the spaces XPath allows between tokens removed.
     let mut code = String::new();
     let mut quote = None;
@@ -127,7 +271,7 @@ fn check_xpath(xpath: &str) -> Result<(), String> {
         }
     }
     if code.contains("attribute::") || code.contains("@*") || code.contains("@node(") {
-        return Err(VALUE_REFUSAL.to_owned());
+        return Err(XPATH_VALUE_REFUSAL.to_owned());
     }
     for (at, _) in code.match_indices('@') {
         let name: String = code[at + 1..]
@@ -135,15 +279,25 @@ fn check_xpath(xpath: &str) -> Result<(), String> {
             .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
             .collect();
         if name.rsplit(':').next() == Some("value") {
-            return Err(VALUE_REFUSAL.to_owned());
+            return Err(XPATH_VALUE_REFUSAL.to_owned());
         }
     }
-    let nested_axis = ["descendant", "ancestor"]
-        .iter()
-        .any(|axis| contains_in_predicate(&code, axis));
+    // Axes inside a predicate run once per node it tests; siblings nest to s^n.
+    let nested_axis = [
+        "descendant",
+        "ancestor",
+        "following-sibling",
+        "preceding-sibling",
+    ]
+    .iter()
+    .any(|axis| contains_in_predicate(&code, axis));
+    // `//` and the spelled-out descendant axes are the same step.
+    let descendant_steps = code.matches("//").count()
+        + code.matches("descendant::").count()
+        + code.matches("descendant-or-self::").count();
     if code.contains("following::")
         || code.contains("preceding::")
-        || code.matches("//").count() > 4
+        || descendant_steps > 4
         || nested_axis
     {
         return Err(XPATH_COST_REFUSAL.to_owned());
@@ -196,19 +350,41 @@ mod tests {
     }
 
     #[test]
-    fn outside_callers_cannot_test_the_value_attribute() {
+    fn outside_callers_cannot_test_part_of_the_value_attribute() {
         for selector in [
             "input[type=password][value^=\"h\"]",
-            "css=input[VALUE=a]",
+            "css=input[VALUE^=a]",
             "[ value ]",
-            "[ns|value=a]",
+            "[ns|value^=a]",
             "[*|value]",
+            "[|value$=a]",
             "[value|=a]",
             "[value*=a]",
+            "[value~=a]",
+            "[value=\"a\" i]",
+            "[value=a s]",
             "input:is([value^=a])",
+            "input:not([value^=a])",
+            // Escapes and comments are undone first.
             "input[val\\75 e^=a]",
+            "input[v\\61lue^=a]",
+            "input[\\76\\61\\6c\\75\\65^=a]",
+            "input[va\\lue^=a]",
             "input[/**/value^=a]",
+            "input[value/**/^=a]",
+            // A string cannot hide what follows it.
+            "[title=\"/*\"][value^=a]",
+            "[title='a\\'b'][value^=a]",
+        ] {
+            assert_eq!(
+                outside(selector),
+                Err(CSS_VALUE_REFUSAL.to_owned()),
+                "{selector}"
+            );
+        }
+        for selector in [
             " \u{feff}xpath=//input[@value='a']",
+            "xpath=//input[@value='exact']",
             "xpath=//input[@ value='a']",
             "xpath=//input[starts-with(@Value,'h')]",
             "xpath=//input[@*='a']",
@@ -219,10 +395,41 @@ mod tests {
         ] {
             assert_eq!(
                 outside(selector),
-                Err(VALUE_REFUSAL.to_owned()),
+                Err(XPATH_VALUE_REFUSAL.to_owned()),
                 "{selector}"
             );
         }
+    }
+
+    #[test]
+    fn outside_callers_may_test_an_exact_value_and_use_escapes() {
+        for selector in [
+            "input[name=plan][value=pro]",
+            "input[type=submit][value=\"Log in\"]",
+            "option[value='kr']",
+            "[ns|value=a]",
+            "input:not([value=\"\"])",
+            "[ value = \"a]b\" ]",
+            // Tailwind classes and a numeric id need escapes.
+            ".md\\:flex",
+            ".w-1\\/2",
+            "#\\31 23",
+            "button.sm\\:hidden > span",
+            "[title=\"[value^=a]\"]",
+            "a[href*=\"value\"]",
+        ] {
+            assert_eq!(outside(selector), Ok(()), "{selector}");
+        }
+    }
+
+    #[test]
+    fn css_escapes_and_comments_are_undone_before_the_check() {
+        assert_eq!(css_syntax(".md\\:flex"), ".md:flex");
+        assert_eq!(css_syntax("[v\\61lue^=a]"), "[value^=a]");
+        assert_eq!(css_syntax("#\\31 23"), "#123");
+        assert_eq!(css_syntax("a/* x */b"), "ab");
+        assert_eq!(css_syntax("[t=\"q\\\"[\"]"), "[t=\"\"]");
+        assert_eq!(css_syntax("\\0 x"), "\u{fffd}x");
     }
 
     #[test]
@@ -242,6 +449,10 @@ mod tests {
             "xpath=//a[contains(text(),'/login') and @href='/a/b']",
             "xpath=//div//ul//li//a",
             "xpath=//input[@type='password']",
+            "xpath=//label[text()='Email']/following-sibling::input",
+            "xpath=//tr[td[1]='A']/td[2]",
+            "xpath=/descendant::ul/descendant::li//a//span",
+            "xpath=a\\b",
         ] {
             assert_eq!(outside(selector), Ok(()), "{selector}");
         }
@@ -256,6 +467,12 @@ mod tests {
             "xpath=//a/following::b",
             "xpath=//a/preceding::b",
             "xpath=//a//b//c//d//e//f",
+            // Spelled-out descendant steps count like //.
+            "xpath=/descendant::*/descendant::*/descendant::*/descendant::*/descendant::*",
+            "xpath=//a/descendant-or-self::node()//b//c/descendant::d",
+            // Sibling axes nest to the power of their depth inside predicates.
+            "xpath=//*[preceding-sibling::*[following-sibling::*]]",
+            "xpath=//li[following-sibling::li]",
         ] {
             assert_eq!(
                 outside(selector),
@@ -273,5 +490,14 @@ mod tests {
     fn the_app_itself_is_not_held_to_the_outside_rules() {
         assert_eq!(check("input[value^=a]"), Ok(()));
         assert_eq!(check("xpath=//a/following::b"), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_selector_the_page_never_answers_returns_after_ten_seconds() {
+        let stuck = std::future::pending::<Result<(), String>>();
+        assert_eq!(
+            within_time(stuck).await,
+            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
+        );
     }
 }

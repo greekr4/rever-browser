@@ -323,6 +323,8 @@ impl HumanInput {
 
         if submit {
             self.pause(220.0, 480.0).await;
+            // The submit Enter is a key too: no key goes to a secret field.
+            crate::gestures::refuse_secret_focus(browser.as_ref()).await?;
             let key = "Enter".to_owned();
             browser.input(Input::Key { key }).await?;
         }

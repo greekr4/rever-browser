@@ -66,20 +66,6 @@ fn ref_element(r: &str) -> String {
 /// can mark the other call's element. It is cosmetic; keys never go by `picked`.
 const SELECTOR_ELEMENT: &str = "(() => { const s = window.__reverSnapshot; const el = s && s.picked; if (s) s.picked = null; return el })()";
 
-/// How long a selector may take in the page. The script thread of a page that is
-/// stuck in a costly selector stays stuck, but the tool call comes back.
-const SELECTOR_TIMEOUT: Duration = Duration::from_secs(10);
-
-async fn within_selector_time<T>(
-    call: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    tokio::time::timeout(SELECTOR_TIMEOUT, call)
-        .await
-        .unwrap_or_else(|_| {
-            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
-        })
-}
-
 fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
     entry_of(&snapshotter(ctx), r)
 }
@@ -296,13 +282,13 @@ pub(crate) async fn type_ref(
 }
 
 pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
+    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
 }
 
 pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
+    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
     click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
 }
@@ -334,7 +320,7 @@ pub(crate) async fn type_selector(
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
-    let point = within_selector_time(point_for_selector(ctx.browser.as_ref(), selector)).await?;
+    let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
     approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
     let human = human(ctx);
@@ -346,9 +332,9 @@ pub(crate) async fn type_selector(
     // focus and secret check go in one call.
     let browser = ctx.browser.as_ref();
     if is_external() {
-        secret_verdict(within_selector_time(focus_selector_secret(browser, selector)).await)?;
+        secret_verdict(focus_selector_secret(browser, selector).await)?;
     } else {
-        within_selector_time(focus_selector(browser, selector)).await?;
+        focus_selector(browser, selector).await?;
     }
     human.type_text(&ctx.browser, text, submit).await
 }
@@ -1016,20 +1002,32 @@ mod tests {
         );
     }
 
+    /// The submit Enter is checked like every other key.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_cannot_submit_after_the_focus_moved_to_a_secret_field() {
+        let browser = FakeBrowser::new().with_actions([
+            json!({ "ok": { "x": 100, "y": 50, "left": 80, "top": 40, "width": 40, "height": 20 } }),
+            json!({ "ok": "" }),
+            json!({ "ok": "password" }),
+        ]);
+        let (browser, ctx) = context(browser);
+        assert_eq!(
+            as_external(type_selector(&ctx, "#q", "a", true)).await,
+            Err(SecretField::Password.refusal().to_owned())
+        );
+        assert!(
+            !browser
+                .inputs()
+                .iter()
+                .any(|input| matches!(input, Input::Key { .. }))
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_app_types_without_a_check_per_key() {
         let (browser, ctx) = context(FakeBrowser::new());
         type_selector(&ctx, "#q", "abc", false).await.unwrap();
         assert!(!browser.calls().iter().any(|call| call == FOCUS_SECRET));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_selector_the_page_never_answers_returns_after_ten_seconds() {
-        let stuck = std::future::pending::<Result<RefPoint, String>>();
-        assert_eq!(
-            within_selector_time(stuck).await,
-            Err("the page took more than 10 seconds to find the selector. Use a ref from browser_snapshot.".to_owned())
-        );
     }
 
     #[tokio::test(start_paused = true)]

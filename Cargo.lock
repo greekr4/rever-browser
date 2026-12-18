@@ -6988,6 +6988,7 @@ dependencies = [
  "rever-tools-api",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
