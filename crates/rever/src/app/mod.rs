@@ -5495,6 +5495,34 @@ mod tests {
         assert_eq!(agent_dialog_answer(None, false, false, "confirm"), None);
     }
 
+    /// clear_site_data's approval detail reads whole on the pill: the origin on one
+    /// line and what goes on the next, each within the pill's line limit.
+    #[test]
+    fn clear_site_data_detail_fits_the_pill_lines() {
+        let all = OriginStorage {
+            local: true,
+            session: true,
+        };
+        let detail = rever_tools_page::site_data::approval_detail(
+            "https://accounts.example.co.kr:8443",
+            Some(12_345),
+            all,
+        );
+        assert_eq!(
+            rever_ui_menus::handoff_pill::approval_lines(&detail),
+            [
+                "https://accounts.example.co.kr:8443",
+                "12345 cookies and local storage and session storage"
+            ]
+        );
+        let storage_only =
+            rever_tools_page::site_data::approval_detail("http://127.0.0.1:8099", None, all);
+        assert_eq!(
+            rever_ui_menus::handoff_pill::approval_lines(&storage_only),
+            ["http://127.0.0.1:8099", "local storage and session storage"]
+        );
+    }
+
     /// Fails when a tool is added without saying whether an external agent may
     /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, WRITE_TOOLS
     /// or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.

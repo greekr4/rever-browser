@@ -109,6 +109,13 @@ fn kinds_text(cookies: Option<usize>, which: OriginStorage) -> String {
     kinds.join(" and ")
 }
 
+/// The facts under the pill's fixed question, one per line: the origin, then what
+/// goes. The origin is a parsed origin's serialization, so neither line holds a
+/// newline or a control character, and the second stays within 64 characters.
+pub fn approval_detail(origin: &str, cookies: Option<usize>, storage: OriginStorage) -> String {
+    format!("{origin}\n{}", kinds_text(cookies, storage))
+}
+
 /// Every cookie the origin's pages receive: at the root and at each open tab of
 /// that origin. One entry per name, domain and path.
 async fn origin_cookies(
@@ -233,10 +240,7 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         let number = approval_tab(&tabs, &origin).ok_or(
             "Open a page in your own tab with browser_navigate first: the owner is asked on one of your tabs.",
         )?;
-        let detail = format!(
-            "{origin}: {}",
-            kinds_text(cookies.then_some(found.len()), storage)
-        );
+        let detail = approval_detail(&origin, cookies.then_some(found.len()), storage);
         let answer = ctx
             .browser
             .request_user_approval(
@@ -572,7 +576,7 @@ mod tests {
         assert_eq!(
             *jar.asked.lock().unwrap(),
             [
-                "t3:ClearSiteData:https://example.com: 4 cookies and local storage and session storage"
+                "t3:ClearSiteData:https://example.com\n4 cookies and local storage and session storage"
             ]
         );
         assert!(reply.contains("4 cookies."), "{reply}");
