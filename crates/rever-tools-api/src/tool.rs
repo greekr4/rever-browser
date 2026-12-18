@@ -226,6 +226,92 @@ pub struct TabInfo {
     /// `tab_id` stamped on captured requests — the key `list_requests?tab=` /
     /// `list_endpoints?tab=` resolve a tab index to. 0 when unknown.
     pub id: u64,
+    /// The app's own number for the tab, shown as `t<number>`. Unlike the index it
+    /// does not move when another tab closes, and unlike `id` it survives sleep.
+    pub number: u32,
+    pub opened_by: TabOwner,
+    /// Epoch milliseconds when a page opened this tab as a popup while an outside
+    /// agent acted; 0 for any other tab.
+    pub popup_at: u64,
+}
+
+/// Who opened a tab. An outside agent may close only the tabs it opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabOwner {
+    #[default]
+    User,
+    /// An outside agent (a revb or MCP caller), or a popup one of its actions opened.
+    Agent,
+}
+
+impl TabOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TabOwner::User => "user",
+            TabOwner::Agent => "agent",
+        }
+    }
+
+    /// Why a caller may not close a tab this owner opened: an outside caller closes
+    /// only agent tabs. The app's own agents may close any of them.
+    pub fn close_refusal(self, external: bool) -> Option<&'static str> {
+        (external && self != TabOwner::Agent)
+            .then_some("This is the user's tab. You may close only tabs an agent opened.")
+    }
+}
+
+/// A `tab` argument: an index from `browser_tabs`, or a stable `t<number>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabRef {
+    Index(usize),
+    Number(u32),
+}
+
+impl TabRef {
+    /// `None` when the argument is absent. Takes `3`, `"3"` or `"t12"`.
+    pub fn parse(arg: Option<&Value>) -> Result<Option<Self>, String> {
+        let bad = || "tab must be an index from browser_tabs or an id like t12".to_owned();
+        match arg {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| Some(TabRef::Index(n)))
+                .ok_or_else(|| "tab index must be >= 0".to_owned()),
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                if let Some(number) = text.strip_prefix('t') {
+                    number
+                        .parse()
+                        .map(|n| Some(TabRef::Number(n)))
+                        .map_err(|_| bad())
+                } else {
+                    text.parse()
+                        .map(|n| Some(TabRef::Index(n)))
+                        .map_err(|_| bad())
+                }
+            }
+            Some(_) => Err(bad()),
+        }
+    }
+
+    /// The tab's position in `tabs` now.
+    pub fn index_in(self, tabs: &[TabInfo]) -> Result<usize, String> {
+        match self {
+            TabRef::Index(index) if index < tabs.len() => Ok(index),
+            TabRef::Index(index) => Err(format!(
+                "no tab at index {index} (there are {} tabs)",
+                tabs.len()
+            )),
+            TabRef::Number(number) => {
+                tabs.iter()
+                    .position(|tab| tab.number == number)
+                    .ok_or_else(|| {
+                        format!("no open tab t{number}. Call browser_tabs to see the open tabs.")
+                    })
+            }
+        }
+    }
 }
 
 /// A native `alert`/`confirm`/`prompt` the page opened, as `dialog_history` prints it.
@@ -350,6 +436,12 @@ pub trait Browser: Send + Sync {
     /// Load `url` in a new tab without selecting it; resolves to the new tab's index.
     fn open_tab<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
         Box::pin(async { Err(unsupported("opening a background tab")) })
+    }
+
+    /// Close the tab with this [`TabInfo::number`]. An outside caller may close only
+    /// a tab an agent opened.
+    fn close_tab(&self, _number: u32) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err(unsupported("closing a tab")) })
     }
 
     /// Choose the answer of the next `alert`/`confirm`/`prompt` the page opens:
@@ -629,5 +721,33 @@ mod tests {
     fn signature_of_a_tool_without_arguments_is_a_bare_call() {
         let def = ToolDef::new("list", "List tools", json!({ "type": "object" }));
         assert_eq!(def.signature(), "list({})");
+    }
+
+    #[test]
+    fn tab_ref_takes_an_index_or_a_stable_number() {
+        assert_eq!(TabRef::parse(None), Ok(None));
+        assert_eq!(TabRef::parse(Some(&json!(2))), Ok(Some(TabRef::Index(2))));
+        assert_eq!(TabRef::parse(Some(&json!("2"))), Ok(Some(TabRef::Index(2))));
+        assert_eq!(
+            TabRef::parse(Some(&json!("t12"))),
+            Ok(Some(TabRef::Number(12)))
+        );
+        assert!(TabRef::parse(Some(&json!(-1))).is_err());
+        assert!(TabRef::parse(Some(&json!("tab"))).is_err());
+        assert!(TabRef::parse(Some(&json!(true))).is_err());
+    }
+
+    #[test]
+    fn tab_number_finds_its_tab_after_an_earlier_tab_closed() {
+        let tab = |number| TabInfo {
+            number,
+            ..TabInfo::default()
+        };
+        let mut tabs = vec![tab(1), tab(4), tab(7)];
+        assert_eq!(TabRef::Number(7).index_in(&tabs), Ok(2));
+        tabs.remove(0);
+        assert_eq!(TabRef::Number(7).index_in(&tabs), Ok(1));
+        assert!(TabRef::Number(1).index_in(&tabs).is_err());
+        assert!(TabRef::Index(2).index_in(&tabs).is_err());
     }
 }

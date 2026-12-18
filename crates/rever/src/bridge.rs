@@ -51,6 +51,8 @@ pub enum Command {
     /// Open a URL in a tab without selecting it; answers the new tab's index and id.
     /// `true` marks the scan's own tab: it is enrolled before it sends a request.
     OpenTab(String, bool, Answer<(usize, crate::engine::TabId)>),
+    /// Close the tab with this `TabInfo::number`.
+    CloseTab(u32, Answer<()>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -109,7 +111,8 @@ impl Command {
             Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
                 Reach::Active
             }
-            Command::SelectTab(..) => Reach::Switch,
+            // Closing can move the owner's view as selecting does.
+            Command::SelectTab(..) | Command::CloseTab(..) => Reach::Switch,
             _ => Reach::Free,
         }
     }
@@ -128,7 +131,8 @@ impl Command {
             | Command::Forward(answer)
             | Command::Reload(answer)
             | Command::Input(_, answer)
-            | Command::SelectTab(_, answer) => drop(answer.send(Err(error))),
+            | Command::SelectTab(_, answer)
+            | Command::CloseTab(_, answer) => drop(answer.send(Err(error))),
             _ => {}
         }
     }
@@ -281,6 +285,10 @@ impl Browser for AppBrowser {
     fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
         let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), false, answer));
         Box::pin(async move { opened.await.map(|(index, _)| index) })
+    }
+
+    fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::CloseTab(number, answer))
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {

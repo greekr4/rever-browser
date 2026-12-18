@@ -182,6 +182,33 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     res
 }
 
+/// Tell an outside agent about the windows its call opened. Each became a tab of the
+/// agent's, so the note gives the id to read it by or to close it with.
+async fn with_popup_notes(mut res: ToolResult, since: i64, browser: &dyn Browser) -> ToolResult {
+    let Ok(tabs) = browser.tabs().await else {
+        return res;
+    };
+    let since = u64::try_from(since).unwrap_or(0);
+    let lines: Vec<String> = tabs
+        .iter()
+        .filter(|tab| tab.popup_at != 0 && tab.popup_at >= since)
+        .map(|tab| {
+            let url = if tab.url.is_empty() {
+                "a page that is still loading"
+            } else {
+                &tab.url
+            };
+            format!("[popup] tab t{} opened {url}", tab.number)
+        })
+        .collect();
+    if !lines.is_empty() {
+        res.content.push(Content::Text {
+            text: lines.join("\n"),
+        });
+    }
+    res
+}
+
 /// JavaScript's `Number.prototype.toString`: plain digits from 1e-6 up to 1e21,
 /// exponent form outside that.
 fn js_number(x: f64) -> String {
@@ -328,7 +355,9 @@ impl Shared {
                     with_page_notes(res, since, name, self.page.as_ref())
                 };
                 let res = if access == Access::ReadOnly {
-                    with_dialog_notes(res, since, self.context.browser.as_ref()).await
+                    let browser = self.context.browser.as_ref();
+                    let res = with_dialog_notes(res, since, browser).await;
+                    with_popup_notes(res, since, browser).await
                 } else {
                     res
                 };

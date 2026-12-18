@@ -90,6 +90,7 @@ mod chat;
 pub(crate) mod discoveries;
 pub(crate) mod redteam;
 mod space;
+mod tab_control;
 mod tools;
 
 pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
@@ -780,6 +781,8 @@ pub(crate) struct Tab {
     pub asleep: bool,
     /// When a tool last drove this tab.
     pub agent_acted: Option<Instant>,
+    /// Who opened the tab, and what an outside agent may do with it.
+    pub control: tab_control::TabControl,
 }
 
 impl Tab {
@@ -797,6 +800,7 @@ impl Tab {
             used: Instant::now(),
             asleep: false,
             agent_acted: None,
+            control: tab_control::TabControl::default(),
         }
     }
 
@@ -3557,8 +3561,15 @@ impl Browser {
                             scan.capture.lock().unwrap().tabs.insert(key);
                         }
                     }
-                    self.tabs
-                        .push(Tab::new(id, space, String::new(), "".into()));
+                    let mut tab = Tab::new(id, space, String::new(), "".into());
+                    // A scan's window is the scan's, whoever acted.
+                    let acting = space != SCAN_SPACE
+                        && self
+                            .tool_acted
+                            .is_some_and(|at| at.elapsed() < tab_control::ACTING_WINDOW);
+                    tab.control =
+                        tab_control::TabControl::popup(acting && self.tool_external, now_ms());
+                    self.tabs.push(tab);
                     if shown {
                         opened = Some(id);
                     }
@@ -4858,6 +4869,7 @@ impl Browser {
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
+            let external = matches!(command, Command::ByAgent(_, true));
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
                 Command::ByAgent(command, external) => {
@@ -4989,10 +5001,8 @@ impl Browser {
                     let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
                         if blank && !self.scan_tab_ids.contains(&tab.id) {
                             return TabInfo {
-                                url: String::new(),
-                                title: String::new(),
                                 active: index == self.active,
-                                id: 0,
+                                ..TabInfo::default()
                             };
                         }
                         TabInfo {
@@ -5000,6 +5010,9 @@ impl Browser {
                             title: tab.title.to_string(),
                             active: index == self.active,
                             id: self.engine.webview_u64(tab.id).unwrap_or(0),
+                            number: tab.id.0,
+                            opened_by: tab.control.opened_by,
+                            popup_at: tab.control.popup_at,
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5021,6 +5034,11 @@ impl Browser {
                     let _ = answer.send(selected);
                 }
                 Command::OpenTab(url, scan_tab, answer) => {
+                    let agents = tab_control::agent_tabs(&self.tabs);
+                    if let Some(refusal) = tab_control::open_refusal(external, agents) {
+                        let _ = answer.send(Err(refusal));
+                        continue;
+                    }
                     // The user's page in front sets the size: the scan view has none.
                     let size = front_web_tab(&self.tabs, self.active)
                         .and_then(|index| self.engine.size(self.tabs[index].id))
@@ -5045,7 +5063,9 @@ impl Browser {
                             // One an agent opens on its own stays with the user's tabs.
                             let space = if scan_tab { SCAN_SPACE } else { self.space };
                             // Not selected: the agent reads it by index while it loads.
-                            self.tabs.push(Tab::new(id, space, address, "".into()));
+                            let mut tab = Tab::new(id, space, address, "".into());
+                            tab.control = tab_control::TabControl::opened(external);
+                            self.tabs.push(tab);
                             // Enrolled before Servo runs again: a window it opens and
                             // its first request already count as the scan's.
                             if scan_tab {
@@ -5143,6 +5163,10 @@ impl Browser {
                     self.engine.frame_of(tab, parent, element, move |result| {
                         let _ = answer.send(result);
                     })
+                }
+                Command::CloseTab(number, answer) => {
+                    let _ = answer.send(self.close_numbered_tab(number, external, window, cx));
+                    cx.notify();
                 }
                 // Unwrapped above; a mark is never nested.
                 Command::ByAgent(..) => {}

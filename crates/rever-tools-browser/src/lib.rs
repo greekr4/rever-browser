@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_tools_api::tool::{Browser, ToolContext, ToolDef, ToolRegistry, unsupported};
+use rever_tools_api::tool::{Browser, TabRef, ToolContext, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
@@ -87,6 +87,19 @@ pub(crate) fn tab_schema(description: &str) -> Value {
     })
 }
 
+/// The optional `tab` argument of a tool that acts on a page: an index from
+/// `browser_tabs`, or the stable id `t<number>` it lists. No `type`, so revb hands
+/// the flag's text through and [`TabRef::parse`] reads both forms.
+pub(crate) fn tab_ref_schema(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": MAX_SAFE_INTEGER },
+            { "type": "string", "pattern": "^t?[0-9]+$" },
+        ],
+    })
+}
+
 /// `Browser` addresses the one tab the agent works in, so a call that names
 /// another tab by index cannot be routed. Used by the interaction tools that
 /// still need `Browser::input`, which reaches only the active tab.
@@ -105,25 +118,32 @@ pub(crate) struct Tab {
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
-pub(crate) fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
-    match args.0.get("tab").and_then(Value::as_i64) {
-        None => Ok(None),
-        Some(index) if index >= 0 => {
-            let index = index as usize;
-            let browser = ctx
-                .browser
-                .for_tab(index)
-                .ok_or_else(|| unsupported("driving a tab by index"))?;
-            Ok(Some(Tab { index, browser }))
-        }
-        Some(_) => Err("tab index must be >= 0".to_owned()),
-    }
+/// A `t<number>` is looked up in the tab list, so it finds its tab after an earlier
+/// tab closed.
+pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
+    let index = match TabRef::parse(args.0.get("tab"))? {
+        None => return Ok(None),
+        Some(TabRef::Index(index)) => index,
+        // shortcut: the tab could still move between this lookup and the call; make
+        // `for_tab` take the number if agents close tabs while another call runs.
+        Some(number) => number.index_in(&ctx.browser.tabs().await?)?,
+    };
+    let browser = ctx
+        .browser
+        .for_tab(index)
+        .ok_or_else(|| unsupported("driving a tab by index"))?;
+    Ok(Some(Tab { index, browser }))
 }
 
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the
 /// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
-pub(crate) fn tab_browser(ctx: &ToolContext, args: &Args) -> Result<Arc<dyn Browser>, String> {
-    Ok(tab_target(ctx, args)?.map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
+pub(crate) async fn tab_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    Ok(tab_target(ctx, args)
+        .await?
+        .map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
 }
 
 /// A panic in another call must not take the tool state down with it.
@@ -705,11 +725,32 @@ pub(crate) mod test_support {
         fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
             Box::pin(async move {
                 let mut tabs = self.tabs.lock().unwrap();
+                let number = tabs.iter().map(|tab| tab.number).max().unwrap_or(0) + 1;
                 tabs.push(TabInfo {
                     url: url.to_owned(),
+                    number,
+                    opened_by: rever_tools_api::tool::TabOwner::Agent,
                     ..TabInfo::default()
                 });
                 Ok(tabs.len() - 1)
+            })
+        }
+
+        /// The app's rule: an outside caller may close only an agent's tab.
+        fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                let mut tabs = self.tabs.lock().unwrap();
+                let index = tabs
+                    .iter()
+                    .position(|tab| tab.number == number)
+                    .ok_or_else(|| format!("no open tab t{number}"))?;
+                let external = rever_tools_api::caller::is_external();
+                if let Some(refusal) = tabs[index].opened_by.close_refusal(external) {
+                    return Err(refusal.to_owned());
+                }
+                tabs.remove(index);
+                self.record(format!("close:t{number}"));
+                Ok(())
             })
         }
 

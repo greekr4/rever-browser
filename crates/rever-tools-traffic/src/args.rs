@@ -25,7 +25,7 @@ impl<'a> Args<'a> {
 
     // Unknown keys are ignored, as zod strips them. An explicit null is not
     // "absent": zod's `.optional()` rejects it, so each getter does too.
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
         self.0?.get(key)
     }
 
@@ -128,6 +128,18 @@ pub(crate) fn int_prop(description: &str) -> Value {
         "type": "integer",
         "minimum": -MAX_SAFE_INTEGER,
         "maximum": MAX_SAFE_INTEGER
+    })
+}
+
+/// A `tab`: a `browser_tabs` index or a stable id like `t3`. No `type`, so revb hands
+/// the flag's text through and `TabRef::parse` reads both forms.
+pub(crate) fn tab_prop(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": MAX_SAFE_INTEGER },
+            { "type": "string", "pattern": "^t?[0-9]+$" },
+        ],
     })
 }
 
