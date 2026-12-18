@@ -1340,35 +1340,26 @@ fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
 }
 
 /// The CDATA section of a secret-named element that holds only that section:
-/// `<SessionToken><![CDATA[…]]></SessionToken>`. One pass: the position of the
-/// next `]]>` is reused by every opener before it, and when none is left the
-/// rest of the body is not searched again.
+/// `<SessionToken><![CDATA[…]]></SessionToken>`. One pass: each section is read
+/// once, by the opener before it; an opener inside a section is only text there
+/// and is skipped, and when no `]]>` is left the rest is not searched again.
 fn mask_xml_cdata_leaves(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut at = 0;
-    // (searched from, first `]]>` at or after it)
-    let mut close: Option<(usize, Option<usize>)> = None;
+    // The end of the last section read: every opener before it is inside it.
+    let mut section_end = 0;
     for found in XML_CDATA_OPEN.captures_iter(text) {
         let whole = found.get_match();
-        if whole.start() < at {
+        if whole.start() < section_end {
             continue;
         }
         let content = whole.end();
-        let end = match close {
-            Some((from, next)) if from <= content && next.is_none_or(|next| next >= content) => {
-                next
-            }
-            _ => {
-                let next = text[content..].find("]]>").map(|next| next + content);
-                close = Some((content, next));
-                next
-            }
-        };
-        let Some(end) = end else {
+        let Some(end) = text[content..].find("]]>").map(|end| end + content) else {
             break;
         };
+        section_end = end + 3;
         let name = &found[1];
-        let closes = text[end + 3..]
+        let closes = text[section_end..]
             .strip_prefix("</")
             .and_then(|rest| rest.strip_prefix(name))
             .is_some_and(|rest| rest.trim_start().starts_with('>'));
@@ -1384,7 +1375,7 @@ fn mask_xml_cdata_leaves(text: &str) -> Cow<'_, str> {
         }
         out.push_str(&text[at..content - "<![CDATA[".len()]);
         out.push_str("****");
-        at = end + 3;
+        at = section_end;
     }
     if at == 0 {
         return Cow::Borrowed(text);
@@ -2824,20 +2815,69 @@ mod tests {
         assert!(matches!(mask_body_secrets(form), Cow::Borrowed(_)));
     }
 
-    #[test]
-    fn a_hostile_xml_body_is_masked_in_linear_time() {
-        // Every `<![CDATA[` stays open. With the section inside the leaf pattern each
-        // of the 100,000 leaves after one scanned to the end of the 2 MB body.
-        let mut body = String::from("<r>");
-        body.push_str(&"<a><![CDATA[<b>x</b>".repeat(100_000));
-        body.push_str("<password>hunter2</password></r>");
-        assert!(body.len() > 2_000_000);
+    /// XML bodies built to make masking slow, by shape, with about `n` openers:
+    /// every `<![CDATA[` left open (the leaf pattern rescanned to the end), and
+    /// many openers sharing one `]]>` with a long run of spaces after the closing
+    /// name or before the `]]>` (each opener re-read the run).
+    fn hostile_xml_bodies(n: usize) -> [(&'static str, String); 3] {
+        let openers = "<a><![CDATA[".repeat(n);
+        let spaces = " ".repeat(13 * n);
+        [
+            (
+                "unclosed",
+                format!(
+                    "<r>{}<password>hunter2</password></r>",
+                    "<a><![CDATA[<b>x</b>".repeat(n)
+                ),
+            ),
+            (
+                "spaces after the closer",
+                format!("{openers}]]></a{spaces}"),
+            ),
+            (
+                "spaces before the closer",
+                format!("{openers}{spaces}]]></a>"),
+            ),
+        ]
+    }
+
+    fn time_to_mask(body: &str) -> std::time::Duration {
         let started = std::time::Instant::now();
-        let masked = mask_body_secrets(&body);
+        let masked = mask_body_secrets(body);
         let took = started.elapsed();
         assert!(!masked.contains("hunter2"));
-        assert_eq!(masked.len(), body.len() - "hunter2".len() + "****".len());
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        took
+    }
+
+    #[test]
+    fn hostile_xml_bodies_are_masked_in_linear_time() {
+        // Full size: 2 MB for the first shape, 80,000 openers and 1 MB of spaces
+        // for the others. Before the fixes the first took 149.5 s and the others
+        // did not finish in 300 s (114 s and 118 s at a quarter of the size).
+        for (shape, body) in hostile_xml_bodies(100_000)
+            .into_iter()
+            .take(1)
+            .chain(hostile_xml_bodies(80_000).into_iter().skip(1))
+        {
+            assert!(body.len() > 1_000_000, "{shape}");
+            let took = time_to_mask(&body);
+            assert!(took < std::time::Duration::from_secs(5), "{shape} {took:?}");
+        }
+        let masked = mask_body_secrets(&hostile_xml_bodies(1_000)[0].1).into_owned();
+        assert!(masked.ends_with("<password>****</password></r>"));
+
+        // Doubling the body must not much more than double the time. The best of
+        // three runs and a small allowance keep a busy machine from failing it.
+        let best = |body: &str| (0..3).map(|_| time_to_mask(body)).min().unwrap();
+        let small = hostile_xml_bodies(10_000);
+        let large = hostile_xml_bodies(20_000);
+        for ((shape, small), (_, large)) in small.iter().zip(&large) {
+            let (once, twice) = (best(small), best(large));
+            assert!(
+                twice < once * 3 + std::time::Duration::from_millis(20),
+                "{shape}: {once:?} at n, {twice:?} at 2n"
+            );
+        }
     }
 
     #[test]
