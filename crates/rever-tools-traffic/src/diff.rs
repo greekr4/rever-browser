@@ -41,16 +41,16 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let mut changes = diff_requests(req_a, req_b);
     // A caller outside the app sees that a credential header changed, not its values.
     if rever_tools_api::caller::is_external() {
-        let next_to_state = [&req_a.url, &req_b.url]
-            .iter()
-            .any(|url| rever_core::secret_scan::url_has_state(url));
+        // Decoded names of both queries, as the `query.<name>` keys are.
+        let mut names = rever_core::secret_scan::url_param_names(&req_a.url);
+        names.extend(rever_core::secret_scan::url_param_names(&req_b.url));
         for change in &mut changes {
             let credential = change
                 .key
                 .strip_prefix("headers.")
                 .is_some_and(rever_core::secret_scan::is_credential_header)
                 || change.key.strip_prefix("query.").is_some_and(|name| {
-                    rever_core::secret_scan::is_secret_param_with(name, next_to_state)
+                    rever_core::secret_scan::is_secret_param_among(name, &names)
                 });
             if credential {
                 for value in [&mut change.from, &mut change.to].into_iter().flatten() {
@@ -380,5 +380,36 @@ mod tests {
             country.contains("KR") && country.contains("JP"),
             "{country}"
         );
+    }
+
+    #[tokio::test]
+    async fn reads_an_encoded_code_name_decoded() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/cb?c%6Fde=s3cr3t-c1&state=s",
+                "GET",
+                "Document",
+            ),
+            100,
+        );
+        put(
+            &ctx,
+            request(
+                "2",
+                "https://a.test/cb?c%6Fde=s3cr3t-c2&state=s",
+                "GET",
+                "Document",
+            ),
+            100,
+        );
+        let args = json!({ "a": "1", "b": "2" });
+        let outside = rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+            .await
+            .unwrap();
+        assert!(outside.contains("query.code"), "{outside}");
+        assert!(!outside.contains("s3cr3t"), "{outside}");
     }
 }
