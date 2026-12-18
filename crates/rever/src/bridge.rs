@@ -150,17 +150,20 @@ impl Command {
         }
     }
 
-    /// Answer the command with `error` instead of running it. A command that acts on
-    /// no page is dropped, which answers that the window is closed.
+    /// Answer the command with `error` instead of running it. A toast has no answer.
     pub fn refuse(self, error: String) {
+        // Exhaustive on purpose: a refused command that drops its answer reaches the
+        // caller as "the browser window is closed" instead of the refusal.
         match self {
             Command::Page(_, answer) => drop(answer.send(Err(error))),
-            Command::Evaluate(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Evaluate(_, _, answer) | Command::EvaluateTab(_, _, answer) => {
+                drop(answer.send(Err(error)))
+            }
+            Command::InterfaceAsk(_, _, answer) => drop(answer.send(Err(error))),
             Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
             Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::FrameOf(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::OpenTab(_, _, answer) => drop(answer.send(Err(error))),
-            Command::EvaluateTab(_, _, answer) => drop(answer.send(Err(error))),
             Command::Navigate(_, _, answer)
             | Command::NavigateTab(_, _, answer)
             | Command::SetViewport(_, answer)
@@ -170,9 +173,26 @@ impl Command {
             | Command::Reload(answer)
             | Command::Input(_, answer)
             | Command::SelectTab(_, answer)
-            | Command::CloseTab(_, answer) => drop(answer.send(Err(error))),
+            | Command::CloseTab(_, answer)
+            | Command::HandOff(_, _, answer)
+            | Command::ArmFiles(_, _, answer)
+            | Command::RemoveInitScript(_, answer)
+            | Command::Decide(_, _, answer)
+            | Command::WriteClipboard(_, answer)
+            | Command::ClearDialogs(answer)
+            | Command::SetDialogAutoDismiss(_, answer)
+            | Command::SetCookie(_, _, answer) => drop(answer.send(Err(error))),
+            Command::WaitForUser(_, answer) => drop(answer.send(Err(error))),
+            Command::AskApproval(_, _, _, _, answer) => drop(answer.send(Err(error))),
+            Command::ClearOriginStorage(_, _, answer) => drop(answer.send(Err(error))),
             Command::TakePopups(_, answer) => drop(answer.send(Err(error))),
-            _ => {}
+            Command::DialogHistory(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Viewport(answer) => drop(answer.send(Err(error))),
+            Command::AddInitScript(_, answer) => drop(answer.send(Err(error))),
+            Command::Tabs(answer) => drop(answer.send(Err(error))),
+            Command::Cookies(_, answer) => drop(answer.send(Err(error))),
+            Command::ByAgent(command, ..) => command.refuse(error),
+            Command::Toast(_) => {}
         }
     }
 }
@@ -699,6 +719,44 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_refused_hand_off_wait_approval_arm_or_clear_answers_with_the_refusal() {
+        use futures::channel::oneshot::{Receiver, channel};
+        fn refused<T: std::fmt::Debug>(make: impl FnOnce(Answer<T>) -> Command) -> String {
+            let (answer, mut receiver): (_, Receiver<Result<T, String>>) = channel();
+            make(answer).refuse("no".to_owned());
+            match receiver.try_recv() {
+                Ok(Some(Err(error))) => error,
+                other => format!("{other:?}"),
+            }
+        }
+        assert_eq!(refused(|a| Command::HandOff(3, "Sign in".into(), a)), "no");
+        assert_eq!(refused(|a| Command::WaitForUser(3, a)), "no");
+        assert_eq!(
+            refused(|a| Command::AskApproval(
+                3,
+                ApprovalKind::UploadFile,
+                "f".into(),
+                std::time::Duration::from_secs(1),
+                a
+            )),
+            "no"
+        );
+        assert_eq!(refused(|a| Command::ArmFiles(Vec::new(), None, a)), "no");
+        assert_eq!(
+            refused(|a| Command::ClearOriginStorage(
+                "https://a.test".into(),
+                OriginStorage::default(),
+                a
+            )),
+            "no"
+        );
+        assert_eq!(
+            refused(|a| Command::ByAgent(Box::new(Command::WaitForUser(3, a)), None, true)),
+            "no"
+        );
+    }
 
     /// A pump that answers each Evaluate with the next scripted result, standing
     /// in for the main thread's command loop.
