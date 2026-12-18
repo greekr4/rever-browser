@@ -111,6 +111,8 @@ pub const DRIVE_TOOLS: &[&str] = &[
     "browser_click_selector",
     "browser_drag",
     "browser_draw",
+    // Hand a tab to the user and wait for it back: no page state, no page data.
+    "browser_hand_off",
     "browser_handle_dialog",
     "browser_history",
     "browser_hover",
@@ -125,6 +127,7 @@ pub const DRIVE_TOOLS: &[&str] = &[
     "browser_tabs",
     "browser_type",
     "browser_type_selector",
+    "browser_wait_for_user",
     "set_viewport",
     "vision_judge",
 ];
@@ -318,6 +321,19 @@ mod tests {
         for name in ["browser_insert_text", "browser_paste"] {
             assert!(DRIVE_TOOLS.contains(&name), "{name}");
             assert!(!WRITE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+    }
+
+    /// An outside agent must be able to give a tab to the user for a sign in or a
+    /// CAPTCHA and wait for it back. Neither tool changes the page or its storage,
+    /// sends a request or returns page data: the hand-off only shows the app's pill,
+    /// and the wait answers done, closed, stopped or timeout and nothing about what
+    /// the user did. Only the user's own button gives the tab back.
+    #[test]
+    fn hand_off_and_wait_for_user_are_drive_tools() {
+        for name in ["browser_hand_off", "browser_wait_for_user"] {
+            assert!(DRIVE_TOOLS.contains(&name), "{name}");
             assert!(external_may_call(name), "{name}");
         }
     }

@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_control_server::{ServerOptions, start_with};
 use rever_tools_api::caller::is_external;
+use rever_tools_api::handoff::{ControlState, USER_HAS_CONTROL};
 use rever_tools_api::tool::{
     BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, PopupReceipt, TabInfo, TabOwner,
     Tool, ToolContext, ToolDef, ToolRegistry,
@@ -549,4 +550,73 @@ fn version_comes_from_server_options() {
     BufReader::new(stream).read_line(&mut reply).unwrap();
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["result"]["version"], "9.9.9");
+}
+
+/// The user's tab t1 and an agent tab t3 the agent handed to the user, selected.
+/// `give_back` plays the user's Continue on the pill.
+#[derive(Default)]
+struct HandedOffTab {
+    given_back: std::sync::atomic::AtomicBool,
+}
+
+impl Browser for HandedOffTab {
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+        Box::pin(async {
+            let control = if self.given_back.load(Ordering::SeqCst) {
+                ControlState::Agent
+            } else {
+                ControlState::HandedOff {
+                    reason: "Sign in".to_owned(),
+                }
+            };
+            Ok(vec![
+                TabInfo {
+                    number: 1,
+                    ..TabInfo::default()
+                },
+                TabInfo {
+                    number: 3,
+                    active: true,
+                    opened_by: TabOwner::Agent,
+                    control: Some(control),
+                    ..TabInfo::default()
+                },
+            ])
+        })
+    }
+}
+
+#[test]
+fn an_outside_drive_call_on_a_tab_the_user_holds_is_refused_until_continue() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let browser = Arc::new(HandedOffTab::default());
+    let fixture = Fixture::with_browser("ho", outside, browser.clone());
+    for args in [json!({ "ref": "e1" }), json!({ "ref": "e1", "tab": "t3" })] {
+        let reply = fixture.call("browser_click", args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.starts_with(USER_HAS_CONTROL), "{reply}");
+        assert!(text.contains("browser_wait_for_user"), "{reply}");
+    }
+    assert_eq!(fixture.runs(), 0, "a refused drive call never runs");
+    // Reading the held tab and driving another tab still work.
+    assert_eq!(fixture.call("list_requests", json!({}))["ok"], true);
+    let reply = fixture.call("browser_click", json!({ "ref": "e1", "tab": "t1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    assert_eq!(fixture.runs(), 2);
+    // The user presses Continue: the tab is the agent's again.
+    browser.given_back.store(true, Ordering::SeqCst);
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    // The app's own agent is not an outside caller and is never refused.
+    let inside = Fixture::with_browser(
+        "hi",
+        ServerOptions::default(),
+        Arc::new(HandedOffTab::default()),
+    );
+    let reply = inside.call("browser_click", json!({ "ref": "e1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
 }

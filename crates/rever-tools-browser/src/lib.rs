@@ -55,6 +55,7 @@ pub mod cdp_eval;
 pub mod explore_ledger;
 pub mod explore_share;
 pub mod gestures;
+pub mod handoff;
 pub mod human_input;
 pub mod insert_text;
 pub mod markdown;
@@ -66,7 +67,9 @@ pub fn register(registry: &mut ToolRegistry) {
     browser::register(registry);
     ui_crawl::register(registry);
     wait::register(registry);
+    // Added in this build, after the TypeScript order.
     insert_text::register(registry);
+    handoff::register(registry);
 }
 
 pub(crate) fn done(result: Result<String, String>) -> ToolResult {
@@ -586,6 +589,7 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use rever_tools_api::handoff::{Approval, ApprovalKind};
     use rever_tools_api::tool::{BoxFuture, Browser, Input, PageInfo, TabInfo, Tool, ToolContext};
     use rever_tools_api::utils::Content;
     use serde_json::{Value, json};
@@ -611,6 +615,9 @@ pub(crate) mod test_support {
         pub fail_input: bool,
         /// What `for_tab` hands out, by tab index.
         pub tab_pages: Vec<Arc<FakeBrowser>>,
+        /// The user's answers to `request_user_approval`, in order; `TimedOut` once
+        /// they run out. Each request is recorded as `approve:t<number>:<kind>:<detail>`.
+        pub approvals: Mutex<VecDeque<Approval>>,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -820,6 +827,20 @@ pub(crate) mod test_support {
             Some(page)
         }
 
+        fn request_user_approval(
+            &self,
+            number: u32,
+            kind: ApprovalKind,
+            detail: String,
+            _timeout: std::time::Duration,
+        ) -> BoxFuture<'_, Result<Approval, String>> {
+            Box::pin(async move {
+                self.record(format!("approve:t{number}:{kind:?}:{detail}"));
+                let next = self.approvals.lock().unwrap().pop_front();
+                Ok(next.unwrap_or(Approval::TimedOut))
+            })
+        }
+
         fn input(&self, input: Input) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 if self.fail_input {
@@ -888,7 +909,13 @@ mod tests {
         // with bun through the TypeScript SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-tool-defs.json")).unwrap();
-        let defs = registry().defs();
+        let defs: Vec<ToolDef> = registry()
+            .defs()
+            .into_iter()
+            .filter(|def| {
+                !["browser_hand_off", "browser_wait_for_user"].contains(&def.name.as_str())
+            })
+            .collect();
         assert_eq!(defs.len(), expected.len());
         // In the same order too: the fixture was dumped in registration order.
         for (def, want) in defs.iter().zip(&expected) {
@@ -910,16 +937,16 @@ mod tests {
     }
 
     #[test]
-    fn registers_27_tools_in_server_registration_order() {
+    fn registers_29_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
         assert_eq!(names.get(25).map(String::as_str), Some("browser_wait_for"));
+        // insert_text and the hand-off tools come after the TypeScript order.
         assert_eq!(
-            names.last().map(String::as_str),
-            Some("browser_insert_text")
+            &names[26..],
+            ["browser_insert_text", "browser_hand_off", "browser_wait_for_user"]
         );
-        assert_eq!(names.len(), 27);
     }
 
     #[tokio::test]

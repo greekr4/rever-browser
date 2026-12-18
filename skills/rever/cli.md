@@ -181,6 +181,20 @@ When your task is done, call `browser_tabs --action finish --keep t3`. Finish
 closes the tabs of every outside agent, not only yours. List in `--keep` the
 tabs the user should see and the tabs another agent still works in.
 
+## Hand off to the user
+
+Some steps are the user's: a sign in with credentials they did not give you, a
+CAPTCHA, a 2FA or one-time code, a permission prompt. Never type a password.
+Call `browser_hand_off --tab t3 --reason "Sign in to your bank"`. A pill on that
+tab shows the reason with Continue and Stop. Then end your turn and tell the
+user what to do in that tab. When they say they are done, call
+`browser_wait_for_user --tab t3`. It answers `done`, `closed`, `stopped` or
+`timeout`, and nothing about what the user did. After `done`, take a fresh
+snapshot. After `stopped`, leave the tab alone. While the user has the tab,
+drive tools on it are refused with "the user has control of this tab". Reading
+it still works. The user can also take a tab from you by clicking or typing in
+it; wait for it the same way.
+
 ## Reverse an API only when asked
 
 ```sh

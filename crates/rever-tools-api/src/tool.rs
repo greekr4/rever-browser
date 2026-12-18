@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use rever_core::traffic::TrafficStore;
 use serde_json::Value;
 
+use crate::handoff::{Approval, ApprovalKind, ControlState, UserOutcome};
 use crate::utils::ToolResult;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -233,6 +234,8 @@ pub struct TabInfo {
     /// Epoch milliseconds when a page opened this tab as a popup while an outside
     /// agent acted; 0 for any other tab.
     pub popup_at: u64,
+    /// Who holds the tab now, for a tab an agent works in; `None` for the user's own.
+    pub control: Option<ControlState>,
 }
 
 /// Who opened a tab. An outside agent may close only the tabs it opened.
@@ -546,6 +549,32 @@ pub trait Browser: Send + Sync {
     /// a tab an agent opened.
     fn close_tab(&self, _number: u32) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err(unsupported("closing a tab")) })
+    }
+
+    /// Give the tab with this [`TabInfo::number`] to the user: the pill on it shows
+    /// `reason` and waits for Continue. Nothing comes to the front.
+    fn hand_off(&self, _number: u32, _reason: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err(unsupported("handing a tab to the user")) })
+    }
+
+    /// Resolves when the user gives the tab back (`Done`), presses Stop or closes the
+    /// tab; at once when the user does not hold it. Never `Timeout`: the caller
+    /// bounds the wait.
+    fn wait_for_user(&self, _number: u32) -> BoxFuture<'_, Result<UserOutcome, String>> {
+        Box::pin(async { Err(unsupported("waiting for the user")) })
+    }
+
+    /// Show an approval on the pill of this tab and wait for the user's answer, at
+    /// most `timeout`. `detail` is agent text: up to three short lines, each cleaned
+    /// before it shows.
+    fn request_user_approval(
+        &self,
+        _number: u32,
+        _kind: ApprovalKind,
+        _detail: String,
+        _timeout: std::time::Duration,
+    ) -> BoxFuture<'_, Result<Approval, String>> {
+        Box::pin(async { Err(unsupported("asking the user for an approval")) })
     }
 
     /// The popups opened by outside agents' actions that no result reported yet.

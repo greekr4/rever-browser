@@ -105,6 +105,9 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
     ("wait_for_request", CORE),
+    // Added in this build: an agent hands a sign in or a CAPTCHA to the user in any profile.
+    ("browser_hand_off", CORE),
+    ("browser_wait_for_user", CORE),
     // browse only (33, and browser_insert_text below)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
@@ -448,7 +451,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 17] = [
+    const ADDED_IN_RUST: [&str; 19] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -466,6 +469,8 @@ mod tests {
         "run_steps",
         "browser_insert_text",
         "wait_for_request",
+        "browser_hand_off",
+        "browser_wait_for_user",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
@@ -590,11 +595,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_84_reverse_115_probe_65_within_budget_120() {
+    fn browse_86_reverse_117_probe_67_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 84);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 115);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 86);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 117);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 67);
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -696,7 +701,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 85);
+        assert_eq!(names.len(), 87);
     }
 
     #[test]
