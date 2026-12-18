@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::args::{Args, MAX_SAFE_INTEGER, limit_prop, no_input, prop, schema};
 use crate::js::{utf16_len, utf16_prefix};
-use crate::{lock, ok_pretty, store};
+use crate::{held, lock, ok_pretty, store};
 
 const MAX_PAYLOAD_BYTES: usize = 1024;
 
@@ -48,6 +48,7 @@ fn list_websockets(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String>
         .list(&filter)
         .into_iter()
         .filter(|r| r.resource_type == "WebSocket")
+        .map(held::for_caller)
         .map(|r| {
             let mut row = json!({
                 "requestId": r.request_id,
@@ -88,11 +89,11 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let store = store(ctx);
     // Check the request exists first, so a wrong id gets a clear error
     // instead of an empty list.
-    if store.get(request_id).is_none() {
+    let Some(entry) = store.get(request_id) else {
         return Err(format!(
             "unknown requestId: {request_id} — use list_websockets to find valid IDs"
         ));
-    }
+    };
     let frames = store.ws_frames(request_id, since);
     let newest = frames
         .get(frames.len().saturating_sub(limit)..)
@@ -100,7 +101,8 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let formatted: Vec<Value> = newest
         .iter()
         .map(|f| {
-            let total = utf16_len(&f.payload_data);
+            let payload = held::payload(entry, &f.payload_data);
+            let total = utf16_len(payload);
             let truncated = total > MAX_PAYLOAD_BYTES;
             let mut frame = serde_json::Map::new();
             frame.insert("direction".to_owned(), json!(f.direction));
@@ -111,9 +113,9 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             }
             // Masked before the cut: a cut-off JSON frame no longer parses.
             let payload = if rever_tools_api::caller::is_external() {
-                rever_core::secret_scan::mask_body_secrets(&f.payload_data)
+                rever_core::secret_scan::mask_body_secrets(payload)
             } else {
-                f.payload_data.as_str().into()
+                payload.into()
             };
             frame.insert(
                 "payload".to_owned(),

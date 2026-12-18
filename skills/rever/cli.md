@@ -201,12 +201,25 @@ CAPTCHA, a 2FA or one-time code, a permission prompt. Never type a password.
 Call `browser_hand_off --tab t3 --reason "Sign in to your bank"`. A pill on that
 tab shows the reason with Continue and Stop. Then end your turn and tell the
 user what to do in that tab. When they say they are done, call
-`browser_wait_for_user --tab t3`. It answers `done`, `closed`, `stopped` or
-`timeout`, and nothing about what the user did. After `done`, take a fresh
-snapshot. After `stopped`, leave the tab alone. While the user has the tab,
-drive tools on it are refused with "the user has control of this tab". Reading
-it still works. The user can also take a tab from you by clicking or typing in
-it; wait for it the same way.
+`browser_wait_for_user --tab t3`. It answers `done`, `closed`, `stopped`,
+`timeout` or `not handed off`, and nothing about what the user did. After
+`done`, take a fresh snapshot.
+
+Stopped means the user ended your work on that site. Leave that tab alone and
+end your turn. While the stopped tab is open, opening or loading that site in
+any tab is refused.
+
+While the user has the tab, every drive tool on it is refused with "the user
+has control of this tab". Page reads are refused too. That covers snapshots and
+screenshots and `dom_extract`. It also covers `browser_wait_for` and console and
+websocket reads. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
+or typing in it; wait for it the same way.
+
+After the hand-off you see the page again but not what was sent while the user
+had it. Those requests still show where they went and their status and size.
+Their query and headers and bodies read "hidden". Other tabs of the same
+profile are signed in too, so a sign in reaches them. That is how a browser
+profile works. It is not a way around the user.
 
 ## Uploading a file
 

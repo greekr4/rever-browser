@@ -157,7 +157,12 @@ impl Command {
             Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
             Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::FrameOf(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::OpenTab(_, _, answer) => drop(answer.send(Err(error))),
+            Command::EvaluateTab(_, _, answer) => drop(answer.send(Err(error))),
             Command::Navigate(_, _, answer)
+            | Command::NavigateTab(_, _, answer)
+            | Command::SetViewport(_, answer)
+            | Command::ArmDialog(_, _, answer)
             | Command::Back(answer)
             | Command::Forward(answer)
             | Command::Reload(answer)

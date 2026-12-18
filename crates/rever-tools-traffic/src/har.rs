@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::args::{Args, limit_prop, prop, schema};
 use crate::js::{INVALID_TIME, js_key_order, to_iso_string, utf16_len, utf16_prefix};
-use crate::{ok_pretty, store};
+use crate::{held, ok_pretty, store};
 
 // At most 256KB of body per entry, and 50MB for the whole JSON response.
 const BODY_TRUNCATE_BYTES: usize = 256 * 1024;
@@ -205,18 +205,20 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         }),
     };
 
+    // An inline script of a page is a store entry of its own for the script tools, but
+    // it never went over the network, so a HAR file does not carry it.
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|full| !full.url.contains("#inline-script-"))
+        .map(held::for_caller)
+        .collect();
     let mut har_entries: Vec<Value> = Vec::new();
     // Boundary candidates for the next page — pushed only for entries that
     // actually make it into har_entries, so the two stay aligned even when an
     // entry is skipped.
     let mut cursors: Vec<(u64, &str)> = Vec::new();
     let mut skipped_entries = 0_u64;
-    // An inline script of a page is a store entry of its own for the script tools, but
-    // it never went over the network, so a HAR file does not carry it.
-    for full in entries
-        .into_iter()
-        .filter(|full| !full.url.contains("#inline-script-"))
-    {
+    for full in entries.iter().map(|full| &**full) {
         match har_entry(full, include_bodies)? {
             Some(entry) => {
                 har_entries.push(entry);

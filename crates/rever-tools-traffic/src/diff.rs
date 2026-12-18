@@ -9,7 +9,7 @@ use rever_tools_api::utils::ToolResult;
 use serde_json::json;
 
 use crate::args::{Args, limit_prop, prop, schema};
-use crate::{ok_pretty, store};
+use crate::{held, ok_pretty, store};
 
 tool!(
     RequestDiff,
@@ -38,7 +38,8 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         return Err(format!("unknown requestId: {b}"));
     };
 
-    let mut changes = diff_requests(req_a, req_b);
+    let (req_a, req_b) = (held::for_caller(req_a), held::for_caller(req_b));
+    let mut changes = diff_requests(&req_a, &req_b);
     // A caller outside the app sees that a credential header changed, not its values.
     if rever_tools_api::caller::is_external() {
         // Decoded names of both queries, as the `query.<name>` keys are.

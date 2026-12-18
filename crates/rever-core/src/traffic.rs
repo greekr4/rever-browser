@@ -91,6 +91,10 @@ pub struct StoredRequest {
     pub initiator_stack: Option<Vec<CallFrame>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initiator_url: Option<String>,
+    /// Sent or answered while the user held its tab after an agent handed it off: an
+    /// outside caller sees no bodies, headers or query of it. Never cleared.
+    #[serde(skip)]
+    pub user_held: bool,
 }
 
 /// A partial update keyed by request id: `None` fields leave the stored value alone.
@@ -119,6 +123,8 @@ pub struct RequestPatch {
     pub initiator_type: Option<String>,
     pub initiator_stack: Option<Vec<CallFrame>>,
     pub initiator_url: Option<String>,
+    /// Set to `Some(true)` only: see [`StoredRequest::user_held`].
+    pub user_held: Option<bool>,
 }
 
 /// Which store `list` reads.
@@ -334,7 +340,8 @@ impl TrafficStore {
             tab_id,
             initiator_type,
             initiator_stack,
-            initiator_url
+            initiator_url,
+            user_held
         );
         self.evict();
     }

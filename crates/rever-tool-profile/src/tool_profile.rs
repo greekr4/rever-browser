@@ -105,9 +105,10 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
     ("wait_for_request", CORE),
-    // Added in this build: an agent hands a sign in or a CAPTCHA to the user in any profile.
-    ("browser_hand_off", CORE),
-    ("browser_wait_for_user", CORE),
+    // Added in this build: an agent hands a sign in or a CAPTCHA to the user. Not
+    // for scan workers (probe): a scan never waits for the user.
+    ("browser_hand_off", BROWSE_REVERSE),
+    ("browser_wait_for_user", BROWSE_REVERSE),
     // Added in this build: one origin's cookies and storage, never the profile.
     ("clear_site_data", BROWSE_REVERSE),
     // browse only (33, and browser_insert_text below)
@@ -427,7 +428,7 @@ mod tests {
     use super::*;
     use crate::risky_tools::ALWAYS_RISKY_TOOLS;
 
-    const BROWSE_REVERSE_NAMES: [&str; 20] = [
+    const BROWSE_REVERSE_NAMES: [&str; 22] = [
         "list_endpoints",
         "console_eval",
         "cookie_list",
@@ -448,6 +449,8 @@ mod tests {
         "cli_writes",
         "cli_export",
         "clear_site_data",
+        "browser_hand_off",
+        "browser_wait_for_user",
     ];
 
     /// Tools the TypeScript build advertised that this build hides: each answers
@@ -599,11 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn browse_87_reverse_118_probe_67_within_budget_120() {
+    fn browse_87_reverse_118_probe_65_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 87);
         assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 118);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 67);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
+        // A scan worker (probe) never hands a tab to the user.
+        for name in ["browser_hand_off", "browser_wait_for_user"] {
+            assert!(!is_advertised(name, ToolProfile::Probe), "{name}");
+            assert!(is_advertised(name, ToolProfile::Browse), "{name}");
+        }
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -620,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_reverse_overlap_excluding_core_is_fixed_at_20_names() {
+    fn browse_reverse_overlap_excluding_core_is_fixed_at_21_names() {
         let overlap = TOOL_BUCKETS
             .iter()
             .filter(|(name, spec)| {
