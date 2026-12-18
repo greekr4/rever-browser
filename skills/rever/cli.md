@@ -186,12 +186,18 @@ Other agents (another Claude Code or Codex session) may use the same app
 while you work. Rever tells them apart by the agent process that runs revb,
 so you need no setup. Rows show `agent` for your tabs, `other agent (codex)`
 for another agent's tab, and `agent (gone)` for a tab whose agent has ended.
-Do not drive or close another agent's tab: Rever refuses it, because two
+You may read another agent's tab (snapshot, extract, screenshot, its
+requests), as you may read the user's tabs. Do not drive or close it: a click,
+typing, a selection or a load there is refused, also with `--tab`, because two
 agents in one tab undo each other's work. Open your own tab instead. You may
 close a gone agent's tab. Each agent may keep 6 tabs open and all agents
-together 18; gone agents' tabs count for neither. If your harness runs each
-command in a fresh process tree, set `REVB_AGENT` to one name for the whole
-session. The id is not a password: it keeps agents from stepping on each
+together 18; a gone agent's tabs count for the 18 until someone closes them.
+An agent with no process to check (`REVB_AGENT`, a terminal session) counts as
+gone after 30 minutes without a call. Dialog notes and `browser_handle_dialog`
+answers are per agent: they cover your tabs and the user's. When you call revb
+through a runner (make, uv, npm, a script that starts a new process each time),
+set `REVB_AGENT` to one name for the whole session, or Rever may see each call
+as a new agent. The id is not a password: it keeps agents from stepping on each
 other, it does not keep a local program out.
 
 ## Hand off to the user

@@ -81,7 +81,8 @@ pub enum Command {
     /// once. `None` takes every agent's.
     TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
-    DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
+    /// The last dialogs; an outside agent's id leaves out those of other agents' tabs.
+    DialogHistory(usize, Option<AgentId>, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
     SetDialogAutoDismiss(bool, Answer<()>),
     /// A RendererBridge request (op + payload), e.g. "scan:launch" from
@@ -111,8 +112,9 @@ pub enum Command {
     /// A notice for the window's corner; nothing waits for it.
     Toast(rever_ui_menus::page_event_toast::PageEvent),
     /// A command a control client's tool call sent: the agent's, not the app's own.
-    /// The id is set when the caller is outside the app (see `caller::agent`).
-    ByAgent(Box<Command>, Option<AgentId>),
+    /// The id is set when the caller is outside the app (see `caller::agent`). `true`:
+    /// the call acts on the page (see `caller::acting`), so even a script drives its tab.
+    ByAgent(Box<Command>, Option<AgentId>, bool),
 }
 
 /// Which tab a command acts on, for a public exploration's rule on agents' commands.
@@ -211,7 +213,11 @@ impl AppBrowser {
         let (answer, answered) = oneshot::channel();
         let command = make(answer);
         let command = if rever_control_server::in_tool_call() {
-            Command::ByAgent(Box::new(command), rever_tools_api::caller::agent())
+            Command::ByAgent(
+                Box::new(command),
+                rever_tools_api::caller::agent(),
+                rever_tools_api::caller::acting(),
+            )
         } else {
             command
         };
@@ -402,7 +408,8 @@ impl Browser for AppBrowser {
         &self,
         limit: usize,
     ) -> BoxFuture<'_, Result<(bool, Vec<DialogRecord>), String>> {
-        self.ask(|answer| Command::DialogHistory(limit, answer))
+        let agent = rever_tools_api::caller::agent();
+        self.ask(|answer| Command::DialogHistory(limit, agent, answer))
     }
 
     fn clear_dialog_history(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -734,11 +741,11 @@ mod tests {
     async fn commands_sent_inside_tool_call_carry_agent_mark() {
         let (browser, mut queue) = handle();
         rever_control_server::as_tool_call(async { drop(browser.reload()) }).await;
-        let Ok(Command::ByAgent(inner, agent)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(inner, agent, acting)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
         assert!(matches!(*inner, Command::Reload(_)));
-        assert_eq!(agent, None);
+        assert_eq!((agent, acting), (None, false));
     }
 
     #[tokio::test]
@@ -746,7 +753,7 @@ mod tests {
         let (browser, mut queue) = handle();
         let call = async { drop(browser.reload()) };
         rever_control_server::as_tool_call(rever_tools_api::caller::as_external(call)).await;
-        let Ok(Command::ByAgent(_, agent)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(_, agent, _)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
         assert_eq!(agent, Some(rever_tools_api::caller::AgentId::legacy()));
@@ -761,11 +768,25 @@ mod tests {
             call,
         ))
         .await;
-        assert!(matches!(queue.try_recv(), Ok(Command::ByAgent(_, Some(agent))) if agent == id));
-        let Ok(Command::ByAgent(popups, _)) = queue.try_recv() else {
+        assert!(
+            matches!(queue.try_recv(), Ok(Command::ByAgent(_, Some(agent), false)) if agent == id)
+        );
+        let Ok(Command::ByAgent(popups, ..)) = queue.try_recv() else {
             panic!("the popup claim carries no agent mark");
         };
         assert!(matches!(&*popups, Command::TakePopups(Some(agent), _) if *agent == id));
+        // A drive tool's page command says it acts, so the app treats a script or a
+        // look at the page as driving its tab.
+        let click = async { drop(browser.screenshot()) };
+        let click = rever_tools_api::caller::as_external_agent(
+            id.clone(),
+            rever_tools_api::caller::as_action(click),
+        );
+        rever_control_server::as_tool_call(click).await;
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Command::ByAgent(inner, Some(_), true)) if matches!(*inner, Command::Screenshot(..))
+        ));
     }
 
     #[tokio::test]

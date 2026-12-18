@@ -52,6 +52,16 @@ fn is_wrapper(name: &str) -> bool {
         "caffeinate",
         "stdbuf",
         "time",
+        // Task runners: each run is a new process, so one of these as the agent would
+        // give every call an id of its own.
+        "uv",
+        "make",
+        "gmake",
+        "just",
+        "pnpm",
+        "npm",
+        "watch",
+        "cargo",
     ];
     WRAPPERS.contains(&name)
 }
@@ -248,8 +258,12 @@ mod tests {
             // An agent that starts revb with no shell.
             (&["codex", "node", "zsh"], Some("codex")),
             (&["node", "env", "claude"], Some("claude")),
-            // Revb typed by hand: the terminal app is the "agent".
-            (&["-zsh", "login", "iTerm2"], Some("iTerm2")),
+            // A runner between the agent and revb is skipped.
+            (&["sh", "make", "zsh", "claude"], Some("claude")),
+            (&["uv", "zsh", "codex"], Some("codex")),
+            // Revb typed by hand: `login` runs as root, so the walk stops at the login
+            // shell and revb falls back to the terminal session (measured on macOS).
+            (&["-zsh"], None),
             (&["zsh", "bash"], None),
             (&[], None),
         ];
@@ -289,6 +303,10 @@ mod tests {
         // An override with nothing usable in it is no override.
         assert_eq!(id_from(Some(" /"), &chain, Some(40), 100), "pid:101:7");
         assert_eq!(id_from(None, &[], Some(40), 100), "sid:40");
+        assert_eq!(
+            id_from(None, &self::chain(&["-zsh"]), Some(40), 100),
+            "sid:40"
+        );
         assert_eq!(id_from(None, &[], None, 100), "ppid:100");
         assert_eq!(id_from(None, &[], Some(1), 100), "ppid:100");
     }

@@ -37,8 +37,8 @@ use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
 use crate::ui_crawl::was_blocked;
 use crate::{
-    Args, Tab, js_number, js_round, js_space, lock, no_tab, now_ms, pretty, schema, tab_ref_schema,
-    tab_target, utf16_len, utf16_prefix,
+    Args, Tab, drive_target, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty,
+    schema, tab_ref_schema, tab_target, utf16_len, utf16_prefix,
 };
 
 /// `secretKind` of rever-snapshot's page script, for page code that runs outside
@@ -595,7 +595,7 @@ gesture_tool!(
     ),
     |ctx, args| {
         let r = args.str("ref");
-        let tab = tab_target(ctx, args).await?;
+        let tab = drive_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -667,7 +667,7 @@ gesture_tool!(
     |ctx, args| {
         let (r, submit) = (args.str("ref"), args.opt_bool("submit").unwrap_or(false));
         let suffix = if submit { " + submit" } else { "" };
-        let tab = tab_target(ctx, args).await?;
+        let tab = drive_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -788,7 +788,7 @@ gesture_tool!(
 /// One `browser_tabs` row: index, selected mark, stable id, owner as the caller sees
 /// it, URL and title. The page's own text comes last, on one line and cut short.
 fn tab_rows(tabs: &[TabInfo]) -> String {
-    let caller = rever_tools_api::caller::agent();
+    let outside = is_external();
     let rows: Vec<String> = tabs
         .iter()
         .enumerate()
@@ -799,7 +799,7 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
             } else {
                 one_line(&t.title)
             };
-            let owner = t.owner_text(caller.as_ref());
+            let owner = t.owner_text(outside);
             format!(
                 "{i}{mark} t{} {owner} {} {title}",
                 t.number,
@@ -964,7 +964,7 @@ async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     let mut closed = Vec::new();
     let mut failed = Vec::new();
     for tab in &tabs {
-        if tab.owner_agent() != caller || caller.is_none() || keep.contains(&tab.number) {
+        if !tab.mine() || caller.is_none() || keep.contains(&tab.number) {
             continue;
         }
         match ctx.browser.close_tab(tab.number).await {
@@ -991,7 +991,7 @@ async fn finish_tabs(ctx: &ToolContext, args: &Args) -> Result<String, String> {
         .count();
     let others = after
         .iter()
-        .filter(|tab| tab.owner_agent().is_some() && tab.owner_agent() != caller)
+        .filter(|tab| tab.opened_by == TabOwner::Agent && !tab.mine())
         .count();
     text.push_str(&format!(
         "\nStill open: {users} user tab(s), which agents never close, {others} tab(s) of other agents, and the kept tabs below.\n{}",
@@ -1231,7 +1231,7 @@ gesture_tool!(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let tab = tab_target(ctx, args).await?;
+        let tab = drive_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
@@ -3583,12 +3583,22 @@ mod tests {
         assert!(call(&DomExtract, &ctx, args).await.is_ok());
     }
 
+    /// A tab as the app lists it for the caller: an agent tab is the caller's own.
     fn tab(number: u32, owner: TabOwner) -> TabInfo {
         TabInfo {
             url: format!("https://{number}.test/"),
             number,
             opened_by: owner,
+            agent: (owner == TabOwner::Agent).then(|| agent_tag("claude", false, true)),
             ..TabInfo::default()
+        }
+    }
+
+    fn agent_tag(label: &str, gone: bool, mine: bool) -> rever_tools_api::tool::TabAgent {
+        rever_tools_api::tool::TabAgent {
+            label: label.to_owned(),
+            gone,
+            mine,
         }
     }
 
@@ -3799,24 +3809,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn finish_closes_only_the_callers_own_tabs_when_two_agents_share_the_app() {
-        use rever_tools_api::caller::{AgentId, as_external, as_external_agent};
-        use rever_tools_api::tool::TabAgent;
+        use rever_tools_api::caller::{AgentId, as_external_agent};
         let claude = AgentId::from_wire(Some("pid:1:1"));
-        let codex = AgentId::from_wire(Some("pid:2:2"));
-        let owned = |number, id: &AgentId, label: &str, gone| TabInfo {
-            agent: Some(TabAgent {
-                id: id.clone(),
-                label: label.to_owned(),
-                gone,
-            }),
+        let theirs = |number, gone| TabInfo {
+            agent: Some(agent_tag("codex", gone, false)),
             ..tab(number, TabOwner::Agent)
         };
         let (browser, ctx) = context(FakeBrowser::new());
+        // As the app lists them for Claude.
         *browser.tabs.lock().unwrap() = vec![
             tab(1, TabOwner::User),
-            owned(2, &claude, "claude", false),
-            owned(3, &codex, "codex", false),
-            owned(4, &codex, "codex", true),
+            tab(2, TabOwner::Agent),
+            theirs(3, false),
+            theirs(4, true),
         ];
         let list = json!({ "action": "list" });
         let rows = as_external_agent(claude.clone(), call(&BrowserTabs, &ctx, list))
@@ -3835,12 +3840,68 @@ mod tests {
         // Codex's tab and the gone agent's tab stay: finish is for the caller's own.
         assert_eq!(browser.calls(), ["close:t2"]);
         assert!(text.contains("2 tab(s) of other agents"), "{text}");
-        // An old revb is the shared legacy agent: it owns none of these.
-        let text = as_external(call(&BrowserTabs, &ctx, json!({ "action": "finish" })))
+        // The app's own agents close nothing.
+        let refused = call(&BrowserTabs, &ctx, json!({ "action": "finish" })).await;
+        assert_eq!(
+            refused,
+            Err(rever_tools_api::tool::CLOSE_IS_FOR_OUTSIDE_AGENTS.to_owned())
+        );
+        assert_eq!(browser.calls(), ["close:t2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_reads_but_never_drives_another_live_agents_tab_by_its_tab_arg() {
+        use rever_tools_api::caller::{AgentId, as_external_agent};
+        let claude = AgentId::from_wire(Some("pid:1:1"));
+        let (browser, [own, theirs], ctx) = background_tabs();
+        // As the app lists them for Claude: tab 1 is Claude's, tab 2 is Codex's.
+        {
+            let mut tabs = browser.tabs.lock().unwrap();
+            tabs[1].opened_by = TabOwner::Agent;
+            tabs[1].agent = Some(agent_tag("claude", false, true));
+            tabs[2].opened_by = TabOwner::Agent;
+            tabs[2].number = 3;
+            tabs[2].agent = Some(agent_tag("codex", false, false));
+        }
+        let as_claude = |tool: &'static dyn Tool, args: Value| {
+            as_external_agent(claude.clone(), call(tool, &ctx, args))
+        };
+        // Reading Codex's tab is allowed, as reading a user tab is.
+        let snap = as_claude(&BrowserSnapshot, json!({ "tab": 2 }))
             .await
             .unwrap();
-        assert!(text.starts_with("None of your tabs to close."), "{text}");
-        assert_eq!(browser.calls(), ["close:t2"]);
+        assert!(snap.contains("button \"Delete\" [ref=r1]"), "{snap}");
+        as_claude(&BrowserSnapshot, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        theirs.calls.lock().unwrap().clear();
+        let refused = "Tab t3 belongs to another agent (codex)";
+        for (tool, args) in [
+            (&BrowserClick as &dyn Tool, json!({ "ref": "r1", "tab": 2 })),
+            (
+                &BrowserType,
+                json!({ "ref": "r1", "tab": 2, "text": "x", "submit": true }),
+            ),
+            (
+                &BrowserSelectOption,
+                json!({ "ref": "r1", "tab": 2, "values": ["a"] }),
+            ),
+        ] {
+            let error = as_claude(tool, args).await.unwrap_err();
+            assert!(error.starts_with(refused), "{error}");
+        }
+        // Nothing reached Codex's page, not even the element lookup.
+        assert!(theirs.calls().is_empty(), "{:?}", theirs.calls());
+        // Claude's own tab is Claude's to drive.
+        let text = as_claude(&BrowserClick, json!({ "ref": "r1", "tab": 1 }))
+            .await
+            .unwrap();
+        assert!(text.starts_with("clicked r1 (button \"Save\")"), "{text}");
+        assert!(
+            own.calls()
+                .iter()
+                .any(|c| c.contains("\"action\":\"click\""))
+        );
     }
 
     #[tokio::test(start_paused = true)]

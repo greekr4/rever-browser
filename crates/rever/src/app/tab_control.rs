@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 use rever_tools_api::caller::AgentId;
 use rever_tools_api::handoff::{ControlState, user_control_refusal};
-use rever_tools_api::tool::{OUTSIDE_URL_REFUSAL, PopupReceipt, TabAgent, TabOwner};
+use rever_tools_api::tool::{
+    OUTSIDE_URL_REFUSAL, PopupReceipt, TabAgent, TabOwner, other_agent_tab_refusal,
+};
 use rever_ui_state::spaces as space_rules;
 use url::Url;
 
@@ -24,10 +26,14 @@ pub(crate) const AGENT_TAB_BUDGET: usize = 6;
 /// How many tabs all outside agents together may have open: three agents' worth.
 pub(crate) const ALL_AGENTS_TAB_CAP: usize = 18;
 
-/// How many agents the app tells apart in one run.
-// shortcut: any local process can send any id, so the list is capped and later ids
-// share the legacy agent's slot; forget gone agents if 64 ever gets in the way.
+/// How many agents the app tells apart at once. Past it a new agent takes the slot of
+/// a gone agent that has no tab left, or else shares the legacy agent's slot.
+// shortcut: any local process can send any id, so the list is capped.
 const MOST_AGENTS: usize = 64;
+
+/// An agent whose id names no process (`REVB_AGENT`, a terminal session, an old revb)
+/// is gone after this long without a call, so its tabs do not stay locked forever.
+pub(crate) const IDLE_AGENT: Duration = Duration::from_secs(30 * 60);
 
 /// A popup a tab opens this soon after an outside caller acted in that tab came from
 /// that action.
@@ -85,7 +91,10 @@ pub(crate) struct Agent {
     pub label: String,
     /// The pid and start time of its process, when its id names one.
     process: Option<(u32, u64)>,
-    /// Its process ended. Never set for an agent whose id names no process.
+    /// When it last called.
+    last_call: Instant,
+    /// Its process ended for good, or with no process it has not called for
+    /// [`IDLE_AGENT`] (a call brings that one back).
     pub gone: bool,
 }
 
@@ -98,15 +107,22 @@ pub(crate) struct Agents {
 
 impl Agents {
     /// The slot of the calling agent, added on first sight with a label from its
-    /// process name, and every agent's process checked again.
-    pub(crate) fn caller(&mut self, id: &AgentId) -> Slot {
-        self.refresh();
+    /// process name, and every agent checked again: a forged pid is gone at once.
+    /// `in_use` says whether anything still names a slot, so a full list reuses only a
+    /// gone agent's free slot.
+    pub(crate) fn caller(&mut self, id: &AgentId, in_use: &dyn Fn(Slot) -> bool) -> Slot {
         let process = rever_control::agent::pid_of(id.as_str());
-        self.add(
+        let slot = self.add(
             id,
             || rever_control::agent::label_base(id.as_str()),
             process,
-        )
+            in_use,
+        );
+        if let Some(agent) = self.entries.get_mut(usize::from(slot)) {
+            agent.last_call = Instant::now();
+        }
+        self.refresh();
+        slot
     }
 
     /// The slot of `id`, added with a label made from `base` when it is new: `claude`,
@@ -116,18 +132,31 @@ impl Agents {
         id: &AgentId,
         base: impl FnOnce() -> String,
         process: Option<(u32, u64)>,
+        in_use: &dyn Fn(Slot) -> bool,
     ) -> Slot {
         if let Some(slot) = self.find(id) {
             return slot;
         }
-        if self.entries.len() >= MOST_AGENTS {
-            let legacy = AgentId::legacy();
-            return match self.find(&legacy) {
-                Some(slot) => slot,
-                None => self.push(legacy, "shared".to_owned(), None),
-            };
+        if self.entries.len() < MOST_AGENTS {
+            let agent = self.new_agent(id.clone(), base(), process);
+            self.entries.push(agent);
+            return (self.entries.len() - 1) as Slot;
         }
-        self.push(id.clone(), base(), process)
+        let free =
+            (0..self.entries.len()).find(|&slot| self.entries[slot].gone && !in_use(slot as Slot));
+        if let Some(slot) = free {
+            self.entries[slot] = self.new_agent(id.clone(), base(), process);
+            return slot as Slot;
+        }
+        let legacy = AgentId::legacy();
+        match self.find(&legacy) {
+            Some(slot) => slot,
+            None => {
+                let agent = self.new_agent(legacy, "shared".to_owned(), None);
+                self.entries.push(agent);
+                (self.entries.len() - 1) as Slot
+            }
+        }
     }
 
     fn find(&self, id: &AgentId) -> Option<Slot> {
@@ -135,32 +164,35 @@ impl Agents {
         Some(slot as Slot)
     }
 
-    fn push(&mut self, id: AgentId, base: String, process: Option<(u32, u64)>) -> Slot {
-        let same = self
-            .entries
-            .iter()
-            .filter(|agent| agent.base == base)
-            .count();
-        let label = match same {
-            0 => base.clone(),
-            _ => format!("{base} {}", same + 1),
-        };
-        self.entries.push(Agent {
+    /// A new agent labelled `base`, or `base 2` and up when another holds that label.
+    fn new_agent(&self, id: AgentId, base: String, process: Option<(u32, u64)>) -> Agent {
+        let taken = |label: &str| self.entries.iter().any(|agent| agent.label == label);
+        let label = (1..)
+            .map(|n| match n {
+                1 => base.clone(),
+                _ => format!("{base} {n}"),
+            })
+            .find(|label| !taken(label))
+            .unwrap_or_default();
+        Agent {
             id,
             base,
             label,
             process,
+            last_call: Instant::now(),
             gone: false,
-        });
-        (self.entries.len() - 1) as Slot
+        }
     }
 
-    /// Mark the agents whose process ended. An ended process never comes back: a
-    /// new one with the same pid has another start time.
+    /// Mark the agents whose process ended, and those with no process that have not
+    /// called for [`IDLE_AGENT`]. An ended process never comes back: a new one with
+    /// the same pid has another start time.
     pub(crate) fn refresh(&mut self) {
-        for agent in self.entries.iter_mut().filter(|agent| !agent.gone) {
-            if let Some((pid, started)) = agent.process {
-                agent.gone = !rever_control::agent::running(pid, started);
+        for agent in &mut self.entries {
+            match agent.process {
+                Some(_) if agent.gone => {}
+                Some((pid, started)) => agent.gone = !rever_control::agent::running(pid, started),
+                None => agent.gone = agent.last_call.elapsed() >= IDLE_AGENT,
             }
         }
     }
@@ -179,16 +211,16 @@ impl Agents {
             .map_or("shared", |agent| agent.label.as_str())
     }
 
-    /// The owner of an agent tab, as `browser_tabs` shows it.
-    pub(crate) fn tag(&self, control: &TabControl) -> Option<TabAgent> {
+    /// The owner of an agent tab, as `browser_tabs` shows it to `caller`.
+    pub(crate) fn tag(&self, control: &TabControl, caller: Option<Slot>) -> Option<TabAgent> {
         if control.opened_by != TabOwner::Agent {
             return None;
         }
         let agent = self.get(control.agent)?;
         Some(TabAgent {
-            id: agent.id.clone(),
             label: agent.label.clone(),
             gone: agent.gone,
+            mine: caller.is_some() && control.agent == caller,
         })
     }
 }
@@ -256,31 +288,38 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         Command::Evaluate(target, ..)
         | Command::EvaluateIn(target, ..)
         | Command::Screenshot(target, ..) => (Some(*target), false),
-        Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
-            (Some(None), true)
-        }
+        // A viewport change reloads the tab in front.
+        Command::Back(_)
+        | Command::Forward(_)
+        | Command::Reload(_)
+        | Command::Input(..)
+        | Command::SetViewport(..) => (Some(None), true),
         _ => (None, false),
     }
 }
 
-/// The slots of the agent tabs whose agent still runs: the tabs that count for a
-/// budget.
-fn live_agent_tabs<'a>(
-    tabs: &'a [Tab],
-    agents: &'a Agents,
-) -> impl Iterator<Item = Option<Slot>> + 'a {
+/// The slots of the agent tabs, those of gone agents too.
+fn agent_tabs(tabs: &[Tab]) -> impl Iterator<Item = Option<Slot>> + '_ {
     tabs.iter()
         .filter(|tab| tab.control.opened_by == TabOwner::Agent)
         .map(|tab| tab.control.agent)
-        .filter(move |agent| !agents.gone(*agent))
 }
 
-/// Why the outside agent in `caller` may not open one more tab: it has
+/// Why the outside agent in `caller` may not open one more tab: it is gone, it has
 /// [`AGENT_TAB_BUDGET`] of its own, or all agents together have
-/// [`ALL_AGENTS_TAB_CAP`]. Tabs of gone agents count for neither.
+/// [`ALL_AGENTS_TAB_CAP`]. Tabs of gone agents count for the cap until closed, and a
+/// gone agent's page opens no more windows.
 pub(crate) fn open_refusal(caller: Option<Slot>, tabs: &[Tab], agents: &Agents) -> Option<String> {
     let caller = caller?;
-    let own = live_agent_tabs(tabs, agents)
+    if agents.gone(Some(caller)) {
+        return Some(
+            "Rever sees that your agent session has ended, so it opens no tab for it. \
+             If you call revb through a runner such as make or uv, set REVB_AGENT to one \
+             name for your session."
+                .to_owned(),
+        );
+    }
+    let own = agent_tabs(tabs)
         .filter(|agent| *agent == Some(caller))
         .count();
     if own >= AGENT_TAB_BUDGET {
@@ -290,7 +329,7 @@ pub(crate) fn open_refusal(caller: Option<Slot>, tabs: &[Tab], agents: &Agents) 
              Then try again."
         ));
     }
-    let all = live_agent_tabs(tabs, agents).count();
+    let all = agent_tabs(tabs).count();
     (all >= ALL_AGENTS_TAB_CAP).then(|| {
         format!(
             "Agents together already have {all} tabs open. That is the most allowed for all \
@@ -320,14 +359,38 @@ fn other_agent<'a>(tab: &Tab, agents: &'a Agents, caller: Slot) -> Option<&'a st
 /// another agent still works in it, and two agents in one tab undo each other's work.
 /// The user's tabs stay open to every agent, as the owner decided.
 pub(crate) fn drive_refusal(tab: &Tab, agents: &Agents, caller: Slot) -> Option<String> {
-    other_agent(tab, agents, caller).map(|label| {
-        format!(
-            "Tab t{} belongs to another agent ({label}) that is still working in it. \
-             Two agents in one tab undo each other's work. Use your own tabs: open one \
-             with browser_tabs open.",
-            tab.id.0
-        )
-    })
+    other_agent(tab, agents, caller).map(|label| other_agent_tab_refusal(tab.id.0, label))
+}
+
+/// Why the outside agent in `caller` may not run `command`: it would drive or select
+/// another agent's tab. `acting`: the command comes from a call that acts on the page
+/// (a click or typing in a background tab is a script), so a script drives too.
+pub(crate) fn agent_refusal(
+    tabs: &[Tab],
+    active: usize,
+    agents: &Agents,
+    caller: Option<Slot>,
+    command: &Command,
+    acting: bool,
+) -> Option<String> {
+    let caller = caller?;
+    let index = match command {
+        Command::SelectTab(index, _) => Some(*index).filter(|index| *index < tabs.len()),
+        _ => match command_reach(command) {
+            (Some(target), acts) if acts || acting => target_position(tabs, active, target),
+            _ => None,
+        },
+    }?;
+    drive_refusal(&tabs[index], agents, caller)
+}
+
+/// Whether a dialog in a tab with `control` is for the outside agent in `slot`: one
+/// of its own tabs or the user's, not another agent's. The app's own callers (`None`)
+/// and a closed tab's dialog are for everyone.
+pub(crate) fn dialog_for(control: Option<&TabControl>, slot: Option<Slot>) -> bool {
+    slot.is_none()
+        || control
+            .is_none_or(|control| control.opened_by != TabOwner::Agent || control.agent == slot)
 }
 
 /// Why a caller may not close `tab`. Only outside callers close tabs through tools,
@@ -430,7 +493,7 @@ impl Browser {
     /// The popups of `agent`'s actions no result reported yet, each handed out once.
     /// `None` takes every agent's.
     pub(super) fn take_popups(&mut self, agent: Option<&AgentId>) -> Vec<PopupReceipt> {
-        let slot = agent.map(|agent| self.agents.caller(agent));
+        let slot = agent.map(|agent| self.agent_slot(agent));
         let mut receipts = take_popup_receipts(&mut self.tabs, slot);
         let before = self.agent_popups_closed.len();
         self.agent_popups_closed
@@ -443,18 +506,34 @@ impl Browser {
         receipts
     }
 
-    /// Why the outside agent in `caller` may not run `command`: it would drive or
-    /// select another agent's tab.
-    pub(super) fn agent_refusal(&self, caller: Option<Slot>, command: &Command) -> Option<String> {
-        let caller = caller?;
-        let index = match command {
-            Command::SelectTab(index, _) => Some(*index).filter(|index| *index < self.tabs.len()),
-            _ => match command_reach(command) {
-                (Some(target), true) => self.target_index(target),
-                _ => None,
-            },
-        }?;
-        drive_refusal(&self.tabs[index], &self.agents, caller)
+    /// The slot of the calling outside agent ([`Agents::caller`]). A slot is in use
+    /// while a tab, a recent action or an unreported closed popup still names it.
+    pub(super) fn agent_slot(&mut self, id: &AgentId) -> Slot {
+        let (tabs, closed) = (&self.tabs, &self.agent_popups_closed);
+        let in_use = |slot: Slot| {
+            closed.contains(&Some(slot))
+                || tabs.iter().any(|tab| {
+                    tab.control.agent == Some(slot) || tab.control.acted_by == Some(slot)
+                })
+        };
+        self.agents.caller(id, &in_use)
+    }
+
+    /// [`agent_refusal`] in this window.
+    pub(super) fn agent_refusal(
+        &self,
+        caller: Option<Slot>,
+        command: &Command,
+        acting: bool,
+    ) -> Option<String> {
+        agent_refusal(
+            &self.tabs,
+            self.active,
+            &self.agents,
+            caller,
+            command,
+            acting,
+        )
     }
 }
 
@@ -488,7 +567,12 @@ mod tests {
     fn two_agents() -> Agents {
         let mut agents = Agents::default();
         for (raw, name) in [("pid:11:1", "claude"), ("pid:22:2", "codex")] {
-            agents.add(&AgentId::from_wire(Some(raw)), || name.to_owned(), None);
+            agents.add(
+                &AgentId::from_wire(Some(raw)),
+                || name.to_owned(),
+                None,
+                NONE_IN_USE,
+            );
         }
         agents
     }
@@ -520,6 +604,7 @@ mod tests {
     }
 
     const NEVER_FULL: &dyn Fn(Slot) -> bool = &never_full;
+    const NONE_IN_USE: &dyn Fn(Slot) -> bool = &never_full;
     const ALWAYS_FULL: &dyn Fn(Slot) -> bool = &always_full;
 
     #[test]
@@ -539,6 +624,7 @@ mod tests {
             &AgentId::from_wire(Some("pid:33:3")),
             || "claude".into(),
             None,
+            NONE_IN_USE,
         );
         assert_eq!(agents.label(Some(second)), "claude 2");
         assert_eq!(agents.label(Some(CODEX)), "codex");
@@ -547,12 +633,42 @@ mod tests {
             &AgentId::from_wire(Some("pid:22:2")),
             || "other".into(),
             None,
+            NONE_IN_USE,
         );
         assert_eq!(again, CODEX);
         // Callers that send no id share one agent.
-        let legacy = agents.caller(&AgentId::legacy());
+        let legacy = agents.caller(&AgentId::legacy(), NONE_IN_USE);
         assert_eq!(agents.label(Some(legacy)), "shared");
-        assert_eq!(agents.caller(&AgentId::legacy()), legacy);
+        assert_eq!(agents.caller(&AgentId::legacy(), NONE_IN_USE), legacy);
+    }
+
+    #[test]
+    fn past_the_most_agents_a_gone_agents_free_slot_is_reused() {
+        let mut agents = Agents::default();
+        for n in 0..MOST_AGENTS {
+            agents.add(
+                &AgentId::from_wire(Some(&format!("env:{n}"))),
+                || "agent".into(),
+                None,
+                NONE_IN_USE,
+            );
+        }
+        agents.entries[3].gone = true;
+        agents.entries[5].gone = true;
+        // Slot 3 still has a tab: the gone agent's tab keeps its label.
+        let late = agents.add(
+            &AgentId::from_wire(Some("env:late")),
+            || "codex".into(),
+            None,
+            &|slot| slot == 3,
+        );
+        assert_eq!(late, 5);
+        assert_eq!(
+            (agents.label(Some(late)), agents.gone(Some(late))),
+            ("codex", false)
+        );
+        assert_eq!(agents.label(Some(3)), "agent 4");
+        assert_eq!(agents.entries.len(), MOST_AGENTS);
     }
 
     #[test]
@@ -563,18 +679,21 @@ mod tests {
                 &AgentId::from_wire(Some(&format!("env:{n}"))),
                 || "agent".into(),
                 None,
+                NONE_IN_USE,
             );
         }
         let late = agents.add(
             &AgentId::from_wire(Some("env:late")),
             || "agent".into(),
             None,
+            NONE_IN_USE,
         );
         assert_eq!(agents.label(Some(late)), "shared");
         let later = agents.add(
             &AgentId::from_wire(Some("env:later")),
             || "agent".into(),
             None,
+            NONE_IN_USE,
         );
         assert_eq!(later, late);
     }
@@ -586,9 +705,35 @@ mod tests {
         agents.entries[CODEX as usize].process = Some((std::process::id(), 0));
         agents.refresh();
         assert!(agents.gone(Some(CODEX)) && !agents.gone(Some(CLAUDE)));
-        let tag = agents.tag(&owned(3, CODEX).control).unwrap();
-        assert_eq!((tag.label.as_str(), tag.gone), ("codex", true));
-        assert_eq!(agents.tag(&tab(1, TabOwner::User).control), None);
+        let tag = agents.tag(&owned(3, CODEX).control, Some(CLAUDE)).unwrap();
+        assert_eq!(
+            (tag.label.as_str(), tag.gone, tag.mine),
+            ("codex", true, false)
+        );
+        let own = agents.tag(&owned(2, CLAUDE).control, Some(CLAUDE)).unwrap();
+        assert!(own.mine);
+        // The app's own agents own no agent tab.
+        assert!(!agents.tag(&owned(2, CLAUDE).control, None).unwrap().mine);
+        assert_eq!(
+            agents.tag(&tab(1, TabOwner::User).control, Some(CLAUDE)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_with_no_process_is_gone_after_half_an_hour_without_a_call() {
+        let mut agents = two_agents();
+        let ci = agents.caller(&AgentId::from_wire(Some("env:ci-7")), NONE_IN_USE);
+        let long_ago = Instant::now().checked_sub(IDLE_AGENT + Duration::from_secs(1));
+        agents.entries[usize::from(ci)].last_call = long_ago.unwrap();
+        agents.refresh();
+        assert!(agents.gone(Some(ci)));
+        // A call brings it back: an id with no process cannot have ended.
+        assert_eq!(
+            agents.caller(&AgentId::from_wire(Some("env:ci-7")), NONE_IN_USE),
+            ci
+        );
+        assert!(!agents.gone(Some(ci)));
     }
 
     #[test]
@@ -653,7 +798,8 @@ mod tests {
         let target = Some(Target::Number(3));
         let navigate = Command::Navigate(target, "https://a.test/".into(), answer);
         assert_eq!(command_reach(&navigate), (Some(target), true));
-        // A snapshot or an extract is a script of the tool: it reads.
+        // A snapshot or an extract is a script of the tool: it reads, unless the call
+        // that sent it acts (see agent_refusal).
         let (answer, _) = futures::channel::oneshot::channel();
         let read = Command::Evaluate(target, "document.title".into(), answer);
         assert_eq!(command_reach(&read), (Some(target), false));
@@ -707,17 +853,19 @@ mod tests {
     }
 
     #[test]
-    fn all_agents_together_stop_at_eighteen_and_gone_tabs_count_for_none() {
+    fn all_agents_together_stop_at_eighteen_and_gone_tabs_count_until_closed() {
         let mut agents = two_agents();
         let third = agents.add(
             &AgentId::from_wire(Some("pid:33:3")),
             || "agent".into(),
             None,
+            NONE_IN_USE,
         );
         let fourth = agents.add(
             &AgentId::from_wire(Some("pid:44:4")),
             || "agent".into(),
             None,
+            NONE_IN_USE,
         );
         let mut tabs: Vec<Tab> = Vec::new();
         for (index, slot) in [CLAUDE, CODEX, third].into_iter().enumerate() {
@@ -726,12 +874,26 @@ mod tests {
         let refusal = open_check(&tabs, &agents, Some(fourth)).expect_err("refused");
         assert!(refusal.contains("together already have 18"), "{refusal}");
         assert!(refusal.contains("agent (gone)"), "{refusal}");
-        // Codex ended: its six tabs stay open but count for nobody.
+        // Codex ended: its six tabs still count for the cap until someone closes them.
         agents.entries[CODEX as usize].gone = true;
+        assert!(open_check(&tabs, &agents, Some(fourth)).is_err());
+        tabs.retain(|tab| tab.control.agent != Some(CODEX));
         assert_eq!(open_check(&tabs, &agents, Some(fourth)), Ok(()));
-        tabs.extend((1..=6).map(|n| owned(100 + n, CODEX)));
-        agents.entries[CODEX as usize].gone = false;
-        assert!(open_check(&tabs, &agents, Some(CODEX)).is_err());
+    }
+
+    #[test]
+    fn a_gone_agent_opens_no_tab_and_its_pages_open_no_window() {
+        let mut agents = two_agents();
+        agents.entries[CODEX as usize].gone = true;
+        let refusal = open_check(&[], &agents, Some(CODEX)).expect_err("refused");
+        assert!(refusal.contains("REVB_AGENT"), "{refusal}");
+        assert_eq!(open_check(&[], &agents, Some(CLAUDE)), Ok(()));
+        // The popup rule asks the same question, so a gone agent's tab is full.
+        let full = |agent: Slot| open_refusal(Some(agent), &[], &agents).is_some();
+        let opener = TabControl::opened(Some(CODEX));
+        assert_eq!(popup_control(Some(&opener), false, &full, 7), None);
+        let opener = TabControl::opened(Some(CLAUDE));
+        assert!(popup_control(Some(&opener), false, &full, 7).is_some());
     }
 
     #[test]
@@ -787,9 +949,59 @@ mod tests {
     }
 
     #[test]
+    fn a_click_or_typing_by_script_in_another_agents_tab_is_refused_but_a_read_is_not() {
+        let agents = two_agents();
+        let tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
+        let evaluate = |number| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::Evaluate(Some(Target::Number(number)), "act()".into(), answer)
+        };
+        let refusal = |caller, command: &Command, acting| {
+            agent_refusal(&tabs, 0, &agents, Some(caller), command, acting)
+        };
+        // browser_click --tab t3 by Claude: the click is a script in Codex's tab.
+        let refused = refusal(CLAUDE, &evaluate(3), true).expect("refused");
+        assert!(
+            refused.contains("t3 belongs to another agent (codex)"),
+            "{refused}"
+        );
+        // A snapshot of the same tab reads it.
+        assert_eq!(refusal(CLAUDE, &evaluate(3), false), None);
+        // Codex drives its own tab; Claude drives its own and the user's.
+        assert_eq!(refusal(CODEX, &evaluate(3), true), None);
+        assert_eq!(refusal(CLAUDE, &evaluate(2), true), None);
+        assert_eq!(refusal(CLAUDE, &evaluate(1), true), None);
+        // The app's own callers are not held to it.
+        assert_eq!(
+            agent_refusal(&tabs, 0, &agents, None, &evaluate(3), true),
+            None
+        );
+        // A viewport change reloads the tab in front: Codex's tab when it is in front.
+        let (answer, _) = futures::channel::oneshot::channel();
+        let viewport = Command::SetViewport(true, answer);
+        assert!(agent_refusal(&tabs, 2, &agents, Some(CLAUDE), &viewport, false).is_some());
+        assert_eq!(
+            agent_refusal(&tabs, 0, &agents, Some(CLAUDE), &viewport, false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_hears_of_and_answers_dialogs_of_its_own_tabs_and_the_users_only() {
+        let theirs = TabControl::opened(Some(CODEX));
+        let mine = TabControl::opened(Some(CLAUDE));
+        let users = TabControl::default();
+        assert!(!dialog_for(Some(&theirs), Some(CLAUDE)));
+        assert!(dialog_for(Some(&mine), Some(CLAUDE)));
+        assert!(dialog_for(Some(&users), Some(CLAUDE)));
+        assert!(dialog_for(None, Some(CLAUDE)));
+        assert!(dialog_for(Some(&theirs), None));
+    }
+
+    #[test]
     fn the_shared_legacy_agent_is_one_agent_among_the_others() {
         let mut agents = two_agents();
-        let legacy = agents.caller(&AgentId::legacy());
+        let legacy = agents.caller(&AgentId::legacy(), NONE_IN_USE);
         let tabs = [tab(1, TabOwner::User), owned(2, legacy), owned(3, CLAUDE)];
         assert_eq!(close_check(&tabs, &agents, 2, Some(legacy)), Ok(1));
         assert!(close_check(&tabs, &agents, 3, Some(legacy)).is_err());
