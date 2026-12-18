@@ -77,13 +77,14 @@ pub(crate) fn popup_control(
     });
     // The user holds the opener (or stopped it): the window is the user's doing (a
     // sign-in window), so the agent may not drive it, hears nothing of it, and it is
-    // never closed over the budget.
-    let held = opener
-        .and_then(|opener| opener.state.as_ref())
-        .filter(|state| state.user_has_it());
-    if let Some(state) = held.filter(|_| owned || driven) {
+    // never closed over the budget. It belongs to whoever the opener belongs to.
+    let held = opener.and_then(|opener| {
+        let state = opener.state.as_ref().filter(|state| state.user_has_it())?;
+        Some((opener.opened_by, state))
+    });
+    if let Some((opened_by, state)) = held {
         return Some(TabControl {
-            opened_by: TabOwner::Agent,
+            opened_by,
             state: Some(match state {
                 ControlState::Stopped => ControlState::Stopped,
                 _ => ControlState::UserTookOver,
@@ -519,6 +520,19 @@ mod tests {
         };
         let popup = popup_control(Some(&driven), false, 0, 7).unwrap();
         assert_eq!(popup.state, Some(ControlState::UserTookOver));
+        // The user's own tab, handed off long after the agent last acted in it: the
+        // popup is the user's and still held.
+        let handed = TabControl {
+            outside_acted: ago(600),
+            state: Some(ControlState::HandedOff {
+                reason: "Sign in".into(),
+            }),
+            ..TabControl::default()
+        };
+        let popup = popup_control(Some(&handed), false, AGENT_TAB_BUDGET, 7).unwrap();
+        assert_eq!(popup.state, Some(ControlState::UserTookOver));
+        assert_eq!(popup.opened_by, TabOwner::User);
+        assert_eq!(popup.popup_at, 0);
     }
 
     #[test]
