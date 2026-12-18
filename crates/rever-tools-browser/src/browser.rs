@@ -37,8 +37,8 @@ use crate::human_input::{HumanInput, Mouse, Point, named_keys};
 use crate::markdown;
 use crate::ui_crawl::was_blocked;
 use crate::{
-    Args, Tab, js_number, js_round, js_space, js_str, lock, no_tab, now_ms, pretty, schema,
-    tab_ref_schema, tab_target, utf16_len, utf16_prefix,
+    Args, Tab, js_number, js_round, js_space, lock, no_tab, now_ms, pretty, schema, tab_ref_schema,
+    tab_target, utf16_len, utf16_prefix,
 };
 
 /// `secretKind` of rever-snapshot's page script, for page code that runs outside
@@ -118,6 +118,32 @@ pub(crate) async fn snapshot_after(ctx: &ToolContext, action_result: &str) -> St
     snapshot_after_in(ctx, None, action_result).await
 }
 
+/// A URL as the caller may see it: whole inside the app, with credential values
+/// masked for a caller outside it.
+pub(crate) fn url_for_caller(url: &str) -> std::borrow::Cow<'_, str> {
+    if is_external() {
+        rever_core::secret_scan::mask_url_secrets(url)
+    } else {
+        std::borrow::Cow::Borrowed(url)
+    }
+}
+
+/// The triggered request lines (`#id METHOD STATUS URL`) with each URL as the
+/// caller may see it.
+fn triggered_for_caller(block: String) -> String {
+    if !is_external() {
+        return block;
+    }
+    block
+        .split('\n')
+        .map(|line| match line.rsplit_once(' ') {
+            Some((head, url)) if line.starts_with('#') => format!("{head} {}", url_for_caller(url)),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// [`snapshot_after`] for the tab named, or for the active tab without one.
 pub(crate) async fn snapshot_after_in(
     ctx: &ToolContext,
@@ -165,10 +191,11 @@ async fn snapshot_after_reporting(
         };
         let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap).unwrap_or(snap.tree);
         let text = format!(
-            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{triggered}",
-            snap.url,
+            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{}",
+            url_for_caller(&snap.url),
             snap.title,
-            filter_note(&snap.stats)
+            filter_note(&snap.stats),
+            triggered_for_caller(triggered)
         );
         Ok((text, called))
     }
@@ -449,7 +476,7 @@ tool!(
         let tree = marked_tree(ctx, index, &snap).unwrap_or(snap.tree);
         let mut text = format!(
             "url: {}\ntitle: {}\n\n{tree}{}",
-            snap.url,
+            url_for_caller(&snap.url),
             snap.title,
             filter_note(&snap.stats)
         );
@@ -775,7 +802,7 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
             format!(
                 "{i}{mark} t{} {owner} {} {title}",
                 t.number,
-                one_line(&t.url)
+                one_line(&url_for_caller(&t.url))
             )
         })
         .collect();
@@ -898,7 +925,7 @@ tool!(
             ctx.browser.select_tab(index).await
         })
         .await?;
-        let url = one_line(&tabs[index].url);
+        let url = one_line(&url_for_caller(&tabs[index].url));
         Ok(snapshot_after(ctx, &format!("selected tab {index}: {url}")).await)
     }
 );
@@ -1357,47 +1384,16 @@ tool!(
     }
 );
 
-/// What an outside caller is told when its `dom_extract` selector tests `value`.
-const VALUE_SELECTOR: &str = "dom_extract may not test the value attribute in its selector. \
-    Read the page with browser_snapshot instead.";
-
-/// Whether a CSS selector tests the `value` attribute (`[value^="h"]`, `[ VALUE ]`,
-/// `[*|value]`), or names an attribute with an escape or a comment that could hide it.
-/// The match count would then tell an outside caller, letter by letter, what a
-/// password field holds.
-// shortcut: a copy of the check PR #275 puts in rever_snapshot::selector; once that
-// is merged, call the shared check from there and delete this one.
-fn tests_value_attribute(selector: &str) -> bool {
-    let selector = selector.to_ascii_lowercase();
-    if selector.contains("@value") || selector.contains("/*") {
-        return true;
-    }
-    selector.split('[').skip(1).any(|segment| {
-        let inside = segment.split(']').next().unwrap_or_default();
-        // `*|value` names the attribute in any namespace.
-        let inside = inside.trim_start().trim_start_matches("*|");
-        let name: String = inside
-            .chars()
-            .take_while(|c| !matches!(c, '=' | '~' | '^' | '$' | '*' | '!'))
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        // `|=` is an operator, `ns|value` a namespace: the name is after the bar.
-        let name = name.trim_end_matches('|');
-        let name = name.rsplit('|').next().unwrap_or_default();
-        inside.contains('\\') || name == "value"
-    })
-}
-
 tool!(
     DomExtract,
     ToolDef::new(
         "dom_extract",
-        "Extract structured data from the rendered DOM by CSS selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
+        "Extract structured data from the rendered DOM by selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
         schema(
             json!({
                 "selector": req(
                     "string",
-                    "CSS selector, e.g. \"a.result__title\" or \"ul.list > li\""
+                    "Selector in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref), e.g. \"a.result__title\" or \"ul.list > li\". Every match counts, hidden ones too"
                 ),
                 "fields": {
                     "description": "Built-in fields to pull per node. Default ['text'].",
@@ -1421,9 +1417,10 @@ tool!(
     ),
     |ctx, args| {
         let selector = args.str("selector");
-        if is_external() && tests_value_attribute(selector) {
-            return Err(VALUE_SELECTOR.to_owned());
-        }
+        // The one selector check of every tool (grammar, limits and the attribute
+        // guard for outside callers), without the one-match rule: many matches are
+        // the point of a list.
+        let select = rever_snapshot::snapshot::select_all_expression(selector)?;
         let fields = args
             .opt_strings("fields")
             .filter(|fields| !fields.is_empty());
@@ -1437,7 +1434,8 @@ tool!(
         let mask = is_external();
         let expr = format!(
             "(() => {{
-  const selector = {};
+  const found = {select};
+  if (found.error) return {{ error: found.error }};
   const fields = {};
   const attrs = {};
   const limit = {};
@@ -1458,7 +1456,7 @@ tool!(
     }}
     return copy.innerHTML || '';
   }};
-  const nodes = Array.from(document.querySelectorAll(selector));
+  const nodes = found.els;
   const matched = nodes.length;
   const items = nodes.slice(0, limit).map((el, index) => {{
     const out = {{ index }};
@@ -1476,20 +1474,41 @@ tool!(
   }});
   return {{ matched, count: items.length, truncated: matched > items.length, items }};
 }})()",
-            js_str(selector),
             json!(fields),
             json!(attrs),
             js_number(cap)
         );
-        let result = eval_in_page(ctx.browser.as_ref(), &expr).await?;
+        let mut result =
+            rever_snapshot::within_selector_time(eval_in_page(ctx.browser.as_ref(), &expr)).await?;
+        if let Some(error) = result.get("error").and_then(Value::as_str) {
+            return Err(error.to_owned());
+        }
         if !result.is_object() {
             return Err("the page returned no result for the extraction".to_owned());
         }
-        visualize(
-            &ctx.browser,
-            "extractHighlight",
-            &[json!(selector), result["matched"].clone()],
-        );
+        // The highlight runs the selector as css: the other forms get none.
+        let css_only = !["text=", "role=", "xpath=", "@"]
+            .iter()
+            .any(|form| selector.trim_start().starts_with(form))
+            && !selector
+                .trim()
+                .strip_prefix('r')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if css_only {
+            let css = selector
+                .trim_start()
+                .strip_prefix("css=")
+                .unwrap_or(selector);
+            visualize(
+                &ctx.browser,
+                "extractHighlight",
+                &[json!(css), result["matched"].clone()],
+            );
+        }
+        // Links and sources as the caller may see them.
+        if is_external() {
+            rever_core::secret_scan::mask_urls_in(&mut result);
+        }
         Ok(pretty(&result))
     }
 );
@@ -1641,6 +1660,43 @@ mod tests {
         );
         assert!(text.contains("button \"Save\" [ref=r1]"), "{text}");
         assert!(browser.calls()[0].starts_with("script:(\"capture\""));
+    }
+
+    /// The page address and tab rows keep their secrets for the app and lose them
+    /// for an outside caller.
+    #[tokio::test(start_paused = true)]
+    async fn page_and_tab_addresses_mask_secrets_for_an_outside_caller_only() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        let mut page = crate::test_support::one_button();
+        page["meta"]["url"] = json!("https://a.test/cb?code=c1&state=s");
+        *browser.capture.lock().unwrap() = Some(page);
+        let mut secret_tab = tab(1, TabOwner::User);
+        secret_tab.url = "https://a.test/p?token=t1".to_owned();
+        secret_tab.active = true;
+        *browser.tabs.lock().unwrap() = vec![secret_tab];
+
+        let outside = as_external(call(&BrowserSnapshot, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(
+            outside.starts_with("url: https://a.test/cb?code=****&state=s\n"),
+            "{outside}"
+        );
+        let app = call(&BrowserSnapshot, &ctx, json!({})).await.unwrap();
+        assert!(
+            app.starts_with("url: https://a.test/cb?code=c1&state=s\n"),
+            "{app}"
+        );
+
+        let list = json!({ "action": "list" });
+        let outside = as_external(call(&BrowserTabs, &ctx, list.clone()))
+            .await
+            .unwrap();
+        assert!(outside.contains("https://a.test/p?token=****"), "{outside}");
+        assert!(!outside.contains("token=t1"), "{outside}");
+        let app = call(&BrowserTabs, &ctx, list).await.unwrap();
+        assert!(app.contains("https://a.test/p?token=t1"), "{app}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3379,40 +3435,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_selector_that_tests_the_value_attribute_is_spotted() {
-        for selector in [
-            "input[type=password][value^=\"h\"]",
-            "input[ VALUE ]",
-            "input[*|value]",
-            "input[value|=a]",
-            "input[v\\61lue=x]",
-            "input[/**/value^=\"h\"]",
-            ":is(form [value$=\"1\"])",
-            "//input[@value='h']",
-        ] {
-            assert!(tests_value_attribute(selector), "{selector}");
-        }
-        for selector in [
-            "input[type=password]",
-            "a[data-value=x]",
-            "ul.list > li",
-            "#value",
-        ] {
-            assert!(!tests_value_attribute(selector), "{selector}");
-        }
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn an_outside_caller_may_not_test_a_value_in_a_dom_extract_selector() {
+    async fn dom_extract_reaches_the_shared_selector_check() {
         use rever_tools_api::caller::as_external;
         let page = json!({ "matched": 0, "items": [] });
         let (browser, ctx) = context(FakeBrowser::answering([Ok(page)]));
         let args = json!({ "selector": "input[type=password][value^=\"h\"]" });
-        assert_eq!(
-            as_external(call(&DomExtract, &ctx, args.clone())).await,
-            Err(VALUE_SELECTOR.to_owned())
-        );
+        let refused = as_external(call(&DomExtract, &ctx, args.clone()))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("value or content attribute"), "{refused}");
         assert!(browser.calls().is_empty());
         // The app's own agents keep their selectors.
         assert!(call(&DomExtract, &ctx, args).await.is_ok());
@@ -3735,8 +3767,13 @@ mod tests {
             Ok("{\n  \"matched\": 1,\n  \"count\": 1,\n  \"truncated\": false,\n  \"items\": [\n    {\n      \"index\": 0,\n      \"text\": \"Hi\"\n    }\n  ]\n}".to_owned())
         );
         let expr = &browser.calls()[0];
-        assert!(expr.starts_with(
-            "evaluate:(() => {\n  const selector = \"a[title=\\\"x\\\"]\";\n  const fields = [\"text\",\"href\"];\n  const attrs = [\"data-id\"];\n  const limit = 3;\n  const CAP = 500;\n  const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;\n"
+        assert!(
+            expr.starts_with("evaluate:(() => {\n  const found = "),
+            "{expr}"
+        );
+        assert!(expr.contains("(\"selectAll\","), "{expr}");
+        assert!(expr.contains(
+            "  if (found.error) return { error: found.error };\n  const fields = [\"text\",\"href\"];\n  const attrs = [\"data-id\"];\n  const limit = 3;\n  const CAP = 500;\n"
         ), "{expr}");
         assert!(expr.ends_with(
             "  return { matched, count: items.length, truncated: matched > items.length, items };\n})()"
@@ -3800,8 +3837,54 @@ mod tests {
             Err("the page returned no result for the extraction".to_owned())
         );
         assert_eq!(
-            call(&DomExtract, &ctx, json!({ "selector": "[" })).await,
+            call(&DomExtract, &ctx, json!({ "selector": "li" })).await,
             Err("SyntaxError: bad selector".to_owned())
+        );
+    }
+
+    /// The page's own refusal (a selector it cannot run) comes back as the error.
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_returns_the_page_refusal() {
+        let (_, ctx) = context(FakeBrowser::answering([Ok(
+            json!({ "error": "the selector does not parse" }),
+        )]));
+        assert_eq!(
+            call(&DomExtract, &ctx, json!({ "selector": "li" })).await,
+            Err("the selector does not parse".to_owned())
+        );
+    }
+
+    /// Links and sources keep their secrets for the app and lose them for an outside caller.
+    #[tokio::test(start_paused = true)]
+    async fn dom_extract_masks_url_secrets_for_an_outside_caller_only() {
+        use rever_tools_api::caller::as_external;
+        let reply = || {
+            Ok(
+                json!({ "matched": 1, "count": 1, "truncated": false, "items": [{
+                "index": 0,
+                "href": "https://a.test/p?token=t1&q=x",
+                "attrs": { "data-url": "https://a.test/cb#access_token=t2" },
+            }] }),
+            )
+        };
+        let args = json!({ "selector": "a", "fields": ["href"], "attrs": ["data-url"] });
+        let (_, ctx) = context(FakeBrowser::answering([reply(), reply()]));
+        let outside = as_external(call(&DomExtract, &ctx, args.clone()))
+            .await
+            .unwrap();
+        assert!(
+            outside.contains("https://a.test/p?token=****&q=x"),
+            "{outside}"
+        );
+        assert!(outside.contains("#access_token=****"), "{outside}");
+        assert!(
+            !outside.contains("t1") && !outside.contains("t2"),
+            "{outside}"
+        );
+        let app = call(&DomExtract, &ctx, args).await.unwrap();
+        assert!(
+            app.contains("token=t1") && app.contains("access_token=t2"),
+            "{app}"
         );
     }
 }

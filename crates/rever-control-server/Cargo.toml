@@ -6,6 +6,7 @@ publish = false
 description = "The control server: serves the tool registry over a Unix socket and publishes it"
 
 [dependencies]
+rever-core = { path = "../rever-core" }
 rever-tools-api = { path = "../rever-tools-api" }
 # Validation, paging and the tool profile — the transport-free half.
 rever-control = { path = "../rever-control" }

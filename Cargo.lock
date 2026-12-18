@@ -6887,6 +6887,7 @@ version = "0.3.2"
 dependencies = [
  "getrandom 0.3.4",
  "rever-control",
+ "rever-core",
  "rever-scope",
  "rever-tool-profile",
  "rever-tools-api",

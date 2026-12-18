@@ -34,7 +34,33 @@ pub(crate) async fn markdown_section(browser: &dyn Browser) -> String {
         Ok(Value::String(html)) => html,
         _ => return String::new(),
     };
-    format!("\n\n--- page markdown ---\n{}\n", html_to_markdown(&html))
+    let markdown = html_to_markdown(&html);
+    let markdown = if rever_tools_api::caller::is_external() {
+        mask_link_targets(&markdown)
+    } else {
+        markdown
+    };
+    format!("\n\n--- page markdown ---\n{markdown}\n")
+}
+
+/// The markdown with the target of each link and image (`](target)`) masked of
+/// credential values, for a caller outside the app.
+fn mask_link_targets(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(at) = rest.find("](") {
+        let (head, tail) = rest.split_at(at + 2);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == ')' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        // The converter writes `&` as `&amp;`, which would hide the next name.
+        let target = tail[..end].replace("&amp;", "&");
+        out.push_str(&rever_core::secret_scan::mask_url_secrets(&target));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn truncate(markdown: &str) -> String {
@@ -190,5 +216,24 @@ mod tests {
         let html = format!("<p>{}</p>", "긴글".repeat(20_000));
         let markdown = html_to_markdown(&html);
         assert!(markdown.contains("[markdown truncated"), "{markdown}");
+    }
+
+    /// Link targets keep their secrets for the app and lose them for an outside caller.
+    #[tokio::test]
+    async fn link_targets_mask_secrets_for_an_outside_caller_only() {
+        use crate::test_support::FakeBrowser;
+        use rever_tools_api::caller::as_external;
+        let html = "<p><a href='https://a.test/p?q=x&token=t1'>go</a></p>";
+        let browser = FakeBrowser::answering([
+            Ok(Value::String(html.into())),
+            Ok(Value::String(html.into())),
+        ]);
+        let outside = as_external(markdown_section(&browser)).await;
+        assert!(
+            outside.contains("[go](https://a.test/p?q=x&token=****)"),
+            "{outside}"
+        );
+        let app = markdown_section(&browser).await;
+        assert!(app.contains("token=t1"), "{app}");
     }
 }

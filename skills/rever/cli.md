@@ -92,6 +92,13 @@ click the old page is still loaded, so `--loadState` alone holds at once. The
 wait lasts 8 seconds by default and `--timeoutMs` goes up to 30000. A timeout is
 not an error: check `ready`, and `unmet` names what did not hold.
 
+`--selector` takes the forms below and waits until exactly one element matches.
+Several matches are not yet unique: the timeout names the candidates. A wait
+stays on the tab it started in, even when another tab is selected. Pass `--tab t3`
+to wait in another tab. If that tab closes the wait ends with "the tab is closed".
+A click that opens a new tab says so in a `[popup]` note. Wait in that tab by
+its id.
+
 ### Selectors
 
 Every `*_selector` tool takes one of these forms:
@@ -105,6 +112,10 @@ Every `*_selector` tool takes one of these forms:
 
 The browser does not support `:has()` yet. Use xpath with a predicate such as
 `xpath=//li[a]` instead, or `role=` or `text=`.
+
+`dom_extract` and `browser_wait_for --selector` take the same forms and follow
+the same rules. `dom_extract` returns every match, hidden ones too, so many
+matches are fine there.
 
 A selector must match exactly one visible element. If it matches none or
 several, the error lists up to 5 candidates with their refs. Pick one of those
@@ -121,9 +132,9 @@ field covers it. A dialog does, and so do a sticky header and a banner. A
 placeholder or a label inside the field does not. Selectors do not look inside
 frames: use a ref from a snapshot there.
 
-Outside Rever a css selector may test the `value` attribute only for an exact
-value such as `[value="pro"]`, and only once in a selector. Xpath may not test
-it. On a page with a password, one-time code or card field, a selector may not
+Outside Rever a css selector may test the `value` or `content` attribute only
+for an exact value such as `[value="pro"]`, and only once in a selector. Xpath
+may not test them. On a page with a password, one-time code or card field, a selector may not
 test an attribute that field or an element around it carries, such as
 `data-value`. Names and test hooks such as `id` or `data-test` stay open. So do
 widget state such as `data-state` and ARIA state such as `aria-expanded`. When
@@ -188,7 +199,9 @@ polling: `t=$(date +%s000)`, click, then
 `revb call wait_for_request --path /api/orders --method POST --since $t`. It
 returns the `list_requests` row of the first match. Its `status` is missing
 while the response is still on its way. For the next call pass a `--since`
-greater than the `startedAt` you got. A timeout is not an error: check
+greater than the `startedAt` you got. Without `--tab` it matches requests of
+the tab selected when the wait starts and of your own tabs. It does not match
+the user's other tabs. `--tab t3` matches one tab only. A timeout is not an error: check
 `matched`, and `arrived` says how many requests came in meanwhile. The same
 8 second default and 30000 ms cap apply.
 
@@ -200,6 +213,10 @@ come masked and the other three are refused). Do not print them in your answer,
 write them to files or put them in commands. Prefer `export_client` and
 `scan_secrets`, which mask them (keep `export_client` at its default), and
 describe auth by header name. Never read or copy `control-endpoint.json`.
+
+Outside Rever, addresses in snapshots, markdown, `dom_extract` results and tab
+rows show `****` in place of a token. A link whose address shows `****` cannot
+be opened by its URL. Click the link instead.
 
 ## Commands
 

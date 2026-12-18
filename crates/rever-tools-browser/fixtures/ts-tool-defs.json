@@ -658,14 +658,14 @@
   },
   {
     "name": "dom_extract",
-    "description": "Extract structured data from the rendered DOM by CSS selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
+    "description": "Extract structured data from the rendered DOM by selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
           "type": "string",
-          "description": "CSS selector, e.g. \"a.result__title\" or \"ul.list > li\""
+          "description": "Selector in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref), e.g. \"a.result__title\" or \"ul.list > li\". Every match counts, hidden ones too"
         },
         "fields": {
           "description": "Built-in fields to pull per node. Default ['text'].",

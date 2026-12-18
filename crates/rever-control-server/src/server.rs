@@ -203,7 +203,8 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
             let url = if popup.url.is_empty() {
                 "a page that is still loading".to_owned()
             } else {
-                one_line(&popup.url)
+                // Credential values in the address stay in the app.
+                one_line(&rever_core::secret_scan::mask_url_secrets(&popup.url))
             };
             format!("[popup] tab t{} opened {url}", popup.number)
         })
