@@ -265,11 +265,11 @@ pub fn is_secret_param(name: &str) -> bool {
         || (lower.contains("token") && !is_page_cursor(&lower))
 }
 
-/// A page cursor such as `pageToken`, `nextPageToken` or `continuation_token`:
-/// nothing is left once separators, cursor words and `token` are taken out.
+/// A page cursor such as `pageToken`, `nextPageToken`, `continuation_token`
+/// or the OData `$skiptoken` and `$deltatoken`: nothing is left once separators, cursor words and `token` are taken out.
 /// `page_access_token` keeps `access`, so it is a real token.
 fn is_page_cursor(lower: &str) -> bool {
-    const WORDS: [&str; 8] = [
+    const WORDS: [&str; 10] = [
         "continuation",
         "paging",
         "cursor",
@@ -278,10 +278,12 @@ fn is_page_cursor(lower: &str) -> bool {
         "next",
         "prev",
         "sync",
+        "skip",
+        "delta",
     ];
     let mut rest: String = lower
         .chars()
-        .filter(|c| !matches!(c, '_' | '-' | '.'))
+        .filter(|c| !matches!(c, '_' | '-' | '.' | '$'))
         .collect();
     let mut paging = false;
     for word in WORDS {
@@ -295,7 +297,8 @@ fn is_page_cursor(lower: &str) -> bool {
 /// [`is_secret_param`], plus the names that are secret only next to others in
 /// the same query (`names`, lowercased): `code`, `auth_code` and `authcode`
 /// beside `state` are an OAuth redirect, and `sig` or `signature` beside the
-/// companions of a pre-signed URL (S3 v2, CloudFront, Azure SAS) grant access
+/// companions of a pre-signed URL (S3 v2 and the stores shaped like it,
+/// CloudFront, Google Cloud CDN, Azure SAS) grant access
 /// to an object. A country `code` or a signature under study stays visible.
 pub fn is_secret_param_among(name: &str, names: &[String]) -> bool {
     if is_secret_param(name) {
@@ -305,9 +308,12 @@ pub fn is_secret_param_among(name: &str, names: &[String]) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "code" | "auth_code" | "authcode" => has("state"),
         "sig" | "signature" => {
-            (has("awsaccesskeyid") && has("expires"))
-                || (has("key-pair-id") && (has("expires") || has("policy")))
-                || (has("sv") && (has("se") || has("sp")))
+            let expires = has("expires");
+            // S3 v2, GCS v2, Alibaba OSS and Google Cloud CDN.
+            (expires && ["awsaccesskeyid", "googleaccessid", "ossaccesskeyid", "keyname"].iter().any(|key| has(key)))
+                || (has("key-pair-id") && (expires || has("policy")))
+                // Azure SAS, with its own times or a stored access policy (`si`).
+                || (has("sv") && (has("se") || has("sp") || (has("si") && has("sr"))))
         }
         _ => false,
     }
@@ -329,71 +335,184 @@ pub fn url_param_names(url: &str) -> Vec<String> {
     names
 }
 
-/// `a=1&token=****` with the value of every credential parameter masked. Names,
-/// order and the other values stay as they are.
-fn mask_params(params: &str) -> String {
-    let names = param_names(params);
-    params
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, value)) if !value.is_empty() => {
-                let decoded = url::form_urlencoded::parse(name.as_bytes())
-                    .next()
-                    .map(|(name, _)| name.into_owned())
-                    .unwrap_or_default();
-                if is_secret_param_among(&decoded, &names) {
-                    // No head or tail kept: a URL is copied around more than a header.
-                    format!("{name}=****")
-                } else {
-                    pair.to_owned()
+/// A JSON Web Token: three base64url parts, the first a JSON header with `alg`.
+fn is_jwt(text: &str) -> bool {
+    use base64::Engine as _;
+    let parts: Vec<&str> = text.split('.').collect();
+    let base64url = |part: &&str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let [header, payload, _] = parts[..] else {
+        return false;
+    };
+    !header.is_empty()
+        && !payload.is_empty()
+        && parts.iter().all(base64url)
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(header)
+            .ok()
+            .and_then(|json| serde_json::from_slice::<Value>(&json).ok())
+            .is_some_and(|header| header.get("alg").is_some())
+}
+
+/// Path segments after which a long segment is a one-time token, as in
+/// `/reset/<token>` or `/invite/<token>`.
+const TOKEN_PATH_WORDS: [&str; 6] = ["token", "reset", "verify", "magic", "invite", "unsubscribe"];
+
+/// One byte of URL text, or one `%XX` escape when `escaped` is set (inside a
+/// parameter value), with its byte range and the byte it stands for.
+#[derive(Clone, Copy)]
+struct Unit {
+    start: usize,
+    end: usize,
+    byte: u8,
+}
+
+fn units(text: &str, escaped: bool) -> Vec<Unit> {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if escaped
+            && bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(Unit {
+                start: i,
+                end: i + 3,
+                byte: (high * 16 + low) as u8,
+            });
+            i += 3;
+            continue;
+        }
+        out.push(Unit {
+            start: i,
+            end: i + 1,
+            byte: bytes[i],
+        });
+        i += 1;
+    }
+    out
+}
+
+/// The text the units stand for, percent-decoded once more with `+` as a space.
+fn decoded(units_of: &[Unit]) -> String {
+    let raw: Vec<u8> = units_of.iter().map(|unit| unit.byte).collect();
+    let once = String::from_utf8_lossy(&raw);
+    let bytes: Vec<u8> = units(&once, true)
+        .iter()
+        .map(|unit| if unit.byte == b'+' { b' ' } else { unit.byte })
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Byte range of a run of units, empty when the run is.
+fn span(run: &[Unit]) -> Option<(usize, usize)> {
+    Some((run.first()?.start, run.last()?.end))
+}
+
+/// `text` with every credential part masked: user information, token path
+/// segments, credential parameters and JWT values in the query and fragment.
+/// `inner` is set for a URL that is itself a parameter value: its delimiters
+/// may be percent-encoded, and a URL inside it is not looked into again.
+/// `None` when nothing is masked.
+fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
+    let all = units(text, inner);
+    let is = |byte: u8| move |unit: &Unit| unit.byte == byte;
+    let fragment = all.iter().position(is(b'#')).unwrap_or(all.len());
+    let query = all[..fragment]
+        .iter()
+        .position(is(b'?'))
+        .unwrap_or(fragment);
+    let head = &all[..query];
+    let mut masks: Vec<(usize, usize, String)> = Vec::new();
+
+    // `scheme://user:pass@host`, then the path.
+    let scheme_end = head
+        .windows(3)
+        .position(|w| w[0].byte == b':' && w[1].byte == b'/' && w[2].byte == b'/')
+        .map(|at| at + 3);
+    let path_start = match scheme_end {
+        Some(authority) => {
+            let end = head[authority..]
+                .iter()
+                .position(is(b'/'))
+                .map_or(head.len(), |at| authority + at);
+            if let Some(at) = head[authority..end].iter().rposition(is(b'@')) {
+                let user = span(&head[authority..authority + at]);
+                masks.extend(user.map(|(start, end)| (start, end, "****".to_owned())));
+            }
+            end
+        }
+        None => 0,
+    };
+    let mut previous = String::new();
+    for segment in head[path_start..].split(is(b'/')) {
+        let text_of = decoded(segment);
+        let after_word = TOKEN_PATH_WORDS.contains(&previous.to_ascii_lowercase().as_str());
+        if is_jwt(&text_of) || (after_word && text_of.chars().count() >= 20) {
+            masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
+        }
+        previous = text_of;
+    }
+
+    // `name=value` pairs of the query and the fragment.
+    let sections = [
+        &all[(query + 1).min(fragment)..fragment],
+        &all[(fragment + 1).min(all.len())..],
+    ];
+    for section in sections {
+        let pairs: Vec<&[Unit]> = section.split(is(b'&')).collect();
+        let split = |pair: &&[Unit]| pair.iter().position(is(b'='));
+        let names: Vec<String> = pairs
+            .iter()
+            .map(|pair| decoded(&pair[..split(pair).unwrap_or(pair.len())]).to_ascii_lowercase())
+            .collect();
+        for (pair, name) in pairs.iter().zip(&names) {
+            let Some(eq) = split(pair) else { continue };
+            let Some((start, end)) = span(&pair[eq + 1..]) else {
+                continue;
+            };
+            let value = decoded(&pair[eq + 1..]);
+            if is_secret_param_among(name, &names) || is_jwt(&value) {
+                // No head or tail kept: a URL is copied around more than a header.
+                masks.push((start, end, "****".to_owned()));
+            } else if !inner && (looks_like_url(&value) || value.starts_with('/')) {
+                // A URL as a value (`redirect_uri`, `next`), one level deep and left
+                // encoded as it came apart from what is masked.
+                if let Some(masked) = mask_url_parts(&text[start..end], true) {
+                    masks.push((start, end, masked));
                 }
             }
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// `scheme://user:pass@host` with the user information masked.
-fn mask_userinfo(base: &str) -> Cow<'_, str> {
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return Cow::Borrowed(base);
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    match authority.rsplit_once('@') {
-        Some((_, host)) => {
-            let path = &rest[authority.len()..];
-            Cow::Owned(format!("{scheme}://****@{host}{path}"))
         }
-        None => Cow::Borrowed(base),
     }
+
+    if masks.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end, with) in masks {
+        out.push_str(&text[at..start]);
+        out.push_str(&with);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
-/// The URL with credential values masked: user information, and credential
-/// parameters in its query and fragment, as in `?access_token=…` or
-/// `#id_token=…`. A relative URL works too.
+/// The URL with credential values masked: user information, credential
+/// parameters and JWT values in its query and fragment (`?access_token=…`,
+/// `#id_token=…`), the same inside a URL that is a parameter value, and token
+/// path segments (a JWT, or 20 or more characters after `/reset/` and the
+/// like). A relative URL works too.
 pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
-    let (before, fragment) = match url.split_once('#') {
-        Some((before, fragment)) => (before, Some(fragment)),
-        None => (url, None),
-    };
-    let (base, query) = match before.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (before, None),
-    };
-    let mut masked = mask_userinfo(base).into_owned();
-    if let Some(query) = query {
-        masked.push('?');
-        masked.push_str(&mask_params(query));
-    }
-    if let Some(fragment) = fragment {
-        masked.push('#');
-        masked.push_str(&mask_params(fragment));
-    }
-    if masked == url {
-        Cow::Borrowed(url)
-    } else {
-        Cow::Owned(masked)
+    match mask_url_parts(url, false) {
+        Some(masked) => Cow::Owned(masked),
+        None => Cow::Borrowed(url),
     }
 }
 
@@ -432,13 +551,15 @@ fn mask_urls_at(value: &mut Value, names: &[String]) {
                 match child {
                     Value::String(text) => {
                         let pair_name = pair.as_deref().filter(|_| key == "value");
-                        let secret =
-                            pair_name.is_some_and(|name| is_secret_param_among(name, names));
+                        let secret = pair_name
+                            .is_some_and(|name| is_secret_param_among(name, names) || is_jwt(text));
                         if secret && !text.is_empty() {
                             "****".clone_into(text);
                         } else if is_url_header(key)
                             || pair_name.is_some_and(is_url_header)
                             || looks_like_url(text)
+                            // A relative URL as a pair value, as in HAR `next=/cb?token=…`.
+                            || (pair_name.is_some() && text.starts_with('/'))
                         {
                             *text = mask_url_secrets(text).into_owned();
                         }
@@ -781,21 +902,31 @@ mod tests {
     #[test]
     fn signatures_are_hidden_only_in_pre_signed_urls() {
         for companions in [
-            ["AWSAccessKeyId", "Expires"],
-            ["Key-Pair-Id", "Expires"],
-            ["Key-Pair-Id", "Policy"],
-            ["sv", "se"],
-            ["sv", "sp"],
+            &["AWSAccessKeyId", "Expires"][..],
+            &["GoogleAccessId", "Expires"],
+            &["OSSAccessKeyId", "Expires"],
+            &["KeyName", "Expires"],
+            &["Key-Pair-Id", "Expires"],
+            &["Key-Pair-Id", "Policy"],
+            &["sv", "se"],
+            &["sv", "sp"],
+            &["sv", "si", "sr"],
         ] {
             for name in ["sig", "Signature"] {
                 assert!(
-                    is_secret_param_among(name, &names(&companions)),
+                    is_secret_param_among(name, &names(companions)),
                     "{name} {companions:?}"
                 );
             }
         }
         // One companion alone, or a request-signing query, keeps them visible.
-        for companions in [&["Expires"][..], &["sv"], &["timestamp", "nonce"]] {
+        for companions in [
+            &["Expires"][..],
+            &["sv"],
+            &["sv", "si"],
+            &["KeyName"],
+            &["timestamp", "nonce"],
+        ] {
             assert!(
                 !is_secret_param_among("sig", &names(companions)),
                 "{companions:?}"
@@ -1099,5 +1230,132 @@ mod tests {
             ..entry
         };
         assert_eq!(scan_request(&base64).len(), 3);
+    }
+
+    const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.c2ln";
+
+    #[test]
+    fn odata_cursors_stay_visible() {
+        for name in ["$skiptoken", "$deltatoken", "skipToken", "delta_token"] {
+            assert!(!is_secret_param(name), "{name}");
+        }
+        for name in ["skip_access_token", "delta_auth_token"] {
+            assert!(is_secret_param(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn jwt_values_are_masked_under_any_name() {
+        assert!(is_jwt(JWT));
+        // `alg: none` has an empty signature and is still a token.
+        assert!(is_jwt("eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0."));
+        assert_eq!(
+            mask_url_secrets(&format!("https://a.test/x?t={JWT}&q=1#s={JWT}")),
+            "https://a.test/x?t=****&q=1#s=****"
+        );
+        // Ordinary ids, versions, hashes and images stay visible.
+        for plain in [
+            "https://a.test/x?id=550e8400-e29b-41d4-a716-446655440000",
+            "https://a.test/x?v=1.2.3",
+            "https://a.test/x?h=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "https://a.test/x?ref=a.b.c",
+            "https://a.test/x?img=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+            // Three parts whose first is not a JSON header with `alg`.
+            "https://a.test/x?t=eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxIn0.c2ln",
+        ] {
+            assert!(
+                matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn urls_inside_parameter_values_are_masked_one_level_deep() {
+        for (url, masked) in [
+            (
+                "https://a.test/login?redirect_uri=https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3Dabc%26x%3D1",
+                "https://a.test/login?redirect_uri=https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3D****%26x%3D1",
+            ),
+            (
+                "https://a.test/login?next=/cb?token=abc&q=1",
+                "https://a.test/login?next=/cb?token=****&q=1",
+            ),
+            (
+                "https://a.test/login?returnTo=%2Fcb%23id_token%3Dabc",
+                "https://a.test/login?returnTo=%2Fcb%23id_token%3D****",
+            ),
+            (
+                "https://a.test/go?url=https%3A%2F%2Fu%3Ap%40b.test%2F",
+                "https://a.test/go?url=https%3A%2F%2F****%40b.test%2F",
+            ),
+            (
+                "https://a.test/cb?continue=https%3A%2F%2Fb.test%2Fdone%3Fcode%3Dc1%26state%3Ds",
+                "https://a.test/cb?continue=https%3A%2F%2Fb.test%2Fdone%3Fcode%3D****%26state%3Ds",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        // A URL value with nothing to hide is left as it came.
+        let plain = "https://a.test/login?continue=https%3A%2F%2Fb.test%2Fx%3Fq%3D1";
+        assert!(matches!(mask_url_secrets(plain), Cow::Borrowed(_)));
+        // A URL two levels down is not looked into.
+        let deep = "https://a.test/a?next=https%3A%2F%2Fb.test%2F%3Fnext%3Dhttps%253A%252F%252Fc.test%252F%253Fq%253D1";
+        assert!(matches!(mask_url_secrets(deep), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn token_path_segments_are_masked() {
+        for (url, masked) in [
+            (
+                "https://a.test/reset/AbCdEfGhIjKlMnOpQrStUv?lang=ko",
+                "https://a.test/reset/****?lang=ko",
+            ),
+            (
+                "https://a.test/auth/Magic/0123456789abcdefghij/confirm",
+                "https://a.test/auth/Magic/****/confirm",
+            ),
+            ("/invite/0123456789abcdefghij", "/invite/****"),
+            (
+                &format!("https://a.test/users/{JWT}/profile"),
+                "https://a.test/users/****/profile",
+            ),
+            (
+                "https://a.test/email/unsubscribe/0123456789abcdefghij0",
+                "https://a.test/email/unsubscribe/****",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        for plain in [
+            "https://a.test/reset/short-one",
+            "https://a.test/api/0123456789abcdefghijklmnop",
+            "https://a.test/token/",
+            "https://a.test/verify",
+            "https://a.test/static/js/main.0123456789abcdef.chunk.js",
+        ] {
+            assert!(
+                matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn pairs_mask_jwt_values_and_relative_urls() {
+        let mut value = serde_json::json!([
+            { "name": "t", "value": JWT },
+            { "name": "next", "value": "/cb?token=abc" },
+            { "name": "q", "value": "1" },
+        ]);
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!([
+                { "name": "t", "value": "****" },
+                { "name": "next", "value": "/cb?token=****" },
+                { "name": "q", "value": "1" },
+            ])
+        );
     }
 }

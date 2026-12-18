@@ -1237,4 +1237,29 @@ mod tests {
             "{pairs:?}"
         );
     }
+
+    /// `queryString` names are decoded (`query_pairs`), so an encoded `c%6Fde`
+    /// beside `st%61te` is still an OAuth code to the pair rule.
+    #[tokio::test]
+    async fn query_string_names_are_decoded_before_the_pair_rule() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/cb?c%6Fde=s3cr3t-c&st%61te=s";
+        put(&ctx, request("1", url, "GET", "Document"), 0);
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-c"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let pairs = entries(&har)[0]["request"]["queryString"]
+            .as_array()
+            .unwrap();
+        assert!(
+            pairs.contains(&json!({ "name": "code", "value": "****" })),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&json!({ "name": "state", "value": "s" })),
+            "{pairs:?}"
+        );
+    }
 }
