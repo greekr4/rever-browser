@@ -191,15 +191,10 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
     let Ok(popups) = browser.take_popups().await else {
         return res;
     };
-    let lines: Vec<String> = popups
+    let mut lines: Vec<String> = popups
         .iter()
+        .filter(|popup| !popup.closed)
         .map(|popup| {
-            if popup.closed {
-                return "[popup] a page opened a window, and it was closed at once: agents \
-                    already have the most tabs allowed open. Close a tab with browser_tabs close and repeat \
-                    the action to see it."
-                    .to_owned();
-            }
             let url = if popup.url.is_empty() {
                 "a page that is still loading".to_owned()
             } else {
@@ -208,6 +203,15 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
             format!("[popup] tab t{} opened {url}", popup.number)
         })
         .collect();
+    // One line however often a page called window.open.
+    let closed = popups.iter().filter(|popup| popup.closed).count();
+    if closed > 0 {
+        lines.push(format!(
+            "[popup] a page opened {closed} window(s), and they were closed at once: agents \
+             already have the most tabs allowed open. Close a tab with browser_tabs close and \
+             repeat the action to see it."
+        ));
+    }
     if !lines.is_empty() {
         res.content.push(Content::Text {
             text: lines.join("\n"),

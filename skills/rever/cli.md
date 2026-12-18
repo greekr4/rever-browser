@@ -92,8 +92,8 @@ the same when another tab closes. An index does not. Tabs you open are
 `[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
 Agents may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
-an index. You cannot close the user's tabs. Outside agents cannot open
-`javascript:` addresses.
+an index. You cannot close the user's tabs. Outside agents open only `http`
+and `https` addresses and `about:blank`.
 
 When your task is done, call `browser_tabs --action finish --keep t3`. Finish
 closes the tabs of every outside agent, not only yours. List in `--keep` the
