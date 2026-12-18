@@ -18,8 +18,8 @@ use rever_snapshot::snapshot::{
 };
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{
-    BoxFuture, SCRIPT_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
-    ToolRegistry, is_script_url, one_line,
+    BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
+    ToolRegistry, one_line, outside_may_load,
 };
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -414,7 +414,7 @@ tool!(
     ),
     |ctx, args| {
         let url = args.str("url");
-        script_url_check(url)?;
+        outside_url_check(url)?;
         if let Some(block) = scope_block_for_url(Some(url)) {
             return Err(block);
         }
@@ -815,11 +815,11 @@ const SELECTOR: &str = "Selector: a ref (r12), text=Save, text=\"Save\" (exact),
 const TABS_LEGEND: &str =
     "* = selected. Use the id (t3) as `tab`: it stays the same when other tabs close.";
 
-/// An outside caller's `javascript:` address is refused: it would run script of its
-/// choosing in the page. The app checks the parsed address again.
-fn script_url_check(url: &str) -> Result<(), String> {
-    if is_external() && is_script_url(url) {
-        return Err(SCRIPT_URL_REFUSAL.to_owned());
+/// An outside caller opens only http, https and `about:blank`. The app checks the
+/// parsed address again, for every tool that loads one.
+fn outside_url_check(url: &str) -> Result<(), String> {
+    if is_external() && !outside_may_load(url) {
+        return Err(OUTSIDE_URL_REFUSAL.to_owned());
     }
     Ok(())
 }
@@ -860,7 +860,7 @@ tool!(
             if url.is_empty() {
                 return Err("url required for action \"open\"".to_owned());
             }
-            script_url_check(url)?;
+            outside_url_check(url)?;
             if let Some(blocked) = scope_block_for_url(Some(url)) {
                 return Err(blocked);
             }
@@ -3646,7 +3646,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_outside_caller_may_not_open_a_javascript_address() {
+    async fn an_outside_caller_may_not_open_a_file_or_script_address() {
         use rever_tools_api::caller::as_external;
         let (browser, ctx) = context(FakeBrowser::new());
         for (tool, args) in [
@@ -3655,13 +3655,21 @@ mod tests {
                 json!({ "url": " javascript:alert(1)" }),
             ),
             (
+                &BrowserNavigate as &dyn Tool,
+                json!({ "url": "File:///etc/passwd" }),
+            ),
+            (
                 &BrowserTabs,
                 json!({ "action": "open", "url": "JAVA\tSCRIPT:alert(1)" }),
+            ),
+            (
+                &BrowserTabs,
+                json!({ "action": "open", "url": "view-source:https://a.test/" }),
             ),
         ] {
             assert_eq!(
                 as_external(call(tool, &ctx, args)).await,
-                Err(SCRIPT_URL_REFUSAL.to_owned())
+                Err(OUTSIDE_URL_REFUSAL.to_owned())
             );
         }
         assert!(browser.calls().is_empty());

@@ -264,20 +264,40 @@ impl TabOwner {
     }
 }
 
-/// What an outside caller is told when it asks for a `javascript:` address.
-pub const SCRIPT_URL_REFUSAL: &str = "javascript: addresses run script of your choosing in the page. \
-     Outside agents may not open them. Use an http or https address.";
+/// What an outside caller is told when it asks for an address it may not open.
+pub const OUTSIDE_URL_REFUSAL: &str = "Outside agents may open only http and https addresses \
+     and about:blank. Other schemes (file, data, javascript and the like) can read local \
+     files or run script of your choosing. Use an http or https address.";
 
-/// Whether `url` is a `javascript:` address as a browser reads it: tabs and line
-/// breaks anywhere and leading spaces or control characters do not count.
-pub fn is_script_url(url: &str) -> bool {
-    let compact: String = url
+/// Whether an outside caller may load `address`: http, https or `about:blank`, read
+/// as a browser reads it (tabs and line breaks anywhere and leading spaces or control
+/// characters do not count). Both what the app loads (a bare host gets its scheme
+/// first) and a scheme the address names itself must pass: `javascript:x` would
+/// otherwise read as the host `javascript`.
+pub fn outside_may_load(address: &str) -> bool {
+    let compact: String = address
         .trim_start_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .take(11)
         .collect();
-    compact.eq_ignore_ascii_case("javascript:")
+    let allowed = |scheme: &str, rest: &str| match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => true,
+        "about" => rest.eq_ignore_ascii_case("blank"),
+        _ => false,
+    };
+    // A scheme as URLs spell it, unless a port follows (`localhost:8080`).
+    let named = compact.split_once(':').filter(|(scheme, rest)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    if named.is_some_and(|(scheme, rest)| !allowed(scheme, rest)) {
+        return false;
+    }
+    let full = rever_core::address::normalize_address(&compact);
+    full.split_once(':')
+        .is_some_and(|(scheme, rest)| allowed(scheme, rest))
 }
 
 /// What the app's own agents are told when they try to close a tab.
@@ -297,9 +317,16 @@ pub struct PopupReceipt {
 }
 
 /// Page text (a title, a URL) as one short line: control characters and line
-/// separators become spaces, and it is cut to 200 characters.
+/// separators become spaces, direction overrides and zero-width characters go, and it
+/// is cut to 200 characters.
 pub fn one_line(text: &str) -> String {
     const MAX: usize = 200;
+    let hidden = |c: &char| {
+        matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        )
+    };
     let clean = |c: char| {
         if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
             ' '
@@ -307,10 +334,11 @@ pub fn one_line(text: &str) -> String {
             c
         }
     };
-    if text.chars().count() <= MAX {
-        return text.chars().map(clean).collect();
+    let text: Vec<char> = text.chars().filter(|c| !hidden(c)).collect();
+    if text.len() <= MAX {
+        return text.into_iter().map(clean).collect();
     }
-    let mut line: String = text.chars().take(MAX - 1).map(clean).collect();
+    let mut line: String = text.into_iter().take(MAX - 1).map(clean).collect();
     line.push('…');
     line
 }
@@ -847,6 +875,11 @@ mod tests {
         assert_eq!(cut.chars().count(), 200);
         assert!(cut.ends_with('…'));
         assert_eq!(one_line(&"y".repeat(200)), "y".repeat(200));
+        // A title cannot turn its text around or hide characters in it.
+        assert_eq!(
+            one_line("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}e\u{200D}f"),
+            "abcdef"
+        );
     }
 
     #[test]
@@ -860,21 +893,37 @@ mod tests {
     }
 
     #[test]
-    fn script_urls_are_spotted_as_a_browser_reads_them() {
+    fn an_outside_caller_loads_only_http_https_and_about_blank() {
         for url in [
+            "https://a.test/",
+            "HTTP://a.test/",
+            "  http://localhost:3000/",
+            "a.test/path",
+            "localhost:8080",
+            "about:blank",
+            "About:Blank",
+        ] {
+            assert!(outside_may_load(url), "{url:?}");
+        }
+        for url in [
+            "file:///Users/me/.ssh/id_rsa",
+            "FILE:///etc/passwd",
+            " \u{1}file:///etc/passwd",
+            "fi\tle:///etc/passwd",
+            "data:text/html,<script>1</script>",
+            "blob:https://a.test/1",
             "javascript:alert(1)",
             "  JavaScript:x",
             "java\tscript:x",
             "\u{1}javas\ncript:x",
+            "view-source:https://a.test/",
+            "about:config",
+            "about:blank#x",
+            "chrome://settings",
+            "ftp://a.test/",
+            "",
         ] {
-            assert!(is_script_url(url), "{url:?}");
-        }
-        for url in [
-            "https://a.test/javascript:",
-            "javascript",
-            "data:text/html,x",
-        ] {
-            assert!(!is_script_url(url), "{url:?}");
+            assert!(!outside_may_load(url), "{url:?}");
         }
     }
 }
