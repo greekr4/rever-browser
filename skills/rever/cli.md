@@ -102,6 +102,12 @@ revb call grep_scripts --pattern 'x-signature'  # find the code that signs a req
 `list_requests` also filters by `--since <epoch ms>` and `--tab <index>`. Use the
 feature in the page first (or ask the user to) so the calls are captured.
 
+To catch the call a click makes, note the time first and wait for it instead of
+polling: `t=$(date +%s000)`, click, then
+`revb call wait_for_request --path /api/orders --method POST --since $t`. It
+returns the `list_requests` row of the first match. On a timeout it says how
+many requests arrived meanwhile.
+
 ## Secrets
 
 `get_request`, `auth_dump`, `cookie_list` and storage reads can return real

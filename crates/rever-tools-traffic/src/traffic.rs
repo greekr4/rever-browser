@@ -79,7 +79,7 @@ fn top_level_json_keys(entry: &StoredRequest) -> Option<Vec<String>> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary<'a> {
+pub(crate) struct Summary<'a> {
     request_id: &'a str,
     method: &'a str,
     url: &'a str,
@@ -94,7 +94,7 @@ struct Summary<'a> {
     started_at: u64,
 }
 
-fn to_summary(e: &StoredRequest) -> Summary<'_> {
+pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
     Summary {
         request_id: &e.request_id,
         method: &e.method,
