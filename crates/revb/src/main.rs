@@ -133,7 +133,8 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
             &json!({"socket":ep.socket,"version":ep.version,"pid":ep.pid}),
         ));
     }
-    let mut client = ControlClient::connect(&ep.socket, &ep.token)?;
+    let mut client = ControlClient::connect(&ep.socket, &ep.token)?
+        .with_agent(rever_control::agent::current_id());
     if ep.version.split('.').take(2).ne(VERSION.split('.').take(2)) {
         eprintln!(
             "{}",

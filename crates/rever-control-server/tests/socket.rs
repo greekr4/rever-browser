@@ -58,7 +58,17 @@ impl Tool for Who {
     }
 
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(async move { ok(format!("external={}", is_external())) })
+        Box::pin(async move {
+            let agent = rever_tools_api::caller::agent();
+            match agent {
+                Some(agent) => ok(format!(
+                    "external={} agent={}",
+                    is_external(),
+                    agent.as_str()
+                )),
+                None => ok(format!("external={}", is_external())),
+            }
+        })
     }
 }
 
@@ -434,11 +444,31 @@ fn tools_learn_whether_the_caller_is_external() {
     let outside = Fixture::external("we");
     let reply = outside.call("list_scripts", json!({}));
     assert_eq!(
-        reply["result"]["content"][0]["text"], "external=true",
+        reply["result"]["content"][0]["text"], "external=true agent=legacy",
         "{reply}"
     );
     let inside = Fixture::new("wi");
     let reply = inside.call("list_scripts", json!({}));
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "external=false",
+        "{reply}"
+    );
+}
+
+#[test]
+fn an_outside_callers_agent_id_reaches_the_tool_and_a_bad_one_is_legacy() {
+    let outside = Fixture::external("ag");
+    let with = |agent: &str| {
+        let line = json!({ "token": outside.server.token, "tool": "list_scripts", "agent": agent });
+        outside.send(&line.to_string())["result"]["content"][0]["text"].clone()
+    };
+    assert_eq!(with("pid:42:7"), "external=true agent=pid:42:7");
+    assert_eq!(with("env:ci-1"), "external=true agent=env:ci-1");
+    assert_eq!(with("bad id\n"), "external=true agent=legacy");
+    // The app's own callers have no agent id, whatever they send.
+    let inside = Fixture::new("agi");
+    let line = json!({ "token": inside.server.token, "tool": "list_scripts", "agent": "pid:1:1" });
+    let reply = inside.send(&line.to_string());
     assert_eq!(
         reply["result"]["content"][0]["text"], "external=false",
         "{reply}"

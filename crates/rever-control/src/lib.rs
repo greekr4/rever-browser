@@ -9,6 +9,8 @@ use std::io::Write;
 use std::path::Path;
 
 #[cfg(unix)]
+pub mod agent;
+#[cfg(unix)]
 pub mod client;
 pub mod paging;
 #[cfg(unix)]
