@@ -299,12 +299,15 @@ tool!(
 fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let request_id = args.required_str("requestId")?;
     let full = args.bool("full")?;
-    let store = store(ctx);
-    let Some(entry) = store.get(request_id) else {
+    // Copied out: masking runs after the store is unlocked, so a slow body never
+    // holds up every tab's capture.
+    let Some(entry) = store(ctx)
+        .get(request_id)
+        .map(|entry| held::for_caller(entry).into_owned())
+    else {
         return Err(format!("unknown requestId: {request_id}"));
     };
-    let shown = held::for_caller(entry);
-    let entry = &*shown;
+    let entry = &entry;
     let text = if rever_tools_api::caller::is_external() {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;

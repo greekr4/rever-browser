@@ -216,18 +216,21 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // Boundary candidates for the next page — pushed only for entries that
     // actually make it into har_entries, so the two stay aligned even when an
     // entry is skipped.
-    let mut cursors: Vec<(u64, &str)> = Vec::new();
+    let mut cursors: Vec<(u64, String)> = Vec::new();
     let mut skipped_entries = 0_u64;
     for full in entries.iter().map(|full| &**full) {
         match har_entry(full, include_bodies)? {
             Some(entry) => {
                 har_entries.push(entry);
-                cursors.push((full.started_at, &full.request_id));
+                cursors.push((full.started_at, full.request_id.clone()));
             }
             None => skipped_entries += 1,
         }
     }
 
+    // The entries are copied into har_entries: mask with the store unlocked.
+    drop(entries);
+    drop(store);
     // A caller outside the app gets header names, not session secrets.
     if rever_tools_api::caller::is_external() {
         for entry in &mut har_entries {
@@ -276,7 +279,7 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
                     (har_entries.len() - kept).into(),
                 );
                 extra.insert("_nextBefore".to_owned(), (*started_at).into());
-                extra.insert("_nextBeforeId".to_owned(), (*request_id).into());
+                extra.insert("_nextBeforeId".to_owned(), request_id.as_str().into());
                 extra.insert(
                     "_continuationHint".to_owned(),
                     "Response was cut to fit the HAR page size limit. Re-call har_export \
