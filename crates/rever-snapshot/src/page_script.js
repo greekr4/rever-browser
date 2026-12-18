@@ -730,6 +730,213 @@ function (command, arg) {
     }
   }
 
+  // ---- selectors ----------------------------------------------------------
+
+  // One grammar for every selector tool:
+  //   r12 or @r12                 a ref of the last snapshot
+  //   text=Save                   visible text, case-insensitive substring
+  //   text="Save"                 visible text, exact
+  //   role=button[name="Save"]    role as the outline prints it; name quoted is exact,
+  //                               unquoted a case-insensitive substring
+  //   xpath=//button              XPath, in the top document
+  //   css=.buy or .buy            CSS, in the top document and its open shadow roots
+  // It must name exactly one element that is shown. Otherwise the error lists up to
+  // five candidates by ref, role and name, never by a field's value.
+  // shortcut: frames are not searched; a target inside a frame needs its ref from a snapshot.
+
+  const MAX_CANDIDATES = 5
+  // Roles a click or keys are meant for. text= lands on the nearest of these above
+  // the text, so the text inside a button's span names the button.
+  const ACTIONABLE_ROLES = new Set([
+    'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'option', 'treeitem', 'textbox', 'searchbox', 'combobox', 'listbox',
+    'slider', 'spinbutton', 'DisclosureTriangle', 'LabelText'
+  ])
+  // Inputs whose value is the label printed on them, not something typed.
+  const LABEL_INPUTS = new Set(['button', 'submit', 'reset'])
+
+  // Any whitespace, a no-break space included: a typed space matches a page's &nbsp;.
+  const normalize = (s) => String(s).replace(/\s+/g, ' ').trim()
+  const unquote = (s) => {
+    const q = s[0]
+    if (s.length < 2 || (q !== '"' && q !== "'") || s[s.length - 1] !== q) return null
+    return s.slice(1, -1).replace(/\\(.)/g, '$1')
+  }
+  // Quoted: the whole text, exactly. Unquoted: anywhere in it, in any case.
+  const textTest = (raw) => {
+    const exact = unquote(raw.trim())
+    if (exact !== null) {
+      const want = normalize(exact)
+      return (text) => text === want
+    }
+    const want = normalize(raw).toLowerCase()
+    return (text) => text.toLowerCase().includes(want)
+  }
+
+  const parentOf = (el) => el.parentElement || (el.parentNode && el.parentNode.host) || null
+  const shownEl = (el) => {
+    if (!el.getClientRects || el.getClientRects().length === 0) return false
+    const cs = styleOf(el)
+    return !!cs && cs.visibility === 'visible'
+  }
+  const actionableOf = (el) => {
+    for (let p = el, i = 0; p && i < 32; p = parentOf(p), i++) {
+      if (ACTIONABLE_ROLES.has(roleOf(p, p.tagName.toUpperCase()))) return p
+    }
+    return el
+  }
+
+  // Every rendered element, open shadow roots and slotted children included.
+  const eachRendered = (fn) => {
+    const walk = (el) => {
+      const tag = el.tagName.toUpperCase()
+      if (SKIP_TAGS.has(tag)) return
+      const cs = styleOf(el)
+      if (!cs || cs.display === 'none') return
+      fn(el, tag)
+      const kids = flatKids(el)
+      for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) walk(kids[i])
+    }
+    if (document.documentElement) walk(document.documentElement)
+  }
+
+  // The innermost elements whose visible text passes `test`: a button whose span
+  // matches is found through the span, not again as the button. Field values never
+  // count, so text= cannot tell what is typed in a field.
+  const byText = (test) => {
+    const found = []
+    const walk = (el) => {
+      const tag = el.tagName.toUpperCase()
+      if (SKIP_TAGS.has(tag) || tag === 'SELECT' || tag === 'TEXTAREA') return ''
+      const cs = styleOf(el)
+      if (!cs || cs.display === 'none') return ''
+      const before = found.length
+      let text = ''
+      if (tag === 'INPUT' && LABEL_INPUTS.has(inputType(el))) text = String(el.value || '')
+      const kids = flatKids(el)
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i]
+        if (c.nodeType === 3 && cs.visibility === 'visible') text += c.data
+        else if (c.nodeType === 1) text += walk(c)
+      }
+      const norm = normalize(text)
+      if (found.length === before && norm && test(norm)) found.push(el)
+      // A block keeps its text apart from its neighbours'.
+      return String(cs.display).indexOf('inline') === 0 ? text : ' ' + text + ' '
+    }
+    if (document.documentElement) walk(document.documentElement)
+    return found.map(actionableOf)
+  }
+
+  const byRole = (role, test) => {
+    const found = []
+    const want = role.toLowerCase()
+    eachRendered((el, tag) => {
+      const r = roleOf(el, tag)
+      if (r.toLowerCase() !== want) return
+      if (!test || test(normalize(nameOf(el, tag, r)))) found.push(el)
+    })
+    return found
+  }
+
+  const byCss = (css) => {
+    const roots = [document]
+    eachRendered((el) => {
+      if (el.shadowRoot) roots.push(el.shadowRoot)
+    })
+    const found = []
+    for (const root of roots) {
+      const hits = root.querySelectorAll(css)
+      for (let i = 0; i < hits.length; i++) found.push(hits[i])
+    }
+    return found
+  }
+
+  const byXpath = (expr) => {
+    if (typeof document.evaluate !== 'function') throw new Error('xpath is not available on this page')
+    // 7: ORDERED_NODE_SNAPSHOT_TYPE.
+    const result = document.evaluate(expr, document, null, 7, null)
+    const found = []
+    for (let i = 0; i < result.snapshotLength; i++) {
+      const node = result.snapshotItem(i)
+      if (node && node.nodeType === 1) found.push(node)
+    }
+    return found
+  }
+
+  // One line per candidate: its ref when the last snapshot gave it one, its role and name.
+  const describeCandidates = (els) => {
+    const refOf = new Map()
+    for (const [ref, node] of state.refs) refOf.set(node, ref)
+    const lines = els.slice(0, MAX_CANDIDATES).map((el) => {
+      const tag = el.tagName.toUpperCase()
+      const role = roleOf(el, tag)
+      let name = normalize(nameOf(el, tag, role))
+      if (name.length > 40) name = name.slice(0, 40) + '…'
+      return (refOf.has(el) ? refOf.get(el) : 'no ref') + ' ' + role + (name ? ' ' + JSON.stringify(name) : '')
+    })
+    if (els.length > MAX_CANDIDATES) lines.push('and ' + (els.length - MAX_CANDIDATES) + ' more')
+    return lines.join('\n')
+  }
+
+  // The one element a selector names, or an error that says why there is not exactly one.
+  function resolveSelector(selector) {
+    const s = selector.trim()
+    const ref = /^@?(r\d+)$/.exec(s)
+    if (ref) {
+      // picked: the element the last selector named, for a caller that needs it again.
+      const el = state.refs.get(ref[1])
+      if (!el || !el.isConnected) {
+        return { error: 'ref "' + ref[1] + '" is not on the page. Call browser_snapshot again. A ref inside a frame works only with the ref tools.' }
+      }
+      state.picked = el
+      return { el: el }
+    }
+    const prefix = /^(text|role|xpath|css)=/.exec(s)
+    const kind = prefix ? prefix[1] : 'css'
+    const body = prefix ? s.slice(prefix[0].length) : s
+    let matches
+    // Looser matches to offer when nothing matched: text without its quotes, or the role by any name.
+    let near = () => []
+    try {
+      if (kind === 'text') {
+        if (!normalize(body)) return { error: 'text= needs some text' }
+        matches = byText(textTest(body))
+        if (unquote(body.trim()) !== null) near = () => byText(textTest(unquote(body.trim())))
+      } else if (kind === 'role') {
+        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=\s*([\s\S]*?)\s*\])?$/.exec(body)
+        if (!m) return { error: 'role selector not understood: ' + selector + '. Write role=button or role=button[name="Save"]' }
+        matches = byRole(m[1], m[2] === undefined ? null : textTest(m[2]))
+        if (m[2] !== undefined) near = () => byRole(m[1], null)
+      } else if (kind === 'xpath') {
+        matches = byXpath(body)
+      } else {
+        matches = byCss(body)
+      }
+    } catch (e) {
+      const why = e && e.message && /not available/.test(e.message) ? e.message : 'the selector is not valid ' + kind
+      return { error: why + ': ' + selector }
+    }
+    const unique = Array.from(new Set(matches))
+    const shown = unique.filter(shownEl)
+    if (shown.length === 1) {
+      state.picked = shown[0]
+      return { el: shown[0] }
+    }
+    if (shown.length > 1) {
+      return {
+        error: shown.length + ' elements match selector: ' + selector + '. It must match exactly one. Pick a ref below or narrow the selector.\n' +
+          describeCandidates(shown)
+      }
+    }
+    const hidden = unique.length ? ' (' + unique.length + ' hidden)' : ''
+    const others = Array.from(new Set(near())).filter(shownEl)
+    return {
+      error: 'no element matches selector: ' + selector + hidden +
+        (others.length ? '\nClose matches:\n' + describeCandidates(others) : '')
+    }
+  }
+
   function act(a) {
     // Where the document of an other-origin frame starts in this document's viewport:
     // what a point measured inside that frame has to be moved by.
@@ -760,10 +967,9 @@ function (command, arg) {
     }
     let el
     if (a.selector != null) {
-      try {
-        el = document.querySelector(a.selector)
-      } catch (e) { /* an invalid selector matches nothing */ }
-      if (!el) return { error: 'no element matches selector: ' + a.selector }
+      const found = resolveSelector(String(a.selector))
+      if (found.error) return { error: found.error }
+      el = found.el
     } else {
       el = state.refs.get(a.ref)
       // The ref can outlive its element: the page re-rendered or navigated since the snapshot.

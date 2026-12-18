@@ -43,7 +43,7 @@ class El {
     Object.assign(this, spec.props || {})
     for (const kid of kids || []) this.append(kid)
     if (spec.shadow) {
-      this.shadowRoot = { nodeType: 11, host: this, childNodes: [] }
+      this.shadowRoot = { nodeType: 11, host: this, childNodes: [], querySelectorAll(selector) { return queryAll(this, selector) } }
       for (const kid of spec.shadow) {
         const node = typeof kid === 'string' ? new TextNode(kid) : kid
         node.parentNode = this.shadowRoot
@@ -87,6 +87,32 @@ class El {
 
 const el = (tag, spec, ...kids) => new El(tag, spec, kids)
 
+// The CSS a stand-in document understands: tag, #id, .class and tag.class. Anything else
+// throws, as a browser does for a selector it cannot parse.
+function simpleMatch(node, selector) {
+  const m = /^([a-z][a-z0-9-]*)?(?:#([\w-]+))?(?:\.([\w-]+))?$/i.exec(selector)
+  if (!m || selector === '') throw new Error('SyntaxError: not a valid selector')
+  if (m[1] && node.tagName !== m[1].toUpperCase()) return false
+  if (m[2] && node.attrs.id !== m[2]) return false
+  if (m[3] && !String(node.attrs.class || '').split(/\s+/).includes(m[3])) return false
+  return true
+}
+
+// The light tree under `root`, as querySelectorAll walks it: not into shadow roots.
+function queryAll(root, selector) {
+  simpleMatch({ tagName: '', attrs: {} }, selector)
+  const out = []
+  const walk = (node) => {
+    for (const kid of node.nodeType === 9 ? [node.documentElement] : node.childNodes) {
+      if (kid.nodeType !== 1) continue
+      if (simpleMatch(kid, selector)) out.push(kid)
+      walk(kid)
+    }
+  }
+  walk(root)
+  return out
+}
+
 function makeDocument(title, url, view, root) {
   const doc = {
     nodeType: 9, title, URL: url, defaultView: view, documentElement: root, activeElement: null,
@@ -105,6 +131,14 @@ function makeDocument(title, url, view, root) {
     querySelector(selector) {
       if (selector[0] !== '#') throw new Error('unsupported selector')
       return doc.getElementById(selector.slice(1))
+    },
+    querySelectorAll(selector) { return queryAll(doc, selector) },
+    // XPath of the form //tag only.
+    evaluate(expr) {
+      const m = /^\/\/([a-z][a-z0-9-]*)$/i.exec(expr)
+      if (!m) throw new Error('SyntaxError: The expression is not a legal expression')
+      const hits = queryAll(doc, m[1])
+      return { snapshotLength: hits.length, snapshotItem: (i) => hits[i] }
     }
   }
   root.parentNode = doc
@@ -359,6 +393,74 @@ out.otpInPlainCapture = script('capture', limits).includes('123456')
 const masked = script('capture', Object.assign({ maskSecrets: true }, limits))
 out.otpInMaskedCapture = masked.includes('123456')
 out.otpMaskedAsDots = masked.includes('••••••')
+globalThis.document = doc
+
+// ---- one selector grammar ---------------------------------------------------
+
+const save = el('button', { attrs: { id: 'save' }, rect: [0, 0, 100, 20] }, 'Save')
+const saveDraft = el('button', { rect: [0, 30, 100, 20] }, 'Save draft')
+const saveLater = el('a', { attrs: { href: '/later' }, rect: [0, 60, 100, 20] }, 'Save for later')
+const buyNow = el('button', { rect: [200, 0, 100, 20] }, el('span', { rect: [200, 0, 40, 20] }, 'Buy'), ' now')
+const spaced = el('button', { rect: [200, 30, 100, 20] }, 'Add  to\n  cart')
+const send = el('input', { attrs: { type: 'submit' }, rect: [200, 60, 100, 20], props: { type: 'submit', value: 'Send' } })
+const emailLabel = el('label', { rect: [400, 0, 60, 20] }, 'Email')
+const email = el('input', {
+  attrs: { type: 'email' }, rect: [470, 0, 200, 20], props: { type: 'email', value: 'me@mail.test', labels: [emailLabel] }
+})
+const secret = el('input', {
+  attrs: { type: 'password', 'aria-label': 'Password' }, rect: [400, 30, 200, 20],
+  props: { type: 'password', value: 'hunter2' }
+})
+const shadowGo = el('button', { attrs: { class: 'only-in-shadow' }, rect: [400, 60, 100, 20] }, 'Shadow go')
+const quoted = el('button', { rect: [400, 90, 200, 20] }, 'Say "hi" </script>')
+const items = [0, 1, 2, 3, 4, 5].map((i) => el('button', { attrs: { class: 'item' }, rect: [0, 200 + i * 30, 100, 20] }, 'Item ' + i))
+const grammarDoc = makeDocument('Grammar', 'https://shop.test/grammar', win,
+  el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] },
+    save, saveDraft, saveLater, buyNow, spaced, send, emailLabel, email, secret,
+    el('my-panel', { rect: [400, 60, 200, 20], shadow: [shadowGo] }),
+    quoted,
+    el('button', { attrs: { id: 'archive' }, rect: [0, 100, 100, 20], style: { visibility: 'hidden' } }, 'Archive'),
+    ...items)))
+globalThis.document = grammarDoc
+script('capture', limits)
+script('setRefs', { r1: id(save), r2: id(saveDraft) })
+const pick = (selector, action) => act({ selector }, action || 'point')
+out.grammar = {
+  ref: pick('r1'),
+  atRef: pick('@r2'),
+  staleRef: pick('r77'),
+  textMany: pick('text=save'),
+  textExact: pick('text="Save"'),
+  textExactCase: pick('text="save"'),
+  textInSpan: pick('text=buy now'),
+  textSpaces: pick('text=ADD to cart'),
+  textSubmit: pick('text="Send"'),
+  textLabel: pick('text=email'),
+  textTyped: pick('text=me@mail'),
+  textPassword: pick('text=hunter2'),
+  textHidden: pick('text=Archive'),
+  textEmpty: pick('text=  '),
+  roleName: pick('role=button[name="Save"]'),
+  roleNameLoose: pick('role=link[name=save FOR]'),
+  roleFields: pick('role=textbox'),
+  roleMiss: pick('role=button[name="Nope"]'),
+  roleBad: pick('role=button[checked]'),
+  roleSecret: pick('role=textbox[name="Password"]', 'secret'),
+  cssShadow: pick('css=.only-in-shadow'),
+  bareShadow: pick('.only-in-shadow'),
+  cssMany: pick('button.item'),
+  cssInvalid: pick('div >'),
+  cssHidden: pick('#archive'),
+  xpath: pick('xpath=//a'),
+  xpathInvalid: pick('xpath=(('),
+  // As snapshot.rs sends it: the selector is a JSON literal, never script text.
+  injected: (0, eval)('(' + source + ')(' + JSON.stringify('act') + ', ' +
+    JSON.stringify({ selector: 'text="Say \\"hi\\" </script>"', action: 'point', value: null }) + ')'),
+  breakout: (0, eval)('(' + source + ')(' + JSON.stringify('act') + ', ' +
+    JSON.stringify({ selector: "text=')+(globalThis.pwned=1)+('", action: 'point', value: null }) + ')'),
+  pwned: typeof globalThis.pwned
+}
+out.grammarPicked = state.picked === quoted
 globalThis.document = doc
 
 process.stdout.write(JSON.stringify(out))

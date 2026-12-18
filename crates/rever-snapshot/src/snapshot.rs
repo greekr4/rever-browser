@@ -1179,7 +1179,8 @@ impl SecretField {
     }
 }
 
-/// Which secret field the first element matching a CSS selector is.
+/// Which secret field the one element a selector names is. The grammar is
+/// [`point_for_selector`]'s.
 pub async fn selector_secret(
     browser: &dyn Browser,
     selector: &str,
@@ -1214,11 +1215,17 @@ pub async fn focus_secret(browser: &dyn Browser) -> Result<Option<SecretField>, 
     Err("the focus is in frames nested too deep to check".to_owned())
 }
 
-/// Page-space centre of the first element matching a CSS selector, after
-/// scrolling it into view. This lets selector-based tools reuse the exact same
-/// input path as ref-based ones WITHOUT needing a prior browser_snapshot — the
-/// fix for pages whose snapshot is too big to be practical (the agent used to
-/// fall back to raw JS, which fires no trusted events).
+/// Page-space centre of the one element a selector names, after scrolling it
+/// into view. This lets selector-based tools reuse the exact same input path as
+/// ref-based ones WITHOUT needing a prior browser_snapshot: the fix for pages
+/// whose snapshot is too big to be practical (the agent used to fall back to raw
+/// JS, which fires no trusted events).
+///
+/// The selector is `r12` or `@r12`, `text=...`, `role=button[name="Save"]`,
+/// `xpath=...`, `css=...` or bare CSS (see `resolveSelector` in page_script.js).
+/// It must name exactly one shown element; otherwise the page's error, which lists
+/// candidates by ref, role and name, comes back as is. The selector reaches the
+/// page as a JSON literal inside the call's argument, never as script text.
 pub async fn point_for_selector(browser: &dyn Browser, selector: &str) -> Result<RefPoint, String> {
     let target = json!({ "selector": selector });
     script_result(run_action(browser, &[], target, "point", Value::Null).await?)
@@ -2932,6 +2939,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selector_error_with_candidates_comes_back_whole() {
+        let listed = "2 elements match selector: text=save. It must match exactly one. \
+                      Pick a ref below or narrow the selector.\nr1 button \"Save\"\nno ref link \"Save for later\"";
+        let browser = FakeBrowser::default().with_actions([json!({ "error": listed })]);
+        assert_eq!(
+            block_on(point_for_selector(&browser, "text=save")).unwrap_err(),
+            listed
+        );
+    }
+
+    #[test]
+    fn selector_reaches_the_page_as_a_json_literal() {
+        let hostile = "text=\"); alert(1); (\" </script>\u{2028}";
+        let browser = FakeBrowser::default().with_actions([json!({ "error": "none" })]);
+        let _ = block_on(point_for_selector(&browser, hostile));
+        let call = &browser.calls()[0];
+        let argument = call
+            .strip_prefix("(\"act\", ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap();
+        // The whole argument is one JSON object whose selector is the string sent.
+        let parsed: Value = serde_json::from_str(argument).unwrap();
+        assert_eq!(parsed["selector"], hostile);
+        assert!(!call.contains("\"); alert(1)"));
+    }
+
     // --- pure helpers ---
 
     #[test]
@@ -3488,7 +3522,7 @@ mod tests {
         );
         assert_eq!(
             reply("selectorInvalid"),
-            json!({ "error": "no element matches selector: div >" })
+            json!({ "error": "the selector is not valid css: div >" })
         );
         assert_eq!(
             reply("detached"),
@@ -3550,5 +3584,90 @@ mod tests {
         assert_eq!(run["otpInPlainCapture"], json!(true));
         assert_eq!(run["otpInMaskedCapture"], json!(false));
         assert_eq!(run["otpMaskedAsDots"], json!(true));
+    }
+
+    /// Every selector form, the exactly-one rule and its candidate list, and what a
+    /// selector can never learn: a typed value.
+    #[test]
+    fn page_script_resolves_one_selector_grammar() {
+        let Some(run) = run_harness() else { return };
+        let grammar = &run["grammar"];
+        let reply =
+            |key: &str| -> Value { serde_json::from_str(grammar[key].as_str().unwrap()).unwrap() };
+        let at = |key: &str| -> (f64, f64) {
+            let ok = &reply(key)["ok"];
+            (ok["left"].as_f64().unwrap(), ok["top"].as_f64().unwrap())
+        };
+        let error = |key: &str| -> String { reply(key)["error"].as_str().unwrap().to_owned() };
+
+        // Refs, with or without @.
+        assert_eq!(at("ref"), (0., 0.));
+        assert_eq!(at("atRef"), (0., 30.));
+        assert!(error("staleRef").starts_with("ref \"r77\" is not on the page."));
+
+        // text=: unquoted is a substring in any case, quoted is the exact text.
+        assert_eq!(
+            error("textMany"),
+            "3 elements match selector: text=save. It must match exactly one. \
+             Pick a ref below or narrow the selector.\n\
+             r1 button \"Save\"\nr2 button \"Save draft\"\nno ref link \"Save for later\""
+        );
+        assert_eq!(at("textExact"), (0., 0.));
+        assert_eq!(
+            error("textExactCase"),
+            "no element matches selector: text=\"save\"\nClose matches:\n\
+             r1 button \"Save\"\nr2 button \"Save draft\"\nno ref link \"Save for later\""
+        );
+        // Text in a span names its button; whitespace is normalized.
+        assert_eq!(at("textInSpan"), (200., 0.));
+        assert_eq!(at("textSpaces"), (200., 30.));
+        assert_eq!(at("textSubmit"), (200., 60.));
+        assert_eq!(at("textLabel"), (400., 0.));
+        // What is typed in a field is never matched, a password least of all.
+        assert_eq!(
+            error("textTyped"),
+            "no element matches selector: text=me@mail"
+        );
+        assert_eq!(
+            error("textPassword"),
+            "no element matches selector: text=hunter2"
+        );
+        assert_eq!(
+            error("textHidden"),
+            "no element matches selector: text=Archive"
+        );
+        assert_eq!(error("textEmpty"), "text= needs some text");
+
+        // role=, by the role the outline prints and the accessible name.
+        assert_eq!(at("roleName"), (0., 0.));
+        assert_eq!(at("roleNameLoose"), (0., 60.));
+        let fields = error("roleFields");
+        assert!(fields.ends_with("no ref textbox \"Email\"\nno ref textbox \"Password\""));
+        assert!(!fields.contains("me@mail") && !fields.contains("hunter2"));
+        assert!(error("roleMiss").ends_with("no ref button \"Send\"\nand 8 more"));
+        assert!(error("roleBad").starts_with("role selector not understood"));
+        // A selector that lands on a password field is still seen to be one.
+        assert_eq!(reply("roleSecret"), json!({ "ok": "password" }));
+
+        // CSS reaches into open shadow roots, with or without css=.
+        assert_eq!(at("cssShadow"), (400., 60.));
+        assert_eq!(at("bareShadow"), (400., 60.));
+        assert!(error("cssMany").ends_with("no ref button \"Item 4\"\nand 1 more"));
+        assert_eq!(error("cssInvalid"), "the selector is not valid css: div >");
+        assert_eq!(
+            error("cssHidden"),
+            "no element matches selector: #archive (1 hidden)"
+        );
+        assert_eq!(at("xpath"), (0., 60.));
+        assert_eq!(
+            error("xpathInvalid"),
+            "the selector is not valid xpath: xpath=(("
+        );
+
+        // Sent the way snapshot.rs sends it, quotes and </script> are only text.
+        assert_eq!(at("injected"), (400., 90.));
+        assert!(error("breakout").starts_with("no element matches selector:"));
+        assert_eq!(grammar["pwned"], json!("undefined"));
+        assert_eq!(run["grammarPicked"], json!(true));
     }
 }
