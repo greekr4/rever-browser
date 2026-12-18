@@ -256,17 +256,23 @@ pub const WRITE_TOOLS: &[&str] = &[
     "tool_profile_set",
 ];
 
-/// Whether `name` sits in one of the four lists.
+/// Tools an external caller reaches only through the user's Allow on the pill of
+/// that tab, asked inside the tool on every call. clear_site_data clears one
+/// origin's cookies and storage, never the profile, and replies with counts only.
+pub const USER_ALLOWS_TOOLS: &[&str] = &["clear_site_data"];
+
+/// Whether `name` sits in one of the lists.
 pub fn is_classified(name: &str) -> bool {
     READ_TOOLS.contains(&name)
         || DRIVE_TOOLS.contains(&name)
         || APPROVAL_TOOLS.contains(&name)
         || WRITE_TOOLS.contains(&name)
+        || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 /// Whether an external caller may run `name`. Unknown tools are writes.
 pub fn external_may_call(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name) || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 #[cfg(test)]
@@ -371,6 +377,55 @@ mod tests {
         }
     }
 
+    /// clear_site_data is open to outside agents only because it asks the owner on
+    /// the pill every time and clears nothing unless they press Allow. It is not a
+    /// read and not a drive: it changes stored state, so it stays out of both.
+    #[test]
+    fn clear_site_data_is_open_only_because_the_owner_is_asked() {
+        assert!(USER_ALLOWS_TOOLS.contains(&"clear_site_data"));
+        assert!(!READ_TOOLS.contains(&"clear_site_data"));
+        assert!(!DRIVE_TOOLS.contains(&"clear_site_data"));
+        assert!(!WRITE_TOOLS.contains(&"clear_site_data"));
+        assert!(external_may_call("clear_site_data"));
+    }
+
+    /// Nothing an outside agent reaches clears more than one origin. Every other
+    /// tool that clears or deletes (cookies, storage, service workers and their
+    /// caches, the console, rules) stays a write for outside callers.
+    #[test]
+    fn profile_wide_clears_stay_closed_to_outside_callers() {
+        for name in [
+            "cookie_delete",
+            "local_storage_clear",
+            "session_storage_clear",
+            "sw_unregister",
+        ] {
+            assert!(WRITE_TOOLS.contains(&name), "{name}");
+            assert!(!external_may_call(name), "{name}");
+        }
+        let clears = |name: &str| {
+            [
+                "clear",
+                "delete",
+                "remove",
+                "unregister",
+                "wipe",
+                "purge",
+                "reset",
+            ]
+            .iter()
+            .any(|word| name.split('_').any(|part| part == *word))
+        };
+        for name in READ_TOOLS
+            .iter()
+            .chain(DRIVE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
+            .filter(|name| clears(name))
+        {
+            assert_eq!(*name, "clear_site_data", "{name} clears and is open");
+        }
+    }
+
     #[test]
     fn refusal_names_the_tool_and_where_to_do_it() {
         let text = refusal_message("cookie_list");
@@ -386,6 +441,7 @@ mod tests {
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
             .copied()
             .collect();
         let count = all.len();

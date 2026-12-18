@@ -7110,6 +7110,7 @@ dependencies = [
 name = "rever-tools-page"
 version = "0.0.0"
 dependencies = [
+ "psl",
  "regex",
  "rever-core",
  "rever-tools-api",

@@ -109,6 +109,20 @@ drive tools on it are refused with "the user has control of this tab". Reading
 it still works. The user can also take a tab from you by clicking or typing in
 it; wait for it the same way.
 
+## Clearing one site
+
+When the user wants one site signed out or reset, call
+`clear_site_data --origin https://example.com --types cookies --types localStorage`
+(`sessionStorage` too if needed). It clears one exact origin and nothing else.
+Outside Rever the owner is asked on the pill of your tab every time, and
+nothing is cleared unless they press Allow. Cookies cleared are the ones pages of that origin receive: the
+host's own and the parent domain cookies it reads (`.example.com` for
+`www.example.com`). Other sub-domains keep their own cookies but lose a shared
+parent domain cookie too. The reply gives counts only. Open tabs keep their page
+state, so reload them yourself to see the signed-out state. A sign-in wall alone
+is no reason to clear: hand the tab to the user instead. The whole profile
+cannot be cleared, and `cookie_delete` and the storage clear tools stay closed.
+
 ## Reverse an API only when asked
 
 ```sh
