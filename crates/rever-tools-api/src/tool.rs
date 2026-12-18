@@ -277,7 +277,7 @@ impl TabRef {
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .map(|n| Some(TabRef::Index(n)))
-                .ok_or_else(|| "tab index must be >= 0".to_owned()),
+                .ok_or_else(bad),
             Some(Value::String(text)) => {
                 let text = text.trim();
                 if let Some(number) = text.strip_prefix('t') {

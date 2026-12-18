@@ -309,13 +309,14 @@ impl Tool for CloseTab {
 }
 
 fn tab_server(
+    label: &str,
     browser: Arc<UserTabAndPopup>,
     options: ServerOptions,
 ) -> rever_control_server::ToolServer {
     let mut registry = ToolRegistry::default();
     registry.register(CloseTab);
     registry.register(Named("browser_click", Arc::default()));
-    let context = ToolContext::new(Arc::default(), browser, data_dir("tabs"));
+    let context = ToolContext::new(Arc::default(), browser, data_dir(label));
     start_with(Arc::new(registry), Arc::new(context), options).unwrap()
 }
 
@@ -337,7 +338,7 @@ fn an_outside_agent_cannot_close_a_user_tab() {
         ..ServerOptions::default()
     };
     let browser = Arc::new(UserTabAndPopup::default());
-    let server = tab_server(browser.clone(), outside);
+    let server = tab_server("tco", browser.clone(), outside);
     let reply = call_on(&server, "browser_tabs", json!({ "tab": 1 }));
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert!(
@@ -352,7 +353,7 @@ fn an_outside_agent_cannot_close_a_user_tab() {
     );
     assert_eq!(*browser.closed.lock().unwrap(), [2]);
     // The app's own agents keep closing any tab.
-    let inside = tab_server(browser.clone(), ServerOptions::default());
+    let inside = tab_server("tci", browser.clone(), ServerOptions::default());
     let reply = call_on(&inside, "browser_tabs", json!({ "tab": 1 }));
     assert_eq!(
         reply["result"]["content"][0]["text"], "closed t1",
@@ -367,7 +368,7 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
         ..ServerOptions::default()
     };
     let browser = Arc::new(UserTabAndPopup::default());
-    let server = tab_server(browser.clone(), outside);
+    let server = tab_server("tp", browser.clone(), outside);
     let reply = call_on(&server, "browser_click", json!({ "ref": "e1" }));
     let notes = reply["result"]["content"].to_string();
     assert!(

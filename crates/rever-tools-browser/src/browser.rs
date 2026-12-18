@@ -1331,6 +1331,35 @@ tool!(
     }
 );
 
+/// What an outside caller is told when its `dom_extract` selector tests `value`.
+const VALUE_SELECTOR: &str = "dom_extract may not test the value attribute in its selector. \
+    Read the page with browser_snapshot instead.";
+
+/// Whether a CSS selector tests the `value` attribute (`[value^="h"]`, `[ VALUE ]`,
+/// `[*|value]`), or names an attribute with an escape that could spell it. The match
+/// count would then tell an outside caller, letter by letter, what a password field
+/// holds.
+fn tests_value_attribute(selector: &str) -> bool {
+    let selector = selector.to_ascii_lowercase();
+    if selector.contains("@value") {
+        return true;
+    }
+    selector.split('[').skip(1).any(|segment| {
+        let inside = segment.split(']').next().unwrap_or_default();
+        // `*|value` names the attribute in any namespace.
+        let inside = inside.trim_start().trim_start_matches("*|");
+        let name: String = inside
+            .chars()
+            .take_while(|c| !matches!(c, '=' | '~' | '^' | '$' | '*' | '!'))
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        // `|=` is an operator, `ns|value` a namespace: the name is after the bar.
+        let name = name.trim_end_matches('|');
+        let name = name.rsplit('|').next().unwrap_or_default();
+        inside.contains('\\') || name == "value"
+    })
+}
+
 tool!(
     DomExtract,
     ToolDef::new(
@@ -1364,6 +1393,9 @@ tool!(
     ),
     |ctx, args| {
         let selector = args.str("selector");
+        if is_external() && tests_value_attribute(selector) {
+            return Err(VALUE_SELECTOR.to_owned());
+        }
         let fields = args
             .opt_strings("fields")
             .filter(|fields| !fields.is_empty());
@@ -3307,6 +3339,44 @@ mod tests {
             call(&BrowserTabs, &ctx, json!({ "action": "open" })).await,
             Err("url required for action \"open\"".to_owned())
         );
+    }
+
+    #[test]
+    fn a_selector_that_tests_the_value_attribute_is_spotted() {
+        for selector in [
+            "input[type=password][value^=\"h\"]",
+            "input[ VALUE ]",
+            "input[*|value]",
+            "input[value|=a]",
+            "input[v\\61lue=x]",
+            ":is(form [value$=\"1\"])",
+            "//input[@value='h']",
+        ] {
+            assert!(tests_value_attribute(selector), "{selector}");
+        }
+        for selector in [
+            "input[type=password]",
+            "a[data-value=x]",
+            "ul.list > li",
+            "#value",
+        ] {
+            assert!(!tests_value_attribute(selector), "{selector}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_caller_may_not_test_a_value_in_a_dom_extract_selector() {
+        use rever_tools_api::caller::as_external;
+        let page = json!({ "matched": 0, "items": [] });
+        let (browser, ctx) = context(FakeBrowser::answering([Ok(page)]));
+        let args = json!({ "selector": "input[type=password][value^=\"h\"]" });
+        assert_eq!(
+            as_external(call(&DomExtract, &ctx, args.clone())).await,
+            Err(VALUE_SELECTOR.to_owned())
+        );
+        assert!(browser.calls().is_empty());
+        // The app's own agents keep their selectors.
+        assert!(call(&DomExtract, &ctx, args).await.is_ok());
     }
 
     fn tab(number: u32, owner: TabOwner) -> TabInfo {

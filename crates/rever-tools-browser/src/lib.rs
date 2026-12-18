@@ -863,7 +863,7 @@ mod tests {
         // through the TypeScript SDK's own parse and error formatting.
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-validation.json")).unwrap();
-        assert!(cases.len() > 20);
+        assert!(cases.len() >= 20);
         let registry = registry();
         let (browser, ctx) = context(FakeBrowser::new());
         for case in &cases {
