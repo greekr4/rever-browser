@@ -13,24 +13,32 @@ use crate::VERSION;
 
 const LATEST: &str = "https://api.github.com/repos/greekr4/rever-browser/releases/latest";
 const PAGES: &str = "https://github.com/greekr4/rever-browser/releases/";
+const DOWNLOADS: &str = "https://github.com/greekr4/rever-browser/releases/download/";
+const APP: &str = "Rever Browser.app";
 const TEAM_ID: &str = "ZTWQ35RAJP";
+/// A Developer ID certificate chain from Apple, our team and our bundle id.
+const REQUIREMENT: &str = "=anchor apple generic and identifier \"io.greekr4.reverbrowser\" and certificate leaf[subject.OU] = \"ZTWQ35RAJP\"";
 const DAY: u64 = 24 * 60 * 60;
 
 type Version = [u64; 3];
 
 struct Release {
     version: Version,
-    page: String,
     dmg: Option<String>,
 }
 
+/// `X.Y.Z` or `vX.Y.Z`, digits only.
 fn parse_version(text: &str) -> Option<Version> {
-    let mut parts = text.trim_start_matches('v').split('.').map(str::parse);
-    let version = [
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    ];
+    let mut parts = text
+        .strip_prefix('v')
+        .unwrap_or(text)
+        .split('.')
+        .map(|part| {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        });
+    let version = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(version)
 }
 
@@ -42,6 +50,11 @@ fn current() -> Version {
     parse_version(VERSION).expect("workspace version is X.Y.Z")
 }
 
+/// Built from the parsed version, never taken from the reply.
+fn release_page(version: Version) -> String {
+    format!("{PAGES}tag/v{}", show(version))
+}
+
 /// The asset suffix release builds use for this Mac.
 fn arch() -> &'static str {
     match env::consts::ARCH {
@@ -50,29 +63,49 @@ fn arch() -> &'static str {
     }
 }
 
-/// A plain GET that sends nothing but the URL and `revb/<version>`.
-fn curl(url: &str, max_secs: u32, out: Option<&Path>) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-sfL", "--max-time", &max_secs.to_string()])
+/// `/usr/bin/<name>`. Debug builds let tests swap in logged stand ins.
+fn tool(name: &str) -> PathBuf {
+    let dir = env::var_os("REVER_TEST_TOOL_DIR").filter(|_| cfg!(debug_assertions));
+    dir.map_or_else(|| PathBuf::from("/usr/bin"), PathBuf::from)
+        .join(name)
+}
+
+/// Whether revb may fetch `url`: GitHub over https, plus `file://`
+/// fixtures in debug builds.
+fn allowed(url: &str, prefix: &str) -> bool {
+    url.starts_with(prefix) || (cfg!(debug_assertions) && url.starts_with("file:///"))
+}
+
+/// A plain https GET that sends nothing but the URL and `revb/<version>`
+/// (`-q` skips `~/.curlrc`).
+fn curl(url: &str, max_secs: u32, max_bytes: u64, out: Option<&Path>) -> Result<Vec<u8>, String> {
+    let proto = if cfg!(debug_assertions) {
+        "=https,file"
+    } else {
+        "=https"
+    };
+    let mut cmd = Command::new(tool("curl"));
+    cmd.args(["-q", "-sfLg", "--proto", proto, "--proto-redir", "=https"])
+        .args(["--max-time", &max_secs.to_string()])
+        .args(["--max-filesize", &max_bytes.to_string()])
         .args(["-A", &format!("revb/{VERSION}")]);
     if let Some(out) = out {
         cmd.arg("-o").arg(out);
     }
-    let done = cmd
-        .arg(url)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run curl: {e}"))?;
+    let done = output(cmd.arg("--").arg(url))?;
     if !done.status.success() {
         return Err(format!("could not download {url}"));
     }
     Ok(done.stdout)
 }
 
-/// The latest release. `REVER_RELEASE_URL` points tests at a fixture file.
+/// The latest release. Debug builds read `REVER_RELEASE_URL` for fixtures.
 fn latest(max_secs: u32) -> Result<Release, String> {
-    let url = env::var("REVER_RELEASE_URL").unwrap_or_else(|_| LATEST.into());
-    let release: Value = serde_json::from_slice(&curl(&url, max_secs, None)?)
+    let url = env::var("REVER_RELEASE_URL")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .unwrap_or_else(|| LATEST.into());
+    let release: Value = serde_json::from_slice(&curl(&url, max_secs, 5_000_000, None)?)
         .map_err(|e| format!("unexpected release reply: {e}"))?;
     let tag = release["tag_name"].as_str().unwrap_or_default();
     let version = parse_version(tag).ok_or_else(|| format!("unexpected release tag {tag:?}"))?;
@@ -84,12 +117,7 @@ fn latest(max_secs: u32) -> Result<Release, String> {
         .find(|asset| asset["name"].as_str().is_some_and(|n| n.ends_with(&suffix)))
         .and_then(|asset| asset["browser_download_url"].as_str())
         .map(str::to_owned);
-    // Only this repo's page is ever handed to `open`.
-    let page = release["html_url"]
-        .as_str()
-        .filter(|url| url.starts_with(PAGES))
-        .map_or_else(|| format!("{PAGES}latest"), str::to_owned);
-    Ok(Release { version, page, dmg })
+    Ok(Release { version, dmg })
 }
 
 /// Whether `key` is set to something other than empty or `0`.
@@ -97,9 +125,14 @@ fn env_on(key: &str) -> bool {
     env::var(key).is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Off for the app's own agents, harnesses and tests (`REVER_NO_LAUNCH`).
+/// Set for the app's own agents, harnesses and tests.
+fn no_launch() -> bool {
+    env_on("REVER_NO_LAUNCH")
+}
+
+/// Off with `REVER_NO_UPDATE_CHECK` and for `REVER_NO_LAUNCH` callers.
 pub fn check_enabled() -> bool {
-    !env_on("REVER_NO_UPDATE_CHECK") && !env_on("REVER_NO_LAUNCH")
+    !env_on("REVER_NO_UPDATE_CHECK") && !no_launch()
 }
 
 /// `~/Library/Caches/revb` on macOS, the XDG cache folder elsewhere.
@@ -124,7 +157,7 @@ pub fn notice(cache: &Path, now: u64) -> Option<String> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|state| state["checked"].as_u64());
-    if checked.is_some_and(|at| now.saturating_sub(at) < DAY) {
+    if checked.is_some_and(|at| at <= now && now - at < DAY) {
         return None;
     }
     // Stamp first so offline or parallel calls do not each wait on the network.
@@ -137,7 +170,7 @@ pub fn notice(cache: &Path, now: u64) -> Option<String> {
         json!({ "checked": now, "latest": latest }).to_string(),
     );
     (release.version > current()).then(|| {
-        format!("[revb:notice] Rever {latest} is available. Run revb upgrade after your task.")
+        format!("[revb:notice] Rever {latest} is available. Tell the user after your task. They can run revb upgrade.")
     })
 }
 
@@ -148,53 +181,75 @@ fn output(cmd: &mut Command) -> Result<Output, String> {
         .map_err(|e| format!("cannot run {:?}: {e}", cmd.get_program()))
 }
 
-fn open(target: &Path) -> Result<(), String> {
-    match output(Command::new("open").arg(target))? {
+fn open(target: &str) -> Result<(), String> {
+    match output(Command::new(tool("open")).arg(target))? {
         done if done.status.success() => Ok(()),
-        _ => Err(format!("could not open {}", target.display())),
+        _ => Err(format!("could not open {target}")),
     }
 }
 
-/// `TeamIdentifier=` from `codesign -dv`; an ad hoc signature says `not set`.
-fn team_id(info: &str) -> Option<&str> {
-    info.lines()
-        .find_map(|line| line.strip_prefix("TeamIdentifier="))
-        .filter(|team| *team != "not set")
+/// The image root holds our app as a real folder and nothing else a user
+/// sees, except the usual link to /Applications. Hidden entries stay
+/// hidden in Finder, but a hidden app is refused too.
+fn the_app(mount: &Path) -> Result<PathBuf, String> {
+    let mut app = None;
+    let unreadable = |e: std::io::Error| format!("cannot read the disk image: {e}");
+    for entry in fs::read_dir(mount).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let (path, kind) = (entry.path(), entry.file_type().map_err(unreadable)?);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_app = Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        let applications_link = name == "Applications"
+            && kind.is_symlink()
+            && fs::read_link(&path).is_ok_and(|to| to == Path::new("/Applications"));
+        if name == APP && kind.is_dir() {
+            app = Some(path);
+        } else if !applications_link && (is_app || !name.starts_with('.')) {
+            return Err(format!("it holds {name:?} at its top level"));
+        }
+    }
+    app.ok_or_else(|| format!("it has no {APP} folder"))
 }
 
-/// The one app in the mounted image carries a valid signature from our team.
-fn check_app(mount: &Path) -> Result<(), String> {
-    let apps: Vec<_> = fs::read_dir(mount)
-        .map_err(|e| format!("cannot read the disk image: {e}"))?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
-        .collect();
-    let [app] = apps.as_slice() else {
-        return Err(format!("it holds {} apps instead of one", apps.len()));
-    };
-    let strict = output(
-        Command::new("codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(app),
+/// The app's signature chains to Apple and names our team and bundle id,
+/// and the app is the version the release says.
+fn check_app(mount: &Path, version: Version) -> Result<(), String> {
+    let app = the_app(mount)?;
+    let signed = output(
+        Command::new(tool("codesign"))
+            .args(["--verify", "--deep", "--strict", "-R", REQUIREMENT])
+            .arg(&app),
     )?;
-    if !strict.status.success() {
-        return Err("its app has no valid code signature".into());
+    if !signed.status.success() {
+        return Err(format!(
+            "its app is not signed by the Rever developer (team {TEAM_ID})"
+        ));
     }
-    let info = output(Command::new("codesign").arg("-dv").arg(app))?;
-    match team_id(&String::from_utf8_lossy(&info.stderr)) {
-        Some(TEAM_ID) => Ok(()),
-        team => Err(format!(
-            "its app is signed by team {}, not {TEAM_ID}",
-            team.unwrap_or("none")
-        )),
+    let plist = app.join("Contents/Info.plist");
+    let read = output(
+        Command::new(tool("plutil"))
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(&plist),
+    )?;
+    let found = String::from_utf8_lossy(&read.stdout);
+    let found = found.strip_suffix('\n').unwrap_or(&found);
+    if !read.status.success() || found != show(version) {
+        return Err(format!(
+            "its app is version {found:?}, not {}",
+            show(version)
+        ));
     }
+    Ok(())
 }
 
 /// Mounts the dmg read only and hidden from Finder, checks it, unmounts it.
-fn verify(dmg: &Path, mount: &Path) -> Result<(), String> {
+fn verify(dmg: &Path, mount: &Path, version: Version) -> Result<(), String> {
+    let refused = |why: String| format!("refused the download: {why}. It was deleted.");
     fs::create_dir_all(mount).map_err(|e| e.to_string())?;
     let attach = output(
-        Command::new("hdiutil")
+        Command::new(tool("hdiutil"))
             .args([
                 "attach",
                 "-nobrowse",
@@ -207,49 +262,112 @@ fn verify(dmg: &Path, mount: &Path) -> Result<(), String> {
             .arg(dmg),
     )?;
     if !attach.status.success() {
-        return Err("macOS cannot open it as a disk image".into());
+        return Err(refused("macOS cannot open it as a disk image".into()));
     }
-    let checked = check_app(mount);
-    let _ = output(
-        Command::new("hdiutil")
+    let checked = check_app(mount, version);
+    let detach = output(
+        Command::new(tool("hdiutil"))
             .args(["detach", "-quiet", "-force"])
             .arg(mount),
-    );
-    checked
+    )?;
+    if !detach.status.success() {
+        return Err(format!(
+            "could not unmount the checked disk image at {}. Run hdiutil detach on it.",
+            mount.display()
+        ));
+    }
+    checked.map_err(refused)
+}
+
+/// Marks the dmg as downloaded, as a browser does, so Gatekeeper checks
+/// the app on its first start.
+#[cfg(target_os = "macos")]
+fn quarantine(file: &Path, now: u64) -> Result<(), String> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(file.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let value = format!("0081;{now:08x};revb;");
+    // SAFETY: both strings are NUL terminated and `value` outlives the call.
+    let done = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not mark the download: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn quarantine(_file: &Path, _now: u64) -> Result<(), String> {
+    Ok(())
 }
 
 /// `revb upgrade`: download, check and open the new dmg. The user replaces
 /// the app; revb never quits or replaces the running one.
 pub fn upgrade() -> Result<String, String> {
+    if no_launch() {
+        return Err(
+            "revb upgrade is for the user, not for agents (REVER_NO_LAUNCH is set). Tell the user a new Rever is available."
+                .into(),
+        );
+    }
     let release = latest(15)?;
     let version = show(release.version);
     if release.version <= current() {
         return Ok(format!("Rever {VERSION} is the latest version."));
     }
-    let Some(url) = release.dmg.filter(|_| cfg!(target_os = "macos")) else {
-        let page = &release.page;
-        if cfg!(target_os = "macos") {
-            open(Path::new(page))?;
-        }
-        return Ok(format!(
-            "Rever {version} has no dmg for this computer ({}). Get it from the release page: {page}",
-            arch()
+    let page = release_page(release.version);
+    if let Some(url) = release.dmg.filter(|_| cfg!(target_os = "macos")) {
+        return download(&url, release.version);
+    }
+    if cfg!(target_os = "macos") {
+        open(&page)?;
+    }
+    Ok(format!(
+        "Rever {version} has no dmg for this computer ({}). Get it from the release page: {page}",
+        arch()
+    ))
+}
+
+fn download(url: &str, version: Version) -> Result<String, String> {
+    if !allowed(url, DOWNLOADS) {
+        return Err(format!(
+            "refused the release: its dmg link is not under {DOWNLOADS}"
         ));
-    };
+    }
+    let shown = show(version);
+    // Every early return drops `dir`, which deletes the download.
     let dir = tempfile::Builder::new()
         .prefix("revb-upgrade-")
         .tempdir()
         .map_err(|e| format!("cannot make a temp folder: {e}"))?;
-    let dmg = dir.path().join(format!("Rever-Browser-{version}.dmg"));
-    println!("Downloading Rever {version}...");
-    curl(&url, 900, Some(&dmg))?;
-    // Returning early drops `dir`, which deletes the refused download.
-    verify(&dmg, &dir.path().join("mount"))
-        .map_err(|why| format!("refused the download: {why}. It was deleted."))?;
+    let dmg = dir.path().join(format!("Rever-Browser-{shown}.dmg"));
+    println!("Downloading Rever {shown}...");
+    curl(url, 900, 1_000_000_000, Some(&dmg))?;
+    let mount = dir.path().join("mount");
+    verify(&dmg, &mount, version)?;
+    let _ = fs::remove_dir(&mount);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |at| at.as_secs());
+    quarantine(&dmg, now)?;
+    open(&dmg.to_string_lossy())?;
     let _kept = dir.keep();
-    open(&dmg)?;
     Ok(format!(
-        "Rever {version} is signed by team {TEAM_ID} and open in Finder: {}\n\
+        "Rever {shown} is open in a Finder window: {}\n\
+         revb checked three things. Its app is signed with an Apple developer certificate of team {TEAM_ID}. \
+         Its bundle id is io.greekr4.reverbrowser. Its version is {shown}.\n\
+         The release is not notarized yet, so macOS may ask before its first start.\n\
          Finish your task, quit Rever, drag Rever Browser onto Applications to replace the old app and start it again.\n\
          Then run revb skill again to read the guide for the new version.",
         dmg.display()
@@ -264,16 +382,40 @@ mod tests {
     fn versions_compare_by_number_and_reject_other_tags() {
         assert_eq!(parse_version("v0.3.10"), Some([0, 3, 10]));
         assert!(parse_version("v0.3.10") > parse_version("0.3.9"));
-        for bad in ["v0.3", "v0.3.2.1", "v0.3.2-beta", "latest", ""] {
+        assert_eq!(parse_version("0.3.2"), Some([0, 3, 2]));
+        for bad in [
+            "v0.3",
+            "v0.3.2.1",
+            "v0.3.2-beta",
+            "latest",
+            "",
+            "vv0.3.2",
+            "v+1.+2.+3",
+            "v1..2",
+        ] {
             assert_eq!(parse_version(bad), None, "{bad}");
         }
     }
 
     #[test]
-    fn team_id_ignores_ad_hoc_signatures() {
-        let signed = "Executable=/x\nIdentifier=dev.rever\nTeamIdentifier=ZTWQ35RAJP\n";
-        assert_eq!(team_id(signed), Some(TEAM_ID));
-        assert_eq!(team_id("Signature=adhoc\nTeamIdentifier=not set\n"), None);
-        assert_eq!(team_id("code object is not signed at all\n"), None);
+    fn release_page_comes_from_the_version_only() {
+        assert_eq!(
+            release_page([1, 2, 3]),
+            "https://github.com/greekr4/rever-browser/releases/tag/v1.2.3"
+        );
+    }
+
+    #[test]
+    fn only_github_download_links_are_fetched() {
+        let ok = "https://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg";
+        assert!(allowed(ok, DOWNLOADS));
+        for bad in [
+            "http://github.com/greekr4/rever-browser/releases/download/v1.2.3/a.dmg",
+            "-o/tmp/x https://github.com/greekr4/rever-browser/releases/download/",
+            "https://github.com/greekr4/rever-browser/releases/downloadx",
+            "https://evil.example/greekr4/rever-browser/releases/download/a.dmg",
+        ] {
+            assert!(!allowed(bad, DOWNLOADS), "{bad}");
+        }
     }
 }

@@ -217,7 +217,7 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                 }
             }
             if last {
-                results.pop().unwrap_or_default()
+                results.pop().unwrap_or_else(|| json!([]))
             } else {
                 Value::Array(results)
             }

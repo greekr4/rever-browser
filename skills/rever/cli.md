@@ -133,7 +133,10 @@ seconds, `REVER_USER_DATA_DIR` a non-default data folder.
 Use `revb run --last` when only the end state matters, for example clicks
 followed by one snapshot. A failed step prints only its error on stderr. Once a
 day revb asks GitHub for the latest release and may print
-`[revb:notice] Rever X.Y.Z is available.` on stderr. Finish your task first,
-then tell the user. `revb upgrade` downloads the new dmg, checks that Rever's
-developer signed it and opens it. After the user replaces the app, run
-`revb skill` again. `REVER_NO_UPDATE_CHECK=1` turns the check off.
+`[revb:notice] Rever X.Y.Z is available. Tell the user after your task. They can run revb upgrade.`
+on stderr. Do what it says, and do not run `revb upgrade` yourself. Keep stderr
+out of output you parse as JSON. `revb upgrade` is for the user. It downloads
+the new dmg and checks the signature and version of the app inside. Then it
+opens the dmg in a Finder window. The release is not notarized yet, so macOS may ask before
+the first start. After the user replaces the app, run `revb skill` again.
+`REVER_NO_UPDATE_CHECK=1` turns the check off.
