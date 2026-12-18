@@ -1034,7 +1034,9 @@ tool!(
     }
 );
 
-gesture_tool!(
+// Not a gesture_tool: the 30 s limit of a gesture would cut the user's 2 minutes to
+// answer. The attach itself runs under that limit (gestures::bounded).
+tool!(
     BrowserFileUpload,
     ToolDef::new(
         "browser_file_upload",
@@ -1056,7 +1058,7 @@ gesture_tool!(
             let guard = crate::upload::Guard::of_process(&ctx.data_dir);
             crate::upload::upload_for_outside(ctx, r, &paths, &guard).await?
         } else {
-            upload_to_ref(ctx, r, &paths, None).await?
+            crate::gestures::bounded(ctx, upload_to_ref(ctx, r, &paths, None)).await?
         };
         Ok(snapshot_after(ctx, &format!("attached {attached} file(s) to {r}")).await)
     }

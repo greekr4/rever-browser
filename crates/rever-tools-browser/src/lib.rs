@@ -644,6 +644,8 @@ pub(crate) mod test_support {
         /// changing before the answer.
         #[allow(clippy::type_complexity)]
         pub on_approval: Mutex<Option<Box<dyn FnOnce(&FakeBrowser) + Send>>>,
+        /// How long the user takes to answer an approval.
+        pub approval_delay: std::time::Duration,
         /// Takes armed files, recorded as `arm:t<number>:<origin>:<paths>` (`-` for no
         /// target); without it arming files is unsupported, as in an engine without pickers.
         pub accepts_files: bool,
@@ -888,6 +890,7 @@ pub(crate) mod test_support {
                 if let Some(hook) = hook {
                     hook(self);
                 }
+                tokio::time::sleep(self.approval_delay).await;
                 let next = self.approvals.lock().unwrap().pop_front();
                 Ok(next.unwrap_or(Approval::TimedOut))
             })

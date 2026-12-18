@@ -554,7 +554,10 @@ pub async fn upload_for_outside(
     // user can still change it until the page reads it (up to COPY_KEEP); hand the
     // engine an open descriptor if it ever takes one.
     let copied = copy.path.to_str().ok_or_else(|| refusal(path))?.to_owned();
-    let attached = upload_to_ref(ctx, r, &[&copied], Some((number, site))).await?;
+    // Only the attach is a gesture under its time limit; the wait for Allow above is not.
+    let attached =
+        crate::gestures::bounded(ctx, upload_to_ref(ctx, r, &[&copied], Some((number, site))))
+            .await?;
     copy.keep();
     Ok(attached)
 }
@@ -917,6 +920,39 @@ mod tests {
         assert_eq!(arms[1], "arm:-:-:");
         // The copy stays for the page to read.
         assert_eq!(copies(&ctx), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_users_answer_may_take_longer_than_the_gesture_limit() {
+        let (browser, ctx, home) = page().await;
+        // The fake is behind an Arc: rebuild it with a slow answer.
+        drop((browser, ctx));
+        let slow = FakeBrowser {
+            accepts_files: true,
+            approval_delay: Duration::from_secs(90),
+            ..FakeBrowser::new()
+        };
+        *slow.tabs.lock().unwrap() = vec![TabInfo {
+            url: "https://a.test/form".into(),
+            active: true,
+            number: 3,
+            opened_by: TabOwner::Agent,
+            control: Some(ControlState::Agent),
+            ..TabInfo::default()
+        }];
+        let (browser, ctx) = context(slow);
+        snapshotter(&ctx)
+            .take_snapshot(ctx.browser.as_ref(), Default::default())
+            .await
+            .unwrap();
+        let file = home.file("Downloads/report.pdf", "pdf");
+        answer(&browser, Approval::Allowed);
+        *browser.evaluations.lock().unwrap() =
+            [Ok(json!("[[]]")), Ok(json!("[[[\"report.pdf\",3,1]]]"))].into();
+        // From outside a gesture stops after 30 s; the user answered after 90 s.
+        let result = as_external(upload_for_outside(&ctx, "r1", &[&file], &home.guard())).await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(approvals(&browser).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
