@@ -96,7 +96,7 @@ impl Tool for HeaderPresetList {
     // schema, so whatever was sent was accepted.
     fn call<'a>(&'a self, ctx: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
-            let list: Vec<Value> = ctx.state::<HeaderPresets>().with(|presets| {
+            let mut list: Vec<Value> = ctx.state::<HeaderPresets>().with(|presets| {
                 presets
                     .iter()
                     .map(|p| {
@@ -110,6 +110,11 @@ impl Tool for HeaderPresetList {
                     })
                     .collect()
             });
+            // A preset can hold a bearer token or a cookie the user typed in.
+            if rever_tools_api::caller::is_external() {
+                list.iter_mut()
+                    .for_each(rever_core::secret_scan::mask_credential_headers);
+            }
             ok(json_stringify(&Value::Array(list), true))
         })
     }

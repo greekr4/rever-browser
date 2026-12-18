@@ -37,18 +37,22 @@ fn traffic(ctx: &ToolContext) -> MutexGuard<'_, TrafficStore> {
     ctx.traffic.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// `ok(JSON.stringify(value, null, 2))`. A caller outside the app gets URL
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
 /// credentials masked, as in a signed script URL.
-fn ok_pretty(value: &impl Serialize) -> ToolResult {
-    let text = if rever_tools_api::caller::is_external() {
+fn pretty(value: &impl Serialize) -> serde_json::Result<String> {
+    if rever_tools_api::caller::is_external() {
         serde_json::to_value(value).and_then(|mut value| {
             rever_core::secret_scan::mask_urls_in(&mut value);
             serde_json::to_string_pretty(&value)
         })
     } else {
         serde_json::to_string_pretty(value)
-    };
-    match text {
+    }
+}
+
+/// `ok(JSON.stringify(value, null, 2))`, masked as [`pretty`] masks.
+fn ok_pretty(value: &impl Serialize) -> ToolResult {
+    match pretty(value) {
         Ok(text) => ok(text),
         Err(e) => err(e.to_string()),
     }

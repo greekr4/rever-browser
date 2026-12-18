@@ -121,7 +121,7 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
     };
     let input = CodegenInput {
         method: &entry.method,
-        url: &entry.url,
+        url: &crate::shown_url(&entry.url),
         request_headers: entry.request_headers.as_ref(),
         request_post_data: entry.request_post_data.as_deref(),
     };

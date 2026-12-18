@@ -37,6 +37,16 @@ fn traffic(ctx: &ToolContext) -> MutexGuard<'_, TrafficStore> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A captured URL as the caller may see it: credential values masked for a
+/// caller outside the app, whole for the app itself.
+fn shown_url(url: &str) -> std::borrow::Cow<'_, str> {
+    if rever_tools_api::caller::is_external() {
+        rever_core::secret_scan::mask_url_secrets(url)
+    } else {
+        url.into()
+    }
+}
+
 /// What the tests of every module share.
 #[cfg(test)]
 pub(crate) mod testing {
@@ -127,5 +137,60 @@ mod tests {
                 assert!(known, "{}: {name}", def.name);
             }
         }
+    }
+
+    /// A READ tool hands an outside caller no credential value of a captured
+    /// URL, and hands the app the whole URL.
+    #[tokio::test]
+    async fn read_tools_mask_captured_url_secrets_for_external_callers() {
+        use rever_core::traffic::RequestPatch;
+        use rever_tools_api::caller::as_external;
+        use rever_tools_api::tool::ToolContext;
+        use serde_json::json;
+
+        use crate::testing::{headers, run, store};
+
+        let url = "https://a.test/cb?code=s3cr3t-code&state=s&t=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
+        let ctx = ToolContext::for_tests();
+        store(
+            &ctx,
+            RequestPatch {
+                request_id: "r1".into(),
+                url: Some(url.into()),
+                method: Some("GET".into()),
+                resource_type: Some("Document".into()),
+                response_headers: Some(headers(&[("x-frame-options", "DENY")])),
+                response_body: Some("eval(atob('x'))".into()),
+                ..RequestPatch::default()
+            },
+        );
+        let calls: [(&dyn rever_tools_api::tool::Tool, serde_json::Value); 4] = [
+            (&security_inspect::SecurityInspect, json!({})),
+            (&antibot::DetectAntibotVm, json!({ "requestId": "r1" })),
+            (
+                &auth::ExportClient,
+                json!({ "requestId": "r1", "lang": "curl" }),
+            ),
+            (&auth::ExportPythonClient, json!({ "requestId": "r1" })),
+        ];
+        for (tool, args) in calls {
+            let name = tool.def().name;
+            let (failed, inside) = run(tool, &ctx, args.clone()).await;
+            assert!(!failed, "{name}: {inside}");
+            assert!(inside.contains("s3cr3t-code"), "{name}: {inside}");
+            let (_, outside) = as_external(run(tool, &ctx, args)).await;
+            assert!(!outside.contains("s3cr3t-code"), "{name}: {outside}");
+            assert!(!outside.contains("eyJzdWIiOiIxIn0"), "{name}: {outside}");
+            assert!(outside.contains("state=s"), "{name}: {outside}");
+        }
+
+        let save = json!({ "name": "mine", "headers": { "Authorization": "Bearer s3cr3t-bearer", "X-A": "1" } });
+        assert!(!run(&crate::headers::HeaderPresetSave, &ctx, save).await.0);
+        let (_, inside) = run(&crate::headers::HeaderPresetList, &ctx, json!({})).await;
+        assert!(inside.contains("s3cr3t-bearer"), "{inside}");
+        let (_, outside) =
+            as_external(run(&crate::headers::HeaderPresetList, &ctx, json!({}))).await;
+        assert!(!outside.contains("s3cr3t-bearer"), "{outside}");
+        assert!(outside.contains("\"X-A\": \"1\""), "{outside}");
     }
 }

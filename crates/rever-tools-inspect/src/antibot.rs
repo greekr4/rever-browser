@@ -178,7 +178,7 @@ fn detect_antibot_vm(ctx: &ToolContext, request_id: &str) -> ToolResult {
     };
     let mut out = Map::new();
     out.insert("requestId".into(), json!(request_id));
-    out.insert("url".into(), json!(url));
+    out.insert("url".into(), json!(crate::shown_url(&url)));
     out.insert("score".into(), json!(score));
     out.insert("verdict".into(), json!(verdict));
     out.insert("recommendation".into(), json!(recommendation));

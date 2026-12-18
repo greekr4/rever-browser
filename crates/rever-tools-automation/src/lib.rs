@@ -87,9 +87,14 @@ pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
-/// `JSON.stringify(value, null, 2)`.
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
+/// credentials masked, as in a macro step that opens a sign-in link.
 pub(crate) fn pretty(value: &impl serde::Serialize) -> String {
-    js::json_stringify(&serde_json::to_value(value).unwrap_or(Value::Null), true)
+    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
+    if rever_tools_api::caller::is_external() {
+        rever_core::secret_scan::mask_urls_in(&mut value);
+    }
+    js::json_stringify(&value, true)
 }
 
 /// A panic in another call must not take the shared state down with it.
@@ -371,5 +376,20 @@ mod tests {
             "{\n  \"deleted\": true\n}"
         );
         assert_eq!(pretty(&json!([])), "[]");
+    }
+
+    /// `list_macros`, `get_macro` and `cli_list` answer through `pretty`.
+    #[tokio::test]
+    async fn pretty_masks_url_credentials_for_external_callers_only() {
+        let value = json!({ "steps": [{
+            "tool": "browser_navigate",
+            "args": { "url": "https://a.test/reset/0123456789abcdefghij?access_token=s3cr3t&q=1" }
+        }] });
+        assert!(pretty(&value).contains("access_token=s3cr3t"));
+        let outside = rever_tools_api::caller::as_external(async { pretty(&value) }).await;
+        assert!(
+            outside.contains("https://a.test/reset/****?access_token=****&q=1"),
+            "{outside}"
+        );
     }
 }
