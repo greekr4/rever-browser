@@ -252,12 +252,74 @@ impl TabOwner {
         }
     }
 
-    /// Why a caller may not close a tab this owner opened: an outside caller closes
-    /// only agent tabs. The app's own agents may close any of them.
+    /// Why a caller may not close a tab this owner opened. Only outside callers close
+    /// tabs through tools, and only agent tabs; the app's own agents and scan workers
+    /// never close a tab.
     pub fn close_refusal(self, external: bool) -> Option<&'static str> {
-        (external && self != TabOwner::Agent)
+        if !external {
+            return Some(CLOSE_IS_FOR_OUTSIDE_AGENTS);
+        }
+        (self != TabOwner::Agent)
             .then_some("This is the user's tab. You may close only tabs an agent opened.")
     }
+}
+
+/// What an outside caller is told when it asks for a `javascript:` address.
+pub const SCRIPT_URL_REFUSAL: &str = "javascript: addresses run script of your choosing in the page. \
+     Outside agents may not open them. Use an http or https address.";
+
+/// Whether `url` is a `javascript:` address as a browser reads it: tabs and line
+/// breaks anywhere and leading spaces or control characters do not count.
+pub fn is_script_url(url: &str) -> bool {
+    let compact: String = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(11)
+        .collect();
+    compact.eq_ignore_ascii_case("javascript:")
+}
+
+/// What the app's own agents are told when they try to close a tab.
+pub const CLOSE_IS_FOR_OUTSIDE_AGENTS: &str =
+    "Closing tabs is only for outside agents. Leave the tab open.";
+
+/// A window a page opened while an outside agent acted, for the next result of an
+/// outside call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PopupReceipt {
+    /// The tab it became; 0 when it was closed at once.
+    pub number: u32,
+    /// Empty while the page has not told its address yet.
+    pub url: String,
+    /// Closed at once: agents already had the most tabs allowed open.
+    pub closed: bool,
+}
+
+/// Page text (a title, a URL) as one short line: control characters and line
+/// separators become spaces, and it is cut to 200 characters.
+pub fn one_line(text: &str) -> String {
+    const MAX: usize = 200;
+    let clean = |c: char| {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        }
+    };
+    if text.chars().count() <= MAX {
+        return text.chars().map(clean).collect();
+    }
+    let mut line: String = text.chars().take(MAX - 1).map(clean).collect();
+    line.push('…');
+    line
+}
+
+/// Plain ASCII digits as a number: no sign, no spaces.
+fn digits(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 /// A `tab` argument: an index from `browser_tabs`, or a stable `t<number>`.
@@ -280,19 +342,27 @@ impl TabRef {
                 .ok_or_else(bad),
             Some(Value::String(text)) => {
                 let text = text.trim();
-                if let Some(number) = text.strip_prefix('t') {
-                    number
-                        .parse()
-                        .map(|n| Some(TabRef::Number(n)))
-                        .map_err(|_| bad())
-                } else {
-                    text.parse()
-                        .map(|n| Some(TabRef::Index(n)))
-                        .map_err(|_| bad())
+                match text.strip_prefix('t') {
+                    Some(number) => digits(number).map(|n| Some(TabRef::Number(n))),
+                    None => digits(text).map(|n| Some(TabRef::Index(n as usize))),
                 }
+                .ok_or_else(bad)
             }
             Some(_) => Err(bad()),
         }
+    }
+
+    /// A stable id and nothing else (`t12`): what `close` and `keep` take, so an
+    /// index that moved can never name another tab.
+    pub fn parse_id(arg: &Value) -> Result<u32, String> {
+        arg.as_str()
+            .and_then(|text| text.trim().strip_prefix('t'))
+            .and_then(digits)
+            .ok_or_else(|| {
+                format!(
+                    "{arg} is not a tab id. Use the id from browser_tabs, like t3, not an index."
+                )
+            })
     }
 
     /// The tab's position in `tabs` now.
@@ -433,6 +503,12 @@ pub trait Browser: Send + Sync {
         None
     }
 
+    /// As [`Browser::for_tab`], for the tab with this [`TabInfo::number`]: it keeps
+    /// to that tab when the list shrinks, and fails once the tab is closed.
+    fn for_tab_number(&self, _number: u32) -> Option<Arc<dyn Browser>> {
+        None
+    }
+
     /// Load `url` in a new tab without selecting it; resolves to the new tab's index.
     fn open_tab<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
         Box::pin(async { Err(unsupported("opening a background tab")) })
@@ -442,6 +518,12 @@ pub trait Browser: Send + Sync {
     /// a tab an agent opened.
     fn close_tab(&self, _number: u32) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err(unsupported("closing a tab")) })
+    }
+
+    /// The popups opened by outside agents' actions that no result reported yet.
+    /// Each is handed out once.
+    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Choose the answer of the next `alert`/`confirm`/`prompt` the page opens:
@@ -735,6 +817,12 @@ mod tests {
         assert!(TabRef::parse(Some(&json!(-1))).is_err());
         assert!(TabRef::parse(Some(&json!("tab"))).is_err());
         assert!(TabRef::parse(Some(&json!(true))).is_err());
+        assert!(TabRef::parse(Some(&json!("t+5"))).is_err());
+        assert!(TabRef::parse(Some(&json!("T5"))).is_err());
+        assert_eq!(TabRef::parse_id(&json!("t3")), Ok(3));
+        for not_an_id in [json!("3"), json!(3), json!("t"), json!("t-1"), json!(null)] {
+            assert!(TabRef::parse_id(&not_an_id).is_err(), "{not_an_id}");
+        }
     }
 
     #[test]
@@ -749,5 +837,44 @@ mod tests {
         assert_eq!(TabRef::Number(7).index_in(&tabs), Ok(1));
         assert!(TabRef::Number(1).index_in(&tabs).is_err());
         assert!(TabRef::Index(2).index_in(&tabs).is_err());
+    }
+
+    #[test]
+    fn one_line_turns_breaks_into_spaces_and_cuts_long_text() {
+        assert_eq!(one_line("a\nb\u{2028}c\u{85}d\te"), "a b c d e");
+        let long = "x".repeat(5_000);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('…'));
+        assert_eq!(one_line(&"y".repeat(200)), "y".repeat(200));
+    }
+
+    #[test]
+    fn only_an_outside_caller_closes_and_only_agent_tabs() {
+        assert_eq!(TabOwner::Agent.close_refusal(true), None);
+        assert!(TabOwner::User.close_refusal(true).is_some());
+        assert_eq!(
+            TabOwner::Agent.close_refusal(false),
+            Some(CLOSE_IS_FOR_OUTSIDE_AGENTS)
+        );
+    }
+
+    #[test]
+    fn script_urls_are_spotted_as_a_browser_reads_them() {
+        for url in [
+            "javascript:alert(1)",
+            "  JavaScript:x",
+            "java\tscript:x",
+            "\u{1}javas\ncript:x",
+        ] {
+            assert!(is_script_url(url), "{url:?}");
+        }
+        for url in [
+            "https://a.test/javascript:",
+            "javascript",
+            "data:text/html,x",
+        ] {
+            assert!(!is_script_url(url), "{url:?}");
+        }
     }
 }

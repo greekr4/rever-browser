@@ -15,7 +15,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -50,7 +50,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -78,7 +78,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -109,7 +109,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -148,7 +148,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -261,7 +261,7 @@
   },
   {
     "name": "browser_tabs",
-    "description": "List the open browser tabs, switch to one, open a new background tab, close one of your tabs, or finish. Each row shows the tab's index, a stable id like t3, and who opened it (agent or user). Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A window.open popup becomes an agent tab and the action that opened it says so. close closes one tab an agent opened; the user's tabs cannot be closed. finish closes every agent tab except the ids in `keep` and never touches the user's tabs: call it when your task is done. Agents may have 6 tabs open at once; reuse or close one before opening more.",
+    "description": "List the open browser tabs, switch to one, open a new background tab, close an agent tab, or finish. Each row shows the tab's index, a stable id like t3, and who opened it (agent or user). Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes an agent tab, and a result says so once. close takes an id (t3) and closes one agent tab; the user's tabs cannot be closed. finish closes the tabs of every outside agent except the ids in `keep`, and never a user tab: call it when your task is done, and list in `keep` the tabs another agent is still working in. Agents may have 6 tabs open at once; reuse or close one before opening more.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -282,11 +282,11 @@
           "type": "number"
         },
         "tab": {
-          "description": "For select and close: the tab, as an index or an id like t3",
+          "description": "For select: an index or an id like t3. For close: the id (t3) only",
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -303,7 +303,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^t?[0-9]+$"
+            "pattern": "^t[0-9]+$"
           },
           "description": "For finish: ids of agent tabs to leave open, like [\"t3\"]"
         }
@@ -493,7 +493,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -624,7 +624,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
@@ -695,7 +695,7 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -9007199254740991,
               "maximum": 9007199254740991
             },
             {
