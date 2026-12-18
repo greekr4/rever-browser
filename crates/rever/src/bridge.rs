@@ -6,7 +6,11 @@ use std::str::FromStr;
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
-use rever_tools_api::tool::{BoxFuture, Browser, Cookie, DialogRecord, Input, PageInfo, TabInfo};
+use rever_tools_api::caller::AgentId;
+use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
+use rever_tools_api::tool::{
+    BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
+};
 use serde_json::Value;
 use servo::{
     Code, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location, Modifiers, MouseButton,
@@ -20,12 +24,20 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 /// What [`Command::NavigateTab`] answers when its tab is closed.
 pub const TAB_GONE: &str = "the tab is closed";
 
+/// The tab a page command acts on: by index (`for_tab`), or by the tab's stable
+/// number (`for_tab_number`), which never falls onto another tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Index(usize),
+    Number(u32),
+}
+
 /// One request from a tool, answered on the main thread.
 pub enum Command {
-    // The leading `Option<usize>` is a target tab index (None = the active tab);
-    // `for_tab` sets it so a tool can act on a background tab.
-    Page(Option<usize>, Answer<PageInfo>),
-    Navigate(Option<usize>, String, Answer<()>),
+    // The leading `Option<Target>` is the tab (None = the active tab); `for_tab`
+    // and `for_tab_number` set it so a tool can act on a background tab.
+    Page(Option<Target>, Answer<PageInfo>),
+    Navigate(Option<Target>, String, Answer<()>),
     /// Load a URL in the tab with this id, and only there: a tab that closed
     /// answers [`TAB_GONE`].
     NavigateTab(crate::engine::TabId, String, Answer<()>),
@@ -35,8 +47,8 @@ pub enum Command {
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),
-    Evaluate(Option<usize>, String, Answer<Value>),
-    Screenshot(Option<usize>, Answer<Vec<u8>>),
+    Evaluate(Option<Target>, String, Answer<Value>),
+    Screenshot(Option<Target>, Answer<Vec<u8>>),
     Input(Input, Answer<()>),
     Viewport(Answer<(u32, u32)>),
     AddInitScript(String, Answer<String>),
@@ -51,8 +63,26 @@ pub enum Command {
     /// Open a URL in a tab without selecting it; answers the new tab's index and id.
     /// `true` marks the scan's own tab: it is enrolled before it sends a request.
     OpenTab(String, bool, Answer<(usize, crate::engine::TabId)>),
+    /// Close the tab with this `TabInfo::number`.
+    CloseTab(u32, Answer<()>),
+    /// Give the tab with this number to the user, with the agent's reason.
+    HandOff(u32, String, Answer<()>),
+    /// Answered when the user gives the tab with this number back, stops or closes it.
+    WaitForUser(u32, Answer<UserOutcome>),
+    /// An approval on the pill of the tab with this number, for at most the duration.
+    AskApproval(
+        u32,
+        ApprovalKind,
+        String,
+        std::time::Duration,
+        Answer<Approval>,
+    ),
+    /// The popups of this outside agent's actions not reported yet; each is handed out
+    /// once. `None` takes every agent's.
+    TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
-    DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
+    /// The last dialogs; an outside agent's id leaves out those of other agents' tabs.
+    DialogHistory(usize, Option<AgentId>, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
     SetDialogAutoDismiss(bool, Answer<()>),
     /// A RendererBridge request (op + payload), e.g. "scan:launch" from
@@ -61,17 +91,20 @@ pub enum Command {
     Cookies(String, Answer<Vec<Cookie>>),
     /// A cookie to store for a URL; an expired one deletes.
     SetCookie(String, Cookie, Answer<()>),
-    ArmFiles(Vec<String>, Answer<()>),
+    /// Clear the web storage of one origin; answers the kinds that held data.
+    ClearOriginStorage(String, OriginStorage, Answer<OriginStorage>),
+    /// Files for the next file picker, and the tab number and origin it must have.
+    ArmFiles(Vec<String>, Option<(u32, String)>, Answer<()>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
-        Option<usize>,
+        Option<Target>,
         Option<BrowsingContextId>,
         String,
         Answer<JSValue>,
     ),
     /// The frame an `<iframe>` element holds: the element as `EvaluateIn` answered it.
     FrameOf(
-        Option<usize>,
+        Option<Target>,
         Option<BrowsingContextId>,
         String,
         Answer<BrowsingContextId>,
@@ -79,8 +112,9 @@ pub enum Command {
     /// A notice for the window's corner; nothing waits for it.
     Toast(rever_ui_menus::page_event_toast::PageEvent),
     /// A command a control client's tool call sent: the agent's, not the app's own.
-    /// The flag is set when the caller is outside the app (see `caller::is_external`).
-    ByAgent(Box<Command>, bool),
+    /// The id is set when the caller is outside the app (see `caller::agent`). `true`:
+    /// the call acts on the page (see `caller::acting`), so even a script drives its tab.
+    ByAgent(Box<Command>, Option<AgentId>, bool),
 }
 
 /// Which tab a command acts on, for a public exploration's rule on agents' commands.
@@ -97,39 +131,68 @@ pub enum Reach {
 }
 
 impl Command {
-    /// The tab this command acts on.
-    pub fn reach(&self) -> Reach {
+    /// The tab this command acts on. `index_of` says where a target is in the tab
+    /// list now.
+    pub fn reach(&self, index_of: impl Fn(Target) -> usize) -> Reach {
         match self {
             Command::Page(target, _)
             | Command::Navigate(target, ..)
             | Command::Evaluate(target, ..)
             | Command::Screenshot(target, _)
             | Command::EvaluateIn(target, ..)
-            | Command::FrameOf(target, ..) => Reach::Index(*target),
+            | Command::FrameOf(target, ..) => Reach::Index(target.map(index_of)),
             Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
                 Reach::Active
             }
-            Command::SelectTab(..) => Reach::Switch,
+            // Closing can move the owner's view as selecting does.
+            Command::SelectTab(..) | Command::CloseTab(..) => Reach::Switch,
             _ => Reach::Free,
         }
     }
 
-    /// Answer the command with `error` instead of running it. A command that acts on
-    /// no page is dropped, which answers that the window is closed.
+    /// Answer the command with `error` instead of running it. A toast has no answer.
     pub fn refuse(self, error: String) {
+        // Exhaustive on purpose: a refused command that drops its answer reaches the
+        // caller as "the browser window is closed" instead of the refusal.
         match self {
             Command::Page(_, answer) => drop(answer.send(Err(error))),
-            Command::Evaluate(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Evaluate(_, _, answer) | Command::EvaluateTab(_, _, answer) => {
+                drop(answer.send(Err(error)))
+            }
+            Command::InterfaceAsk(_, _, answer) => drop(answer.send(Err(error))),
             Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
             Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::FrameOf(_, _, _, answer) => drop(answer.send(Err(error))),
+            Command::OpenTab(_, _, answer) => drop(answer.send(Err(error))),
             Command::Navigate(_, _, answer)
+            | Command::NavigateTab(_, _, answer)
+            | Command::SetViewport(_, answer)
+            | Command::ArmDialog(_, _, answer)
             | Command::Back(answer)
             | Command::Forward(answer)
             | Command::Reload(answer)
             | Command::Input(_, answer)
-            | Command::SelectTab(_, answer) => drop(answer.send(Err(error))),
-            _ => {}
+            | Command::SelectTab(_, answer)
+            | Command::CloseTab(_, answer)
+            | Command::HandOff(_, _, answer)
+            | Command::ArmFiles(_, _, answer)
+            | Command::RemoveInitScript(_, answer)
+            | Command::Decide(_, _, answer)
+            | Command::WriteClipboard(_, answer)
+            | Command::ClearDialogs(answer)
+            | Command::SetDialogAutoDismiss(_, answer)
+            | Command::SetCookie(_, _, answer) => drop(answer.send(Err(error))),
+            Command::WaitForUser(_, answer) => drop(answer.send(Err(error))),
+            Command::AskApproval(_, _, _, _, answer) => drop(answer.send(Err(error))),
+            Command::ClearOriginStorage(_, _, answer) => drop(answer.send(Err(error))),
+            Command::TakePopups(_, answer) => drop(answer.send(Err(error))),
+            Command::DialogHistory(_, _, answer) => drop(answer.send(Err(error))),
+            Command::Viewport(answer) => drop(answer.send(Err(error))),
+            Command::AddInitScript(_, answer) => drop(answer.send(Err(error))),
+            Command::Tabs(answer) => drop(answer.send(Err(error))),
+            Command::Cookies(_, answer) => drop(answer.send(Err(error))),
+            Command::ByAgent(command, ..) => command.refuse(error),
+            Command::Toast(_) => {}
         }
     }
 }
@@ -137,8 +200,9 @@ impl Command {
 pub struct AppBrowser {
     commands: UnboundedSender<Command>,
     wake: UnboundedSender<()>,
-    /// The tab a `for_tab` handle acts on; None drives the active tab.
-    target: Option<usize>,
+    /// The tab a `for_tab` or `for_tab_number` handle acts on; None drives the
+    /// active tab.
+    target: Option<Target>,
 }
 
 impl AppBrowser {
@@ -169,7 +233,11 @@ impl AppBrowser {
         let (answer, answered) = oneshot::channel();
         let command = make(answer);
         let command = if rever_control_server::in_tool_call() {
-            Command::ByAgent(Box::new(command), rever_tools_api::caller::is_external())
+            Command::ByAgent(
+                Box::new(command),
+                rever_tools_api::caller::agent(),
+                rever_tools_api::caller::acting(),
+            )
         } else {
             command
         };
@@ -201,7 +269,15 @@ impl Browser for AppBrowser {
         Some(std::sync::Arc::new(AppBrowser {
             commands: self.commands.clone(),
             wake: self.wake.clone(),
-            target: Some(index),
+            target: Some(Target::Index(index)),
+        }))
+    }
+
+    fn for_tab_number(&self, number: u32) -> Option<std::sync::Arc<dyn Browser>> {
+        Some(std::sync::Arc::new(AppBrowser {
+            commands: self.commands.clone(),
+            wake: self.wake.clone(),
+            target: Some(Target::Number(number)),
         }))
     }
 
@@ -283,6 +359,33 @@ impl Browser for AppBrowser {
         Box::pin(async move { opened.await.map(|(index, _)| index) })
     }
 
+    fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::CloseTab(number, answer))
+    }
+
+    fn hand_off(&self, number: u32, reason: String) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::HandOff(number, reason, answer))
+    }
+
+    fn wait_for_user(&self, number: u32) -> BoxFuture<'_, Result<UserOutcome, String>> {
+        self.ask(|answer| Command::WaitForUser(number, answer))
+    }
+
+    fn request_user_approval(
+        &self,
+        number: u32,
+        kind: ApprovalKind,
+        detail: String,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'_, Result<Approval, String>> {
+        self.ask(|answer| Command::AskApproval(number, kind, detail, timeout, answer))
+    }
+
+    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        let agent = rever_tools_api::caller::agent();
+        self.ask(|answer| Command::TakePopups(agent, answer))
+    }
+
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {
         self.ask(|answer| Command::Cookies(url.to_owned(), answer))
     }
@@ -305,6 +408,14 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::SetCookie(url.to_owned(), expired, answer))
     }
 
+    fn clear_origin_storage<'a>(
+        &'a self,
+        origin: &'a str,
+        which: OriginStorage,
+    ) -> BoxFuture<'a, Result<OriginStorage, String>> {
+        self.ask(|answer| Command::ClearOriginStorage(origin.to_owned(), which, answer))
+    }
+
     fn arm_dialog_answer(
         &self,
         accept: bool,
@@ -317,7 +428,8 @@ impl Browser for AppBrowser {
         &self,
         limit: usize,
     ) -> BoxFuture<'_, Result<(bool, Vec<DialogRecord>), String>> {
-        self.ask(|answer| Command::DialogHistory(limit, answer))
+        let agent = rever_tools_api::caller::agent();
+        self.ask(|answer| Command::DialogHistory(limit, agent, answer))
     }
 
     fn clear_dialog_history(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -328,8 +440,12 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::SetDialogAutoDismiss(enabled, answer))
     }
 
-    fn arm_file_paths(&self, paths: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(|answer| Command::ArmFiles(paths, answer))
+    fn arm_file_paths(
+        &self,
+        paths: Vec<String>,
+        target: Option<(u32, String)>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::ArmFiles(paths, target, answer))
     }
 
     fn add_init_script<'a>(&'a self, source: &'a str) -> BoxFuture<'a, Result<String, String>> {
@@ -604,6 +720,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_refused_hand_off_wait_approval_arm_or_clear_answers_with_the_refusal() {
+        use futures::channel::oneshot::{Receiver, channel};
+        fn refused<T: std::fmt::Debug>(make: impl FnOnce(Answer<T>) -> Command) -> String {
+            let (answer, mut receiver): (_, Receiver<Result<T, String>>) = channel();
+            make(answer).refuse("no".to_owned());
+            match receiver.try_recv() {
+                Ok(Some(Err(error))) => error,
+                other => format!("{other:?}"),
+            }
+        }
+        assert_eq!(refused(|a| Command::HandOff(3, "Sign in".into(), a)), "no");
+        assert_eq!(refused(|a| Command::WaitForUser(3, a)), "no");
+        assert_eq!(
+            refused(|a| Command::AskApproval(
+                3,
+                ApprovalKind::UploadFile,
+                "f".into(),
+                std::time::Duration::from_secs(1),
+                a
+            )),
+            "no"
+        );
+        assert_eq!(refused(|a| Command::ArmFiles(Vec::new(), None, a)), "no");
+        assert_eq!(
+            refused(|a| Command::ClearOriginStorage(
+                "https://a.test".into(),
+                OriginStorage::default(),
+                a
+            )),
+            "no"
+        );
+        assert_eq!(
+            refused(|a| Command::ByAgent(Box::new(Command::WaitForUser(3, a)), None, true)),
+            "no"
+        );
+    }
+
     /// A pump that answers each Evaluate with the next scripted result, standing
     /// in for the main thread's command loop.
     async fn scripted_pump(scripted: Vec<Result<Value, String>>) -> AppBrowser {
@@ -645,11 +799,11 @@ mod tests {
     async fn commands_sent_inside_tool_call_carry_agent_mark() {
         let (browser, mut queue) = handle();
         rever_control_server::as_tool_call(async { drop(browser.reload()) }).await;
-        let Ok(Command::ByAgent(inner, external)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(inner, agent, acting)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
         assert!(matches!(*inner, Command::Reload(_)));
-        assert!(!external);
+        assert_eq!((agent, acting), (None, false));
     }
 
     #[tokio::test]
@@ -657,10 +811,40 @@ mod tests {
         let (browser, mut queue) = handle();
         let call = async { drop(browser.reload()) };
         rever_control_server::as_tool_call(rever_tools_api::caller::as_external(call)).await;
-        let Ok(Command::ByAgent(_, external)) = queue.try_recv() else {
+        let Ok(Command::ByAgent(_, agent, _)) = queue.try_recv() else {
             panic!("the command carries no agent mark");
         };
-        assert!(external);
+        assert_eq!(agent, Some(rever_tools_api::caller::AgentId::legacy()));
+        // A caller that sent an id: its commands and its popup claim carry it.
+        let id = rever_tools_api::caller::AgentId::from_wire(Some("pid:42:7"));
+        let call = async {
+            drop(browser.reload());
+            drop(browser.take_popups());
+        };
+        rever_control_server::as_tool_call(rever_tools_api::caller::as_external_agent(
+            id.clone(),
+            call,
+        ))
+        .await;
+        assert!(
+            matches!(queue.try_recv(), Ok(Command::ByAgent(_, Some(agent), false)) if agent == id)
+        );
+        let Ok(Command::ByAgent(popups, ..)) = queue.try_recv() else {
+            panic!("the popup claim carries no agent mark");
+        };
+        assert!(matches!(&*popups, Command::TakePopups(Some(agent), _) if *agent == id));
+        // A drive tool's page command says it acts, so the app treats a script or a
+        // look at the page as driving its tab.
+        let click = async { drop(browser.screenshot()) };
+        let click = rever_tools_api::caller::as_external_agent(
+            id.clone(),
+            rever_tools_api::caller::as_action(click),
+        );
+        rever_control_server::as_tool_call(click).await;
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Command::ByAgent(inner, Some(_), true)) if matches!(*inner, Command::Screenshot(..))
+        ));
     }
 
     #[tokio::test]

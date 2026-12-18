@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::args::{Args, limit_prop, prop, schema};
 use crate::js::{INVALID_TIME, js_key_order, to_iso_string, utf16_len, utf16_prefix};
-use crate::{ok_pretty, store};
+use crate::{held, ok_pretty, store};
 
 // At most 256KB of body per entry, and 50MB for the whole JSON response.
 const BODY_TRUNCATE_BYTES: usize = 256 * 1024;
@@ -205,18 +205,20 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         }),
     };
 
+    // An inline script of a page is a store entry of its own for the script tools, but
+    // it never went over the network, so a HAR file does not carry it.
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|full| !full.url.contains("#inline-script-"))
+        .map(held::for_caller)
+        .collect();
     let mut har_entries: Vec<Value> = Vec::new();
     // Boundary candidates for the next page — pushed only for entries that
     // actually make it into har_entries, so the two stay aligned even when an
     // entry is skipped.
     let mut cursors: Vec<(u64, &str)> = Vec::new();
     let mut skipped_entries = 0_u64;
-    // An inline script of a page is a store entry of its own for the script tools, but
-    // it never went over the network, so a HAR file does not carry it.
-    for full in entries
-        .into_iter()
-        .filter(|full| !full.url.contains("#inline-script-"))
-    {
+    for full in entries.iter().map(|full| &**full) {
         match har_entry(full, include_bodies)? {
             Some(entry) => {
                 har_entries.push(entry);
@@ -228,9 +230,12 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
 
     // A caller outside the app gets header names, not session secrets.
     if rever_tools_api::caller::is_external() {
-        har_entries
-            .iter_mut()
-            .for_each(rever_core::secret_scan::mask_credential_headers);
+        for entry in &mut har_entries {
+            rever_core::secret_scan::mask_credential_headers(entry);
+            // request.url, queryString pairs, Referer and Location values, and
+            // `postData.text` and `content.text` by the body rule of get_request.
+            rever_core::secret_scan::mask_urls_in(entry);
+        }
     }
 
     let mut extra = Map::new();
@@ -1201,5 +1206,107 @@ mod tests {
         let store = lock(&ctx.traffic);
         assert_eq!(store.import_count(), 0);
         assert_eq!(store.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn masks_url_and_query_string_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/api?page=2&api_key=s3cr3t-key",
+                "GET",
+                "XHR",
+            ),
+            0,
+        );
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-key"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-key"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let request = &entries(&har)[0]["request"];
+        assert_eq!(request["url"], "https://a.test/api?page=2&api_key=****");
+        let pairs = request["queryString"].as_array().unwrap();
+        assert!(
+            pairs.contains(&json!({ "name": "api_key", "value": "****" })),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&json!({ "name": "page", "value": "2" })),
+            "{pairs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn masks_login_and_token_bodies_for_external_callers_only() {
+        let ctx = ToolContext::for_tests();
+        let mut login = request("1", "https://a.test/login", "POST", "XHR");
+        login.request_headers = Some(
+            [("content-type", "application/x-www-form-urlencoded")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        login.request_post_data = Some("user=kim&password=s3cr3t-pass\n".to_owned());
+        login.mime_type = Some("application/json".to_owned());
+        login.response_body = Some(r#"{"access_token":"s3cr3t-token","user":"kim"}"#.to_owned());
+        put(&ctx, login, 0);
+        let mut page = request("2", "https://a.test/tokens.html", "GET", "Document");
+        page.mime_type = Some("text/html".to_owned());
+        page.response_body = Some(
+            "<meta name='csrf-token' content='s3cr3t-csrf'><a href='/welcome?token=s3cr3t-link&amp;page=1'>Go</a>"
+                .to_owned(),
+        );
+        put(&ctx, page, 1);
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        for secret in ["s3cr3t-pass", "s3cr3t-token", "s3cr3t-csrf", "s3cr3t-link"] {
+            assert!(inside.contains(secret), "{inside}");
+        }
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let login = entries(&har)
+            .iter()
+            .find(|entry| entry["request"]["url"] == "https://a.test/login")
+            .unwrap();
+        assert_eq!(
+            login["request"]["postData"]["text"],
+            "user=kim&password=****\n"
+        );
+        assert_eq!(
+            login["response"]["content"]["text"],
+            r#"{"access_token":"****","user":"kim"}"#
+        );
+    }
+
+    /// `queryString` names are decoded (`query_pairs`), so an encoded `c%6Fde`
+    /// beside `st%61te` is still an OAuth code to the pair rule.
+    #[tokio::test]
+    async fn query_string_names_are_decoded_before_the_pair_rule() {
+        let ctx = ToolContext::for_tests();
+        let url = "https://a.test/cb?c%6Fde=s3cr3t-c&st%61te=s";
+        put(&ctx, request("1", url, "GET", "Document"), 0);
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-c"), "{outside}");
+        let har: Value = serde_json::from_str(&outside).unwrap();
+        let pairs = entries(&har)[0]["request"]["queryString"]
+            .as_array()
+            .unwrap();
+        assert!(
+            pairs.contains(&json!({ "name": "code", "value": "****" })),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&json!({ "name": "state", "value": "s" })),
+            "{pairs:?}"
+        );
     }
 }

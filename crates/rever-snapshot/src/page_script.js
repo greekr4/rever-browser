@@ -730,6 +730,636 @@ function (command, arg) {
     }
   }
 
+  // ---- selectors ----------------------------------------------------------
+
+  // One grammar for every selector tool:
+  //   r12 or @r12                 a ref of the last snapshot
+  //   text=Save                   visible text, case-insensitive substring
+  //   text="Save"                 visible text, exact
+  //   role=button[name="Save"]    role as the outline prints it; name quoted is exact,
+  //                               unquoted a case-insensitive substring
+  //   xpath=//button              XPath, in the top document
+  //   css=.buy or .buy            CSS, in the top document and its open shadow roots
+  // It must name exactly one element that is shown. Otherwise the error lists up to
+  // five candidates by ref, role and name, never by a field's value.
+  // shortcut: frames are not searched; a target inside a frame needs its ref from a snapshot.
+  // The page can rewrite every built-in this code calls, so the Rust side cuts the
+  // error text again; the limits here keep an honest page fast.
+
+  // Keep in step with MAX_SELECTOR_CHARS in snapshot.rs.
+  const MAX_SELECTOR = 500
+  // Elements one search may visit before it gives up.
+  const MAX_VISITED = 20000
+  const MAX_CANDIDATES = 5
+  const TOO_BIG = { tooBig: true }
+  // Roles a click or keys are meant for. text= lands on the nearest of these above
+  // the text, so the text inside a button's span names the button.
+  const ACTIONABLE_ROLES = new Set([
+    'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'option', 'treeitem', 'textbox', 'searchbox', 'combobox', 'listbox',
+    'slider', 'spinbutton', 'DisclosureTriangle', 'LabelText'
+  ])
+  // Inputs whose value is the label printed on them, not something typed.
+  const LABEL_INPUTS = new Set(['button', 'submit', 'reset'])
+
+  // Any whitespace, a no-break space included: a typed space matches a page's &nbsp;.
+  const normalize = (s) => String(s).replace(/\s+/g, ' ').trim()
+  // The start of a text, cut between characters rather than inside a surrogate pair.
+  const cut = (s, max) => {
+    const chars = Array.from(s)
+    return chars.length > max ? chars.slice(0, max).join('') + '…' : s
+  }
+  const unquote = (s) => {
+    const q = s[0]
+    if (s.length < 2 || (q !== '"' && q !== "'") || s[s.length - 1] !== q) return null
+    return s.slice(1, -1).replace(/\\(.)/g, '$1')
+  }
+  // Quoted: the whole text, exactly. Unquoted: anywhere in it, in any case.
+  const textTest = (raw) => {
+    const exact = unquote(raw.trim())
+    if (exact !== null) {
+      const want = normalize(exact)
+      return (text) => text === want
+    }
+    const want = normalize(raw).toLowerCase()
+    return (text) => text.toLowerCase().includes(want)
+  }
+
+  const parentOf = (el) => el.parentElement || (el.parentNode && el.parentNode.host) || null
+  // Shown: a box that is not empty, not hidden and not fully transparent. It can
+  // still be scrolled out of view or covered; `point` checks for a cover.
+  const shownEl = (el) => {
+    if (!el.getClientRects || el.getClientRects().length === 0) return false
+    const r = el.getBoundingClientRect()
+    if (!(r.width > 0 && r.height > 0)) return false
+    const cs = styleOf(el)
+    if (!cs || cs.visibility !== 'visible') return false
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) {
+      const ps = styleOf(p)
+      if (ps && parseFloat(ps.opacity) === 0) return false
+    }
+    return true
+  }
+  const actionableOf = (el) => {
+    for (let p = el, i = 0; p && i < 32; p = parentOf(p), i++) {
+      if (ACTIONABLE_ROLES.has(roleOf(p, p.tagName.toUpperCase()))) return p
+    }
+    return el
+  }
+
+  // Every rendered element, open shadow roots and slotted children included.
+  const eachRendered = (fn) => {
+    let visited = 0
+    const walk = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      const tag = el.tagName.toUpperCase()
+      if (SKIP_TAGS.has(tag)) return
+      const cs = styleOf(el)
+      if (!cs || cs.display === 'none') return
+      fn(el, tag)
+      const kids = flatKids(el)
+      for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) walk(kids[i])
+    }
+    if (document.documentElement) walk(document.documentElement)
+  }
+
+  // The innermost elements whose visible text passes `test`: a button whose span
+  // matches is found through the span, not again as the button. Field values never
+  // count, so text= cannot tell what is typed in a field.
+  const byText = (test) => {
+    const found = []
+    let visited = 0
+    const walk = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      const tag = el.tagName.toUpperCase()
+      if (SKIP_TAGS.has(tag) || tag === 'SELECT' || tag === 'TEXTAREA') return ''
+      const cs = styleOf(el)
+      if (!cs || cs.display === 'none') return ''
+      const before = found.length
+      let text = ''
+      if (tag === 'INPUT' && LABEL_INPUTS.has(inputType(el))) text = String(el.value || '')
+      const kids = flatKids(el)
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i]
+        if (c.nodeType === 3 && cs.visibility === 'visible') text += c.data
+        else if (c.nodeType === 1) text += walk(c)
+      }
+      const norm = normalize(text)
+      if (found.length === before && norm && test(norm)) found.push(el)
+      // A block keeps its text apart from its neighbours'.
+      return String(cs.display).indexOf('inline') === 0 ? text : ' ' + text + ' '
+    }
+    if (document.documentElement) walk(document.documentElement)
+    return found.map(actionableOf)
+  }
+
+  const byRole = (role, test) => {
+    const found = []
+    const want = role.toLowerCase()
+    eachRendered((el, tag) => {
+      const r = roleOf(el, tag)
+      if (r.toLowerCase() !== want) return
+      if (!test || test(normalize(nameOf(el, tag, r)))) found.push(el)
+    })
+    return found
+  }
+
+  const byCss = (css) => {
+    const roots = [document]
+    eachRendered((el) => {
+      if (el.shadowRoot) roots.push(el.shadowRoot)
+    })
+    const found = []
+    for (const root of roots) {
+      const hits = root.querySelectorAll(css)
+      for (let i = 0; i < hits.length; i++) found.push(hits[i])
+    }
+    return found
+  }
+
+  const byXpath = (expr) => {
+    if (typeof document.evaluate !== 'function') throw new Error('xpath is not available on this page')
+    // 7: ORDERED_NODE_SNAPSHOT_TYPE.
+    const result = document.evaluate(expr, document, null, 7, null)
+    const found = []
+    for (let i = 0; i < result.snapshotLength && i < MAX_VISITED; i++) {
+      const node = result.snapshotItem(i)
+      if (node && node.nodeType === 1) found.push(node)
+    }
+    return found
+  }
+
+  // A candidate as one line: its ref when the last snapshot gave it one, its role and
+  // name. A ref key is page-owned state, so only the shape a snapshot gives is printed.
+  const candidateLine = (el, refOf) => {
+    const tag = el.tagName.toUpperCase()
+    const role = roleOf(el, tag)
+    const name = cut(normalize(nameOf(el, tag, role)), 40)
+    const ref = refOf.get(el)
+    const shown = typeof ref === 'string' && /^r\d{1,9}$/.test(ref) ? ref : 'no ref'
+    return shown + ' ' + role + (name ? ' ' + JSON.stringify(name) : '')
+  }
+  const refsByElement = () => {
+    const refOf = new Map()
+    for (const [ref, node] of state.refs) refOf.set(node, ref)
+    return refOf
+  }
+  const describeCandidates = (els) => {
+    const refOf = refsByElement()
+    const lines = els.slice(0, MAX_CANDIDATES).map((el) => candidateLine(el, refOf))
+    if (els.length > MAX_CANDIDATES) lines.push('and ' + (els.length - MAX_CANDIDATES) + ' more')
+    return lines.join('\n')
+  }
+
+  // What is on top at the centre of `r` when that is not `el`, something inside it,
+  // something it sits in, or its own label. null when the engine cannot tell.
+  const coverOf = (el, r) => {
+    const root = el.getRootNode ? el.getRootNode() : el.ownerDocument
+    const probe = root && typeof root.elementFromPoint === 'function' ? root : el.ownerDocument
+    if (!probe || typeof probe.elementFromPoint !== 'function') return null
+    const top = probe.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    if (!top || top === el || (el.contains && el.contains(top))) return null
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) if (p === top) return null
+    for (let p = top, i = 0; p && i < 64; p = parentOf(p), i++) {
+      if (p.tagName && p.tagName.toUpperCase() === 'LABEL' && p.control === el) return null
+    }
+    return top
+  }
+
+  // For an outside caller's selector that tests the value of one of `names`: refuse
+  // when a password, one-time code or card field, an element around it or one inside
+  // it, has one of those attributes. The answer depends only on which
+  // attributes are there, never on the value the selector guesses, so a page that
+  // mirrors typed text into an attribute answers no guesses about it.
+  const guardRefusal = (names) => {
+    if (!Array.isArray(names) || names.length === 0) return null
+    const secrets = []
+    let visited = 0
+    // Every element, hidden ones and open shadow roots included.
+    const visit = (el) => {
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      if (secretKind(el)) secrets.push(el)
+      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      kidsOf(el)
+    }
+    const kidsOf = (node) => {
+      const kids = node.childNodes || []
+      for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) visit(kids[i])
+    }
+    const carried = (el) => {
+      for (const name of names) {
+        // By name alone: whether the attribute has a value would answer a guess.
+        if (el.hasAttribute && el.hasAttribute(String(name))) return String(name)
+      }
+      return null
+    }
+    const inside = (el) => {
+      const kids = el.childNodes || []
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i]
+        if (kid.nodeType !== 1) continue
+        if (++visited > MAX_VISITED) throw TOO_BIG
+        const hit = carried(kid) || inside(kid)
+        if (hit) return hit
+      }
+      return null
+    }
+    try {
+      if (document.documentElement) visit(document.documentElement)
+      for (const field of secrets) {
+        let hit = inside(field)
+        for (let p = field, i = 0; !hit && p && i < 64; p = parentOf(p), i++) hit = carried(p)
+        if (hit) {
+          return 'Refused: on this page a selector from outside Rever may not test the ' + cut(hit, 40) +
+            ' attribute, because a password, one-time code or card field carries it. Use text=, role= or a ref.'
+        }
+      }
+    } catch (e) {
+      if (e === TOO_BIG) return 'the page is too big to check this selector (over 20,000 elements). Use a ref from browser_snapshot.'
+      throw e
+    }
+    return null
+  }
+
+  // For an outside caller's selector that tests a part of an attribute in `g.attrs`
+  // (any attribute), or more than one whole address: refuse when an element of the page (open
+  // shadow roots and template contents included) has one of those attributes with
+  // a credential in its address. Snapshots show such a value as ****, and a partial
+  // test would read it back. A page without one answers as before. The parameter
+  // name lists come from rever-core (is_secret_param), so both sides judge alike.
+  const JWT = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+  const TOKEN_STEP = /^(token|tokens|reset|verify|verification|confirm|magic|invite|activate|auth|login|session|key)$/i
+  const urlGuardRefusal = (g) => {
+    if (!g || !Array.isArray(g.attrs) || g.attrs.length === 0) return null
+    const exact = new Set(g.exactNames || [])
+    const parts = g.parts || []
+    const words = g.cursorWords || []
+    const cursor = (lower) => {
+      let rest = lower.replace(/[_.$-]/g, '')
+      let paging = false
+      for (const word of words) {
+        paging = paging || (word !== 'token' && rest.includes(word))
+        rest = rest.split(word).join('')
+      }
+      return paging && rest === ''
+    }
+    const secretName = (lower, names) => {
+      if (exact.has(lower) || parts.some((part) => lower.includes(part))) return true
+      if (lower.includes('token') && !cursor(lower)) return true
+      return (lower === 'code' || lower === 'auth_code' || lower === 'authcode') && names.includes('state')
+    }
+    const params = (text) => text.split('&').map((pair) => {
+      const at = pair.indexOf('=')
+      let name = at < 0 ? pair : pair.slice(0, at)
+      try { name = decodeURIComponent(name.replace(/\+/g, ' ')) } catch (e) {}
+      return [name.toLowerCase(), at < 0 ? '' : pair.slice(at + 1)]
+    })
+    // A step after one that names a token or a reset. Record ids, slugs and hex ids
+    // are ordinary links, so a long step alone is not one, and a token has a digit
+    // (a word slug such as /auth/password-recovery is a page).
+    const tokenStep = (step, before) =>
+      /^[A-Za-z0-9_-]{16,}$/.test(step) && /\d/.test(step) && TOKEN_STEP.test(before || '')
+    const carries = (value) => {
+      const text = String(value)
+      if (JWT.test(text)) return true
+      // Every address of a srcset list too.
+      for (const piece of text.split(/[\s,]+/)) {
+        if (!piece) continue
+        const hash = piece.indexOf('#')
+        const before = hash < 0 ? piece : piece.slice(0, hash)
+        const query = before.indexOf('?')
+        const path = query < 0 ? before : before.slice(0, query)
+        for (const part of [query < 0 ? '' : before.slice(query + 1), hash < 0 ? '' : piece.slice(hash + 1)]) {
+          if (!part) continue
+          const pairs = params(part)
+          const names = pairs.map((pair) => pair[0])
+          if (pairs.some(([name, v]) => v !== '' && secretName(name, names))) return true
+        }
+        if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(path)) return true
+        const steps = path.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '').split('/')
+        for (let i = 0; i < steps.length; i++) if (tokenStep(steps[i], steps[i - 1])) return true
+      }
+      return false
+    }
+    let visited = 0
+    let hit = null
+    const visit = (el) => {
+      if (hit) return
+      if (++visited > MAX_VISITED) throw TOO_BIG
+      for (const name of g.attrs) {
+        const v = el.getAttribute ? el.getAttribute(String(name)) : null
+        if (v != null && carries(v)) { hit = String(name); return }
+      }
+      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      if (el.content && el.content.nodeType === 11) kidsOf(el.content)
+      kidsOf(el)
+    }
+    const kidsOf = (node) => {
+      const kids = node.childNodes || []
+      for (let i = 0; i < kids.length && !hit; i++) if (kids[i].nodeType === 1) visit(kids[i])
+    }
+    try {
+      if (document.documentElement) visit(document.documentElement)
+    } catch (e) {
+      if (e === TOO_BIG) return 'the page is too big to check this selector (over 20,000 elements). Use a ref from browser_snapshot.'
+      throw e
+    }
+    if (!hit) return null
+    return 'Refused: on this page a selector from outside Rever may not test part of the ' + cut(hit, 40) +
+      ' attribute, because an address there carries a credential. Test one whole value with =, or use text=, role= or a ref.'
+  }
+
+  // Every element the selector of `a` names, hidden ones too, after the guard above:
+  // for a list extraction, where many matches are the point. Not JSON: the caller's
+  // own script reads the elements.
+  function selectAll(a) {
+    const refusal = guardRefusal(a.guardAttrs) || urlGuardRefusal(a.urlGuard)
+    if (refusal) return { error: refusal }
+    const found = selectorMatches(String(a.selector))
+    if (found.error) return { error: found.error }
+    return { els: found.el ? [found.el] : found.matches }
+  }
+
+  // The one element the selector of `a` names, after the guard above.
+  const pickSelector = (a) => {
+    const refusal = guardRefusal(a.guardAttrs) || urlGuardRefusal(a.urlGuard)
+    return refusal ? { error: refusal } : resolveSelector(String(a.selector))
+  }
+
+  // The one element a selector names, or an error that says why there is not exactly one.
+  // Every element a selector names, hidden ones too ({ matches, near }), the one
+  // element a ref names ({ el }), or an error that says why the selector cannot run.
+  function selectorMatches(selector) {
+    if (selector.length > MAX_SELECTOR) {
+      return { error: 'the selector is too long (' + selector.length + ' characters, at most ' + MAX_SELECTOR + ')' }
+    }
+    // Errors repeat only the start of the selector.
+    const said = cut(selector, 80)
+    const s = selector.trim()
+    const ref = /^@?(r\d+)$/.exec(s)
+    if (ref) {
+      const el = state.refs.get(ref[1])
+      if (!el || !el.isConnected) {
+        return { error: 'ref "' + cut(ref[1], 12) + '" is not on the page. Call browser_snapshot again. A ref inside a frame works only with the ref tools.' }
+      }
+      return { el: el }
+    }
+    const prefix = /^(text|role|xpath|css)=/.exec(s)
+    const kind = prefix ? prefix[1] : 'css'
+    const body = prefix ? s.slice(prefix[0].length) : s
+    let matches
+    // Looser matches to offer when nothing matched: text without its quotes, or the role by any name.
+    let near = () => []
+    try {
+      if (kind === 'text') {
+        if (!normalize(body)) return { error: 'text= needs some text' }
+        matches = byText(textTest(body))
+        if (unquote(body.trim()) !== null) near = () => byText(textTest(unquote(body.trim())))
+      } else if (kind === 'role') {
+        // Linear: no two adjacent parts can take the same characters. A quoted name
+        // may hold a ].
+        const m = /^([A-Za-z]+)\s*(?:\[\s*name\s*=(\s*"(?:[^"\\]|\\.)*"\s*|\s*'(?:[^'\\]|\\.)*'\s*|[^\]]*)\])?\s*$/.exec(body)
+        if (!m) return { error: 'role selector not understood: ' + said + '. Write role=button or role=button[name="Save"]' }
+        const name = m[2] === undefined ? undefined : m[2].trim()
+        matches = byRole(m[1], name === undefined ? null : textTest(name))
+        if (name !== undefined) near = () => byRole(m[1], null)
+      } else if (kind === 'xpath') {
+        matches = byXpath(body)
+      } else {
+        matches = byCss(body)
+      }
+    } catch (e) {
+      if (e === TOO_BIG) return { error: 'the page is too big to search (over 20,000 elements). Use a ref from browser_snapshot.' }
+      const why = e && e.message && /not available/.test(e.message) ? e.message : 'the selector is not valid ' + kind
+      // Servo 0.9 does not parse :has() yet.
+      const has = kind === 'css' && /:has\(/i.test(body)
+        ? '. The browser does not support :has() yet. Use xpath with a predicate such as xpath=//li[a], or role= or text='
+        : ''
+      return { error: why + ': ' + said + has }
+    }
+    return { matches: Array.from(new Set(matches)), near }
+  }
+
+  // The one element a selector names, or an error that says why there is not exactly
+  // one. `pending`: none or several shown match now, which a wait reads as "not yet".
+  function resolveSelector(selector) {
+    const found = selectorMatches(selector)
+    if (found.error || found.el) return found
+    const said = cut(selector, 80)
+    const unique = found.matches
+    const shown = unique.filter(shownEl)
+    if (shown.length === 1) return { el: shown[0] }
+    if (shown.length > 1) {
+      return {
+        error: shown.length + ' elements match selector: ' + said + '. It must match exactly one. Pick a ref below or narrow the selector.\n' +
+          describeCandidates(shown),
+        pending: true
+      }
+    }
+    const hidden = unique.length ? ' (' + unique.length + ' hidden)' : ''
+    let others = []
+    try {
+      others = Array.from(new Set(found.near())).filter(shownEl)
+    } catch (e) { /* too big for a second pass: no close matches */ }
+    return {
+      error: 'no element matches selector: ' + said + hidden +
+        (others.length ? '\nClose matches:\n' + describeCandidates(others) : ''),
+      pending: true
+    }
+  }
+
+  // Put text into an editor at its caret, or at its end when the caret is elsewhere.
+  const insertIntoEditor = (host, text) => {
+    const doc = host.ownerDocument
+    const sel = doc.getSelection ? doc.getSelection() : null
+    let range = sel && sel.rangeCount ? sel.getRangeAt(0) : null
+    if (!range || !host.contains(range.commonAncestorContainer)) {
+      range = doc.createRange()
+      range.selectNodeContents(host)
+      range.collapse(false)
+    }
+    range.deleteContents()
+    const frag = doc.createDocumentFragment()
+    text.split(/\r\n|\r|\n/).forEach((line, i) => {
+      if (i) frag.appendChild(doc.createElement('br'))
+      if (line) frag.appendChild(doc.createTextNode(line))
+    })
+    const last = frag.lastChild
+    range.insertNode(frag)
+    if (last && sel) {
+      range.setStartAfter(last)
+      range.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }
+  }
+
+  // Whether `cover`, on top of `el`, is another layer of the page (a dialog, a
+  // banner, a fixed overlay) rather than part of the same field, such as the
+  // placeholder of a custom select laid over its input.
+  const isOtherLayer = (cover, el) => {
+    const around = new Set()
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) around.add(p)
+    for (let p = cover, i = 0; p && i < 64 && !around.has(p); p = parentOf(p), i++) {
+      const tag = p.tagName.toUpperCase()
+      const role = attr(p, 'role').toLowerCase()
+      const cs = styleOf(p)
+      if (tag === 'DIALOG' || role === 'dialog' || role === 'alertdialog' ||
+        attr(p, 'aria-modal') === 'true' || (cs && cs.position === 'fixed')) return true
+    }
+    return false
+  }
+
+  // Whether `cover`, on top of the field `el`, is part of the field: inside the
+  // field's wrapper (its parent or grandparent), within the field's box and not a
+  // control of its own, such as the placeholder of a custom select or a floating
+  // label. A sticky header, a banner or a dialog over the field is not, and the
+  // press that starts typing would land on it.
+  const partOfField = (cover, el) => {
+    if (isOtherLayer(cover, el)) return false
+    const wrapper = parentOf(el) && (parentOf(parentOf(el)) || parentOf(el))
+    const f = el.getBoundingClientRect()
+    const inField = (node) => {
+      const c = node.getBoundingClientRect()
+      return c.left >= f.left - 4 && c.top >= f.top - 4 &&
+        c.left + c.width <= f.left + f.width + 4 && c.top + c.height <= f.top + f.height + 4
+    }
+    // A label of the field focuses it. Any other label works its own control.
+    const ownLabel = (label) => {
+      for (let p = el; p; p = parentOf(p)) if (p === label) return true
+      const id = attr(label, 'for')
+      return !!id && id === attr(el, 'id')
+    }
+    let p = cover
+    for (let i = 0; p && p !== wrapper && i < 64; p = parentOf(p), i++) {
+      // Every box from the cover up to the wrapper sits in the field's box, so a
+      // small piece of a header or banner around the field does not pass.
+      if (!inField(p)) return false
+      const tag = p.tagName.toUpperCase()
+      const role = attr(p, 'role').toLowerCase()
+      if (/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(tag)) return false
+      if (tag === 'LABEL' && !ownLabel(p)) return false
+      if (/^(button|link|checkbox|radio|switch|tab|menuitem|menuitemcheckbox|menuitemradio|option)$/.test(role)) return false
+    }
+    return !!wrapper && p === wrapper
+  }
+
+
+  // Commit text into the editable `el` names in one step, as an IME commit or a paste
+  // does: no key events, and the system clipboard is never read or written. With
+  // `guard` (an outside caller) a secret field is refused, judged on the element named,
+  // on the element that has the focus, and again after the page's paste and
+  // beforeinput handlers ran, right before the commit. Answers '' when the text went
+  // in, or the kind of secret field that refused it. Never answers a field's value.
+  // shortcut: a field the page turns into a secret one inside its input handler has
+  // the text already; that handler runs after the commit.
+  function insertText(el, a, bySelector) {
+    const text = String(a.text == null ? '' : a.text)
+    const inside = (node) => {
+      for (let p = node; p; p = p.parentNode || p.host) if (p === el) return true
+      return false
+    }
+    if (a.guard && secretKind(el)) return { ok: secretKind(el) }
+    // A selector names an element as a person sees it: not one under a dialog.
+    if (bySelector) {
+      const cover = coverOf(el, el.getBoundingClientRect())
+      if (cover && isOtherLayer(cover, el)) {
+        const line = candidateLine(cover, refsByElement())
+        const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
+        return { error: 'the element is covered by ' + what + '. Close that first or pick another element.' }
+      }
+    }
+    if (!inside(focusLeaf()) && el.focus) el.focus()
+    const leaf = focusLeaf()
+    if (!leaf) return { error: 'the element did not take the focus' }
+    const tag = leaf.tagName.toUpperCase()
+    if (tag === 'IFRAME' || tag === 'FRAME') {
+      return { error: 'the focus is in a frame of another origin. Use a ref from a snapshot of that frame.' }
+    }
+    // The page may move the focus while it is given: the commit goes to the focus.
+    if (a.guard && secretKind(leaf)) return { ok: secretKind(leaf) }
+    if (!inside(leaf)) return { error: 'the focus moved to another element. Call browser_snapshot and try again.' }
+    const field = tag === 'TEXTAREA' || (tag === 'INPUT' && TEXT_INPUTS.has(inputType(leaf)))
+    if (!field && !leaf.isContentEditable) {
+      return { error: 'the element is a <' + tag.toLowerCase() + '>, not a text field or editor' }
+    }
+    if (field && (leaf.readOnly || leaf.disabled)) return { error: 'the field is read only' }
+    const view = viewOf(leaf)
+    // True when a handler of the page called preventDefault: the page took the text.
+    const fire = (Kind, type, init) => {
+      let ev = null
+      try { if (typeof Kind === 'function') ev = new Kind(type, init) } catch (e) { ev = null }
+      if (!ev) {
+        ev = new view.Event(type, init)
+        for (const key of Object.keys(init)) {
+          if (!(key in ev)) Object.defineProperty(ev, key, { value: init[key] })
+        }
+      }
+      leaf.dispatchEvent(ev)
+      return ev.defaultPrevented === true
+    }
+    let data = null
+    if (a.paste) {
+      try {
+        data = new view.DataTransfer()
+        data.setData('text/plain', text)
+      } catch (e) { data = null }
+      if (!data) {
+        data = {
+          types: ['text/plain'], files: [], items: [],
+          getData: (type) => /^text(\/plain)?$/i.test(String(type)) ? text : ''
+        }
+      }
+      const paste = { bubbles: true, cancelable: true, composed: true, clipboardData: data }
+      if (fire(view.ClipboardEvent, 'paste', paste)) return { ok: '' }
+    }
+    const kind = a.paste ? 'insertFromPaste' : 'insertText'
+    // A paste into an editor carries the text in dataTransfer only; a field gets data.
+    const carry = a.paste && !field
+    const init = {
+      bubbles: true, cancelable: true, composed: true, inputType: kind,
+      data: carry ? null : text, dataTransfer: carry ? data : null
+    }
+    if (fire(view.InputEvent, 'beforeinput', init)) return { ok: '' }
+    // The handlers above may have turned the field into a secret one.
+    if (a.guard && secretKind(leaf)) return { ok: secretKind(leaf) }
+    if (field) {
+      const before = String(leaf.value == null ? '' : leaf.value)
+      let start = null
+      let end = null
+      try {
+        start = leaf.selectionStart
+        end = leaf.selectionEnd
+      } catch (e) { /* a type with no caret, such as number */ }
+      if (typeof start === 'number' && typeof end === 'number' && typeof leaf.setRangeText === 'function') {
+        leaf.setRangeText(text, start, end, 'end')
+      } else {
+        // Through the prototype's setter, as setValue does, so React sees it.
+        const proto = view[tag === 'INPUT' ? 'HTMLInputElement' : 'HTMLTextAreaElement']
+        const desc = proto && Object.getOwnPropertyDescriptor(proto.prototype, 'value')
+        const next = String(leaf.value == null ? '' : leaf.value) + text
+        if (desc && desc.set) desc.set.call(leaf, next)
+        else leaf.value = next
+      }
+      // A number field empties itself on text it cannot hold, and maxlength cuts it:
+      // put the old value back rather than report text that is not there.
+      const want = tag === 'INPUT' ? text.replace(/[\r\n]/g, '') : text.replace(/\r\n?/g, '\n')
+      if (String(leaf.value == null ? '' : leaf.value).indexOf(want) < 0) {
+        const proto = view[tag === 'INPUT' ? 'HTMLInputElement' : 'HTMLTextAreaElement']
+        const desc = proto && Object.getOwnPropertyDescriptor(proto.prototype, 'value')
+        if (desc && desc.set) desc.set.call(leaf, before)
+        else leaf.value = before
+        return { error: 'the field did not take the text. It may hold only numbers or fewer characters.' }
+      }
+    } else {
+      insertIntoEditor(leaf, text)
+    }
+    fire(view.InputEvent, 'input', {
+      bubbles: true, composed: true, inputType: kind, data: carry ? null : text, dataTransfer: carry ? data : null
+    })
+    return { ok: '' }
+  }
+
   function act(a) {
     // Where the document of an other-origin frame starts in this document's viewport:
     // what a point measured inside that frame has to be moved by.
@@ -753,6 +1383,12 @@ function (command, arg) {
     // The kind of secret field that has keyboard focus, or 'frame' when focus is in
     // a frame of another origin, which the caller checks from inside that frame.
     if (a.action === 'focusSecret') {
+      // With a selector: focus that element first, in this same call.
+      if (a.selector != null) {
+        const found = pickSelector(a)
+        if (found.error) return { error: found.error }
+        if (found.el.focus) found.el.focus()
+      }
       const leaf = focusLeaf()
       if (!leaf) return { ok: '' }
       const tag = leaf.tagName.toUpperCase()
@@ -760,10 +1396,9 @@ function (command, arg) {
     }
     let el
     if (a.selector != null) {
-      try {
-        el = document.querySelector(a.selector)
-      } catch (e) { /* an invalid selector matches nothing */ }
-      if (!el) return { error: 'no element matches selector: ' + a.selector }
+      const found = pickSelector(a)
+      if (found.error) return found.pending ? { error: found.error, pending: true } : { error: found.error }
+      el = found.el
     } else {
       el = state.refs.get(a.ref)
       // The ref can outlive its element: the page re-rendered or navigated since the snapshot.
@@ -778,6 +1413,19 @@ function (command, arg) {
         const scrolled = a.value !== false && scrollIntoViewIfNeeded(el)
         const r = el.getBoundingClientRect()
         const off = frameOffset(el)
+        if (a.selector != null) {
+          // A selector names an element, not a place: a click at a covered centre
+          // would land on the cover. Typing focuses the field itself afterwards, so
+          // there a cover that is part of the field (a placeholder) may take the press.
+          const cover = coverOf(el, r)
+          if (cover && (a.cover !== 'layer' || !partOfField(cover, el))) {
+            const line = candidateLine(cover, refsByElement())
+            const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
+            return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
+          }
+          // picked: what the overlay flash reads back once. The caller clears it.
+          state.picked = el
+        }
         return {
           ok: {
             scrolled,
@@ -846,6 +1494,11 @@ function (command, arg) {
         el.dispatchEvent(new view.Event('change', { bubbles: true }))
         return { ok: picked }
       }
+      case 'insertText':
+        return insertText(el, a.value || {}, a.selector != null)
+      // A wait: the selector names exactly one shown element now.
+      case 'find':
+        return { ok: true }
       case 'secret':
         return { ok: secretKind(el) }
       case 'scrollState':
@@ -856,6 +1509,7 @@ function (command, arg) {
 
   // An element, not JSON: what the engine follows into a frame of another origin.
   if (command === 'focusLeaf') return focusLeaf()
+  if (command === 'selectAll') return selectAll(arg)
   const out = command === 'capture' ? capture(arg) : command === 'setRefs' ? setRefs(arg) : act(arg)
   return JSON.stringify(out)
 }

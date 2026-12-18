@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_tools_api::tool::{Browser, ToolContext, ToolDef, ToolRegistry, unsupported};
+use rever_tools_api::tool::{Browser, TabRef, ToolContext, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
@@ -39,15 +39,28 @@ macro_rules! tool {
     };
 }
 
+/// [`tool!`] for a tool that holds the gesture locks: the body runs within
+/// [`gestures::bounded`], so a page that never answers cannot keep them.
+macro_rules! gesture_tool {
+    ($name:ident, $def:expr, |$ctx:ident, $args:ident| $body:block) => {
+        tool!($name, $def, |$ctx, $args| {
+            $crate::gestures::bounded($ctx, async { $body }).await
+        });
+    };
+}
+
 pub mod action_marks;
 pub mod browser;
 pub mod cdp_eval;
 pub mod explore_ledger;
 pub mod explore_share;
 pub mod gestures;
+pub mod handoff;
 pub mod human_input;
+pub mod insert_text;
 pub mod markdown;
 pub mod ui_crawl;
+pub mod upload;
 pub mod wait;
 
 /// Registers the tools in catalog order.
@@ -55,6 +68,9 @@ pub fn register(registry: &mut ToolRegistry) {
     browser::register(registry);
     ui_crawl::register(registry);
     wait::register(registry);
+    // Added in this build, after the TypeScript order.
+    insert_text::register(registry);
+    handoff::register(registry);
 }
 
 pub(crate) fn done(result: Result<String, String>) -> ToolResult {
@@ -87,12 +103,39 @@ pub(crate) fn tab_schema(description: &str) -> Value {
     })
 }
 
+/// The optional `tab` argument of a tool that acts on a page: an index from
+/// `browser_tabs`, or the stable id `t<number>` it lists. No `type`, so revb hands
+/// the flag's text through and [`TabRef::parse`] reads both forms.
+pub(crate) fn tab_ref_schema(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            // The safe range like a bare zod `.int()`, so a number keeps the zod text
+            // the TypeScript tools answered; a negative index fails in TabRef::parse.
+            { "type": "integer", "minimum": -MAX_SAFE_INTEGER, "maximum": MAX_SAFE_INTEGER },
+            { "type": "string", "pattern": "^t?[0-9]+$" },
+        ],
+    })
+}
+
 /// `Browser` addresses the one tab the agent works in, so a call that names
 /// another tab by index cannot be routed. Used by the interaction tools that
 /// still need `Browser::input`, which reaches only the active tab.
 pub(crate) fn no_tab(args: &Args) -> Result<(), String> {
     match args.0.get("tab") {
         Some(_) => Err(unsupported("driving a tab by index")),
+        None => Ok(()),
+    }
+}
+
+/// The selector gestures act in the selected tab only. A `tab` arg is refused, not
+/// ignored, so a caller never believes it acted in another tab.
+pub(crate) const SELECTED_TAB_ONLY: &str =
+    "This tool acts in the selected tab. Select the tab first, then call it without tab.";
+
+pub(crate) fn selected_tab_only(args: &Args) -> Result<(), String> {
+    match args.0.get("tab") {
+        Some(_) => Err(SELECTED_TAB_ONLY.to_owned()),
         None => Ok(()),
     }
 }
@@ -105,25 +148,77 @@ pub(crate) struct Tab {
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
-pub(crate) fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
-    match args.0.get("tab").and_then(Value::as_i64) {
-        None => Ok(None),
-        Some(index) if index >= 0 => {
-            let index = index as usize;
-            let browser = ctx
-                .browser
-                .for_tab(index)
-                .ok_or_else(|| unsupported("driving a tab by index"))?;
-            Ok(Some(Tab { index, browser }))
+/// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
+/// another tab when the list shrinks; its index now keys the snapshot refs.
+pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
+    let (index, number) = match TabRef::parse(args.0.get("tab"))? {
+        None => return Ok(None),
+        Some(TabRef::Index(index)) => (index, None),
+        Some(TabRef::Number(number)) => {
+            let tabs = ctx.browser.tabs().await?;
+            (TabRef::Number(number).index_in(&tabs)?, Some(number))
         }
-        Some(_) => Err("tab index must be >= 0".to_owned()),
+    };
+    let browser = number
+        .and_then(|number| ctx.browser.for_tab_number(number))
+        .or_else(|| ctx.browser.for_tab(index))
+        .ok_or_else(|| unsupported("driving a tab by index"))?;
+    Ok(Some(Tab { index, browser }))
+}
+
+/// [`tab_target`] for a tool that clicks, types or selects there. An outside agent may
+/// read another agent's tab but not drive it. The app refuses each page command of
+/// such a call too; this answers before the tool marks anything in that tab.
+pub(crate) async fn drive_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
+    let tab = tab_target(ctx, args).await?;
+    if let Some(tab) = &tab
+        && rever_tools_api::caller::is_external()
+    {
+        let tabs = ctx.browser.tabs().await?;
+        if let Some(info) = tabs.get(tab.index)
+            && let Some(label) = info.other_agent()
+        {
+            return Err(rever_tools_api::tool::other_agent_tab_refusal(
+                info.number,
+                label,
+            ));
+        }
     }
+    Ok(tab)
 }
 
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the
 /// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
-pub(crate) fn tab_browser(ctx: &ToolContext, args: &Args) -> Result<Arc<dyn Browser>, String> {
-    Ok(tab_target(ctx, args)?.map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
+pub(crate) async fn tab_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    Ok(tab_target(ctx, args)
+        .await?
+        .map_or_else(|| ctx.browser.clone(), |tab| tab.browser))
+}
+
+/// The tab a call that polls stays on: the `tab` arg, or the tab selected when the
+/// call starts, resolved once to its stable number so the call never moves to
+/// another tab and fails once that tab closes. A backend that cannot list tabs or
+/// address them by number gives the handle [`tab_browser`] gives.
+pub(crate) async fn pinned_browser(
+    ctx: &ToolContext,
+    args: &Args,
+) -> Result<Arc<dyn Browser>, String> {
+    let named = TabRef::parse(args.0.get("tab"))?;
+    if let Ok(tabs) = ctx.browser.tabs().await {
+        let index = match named {
+            Some(tab) => Some(tab.index_in(&tabs)?),
+            None => tabs.iter().position(|tab| tab.active),
+        };
+        if let Some(number) = index.map(|index| tabs[index].number).filter(|n| *n != 0)
+            && let Some(browser) = ctx.browser.for_tab_number(number)
+        {
+            return Ok(browser);
+        }
+    }
+    tab_browser(ctx, args).await
 }
 
 /// A panic in another call must not take the tool state down with it.
@@ -406,6 +501,17 @@ fn check(schema: &Value, value: Option<&Value>, path: &mut Vec<Value>, issues: &
         }
         ("array", value) => issues.push(invalid_type("array", value, path)),
         ("object", value) => check_object(schema, value, path, issues),
+        // A tab ref: a number is checked by the integer branch, text by TabRef::parse.
+        ("", Some(number @ Value::Number(_))) => {
+            let branches = schema.get("anyOf").and_then(Value::as_array);
+            let integer = branches
+                .into_iter()
+                .flatten()
+                .find(|branch| branch["type"] == "integer");
+            if let Some(integer) = integer {
+                check(integer, Some(number), path, issues);
+            }
+        }
         _ => {}
     }
 }
@@ -517,6 +623,7 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use rever_tools_api::handoff::{Approval, ApprovalKind};
     use rever_tools_api::tool::{BoxFuture, Browser, Input, PageInfo, TabInfo, Tool, ToolContext};
     use rever_tools_api::utils::Content;
     use serde_json::{Value, json};
@@ -542,6 +649,18 @@ pub(crate) mod test_support {
         pub fail_input: bool,
         /// What `for_tab` hands out, by tab index.
         pub tab_pages: Vec<Arc<FakeBrowser>>,
+        /// The user's answers to `request_user_approval`, in order; `TimedOut` once
+        /// they run out. Each request is recorded as `approve:t<number>:<kind>:<detail>`.
+        pub approvals: Mutex<VecDeque<Approval>>,
+        /// Runs once while the user reads the next approval: the page or a file
+        /// changing before the answer.
+        #[allow(clippy::type_complexity)]
+        pub on_approval: Mutex<Option<Box<dyn FnOnce(&FakeBrowser) + Send>>>,
+        /// How long the user takes to answer an approval.
+        pub approval_delay: std::time::Duration,
+        /// Takes armed files, recorded as `arm:t<number>:<origin>:<paths>` (`-` for no
+        /// target); without it arming files is unsupported, as in an engine without pickers.
+        pub accepts_files: bool,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -705,17 +824,88 @@ pub(crate) mod test_support {
         fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
             Box::pin(async move {
                 let mut tabs = self.tabs.lock().unwrap();
+                let number = tabs.iter().map(|tab| tab.number).max().unwrap_or(0) + 1;
                 tabs.push(TabInfo {
                     url: url.to_owned(),
+                    number,
+                    opened_by: rever_tools_api::tool::TabOwner::Agent,
                     ..TabInfo::default()
                 });
                 Ok(tabs.len() - 1)
             })
         }
 
+        /// The app's rule: an outside caller may close only an agent's tab.
+        fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                let mut tabs = self.tabs.lock().unwrap();
+                let index = tabs
+                    .iter()
+                    .position(|tab| tab.number == number)
+                    .ok_or_else(|| format!("no open tab t{number}"))?;
+                let external = rever_tools_api::caller::is_external();
+                if let Some(refusal) = tabs[index].opened_by.close_refusal(external) {
+                    return Err(refusal.to_owned());
+                }
+                tabs.remove(index);
+                self.record(format!("close:t{number}"));
+                Ok(())
+            })
+        }
+
         fn for_tab(&self, index: usize) -> Option<Arc<dyn Browser>> {
             let page = self.tab_pages.get(index)?.clone();
             Some(page)
+        }
+
+        /// The page of the tab with this number now: `tab_pages` lines up with `tabs`.
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            let index = self
+                .tabs
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|tab| tab.number == number)?;
+            let page = self.tab_pages.get(index)?.clone();
+            Some(page)
+        }
+
+        fn arm_file_paths(
+            &self,
+            paths: Vec<String>,
+            target: Option<(u32, String)>,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                if !self.accepts_files {
+                    return Err(rever_tools_api::tool::unsupported(
+                        "attaching files to a file input",
+                    ));
+                }
+                let (tab, origin) = target.map_or(("-".to_owned(), "-".to_owned()), |(n, o)| {
+                    (format!("t{n}"), o)
+                });
+                self.record(format!("arm:{tab}:{origin}:{}", paths.join(",")));
+                Ok(())
+            })
+        }
+
+        fn request_user_approval(
+            &self,
+            number: u32,
+            kind: ApprovalKind,
+            detail: String,
+            _timeout: std::time::Duration,
+        ) -> BoxFuture<'_, Result<Approval, String>> {
+            Box::pin(async move {
+                self.record(format!("approve:t{number}:{kind:?}:{detail}"));
+                let hook = self.on_approval.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+                tokio::time::sleep(self.approval_delay).await;
+                let next = self.approvals.lock().unwrap().pop_front();
+                Ok(next.unwrap_or(Approval::TimedOut))
+            })
         }
 
         fn input(&self, input: Input) -> BoxFuture<'_, Result<(), String>> {
@@ -786,7 +976,13 @@ mod tests {
         // with bun through the TypeScript SDK's own zod → JSON Schema conversion.
         let expected: Vec<Value> =
             serde_json::from_str(include_str!("../fixtures/ts-tool-defs.json")).unwrap();
-        let defs = registry().defs();
+        let defs: Vec<ToolDef> = registry()
+            .defs()
+            .into_iter()
+            .filter(|def| {
+                !["browser_hand_off", "browser_wait_for_user"].contains(&def.name.as_str())
+            })
+            .collect();
         assert_eq!(defs.len(), expected.len());
         // In the same order too: the fixture was dumped in registration order.
         for (def, want) in defs.iter().zip(&expected) {
@@ -808,12 +1004,20 @@ mod tests {
     }
 
     #[test]
-    fn registers_26_tools_in_server_registration_order() {
+    fn registers_29_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
-        assert_eq!(names.last().map(String::as_str), Some("browser_wait_for"));
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.get(25).map(String::as_str), Some("browser_wait_for"));
+        // insert_text and the hand-off tools come after the TypeScript order.
+        assert_eq!(
+            &names[26..],
+            [
+                "browser_insert_text",
+                "browser_hand_off",
+                "browser_wait_for_user"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::args::{Args, MAX_SAFE_INTEGER, limit_prop, no_input, prop, schema};
 use crate::js::{utf16_len, utf16_prefix};
-use crate::{lock, ok_pretty, store};
+use crate::{held, lock, ok_pretty, store};
 
 const MAX_PAYLOAD_BYTES: usize = 1024;
 
@@ -48,6 +48,7 @@ fn list_websockets(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String>
         .list(&filter)
         .into_iter()
         .filter(|r| r.resource_type == "WebSocket")
+        .map(held::for_caller)
         .map(|r| {
             let mut row = json!({
                 "requestId": r.request_id,
@@ -88,11 +89,11 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let store = store(ctx);
     // Check the request exists first, so a wrong id gets a clear error
     // instead of an empty list.
-    if store.get(request_id).is_none() {
+    let Some(entry) = store.get(request_id) else {
         return Err(format!(
             "unknown requestId: {request_id} — use list_websockets to find valid IDs"
         ));
-    }
+    };
     let frames = store.ws_frames(request_id, since);
     let newest = frames
         .get(frames.len().saturating_sub(limit)..)
@@ -100,7 +101,8 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let formatted: Vec<Value> = newest
         .iter()
         .map(|f| {
-            let total = utf16_len(&f.payload_data);
+            let payload = held::payload(entry, &f.payload_data);
+            let total = utf16_len(payload);
             let truncated = total > MAX_PAYLOAD_BYTES;
             let mut frame = serde_json::Map::new();
             frame.insert("direction".to_owned(), json!(f.direction));
@@ -109,9 +111,15 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             if let Some(mask) = f.mask {
                 frame.insert("mask".to_owned(), mask.into());
             }
+            // Masked before the cut: a cut-off JSON frame no longer parses.
+            let payload = if rever_tools_api::caller::is_external() {
+                rever_core::secret_scan::mask_body_secrets(payload)
+            } else {
+                payload.into()
+            };
             frame.insert(
                 "payload".to_owned(),
-                utf16_prefix(&f.payload_data, MAX_PAYLOAD_BYTES).into(),
+                utf16_prefix(&payload, MAX_PAYLOAD_BYTES).into(),
             );
             if truncated {
                 frame.insert("truncated".to_owned(), true.into());
@@ -791,5 +799,73 @@ mod tests {
             build_send_expression(7, "AAEC", true),
             "(() => {\n        const e = (window.__revWSCapture || [])[7];\n        if (!e) return 'no-such-capture';\n        if (e.ws.readyState !== 1) return 'not-open:' + e.ws.readyState;\n        const raw = atob(\"AAEC\");\n        const buf = new Uint8Array(raw.length);\n        for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);\n        e.ws.send(buf);\n        return 'ok';\n      })()"
         );
+    }
+
+    #[tokio::test]
+    async fn list_websockets_masks_url_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "wss://a.test/ws?token=s3cr3t-ticket",
+                "GET",
+                "WebSocket",
+            ),
+            0,
+        );
+        let inside = call(&ListWebsockets, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-ticket"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListWebsockets, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn ws_capture_list_masks_url_credentials_for_external_callers() {
+        let rows = json!([{ "id": 0, "url": "wss://a.test/ws?token=s3cr3t-token" }]).to_string();
+        let ctx = ctx_with(Arc::new(FakeBrowser {
+            evaluate: Some(Ok(Value::String(rows))),
+            ..FakeBrowser::default()
+        }));
+        let outside = rever_tools_api::caller::as_external(call(&WsCaptureList, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn get_ws_frames_masks_secret_fields_in_frames_for_external_callers() {
+        let ctx = socket_ctx();
+        let payload = r#"{"type":"auth","password":"s3cr3t-ws","room":"lobby"}"#;
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-ws"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-ws"), "{outside}");
+        assert!(outside.contains(r#"\"room\":\"lobby\""#), "{outside}");
+    }
+
+    /// A frame longer than the 1KB cut is masked before it is cut.
+    #[tokio::test]
+    async fn get_ws_frames_masks_a_long_frame_before_cutting_it() {
+        let ctx = socket_ctx();
+        let payload = format!(
+            r#"{{"type":"auth","password":"s3cr3t-long","pad":"{}"}}"#,
+            "x".repeat(2_000)
+        );
+        lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, &payload, 110));
+        let args = json!({ "requestId": "ws1" });
+        let inside = call(&GetWsFrames, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("s3cr3t-long"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&GetWsFrames, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t-long"), "{outside}");
+        assert!(outside.contains("\"truncated\": true"), "{outside}");
     }
 }

@@ -41,6 +41,7 @@ pub mod dom_edit;
 pub mod downloads;
 pub mod inject;
 pub mod r#override;
+pub mod site_data;
 pub mod storage;
 pub mod sw_inspect;
 pub mod vision;
@@ -49,6 +50,7 @@ pub mod vision;
 pub fn register(registry: &mut ToolRegistry) {
     inject::register(registry);
     storage::register(registry);
+    registry.register(site_data::ClearSiteData);
     r#override::register(registry);
     dom_edit::register(registry);
     sw_inspect::register(registry);
@@ -90,8 +92,14 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `JSON.stringify(value, null, 2)`.
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
+/// credentials masked (download URLs are often signed).
 pub(crate) fn pretty(value: &Value) -> String {
+    if rever_tools_api::caller::is_external() {
+        let mut value = value.clone();
+        rever_core::secret_scan::mask_urls_in(&mut value);
+        return serde_json::to_string_pretty(&value).unwrap_or_default();
+    }
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
@@ -553,7 +561,7 @@ mod tests {
         let names: Vec<String> = registry.defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("inject_add"));
         assert_eq!(names.last().map(String::as_str), Some("vision_judge"));
-        assert_eq!(names.len(), 33);
+        assert_eq!(names.len(), 34);
     }
 
     #[tokio::test]

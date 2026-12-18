@@ -24,8 +24,16 @@ pub(crate) async fn active_url(ctx: &ToolContext) -> Option<String> {
     ctx.browser.page().await.ok().map(|page| page.url)
 }
 
-/// `JSON.stringify(value, null, 2)`.
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
+/// credentials masked, as in the URL of a finding.
 pub(crate) fn pretty(value: &impl Serialize) -> String {
+    if rever_tools_api::caller::is_external() {
+        let Ok(mut value) = serde_json::to_value(value) else {
+            return String::new();
+        };
+        rever_core::secret_scan::mask_urls_in(&mut value);
+        return serde_json::to_string_pretty(&value).unwrap_or_default();
+    }
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 

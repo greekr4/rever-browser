@@ -194,7 +194,7 @@ fn security_inspect(ctx: &ToolContext, url: Option<&str>) -> ToolResult {
         .filter_map(|name| Some(((*name).to_owned(), json!(lc.get(*name)?))))
         .collect();
     ok(json_stringify(
-        &json!({ "url": r.url, "securityHeaders": present, "issues": issues }),
+        &json!({ "url": crate::shown_url(&r.url), "securityHeaders": present, "issues": issues }),
         true,
     ))
 }

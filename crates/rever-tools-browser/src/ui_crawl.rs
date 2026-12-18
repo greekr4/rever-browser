@@ -210,7 +210,8 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         clicks += 1;
 
         let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
-        if click_ref(ctx, &next.r#ref).await.is_err() {
+        let clicked = crate::gestures::bounded(ctx, click_ref(ctx, &next.r#ref)).await;
+        if clicked.is_err() {
             result.elements.push(ElemResult {
                 label: next.label,
                 status: ElemStatus::Failed,
@@ -252,7 +253,8 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
             }
         } else {
             let human = ctx.state::<HumanInput>();
-            let _ = human.press_key(&ctx.browser, "Escape", &[], None).await;
+            let escape = human.press_key(&ctx.browser, "Escape", &[], None);
+            let _ = crate::gestures::bounded(ctx, escape).await;
         }
 
         let status = match (eps.is_empty(), blocked_any, navigated) {

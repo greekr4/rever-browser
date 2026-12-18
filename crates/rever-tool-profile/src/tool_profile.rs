@@ -66,8 +66,8 @@ const HIDDEN: BucketSpec = BucketSpec::Of(&[ToolBucket::Hidden]);
 
 /// Registry in declaration order: `advertised_names` lists tools in this order.
 pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
-    // core (27) — existing 22 + tool_profile_set + dialog answer/history + downloads
-    // + run_steps
+    // core (28) — existing 22 + tool_profile_set + dialog answer/history + downloads
+    // + run_steps + wait_for_request
     ("tool_profile_set", CORE),
     ("run_steps", CORE),
     ("browser_navigate", CORE),
@@ -104,7 +104,14 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("dialog_history", CORE),
     ("list_downloads", CORE),
     ("wait_for_download", CORE),
-    // browse only (33)
+    ("wait_for_request", CORE),
+    // Added in this build: an agent hands a sign in or a CAPTCHA to the user. Not
+    // for scan workers (probe): a scan never waits for the user.
+    ("browser_hand_off", BROWSE_REVERSE),
+    ("browser_wait_for_user", BROWSE_REVERSE),
+    // Added in this build: one origin's cookies and storage, never the profile.
+    ("clear_site_data", BROWSE_REVERSE),
+    // browse only (33, and browser_insert_text below)
     ("browser_hover", BROWSE),
     ("browser_scroll_element", BROWSE),
     ("browser_draw", BROWSE),
@@ -260,6 +267,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("xxe_probe", PROBE),
     ("websocket_probe", PROBE),
     ("http_smuggling_probe", PROBE),
+    // Commits a whole text in one step (Korean, rich editors).
+    ("browser_insert_text", BROWSE),
     // hidden (15) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -419,7 +428,7 @@ mod tests {
     use super::*;
     use crate::risky_tools::ALWAYS_RISKY_TOOLS;
 
-    const BROWSE_REVERSE_NAMES: [&str; 19] = [
+    const BROWSE_REVERSE_NAMES: [&str; 22] = [
         "list_endpoints",
         "console_eval",
         "cookie_list",
@@ -439,13 +448,16 @@ mod tests {
         "cli_run",
         "cli_writes",
         "cli_export",
+        "clear_site_data",
+        "browser_hand_off",
+        "browser_wait_for_user",
     ];
 
     /// Tools the TypeScript build advertised that this build hides: each answers
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 15] = [
+    const ADDED_IN_RUST: [&str; 20] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -461,6 +473,11 @@ mod tests {
         "http_smuggling_probe",
         "ssrf_probe",
         "run_steps",
+        "browser_insert_text",
+        "wait_for_request",
+        "browser_hand_off",
+        "browser_wait_for_user",
+        "clear_site_data",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
@@ -585,11 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn browse_82_reverse_114_probe_64_within_budget_120() {
+    fn browse_87_reverse_118_probe_65_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 82);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 114);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 64);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 87);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 118);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
+        // A scan worker (probe) never hands a tab to the user.
+        for name in ["browser_hand_off", "browser_wait_for_user"] {
+            assert!(!is_advertised(name, ToolProfile::Probe), "{name}");
+            assert!(is_advertised(name, ToolProfile::Browse), "{name}");
+        }
         for profile in TOOL_PROFILES {
             assert_eq!(assert_profile_budget(profile), Ok(()));
         }
@@ -606,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_reverse_overlap_excluding_core_is_fixed_at_20_names() {
+    fn browse_reverse_overlap_excluding_core_is_fixed_at_22_names() {
         let overlap = TOOL_BUCKETS
             .iter()
             .filter(|(name, spec)| {
@@ -691,7 +713,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 83);
+        assert_eq!(names.len(), 88);
     }
 
     #[test]

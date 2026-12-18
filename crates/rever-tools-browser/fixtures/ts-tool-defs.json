@@ -11,10 +11,18 @@
           "description": "Absolute URL (must include scheme, e.g. https://...)"
         },
         "tab": {
-          "description": "Tab index from browser_tabs (default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -38,10 +46,18 @@
           "type": "boolean"
         },
         "tab": {
-          "description": "Tab index from browser_tabs (default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       }
     }
@@ -58,10 +74,18 @@
           "description": "Element ref from browser_snapshot, e.g. \"r12\""
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -81,10 +105,18 @@
           "description": "Element ref from browser_snapshot, e.g. \"r12\""
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -112,10 +144,18 @@
           "type": "boolean"
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -199,29 +239,46 @@
   },
   {
     "name": "browser_paste",
-    "description": "Put text on the clipboard and paste it into the element identified by ref. A page that reads clipboardData on a paste event sees nothing when the text is typed instead — the two are different events. Overwrites the real clipboard. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The event is untrusted, so a page that ignores untrusted paste events gets the text as plain input instead: check the snapshot. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "ref": {
-          "type": "string",
-          "description": "Ref of the field to paste into, e.g. \"r22\""
+          "description": "Ref of the field or editor from browser_snapshot, e.g. \"r22\". Give ref or selector",
+          "type": "string"
+        },
+        "selector": {
+          "description": "Selector of the field or editor instead of a ref: #id, css=, text=, role= or xpath=",
+          "type": "string"
         },
         "text": {
           "type": "string",
-          "description": "Text to place on the clipboard and paste"
+          "description": "Text to paste"
+        },
+        "tab": {
+          "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
-        "ref",
         "text"
       ]
     }
   },
   {
     "name": "browser_tabs",
-    "description": "List the open browser tabs, switch to one, or open a new background tab. A window.open popup becomes a tab, and its content is unreachable until the tools are pointed at it — every other browser tool acts on the selected tab only. Select by index from the list. open loads a URL in a new tab WITHOUT switching to it, so several same-site pages can load in parallel; read each with list_endpoints({tab}) / list_requests({tab}).",
+    "description": "List the open browser tabs, switch to one, open a new background tab, close one of your tabs, or finish. Each row shows the tab's index, a stable id like t3, and who opened it: agent (you), other agent (another agent working in this browser at the same time; do not drive or close its tabs), agent (gone) (its agent ended; you may close it) or user. Every tool that takes `tab` accepts the index or the id; the id does not move when another tab closes. open loads a URL in a new tab WITHOUT switching to it; read it with list_endpoints({tab}) / list_requests({tab}). A popup your action opens becomes your tab, and a result says so once. close takes an id (t3) and closes one of your tabs or a gone agent's; the user's tabs cannot be closed. finish closes your own tabs except the ids in `keep`, never another agent's or the user's: call it when your task is done. You may have 6 tabs open at once and all agents together 18; reuse or close one before opening more.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -231,7 +288,9 @@
           "enum": [
             "list",
             "select",
-            "open"
+            "open",
+            "close",
+            "finish"
           ],
           "description": "What to do"
         },
@@ -239,9 +298,31 @@
           "description": "Tab index to select, from the list output",
           "type": "number"
         },
+        "tab": {
+          "description": "For select: an index or an id like t3. For close: the id (t3) only",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
+        },
         "url": {
           "description": "URL to load for action \"open\"",
           "type": "string"
+        },
+        "keep": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^t[0-9]+$"
+          },
+          "description": "For finish: ids of your tabs to leave open, like [\"t3\"]"
         }
       },
       "required": [
@@ -272,7 +353,7 @@
   },
   {
     "name": "browser_file_upload",
-    "description": "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. From outside Rever pass one absolute path per call, of a regular file in the home folder or on an external disk (200 MB at most); the user must press Allow on the tab each time; hidden, system, app and secret files and inputs in an embedded frame of another site are refused. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -425,10 +506,18 @@
           "description": "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
         },
         "tab": {
-          "description": "Tab the ref belongs to (browser_tabs index; default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -439,14 +528,14 @@
   },
   {
     "name": "browser_click_selector",
-    "description": "Click the first element matching a CSS selector, using the SAME human-shaped cursor move + click as browser_click (visualised on the page, fires trusted events). Use this to interact when you located an element via dom_extract / browser_evaluate and have no snapshot ref — NEVER poke the DOM with raw JS (.click()/dispatchEvent) to interact, as that skips the cursor animation and trips bot detection. Returns a fresh snapshot.",
+    "description": "Click the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Returns a fresh snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
           "type": "string",
-          "description": "CSS selector for the target, e.g. \"#q\" or \"button.search-btn\""
+          "description": "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q"
         }
       },
       "required": [
@@ -456,14 +545,14 @@
   },
   {
     "name": "browser_hover_selector",
-    "description": "Hover over the first element matching a CSS selector, using the SAME human-shaped cursor move as browser_hover (no click). Use when you have a selector but no snapshot ref — NEVER fake hover with raw JS dispatchEvent, as that skips the cursor animation and fires untrusted events. Returns a fresh snapshot.",
+    "description": "Hover over the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Returns a fresh snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
           "type": "string",
-          "description": "CSS selector for the target, e.g. \"nav .menu-item\""
+          "description": "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q"
         }
       },
       "required": [
@@ -473,14 +562,14 @@
   },
   {
     "name": "browser_type_selector",
-    "description": "Type into the first element matching a CSS selector, using the SAME human-shaped focus + per-keystroke timing as browser_type (visualised, fires real trusted key events that survive bot detection). Use when you have a selector but no snapshot ref. Set submit=true to press Enter after typing. Returns a fresh snapshot — do NOT set the value with raw JS.",
+    "description": "Type into the one element a selector names. It must match exactly one visible element; otherwise the error lists candidates with their refs. Frames are not searched; inside a frame, use a ref from browser_snapshot. Set submit=true to press Enter after typing. Returns a fresh snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
           "type": "string",
-          "description": "CSS selector for the input/textarea, e.g. \"#q\""
+          "description": "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q"
         },
         "text": {
           "type": "string",
@@ -548,10 +637,18 @@
           "description": "JavaScript expression to evaluate (must return a value)"
         },
         "tab": {
-          "description": "Tab index from browser_tabs (default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -561,14 +658,14 @@
   },
   {
     "name": "dom_extract",
-    "description": "Extract structured data from the rendered DOM by CSS selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
+    "description": "Extract structured data from the rendered DOM by selector. For each matching element, pulls the requested fields (text/href/src/value/html) plus any named attributes. This is the primary way to scrape results from server-rendered (SSR) pages — no JSON API required. Prefer this over ad-hoc browser_evaluate for pulling lists (search results, tables, cards).",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
           "type": "string",
-          "description": "CSS selector, e.g. \"a.result__title\" or \"ul.list > li\""
+          "description": "Selector in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref), e.g. \"a.result__title\" or \"ul.list > li\". Every match counts, hidden ones too"
         },
         "fields": {
           "description": "Built-in fields to pull per node. Default ['text'].",
@@ -611,10 +708,18 @@
       "type": "object",
       "properties": {
         "tab": {
-          "description": "Tab index from browser_tabs (default: the selected tab)",
-          "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       }
     }
@@ -643,26 +748,91 @@
   },
   {
     "name": "browser_wait_for",
-    "description": "Wait until the page settles before you read it — poll until a CSS selector is present (and visible) and/or a piece of text appears in the DOM. Use this on SPA / JS-rendered pages where the first snapshot shows a spinner or empty list because content arrives via a later XHR, instead of snapshotting repeatedly. Give at least one of selector / text; when both are given, both must hold.",
+    "description": "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "selector": {
-          "description": "CSS selector to wait for (must exist and be visible)",
+          "description": "Selector to wait for, in the grammar of the *_selector tools (css, text=, role=, xpath= or a ref). It holds once it names exactly one shown element; several are \"not yet\" and the timeout note lists them",
           "type": "string"
         },
         "text": {
           "description": "Substring to wait for anywhere in the page text",
           "type": "string"
         },
+        "url": {
+          "description": "Text the tab URL must contain, encoded or decoded. With a `*` it is a glob over the whole URL, for example `https://shop.test/order/*`",
+          "type": "string"
+        },
+        "loadState": {
+          "description": "Document load state to reach",
+          "type": "string",
+          "enum": [
+            "domcontentloaded",
+            "load"
+          ]
+        },
         "timeoutMs": {
           "description": "Give up after this many ms (default 8000)",
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 30000
+        },
+        "tab": {
+          "description": "Wait in this tab, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       }
+    }
+  },
+  {
+    "name": "browser_insert_text",
+    "description": "Put the whole text into the field or editor identified by ref or selector in one step, the way an IME commit does. No key events and no clipboard. Use it for Korean and other composed text, for long text, and for rich editors (contenteditable) that break on key by key typing. The page gets beforeinput and input events. Use browser_type when the page must see each key. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Ref of the field or editor from browser_snapshot, e.g. \"r22\". Give ref or selector",
+          "type": "string"
+        },
+        "selector": {
+          "description": "Selector of the field or editor instead of a ref: #id, css=, text=, role= or xpath=",
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to put in, new lines included"
+        },
+        "tab": {
+          "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
+        }
+      },
+      "required": [
+        "text"
+      ]
     }
   }
 ]

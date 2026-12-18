@@ -1,7 +1,7 @@
 diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webstorage/mod.rs b/webstorage/mod.rs
 --- a/webstorage/mod.rs	2026-12-13 05:34:20
 +++ b/webstorage/mod.rs	2026-12-13 05:34:20
-@@ -278,6 +278,11 @@
+@@ -278,9 +278,17 @@
                      self.clone(src_webview_id, dest_webview_id);
                      let _ = sender.send(());
                  },
@@ -13,3 +13,78 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webstorage/mod.rs
                  WebStorageThreadMsg::ListOrigins(sender, storage_type) => {
                      let _ = sender.send(self.origin_descriptors(storage_type));
                  },
++                WebStorageThreadMsg::ClearDataForOrigin(sender, storage_type, origin) => {
++                    let _ = sender.send(self.clear_data_for_origin(storage_type, origin));
++                },
+                 WebStorageThreadMsg::ClearDataForSites(sender, storage_type, sites) => {
+                     self.clear_data_for_sites(storage_type, &sites);
+                     let _ = sender.send(());
+@@ -639,11 +647,42 @@
+         }
+     }
+ 
++    /// rever patch: clear the data of one origin, in every webview for session
++    /// storage. Answers whether the origin held any, or `None` when its data
++    /// could not be deleted.
++    fn clear_data_for_origin(
++        &mut self,
++        storage_type: WebStorageType,
++        origin: ImmutableOrigin,
++    ) -> Option<bool> {
++        let origins = match storage_type {
++            WebStorageType::Session => &mut self.session_storage_origins,
++            WebStorageType::Local => &mut self.local_storage_origins,
++        };
++        let held = origins
++            .origin_descriptors
++            .remove(&*origin.ascii_serialization())
++            .is_some();
++        if held && !self.clear_origins(storage_type, vec![origin]) {
++            return None;
++        }
++        Some(held)
++    }
++
+     fn clear_data_for_sites(&mut self, storage_type: WebStorageType, sites: &[String]) {
++        let origins = match storage_type {
++            WebStorageType::Session => self.session_storage_origins.take_origins_for_sites(sites),
++            WebStorageType::Local => self.local_storage_origins.take_origins_for_sites(sites),
++        };
++        self.clear_origins(storage_type, origins);
++    }
++
++    /// rever patch: the part of `clear_data_for_sites` after it picked the origins.
++    /// False when a folder of local storage could not be deleted.
++    fn clear_origins(&mut self, storage_type: WebStorageType, origins: Vec<ImmutableOrigin>) -> bool {
++        let mut deleted = true;
+         match storage_type {
+             WebStorageType::Session => {
+-                let origins = self.session_storage_origins.take_origins_for_sites(sites);
+-
+                 self.session_data.retain(|_, origins_map| {
+                     for origin in &origins {
+                         origins_map.remove(origin);
+@@ -652,8 +691,6 @@
+                 });
+             },
+             WebStorageType::Local => {
+-                let origins = self.local_storage_origins.take_origins_for_sites(sites);
+-
+                 if self.config_dir.is_some() {
+                     for origin in origins {
+                         self.environments.remove(&origin);
+@@ -665,6 +702,7 @@
+                         if let Err(error) = std::fs::remove_dir_all(&origin_location) {
+                             warn!("Failed to delete origin location: {:?}", error);
+                             self.local_storage_origins.ensure_origin_descriptor(&origin);
++                            deleted = false;
+                         }
+                     }
+ 
+@@ -676,5 +714,6 @@
+                 }
+             },
+         }
++        deleted
+     }
+ }

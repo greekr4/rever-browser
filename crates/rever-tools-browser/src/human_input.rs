@@ -7,9 +7,12 @@
 //! modifiers held, and the browser's own drag machinery are reported as
 //! unsupported instead of being sent as something else.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use rever_tools_api::tool::{Browser, Input};
+use rever_tools_api::caller::is_external;
+use rever_tools_api::tool::{Browser, Input, TabInfo};
 
 use crate::cdp_eval::fire;
 use crate::{js_round, lock, now_ms, sleep_ms, truthy};
@@ -49,6 +52,115 @@ pub struct HumanInput {
     // "was" rather than warping from the corner each time.
     cursor: Mutex<Point>,
     rng: Mutex<u64>,
+    /// The locks a gesture holds from its secret check to its last key, so no
+    /// other call acts in between.
+    gestures: Mutex<HashMap<Lane, Arc<tokio::sync::Mutex<()>>>>,
+    /// The release of a button a gesture holds down and the call that pressed it,
+    /// sent if that call is cut short.
+    release: Mutex<Option<(Option<u64>, Input)>>,
+}
+
+/// What a gesture lock guards. `Browser::input` has no tab: keys, presses and the
+/// wheel all go to the selected tab, so everything that uses that channel or
+/// changes the selected tab shares the one `Input` lock. Script that acts in a
+/// tab takes that tab's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Lane {
+    Input,
+    Tab(TabKey),
+}
+
+/// A tab as a gesture keys its lock: its stable number (`t<n>`), which does not move
+/// when another tab closes, or its index when the backend gives no numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabKey {
+    Number(u32),
+    Index(usize),
+}
+
+impl TabKey {
+    fn at(tabs: &[TabInfo], index: usize) -> Self {
+        match tabs.get(index).map(|tab| tab.number) {
+            Some(number) if number != 0 => Self::Number(number),
+            _ => Self::Index(index),
+        }
+    }
+}
+
+/// The selected tab's key, or `None` when the backend cannot list tabs.
+pub(crate) async fn selected_tab(browser: &dyn Browser) -> Option<TabKey> {
+    let tabs = browser.tabs().await.ok()?;
+    let index = tabs.iter().position(|tab| tab.active)?;
+    Some(TabKey::at(&tabs, index))
+}
+
+/// How long an outside agent's call waits for the gesture before it.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a call of the app's own agent waits: longer than an outside agent's
+/// gesture may run ([`OUTSIDE_HOLD`]) and its setup, so one never fails the other.
+const APP_WAIT: Duration = Duration::from_secs(35);
+
+/// How long an outside agent's keys, presses or wheel steps run under the lock.
+pub(crate) const OUTSIDE_HOLD: Duration = Duration::from_secs(15);
+
+/// What a gesture says when the one before it did not end in time.
+pub(crate) const GESTURE_BUSY: &str =
+    "Another action is still running in this tab. Wait for it to end, then try again.";
+
+/// What an outside agent's gesture says when it ran past [`OUTSIDE_HOLD`].
+pub(crate) const TOO_LONG: &str = "Stopped after 15 seconds so the app's own agent is not kept waiting. Split the action into smaller steps.";
+
+/// The most characters an outside agent types key by key in one call.
+pub(crate) const OUTSIDE_TYPED_CHARS: usize = 200;
+
+/// The most times an outside agent presses one key in one call.
+const OUTSIDE_REPEAT: f64 = 50.0;
+
+/// Refuse an outside agent's text that would type for too long.
+pub(crate) fn outside_typing_limit(text: &str) -> Result<(), String> {
+    if is_external() && text.chars().count() > OUTSIDE_TYPED_CHARS {
+        return Err(format!(
+            "Type at most {OUTSIDE_TYPED_CHARS} characters at a time. Use browser_insert_text for longer text."
+        ));
+    }
+    Ok(())
+}
+
+/// When an outside agent's gesture must stop; `None` for the app's own agent.
+fn outside_deadline() -> Option<tokio::time::Instant> {
+    is_external().then(|| tokio::time::Instant::now() + OUTSIDE_HOLD)
+}
+
+fn in_time(deadline: Option<tokio::time::Instant>) -> Result<(), String> {
+    match deadline {
+        Some(deadline) if tokio::time::Instant::now() >= deadline => Err(TOO_LONG.to_owned()),
+        _ => Ok(()),
+    }
+}
+
+type Held = tokio::sync::OwnedMutexGuard<()>;
+
+tokio::task_local! {
+    /// The bounded call this code runs in ([`crate::gestures::bounded`]), so a cut
+    /// call lets go only of the button it pressed itself.
+    pub(crate) static CALL: u64;
+}
+
+/// The bounded call running here, if any.
+pub(crate) fn this_call() -> Option<u64> {
+    CALL.try_with(|call| *call).ok()
+}
+
+/// A gesture's locks and the tab it acts in, resolved once at its start and kept
+/// for the whole call. Dropping it lets the next gesture go.
+pub(crate) struct TabHold {
+    /// The tab named, or the selected tab when none is, as its lock is keyed and as
+    /// a key checks it is still selected. `None` only when the backend cannot list
+    /// tabs.
+    pub key: Option<TabKey>,
+    _input: Option<Held>,
+    _tab: Option<Held>,
 }
 
 impl Default for HumanInput {
@@ -63,6 +175,8 @@ impl Default for HumanInput {
             cursor: Mutex::new(Point { x: 0.0, y: 0.0 }),
             // xorshift never leaves zero.
             rng: Mutex::new((now_ms() ^ nanos.rotate_left(32) ^ here) | 1),
+            gestures: Mutex::default(),
+            release: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -74,6 +188,98 @@ impl Default for HumanInput {
 }
 
 impl HumanInput {
+    async fn wait(&self, lane: Lane) -> Result<Held, String> {
+        let gate = lock(&self.gestures).entry(lane).or_default().clone();
+        let wait = if is_external() {
+            OUTSIDE_WAIT
+        } else {
+            APP_WAIT
+        };
+        tokio::time::timeout(wait, gate.lock_owned())
+            .await
+            .map_err(|_| GESTURE_BUSY.to_owned())
+    }
+
+    /// Resolve the tab a gesture acts in and take its locks. No tab means the
+    /// selected one. A call in the selected tab (named or not) takes the input
+    /// lock, then the tab's lock; script in a background tab takes only its tab's
+    /// lock. Always in that order, so two gestures never wait on each other. Not
+    /// reentrant: a gesture takes it once, at its start.
+    pub(crate) async fn hold_tab(
+        &self,
+        browser: &dyn Browser,
+        tab: Option<usize>,
+    ) -> Result<TabHold, String> {
+        let mut tabs = browser.tabs().await.unwrap_or_default();
+        let selected = |tabs: &[TabInfo]| tabs.iter().position(|tab| tab.active);
+        let input = if tab.is_none() || tab == selected(&tabs) {
+            let input = self.wait(Lane::Input).await?;
+            // The selected tab could change while this call waited.
+            tabs = browser.tabs().await.unwrap_or_default();
+            Some(input)
+        } else {
+            None
+        };
+        let index = tab.or(selected(&tabs));
+        let key = index.map(|index| TabKey::at(&tabs, index));
+        let tab = match key {
+            Some(key) => Some(self.wait(Lane::Tab(key)).await?),
+            None => None,
+        };
+        Ok(TabHold {
+            key,
+            _input: input,
+            _tab: tab,
+        })
+    }
+
+    /// Send a press and remember its release, so a gesture cut short can let go.
+    pub(crate) async fn press(
+        &self,
+        browser: &Arc<dyn Browser>,
+        down: Input,
+        up: Input,
+    ) -> Result<(), String> {
+        *lock(&self.release) = Some((this_call(), up.clone()));
+        let pressed = browser.input(down).await;
+        if pressed.is_err() {
+            self.forget(this_call());
+        }
+        pressed
+    }
+
+    /// Send the release of [`Self::press`].
+    async fn release(&self, browser: &Arc<dyn Browser>, up: Input) -> Result<(), String> {
+        self.forget(this_call());
+        browser.input(up).await
+    }
+
+    /// Drop the release `call` left, without sending it.
+    pub(crate) fn forget(&self, call: Option<u64>) {
+        let mut slot = lock(&self.release);
+        if slot.as_ref().is_some_and(|(by, _)| *by == call) {
+            *slot = None;
+        }
+    }
+
+    /// Let go of a button `call`, cut short, still holds down. The caller still holds
+    /// its locks, so the release cannot land inside the next gesture; a button
+    /// another call holds is not this call's to release.
+    pub(crate) async fn let_go(&self, browser: &Arc<dyn Browser>, call: Option<u64>) {
+        let up = {
+            let mut slot = lock(&self.release);
+            match slot.as_ref() {
+                Some((by, _)) if *by == call => slot.take().map(|(_, up)| up),
+                _ => None,
+            }
+        };
+        if let Some(up) = up {
+            // shortcut: a page that does not answer the release either keeps the
+            // button down; the next press sends a new one.
+            let _ = tokio::time::timeout(Duration::from_secs(2), browser.input(up)).await;
+        }
+    }
+
     /// `Math.random()`: uniform in [0, 1).
     fn random(&self) -> f64 {
         let mut state = lock(&self.rng);
@@ -158,8 +364,18 @@ impl HumanInput {
             };
             for _ in 0..pairs {
                 for (down, low, high) in [(true, 30.0, 70.0), (false, 30.0, 60.0)] {
-                    let press = Input::MouseButton { x, y, down, button };
-                    browser.input(press).await?;
+                    let input = Input::MouseButton { x, y, down, button };
+                    if down {
+                        let up = Input::MouseButton {
+                            x,
+                            y,
+                            down: false,
+                            button,
+                        };
+                        self.press(browser, input, up).await?;
+                    } else {
+                        self.release(browser, input).await?;
+                    }
                     self.pause(low, high).await;
                 }
             }
@@ -176,10 +392,12 @@ impl HumanInput {
             );
         };
         press(true);
-        browser.input(Input::MouseDown { x, y }).await?;
+        let up = Input::MouseUp { x, y };
+        self.press(browser, Input::MouseDown { x, y }, up.clone())
+            .await?;
         self.pause(45.0, 95.0).await;
         press(false);
-        browser.input(Input::MouseUp { x, y }).await
+        self.release(browser, up).await
     }
 
     /// Press at one point, move while held, release at another — one gesture.
@@ -198,7 +416,25 @@ impl HumanInput {
             x: from.x,
             y: from.y,
         };
-        browser.input(down).await?;
+        let up = Input::MouseUp { x: to.x, y: to.y };
+        self.press(browser, down, up.clone()).await?;
+        if let Err(error) = self.drag_moves(browser, from, to).await {
+            // Best effort: the button must not stay down after a failed move.
+            let _ = self.release(browser, up).await;
+            return Err(error);
+        }
+        self.release(browser, up).await?;
+        *lock(&self.cursor) = to;
+        Ok(())
+    }
+
+    /// The moves of [`Self::drag`] while the button is down.
+    async fn drag_moves(
+        &self,
+        browser: &Arc<dyn Browser>,
+        from: Point,
+        to: Point,
+    ) -> Result<(), String> {
         self.pause(80.0, 160.0).await;
 
         // Intermediate moves with the button held. A single jump to the target is
@@ -213,8 +449,6 @@ impl HumanInput {
         }
 
         self.pause(60.0, 140.0).await;
-        browser.input(Input::MouseUp { x: to.x, y: to.y }).await?;
-        *lock(&self.cursor) = to;
         Ok(())
     }
 
@@ -249,6 +483,18 @@ impl HumanInput {
         modifiers: &[&str],
         repeat: Option<f64>,
     ) -> Result<(), String> {
+        // The user's clipboard stays out of an outside agent's reach both ways.
+        if is_external() && clipboard_chord(key, modifiers) {
+            return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
+        }
+        if is_external() && repeat.unwrap_or(1.0) > OUTSIDE_REPEAT {
+            return Err(format!(
+                "Press a key at most {OUTSIDE_REPEAT} times in one call."
+            ));
+        }
+        let held = self.hold_tab(browser.as_ref(), None).await?;
+        let tab = held.key;
+        let deadline = outside_deadline();
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
         // nothing. Only a real mouse press or focusing an element grants the
@@ -266,6 +512,10 @@ impl HumanInput {
         let times = repeat.unwrap_or(1.0).max(1.0);
         let mut i = 0.0;
         while i < times {
+            in_time(deadline)?;
+            // Under the lock: no other call can move the focus to a secret field
+            // between this check and the key.
+            crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
             let key = press.key.clone();
             let input = match press.modifiers {
                 0 => Input::Key { key },
@@ -285,15 +535,24 @@ impl HumanInput {
     /// character at a time, so behaviour-based bot detectors see authentic
     /// keystroke timing instead of a script-dispatched event burst.
     ///
-    /// The caller focuses the element first; per-char timing uses the same jitter
-    /// profile as `mouse_move`.
+    /// The caller focuses the element first, holding the lock of `tab`; per-char
+    /// timing uses the same jitter profile as `mouse_move`.
     pub async fn type_text(
         &self,
         browser: &Arc<dyn Browser>,
         text: &str,
         submit: bool,
+        tab: Option<TabKey>,
     ) -> Result<(), String> {
-        for ch in text.chars() {
+        let deadline = outside_deadline();
+        for (i, ch) in text.chars().enumerate() {
+            in_time(deadline)?;
+            // The caller checked the field before the first key. The focus can move
+            // while typing (an Enter in the text, a page that jumps to the next
+            // field), so an outside agent's keys are checked again before each one.
+            if i > 0 {
+                crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
+            }
             let k = key_params_for(ch);
             // A printable character is text (which is also how non-Latin input
             // reaches the page); a line break is the Enter key.
@@ -317,6 +576,8 @@ impl HumanInput {
 
         if submit {
             self.pause(220.0, 480.0).await;
+            // The submit Enter is a key too: no key goes to a secret field.
+            crate::gestures::refuse_secret_focus_in(browser.as_ref(), tab).await?;
             let key = "Enter".to_owned();
             browser.input(Input::Key { key }).await?;
         }
@@ -332,6 +593,8 @@ impl HumanInput {
         total_delta_y: f64,
         absolute_y: Option<f64>,
     ) -> Result<f64, String> {
+        let _held = self.hold_tab(browser.as_ref(), None).await?;
+        let deadline = outside_deadline();
         // Resolve to a concrete delta. If absolute_y supplied, compute current Y first.
         let mut delta = total_delta_y;
         if let Some(absolute_y) = absolute_y {
@@ -351,6 +614,7 @@ impl HumanInput {
         let sign = if delta >= 0.0 { 1.0 } else { -1.0 };
         let mut remaining = delta.abs();
         while remaining > 0.0 {
+            in_time(deadline)?;
             let chunk = remaining.min(100.0 + self.rand(-15.0, 15.0));
             let wheel = Input::Wheel {
                 x,
@@ -443,6 +707,20 @@ const EDIT_COMMANDS: [(&str, &str); 5] = [
     ("x", "cut"),
     ("z", "undo"),
 ];
+
+/// What an outside agent is told for a key that copies, cuts or pastes.
+pub(crate) const CLIPBOARD_KEY_REFUSAL: &str = "Refused: this key would copy, cut or paste with the user's clipboard. Use browser_paste to put text into a field.";
+
+/// Whether a key and its modifiers reach the copy, cut or paste edit commands, on
+/// any platform: the accelerator with c, v or x, Shift or Control with Insert, and
+/// Shift with Delete.
+fn clipboard_chord(key: &str, modifiers: &[&str]) -> bool {
+    let held = |name: &str| modifiers.contains(&name);
+    let lower = key.to_lowercase();
+    ((held("Meta") || held("Control")) && matches!(lower.as_str(), "c" | "v" | "x"))
+        || (lower == "insert" && (held("Shift") || held("Control")))
+        || (lower == "delete" && held("Shift"))
+}
 
 /// The accelerator modifier this platform uses for editing shortcuts.
 pub const ACCEL: &str = if cfg!(target_os = "macos") {
@@ -538,6 +816,35 @@ mod tests {
 
     use super::*;
     use crate::test_support::{FakeBrowser, context, settle_overlay};
+
+    /// A cut call lets go only of the button it pressed itself, and a press that
+    /// failed leaves no release behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_lets_go_only_of_its_own_button() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let human = HumanInput::default();
+        let up = Input::MouseUp { x: 1.0, y: 2.0 };
+        let down = Input::MouseDown { x: 1.0, y: 2.0 };
+        CALL.scope(5, human.press(&ctx.browser, down.clone(), up.clone()))
+            .await
+            .unwrap();
+        human.let_go(&ctx.browser, Some(6)).await;
+        assert_eq!(browser.inputs(), std::slice::from_ref(&down));
+        human.let_go(&ctx.browser, Some(5)).await;
+        assert_eq!(browser.inputs(), [down.clone(), up.clone()]);
+        // Sent once only.
+        human.let_go(&ctx.browser, Some(5)).await;
+        assert_eq!(browser.inputs().len(), 2);
+
+        let broken = FakeBrowser {
+            fail_input: true,
+            ..FakeBrowser::new()
+        };
+        let (_, ctx) = context(broken);
+        let pressed = CALL.scope(7, human.press(&ctx.browser, down, up)).await;
+        assert!(pressed.is_err());
+        assert!(lock(&human.release).is_none());
+    }
 
     fn human_at(x: f64, y: f64) -> HumanInput {
         let human = HumanInput::default();
@@ -905,6 +1212,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn outside_callers_cannot_press_copy_cut_or_paste() {
+        let focused = || Ok(json!(true));
+        let (browser, ctx) = context(FakeBrowser::answering([focused(), focused()]));
+        let human = HumanInput::default();
+        for (key, modifiers) in [
+            ("v", vec!["Meta"]),
+            ("V", vec!["Control"]),
+            ("c", vec!["Meta", "Shift"]),
+            ("x", vec!["Control", "Alt"]),
+            ("Delete", vec!["Shift"]),
+            ("Insert", vec!["Shift"]),
+        ] {
+            let press = human.press_key(&ctx.browser, key, &modifiers, None);
+            assert_eq!(
+                rever_tools_api::caller::as_external(press).await,
+                Err(CLIPBOARD_KEY_REFUSAL.to_owned()),
+                "{key} {modifiers:?}"
+            );
+        }
+        assert!(browser.calls().is_empty() && browser.inputs().is_empty());
+        // Plain letters and Delete still go out; the app's own agent keeps the chords.
+        let plain = human.press_key(&ctx.browser, "v", &[], None);
+        assert_eq!(rever_tools_api::caller::as_external(plain).await, Ok(()));
+        human
+            .press_key(&ctx.browser, "v", &["Meta"], None)
+            .await
+            .unwrap();
+        assert_eq!(browser.inputs().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn does_not_send_unknown_keys_or_keys_with_unknown_modifiers() {
         let focused = || Ok(json!(true));
         let (browser, ctx) = context(FakeBrowser::answering([focused(), focused(), focused()]));
@@ -943,7 +1281,7 @@ mod tests {
         };
 
         human
-            .type_text(&ctx.browser, "a 한😀\n", true)
+            .type_text(&ctx.browser, "a 한😀\n", true, None)
             .await
             .unwrap();
         assert_eq!(
@@ -961,7 +1299,10 @@ mod tests {
         assert_eq!(browser.overlay().len(), 5);
 
         let (browser, ctx) = context(FakeBrowser::new());
-        human.type_text(&ctx.browser, "", false).await.unwrap();
+        human
+            .type_text(&ctx.browser, "", false, None)
+            .await
+            .unwrap();
         assert!(browser.inputs().is_empty());
     }
 
@@ -1049,7 +1390,10 @@ mod tests {
                 .await,
             failed
         );
-        assert_eq!(human.type_text(&ctx.browser, "a", false).await, failed);
+        assert_eq!(
+            human.type_text(&ctx.browser, "a", false, None).await,
+            failed
+        );
         assert_eq!(
             human.scroll(&ctx.browser, 10.0, None).await,
             Err("input is broken".to_owned())

@@ -38,6 +38,7 @@ macro_rules! tool {
 }
 
 mod args;
+mod held;
 mod js;
 
 pub mod body;
@@ -46,6 +47,7 @@ pub mod diff;
 pub mod har;
 pub mod secrets;
 pub mod traffic;
+pub mod wait;
 pub mod websocket;
 
 /// Registers every tool of this crate, in the order the TypeScript server did.
@@ -70,6 +72,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(console::ConsoleClear);
     registry.register(console::ConsoleGetProps);
     registry.register(secrets::ScanSecrets);
+    registry.register(wait::WaitForRequest);
 }
 
 // A tool that panicked while holding a lock must not take the others down with it.
@@ -81,11 +84,17 @@ fn store(ctx: &ToolContext) -> MutexGuard<'_, TrafficStore> {
     lock(&ctx.traffic)
 }
 
-/// `ok(JSON.stringify(value, null, 2))`.
+/// `ok(JSON.stringify(value, null, 2))`. A caller outside the app gets URL
+/// credentials masked, whichever tool of this crate answers.
 fn ok_pretty(value: &impl Serialize) -> Result<ToolResult, String> {
-    serde_json::to_string_pretty(value)
-        .map(ok)
-        .map_err(|error| error.to_string())
+    let text = if rever_tools_api::caller::is_external() {
+        let mut value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+        rever_core::secret_scan::mask_urls_in(&mut value);
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string_pretty(value)
+    };
+    text.map(ok).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -216,20 +225,21 @@ mod tests {
     use super::register;
 
     #[test]
-    fn registers_twenty_tools_with_distinct_names() {
+    fn registers_twenty_one_tools_with_distinct_names() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let defs = registry.defs();
-        assert_eq!(defs.len(), 20);
+        assert_eq!(defs.len(), 21);
 
         let names: HashSet<&str> = defs.iter().map(|def| def.name.as_str()).collect();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
         for name in [
             "list_requests",
             "fetch_body",
             "har_export",
             "ws_send",
             "scan_secrets",
+            "wait_for_request",
         ] {
             assert!(names.contains(name), "{name}");
         }

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use rever_core::traffic::TrafficStore;
 use serde_json::Value;
 
+use crate::handoff::{Approval, ApprovalKind, ControlState, UserOutcome};
 use crate::utils::ToolResult;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -168,6 +169,13 @@ pub struct Cookie {
     pub same_site: Option<String>,
 }
 
+/// The web storage kinds of one origin, for [`Browser::clear_origin_storage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginStorage {
+    pub local: bool,
+    pub session: bool,
+}
+
 /// One synthetic input, in CSS pixels of the page viewport.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -226,6 +234,247 @@ pub struct TabInfo {
     /// `tab_id` stamped on captured requests — the key `list_requests?tab=` /
     /// `list_endpoints?tab=` resolve a tab index to. 0 when unknown.
     pub id: u64,
+    /// The app's own number for the tab, shown as `t<number>`. Unlike the index it
+    /// does not move when another tab closes, and unlike `id` it survives sleep.
+    pub number: u32,
+    pub opened_by: TabOwner,
+    /// Epoch milliseconds when a page opened this tab as a popup while an outside
+    /// agent acted; 0 for any other tab.
+    pub popup_at: u64,
+    /// Who holds the tab now, for a tab an agent works in; `None` for the user's own.
+    pub control: Option<ControlState>,
+    /// Which outside agent an agent tab belongs to; none for a user tab.
+    pub agent: Option<TabAgent>,
+}
+
+/// The outside agent that owns an agent tab, as the app saw it for the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabAgent {
+    /// Short and chosen by the app, like `claude 2`.
+    pub label: String,
+    /// Its process ended: any agent may close the tab.
+    pub gone: bool,
+    /// It is the calling agent. The app decides, so the tools and the app agree.
+    pub mine: bool,
+}
+
+impl TabInfo {
+    /// The calling outside agent's own tab.
+    pub fn mine(&self) -> bool {
+        self.opened_by == TabOwner::Agent && self.agent.as_ref().is_some_and(|tag| tag.mine)
+    }
+
+    /// The label of another agent that still works in this tab. The caller may read
+    /// the tab but not drive it.
+    pub fn other_agent(&self) -> Option<&str> {
+        let tag = self
+            .agent
+            .as_ref()
+            .filter(|_| self.opened_by == TabOwner::Agent)?;
+        (!tag.mine && !tag.gone).then_some(tag.label.as_str())
+    }
+
+    /// Who owns the tab, as `browser_tabs` tells an `outside` caller: `user`, `agent`
+    /// for the caller's own tab, `other agent (codex)` for another agent's, and
+    /// `agent (gone)` once its agent process ended. The app's own agents see `agent`.
+    pub fn owner_text(&self, outside: bool) -> String {
+        if self.opened_by != TabOwner::Agent {
+            return TabOwner::User.as_str().to_owned();
+        }
+        match &self.agent {
+            Some(tag) if tag.gone => "agent (gone)".to_owned(),
+            Some(tag) if outside && !tag.mine => format!("other agent ({})", one_line(&tag.label)),
+            _ => TabOwner::Agent.as_str().to_owned(),
+        }
+    }
+}
+
+/// Why an outside agent may not drive tab `t<number>`: another agent (`label`) still
+/// works in it, and two agents in one tab undo each other's work.
+pub fn other_agent_tab_refusal(number: u32, label: &str) -> String {
+    format!(
+        "Tab t{number} belongs to another agent ({}) that is still working in it. \
+         Two agents in one tab undo each other's work. You may read it, but drive \
+         only your own tabs: open one with browser_tabs open.",
+        one_line(label)
+    )
+}
+
+/// Who opened a tab. An outside agent may close only the tabs it opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabOwner {
+    #[default]
+    User,
+    /// An outside agent (a revb or MCP caller), or a popup one of its actions opened.
+    Agent,
+}
+
+impl TabOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TabOwner::User => "user",
+            TabOwner::Agent => "agent",
+        }
+    }
+
+    /// Why a caller may not close a tab this owner opened. Only outside callers close
+    /// tabs through tools, and only agent tabs; the app's own agents and scan workers
+    /// never close a tab.
+    pub fn close_refusal(self, external: bool) -> Option<&'static str> {
+        if !external {
+            return Some(CLOSE_IS_FOR_OUTSIDE_AGENTS);
+        }
+        (self != TabOwner::Agent)
+            .then_some("This is the user's tab. You may close only tabs an agent opened.")
+    }
+}
+
+/// What an outside caller is told when it asks for an address it may not open.
+pub const OUTSIDE_URL_REFUSAL: &str = "Outside agents may open only http and https addresses \
+     and about:blank. Other schemes (file, data, javascript and the like) can read local \
+     files or run script of your choosing. Use an http or https address.";
+
+/// Whether an outside caller may load `address`: http, https or `about:blank`, read
+/// as a browser reads it (tabs and line breaks anywhere and leading spaces or control
+/// characters do not count). Both what the app loads (a bare host gets its scheme
+/// first) and a scheme the address names itself must pass: `javascript:x` would
+/// otherwise read as the host `javascript`.
+pub fn outside_may_load(address: &str) -> bool {
+    let compact: String = address
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let allowed = |scheme: &str, rest: &str| match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => true,
+        "about" => rest.eq_ignore_ascii_case("blank"),
+        _ => false,
+    };
+    // A scheme as URLs spell it, unless a port follows (`localhost:8080`).
+    let named = compact.split_once(':').filter(|(scheme, rest)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    if named.is_some_and(|(scheme, rest)| !allowed(scheme, rest)) {
+        return false;
+    }
+    let full = rever_core::address::normalize_address(&compact);
+    full.split_once(':')
+        .is_some_and(|(scheme, rest)| allowed(scheme, rest))
+}
+
+/// What the app's own agents are told when they try to close a tab.
+pub const CLOSE_IS_FOR_OUTSIDE_AGENTS: &str =
+    "Closing tabs is only for outside agents. Leave the tab open.";
+
+/// A window a page opened while an outside agent acted, for the next result of an
+/// outside call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PopupReceipt {
+    /// The tab it became; 0 when it was closed at once.
+    pub number: u32,
+    /// Empty while the page has not told its address yet.
+    pub url: String,
+    /// Closed at once: agents already had the most tabs allowed open.
+    pub closed: bool,
+}
+
+/// Page text (a title, a URL) as one short line: control characters and line
+/// separators become spaces, direction overrides and zero-width characters go, and it
+/// is cut to 200 characters.
+pub fn one_line(text: &str) -> String {
+    const MAX: usize = 200;
+    let hidden = |c: &char| {
+        matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        )
+    };
+    let clean = |c: char| {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        }
+    };
+    let text: Vec<char> = text.chars().filter(|c| !hidden(c)).collect();
+    if text.len() <= MAX {
+        return text.into_iter().map(clean).collect();
+    }
+    let mut line: String = text.into_iter().take(MAX - 1).map(clean).collect();
+    line.push('…');
+    line
+}
+
+/// Plain ASCII digits as a number: no sign, no spaces.
+fn digits(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// A `tab` argument: an index from `browser_tabs`, or a stable `t<number>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabRef {
+    Index(usize),
+    Number(u32),
+}
+
+impl TabRef {
+    /// `None` when the argument is absent. Takes `3`, `"3"` or `"t12"`.
+    pub fn parse(arg: Option<&Value>) -> Result<Option<Self>, String> {
+        let bad = || "tab must be an index from browser_tabs or an id like t12".to_owned();
+        match arg {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| Some(TabRef::Index(n)))
+                .ok_or_else(bad),
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                match text.strip_prefix('t') {
+                    Some(number) => digits(number).map(|n| Some(TabRef::Number(n))),
+                    None => digits(text).map(|n| Some(TabRef::Index(n as usize))),
+                }
+                .ok_or_else(bad)
+            }
+            Some(_) => Err(bad()),
+        }
+    }
+
+    /// A stable id and nothing else (`t12`): what `close` and `keep` take, so an
+    /// index that moved can never name another tab.
+    pub fn parse_id(arg: &Value) -> Result<u32, String> {
+        arg.as_str()
+            .and_then(|text| text.trim().strip_prefix('t'))
+            .and_then(digits)
+            .ok_or_else(|| {
+                format!(
+                    "{arg} is not a tab id. Use the id from browser_tabs, like t3, not an index."
+                )
+            })
+    }
+
+    /// The tab's position in `tabs` now.
+    pub fn index_in(self, tabs: &[TabInfo]) -> Result<usize, String> {
+        match self {
+            TabRef::Index(index) if index < tabs.len() => Ok(index),
+            TabRef::Index(index) => Err(format!(
+                "no tab at index {index} (there are {} tabs)",
+                tabs.len()
+            )),
+            TabRef::Number(number) => {
+                tabs.iter()
+                    .position(|tab| tab.number == number)
+                    .ok_or_else(|| {
+                        format!("no open tab t{number}. Call browser_tabs to see the open tabs.")
+                    })
+            }
+        }
+    }
 }
 
 /// A native `alert`/`confirm`/`prompt` the page opened, as `dialog_history` prints it.
@@ -241,6 +490,10 @@ pub struct DialogRecord {
     /// Who closed it and how; none while it is still open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<DialogAnswer>,
+    /// The number of the tab it opened in (`t<number>`), so the app tells each outside
+    /// agent of its own tabs' dialogs only; 0 when unknown.
+    #[serde(skip)]
+    pub tab: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -330,6 +583,17 @@ pub trait Browser: Send + Sync {
         Box::pin(async { Err(unsupported("deleting cookies")) })
     }
 
+    /// Clear the web storage of one origin (`https://a.test`) in every tab, and of no
+    /// other origin, not even one of the same site. `which` names the kinds to clear;
+    /// the answer names the kinds that held data.
+    fn clear_origin_storage<'a>(
+        &'a self,
+        _origin: &'a str,
+        _which: OriginStorage,
+    ) -> BoxFuture<'a, Result<OriginStorage, String>> {
+        Box::pin(async { Err(unsupported("clearing the storage of one origin")) })
+    }
+
     /// Every open tab, in tab-strip order.
     fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
         Box::pin(async { Err(unsupported("listing tabs")) })
@@ -347,9 +611,53 @@ pub trait Browser: Send + Sync {
         None
     }
 
+    /// As [`Browser::for_tab`], for the tab with this [`TabInfo::number`]: it keeps
+    /// to that tab when the list shrinks, and fails once the tab is closed.
+    fn for_tab_number(&self, _number: u32) -> Option<Arc<dyn Browser>> {
+        None
+    }
+
     /// Load `url` in a new tab without selecting it; resolves to the new tab's index.
     fn open_tab<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
         Box::pin(async { Err(unsupported("opening a background tab")) })
+    }
+
+    /// Close the tab with this [`TabInfo::number`]. An outside caller may close only
+    /// a tab an agent opened.
+    fn close_tab(&self, _number: u32) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err(unsupported("closing a tab")) })
+    }
+
+    /// Give the tab with this [`TabInfo::number`] to the user: the pill on it shows
+    /// `reason` and waits for Continue. Nothing comes to the front.
+    fn hand_off(&self, _number: u32, _reason: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err(unsupported("handing a tab to the user")) })
+    }
+
+    /// Resolves when the user gives the tab back (`Done`), presses Stop or closes the
+    /// tab; at once when the user does not hold it. Never `Timeout`: the caller
+    /// bounds the wait.
+    fn wait_for_user(&self, _number: u32) -> BoxFuture<'_, Result<UserOutcome, String>> {
+        Box::pin(async { Err(unsupported("waiting for the user")) })
+    }
+
+    /// Show an approval on the pill of this tab and wait for the user's answer, at
+    /// most `timeout`. `detail` is agent text: up to three short lines, each cleaned
+    /// before it shows.
+    fn request_user_approval(
+        &self,
+        _number: u32,
+        _kind: ApprovalKind,
+        _detail: String,
+        _timeout: std::time::Duration,
+    ) -> BoxFuture<'_, Result<Approval, String>> {
+        Box::pin(async { Err(unsupported("asking the user for an approval")) })
+    }
+
+    /// The popups opened by outside agents' actions that no result reported yet.
+    /// Each is handed out once.
+    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Choose the answer of the next `alert`/`confirm`/`prompt` the page opens:
@@ -399,8 +707,14 @@ pub trait Browser: Send + Sync {
     }
 
     /// Hand these files to the next file picker the page opens; an empty list
-    /// takes back files that no picker asked for.
-    fn arm_file_paths(&self, _paths: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
+    /// takes back files that no picker asked for. With a `target` (tab number and
+    /// origin) only a picker of that tab whose document has that origin gets them.
+    /// The app drops files no picker took within a few seconds.
+    fn arm_file_paths(
+        &self,
+        _paths: Vec<String>,
+        _target: Option<(u32, String)>,
+    ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err(unsupported("attaching files to a file input")) })
     }
 
@@ -629,5 +943,128 @@ mod tests {
     fn signature_of_a_tool_without_arguments_is_a_bare_call() {
         let def = ToolDef::new("list", "List tools", json!({ "type": "object" }));
         assert_eq!(def.signature(), "list({})");
+    }
+
+    #[test]
+    fn tab_ref_takes_an_index_or_a_stable_number() {
+        assert_eq!(TabRef::parse(None), Ok(None));
+        assert_eq!(TabRef::parse(Some(&json!(2))), Ok(Some(TabRef::Index(2))));
+        assert_eq!(TabRef::parse(Some(&json!("2"))), Ok(Some(TabRef::Index(2))));
+        assert_eq!(
+            TabRef::parse(Some(&json!("t12"))),
+            Ok(Some(TabRef::Number(12)))
+        );
+        assert!(TabRef::parse(Some(&json!(-1))).is_err());
+        assert!(TabRef::parse(Some(&json!("tab"))).is_err());
+        assert!(TabRef::parse(Some(&json!(true))).is_err());
+        assert!(TabRef::parse(Some(&json!("t+5"))).is_err());
+        assert!(TabRef::parse(Some(&json!("T5"))).is_err());
+        assert_eq!(TabRef::parse_id(&json!("t3")), Ok(3));
+        for not_an_id in [json!("3"), json!(3), json!("t"), json!("t-1"), json!(null)] {
+            assert!(TabRef::parse_id(&not_an_id).is_err(), "{not_an_id}");
+        }
+    }
+
+    #[test]
+    fn tab_number_finds_its_tab_after_an_earlier_tab_closed() {
+        let tab = |number| TabInfo {
+            number,
+            ..TabInfo::default()
+        };
+        let mut tabs = vec![tab(1), tab(4), tab(7)];
+        assert_eq!(TabRef::Number(7).index_in(&tabs), Ok(2));
+        tabs.remove(0);
+        assert_eq!(TabRef::Number(7).index_in(&tabs), Ok(1));
+        assert!(TabRef::Number(1).index_in(&tabs).is_err());
+        assert!(TabRef::Index(2).index_in(&tabs).is_err());
+    }
+
+    #[test]
+    fn one_line_turns_breaks_into_spaces_and_cuts_long_text() {
+        assert_eq!(one_line("a\nb\u{2028}c\u{85}d\te"), "a b c d e");
+        let long = "x".repeat(5_000);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('…'));
+        assert_eq!(one_line(&"y".repeat(200)), "y".repeat(200));
+        // A title cannot turn its text around or hide characters in it.
+        assert_eq!(
+            one_line("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}e\u{200D}f"),
+            "abcdef"
+        );
+    }
+
+    #[test]
+    fn a_tab_row_names_its_owner_as_the_caller_sees_it() {
+        let tab = |owner, agent: Option<(&str, bool, bool)>| TabInfo {
+            opened_by: owner,
+            agent: agent.map(|(label, gone, mine)| TabAgent {
+                label: label.to_owned(),
+                gone,
+                mine,
+            }),
+            ..TabInfo::default()
+        };
+        let mine = tab(TabOwner::Agent, Some(("claude", false, true)));
+        let theirs = tab(TabOwner::Agent, Some(("codex", false, false)));
+        let gone = tab(TabOwner::Agent, Some(("codex", true, false)));
+        let user = tab(TabOwner::User, None);
+        assert_eq!(mine.owner_text(true), "agent");
+        assert_eq!(theirs.owner_text(true), "other agent (codex)");
+        assert_eq!(gone.owner_text(true), "agent (gone)");
+        assert_eq!(user.owner_text(true), "user");
+        // The app's own agents see every agent tab as an agent tab.
+        assert_eq!(theirs.owner_text(false), "agent");
+        // Only a live other agent's tab is closed to driving.
+        assert_eq!(theirs.other_agent(), Some("codex"));
+        for open in [&mine, &gone, &user] {
+            assert_eq!(open.other_agent(), None);
+        }
+        assert!(mine.mine() && !theirs.mine() && !user.mine());
+    }
+
+    #[test]
+    fn only_an_outside_caller_closes_and_only_agent_tabs() {
+        assert_eq!(TabOwner::Agent.close_refusal(true), None);
+        assert!(TabOwner::User.close_refusal(true).is_some());
+        assert_eq!(
+            TabOwner::Agent.close_refusal(false),
+            Some(CLOSE_IS_FOR_OUTSIDE_AGENTS)
+        );
+    }
+
+    #[test]
+    fn an_outside_caller_loads_only_http_https_and_about_blank() {
+        for url in [
+            "https://a.test/",
+            "HTTP://a.test/",
+            "  http://localhost:3000/",
+            "a.test/path",
+            "localhost:8080",
+            "about:blank",
+            "About:Blank",
+        ] {
+            assert!(outside_may_load(url), "{url:?}");
+        }
+        for url in [
+            "file:///Users/me/.ssh/id_rsa",
+            "FILE:///etc/passwd",
+            " \u{1}file:///etc/passwd",
+            "fi\tle:///etc/passwd",
+            "data:text/html,<script>1</script>",
+            "blob:https://a.test/1",
+            "javascript:alert(1)",
+            "  JavaScript:x",
+            "java\tscript:x",
+            "\u{1}javas\ncript:x",
+            "view-source:https://a.test/",
+            "about:config",
+            "about:blank#x",
+            "chrome://settings",
+            "ftp://a.test/",
+            "",
+        ] {
+            assert!(!outside_may_load(url), "{url:?}");
+        }
     }
 }

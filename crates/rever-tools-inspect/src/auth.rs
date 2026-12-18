@@ -4,7 +4,7 @@
 use rever_analysis::codegen::{
     CodegenInput, CodegenLang, CodegenOptions, PythonLibrary, generate_code,
 };
-use rever_core::traffic::ListFilter;
+use rever_core::traffic::{Headers, ListFilter};
 use rever_tools_api::tool::{BoxFuture, Cookie, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Map, Value, json};
@@ -119,13 +119,53 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
     let Some(entry) = store.get(request_id) else {
         return err(format!("unknown requestId: {request_id}"));
     };
+    let external = rever_tools_api::caller::is_external();
+    let placeholders = external
+        .then(|| entry.request_headers.as_ref().map(placeholder_headers))
+        .flatten();
+    // The same body rule as get_request, not codegen's older name list.
+    let body = entry.request_post_data.as_deref().map(|body| {
+        if external {
+            rever_core::secret_scan::mask_body_secrets(body)
+        } else {
+            body.into()
+        }
+    });
     let input = CodegenInput {
         method: &entry.method,
-        url: &entry.url,
-        request_headers: entry.request_headers.as_ref(),
-        request_post_data: entry.request_post_data.as_deref(),
+        url: &crate::shown_url(&entry.url),
+        request_headers: placeholders.as_ref().or(entry.request_headers.as_ref()),
+        request_post_data: body.as_deref(),
     };
     ok(generate_code(&input, &options))
+}
+
+/// Request headers as an outside caller may see them in generated code: every
+/// cookie value, credential header and JWT becomes `****` for the user to fill
+/// in. Codegen alone masks only cookies with a credential-like name, and a
+/// login cookie such as `NID_AUT` or `li_at` has none.
+fn placeholder_headers(headers: &Headers) -> Headers {
+    use rever_core::secret_scan::{is_credential_header, is_jwt, is_secret_param};
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let shown = if name.eq_ignore_ascii_case("cookie") {
+                value
+                    .split(';')
+                    .map(|cookie| match cookie.split_once('=') {
+                        Some((cookie_name, _)) => format!("{cookie_name}=****"),
+                        None => cookie.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";")
+            } else if is_credential_header(name) || is_secret_param(name) || is_jwt(value) {
+                "****".to_owned()
+            } else {
+                value.clone()
+            };
+            (name.clone(), shown)
+        })
+        .collect()
 }
 
 fn python_library(args: &Value, name: &str) -> Option<PythonLibrary> {
@@ -797,7 +837,11 @@ print(resp.status_code, resp.text[:500])"#;
         // An outside caller cannot turn masking off.
         let args = json!({ "requestId": "ex1", "lang": "curl", "maskSecrets": false });
         let outside = rever_tools_api::caller::as_external(run(&ExportClient, &ctx, args)).await;
-        assert_eq!(outside.1, masked_curl);
+        // Every cookie value and credential header is a placeholder for it.
+        let placeholders = masked_curl
+            .replace("Bear…alue (25 chars)", "****")
+            .replace("theme=dark", "theme=****");
+        assert_eq!(outside.1, placeholders);
     }
 
     #[tokio::test]

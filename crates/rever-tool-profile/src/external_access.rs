@@ -3,7 +3,7 @@
 //! The app's own agent workers hold a per-run key and may call every tool.
 //! Anyone else reached the socket with the token from `control-endpoint.json`
 //! and gets the read and drive tools below. Every registered tool must sit in
-//! exactly one of the four lists; a tool in none counts as a write.
+//! exactly one of the lists; a tool in none counts as a write.
 
 /// The stable code of a refused call.
 pub const APPROVAL_REQUIRED: &str = "approval_required";
@@ -34,6 +34,8 @@ pub const READ_TOOLS: &[&str] = &[
     "request_diff",
     "scan_secrets",
     "ws_capture_list",
+    // Waits, then returns a row list_requests already gives.
+    "wait_for_request",
     // Offline decoding and analysis.
     "crypto_chain",
     "decode_token",
@@ -69,6 +71,8 @@ pub const READ_TOOLS: &[&str] = &[
     // The page as it is.
     "browser_screenshot",
     "browser_snapshot",
+    // Its url and loadState checks are fixed app scripts and the caller's
+    // value only enters them as a JSON literal.
     "browser_wait_for",
     "dom_extract",
     "dialog_history",
@@ -99,18 +103,23 @@ pub const READ_TOOLS: &[&str] = &[
 
 /// Tools that drive the page the way a person would: go to a page, click, type,
 /// scroll, switch tabs. Typing into a password field is refused for external
-/// callers inside browser_type, browser_type_selector and browser_press_key.
+/// callers inside browser_type, browser_type_selector and browser_press_key, and
+/// inside browser_insert_text and browser_paste.
 pub const DRIVE_TOOLS: &[&str] = &[
     "browser_click",
     "browser_click_modified",
     "browser_click_selector",
     "browser_drag",
     "browser_draw",
+    // Hand a tab to the user and wait for it back: no page state, no page data.
+    "browser_hand_off",
     "browser_handle_dialog",
     "browser_history",
     "browser_hover",
     "browser_hover_selector",
+    "browser_insert_text",
     "browser_navigate",
+    "browser_paste",
     "browser_press_key",
     "browser_scroll",
     "browser_scroll_element",
@@ -118,6 +127,7 @@ pub const DRIVE_TOOLS: &[&str] = &[
     "browser_tabs",
     "browser_type",
     "browser_type_selector",
+    "browser_wait_for_user",
     "set_viewport",
     "vision_judge",
 ];
@@ -153,11 +163,8 @@ pub const WRITE_TOOLS: &[&str] = &[
     "crypto_trace_start",
     "crypto_trace_stop",
     "exec_trace",
-    // Browser. browser_paste overwrites the system clipboard, browser_file_upload
-    // sends local files and ui_crawl clicks every control it finds.
+    // Browser. ui_crawl clicks every control it finds.
     "browser_evaluate",
-    "browser_file_upload",
-    "browser_paste",
     "ui_crawl",
     // Page state.
     "cookie_delete",
@@ -253,17 +260,25 @@ pub const WRITE_TOOLS: &[&str] = &[
     "tool_profile_set",
 ];
 
-/// Whether `name` sits in one of the four lists.
+/// Tools an external caller reaches only through the user's Allow on the pill of
+/// that tab, asked inside the tool on every call. browser_file_upload sends a local
+/// file to the page, so it never runs on the caller's word alone. clear_site_data
+/// clears one origin's cookies and storage, never the profile, and replies with
+/// counts only.
+pub const USER_ALLOWS_TOOLS: &[&str] = &["browser_file_upload", "clear_site_data"];
+
+/// Whether `name` sits in one of the lists.
 pub fn is_classified(name: &str) -> bool {
     READ_TOOLS.contains(&name)
         || DRIVE_TOOLS.contains(&name)
         || APPROVAL_TOOLS.contains(&name)
         || WRITE_TOOLS.contains(&name)
+        || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 /// Whether an external caller may run `name`. Unknown tools are writes.
 pub fn external_may_call(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name) || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 #[cfg(test)]
@@ -297,6 +312,33 @@ mod tests {
             "set_viewport",
             "vision_judge",
         ] {
+            assert!(DRIVE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+    }
+
+    /// Both commit text the way a person's IME or paste would: no script of the
+    /// caller's choosing, and the system clipboard is never read or written (the
+    /// paste event carries the text). A password, one-time code or card field is
+    /// refused inside the tools, judged on the element that has the focus right
+    /// before the commit (rever-snapshot's page script, `insertText`).
+    #[test]
+    fn insert_text_and_paste_drive_the_page() {
+        for name in ["browser_insert_text", "browser_paste"] {
+            assert!(DRIVE_TOOLS.contains(&name), "{name}");
+            assert!(!WRITE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+    }
+
+    /// An outside agent must be able to give a tab to the user for a sign in or a
+    /// CAPTCHA and wait for it back. Neither tool changes the page or its storage,
+    /// sends a request or returns page data: the hand-off only shows the app's pill,
+    /// and the wait answers done, closed, stopped or timeout and nothing about what
+    /// the user did. Only the user's own button gives the tab back.
+    #[test]
+    fn hand_off_and_wait_for_user_are_drive_tools() {
+        for name in ["browser_hand_off", "browser_wait_for_user"] {
             assert!(DRIVE_TOOLS.contains(&name), "{name}");
             assert!(external_may_call(name), "{name}");
         }
@@ -355,6 +397,72 @@ mod tests {
         }
     }
 
+    /// An outside caller reaches browser_file_upload only through the user's Allow:
+    /// the tool asks on the pill each time and attaches nothing on Deny or no answer.
+    /// It is not a drive tool, since a file leaves the user's disk.
+    #[test]
+    fn file_upload_waits_for_the_users_allow() {
+        assert!(USER_ALLOWS_TOOLS.contains(&"browser_file_upload"));
+        assert!(!DRIVE_TOOLS.contains(&"browser_file_upload"));
+        assert!(external_may_call("browser_file_upload"));
+    }
+
+    /// clear_site_data is open to outside agents only because it asks the owner on
+    /// the pill every time and clears nothing unless they press Allow. It is not a
+    /// read and not a drive: it changes stored state, so it stays out of both.
+    #[test]
+    fn clear_site_data_is_open_only_because_the_owner_is_asked() {
+        assert!(USER_ALLOWS_TOOLS.contains(&"clear_site_data"));
+        assert!(!READ_TOOLS.contains(&"clear_site_data"));
+        assert!(!DRIVE_TOOLS.contains(&"clear_site_data"));
+        assert!(!WRITE_TOOLS.contains(&"clear_site_data"));
+        assert!(external_may_call("clear_site_data"));
+    }
+
+    /// Nothing an outside agent reaches clears more than one origin. Every other
+    /// tool that clears or deletes (cookies, storage, service workers and their
+    /// caches, the console, rules) stays a write for outside callers.
+    #[test]
+    fn profile_wide_clears_stay_closed_to_outside_callers() {
+        for name in [
+            "cookie_delete",
+            "local_storage_clear",
+            "session_storage_clear",
+            "sw_unregister",
+        ] {
+            assert!(WRITE_TOOLS.contains(&name), "{name}");
+            assert!(!external_may_call(name), "{name}");
+        }
+        let clears = |name: &str| {
+            [
+                "clear",
+                "delete",
+                "remove",
+                "unregister",
+                "wipe",
+                "purge",
+                "reset",
+                "forget",
+                "flush",
+                "erase",
+                "evict",
+                "empty",
+                "logout",
+                "signout",
+            ]
+            .iter()
+            .any(|word| name.split('_').any(|part| part == *word))
+        };
+        for name in READ_TOOLS
+            .iter()
+            .chain(DRIVE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
+            .filter(|name| clears(name))
+        {
+            assert_eq!(*name, "clear_site_data", "{name} clears and is open");
+        }
+    }
+
     #[test]
     fn refusal_names_the_tool_and_where_to_do_it() {
         let text = refusal_message("cookie_list");
@@ -370,11 +478,23 @@ mod tests {
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
             .copied()
             .collect();
         let count = all.len();
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a tool is listed twice");
+    }
+
+    /// wait_for_request only waits, then returns the row list_requests already
+    /// gives for the same request: it sends nothing and reads no header or
+    /// body. `returns_first_match_as_its_list_requests_row` in
+    /// rever-tools-traffic checks the row is the same.
+    #[test]
+    fn wait_for_request_reads_no_more_than_list_requests() {
+        assert!(READ_TOOLS.contains(&"list_requests"));
+        assert!(READ_TOOLS.contains(&"wait_for_request"));
+        assert!(external_may_call("wait_for_request"));
     }
 }

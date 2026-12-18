@@ -10,3 +10,7 @@ rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
