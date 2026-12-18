@@ -981,8 +981,8 @@ function (command, arg) {
     return null
   }
 
-  // For an outside caller's selector that tests a part of an address attribute in
-  // `g.attrs`, or more than one whole one: refuse when an element of the page (open
+  // For an outside caller's selector that tests a part of an attribute in `g.attrs`
+  // (any attribute), or more than one whole address: refuse when an element of the page (open
   // shadow roots and template contents included) has one of those attributes with
   // a credential in its address. Snapshots show such a value as ****, and a partial
   // test would read it back. A page without one answers as before. The parameter
@@ -1014,12 +1014,11 @@ function (command, arg) {
       try { name = decodeURIComponent(name.replace(/\+/g, ' ')) } catch (e) {}
       return [name.toLowerCase(), at < 0 ? '' : pair.slice(at + 1)]
     })
-    // A long random path step, or a step after one that names a token or a reset.
-    const tokenStep = (step, before) => {
-      if (!/^[A-Za-z0-9_-]+$/.test(step)) return false
-      if (step.length >= 32 && /\d/.test(step) && /[A-Za-z]/.test(step)) return true
-      return step.length >= 16 && TOKEN_STEP.test(before || '')
-    }
+    // A step after one that names a token or a reset. Record ids, slugs and hex ids
+    // are ordinary links, so a long step alone is not one, and a token has a digit
+    // (a word slug such as /auth/password-recovery is a page).
+    const tokenStep = (step, before) =>
+      /^[A-Za-z0-9_-]{16,}$/.test(step) && /\d/.test(step) && TOKEN_STEP.test(before || '')
     const carries = (value) => {
       const text = String(value)
       if (JWT.test(text)) return true

@@ -545,14 +545,21 @@ const fragment = (...kids) => {
   return frag
 }
 out.urlGuard = {}
-globalThis.document = urlDoc(link('/order/7'), link('/list?nextPageToken=abc&page=2'))
+// Record ids, slugs, hex ids and Notion style addresses are ordinary links.
+globalThis.document = urlDoc(
+  link('/order/7'), link('/list?nextPageToken=abc&page=2'),
+  link('/orders/550e8400-e29b-41d4-a716-446655440000'),
+  link('/blog/how-to-build-a-browser-in-rust-2026-edition'),
+  link('/p/apple-iphone-17-pro-max-256gb-natural-titanium'),
+  link('/doc/0123456789abcdef0123456789abcdef'),
+  link('https://www.notion.so/Roadmap-2026-1f2e3d4c5b6a79881f2e3d4c5b6a7988'),
+  link('/auth/password-recovery'), link('/login/forgot-your-password'))
 out.urlGuard.plain = guardedAll('a')
 for (const [name, kids] of [
   ['query', [link('/reset?token=abcdef')]],
   ['session', [link('/x?my_session=1')]],
   ['jwt', [link('/cb#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij')]],
   ['step', [link('/reset/Qm9yZGVyU2VjcmV0MTIz')]],
-  ['longStep', [link('https://shop.test/d/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8')]],
   ['userinfo', [link('https://u:p@shop.test/')]],
   ['shadow', [el('my-panel', { rect: [0, 0, 100, 20], shadow: [link('/r?key=1')] })]],
   ['template', [el('template', { props: { content: fragment(link('/r?sid=9')) } })]],
@@ -560,6 +567,13 @@ for (const [name, kids] of [
   globalThis.document = urlDoc(link('/order/7'), ...kids)
   out.urlGuard[name] = guardedAll('a')
 }
+// Any attribute tested in part is guarded the same way: srcset, data-url, class.
+const anyGuard = Object.assign({}, urlGuard, { attrs: ['class', 'data-url', 'srcset'] })
+const img = (attrs) => el('img', { attrs, rect: [0, 0, 10, 10] })
+globalThis.document = urlDoc(img({ class: 'hero wide', 'data-url': '/p/item-2026', srcset: '/a.png 1x, /b.png 2x' }))
+out.urlGuard.otherPlain = script('selectAll', { selector: 'img', urlGuard: anyGuard }).error || 'ok'
+globalThis.document = urlDoc(img({ srcset: '/a.png?token=abc 1x' }))
+out.urlGuard.otherSrcset = script('selectAll', { selector: 'img', urlGuard: anyGuard }).error || 'ok'
 globalThis.document = grammarDoc
 
 // A failed selector leaves the last element alone rather than naming another.
