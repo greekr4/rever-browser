@@ -2963,7 +2963,7 @@ mod tests {
         // The whole argument is one JSON object whose selector is the string sent.
         let parsed: Value = serde_json::from_str(argument).unwrap();
         assert_eq!(parsed["selector"], hostile);
-        assert!(!call.contains("\"); alert(1)"));
+        assert!(call.contains(&serde_json::to_string(hostile).unwrap()));
     }
 
     // --- pure helpers ---
