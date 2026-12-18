@@ -13,7 +13,7 @@ use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, external_may_call, refusal_message,
 };
 use rever_tools_api::caller::as_external;
-use rever_tools_api::handoff::held_refusal;
+use rever_tools_api::handoff::{PAGE_READS, held_refusal};
 use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
@@ -194,15 +194,10 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
     let Ok(popups) = browser.take_popups().await else {
         return res;
     };
-    let lines: Vec<String> = popups
+    let mut lines: Vec<String> = popups
         .iter()
+        .filter(|popup| !popup.closed)
         .map(|popup| {
-            if popup.closed {
-                return "[popup] a page opened a window, and it was closed at once: agents \
-                    already have the most tabs allowed open. Close a tab with browser_tabs close and repeat \
-                    the action to see it."
-                    .to_owned();
-            }
             let url = if popup.url.is_empty() {
                 "a page that is still loading".to_owned()
             } else {
@@ -211,6 +206,15 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
             format!("[popup] tab t{} opened {url}", popup.number)
         })
         .collect();
+    // One line however often a page called window.open.
+    let closed = popups.iter().filter(|popup| popup.closed).count();
+    if closed > 0 {
+        lines.push(format!(
+            "[popup] a page opened {closed} window(s), and they were closed at once: agents \
+             already have the most tabs allowed open. Close a tab with browser_tabs close and \
+             repeat the action to see it."
+        ));
+    }
     if !lines.is_empty() {
         res.content.push(Content::Text {
             text: lines.join("\n"),
@@ -336,8 +340,10 @@ impl Shared {
             // analysis (scripts, crypto, wasm, probes) isn't invisible.
             self.page.activity_started(&pretty, detail.as_deref());
         }
+        // Handing off and waiting touch no page, and tell nothing of what happened in it.
+        let hand_off = matches!(name, "browser_hand_off" | "browser_wait_for_user");
         // An open dialog blocks the page, so any page command would hang until the user answers.
-        if let Some(open) = self.page.open_dialog() {
+        if let Some(open) = self.page.open_dialog().filter(|_| !hand_off) {
             return err(format!(
                 "A page {}() is open on screen and waits for the user: \"{}\". Ask the user to answer it, then retry.",
                 open.kind, open.message
@@ -359,12 +365,12 @@ impl Shared {
             Ok(res) => {
                 // The SDK refused bad arguments before the wrapped handler ran,
                 // so that refusal never carried notes: nothing "ran".
-                let res = if refused_arguments(&res, name) {
+                let res = if refused_arguments(&res, name) || hand_off {
                     res
                 } else {
                     with_page_notes(res, since, name, self.page.as_ref())
                 };
-                let res = if access == Access::ReadOnly {
+                let res = if access == Access::ReadOnly && !hand_off {
                     let browser = self.context.browser.as_ref();
                     let res = with_dialog_notes(res, since, browser).await;
                     with_popup_notes(res, browser).await
@@ -448,11 +454,13 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let inner = shared.clone();
         // A socket thread is not a runtime thread, so blocking here is safe.
         let result = runtime.block_on(async move {
-            // The user holds the tab this drive call acts on: only their button on
-            // the pill gives it back. Reading the page stays open.
-            if access == Access::ReadOnly && DRIVE_TOOLS.contains(&name.as_str()) {
+            // The user holds the tab this call drives or reads: only their button on
+            // the pill gives it back. Listing tabs and waiting stay open.
+            let gated = DRIVE_TOOLS.contains(&name.as_str()) || PAGE_READS.contains(&name.as_str());
+            if access == Access::ReadOnly && gated {
+                let takes_tab = tool.def().input_schema["properties"].get("tab").is_some();
                 let tabs = inner.context.browser.tabs().await.unwrap_or_default();
-                if let Some(refusal) = held_refusal(&name, &args, &tabs) {
+                if let Some(refusal) = held_refusal(&name, &args, takes_tab, &tabs) {
                     return err(refusal);
                 }
             }

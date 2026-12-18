@@ -858,12 +858,7 @@ fn front_web_tab(tabs: &[Tab], active: usize) -> Option<usize> {
 fn session_json(tabs: &[Tab], active: usize) -> String {
     let saved: Vec<SessionTab> = tabs
         .iter()
-        // An agent's tab would come back as the user's after a restart.
-        .filter(|tab| {
-            tab.kind == TabKind::Web
-                && tab.space != SCAN_SPACE
-                && tab.control.opened_by != TabOwner::Agent
-        })
+        .filter(|tab| saved_tab(tab))
         .map(|tab| SessionTab {
             id: tab.id.0.to_string(),
             url: tab.url.clone(),
@@ -878,6 +873,32 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     let shown =
         front_web_tab(tabs, active).map_or(String::new(), |index| tabs[index].id.0.to_string());
     serialize_tabs(&saved, &shown)
+}
+
+/// Whether the saved session keeps `tab`. An agent's tab would come back as the user's
+/// after a restart.
+fn saved_tab(tab: &Tab) -> bool {
+    tab.kind == TabKind::Web && tab.space != SCAN_SPACE && tab.control.opened_by != TabOwner::Agent
+}
+
+/// The spaces of the tabs `session_json` saves, one per tab in the same order: the next
+/// start drops all spaces when the counts differ.
+fn spaces_json(tabs: &[Tab], spaces: &[Space], current: SpaceId) -> String {
+    let place = |space: SpaceId| {
+        spaces
+            .iter()
+            .position(|entry| entry.id == space)
+            .unwrap_or(0)
+    };
+    space_rules::serialize_spaces(&SavedSpaces {
+        names: spaces.iter().map(|space| space.name.clone()).collect(),
+        of: tabs
+            .iter()
+            .filter(|tab| !tab.url.is_empty() && saved_tab(tab))
+            .map(|tab| place(tab.space))
+            .collect(),
+        current: place(current),
+    })
 }
 
 /// A rail picture: the GPU's own surface of a page, so a picture read back from the
@@ -1779,6 +1800,10 @@ pub(crate) struct Browser {
     pub handoff_pill: Entity<rever_ui_menus::handoff_pill::HandoffPill>,
     /// Agents waiting for tabs the user holds, and approvals waiting for the user.
     handoffs: handoff::Handoffs,
+    /// The engine ids of the tabs the user holds, for the network tap's mark.
+    held_tabs: handoff::HeldTabs,
+    /// The tab the pill was last drawn for: a press acts there.
+    pub(crate) pill_tab: Cell<Option<TabId>>,
     /// The profiles, each a window of its own. Only the app's first window lists them.
     // shortcut: its toolbar button is off screen on the owner's request, so the menu
     // cannot be opened; give it a place (the ⋮ menu) before profiles are needed again.
@@ -1882,10 +1907,13 @@ impl Browser {
             debug_endpoint.clone(),
         );
         let traffic_changed = Arc::new(AtomicBool::new(false));
+        let held_tabs = handoff::HeldTabs::default();
         {
             let (store, wake, changed) = (traffic.clone(), wake.clone(), traffic_changed.clone());
             let downloads = downloads.clone();
+            let held = held_tabs.clone();
             net::tap::set_network_tap(move |event| {
+                let (id, tab) = handoff::tap_request(&event);
                 match &event {
                     NetworkTapEvent::WebSocketOpened { .. }
                     | NetworkTapEvent::WebSocketFrame { .. } => {
@@ -1895,6 +1923,7 @@ impl Browser {
                         record(&store, &downloads, event);
                     }
                 }
+                handoff::mark_held(&store, &held, &id, tab);
                 changed.store(true, Ordering::Relaxed);
                 let _ = wake.unbounded_send(());
             });
@@ -3109,6 +3138,8 @@ impl Browser {
             page_toast,
             handoff_pill,
             handoffs: handoff::Handoffs::default(),
+            held_tabs,
+            pill_tab: Cell::new(None),
             profile_menu,
             proxy_button,
             window_label,
@@ -3623,6 +3654,7 @@ impl Browser {
                     let mut tab = Tab::new(id, space, String::new(), "".into());
                     tab.control = control;
                     self.tabs.push(tab);
+                    self.sync_held_tabs();
                     if shown {
                         opened = Some(id);
                     }
@@ -3774,8 +3806,10 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        for (_, control) in self.engine.take_controls() {
-            self.answer_control(control, window, cx);
+        // A tab that woke has a new engine id.
+        self.sync_held_tabs();
+        for (tab, control) in self.engine.take_controls() {
+            self.answer_control(tab, control, window, cx);
         }
         for id in closed {
             // The last tab stays: `close_tab` never closes it.
@@ -4098,22 +4132,7 @@ impl Browser {
             self.saved_session = saved;
         }
         // The spaces, for the same tabs: the ones the line above saved have an address.
-        let place = |space: SpaceId| {
-            self.spaces
-                .iter()
-                .position(|entry| entry.id == space)
-                .unwrap_or(0)
-        };
-        let spaces = space_rules::serialize_spaces(&SavedSpaces {
-            names: self.spaces.iter().map(|space| space.name.clone()).collect(),
-            of: self
-                .tabs
-                .iter()
-                .filter(|tab| !tab.url.is_empty() && tab.space != SCAN_SPACE)
-                .map(|tab| place(tab.space))
-                .collect(),
-            current: place(self.space),
-        });
+        let spaces = spaces_json(&self.tabs, &self.spaces, self.space);
         if spaces != self.saved_spaces {
             if let Err(error) = self.stores.storage.set(space_rules::STORE_KEY, &spaces) {
                 eprintln!("rever: the spaces were not saved: {error}");
@@ -4692,15 +4711,19 @@ impl Browser {
     /// hang on it; anything else is the user's and gets the system's own window.
     fn answer_control(
         &mut self,
+        tab: TabId,
         control: EmbedderControl,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // shortcut: "the agent is acting" is "a tool ran within the last 3 seconds";
         // track tool calls from start to end if that guess proves wrong.
-        let agent_acting = self
-            .tool_acted
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+        // A dialog or picker on a tab the user holds is theirs to answer.
+        let held = self.user_holds(tab);
+        let agent_acting = !held
+            && self
+                .tool_acted
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
         match control {
             EmbedderControl::SimpleDialog(dialog) => {
                 let kind = match dialog {
@@ -4728,7 +4751,7 @@ impl Browser {
                     })
                 };
                 let auto = agent_acting && self.dialog_auto_dismiss;
-                let armed = self.dialog_answer.take();
+                let armed = self.dialog_answer.take().filter(|_| !held);
                 if let Some((accept, text)) =
                     agent_dialog_answer(armed, auto, self.tool_external, kind)
                 {
@@ -4939,18 +4962,7 @@ impl Browser {
                     }
                     self.tool_acted = Some(Instant::now());
                     self.tool_external = external;
-                    // A screenshot only reads; the rest can make the page open a window.
-                    let (driven, acts) = match &*command {
-                        Command::Navigate(target, ..)
-                        | Command::Evaluate(target, ..)
-                        | Command::EvaluateIn(target, ..) => (Some(*target), true),
-                        Command::Screenshot(target, ..) => (Some(*target), false),
-                        Command::Back(_)
-                        | Command::Forward(_)
-                        | Command::Reload(_)
-                        | Command::Input(..) => (Some(None), true),
-                        _ => (None, false),
-                    };
+                    let (driven, acts) = tab_control::command_reach(&command);
                     if let Some(index) = driven.and_then(|target| self.target_index(target)) {
                         let now = Instant::now();
                         self.tabs[index].agent_acted = Some(now);
@@ -4978,7 +4990,7 @@ impl Browser {
                 Command::Navigate(target, url, answer) => {
                     let loaded = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
-                        .and_then(|url| tab_control::script_url_refusal(&url, external))
+                        .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
                             let tab = self
                                 .resolve_tab(target)
@@ -5121,7 +5133,7 @@ impl Browser {
                         .unwrap_or(PhysicalSize::new(800, 600));
                     let opened = Url::parse(&normalize_address(&url))
                         .map_err(|error| format!("invalid URL: {error}"))
-                        .and_then(|url| tab_control::script_url_refusal(&url, external))
+                        .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
                             let address = url.to_string();
                             let id = match redteam::session_source(scan_tab, self.scan_start_tab) {
@@ -6660,6 +6672,27 @@ mod tests {
             ),
             (TabKind::Scan, "", "Scan", true)
         );
+    }
+
+    #[test]
+    fn an_open_agent_tab_keeps_the_saved_spaces_whole() {
+        let mut agent = web_tab(2, "https://agent.test/");
+        agent.control.opened_by = TabOwner::Agent;
+        let mut work = web_tab(3, "https://b.test/");
+        work.space = SpaceId(2);
+        let tabs = vec![web_tab(1, "https://a.test/"), agent, work];
+        let spaces = [1, 2].map(|id| Space {
+            id: SpaceId(id),
+            name: format!("space {id}"),
+            shown: None,
+        });
+        let (pages, _) = start_pages(None, Some(&session_json(&tabs, 0)));
+        let urls: Vec<&str> = pages.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "https://b.test/"]);
+        let saved = spaces_json(&tabs, &spaces, SpaceId(2));
+        let restored = space_rules::parse_saved_spaces(Some(&saved), pages.len());
+        assert_eq!(restored.names, ["space 1", "space 2"]);
+        assert_eq!((restored.of, restored.current), (vec![0, 1], 1));
     }
 
     #[test]

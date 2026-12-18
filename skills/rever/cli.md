@@ -92,8 +92,8 @@ the same when another tab closes. An index does not. Tabs you open are
 `[popup] tab t5 opened <url>`. A popup the user opens stays a `user` tab.
 Agents may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
-an index. You cannot close the user's tabs. Outside agents cannot open
-`javascript:` addresses.
+an index. You cannot close the user's tabs. Outside agents open only `http`
+and `https` addresses and `about:blank`.
 
 When your task is done, call `browser_tabs --action finish --keep t3`. Finish
 closes the tabs of every outside agent, not only yours. List in `--keep` the
@@ -106,12 +106,25 @@ CAPTCHA, a 2FA or one-time code, a permission prompt. Never type a password.
 Call `browser_hand_off --tab t3 --reason "Sign in to your bank"`. A pill on that
 tab shows the reason with Continue and Stop. Then end your turn and tell the
 user what to do in that tab. When they say they are done, call
-`browser_wait_for_user --tab t3`. It answers `done`, `closed`, `stopped` or
-`timeout`, and nothing about what the user did. After `done`, take a fresh
-snapshot. After `stopped`, leave the tab alone. While the user has the tab,
-drive tools on it are refused with "the user has control of this tab". Reading
-it still works. The user can also take a tab from you by clicking or typing in
-it; wait for it the same way.
+`browser_wait_for_user --tab t3`. It answers `done`, `closed`, `stopped`,
+`timeout` or `not handed off`, and nothing about what the user did. After
+`done`, take a fresh snapshot.
+
+Stopped means the user ended your work on that site. Leave that tab alone and
+end your turn. While the stopped tab is open, opening or loading that site in
+any tab is refused.
+
+While the user has the tab, every drive tool on it is refused with "the user
+has control of this tab". Page reads are refused too. That covers snapshots and
+screenshots and `dom_extract`. It also covers `browser_wait_for` and console and
+websocket reads. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
+or typing in it; wait for it the same way.
+
+After the hand-off you see the page again but not what was sent while the user
+had it. Those requests still show where they went and their status and size.
+Their query and headers and bodies read "hidden". Other tabs of the same
+profile are signed in too, so a sign in reaches them. That is how a browser
+profile works. It is not a way around the user.
 
 ## Clearing one site
 
@@ -168,8 +181,10 @@ values starting with `{` or `[` are JSON. A step file stops at the first failed
 step, prints the results so far and exits 1 (3 for a refused call). Long
 results are joined for up to 200 pages; if a footer remains, pass its resultId
 and offset to `tool_result_more`. Screenshots are saved to `REVER_SHOT_DIR` or
-the temp folder and the path goes to stderr. If the app and revb versions
-differ, check names with `revb list`.
+the temp folder and the path goes to stderr. Notes after the result (a
+`[popup]` or a dialog the page opened) print after it on stdout, or under
+`notes` when the result is JSON. If the app and revb versions differ, check
+names with `revb list`.
 
 Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in

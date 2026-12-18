@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use rever_tools_api::handoff::{ControlState, user_control_refusal};
-use rever_tools_api::tool::{PopupReceipt, SCRIPT_URL_REFUSAL, TabOwner};
+use rever_tools_api::tool::{OUTSIDE_URL_REFUSAL, PopupReceipt, TabOwner};
 use rever_ui_state::spaces as space_rules;
 use url::Url;
 
 use super::space::SCAN_SPACE;
 use super::{Browser, Tab, TabKind};
+use crate::bridge::{Command, Target};
 
 /// How many tabs outside agents may have open in one app at a time. Each costs
 /// about 77MB.
@@ -28,8 +29,8 @@ pub(crate) struct TabControl {
     /// Epoch milliseconds when an outside agent's action opened this tab as a popup;
     /// 0 for any other tab.
     pub popup_at: u64,
-    /// When an outside caller last acted in this tab (navigate, click, type, script
-    /// of a tool). A read such as a screenshot does not count.
+    /// When an outside caller last acted in this tab (navigate, back, forward, reload,
+    /// click, type). Reads such as a snapshot or a screenshot do not count.
     pub outside_acted: Option<Instant>,
     /// The popup note for this tab went out in a result already.
     pub reported: bool,
@@ -58,30 +59,67 @@ impl TabControl {
 /// Who a window a page opened belongs to, from the tab that opened it: an agent tab's
 /// popup is the agent's whenever it opens, and so is one a tab opens just after an
 /// outside caller acted in it. Any other popup is the user's, as is every window of a
-/// scan. `None`: it would be the agent's, but agents already have `agent_tabs` of the
-/// most allowed, so it is closed at once.
+/// scan. `None`: an agent tab opened it while agents already have `agent_tabs` of the
+/// most allowed, so it is closed at once. A user tab's popup over the budget stays the
+/// user's: it may be the user's own sign-in window.
 pub(crate) fn popup_control(
     opener: Option<&TabControl>,
     scan: bool,
     agent_tabs: usize,
     now_ms: u64,
 ) -> Option<TabControl> {
-    let agents = !scan
-        && opener.is_some_and(|opener| {
-            opener.opened_by == TabOwner::Agent
-                || opener
-                    .outside_acted
-                    .is_some_and(|at| at.elapsed() < ACTING_WINDOW)
+    let opener = opener.filter(|_| !scan);
+    let owned = opener.is_some_and(|opener| opener.opened_by == TabOwner::Agent);
+    let driven = opener.is_some_and(|opener| {
+        opener
+            .outside_acted
+            .is_some_and(|at| at.elapsed() < ACTING_WINDOW)
+    });
+    // The user holds the opener (or stopped it): the window is the user's doing (a
+    // sign-in window), so the agent may not drive it, hears nothing of it, and it is
+    // never closed over the budget.
+    let held = opener
+        .and_then(|opener| opener.state.as_ref())
+        .filter(|state| state.user_has_it());
+    if let Some(state) = held.filter(|_| owned || driven) {
+        return Some(TabControl {
+            opened_by: TabOwner::Agent,
+            state: Some(match state {
+                ControlState::Stopped => ControlState::Stopped,
+                _ => ControlState::UserTookOver,
+            }),
+            ..TabControl::default()
         });
-    if !agents {
+    }
+    let full = agent_tabs >= AGENT_TAB_BUDGET;
+    if owned && full {
+        return None;
+    }
+    if !(owned || driven) || full {
         return Some(TabControl::default());
     }
-    (agent_tabs < AGENT_TAB_BUDGET).then_some(TabControl {
+    Some(TabControl {
         opened_by: TabOwner::Agent,
         popup_at: now_ms,
         state: Some(ControlState::Agent),
         ..TabControl::default()
     })
+}
+
+/// The tab a tool's command works in (`Some(None)` is the tab in front), and whether
+/// it acts there. Scripts and screenshots of tools mostly read (snapshot, extract,
+/// wait); a load or an input is what makes a page open a window.
+pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool) {
+    match command {
+        Command::Navigate(target, ..) => (Some(*target), true),
+        Command::Evaluate(target, ..)
+        | Command::EvaluateIn(target, ..)
+        | Command::Screenshot(target, ..) => (Some(*target), false),
+        Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
+            (Some(None), true)
+        }
+        _ => (None, false),
+    }
 }
 
 /// Why an outside agent may not open one more tab: it already has `open` of its own.
@@ -151,9 +189,8 @@ pub(crate) fn close_check(tabs: &[Tab], number: u32, external: bool) -> Result<u
 pub(crate) fn target_position(
     tabs: &[Tab],
     active: usize,
-    target: Option<crate::bridge::Target>,
+    target: Option<Target>,
 ) -> Option<usize> {
-    use crate::bridge::Target;
     match target {
         None => Some(active),
         Some(Target::Index(index)) => Some(if index < tabs.len() { index } else { active }),
@@ -161,11 +198,12 @@ pub(crate) fn target_position(
     }
 }
 
-/// `url` unless an outside caller asked for a `javascript:` address, which would run
-/// script of its choosing in the page.
-pub(crate) fn script_url_refusal(url: &Url, external: bool) -> Result<Url, String> {
-    if external && url.scheme().eq_ignore_ascii_case("javascript") {
-        return Err(SCRIPT_URL_REFUSAL.to_owned());
+/// `url` unless an outside caller asked for an address other than http, https or
+/// `about:blank`: a `file:` page would let it read local files through a snapshot.
+pub(crate) fn outside_url_refusal(url: &Url, external: bool) -> Result<Url, String> {
+    let allowed = matches!(url.scheme(), "http" | "https") || url.as_str() == "about:blank";
+    if external && !allowed {
+        return Err(OUTSIDE_URL_REFUSAL.to_owned());
     }
     Ok(url.clone())
 }
@@ -290,6 +328,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_load_or_an_input_counts_as_acting_in_a_tab() {
+        let (answer, _) = futures::channel::oneshot::channel();
+        let input = Command::Input(
+            rever_tools_api::tool::Input::Key { key: "a".into() },
+            answer,
+        );
+        assert_eq!(command_reach(&input), (Some(None), true));
+        let (answer, _) = futures::channel::oneshot::channel();
+        let target = Some(Target::Number(3));
+        let navigate = Command::Navigate(target, "https://a.test/".into(), answer);
+        assert_eq!(command_reach(&navigate), (Some(target), true));
+        // A snapshot or an extract is a script of the tool: it reads.
+        let (answer, _) = futures::channel::oneshot::channel();
+        let read = Command::Evaluate(target, "document.title".into(), answer);
+        assert_eq!(command_reach(&read), (Some(target), false));
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(
+            command_reach(&Command::Screenshot(None, answer)),
+            (Some(None), false)
+        );
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(command_reach(&Command::Tabs(answer)), (None, false));
+    }
+
+    #[test]
     fn a_popup_over_the_budget_is_closed_at_once() {
         let opener = TabControl::opened(true);
         assert!(popup_control(Some(&opener), false, AGENT_TAB_BUDGET - 1, 7).is_some());
@@ -300,6 +363,15 @@ mod tests {
         // The user's popups never count against it.
         let users = TabControl::default();
         assert!(popup_control(Some(&users), false, AGENT_TAB_BUDGET, 7).is_some());
+        // A user tab the agent just drove: over the budget its popup stays the user's.
+        let driven = TabControl {
+            outside_acted: ago(1),
+            ..TabControl::default()
+        };
+        assert_eq!(
+            popup_control(Some(&driven), false, AGENT_TAB_BUDGET, 7),
+            Some(TabControl::default())
+        );
     }
 
     #[test]
@@ -363,20 +435,33 @@ mod tests {
     }
 
     #[test]
-    fn an_outside_caller_may_not_open_a_javascript_address() {
-        let script = Url::parse("JavaScript:alert(1)").unwrap();
-        assert_eq!(
-            script_url_refusal(&script, true),
-            Err(SCRIPT_URL_REFUSAL.to_owned())
-        );
-        assert!(script_url_refusal(&script, false).is_ok());
-        let page = Url::parse("https://a.test/").unwrap();
-        assert_eq!(script_url_refusal(&page, true), Ok(page));
+    fn an_outside_caller_opens_only_http_https_and_about_blank() {
+        for refused in [
+            "JavaScript:alert(1)",
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "data:text/html,x",
+            "blob:https://a.test/1",
+            "view-source:https://a.test/",
+            "about:config",
+        ] {
+            let url = Url::parse(refused).unwrap();
+            assert_eq!(
+                outside_url_refusal(&url, true),
+                Err(OUTSIDE_URL_REFUSAL.to_owned()),
+                "{refused}"
+            );
+            // The app's own callers are unchanged.
+            assert!(outside_url_refusal(&url, false).is_ok(), "{refused}");
+        }
+        for allowed in ["https://a.test/", "http://localhost:3000/", "about:blank"] {
+            let url = Url::parse(allowed).unwrap();
+            assert_eq!(outside_url_refusal(&url, true), Ok(url));
+        }
     }
 
     #[test]
     fn a_numbered_target_never_falls_onto_another_tab() {
-        use crate::bridge::Target;
         let mut tabs = vec![
             tab(1, TabOwner::User),
             tab(2, TabOwner::Agent),
@@ -402,6 +487,38 @@ mod tests {
         assert_eq!(popup.state, Some(ControlState::Agent));
         let users = popup_control(None, false, 0, 7).unwrap();
         assert_eq!(users.state, None);
+    }
+
+    #[test]
+    fn a_popup_from_a_tab_the_user_holds_is_never_the_agents_to_drive() {
+        let popup_of = |state: ControlState| {
+            let opener = TabControl {
+                state: Some(state),
+                ..TabControl::opened(true)
+            };
+            popup_control(Some(&opener), false, AGENT_TAB_BUDGET, 7).unwrap()
+        };
+        let held = ControlState::HandedOff {
+            reason: "Sign in".into(),
+        };
+        for state in [held, ControlState::UserTookOver] {
+            let popup = popup_of(state);
+            assert_eq!(popup.state, Some(ControlState::UserTookOver));
+            // Not reported to the agent, and not closed over the budget.
+            assert_eq!(popup.popup_at, 0);
+        }
+        assert_eq!(
+            popup_of(ControlState::Stopped).state,
+            Some(ControlState::Stopped)
+        );
+        // A user tab handed off right after the agent clicked in it.
+        let driven = TabControl {
+            outside_acted: ago(1),
+            state: Some(ControlState::UserTookOver),
+            ..TabControl::default()
+        };
+        let popup = popup_control(Some(&driven), false, 0, 7).unwrap();
+        assert_eq!(popup.state, Some(ControlState::UserTookOver));
     }
 
     #[test]
