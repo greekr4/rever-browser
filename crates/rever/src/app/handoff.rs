@@ -746,7 +746,13 @@ mod tests {
     fn an_approval_whose_asker_went_away_is_withdrawn_and_the_tab_can_ask_again() {
         let mut handoffs = Handoffs::default();
         let (first, asker) = oneshot::channel();
-        handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), first);
+        handoffs.ask(
+            TabId(3),
+            "https://a.test".into(),
+            ApprovalKind::UploadFile,
+            "a.pdf".into(),
+            first,
+        );
         assert!(handoffs.approval_on(TabId(3)).is_some());
         // The tool call ends before the user answers.
         drop(asker);
@@ -755,7 +761,13 @@ mod tests {
             "the pill drops it"
         );
         let (second, mut answered) = oneshot::channel();
-        let ticket = handoffs.ask(TabId(3), ApprovalKind::UploadFile, "b.pdf".into(), second);
+        let ticket = handoffs.ask(
+            TabId(3),
+            "https://a.test".into(),
+            ApprovalKind::UploadFile,
+            "b.pdf".into(),
+            second,
+        );
         assert!(ticket.is_some(), "asked again at once");
         let shown = handoffs
             .approval_on(TabId(3))
@@ -1058,7 +1070,8 @@ mod tests {
     #[test]
     fn after_a_deny_uploads_on_that_tab_are_refused_for_a_while() {
         let mut handoffs = Handoffs::default();
-        let (sender, _) = oneshot::channel();
+        // Each asker stays alive: an approval whose asker went away is withdrawn.
+        let (sender, _asker) = oneshot::channel();
         handoffs.ask(
             TabId(3),
             "https://a.test".into(),
@@ -1094,7 +1107,7 @@ mod tests {
         );
         assert_eq!(same_site_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
         // Another tab of another site, and another kind on the same tab, still ask.
-        let (other, _) = oneshot::channel();
+        let (other, _other_asker) = oneshot::channel();
         assert!(
             handoffs
                 .ask(
@@ -1106,7 +1119,7 @@ mod tests {
                 )
                 .is_some()
         );
-        let (clear, _) = oneshot::channel();
+        let (clear, _clear_asker) = oneshot::channel();
         assert!(
             handoffs
                 .ask(
@@ -1123,7 +1136,7 @@ mod tests {
         for denied in &mut handoffs.upload_denied {
             denied.2 -= UPLOAD_DENY_QUIET;
         }
-        let (later, _) = oneshot::channel();
+        let (later, _later_asker) = oneshot::channel();
         assert!(
             handoffs
                 .ask(
