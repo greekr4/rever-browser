@@ -480,8 +480,8 @@ fn short_folder(real: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// The pill's detail, built by the tool and never from page text: the file (name,
-/// size and folder) on line 1 and the site that gets it on line 2, each at most
+/// The pill's detail, built by the tool and never from page text: the file name
+/// and size, its folder, and the site that gets it, one line each and each at most
 /// [`LINE_LIMIT`] characters so the pill shows them whole.
 pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> String {
     let name = file
@@ -489,12 +489,11 @@ pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> Strin
         .file_name()
         .map(|name| plain(&name.to_string_lossy()))
         .unwrap_or_default();
-    let name = short_name(&name, 32);
-    let size = format!(" ({}) in ", size_text(file.stamp.len));
-    let room = LINE_LIMIT - chars(&name) - chars(&size);
-    let folder = keep_end(&plain(&short_folder(&file.real, home)), room);
+    let size = format!(" ({})", size_text(file.stamp.len));
+    let name = short_name(&name, LINE_LIMIT - chars(&size));
+    let folder = keep_end(&plain(&short_folder(&file.real, home)), LINE_LIMIT - 3);
     let site = short_site(&plain(site), LINE_LIMIT - 3);
-    format!("{name}{size}{folder}\nto {site}")
+    format!("{name}{size}\nin {folder}\nto {site}")
 }
 
 /// The selected tab's number and the site it shows, from the app's own tab list and
@@ -585,6 +584,7 @@ mod tests {
     use super::*;
     use crate::browser::BrowserFileUpload;
     use crate::test_support::{FakeBrowser, call, context};
+    use rever_ui_menus::handoff_pill::approval_lines;
 
     /// A home folder in the temp dir, removed on drop. No test reads a real file of
     /// the user.
@@ -803,37 +803,43 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_is_two_whole_lines_of_file_and_site() {
+    fn the_detail_is_three_whole_lines_the_pill_shows_as_they_are() {
         let home = Home::new();
         let guard = home.guard();
         let one = guard
             .check(&home.file("Downloads/report.pdf", &"x".repeat(2048)))
             .unwrap();
+        let detail = approval_detail(&one, Some(&home.0), "https://shop.test");
         assert_eq!(
-            approval_detail(&one, Some(&home.0), "https://shop.test"),
-            "report.pdf (2.0 KB) in ~/Downloads\nto https://shop.test"
+            detail,
+            "report.pdf (2.0 KB)\nin ~/Downloads\nto https://shop.test"
         );
+        assert_eq!(approval_lines(&detail), detail.lines().collect::<Vec<_>>());
+        let deep = "Downloads/a very deep folder name that goes on and on/and on and on";
         let odd = guard
             .check(&home.file(
-                "Downloads/a very deep folder name that goes on/and on and on/a\u{202E}fdp.exe\u{7}and a\u{3164}\u{2800}very very long name.pdf",
+                &format!(
+                    "{deep}/a\u{202E}fdp.exe\u{7}and\na\u{3164}\u{2800}very very long name that keeps going on.pdf"
+                ),
                 "x",
             ))
             .unwrap();
         let site = "https://login.accounts.service.example-bank-of-somewhere.co.uk:8443";
         let detail = approval_detail(&odd, Some(&home.0), site);
         let lines: Vec<&str> = detail.lines().collect();
-        assert_eq!(lines.len(), 2, "{detail}");
+        assert_eq!(lines.len(), 3, "{detail}");
         for line in &lines {
             assert!(chars(line) <= LINE_LIMIT, "{line}");
             assert!(!line.chars().any(is_hidden), "{line}");
         }
-        assert!(
-            lines[0].starts_with("a fdp.exe and a ve…long name.pdf (1 byte) in …"),
-            "{detail}"
-        );
-        assert!(lines[0].ends_with("/and on and on"), "{detail}");
+        // The pill cleans and cuts nothing more, so every line shows whole.
+        assert_eq!(approval_lines(&detail), lines);
+        assert!(lines[0].starts_with("a fdp.exe and a very"), "{detail}");
+        assert!(lines[0].ends_with("on.pdf (1 byte)"), "{detail}");
+        assert!(lines[1].starts_with("in …"), "{detail}");
+        assert!(lines[1].ends_with("/and on and on"), "{detail}");
         assert_eq!(
-            lines[1],
+            lines[2],
             "to https://….service.example-bank-of-somewhere.co.uk:8443"
         );
     }
@@ -908,7 +914,7 @@ mod tests {
         assert_eq!(result, Ok(1));
         assert_eq!(
             approvals(&browser),
-            ["approve:t3:UploadFile:report.pdf (3 bytes) in ~/Downloads\nto https://a.test"]
+            ["approve:t3:UploadFile:report.pdf (3 bytes)\nin ~/Downloads\nto https://a.test"]
         );
         let arms = arms(&browser);
         assert_eq!(arms.len(), 2, "{arms:?}");

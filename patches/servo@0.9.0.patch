@@ -111,7 +111,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/webview_delegate.
  
 +    /// The origin of the document whose file input opened this picker, serialized.
 +    pub fn origin(&self) -> String {
-+        self.file_picker_request.origin.ascii_serialization()
++        self.file_picker_request.origin.ascii_serialization().into_owned()
 +    }
 +
      /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
