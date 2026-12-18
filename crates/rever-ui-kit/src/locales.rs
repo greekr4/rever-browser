@@ -235,6 +235,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("drawer.response", "Response", "응답"),
     ("drawer.responseBody", "Response body", "응답 본문"),
     ("drawer.sendToChat", "Send to chat", "채팅으로 보내기"),
+    ("handoff.agentRequest", "Agent request", "에이전트 요청"),
     ("handoff.allow", "Allow", "허용"),
     (
         "handoff.askClearSite",
