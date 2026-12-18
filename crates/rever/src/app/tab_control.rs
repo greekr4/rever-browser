@@ -75,6 +75,22 @@ pub(crate) fn popup_control(
             .outside_acted
             .is_some_and(|at| at.elapsed() < ACTING_WINDOW)
     });
+    // The user holds the opener (or stopped it): the window is the user's doing (a
+    // sign-in window), so the agent may not drive it, hears nothing of it, and it is
+    // never closed over the budget.
+    let held = opener
+        .and_then(|opener| opener.state.as_ref())
+        .filter(|state| state.user_has_it());
+    if let Some(state) = held.filter(|_| owned || driven) {
+        return Some(TabControl {
+            opened_by: TabOwner::Agent,
+            state: Some(match state {
+                ControlState::Stopped => ControlState::Stopped,
+                _ => ControlState::UserTookOver,
+            }),
+            ..TabControl::default()
+        });
+    }
     let full = agent_tabs >= AGENT_TAB_BUDGET;
     if owned && full {
         return None;
@@ -471,6 +487,38 @@ mod tests {
         assert_eq!(popup.state, Some(ControlState::Agent));
         let users = popup_control(None, false, 0, 7).unwrap();
         assert_eq!(users.state, None);
+    }
+
+    #[test]
+    fn a_popup_from_a_tab_the_user_holds_is_never_the_agents_to_drive() {
+        let popup_of = |state: ControlState| {
+            let opener = TabControl {
+                state: Some(state),
+                ..TabControl::opened(true)
+            };
+            popup_control(Some(&opener), false, AGENT_TAB_BUDGET, 7).unwrap()
+        };
+        let held = ControlState::HandedOff {
+            reason: "Sign in".into(),
+        };
+        for state in [held, ControlState::UserTookOver] {
+            let popup = popup_of(state);
+            assert_eq!(popup.state, Some(ControlState::UserTookOver));
+            // Not reported to the agent, and not closed over the budget.
+            assert_eq!(popup.popup_at, 0);
+        }
+        assert_eq!(
+            popup_of(ControlState::Stopped).state,
+            Some(ControlState::Stopped)
+        );
+        // A user tab handed off right after the agent clicked in it.
+        let driven = TabControl {
+            outside_acted: ago(1),
+            state: Some(ControlState::UserTookOver),
+            ..TabControl::default()
+        };
+        let popup = popup_control(Some(&driven), false, 0, 7).unwrap();
+        assert_eq!(popup.state, Some(ControlState::UserTookOver));
     }
 
     #[test]
