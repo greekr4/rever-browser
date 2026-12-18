@@ -1015,9 +1015,10 @@ function (command, arg) {
       return [name.toLowerCase(), at < 0 ? '' : pair.slice(at + 1)]
     })
     // A step after one that names a token or a reset. Record ids, slugs and hex ids
-    // are ordinary links, so a long step alone is not one.
+    // are ordinary links, so a long step alone is not one, and a token has a digit
+    // (a word slug such as /auth/password-recovery is a page).
     const tokenStep = (step, before) =>
-      /^[A-Za-z0-9_-]{16,}$/.test(step) && TOKEN_STEP.test(before || '')
+      /^[A-Za-z0-9_-]{16,}$/.test(step) && /\d/.test(step) && TOKEN_STEP.test(before || '')
     const carries = (value) => {
       const text = String(value)
       if (JWT.test(text)) return true

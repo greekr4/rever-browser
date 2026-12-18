@@ -491,6 +491,7 @@ fn check_xpath(xpath: &str, url: &mut UrlTests) -> Result<Vec<String>, String> {
         "substring",
         "matches(",
         "translate(",
+        "string-length(",
     ]
     .iter()
     .any(|function| code.contains(function));
@@ -643,6 +644,7 @@ mod tests {
             "a[href=\"/a\"], a[href=\"/b\"]",
             "xpath=//a[starts-with(@href,'/r')]",
             "xpath=//img[contains(@data-src,'a')]",
+            "xpath=//a[string-length(@data-x)=3]",
         ] {
             let guard = guard(selector);
             assert!(

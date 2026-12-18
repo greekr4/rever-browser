@@ -3716,7 +3716,7 @@ mod tests {
         // A part of an address is refused only where an address carries a credential,
         // in a shadow root or a template too; a page cursor is not one.
         let url = &run["urlGuard"];
-        assert_eq!(url["plain"], json!({ "count": 7 }));
+        assert_eq!(url["plain"], json!({ "count": 9 }));
         assert_eq!(url["otherPlain"], json!("ok"));
         assert!(
             url["otherSrcset"]

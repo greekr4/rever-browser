@@ -552,7 +552,8 @@ globalThis.document = urlDoc(
   link('/blog/how-to-build-a-browser-in-rust-2026-edition'),
   link('/p/apple-iphone-17-pro-max-256gb-natural-titanium'),
   link('/doc/0123456789abcdef0123456789abcdef'),
-  link('https://www.notion.so/Roadmap-2026-1f2e3d4c5b6a79881f2e3d4c5b6a7988'))
+  link('https://www.notion.so/Roadmap-2026-1f2e3d4c5b6a79881f2e3d4c5b6a7988'),
+  link('/auth/password-recovery'), link('/login/forgot-your-password'))
 out.urlGuard.plain = guardedAll('a')
 for (const [name, kids] of [
   ['query', [link('/reset?token=abcdef')]],
