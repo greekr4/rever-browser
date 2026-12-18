@@ -1016,18 +1016,46 @@ function (command, arg) {
     }
   }
 
+  // Whether `cover`, on top of `el`, is another layer of the page (a dialog, a
+  // banner, a fixed overlay) rather than part of the same field, such as the
+  // placeholder of a custom select laid over its input.
+  const isOtherLayer = (cover, el) => {
+    const around = new Set()
+    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) around.add(p)
+    for (let p = cover, i = 0; p && i < 64 && !around.has(p); p = parentOf(p), i++) {
+      const tag = p.tagName.toUpperCase()
+      const role = attr(p, 'role').toLowerCase()
+      const cs = styleOf(p)
+      if (tag === 'DIALOG' || role === 'dialog' || role === 'alertdialog' ||
+        attr(p, 'aria-modal') === 'true' || (cs && cs.position === 'fixed')) return true
+    }
+    return false
+  }
+
   // Commit text into the editable `el` names in one step, as an IME commit or a paste
   // does: no key events, and the system clipboard is never read or written. With
-  // `guard` (an outside caller) a secret field is refused, judged again on the element
-  // that has the focus right before the commit. Answers '' when the text went in, or
-  // the kind of secret field that refused it. Never answers a field's value.
-  function insertText(el, a) {
+  // `guard` (an outside caller) a secret field is refused, judged on the element named,
+  // on the element that has the focus, and again after the page's paste and
+  // beforeinput handlers ran, right before the commit. Answers '' when the text went
+  // in, or the kind of secret field that refused it. Never answers a field's value.
+  // shortcut: a field the page turns into a secret one inside its input handler has
+  // the text already; that handler runs after the commit.
+  function insertText(el, a, bySelector) {
     const text = String(a.text == null ? '' : a.text)
     const inside = (node) => {
       for (let p = node; p; p = p.parentNode || p.host) if (p === el) return true
       return false
     }
     if (a.guard && secretKind(el)) return { ok: secretKind(el) }
+    // A selector names an element as a person sees it: not one under a dialog.
+    if (bySelector) {
+      const cover = coverOf(el, el.getBoundingClientRect())
+      if (cover && isOtherLayer(cover, el)) {
+        const line = candidateLine(cover, refsByElement())
+        const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
+        return { error: 'the element is covered by ' + what + '. Close that first or pick another element.' }
+      }
+    }
     if (!inside(focusLeaf()) && el.focus) el.focus()
     const leaf = focusLeaf()
     if (!leaf) return { error: 'the element did not take the focus' }
@@ -1073,9 +1101,17 @@ function (command, arg) {
       if (fire(view.ClipboardEvent, 'paste', paste)) return { ok: '' }
     }
     const kind = a.paste ? 'insertFromPaste' : 'insertText'
-    const init = { bubbles: true, cancelable: true, composed: true, inputType: kind, data: text, dataTransfer: data }
+    // A paste into an editor carries the text in dataTransfer only; a field gets data.
+    const carry = a.paste && !field
+    const init = {
+      bubbles: true, cancelable: true, composed: true, inputType: kind,
+      data: carry ? null : text, dataTransfer: carry ? data : null
+    }
     if (fire(view.InputEvent, 'beforeinput', init)) return { ok: '' }
+    // The handlers above may have turned the field into a secret one.
+    if (a.guard && secretKind(leaf)) return { ok: secretKind(leaf) }
     if (field) {
+      const before = String(leaf.value == null ? '' : leaf.value)
       let start = null
       let end = null
       try {
@@ -1092,10 +1128,22 @@ function (command, arg) {
         if (desc && desc.set) desc.set.call(leaf, next)
         else leaf.value = next
       }
+      // A number field empties itself on text it cannot hold, and maxlength cuts it:
+      // put the old value back rather than report text that is not there.
+      const want = tag === 'INPUT' ? text.replace(/[\r\n]/g, '') : text.replace(/\r\n?/g, '\n')
+      if (String(leaf.value == null ? '' : leaf.value).indexOf(want) < 0) {
+        const proto = view[tag === 'INPUT' ? 'HTMLInputElement' : 'HTMLTextAreaElement']
+        const desc = proto && Object.getOwnPropertyDescriptor(proto.prototype, 'value')
+        if (desc && desc.set) desc.set.call(leaf, before)
+        else leaf.value = before
+        return { error: 'the field did not take the text. It may hold only numbers or fewer characters.' }
+      }
     } else {
       insertIntoEditor(leaf, text)
     }
-    fire(view.InputEvent, 'input', { bubbles: true, composed: true, inputType: kind, data: text, dataTransfer: data })
+    fire(view.InputEvent, 'input', {
+      bubbles: true, composed: true, inputType: kind, data: carry ? null : text, dataTransfer: carry ? data : null
+    })
     return { ok: '' }
   }
 
@@ -1233,7 +1281,7 @@ function (command, arg) {
         return { ok: picked }
       }
       case 'insertText':
-        return insertText(el, a.value || {})
+        return insertText(el, a.value || {}, a.selector != null)
       case 'secret':
         return { ok: secretKind(el) }
       case 'scrollState':

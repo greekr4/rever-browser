@@ -458,7 +458,7 @@ const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it end
 /// an API scan explores, on any host, they act on the scan's worker tabs only. A call
 /// with no `tab` lands in the owner's active tab, signed in, where a typed newline is
 /// an Enter key. Any caller is held to it, as under a public exploration.
-fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
+pub(crate) fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
     let share = ctx.state::<ExploreShare>();
     let own = tab.is_some_and(|tab| share.is_worker(tab.index));
     (share.active() && !own).then(|| SCAN_TAB_ONLY.to_owned())
@@ -740,7 +740,7 @@ tool!(
     BrowserPaste,
     crate::insert_text::def(
         "browser_paste",
-        "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+        "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The event is untrusted, so a page that ignores untrusted paste events gets the text as plain input instead: check the snapshot. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
         "Text to paste",
     ),
     |ctx, args| { crate::insert_text::commit(ctx, args, true, "pasted").await }

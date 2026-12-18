@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, Input};
 
 use crate::cdp_eval::fire;
@@ -249,6 +250,10 @@ impl HumanInput {
         modifiers: &[&str],
         repeat: Option<f64>,
     ) -> Result<(), String> {
+        // The user's clipboard stays out of an outside agent's reach both ways.
+        if is_external() && clipboard_chord(key, modifiers) {
+            return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
+        }
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
         // nothing. Only a real mouse press or focusing an element grants the
@@ -451,6 +456,20 @@ const EDIT_COMMANDS: [(&str, &str); 5] = [
     ("x", "cut"),
     ("z", "undo"),
 ];
+
+/// What an outside agent is told for a key that copies, cuts or pastes.
+pub(crate) const CLIPBOARD_KEY_REFUSAL: &str = "Refused: this key would copy, cut or paste with the user's clipboard. Use browser_paste to put text into a field.";
+
+/// Whether a key and its modifiers reach the copy, cut or paste edit commands, on
+/// any platform: the accelerator with c, v or x, Shift or Control with Insert, and
+/// Shift with Delete.
+fn clipboard_chord(key: &str, modifiers: &[&str]) -> bool {
+    let held = |name: &str| modifiers.contains(&name);
+    let lower = key.to_lowercase();
+    ((held("Meta") || held("Control")) && matches!(lower.as_str(), "c" | "v" | "x"))
+        || (lower == "insert" && (held("Shift") || held("Control")))
+        || (lower == "delete" && held("Shift"))
+}
 
 /// The accelerator modifier this platform uses for editing shortcuts.
 pub const ACCEL: &str = if cfg!(target_os = "macos") {
@@ -910,6 +929,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(browser.inputs()[3..], [key(" "), key("x"), key("x")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_callers_cannot_press_copy_cut_or_paste() {
+        let focused = || Ok(json!(true));
+        let (browser, ctx) = context(FakeBrowser::answering([focused(), focused()]));
+        let human = HumanInput::default();
+        for (key, modifiers) in [
+            ("v", vec!["Meta"]),
+            ("V", vec!["Control"]),
+            ("c", vec!["Meta", "Shift"]),
+            ("x", vec!["Control", "Alt"]),
+            ("Delete", vec!["Shift"]),
+            ("Insert", vec!["Shift"]),
+        ] {
+            let press = human.press_key(&ctx.browser, key, &modifiers, None);
+            assert_eq!(
+                rever_tools_api::caller::as_external(press).await,
+                Err(CLIPBOARD_KEY_REFUSAL.to_owned()),
+                "{key} {modifiers:?}"
+            );
+        }
+        assert!(browser.calls().is_empty() && browser.inputs().is_empty());
+        // Plain letters and Delete still go out; the app's own agent keeps the chords.
+        let plain = human.press_key(&ctx.browser, "v", &[], None);
+        assert_eq!(rever_tools_api::caller::as_external(plain).await, Ok(()));
+        human
+            .press_key(&ctx.browser, "v", &["Meta"], None)
+            .await
+            .unwrap();
+        assert_eq!(browser.inputs().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -199,7 +199,7 @@
   },
   {
     "name": "browser_paste",
-    "description": "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
+    "description": "Paste text into the field or editor identified by ref or selector. The page gets a paste event whose clipboardData holds the text, then beforeinput and input if it does not take the paste itself. Use it for pages that act on paste. The event is untrusted, so a page that ignores untrusted paste events gets the text as plain input instead: check the snapshot. The system clipboard is never read or written. Returns a fresh snapshot. DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

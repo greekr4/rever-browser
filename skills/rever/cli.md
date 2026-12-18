@@ -118,7 +118,9 @@ for long text and for rich editors that break on key by key typing. New lines
 stay new lines. `browser_paste` sends the page a paste event that carries the
 text. Use it when the page acts on paste. Neither of the last two uses the
 clipboard. Both take `--ref` or `--selector`. All three refuse password,
-one-time code and card fields.
+one-time code and card fields. The paste event is untrusted, so a page that
+ignores untrusted paste events gets the text as plain input instead. Check the
+snapshot.
 
 ## Reverse an API only when asked
 

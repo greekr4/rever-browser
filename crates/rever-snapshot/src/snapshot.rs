@@ -1628,8 +1628,8 @@ impl Snapshotter {
         insert: Insert<'_>,
     ) -> Result<Option<SecretField>, String> {
         let (chain, target) = self.target(r)?;
-        let reply = run_action(browser, &chain, target, "insertText", insert.arg()).await?;
-        SecretField::from_reply(&reply)
+        let call = run_action(browser, &chain, target, "insertText", insert.arg());
+        SecretField::from_reply(&selector::within_time(call).await?)
     }
 
     /// Give a ref keyboard focus without clicking it.
@@ -3964,5 +3964,31 @@ mod tests {
             "the element is a <button>, not a text field or editor"
         );
         assert_eq!(insert["clipboardTouched"], false);
+        // A field the page turns into a password field in its paste or beforeinput
+        // handler gets nothing.
+        assert_eq!(said("flipInBeforeinput"), json!({ "ok": "password" }));
+        assert_eq!(said("flipInPaste"), json!({ "ok": "password" }));
+        assert_eq!(insert["flipValues"], json!(["", ""]));
+        // A number field that cannot hold the text keeps its value and says so.
+        assert_eq!(
+            said("number")["error"],
+            "the field did not take the text. It may hold only numbers or fewer characters."
+        );
+        assert_eq!(insert["numberValue"], "7");
+        // A paste into an editor carries the text in dataTransfer, with data null.
+        assert_eq!(said("editorPaste"), done);
+        assert_eq!(insert["editorPasteText"], "pasted");
+        assert_eq!(
+            insert["editorPasteSeen"],
+            json!({ "data": null, "carried": "pasted" })
+        );
+        // A placeholder over the field is part of it; a dialog over the page is not.
+        assert_eq!(said("placeholderCover"), done);
+        assert_eq!(insert["pickValue"], "Seoul");
+        assert_eq!(
+            said("modalCover")["error"],
+            "the element is covered by dialog \"Sign up\". Close that first or pick another element."
+        );
+        assert_eq!(insert["underValue"], "");
     }
 }

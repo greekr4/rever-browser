@@ -626,11 +626,51 @@ globalThis.document = doc
   const insertDoc = makeDocument('Insert', 'https://shop.test/insert', win,
     el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] },
       field, area, editor, rich, pw, otpBox, cardBox, mover, pasteBox, plainPaste, button)))
+  // Fields the page turns into a password field inside its own handlers.
+  const flipField = (event) => {
+    const node = el('input', { attrs: { 'aria-label': 'Flip ' + event }, rect: [300, 0, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+    node.on = { [event]: () => { node.type = 'password'; node.attrs.type = 'password' } }
+    return node
+  }
+  const flipBefore = flipField('beforeinput')
+  const flipPaste = flipField('paste')
+  // A number field empties itself on text it cannot hold.
+  const numberBox = el('input', { attrs: { type: 'number' }, rect: [300, 30, 200, 20], props: { type: 'number' } })
+  let numberValue = '7'
+  Object.defineProperty(numberBox, 'value', {
+    get: () => numberValue,
+    set: (v) => { numberValue = /^-?\d*\.?\d*$/.test(String(v)) ? String(v) : '' }
+  })
+  // An editor that reads a paste from beforeinput but leaves the insertion to the browser.
+  const pasteEditor = el('div', { attrs: { contenteditable: 'true' }, rect: [300, 60, 200, 60], props: { isContentEditable: true } })
+  pasteEditor.on = {
+    beforeinput: (e) => {
+      pasteEditor.seen = { data: e.data, carried: e.dataTransfer && e.dataTransfer.getData('text/plain') }
+    }
+  }
+  // A custom select: a placeholder laid over its input inside the same wrapper.
+  const selectInput = el('input', { attrs: { id: 'pick' }, rect: [300, 140, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  const placeholder = el('div', { rect: [300, 140, 200, 20], style: { position: 'absolute' } }, 'Select...')
+  const selectWrap = el('div', { rect: [300, 140, 200, 20] }, placeholder, selectInput)
+  // A field under a modal dialog.
+  const under = el('input', { attrs: { id: 'under' }, rect: [300, 200, 200, 20], props: Object.assign({ type: 'text' }, caret('')) })
+  const modal = el('div', { attrs: { role: 'dialog', 'aria-label': 'Sign up' }, rect: [250, 180, 300, 100], style: { position: 'fixed' } })
+  for (const node of [flipBefore, flipPaste, numberBox, pasteEditor, selectWrap, under, modal]) {
+    insertDoc.documentElement.children[0].append(node)
+  }
+  insertDoc.elementFromPoint = (x, y) => {
+    const at = (node) => {
+      const r = node.getBoundingClientRect()
+      return x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+    return at(modal) ? modal : at(placeholder) ? placeholder : null
+  }
   globalThis.document = insertDoc
   script('capture', limits)
   script('setRefs', {
     r40: id(field), r41: id(area), r42: id(editor), r43: id(rich), r44: id(pw), r45: id(otpBox),
-    r46: id(cardBox), r47: id(mover), r48: id(pasteBox), r49: id(plainPaste), r50: id(button)
+    r46: id(cardBox), r47: id(mover), r48: id(pasteBox), r49: id(plainPaste), r50: id(button),
+    r51: id(flipBefore), r52: id(flipPaste), r53: id(numberBox), r54: id(pasteEditor)
   })
   const put = (target, text, more) => act(target, 'insertText', Object.assign({ text }, more))
   const guard = { guard: true }
@@ -662,8 +702,20 @@ globalThis.document = doc
     pasteDefault: put({ ref: 'r49' }, 'bc', { paste: true, guard: true }),
     pasteDefaultValue: plainPaste.value,
     pasteDefaultEvents: plainPaste.events,
-    notEditable: put({ ref: 'r50' }, 'x', guard)
+    notEditable: put({ ref: 'r50' }, 'x', guard),
+    flipInBeforeinput: put({ ref: 'r51' }, 'secret', guard),
+    flipInPaste: put({ ref: 'r52' }, 'secret', { paste: true, guard: true }),
+    number: put({ ref: 'r53' }, 'abc', guard),
+    editorPaste: put({ ref: 'r54' }, 'pasted', { paste: true, guard: true }),
+    editorPasteText: pasteEditor.textContent,
+    placeholderCover: put({ selector: '#pick' }, 'Seoul', guard),
+    modalCover: put({ selector: '#under' }, 'x', guard)
   }
+  out.insert.flipValues = [flipBefore.value, flipPaste.value]
+  out.insert.numberValue = numberBox.value
+  out.insert.editorPasteSeen = pasteEditor.seen
+  out.insert.pickValue = selectInput.value
+  out.insert.underValue = under.value
   out.insert.clipboardTouched = clipboardTouched
   globalThis.document = doc
 }

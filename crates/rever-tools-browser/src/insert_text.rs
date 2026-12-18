@@ -7,8 +7,7 @@ use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde_json::json;
 
-use crate::browser::snapshot_after_in;
-use crate::explore_share::ExploreShare;
+use crate::browser::{scan_tab_refusal, snapshot_after_in};
 use crate::gestures::snapshotter_for;
 use crate::{Args, schema, tab_schema, tab_target};
 
@@ -16,8 +15,8 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(BrowserInsertText);
 }
 
-const SCAN_TABS_ONLY: &str =
-    "Skipped: a scan is running. Text goes only into the scan's own tabs now.";
+/// The most text one call commits. It goes to the page in one script call.
+const MAX_TEXT_BYTES: usize = 1_000_000;
 
 /// The arguments browser_insert_text and browser_paste share.
 pub(crate) fn def(name: &str, description: &str, text: &str) -> ToolDef {
@@ -51,11 +50,16 @@ pub(crate) async fn commit(
     verb: &str,
 ) -> Result<String, String> {
     let text = args.str("text");
+    if text.is_empty() {
+        return Err("Give some text.".into());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err("The text is too long. Keep it under 1,000,000 bytes.".into());
+    }
     let tab = tab_target(ctx, args)?;
     // While a scan explores, text goes into its worker tabs only, as a typed text does.
-    let share = ctx.state::<ExploreShare>();
-    if share.active() && !tab.as_ref().is_some_and(|tab| share.is_worker(tab.index)) {
-        return Ok(SCAN_TABS_ONLY.to_owned());
+    if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+        return Ok(refusal);
     }
     let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
     let insert = Insert {
@@ -183,6 +187,22 @@ mod tests {
         assert_eq!(
             call(&BrowserInsertText, &ctx, neither).await,
             Err("Give ref or selector.".to_owned())
+        );
+        assert!(acts(&browser).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_and_oversized_text_never_reach_the_page() {
+        let (browser, ctx) = ready([]).await;
+        let empty = json!({ "ref": "r1", "text": "" });
+        assert_eq!(
+            call(&BrowserInsertText, &ctx, empty).await,
+            Err("Give some text.".to_owned())
+        );
+        let huge = json!({ "ref": "r1", "text": "a".repeat(MAX_TEXT_BYTES + 1) });
+        assert_eq!(
+            call(&BrowserPaste, &ctx, huge).await,
+            Err("The text is too long. Keep it under 1,000,000 bytes.".to_owned())
         );
         assert!(acts(&browser).is_empty());
     }
