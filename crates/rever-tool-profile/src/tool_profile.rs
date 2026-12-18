@@ -448,7 +448,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 16] = [
+    const ADDED_IN_RUST: [&str; 17] = [
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -696,7 +696,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 84);
+        assert_eq!(names.len(), 85);
     }
 
     #[test]
