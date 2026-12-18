@@ -22,6 +22,8 @@ use crate::ui::{LookFn, Tokens, shadow, text};
 
 /// The agent's reason is cut to this many characters (plus an ellipsis).
 pub const REASON_LIMIT: usize = 80;
+/// Diameter of the status dot.
+const DOT: f32 = 7.0;
 /// `.dot.live`: `pulse 1.6s ease-out infinite`
 const PULSE_MS: u64 = 1600;
 /// `.glow`: `breathe 2.4s ease-in-out infinite`
@@ -374,27 +376,35 @@ impl Render for HandoffPill {
             Dot::Idle => GREY,
             Dot::Ask => AMBER,
         };
+        // A spread shadow keeps the dot's small corner radius and draws a rounded
+        // square, so the halo is its own circle centered on the dot, under it.
         let dot = div()
-            .size(px(7.0))
+            .relative()
+            .size(px(DOT))
             .flex_none()
-            .rounded_full()
-            .bg(rgb(color));
-        let dot = if content.dot == Dot::Idle {
-            dot.into_any_element()
-        } else {
-            dot.with_animation(
-                "handoff-pulse",
-                Animation::new(Duration::from_millis(PULSE_MS)).repeat(),
-                move |dot, progress| {
-                    let eased = 1.0 - (1.0 - progress).powi(2);
-                    dot.shadow(vec![BoxShadow {
-                        spread_radius: px(8.0 * eased),
-                        ..shadow(0.0, 0.0, alpha(color, 0.55 * (1.0 - eased)))
-                    }])
-                },
-            )
-            .into_any_element()
-        };
+            .when(content.dot != Dot::Idle, |dot| {
+                dot.child(div().absolute().with_animation(
+                    "handoff-pulse",
+                    Animation::new(Duration::from_millis(PULSE_MS)).repeat(),
+                    move |halo, progress| {
+                        let eased = 1.0 - (1.0 - progress).powi(2);
+                        let spread = 8.0 * eased;
+                        let size = DOT + 2.0 * spread;
+                        halo.left(px(-spread))
+                            .top(px(-spread))
+                            .size(px(size))
+                            .rounded(px(size / 2.0))
+                            .bg(alpha(color, 0.55 * (1.0 - eased)))
+                    },
+                ))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .size(px(DOT))
+                    .rounded(px(DOT / 2.0))
+                    .bg(rgb(color)),
+            );
 
         let pill = text(12.5)
             .id("handoff-pill")
