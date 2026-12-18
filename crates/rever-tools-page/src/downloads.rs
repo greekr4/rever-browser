@@ -399,4 +399,28 @@ mod tests {
             Ok("no download finished before the timeout".to_owned())
         );
     }
+
+    #[tokio::test]
+    async fn list_downloads_masks_signed_url_for_external_callers() {
+        let (_, ctx) = context(FakeBrowser::answering([]));
+        let state = ctx.state::<DownloadState>();
+        // Ask where to save, so nothing is written to the Downloads folder.
+        state.set_ask_where_to_save(true);
+        state.record(
+            "https://cdn.test/f.zip?X-Amz-Signature=s3cr3t-sig&v=1",
+            "f.zip",
+            "application/zip",
+            b"",
+            NOW,
+        );
+        let inside = call(&ListDownloads, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-sig"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListDownloads, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(
+            outside.contains("https://cdn.test/f.zip?X-Amz-Signature=****&v=1"),
+            "{outside}"
+        );
+    }
 }

@@ -45,7 +45,11 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             let credential = change
                 .key
                 .strip_prefix("headers.")
-                .is_some_and(rever_core::secret_scan::is_credential_header);
+                .is_some_and(rever_core::secret_scan::is_credential_header)
+                || change
+                    .key
+                    .strip_prefix("query.")
+                    .is_some_and(rever_core::secret_scan::is_secret_param);
             if credential {
                 for value in [&mut change.from, &mut change.to].into_iter().flatten() {
                     if let Some(text) = value.as_str() {
@@ -288,6 +292,45 @@ mod tests {
             call(&FindApiBase, &ctx, json!({ "limit": 501 }))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn masks_url_and_query_credential_changes_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "https://a.test/api?page=1&token=s3cr3t-one",
+                "GET",
+                "XHR",
+            ),
+            100,
+        );
+        put(
+            &ctx,
+            request(
+                "2",
+                "https://a.test/api?page=2&token=s3cr3t-two",
+                "GET",
+                "XHR",
+            ),
+            100,
+        );
+        let args = json!({ "a": "1", "b": "2" });
+        let inside = call(&RequestDiff, &ctx, args.clone()).await.unwrap();
+        assert!(
+            inside.contains("s3cr3t-one") && inside.contains("s3cr3t-two"),
+            "{inside}"
+        );
+        let outside = rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("s3cr3t"), "{outside}");
+        assert!(
+            outside.contains("query.token") && outside.contains("query.page"),
+            "{outside}"
         );
     }
 }

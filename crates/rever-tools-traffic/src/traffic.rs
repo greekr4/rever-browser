@@ -95,78 +95,11 @@ pub(crate) struct Summary<'a> {
     started_at: u64,
 }
 
-/// Query parameter names whose values are credentials: the JSON field names
-/// the secret scan already reports, credential header names, and the short
-/// names URLs use for keys, signatures and sessions.
-fn is_secret_param(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    rever_core::secret_scan::is_sensitive_field(&lower)
-        || rever_core::secret_scan::is_sensitive_header(&lower)
-        || ["signature", "credential", "session", "auth"]
-            .iter()
-            .any(|part| lower.contains(part))
-        || ["key", "sig", "sid", "code", "jwt", "ticket"].contains(&lower.as_str())
-}
-
-/// `a=1&token=****` with the value of every credential parameter masked. Names,
-/// order and the other values stay as they are.
-fn mask_params(params: &str) -> String {
-    params
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, value)) if !value.is_empty() => {
-                let decoded = url::form_urlencoded::parse(name.as_bytes())
-                    .next()
-                    .map(|(name, _)| name.into_owned())
-                    .unwrap_or_default();
-                if is_secret_param(&decoded) {
-                    // No head or tail kept: a URL is copied around more than a header.
-                    format!("{name}=****")
-                } else {
-                    pair.to_owned()
-                }
-            }
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// The URL with credential values in its query and fragment masked, as in
-/// `?access_token=…` or `#id_token=…`.
-pub(crate) fn mask_url_secrets(url: &str) -> Cow<'_, str> {
-    let (before, fragment) = match url.split_once('#') {
-        Some((before, fragment)) => (before, Some(fragment)),
-        None => (url, None),
-    };
-    let (base, query) = match before.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (before, None),
-    };
-    if query.is_none() && fragment.is_none() {
-        return Cow::Borrowed(url);
-    }
-    let mut masked = base.to_owned();
-    if let Some(query) = query {
-        masked.push('?');
-        masked.push_str(&mask_params(query));
-    }
-    if let Some(fragment) = fragment {
-        masked.push('#');
-        masked.push_str(&mask_params(fragment));
-    }
-    if masked == url {
-        Cow::Borrowed(url)
-    } else {
-        Cow::Owned(masked)
-    }
-}
-
 /// The URL as a caller may see it: whole inside the app, with credential
 /// parameter values masked for a caller outside it.
 fn url_for_caller(url: &str) -> Cow<'_, str> {
     if rever_tools_api::caller::is_external() {
-        mask_url_secrets(url)
+        rever_core::secret_scan::mask_url_secrets(url)
     } else {
         Cow::Borrowed(url)
     }
@@ -362,9 +295,8 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
         rever_core::secret_scan::mask_credential_headers(&mut value);
-        if let Some(Value::String(url)) = value.get_mut("url") {
-            *url = mask_url_secrets(url).into_owned();
-        }
+        // The URL, Referer and Location carry the same credentials in a query.
+        rever_core::secret_scan::mask_urls_in(&mut value);
         serde_json::to_string_pretty(&value)
     } else {
         serde_json::to_string_pretty(entry)
@@ -605,36 +537,6 @@ mod tests {
         assert_eq!(keys("\"str\""), None);
         assert_eq!(keys("true"), None);
         assert_eq!(keys("1e999"), None);
-    }
-
-    #[test]
-    fn url_secrets_are_masked_by_parameter_name() {
-        for (url, masked) in [
-            ("https://a.test/p", "https://a.test/p"),
-            (
-                "https://a.test/p?q=shoes&page=2",
-                "https://a.test/p?q=shoes&page=2",
-            ),
-            (
-                "https://a.test/p?access_token=abc&q=x&API_KEY=1&sig=2&X-Amz-Signature=3",
-                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=****&X-Amz-Signature=****",
-            ),
-            // An encoded name is read decoded; an empty value has nothing to hide.
-            (
-                "https://a.test/p?acc%65ss_token=abc&token=&flag",
-                "https://a.test/p?acc%65ss_token=****&token=&flag",
-            ),
-            (
-                "https://a.test/cb#id_token=abc&state=s",
-                "https://a.test/cb#id_token=****&state=s",
-            ),
-            (
-                "https://a.test/p?code=x#frag",
-                "https://a.test/p?code=****#frag",
-            ),
-        ] {
-            assert_eq!(mask_url_secrets(url), masked, "{url}");
-        }
     }
 
     #[tokio::test]
@@ -1103,5 +1005,74 @@ mod tests {
             call(&GetRequestInitiator, &ctx, json!({ "requestId": "x" })).await,
             Err("unknown requestId: x".to_owned())
         );
+    }
+
+    /// The secret is in the text for the agent inside Rever and gone for a
+    /// caller outside it, which sees `****` instead.
+    async fn assert_masked_outside(
+        tool: &dyn rever_tools_api::tool::Tool,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+        secrets: &[&str],
+    ) -> String {
+        let inside = call(tool, ctx, args.clone()).await.unwrap();
+        let outside = rever_tools_api::caller::as_external(call(tool, ctx, args))
+            .await
+            .unwrap();
+        for secret in secrets {
+            assert!(inside.contains(secret), "{secret} {inside}");
+            assert!(!outside.contains(secret), "{secret} {outside}");
+        }
+        assert!(outside.contains("****"), "{outside}");
+        outside
+    }
+
+    #[tokio::test]
+    async fn get_request_initiator_masks_url_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request(
+            "1",
+            "https://a.test/api?access_token=s3cr3t-a",
+            "GET",
+            "XHR",
+        );
+        patch.initiator_url = Some("https://a.test/page?sid=s3cr3t-b".to_owned());
+        put(&ctx, patch, 0);
+        let args = json!({ "requestId": "1" });
+        assert_masked_outside(&GetRequestInitiator, &ctx, args, &["s3cr3t-a", "s3cr3t-b"]).await;
+    }
+
+    #[tokio::test]
+    async fn get_request_masks_referer_location_and_userinfo_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request(
+            "1",
+            "https://bob:s3cr3t-pass@a.test/login",
+            "GET",
+            "Document",
+        );
+        patch.request_headers = Some(
+            [("Referer", "https://a.test/r?token=s3cr3t-ref")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        patch.response_headers = Some(
+            [("location", "/cb?code=s3cr3t-code&state=s1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        put(&ctx, patch, 0);
+        let args = json!({ "requestId": "1" });
+        let outside = assert_masked_outside(
+            &GetRequest,
+            &ctx,
+            args,
+            &["s3cr3t-pass", "s3cr3t-ref", "s3cr3t-code"],
+        )
+        .await;
+        assert!(outside.contains("https://****@a.test/login"), "{outside}");
+        assert!(outside.contains("/cb?code=****&state=s1"), "{outside}");
     }
 }

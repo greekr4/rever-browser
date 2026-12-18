@@ -792,4 +792,38 @@ mod tests {
             "(() => {\n        const e = (window.__revWSCapture || [])[7];\n        if (!e) return 'no-such-capture';\n        if (e.ws.readyState !== 1) return 'not-open:' + e.ws.readyState;\n        const raw = atob(\"AAEC\");\n        const buf = new Uint8Array(raw.length);\n        for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);\n        e.ws.send(buf);\n        return 'ok';\n      })()"
         );
     }
+
+    #[tokio::test]
+    async fn list_websockets_masks_url_credentials_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        put(
+            &ctx,
+            request(
+                "1",
+                "wss://a.test/ws?ticket=s3cr3t-ticket",
+                "GET",
+                "WebSocket",
+            ),
+            0,
+        );
+        let inside = call(&ListWebsockets, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("s3cr3t-ticket"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&ListWebsockets, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?ticket=****"), "{outside}");
+    }
+
+    #[tokio::test]
+    async fn ws_capture_list_masks_url_credentials_for_external_callers() {
+        let rows = json!([{ "id": 0, "url": "wss://a.test/ws?token=s3cr3t-token" }]).to_string();
+        let ctx = ctx_with(Arc::new(FakeBrowser {
+            evaluate: Some(Ok(Value::String(rows))),
+            ..FakeBrowser::default()
+        }));
+        let outside = rever_tools_api::caller::as_external(call(&WsCaptureList, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(outside.contains("wss://a.test/ws?token=****"), "{outside}");
+    }
 }

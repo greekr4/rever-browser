@@ -102,9 +102,13 @@ pub(crate) fn js_key_order(value: Value) -> Value {
     }
 }
 
-/// `JSON.stringify(value, null, 2)`.
+/// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL
+/// credentials masked, as in a paused request's URL.
 pub(crate) fn pretty(value: &impl serde::Serialize) -> String {
-    let value = js_key_order(serde_json::to_value(value).unwrap_or_default());
+    let mut value = js_key_order(serde_json::to_value(value).unwrap_or_default());
+    if rever_tools_api::caller::is_external() {
+        rever_core::secret_scan::mask_urls_in(&mut value);
+    }
     let mut out = String::new();
     write_js(&value, 0, &mut out);
     out
@@ -376,5 +380,13 @@ mod tests {
             js_key_order(json!([{ "b": 1, "0": 2 }])).to_string(),
             r#"[{"0":2,"b":1}]"#
         );
+    }
+
+    #[tokio::test]
+    async fn pretty_masks_url_credentials_for_external_callers_only() {
+        let paused = serde_json::json!([{ "url": "https://x.test/a?token=s3cr3t" }]);
+        assert!(pretty(&paused).contains("token=s3cr3t"));
+        let outside = rever_tools_api::caller::as_external(async { pretty(&paused) }).await;
+        assert!(outside.contains("https://x.test/a?token=****"), "{outside}");
     }
 }

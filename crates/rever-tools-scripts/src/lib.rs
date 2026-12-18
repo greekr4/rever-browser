@@ -37,9 +37,18 @@ fn traffic(ctx: &ToolContext) -> MutexGuard<'_, TrafficStore> {
     ctx.traffic.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// `ok(JSON.stringify(value, null, 2))`.
+/// `ok(JSON.stringify(value, null, 2))`. A caller outside the app gets URL
+/// credentials masked, as in a signed script URL.
 fn ok_pretty(value: &impl Serialize) -> ToolResult {
-    match serde_json::to_string_pretty(value) {
+    let text = if rever_tools_api::caller::is_external() {
+        serde_json::to_value(value).and_then(|mut value| {
+            rever_core::secret_scan::mask_urls_in(&mut value);
+            serde_json::to_string_pretty(&value)
+        })
+    } else {
+        serde_json::to_string_pretty(value)
+    };
+    match text {
         Ok(text) => ok(text),
         Err(e) => err(e.to_string()),
     }
@@ -134,5 +143,21 @@ mod tests {
                 assert!(result.is_error, "{}", def.name);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ok_pretty_masks_url_credentials_for_external_callers_only() {
+        let text = |result: ToolResult| match result.content.first() {
+            Some(rever_tools_api::utils::Content::Text { text }) => text.clone(),
+            None => String::new(),
+        };
+        let scripts = serde_json::json!([{ "url": "https://cdn.test/app.js?sig=s3cr3t" }]);
+        assert!(text(ok_pretty(&scripts)).contains("sig=s3cr3t"));
+        let outside =
+            rever_tools_api::caller::as_external(async { text(ok_pretty(&scripts)) }).await;
+        assert!(
+            outside.contains("https://cdn.test/app.js?sig=****"),
+            "{outside}"
+        );
     }
 }

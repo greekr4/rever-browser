@@ -1,6 +1,7 @@
 //! Port of `secret-scan.ts`: credential and PII patterns, masking,
 //! and the per-request scan behind the secret tools and session-log redaction.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -209,6 +210,138 @@ pub fn mask_credential_headers(value: &mut Value) {
     }
 }
 
+/// Query parameter names whose values are credentials: the JSON field names
+/// the secret scan already reports, credential header names, and the short
+/// names URLs use for keys, signatures and sessions.
+pub fn is_secret_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_sensitive_field(&lower)
+        || is_sensitive_header(&lower)
+        || ["signature", "credential", "session", "auth"]
+            .iter()
+            .any(|part| lower.contains(part))
+        || ["key", "sig", "sid", "code", "jwt", "ticket"].contains(&lower.as_str())
+}
+
+/// `a=1&token=****` with the value of every credential parameter masked. Names,
+/// order and the other values stay as they are.
+fn mask_params(params: &str) -> String {
+    params
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) if !value.is_empty() => {
+                let decoded = url::form_urlencoded::parse(name.as_bytes())
+                    .next()
+                    .map(|(name, _)| name.into_owned())
+                    .unwrap_or_default();
+                if is_secret_param(&decoded) {
+                    // No head or tail kept: a URL is copied around more than a header.
+                    format!("{name}=****")
+                } else {
+                    pair.to_owned()
+                }
+            }
+            _ => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// `scheme://user:pass@host` with the user information masked.
+fn mask_userinfo(base: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Cow::Borrowed(base);
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    match authority.rsplit_once('@') {
+        Some((_, host)) => {
+            let path = &rest[authority.len()..];
+            Cow::Owned(format!("{scheme}://****@{host}{path}"))
+        }
+        None => Cow::Borrowed(base),
+    }
+}
+
+/// The URL with credential values masked: user information, and credential
+/// parameters in its query and fragment, as in `?access_token=…` or
+/// `#id_token=…`. A relative URL works too.
+pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
+    let (before, fragment) = match url.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (url, None),
+    };
+    let (base, query) = match before.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (before, None),
+    };
+    let mut masked = mask_userinfo(base).into_owned();
+    if let Some(query) = query {
+        masked.push('?');
+        masked.push_str(&mask_params(query));
+    }
+    if let Some(fragment) = fragment {
+        masked.push('#');
+        masked.push_str(&mask_params(fragment));
+    }
+    if masked == url {
+        Cow::Borrowed(url)
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
+/// Headers whose value is a URL that can carry the same credentials.
+fn is_url_header(name: &str) -> bool {
+    ["referer", "location", "content-location"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// A whole string that is one absolute URL: a scheme, `://` and no spaces.
+/// Free text that only mentions a URL is left alone.
+fn looks_like_url(text: &str) -> bool {
+    text.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }) && !text.chars().any(char::is_whitespace)
+}
+
+/// Masks URL credentials at any depth of a tool result for a caller outside
+/// the app: every string that is a URL, `Referer` and `Location` values in
+/// header maps and in `{name, value}` pairs, and the value of a pair whose
+/// name is a credential parameter (HAR `queryString`, `cookies`, `params`).
+pub fn mask_urls_in(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let pair = map.get("name").and_then(Value::as_str).map(str::to_owned);
+            for (key, child) in map.iter_mut() {
+                match child {
+                    Value::String(text) => {
+                        let pair_name = pair.as_deref().filter(|_| key == "value");
+                        if pair_name.is_some_and(is_secret_param) && !text.is_empty() {
+                            "****".clone_into(text);
+                        } else if is_url_header(key)
+                            || pair_name.is_some_and(is_url_header)
+                            || looks_like_url(text)
+                        {
+                            *text = mask_url_secrets(text).into_owned();
+                        }
+                    }
+                    _ => mask_urls_in(child),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_urls_in),
+        // A bare URL, as in an array of URLs.
+        Value::String(text) if looks_like_url(text) => {
+            *text = mask_url_secrets(text).into_owned();
+        }
+        _ => {}
+    }
+}
+
 /// PII beyond credentials. Session logs persist to disk, so we also strip the
 /// user data (emails, phones, OAuth refresh/access tokens) that reversing
 /// transcripts routinely carry. Best-effort — not a guarantee no secret leaks.
@@ -348,6 +481,78 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn url_secrets_are_masked_by_parameter_name() {
+        for (url, masked) in [
+            ("https://a.test/p", "https://a.test/p"),
+            (
+                "https://a.test/p?q=shoes&page=2",
+                "https://a.test/p?q=shoes&page=2",
+            ),
+            (
+                "https://a.test/p?access_token=abc&q=x&API_KEY=1&sig=2&X-Amz-Signature=3",
+                "https://a.test/p?access_token=****&q=x&API_KEY=****&sig=****&X-Amz-Signature=****",
+            ),
+            // An encoded name is read decoded; an empty value has nothing to hide.
+            (
+                "https://a.test/p?acc%65ss_token=abc&token=&flag",
+                "https://a.test/p?acc%65ss_token=****&token=&flag",
+            ),
+            (
+                "https://a.test/cb#id_token=abc&state=s",
+                "https://a.test/cb#id_token=****&state=s",
+            ),
+            (
+                "https://a.test/p?code=x#frag",
+                "https://a.test/p?code=****#frag",
+            ),
+            ("/cb?code=abc&state=s", "/cb?code=****&state=s"),
+            (
+                "https://user:pa%40ss@a.test/p?q=1",
+                "https://****@a.test/p?q=1",
+            ),
+            ("ftp://anon@a.test", "ftp://****@a.test"),
+            ("https://a.test/@me?q=1", "https://a.test/@me?q=1"),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+    }
+
+    #[test]
+    fn masks_urls_at_any_depth_and_leaves_free_text() {
+        let mut value = json!({
+            "url": "https://a.test/api?token=t1",
+            "initiatorUrl": "https://a.test/page?sid=s1",
+            "headers": { "Referer": "https://a.test/r?key=k1", "Location": "/cb?code=c1", "accept": "*/*" },
+            "har": [
+                { "name": "access_token", "value": "t2" },
+                { "name": "page", "value": "2" },
+                { "name": "Location", "value": "https://a.test/cb?code=c2" },
+            ],
+            "message": "GET https://a.test/api?token=t3 failed",
+            "body": "{\"next\":\"https://a.test/x?token=t4\"}",
+            "frames": ["wss://a.test/ws?ticket=t5"],
+        });
+        mask_urls_in(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "url": "https://a.test/api?token=****",
+                "initiatorUrl": "https://a.test/page?sid=****",
+                "headers": { "Referer": "https://a.test/r?key=****", "Location": "/cb?code=****", "accept": "*/*" },
+                "har": [
+                    { "name": "access_token", "value": "****" },
+                    { "name": "page", "value": "2" },
+                    { "name": "Location", "value": "https://a.test/cb?code=****" },
+                ],
+                // Text that only mentions a URL is not rewritten.
+                "message": "GET https://a.test/api?token=t3 failed",
+                "body": "{\"next\":\"https://a.test/x?token=t4\"}",
+                "frames": ["wss://a.test/ws?ticket=****"],
+            })
+        );
+    }
 
     #[test]
     fn masks_credential_header_values_in_maps_and_name_value_pairs() {
