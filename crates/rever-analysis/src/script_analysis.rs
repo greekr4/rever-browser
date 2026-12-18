@@ -29,9 +29,10 @@ pub struct ScriptFilter {
     pub host: Option<String>,
     pub limit: Option<usize>,
     pub min_size: Option<u64>,
-    /// Leave out what was captured while the user held the tab: set for a caller
-    /// outside the app, which must not read it.
-    pub skip_held: bool,
+    /// Keep what was captured while the user held the tab. Off by default, so a
+    /// filter built with `..Default::default()` fails closed; only a caller inside
+    /// the app may set it.
+    pub show_held: bool,
 }
 
 pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&'a StoredRequest> {
@@ -45,7 +46,7 @@ pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&
     let min_size = filter.min_size.unwrap_or(0);
     let mut sized: Vec<(usize, &StoredRequest)> = rows
         .into_iter()
-        .filter(|r| !(filter.skip_held && r.user_held))
+        .filter(|r| filter.show_held || !r.user_held)
         .filter_map(|r| {
             let body = r.response_body.as_deref().filter(|b| !b.is_empty())?;
             let len = utf16_len(body);
@@ -722,6 +723,28 @@ mod tests {
             ..ScriptFilter::default()
         };
         assert!(list_scripts(&store, &other_host).is_empty());
+    }
+
+    #[test]
+    fn the_default_filter_leaves_out_scripts_captured_while_the_user_held_the_tab() {
+        let mut store = TrafficStore::default();
+        store.upsert(
+            RequestPatch {
+                request_id: "held".into(),
+                url: Some("https://a/held.js".into()),
+                resource_type: Some("Script".into()),
+                response_body: Some("var a = 1;".into()),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            },
+            0,
+        );
+        assert!(list_scripts(&store, &ScriptFilter::default()).is_empty());
+        let shown = ScriptFilter {
+            show_held: true,
+            ..ScriptFilter::default()
+        };
+        assert_eq!(ids(&list_scripts(&store, &shown)), ["held"]);
     }
 
     #[test]

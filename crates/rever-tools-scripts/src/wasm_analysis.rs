@@ -741,7 +741,7 @@ pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<Export
         store,
         &ScriptFilter {
             limit: Some(200),
-            skip_held: rever_tools_api::caller::is_external(),
+            show_held: !rever_tools_api::caller::is_external(),
             ..ScriptFilter::default()
         },
     );

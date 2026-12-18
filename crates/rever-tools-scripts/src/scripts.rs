@@ -136,7 +136,7 @@ fn list(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
         host: args.opt_str("host")?.map(str::to_owned),
         limit: Some(args.opt_int("limit", 1, Some(200))?.unwrap_or(30)),
         min_size: args.opt_int("minSize", 0, None)?.map(|size| size as u64),
-        skip_held: rever_tools_api::caller::is_external(),
+        show_held: !rever_tools_api::caller::is_external(),
     };
     let store = traffic(ctx);
     let rows: Vec<ScriptRow<'_>> = list_scripts(&store, &filter)
@@ -250,7 +250,7 @@ async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
         host: args.opt_str("host")?.map(str::to_owned),
         limit: Some(args.opt_int("maxScripts", 1, Some(100))?.unwrap_or(30)),
         min_size: None,
-        skip_held: rever_tools_api::caller::is_external(),
+        show_held: !rever_tools_api::caller::is_external(),
     };
     let opts = GrepOptions {
         max: args
@@ -438,7 +438,7 @@ fn bundle_assets(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> 
             host,
             limit: Some(200),
             min_size: None,
-            skip_held: rever_tools_api::caller::is_external(),
+            show_held: !rever_tools_api::caller::is_external(),
         },
     );
     // A ref that matches any URL the store already holds (by suffix) is not
