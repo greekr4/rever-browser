@@ -93,6 +93,7 @@ pub(crate) mod redteam;
 mod space;
 mod tab_control;
 mod tools;
+mod upload_arm;
 
 pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
 /// What the "+" button opens, as in TabBar.tsx.
@@ -1581,7 +1582,7 @@ pub(crate) struct Browser {
     /// Off: dialogs wait for the user even while the agent acts.
     dialog_auto_dismiss: bool,
     /// Files the agent hands to the next file picker.
-    upload_paths: Vec<PathBuf>,
+    upload_arm: Option<upload_arm::UploadArm>,
     /// When a tool last drove the page: a dialog opened right after is the agent's.
     tool_acted: Option<Instant>,
     /// The tool that last drove the page came from outside the app.
@@ -3139,7 +3140,7 @@ impl Browser {
             dialog_answer: None,
             dialog_log: Vec::new(),
             dialog_auto_dismiss: true,
-            upload_paths: Vec::new(),
+            upload_arm: None,
             tool_acted: None,
             tool_external: false,
             agent_marks_watched: false,
@@ -3752,8 +3753,8 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        for (_, control) in self.engine.take_controls() {
-            self.answer_control(control, window, cx);
+        for (tab, control) in self.engine.take_controls() {
+            self.answer_control(tab, control, window, cx);
         }
         for id in closed {
             // The last tab stays: `close_tab` never closes it.
@@ -4669,6 +4670,7 @@ impl Browser {
     /// hang on it; anything else is the user's and gets the system's own window.
     fn answer_control(
         &mut self,
+        tab: TabId,
         control: EmbedderControl,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4753,8 +4755,11 @@ impl Browser {
                 .detach();
             }
             EmbedderControl::FilePicker(mut picker) => {
-                if !self.upload_paths.is_empty() {
-                    picker.select(&std::mem::take(&mut self.upload_paths));
+                let origin = picker.origin();
+                let now = Instant::now();
+                if let Some(paths) = upload_arm::take_for(&mut self.upload_arm, tab.0, &origin, now)
+                {
+                    picker.select(&paths);
                     return picker.submit();
                 }
                 if agent_acting {
@@ -5155,8 +5160,8 @@ impl Browser {
                     self.dialog_answer = Some((accept, text));
                     let _ = answer.send(Ok(()));
                 }
-                Command::ArmFiles(paths, answer) => {
-                    self.upload_paths = paths.into_iter().map(PathBuf::from).collect();
+                Command::ArmFiles(paths, target, answer) => {
+                    self.upload_arm = upload_arm::UploadArm::new(paths, target, Instant::now());
                     let _ = answer.send(Ok(()));
                 }
                 Command::AddInitScript(source, answer) => {
@@ -5437,12 +5442,12 @@ mod tests {
     }
 
     /// Fails when a tool is added without saying whether an external agent may
-    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS or
-    /// WRITE_TOOLS in rever-tool-profile/src/external_access.rs.
+    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, WRITE_TOOLS
+    /// or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.
     #[test]
     fn every_registered_tool_has_an_external_access_class() {
         use rever_tool_profile::external_access::{
-            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, WRITE_TOOLS, is_classified,
+            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, USER_ALLOWS_TOOLS, WRITE_TOOLS, is_classified,
         };
         let mut names: Vec<String> = tool_registry()
             .defs()
@@ -5458,6 +5463,7 @@ mod tests {
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
             .chain(WRITE_TOOLS)
+            .chain(USER_ALLOWS_TOOLS)
             .filter(|name| !names.iter().any(|known| known == *name))
             .collect();
         assert!(stale.is_empty(), "classified but not registered: {stale:?}");

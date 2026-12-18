@@ -455,11 +455,13 @@ pub(crate) async fn drag_ref(
 /// A file input cannot be typed into — the browser owns its value, and clicking
 /// it opens a native picker no tool can answer. The TypeScript set the files
 /// with `DOM.setFileInputFiles`; here the files are handed to the engine, which
-/// gives them to the picker the click on the ref opens.
+/// gives them to the picker the click on the ref opens. With a `target` (tab number
+/// and origin) only a picker of that tab and origin gets them.
 pub(crate) async fn upload_to_ref(
     ctx: &ToolContext,
     r: &str,
     paths: &[&str],
+    target: Option<(u32, String)>,
 ) -> Result<usize, String> {
     entry(ctx, r)?;
     let missing: Vec<&str> = paths
@@ -474,46 +476,64 @@ pub(crate) async fn upload_to_ref(
         ));
     }
     let owned = paths.iter().map(|path| (*path).to_owned()).collect();
-    ctx.browser.arm_file_paths(owned).await?;
-    // What every file input holds, to tell whether the picker took the files.
-    let held = "JSON.stringify([...document.querySelectorAll('input[type=file]')].map((i) => [...i.files].map((f) => [f.name, f.size, f.lastModified])))";
-    let before = ctx.browser.evaluate(held).await?;
-    // The input itself is often hidden behind a styled button: when it cannot be
-    // pointed at, it is clicked from script instead.
-    let clicked = match click_ref(ctx, r).await {
-        Ok(()) => Ok(()),
-        Err(_) => ctx
-            .browser
-            .evaluate(&format!(
-                "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
-                ref_element(r)
-            ))
-            .await
-            .map(|_| ()),
-    };
-    let mut attached = false;
-    if clicked.is_ok() {
-        // The picker is answered on the engine's next turns.
-        for _ in 0..20 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if ctx.browser.evaluate(held).await? != before {
-                attached = true;
-                break;
-            }
-        }
-    }
-    // Files no picker asked for must not reach a later, unrelated one.
-    let _ = ctx.browser.arm_file_paths(Vec::new()).await;
-    clicked?;
+    ctx.browser.arm_file_paths(owned, target).await?;
+    // Files no picker asked for must not reach a later, unrelated one: taken back
+    // on every way out, and by the guard when the call is dropped half way.
+    let mut disarm = Disarm(Some(ctx.browser.clone()));
+    let attached = pick_files(ctx, r).await;
+    disarm.0 = None;
+    let _ = ctx.browser.arm_file_paths(Vec::new(), None).await;
     // shortcut: attaching the very same files again reads as "nothing changed";
     // ask the engine whether the picker opened if that case matters.
-    if !attached {
+    if !attached? {
         return Err(
             "no file picker took the files — pass the ref of the file input or of the button that opens it"
                 .to_owned(),
         );
     }
     Ok(paths.len())
+}
+
+/// Takes back armed files when an upload call ends before it could.
+struct Disarm(Option<Arc<dyn Browser>>);
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        if let (Some(browser), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                let _ = browser.arm_file_paths(Vec::new(), None).await;
+            });
+        }
+    }
+}
+
+/// Click the ref and tell whether a file input took the armed files.
+async fn pick_files(ctx: &ToolContext, r: &str) -> Result<bool, String> {
+    // What every file input holds, to tell whether the picker took the files.
+    let held = "JSON.stringify([...document.querySelectorAll('input[type=file]')].map((i) => [...i.files].map((f) => [f.name, f.size, f.lastModified])))";
+    let before = ctx.browser.evaluate(held).await?;
+    // The input itself is often hidden behind a styled button: when it cannot be
+    // pointed at, it is clicked from script instead.
+    match click_ref(ctx, r).await {
+        Ok(()) => {}
+        Err(_) => {
+            ctx.browser
+                .evaluate(&format!(
+                    "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
+                    ref_element(r)
+                ))
+                .await?;
+        }
+    }
+    // The picker is answered on the engine's next turns.
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if ctx.browser.evaluate(held).await? != before {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The page's address, or nothing when it cannot be read.
@@ -914,7 +934,7 @@ mod tests {
     async fn file_upload_checks_ref_and_files_then_reports_unsupported() {
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
-            upload_to_ref(&ctx, "r1", &[]).await,
+            upload_to_ref(&ctx, "r1", &[], None).await,
             Err("unknown ref \"r1\" — call browser_snapshot first".to_owned())
         );
         snapshot(&browser, &ctx).await;
@@ -922,14 +942,20 @@ mod tests {
         let here = std::env::current_exe().unwrap();
         let here = here.to_str().unwrap();
         assert_eq!(
-            upload_to_ref(&ctx, "r1", &["/no/such/a.png", here, "/no/such/b.png"]).await,
+            upload_to_ref(
+                &ctx,
+                "r1",
+                &["/no/such/a.png", here, "/no/such/b.png"],
+                None
+            )
+            .await,
             Err(
                 "file(s) not found: /no/such/a.png, /no/such/b.png — pass absolute paths"
                     .to_owned()
             )
         );
         assert_eq!(
-            upload_to_ref(&ctx, "r1", &[here]).await,
+            upload_to_ref(&ctx, "r1", &[here], None).await,
             Err(unsupported("attaching files to a file input"))
         );
         assert!(browser.calls().is_empty());

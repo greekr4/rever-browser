@@ -76,7 +76,8 @@ pub enum Command {
     Cookies(String, Answer<Vec<Cookie>>),
     /// A cookie to store for a URL; an expired one deletes.
     SetCookie(String, Cookie, Answer<()>),
-    ArmFiles(Vec<String>, Answer<()>),
+    /// Files for the next file picker, and the tab number and origin it must have.
+    ArmFiles(Vec<String>, Option<(u32, String)>, Answer<()>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
         Option<usize>,
@@ -367,8 +368,12 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::SetDialogAutoDismiss(enabled, answer))
     }
 
-    fn arm_file_paths(&self, paths: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(|answer| Command::ArmFiles(paths, answer))
+    fn arm_file_paths(
+        &self,
+        paths: Vec<String>,
+        target: Option<(u32, String)>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::ArmFiles(paths, target, answer))
     }
 
     fn add_init_script<'a>(&'a self, source: &'a str) -> BoxFuture<'a, Result<String, String>> {

@@ -972,7 +972,7 @@ tool!(
     BrowserFileUpload,
     ToolDef::new(
         "browser_file_upload",
-        "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. From outside Rever the user must press Allow on the tab each time; pass at most 10 absolute paths of regular files in the home folder (200 MB in all); hidden, system and app files are refused. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+        "Attach files to a file input identified by ref. A file input cannot be typed into — the browser owns its value — and clicking it opens a native picker no tool can answer, so this is the only way to fill one. The ref may point at the input or at its rendered button. From outside Rever pass one absolute path per call, of a regular file in the home folder or on an external disk (200 MB at most); the user must press Allow on the tab each time; hidden, system, app and secret files and inputs in an embedded frame of another site are refused. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
         schema(
             json!({
                 "ref": req("string", "Ref of the file input, or of its button, e.g. \"r7\""),
@@ -990,7 +990,7 @@ tool!(
             let guard = crate::upload::Guard::of_process(&ctx.data_dir);
             crate::upload::upload_for_outside(ctx, r, &paths, &guard).await?
         } else {
-            upload_to_ref(ctx, r, &paths).await?
+            upload_to_ref(ctx, r, &paths, None).await?
         };
         Ok(snapshot_after(ctx, &format!("attached {attached} file(s) to {r}")).await)
     }

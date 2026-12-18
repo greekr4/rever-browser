@@ -39,6 +39,7 @@ servo-paint-api = { path = "vendor/servo-paint-api" }
 # A wheel event scrolls after 33ms even when the page has not answered it.
 servo-paint = { path = "vendor/servo-paint" }
 # A tab can start with a copy of another tab's session storage, as a window it opens does.
+# A file picker tells which origin opened it.
 servo = { path = "vendor/servo" }
 # The session storage of a closed tab is freed: Servo 0.9 keeps it until it exits.
 servo-storage = { path = "vendor/servo-storage" }

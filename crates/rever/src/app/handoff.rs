@@ -2,7 +2,7 @@
 //! approvals the pill asks for, what the user's presses do, and what the pill and the
 //! favicon ring show. Keyed on the stable tab id, never on a tab's index.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::Context;
@@ -35,7 +35,12 @@ pub(crate) struct Handoffs {
     waits: Vec<(TabId, Answer<UserOutcome>)>,
     approvals: Vec<PendingApproval>,
     tickets: u64,
+    /// When the user last denied an upload on a tab.
+    upload_denied: Vec<(TabId, Instant)>,
 }
+
+/// After a Deny, uploads on that tab are refused this long without a question.
+const UPLOAD_DENY_QUIET: Duration = Duration::from_secs(30);
 
 impl Handoffs {
     /// Answer a wait at once when the user does not hold the tab (or it is gone);
@@ -74,6 +79,13 @@ impl Handoffs {
             ));
             return None;
         }
+        // An agent must not wear the user down by asking again right after a Deny.
+        self.upload_denied
+            .retain(|(_, at)| at.elapsed() < UPLOAD_DENY_QUIET);
+        if kind == ApprovalKind::UploadFile && self.upload_denied.iter().any(|(id, _)| *id == tab) {
+            let _ = answer.send(Ok(Approval::Denied));
+            return None;
+        }
         self.tickets += 1;
         self.approvals.push(PendingApproval {
             tab,
@@ -89,7 +101,11 @@ impl Handoffs {
         let Some(at) = self.approvals.iter().position(|asked| asked.tab == tab) else {
             return false;
         };
-        let _ = self.approvals.remove(at).answer.send(Ok(approval));
+        let asked = self.approvals.remove(at);
+        if approval == Approval::Denied && asked.kind == ApprovalKind::UploadFile {
+            self.upload_denied.push((tab, Instant::now()));
+        }
+        let _ = asked.answer.send(Ok(approval));
         true
     }
 
@@ -478,6 +494,48 @@ mod tests {
             assert!(handoffs.approval_on(TabId(3)).is_none());
             assert!(!handoffs.expire(ticket));
         }
+    }
+
+    #[test]
+    fn after_a_deny_uploads_on_that_tab_are_refused_for_a_while() {
+        let mut handoffs = Handoffs::default();
+        let (sender, _) = oneshot::channel();
+        handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), sender);
+        assert!(handoffs.answer_approval(TabId(3), Approval::Denied));
+        let (again, mut again_answer) = oneshot::channel();
+        assert_eq!(
+            handoffs.ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), again),
+            None
+        );
+        assert_eq!(again_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
+        assert!(handoffs.approval_on(TabId(3)).is_none());
+        // Another tab, and another kind on the same tab, still ask.
+        let (other, _) = oneshot::channel();
+        assert!(
+            handoffs
+                .ask(TabId(4), ApprovalKind::UploadFile, "a.pdf".into(), other)
+                .is_some()
+        );
+        let (clear, _) = oneshot::channel();
+        assert!(
+            handoffs
+                .ask(
+                    TabId(3),
+                    ApprovalKind::ClearSiteData,
+                    "a.test".into(),
+                    clear
+                )
+                .is_some()
+        );
+        handoffs.answer_approval(TabId(3), Approval::Denied);
+        // 30 seconds later the tab asks again.
+        handoffs.upload_denied[0].1 -= UPLOAD_DENY_QUIET;
+        let (later, _) = oneshot::channel();
+        assert!(
+            handoffs
+                .ask(TabId(3), ApprovalKind::UploadFile, "a.pdf".into(), later)
+                .is_some()
+        );
     }
 
     #[test]

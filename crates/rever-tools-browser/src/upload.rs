@@ -1,26 +1,69 @@
 //! `browser_file_upload` for an outside caller. A page that gets a file can send it
 //! anywhere, so every upload waits for the user's Allow on the pill of that tab, and
-//! a path guard refuses hidden, system and app files before the user is asked.
-//! The file the user allowed is the file that is sent: it is checked again right
-//! before the upload, and the upload stops when the file or the site changed.
+//! a guard refuses hidden, system, app and secret files before the user is asked.
+//! The bytes the user allowed are the bytes that are sent: the file is copied from
+//! one open handle into a folder of the app before the question, and the engine gets
+//! that copy, only for a picker of the tab and the site the pill named.
 
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rever_tools_api::handoff::{Approval, ApprovalKind, user_control_refusal};
 use rever_tools_api::tool::ToolContext;
-use serde_json::Value;
 
-use crate::gestures::{entry, ref_element, upload_to_ref};
+use crate::gestures::{entry, snapshotter, upload_to_ref};
 
-/// Files one call may attach.
-pub const MAX_FILES: usize = 10;
-/// Bytes one call may attach in total: 200 MB.
-pub const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+/// Bytes one call may attach: 200 MB.
+pub const MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// How long the pill waits for the user. Below the control client's 600 second limit.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an attached copy stays for the page to read: the engine opens the file
+/// only when the page reads or sends it.
+pub const COPY_KEEP: Duration = Duration::from_secs(30 * 60);
+/// Characters of one detail line; the pill cuts longer lines.
+pub const LINE_LIMIT: usize = 64;
 /// What an agent reads when the user did not press Allow.
 pub const NOT_ALLOWED: &str = "the user did not allow this upload";
+
+/// File names that hold keys, passwords or sessions, compared without case.
+const SECRET_NAMES: &[&str] = &[
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials.json",
+    "auth.json",
+    "wallet.dat",
+    // Browser profiles: cookies, saved logins and their keys.
+    "cookies",
+    "cookies.sqlite",
+    "cookies.binarycookies",
+    "login data",
+    "login data for account",
+    "web data",
+    "logins.json",
+    "key3.db",
+    "key4.db",
+    "cert9.db",
+];
+
+/// Extensions of key, certificate, password store and secret files.
+const SECRET_EXTENSIONS: &[&str] = &[
+    "pem",
+    "key",
+    "p12",
+    "pfx",
+    "kdbx",
+    "keychain",
+    "keychain-db",
+    "ovpn",
+    "env",
+];
+
+/// Folder names refused on an external disk: another system's or user's data.
+const DISK_REFUSED: &[&str] = &["Library", "Users", "Backups.backupdb", "System", "private"];
 
 /// Where a file may come from: the user's home folder or an external disk, never a
 /// hidden, system or app folder.
@@ -30,7 +73,7 @@ pub struct Guard {
     data_dir: PathBuf,
 }
 
-/// A file the guard let through: its real path and what it was when the user was asked.
+/// A file the guard let through: its real path and what it was when it was checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub real: PathBuf,
@@ -63,14 +106,37 @@ impl Stamp {
     }
 }
 
+fn links(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        1
+    }
+}
+
 fn real_or_same(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The one refusal for a path, so nobody learns whether the file exists.
+fn refusal(raw: &str) -> String {
+    format!(
+        "cannot upload {raw}: pass the absolute path of a regular file in your home folder or on an external disk, not a hidden, system, app or secret file"
+    )
 }
 
 impl Guard {
     pub fn new(home: Option<&Path>, data_dir: &Path) -> Self {
         Self {
-            home: home.filter(|home| home.is_absolute()).map(real_or_same),
+            // A home of `/` or `/Users` would open the whole disk.
+            home: home
+                .filter(|home| home.is_absolute() && home.components().count() >= 3)
+                .map(real_or_same),
             data_dir: real_or_same(data_dir),
         }
     }
@@ -81,25 +147,21 @@ impl Guard {
         Self::new(home.as_deref(), data_dir)
     }
 
-    /// The file at `raw`, or one refusal that never says whether the file exists.
+    /// The file at `raw`, or the one refusal.
     pub fn check(&self, raw: &str) -> Result<Checked, String> {
-        let refused = || {
-            format!(
-                "cannot upload {raw}: pass the absolute path of a regular file in your home folder, outside hidden, system and app folders"
-            )
-        };
         let path = Path::new(raw);
         if !path.is_absolute() {
-            return Err(refused());
+            return Err(refusal(raw));
         }
         // Symlinks and `..` are resolved first, so the real path is judged.
-        let real = path.canonicalize().map_err(|_| refused())?;
-        if real.to_str().is_none() || !self.allows(&real) {
-            return Err(refused());
+        let real = path.canonicalize().map_err(|_| refusal(raw))?;
+        if real.to_str().is_none() || !self.allows(&real) || is_secret_name(&real) {
+            return Err(refusal(raw));
         }
-        let meta = std::fs::metadata(&real).map_err(|_| refused())?;
-        if !meta.is_file() {
-            return Err(refused());
+        let meta = std::fs::metadata(&real).map_err(|_| refusal(raw))?;
+        // A second link may be a copy of a refused file under a harmless name.
+        if !meta.is_file() || links(&meta) >= 2 {
+            return Err(refusal(raw));
         }
         Ok(Checked {
             stamp: Stamp::of(&meta),
@@ -107,7 +169,7 @@ impl Guard {
         })
     }
 
-    /// Whether `file` is still the very file the user allowed.
+    /// Whether `file` is still the very file that was checked.
     fn unchanged(&self, file: &Checked) -> bool {
         let Ok(real) = file.real.canonicalize() else {
             return false;
@@ -120,15 +182,25 @@ impl Guard {
         let Some(home) = &self.home else {
             return false;
         };
-        if real.starts_with(&self.data_dir) || is_keychain(real) {
+        if real.starts_with(&self.data_dir) || has_hidden_part(real) {
             return false;
         }
         if let Ok(below) = real.strip_prefix(home) {
-            return !below.starts_with("Library") && !has_hidden_part(below);
+            return !below.starts_with("Library");
         }
-        // Outside the home folder only an external disk. A /Volumes path that leads
-        // back into the system disk was resolved above and fails here.
-        real.starts_with("/Volumes") && real.components().count() > 3 && !has_hidden_part(real)
+        // Outside the home folder only an external disk, without another system's or
+        // user's data. A /Volumes path that leads back into the system disk was
+        // resolved above and fails here.
+        let Ok(on_disk) = real.strip_prefix("/Volumes") else {
+            return false;
+        };
+        on_disk.components().count() >= 2
+            && !on_disk.components().any(|part| {
+                let name = part.as_os_str().to_string_lossy();
+                DISK_REFUSED
+                    .iter()
+                    .any(|refused| name.eq_ignore_ascii_case(refused))
+            })
     }
 }
 
@@ -139,16 +211,158 @@ fn has_hidden_part(path: &Path) -> bool {
     })
 }
 
-fn is_keychain(path: &Path) -> bool {
-    path.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        name.ends_with(".keychain") || name.ends_with(".keychain-db") || name == "keychains"
-    })
+fn is_secret_name(path: &Path) -> bool {
+    let in_keychains = path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("keychains")
+    });
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    in_keychains || SECRET_NAMES.contains(&name.as_str()) || SECRET_EXTENSIONS.contains(&extension)
+}
+
+/// A copy of an allowed file in a folder only the app writes to. Removed when the
+/// call fails; kept for [`COPY_KEEP`] after an upload so the page can read it.
+struct Staged {
+    dir: PathBuf,
+    path: PathBuf,
+    stamp: Stamp,
+    keep: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+impl Staged {
+    fn unchanged(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_file() && Stamp::of(&meta) == self.stamp)
+    }
+
+    /// Keep the copy for the page, and remove it after [`COPY_KEEP`].
+    fn keep(mut self) {
+        self.keep = true;
+        let dir = self.dir.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(COPY_KEEP).await;
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        }
+    }
+}
+
+/// The app's folder for upload copies, inside its data folder.
+fn copies_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("upload-copies")
+}
+
+/// Remove copies older than [`COPY_KEEP`], also those of an earlier run.
+fn sweep(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > COPY_KEEP);
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Copy `file` from one handle opened without following a link. The handle must
+/// still be the checked file, and a key file is refused by its first line.
+fn copy_out(raw: &str, file: &Checked, root: &Path) -> Result<Staged, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No link, and a pipe swapped in does not block the open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut source = options.open(&file.real).map_err(|_| refusal(raw))?;
+    let meta = source.metadata().map_err(|_| refusal(raw))?;
+    if !meta.is_file() || links(&meta) >= 2 || Stamp::of(&meta) != file.stamp {
+        return Err(refusal(raw));
+    }
+    let mut head = Vec::new();
+    (&mut source)
+        .take(10)
+        .read_to_end(&mut head)
+        .map_err(|_| refusal(raw))?;
+    if head.starts_with(b"-----BEGIN") {
+        return Err(refusal(raw));
+    }
+    let failed = |_| "could not copy the file for the upload".to_owned();
+    sweep(root);
+    private_dir(root, true).map_err(failed)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = root.join(format!(
+        "{}-{}-{}",
+        std::process::id(),
+        crate::now_ms(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    private_dir(&dir, false).map_err(failed)?;
+    let name = file.real.file_name().ok_or_else(|| refusal(raw))?;
+    let mut copy = Staged {
+        path: dir.join(name),
+        dir,
+        stamp: file.stamp,
+        keep: false,
+    };
+    let mut out = std::fs::OpenOptions::new();
+    out.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        out.mode(0o600);
+    }
+    let mut target = out.open(&copy.path).map_err(failed)?;
+    target.write_all(&head).map_err(failed)?;
+    let rest = std::io::copy(&mut source.take(file.stamp.len), &mut target).map_err(failed)?;
+    drop(target);
+    // A file that grew or shrank while it was copied is not the file the user sees.
+    if head.len() as u64 + rest != file.stamp.len {
+        return Err(refusal(raw));
+    }
+    let written = std::fs::symlink_metadata(&copy.path).map_err(failed)?;
+    copy.stamp = Stamp::of(&written);
+    Ok(copy)
 }
 
 /// `1.2 MB`: a size the user reads at a glance.
 fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 3] = ["KB", "MB", "GB"];
+    if bytes == 1 {
+        return "1 byte".to_owned();
+    }
     if bytes < 1024 {
         return format!("{bytes} bytes");
     }
@@ -161,36 +375,99 @@ fn size_text(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// One plain line of at most `max` characters: control and reordering characters
-/// become spaces. `keep_end` cuts from the front, for a folder or a host.
-fn plain(text: &str, max: usize, keep_end: bool) -> String {
-    let clean: String = text
+/// Characters that hide, reorder or fake blank space, so text reads as something else.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+        )
+}
+
+/// One plain line: hidden characters become spaces and runs of space one space, as
+/// the pill cleans it.
+fn plain(text: &str) -> String {
+    let spaced: String = text
         .chars()
-        .map(|c| {
-            let hidden = matches!(
-                c,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{FEFF}'
-            );
-            if c.is_control() || hidden { ' ' } else { c }
-        })
+        .map(|c| if is_hidden(c) { ' ' } else { c })
         .collect();
-    let count = clean.chars().count();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// `text` cut to `max` characters from the front, keeping its end.
+fn keep_end(text: &str, max: usize) -> String {
+    let count = chars(text);
     if count <= max {
-        return clean;
+        return text.to_owned();
     }
-    if keep_end {
-        let tail: String = clean.chars().skip(count - (max - 1)).collect();
-        format!("…{tail}")
+    let tail: String = text.chars().skip(count - (max - 1)).collect();
+    format!("…{tail}")
+}
+
+/// A file name cut in the middle to `max` characters, its extension kept.
+fn short_name(name: &str, max: usize) -> String {
+    if chars(name) <= max {
+        return name.to_owned();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && chars(ext) <= 12 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let room = max - 1 - chars(&ext);
+    let tail_len = room / 3;
+    let head: String = stem.chars().take(room - tail_len).collect();
+    let tail: String = stem.chars().skip(chars(stem) - tail_len).collect();
+    format!("{}…{}{ext}", head.trim_end(), tail.trim_start())
+}
+
+/// An origin cut to `max` characters: whole labels go from the left of the host so
+/// its registrable domain stays.
+fn short_site(origin: &str, max: usize) -> String {
+    if chars(origin) <= max {
+        return origin.to_owned();
+    }
+    let Ok(url) = url::Url::parse(origin) else {
+        return keep_end(origin, max);
+    };
+    let host = url.host_str().unwrap_or_default();
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let scheme = format!("{}://", url.scheme());
+    let labels: Vec<&str> = host.split('.').collect();
+    // shortcut: no public suffix list here, so a short second level (co.uk, com.au)
+    // keeps one label more; use the list if a site still loses its name.
+    let keep = if labels.len() >= 3 && chars(labels[labels.len() - 2]) <= 3 {
+        3
     } else {
-        let head: String = clean.chars().take(max - 1).collect();
-        format!("{}…", head.trim_end())
+        2
+    };
+    for from in 1..=labels.len().saturating_sub(keep) {
+        let site = format!("{scheme}….{}{port}", labels[from..].join("."));
+        if chars(&site) <= max {
+            return site;
+        }
     }
+    keep_end(origin, max)
 }
 
 /// The folder of `real` with the home folder written as `~`.
@@ -203,41 +480,25 @@ fn short_folder(real: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// The pill's detail line, built by the tool and never by the page: the site that
-/// gets the files first, so a cut never hides it, then name, size and folder.
-pub fn approval_detail(
-    files: &[Checked],
-    home: Option<&Path>,
-    site: &str,
-    frame: Option<&str>,
-) -> String {
-    let site = plain(site, 40, true);
-    let to = match frame {
-        Some(frame) => format!("To {} in a frame of {site}", plain(frame, 40, true)),
-        None => format!("To {site}"),
-    };
-    let Some(first) = files.first() else {
-        return to;
-    };
-    let name = first
+/// The pill's detail, built by the tool and never from page text: the file (name,
+/// size and folder) on line 1 and the site that gets it on line 2, each at most
+/// [`LINE_LIMIT`] characters so the pill shows them whole.
+pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> String {
+    let name = file
         .real
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| plain(&name.to_string_lossy()))
         .unwrap_or_default();
-    let name = plain(&name, 32, false);
-    let folder = plain(&short_folder(&first.real, home), 24, true);
-    let total: u64 = files.iter().map(|file| file.stamp.len).sum();
-    match files.len() {
-        1 => format!("{to}: {name} ({}) in {folder}", size_text(total)),
-        n => format!(
-            "{to}: {name} in {folder} and {} more ({} in all)",
-            n - 1,
-            size_text(total)
-        ),
-    }
+    let name = short_name(&name, 32);
+    let size = format!(" ({}) in ", size_text(file.stamp.len));
+    let room = LINE_LIMIT - chars(&name) - chars(&size);
+    let folder = keep_end(&plain(&short_folder(&file.real, home)), room);
+    let site = short_site(&plain(site), LINE_LIMIT - 3);
+    format!("{name}{size}{folder}\nto {site}")
 }
 
-/// The selected tab's number and the site it shows, as the app lists it.
+/// The selected tab's number and the site it shows, from the app's own tab list and
+/// never from the page: a tuple origin in its ASCII form.
 async fn selected_site(ctx: &ToolContext) -> Result<(u32, String), String> {
     let tabs = ctx.browser.tabs().await?;
     let tab = tabs
@@ -255,45 +516,31 @@ async fn selected_site(ctx: &ToolContext) -> Result<(u32, String), String> {
     Ok((tab.number, origin.ascii_serialization()))
 }
 
-/// The origin of the document the ref sits in, when it reads.
-async fn frame_origin(ctx: &ToolContext, r: &str) -> Option<String> {
-    let expression = format!(
-        "(() => {{ const el = {}; return el ? el.ownerDocument.defaultView.location.origin : null; }})()",
-        ref_element(r)
-    );
-    match ctx.browser.evaluate(&expression).await {
-        Ok(Value::String(origin)) => Some(origin),
-        _ => None,
-    }
-}
-
-/// Attach `paths` to the file input `r` for an outside caller, after the user allowed
-/// it on the pill of the selected tab.
+/// Attach the file at `path` to the file input `r` for an outside caller, after the
+/// user allowed it on the pill of the selected tab.
 pub async fn upload_for_outside(
     ctx: &ToolContext,
     r: &str,
     paths: &[&str],
     guard: &Guard,
 ) -> Result<usize, String> {
-    if paths.is_empty() || paths.len() > MAX_FILES {
-        return Err(format!("pass 1 to {MAX_FILES} files per call"));
-    }
+    let [path] = paths else {
+        return Err("pass one file per call. Ask again for the next one".to_owned());
+    };
     entry(ctx, r)?;
-    let files = paths
-        .iter()
-        .map(|path| guard.check(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let total: u64 = files.iter().map(|file| file.stamp.len).sum();
-    if total > MAX_TOTAL_BYTES {
-        return Err(format!(
-            "the files come to {}. The limit is 200 MB per call",
-            size_text(total)
-        ));
+    if snapshotter(ctx).in_other_origin_frame(r) {
+        return Err(
+            "this file input sits in an embedded frame of another site. Uploads into embedded frames need the user: ask them to choose the file in Rever"
+                .to_owned(),
+        );
+    }
+    let file = guard.check(path)?;
+    if file.stamp.len > MAX_BYTES {
+        return Err("the file is over the limit of 200 MB per call".to_owned());
     }
     let (number, site) = selected_site(ctx).await?;
-    let frame = frame_origin(ctx, r).await;
-    let other_frame = frame.as_deref().filter(|frame| *frame != site);
-    let detail = approval_detail(&files, guard.home.as_deref(), &site, other_frame);
+    let copy = copy_out(path, &file, &copies_root(&ctx.data_dir))?;
+    let detail = approval_detail(&file, guard.home.as_deref(), &site);
     let answer = ctx
         .browser
         .request_user_approval(number, ApprovalKind::UploadFile, detail, APPROVAL_TIMEOUT)
@@ -304,36 +551,39 @@ pub async fn upload_for_outside(
         Approval::TimedOut => return Err(format!("{NOT_ALLOWED}: no answer in 2 minutes")),
     }
     // The page or the file may have moved on while the user read the question.
-    if selected_site(ctx).await? != (number, site) || frame_origin(ctx, r).await != frame {
+    if selected_site(ctx).await? != (number, site.clone()) {
         return Err(format!(
             "{NOT_ALLOWED}: the page changed while the user answered. Ask again"
         ));
     }
-    if let Some(file) = files.iter().find(|file| !guard.unchanged(file)) {
+    if !guard.unchanged(&file) || !copy.unchanged() {
         return Err(format!(
-            "{NOT_ALLOWED}: {} changed after the user was asked. Ask again",
-            file.real.display()
+            "{NOT_ALLOWED}: {path} changed after the user was asked. Ask again"
         ));
     }
-    // shortcut: the engine opens the file by path a moment later; hand it an open
-    // descriptor instead if the engine ever takes one.
-    let real: Vec<&str> = files.iter().filter_map(|file| file.real.to_str()).collect();
-    upload_to_ref(ctx, r, &real).await
+    // The app gives the copy only to a picker of tab `number` and origin `site`, so a
+    // tab switch or another frame after this point gets nothing.
+    // shortcut: the copy sits in a folder of the same macOS user, so a process of that
+    // user can still change it until the page reads it (up to COPY_KEEP); hand the
+    // engine an open descriptor if it ever takes one.
+    let copied = copy.path.to_str().ok_or_else(|| refusal(path))?.to_owned();
+    let attached = upload_to_ref(ctx, r, &[&copied], Some((number, site))).await?;
+    copy.keep();
+    Ok(attached)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use rever_tools_api::caller::as_external;
     use rever_tools_api::handoff::ControlState;
-    use rever_tools_api::tool::{TabInfo, TabOwner, unsupported};
+    use rever_tools_api::tool::{TabInfo, TabOwner};
     use serde_json::json;
 
     use super::*;
     use crate::browser::BrowserFileUpload;
-    use crate::gestures::snapshotter;
     use crate::test_support::{FakeBrowser, call, context};
 
     /// A home folder in the temp dir, removed on drop. No test reads a real file of
@@ -379,7 +629,7 @@ mod tests {
         let home = Home::new();
         let normal = home.file("Downloads/report.pdf", "pdf");
         home.file(".ssh/id_ed25519", "key");
-        home.file("Library/Keychains/login.keychain-db", "kc");
+        home.file("Library/Cookies/c.txt", "c");
         home.file("data/settings.json", "{}");
         home.file("Downloads/.hidden.txt", "x");
         std::fs::create_dir_all(home.0.join("Downloads/folder")).unwrap();
@@ -389,15 +639,21 @@ mod tests {
             symlink(home.0.join(".ssh"), home.0.join("Downloads/keys")).unwrap();
             symlink(home.0.join("Library"), home.0.join("Downloads/lib")).unwrap();
             symlink(&normal, home.0.join("Downloads/alias.pdf")).unwrap();
+            std::fs::hard_link(
+                home.0.join("Library/Cookies/c.txt"),
+                home.0.join("Downloads/hard.txt"),
+            )
+            .unwrap();
         }
         let guard = home.guard();
         let refused = [
             // A dot folder and a dot file.
             home.path(".ssh/id_ed25519"),
             home.path("Downloads/.hidden.txt"),
-            // Symlinks into refused folders.
+            // Symlinks into refused folders, and a hard link to a refused file.
             home.path("Downloads/keys/id_ed25519"),
-            home.path("Downloads/lib/Keychains/login.keychain-db"),
+            home.path("Downloads/lib/Cookies/c.txt"),
+            home.path("Downloads/hard.txt"),
             // `..` out of an allowed folder.
             home.path("Downloads/../.ssh/id_ed25519"),
             // Relative paths.
@@ -406,7 +662,7 @@ mod tests {
             // A folder, not a file.
             home.path("Downloads/folder"),
             // Under ~/Library, and the app's own data folder.
-            home.path("Library/Keychains/login.keychain-db"),
+            home.path("Library/Cookies/c.txt"),
             home.path("data/settings.json"),
             // System folders and a missing file.
             "/etc/hosts".to_owned(),
@@ -415,16 +671,7 @@ mod tests {
             home.path("Downloads/missing.pdf"),
         ];
         for path in &refused {
-            let error = guard.check(path).expect_err(path);
-            assert!(
-                error.starts_with(&format!("cannot upload {path}: ")),
-                "{error}"
-            );
-            // The same words for every refusal, so nobody learns whether it exists.
-            assert!(
-                !error.contains("not found") && !error.contains("exist"),
-                "{error}"
-            );
+            assert_eq!(guard.check(path), Err(refusal(path)), "{path}");
         }
         assert_eq!(guard.check(&normal).unwrap().real, PathBuf::from(&normal));
         #[cfg(unix)]
@@ -435,49 +682,168 @@ mod tests {
     }
 
     #[test]
-    fn without_a_home_folder_nothing_passes() {
+    fn secret_names_are_refused_anywhere() {
         let home = Home::new();
-        let normal = home.file("Downloads/report.pdf", "pdf");
-        assert!(Guard::new(None, &home.0).check(&normal).is_err());
+        let guard = home.guard();
+        for name in [
+            "id_rsa",
+            "ID_ED25519",
+            "server.pem",
+            "tls.key",
+            "me.p12",
+            "me.pfx",
+            "vault.kdbx",
+            "login.keychain",
+            "login.keychain-db",
+            "work.ovpn",
+            "prod.env",
+            "credentials.json",
+            "auth.json",
+            "wallet.dat",
+            "Cookies",
+            "Login Data",
+            "logins.json",
+            "key4.db",
+        ] {
+            let path = home.file(&format!("Desktop/{name}"), "x");
+            assert_eq!(guard.check(&path), Err(refusal(&path)), "{name}");
+        }
+        let in_keychains = home.file("Desktop/Keychains/list.txt", "x");
+        assert!(guard.check(&in_keychains).is_err());
+        assert!(
+            guard
+                .check(&home.file("Desktop/id_rsa.pub.txt", "x"))
+                .is_ok()
+        );
     }
 
     #[test]
-    fn the_detail_names_site_file_size_and_folder_in_plain_text() {
+    fn a_home_of_too_few_parts_and_no_home_refuse_everything() {
+        let home = Home::new();
+        let normal = home.file("Downloads/report.pdf", "pdf");
+        assert!(Guard::new(None, &home.0).check(&normal).is_err());
+        assert!(Guard::new(Some(Path::new("/")), &home.0).home.is_none());
+        assert!(
+            Guard::new(Some(Path::new("/Users")), &home.0)
+                .home
+                .is_none()
+        );
+        assert!(
+            Guard::new(Some(Path::new("/Users/me")), &home.0)
+                .home
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_external_disk_keeps_the_same_rules() {
+        let home = Home::new();
+        let guard = home.guard();
+        for path in ["/Volumes/USB/photo.jpg", "/Volumes/USB/work/report.pdf"] {
+            assert!(guard.allows(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Volumes/USB",
+            "/Volumes/USB/.Trashes/a.pdf",
+            "/Volumes/Old Mac/Users/bob/Desktop/a.pdf",
+            "/Volumes/USB/Library/Cookies/c.txt",
+            "/Volumes/TM/Backups.backupdb/mac/latest/a.pdf",
+            "/Volumes/Old Mac/System/Library/a.plist",
+            "/Volumes/Old Mac/private/etc/hosts",
+            "/Users/bob/Desktop/a.pdf",
+            "/Users/Shared/a.pdf",
+            "/opt/a.pdf",
+        ] {
+            assert!(!guard.allows(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_key_file_is_refused_by_its_first_line() {
+        let home = Home::new();
+        let guard = home.guard();
+        let key = home.file(
+            "Desktop/notes.txt",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc",
+        );
+        let checked = guard.check(&key).unwrap();
+        let root = home.0.join("copies");
+        assert!(matches!(copy_out(&key, &checked, &root), Err(e) if e == refusal(&key)));
+        let plain = home.file("Desktop/plain.txt", "hello world, a longer text");
+        let checked = guard.check(&plain).unwrap();
+        let copy = copy_out(&plain, &checked, &root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&copy.path).unwrap(),
+            "hello world, a longer text"
+        );
+        assert_eq!(copy.path.file_name().unwrap(), "plain.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copy.dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let dir = copy.dir.clone();
+        drop(copy);
+        assert!(!dir.exists(), "a copy no upload used is removed");
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_after_the_check_is_not_copied() {
+        let home = Home::new();
+        let guard = home.guard();
+        let file = home.file("Desktop/report.pdf", "pdf");
+        let checked = guard.check(&file).unwrap();
+        home.file(".ssh/id_ed25519", "key");
+        std::fs::remove_file(&file).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.0.join(".ssh/id_ed25519"), &file).unwrap();
+        let root = home.0.join("copies");
+        assert!(copy_out(&file, &checked, &root).is_err());
+    }
+
+    #[test]
+    fn the_detail_is_two_whole_lines_of_file_and_site() {
         let home = Home::new();
         let guard = home.guard();
         let one = guard
             .check(&home.file("Downloads/report.pdf", &"x".repeat(2048)))
             .unwrap();
         assert_eq!(
-            approval_detail(
-                std::slice::from_ref(&one),
-                Some(&home.0),
-                "https://shop.test",
-                None
-            ),
-            "To https://shop.test: report.pdf (2.0 KB) in ~/Downloads"
+            approval_detail(&one, Some(&home.0), "https://shop.test"),
+            "report.pdf (2.0 KB) in ~/Downloads\nto https://shop.test"
         );
         let odd = guard
             .check(&home.file(
-                "Downloads/a\u{202E}fdp.exe\u{7}and a very very long name.pdf",
+                "Downloads/a very deep folder name that goes on/and on and on/a\u{202E}fdp.exe\u{7}and a\u{3164}\u{2800}very very long name.pdf",
                 "x",
             ))
             .unwrap();
-        let detail = approval_detail(
-            &[odd, one],
-            Some(&home.0),
-            "https://shop.test",
-            Some("https://pay.test"),
+        let site = "https://login.accounts.service.example-bank-of-somewhere.co.uk:8443";
+        let detail = approval_detail(&odd, Some(&home.0), site);
+        let lines: Vec<&str> = detail.lines().collect();
+        assert_eq!(lines.len(), 2, "{detail}");
+        for line in &lines {
+            assert!(chars(line) <= LINE_LIMIT, "{line}");
+            assert!(!line.chars().any(is_hidden), "{line}");
+        }
+        assert!(
+            lines[0].starts_with("a fdp.exe and a ve…long name.pdf (1 byte) in …"),
+            "{detail}"
         );
+        assert!(lines[0].ends_with("/and on and on"), "{detail}");
         assert_eq!(
-            detail,
-            "To https://pay.test in a frame of https://shop.test: a fdp.exe and a very very long… in ~/Downloads and 1 more (2.0 KB in all)"
+            lines[1],
+            "to https://….service.example-bank-of-somewhere.co.uk:8443"
         );
-        assert!(!detail.chars().any(|c| c.is_control() || c == '\u{202E}'));
     }
 
     #[test]
-    fn sizes_read_at_a_glance() {
+    fn names_keep_their_extension_and_sizes_read_at_a_glance() {
+        assert_eq!(short_name("short.pdf", 32), "short.pdf");
+        let long = short_name(&format!("{}.pdf", "a".repeat(60)), 32);
+        assert_eq!(chars(&long), 32);
+        assert!(long.ends_with("a.pdf") && long.contains('…'), "{long}");
         assert_eq!(size_text(12), "12 bytes");
         assert_eq!(size_text(1536), "1.5 KB");
         assert_eq!(size_text(200 * 1024 * 1024), "200.0 MB");
@@ -485,7 +851,10 @@ mod tests {
 
     /// A page with the button `r1` in tab t3 of https://a.test, and a home folder.
     async fn page() -> (Arc<FakeBrowser>, ToolContext, Home) {
-        let browser = FakeBrowser::new();
+        let browser = FakeBrowser {
+            accepts_files: true,
+            ..FakeBrowser::new()
+        };
         *browser.tabs.lock().unwrap() = vec![TabInfo {
             url: "https://a.test/form".into(),
             active: true,
@@ -511,27 +880,59 @@ mod tests {
             .collect()
     }
 
+    fn arms(browser: &FakeBrowser) -> Vec<String> {
+        browser
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("arm:"))
+            .collect()
+    }
+
     fn answer(browser: &FakeBrowser, approval: Approval) {
         browser.approvals.lock().unwrap().push_back(approval);
     }
 
-    /// The fake has no file chooser, so an upload that got past the user's Allow
-    /// ends at the engine's "unsupported".
-    fn uploaded() -> Result<usize, String> {
-        Err(unsupported("attaching files to a file input"))
+    fn copies(ctx: &ToolContext) -> usize {
+        std::fs::read_dir(copies_root(&ctx.data_dir)).map_or(0, |dir| dir.count())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_allowed_upload_asks_once_then_attaches() {
+    async fn an_allowed_upload_sends_a_copy_to_that_tab_and_site_only() {
         let (browser, ctx, home) = page().await;
         let file = home.file("Downloads/report.pdf", "pdf");
         answer(&browser, Approval::Allowed);
+        // The file inputs before and after the click: the picker took the file.
+        *browser.evaluations.lock().unwrap() =
+            [Ok(json!("[[]]")), Ok(json!("[[[\"report.pdf\",3,1]]]"))].into();
         let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
-        assert_eq!(result, uploaded());
+        assert_eq!(result, Ok(1));
         assert_eq!(
             approvals(&browser),
-            ["approve:t3:UploadFile:To https://a.test: report.pdf (3 bytes) in ~/Downloads"]
+            ["approve:t3:UploadFile:report.pdf (3 bytes) in ~/Downloads\nto https://a.test"]
         );
+        let arms = arms(&browser);
+        assert_eq!(arms.len(), 2, "{arms:?}");
+        let copy = copies_root(&ctx.data_dir);
+        assert!(
+            arms[0].starts_with(&format!("arm:t3:https://a.test:{}", copy.display())),
+            "{arms:?}"
+        );
+        assert!(arms[0].ends_with("/report.pdf"), "{arms:?}");
+        assert_eq!(arms[1], "arm:-:-:");
+        // The copy stays for the page to read.
+        assert_eq!(copies(&ctx), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pick_disarms_and_removes_the_copy() {
+        let (browser, ctx, home) = page().await;
+        let file = home.file("Downloads/report.pdf", "pdf");
+        answer(&browser, Approval::Allowed);
+        *browser.evaluations.lock().unwrap() = [Err("page is gone".to_owned())].into();
+        let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+        assert_eq!(result, Err("page is gone".to_owned()));
+        assert_eq!(arms(&browser).last().map(String::as_str), Some("arm:-:-:"));
+        assert_eq!(copies(&ctx), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -549,43 +950,37 @@ mod tests {
             let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
             assert_eq!(result, Err(error));
             assert_eq!(approvals(&browser).len(), 1);
+            assert!(arms(&browser).is_empty());
+            assert_eq!(copies(&ctx), 0);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_site_change_before_the_answer_refuses() {
-        let (browser, ctx, home) = page().await;
-        let file = home.file("Downloads/report.pdf", "pdf");
-        answer(&browser, Approval::Allowed);
-        *browser.on_approval.lock().unwrap() = Some(Box::new(|browser: &FakeBrowser| {
-            browser.tabs.lock().unwrap()[0].url = "https://evil.test/".into();
-        }));
-        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
-            .await
-            .unwrap_err();
-        assert!(error.contains("the page changed"), "{error}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_frame_of_another_site_is_named_and_must_stay() {
-        let (browser, ctx, home) = page().await;
-        let file = home.file("Downloads/report.pdf", "pdf");
-        answer(&browser, Approval::Allowed);
-        *browser.evaluations.lock().unwrap() = [
-            Ok(json!("https://pay.test")),
-            Ok(json!("https://other.test")),
-        ]
-        .into();
-        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
-            .await
-            .unwrap_err();
-        assert!(error.contains("the page changed"), "{error}");
-        assert_eq!(
-            approvals(&browser),
-            [
-                "approve:t3:UploadFile:To https://pay.test in a frame of https://a.test: report.pdf (3 bytes) in ~/Downloads"
-            ]
-        );
+    async fn a_site_or_tab_change_before_the_answer_refuses() {
+        let changes: [fn(&FakeBrowser); 2] = [
+            |browser| browser.tabs.lock().unwrap()[0].url = "https://evil.test/".into(),
+            |browser| {
+                let mut tabs = browser.tabs.lock().unwrap();
+                tabs[0].active = false;
+                tabs.push(TabInfo {
+                    url: "https://a.test/other".into(),
+                    active: true,
+                    number: 4,
+                    ..TabInfo::default()
+                });
+            },
+        ];
+        for change in changes {
+            let (browser, ctx, home) = page().await;
+            let file = home.file("Downloads/report.pdf", "pdf");
+            answer(&browser, Approval::Allowed);
+            *browser.on_approval.lock().unwrap() = Some(Box::new(change));
+            let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+                .await
+                .unwrap_err();
+            assert!(error.contains("the page changed"), "{error}");
+            assert!(arms(&browser).is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -604,35 +999,65 @@ mod tests {
             error.contains("changed after the user was asked"),
             "{error}"
         );
+        assert!(arms(&browser).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn too_many_or_too_big_files_never_reach_the_user() {
+    async fn the_copy_changed_after_the_question_is_refused() {
         let (browser, ctx, home) = page().await;
         let file = home.file("Downloads/report.pdf", "pdf");
-        let eleven = vec![file.as_str(); MAX_FILES + 1];
+        answer(&browser, Approval::Allowed);
+        let root = copies_root(&ctx.data_dir);
+        *browser.on_approval.lock().unwrap() = Some(Box::new(move |_: &FakeBrowser| {
+            let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap();
+            std::fs::write(dir.path().join("report.pdf"), "other bytes").unwrap();
+        }));
+        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("changed after the user was asked"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn several_big_or_secret_files_never_reach_the_user() {
+        let (browser, ctx, home) = page().await;
+        let file = home.file("Downloads/report.pdf", "pdf");
+        let other = home.file("Downloads/other.pdf", "pdf");
         assert_eq!(
-            upload_for_outside(&ctx, "r1", &eleven, &home.guard()).await,
-            Err("pass 1 to 10 files per call".to_owned())
+            upload_for_outside(&ctx, "r1", &[&file, &other], &home.guard()).await,
+            Err("pass one file per call. Ask again for the next one".to_owned())
+        );
+        assert!(
+            upload_for_outside(&ctx, "r1", &[], &home.guard())
+                .await
+                .is_err()
         );
         let big = home.file("Downloads/big.bin", "");
         std::fs::File::options()
             .write(true)
             .open(&big)
             .unwrap()
-            .set_len(MAX_TOTAL_BYTES + 1)
+            .set_len(MAX_BYTES + 1)
             .unwrap();
-        let error = upload_for_outside(&ctx, "r1", &[&big], &home.guard())
-            .await
-            .unwrap_err();
-        assert!(error.contains("limit is 200 MB"), "{error}");
-        let hidden = home.file(".ssh/id_ed25519", "key");
-        assert!(
-            upload_for_outside(&ctx, "r1", &[&hidden], &home.guard())
-                .await
-                .is_err()
+        assert_eq!(
+            upload_for_outside(&ctx, "r1", &[&big], &home.guard()).await,
+            Err("the file is over the limit of 200 MB per call".to_owned())
         );
+        for secret in [
+            home.file(".ssh/id_ed25519", "key"),
+            home.file("Desktop/id_rsa", "key"),
+            home.file("Desktop/a.txt", "-----BEGIN RSA PRIVATE KEY-----"),
+        ] {
+            assert_eq!(
+                upload_for_outside(&ctx, "r1", &[&secret], &home.guard()).await,
+                Err(refusal(&secret))
+            );
+        }
         assert!(approvals(&browser).is_empty());
+        assert_eq!(copies(&ctx), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -652,16 +1077,18 @@ mod tests {
         let (browser, ctx, home) = page().await;
         let file = home.file("Downloads/report.pdf", "pdf");
         let args = json!({ "ref": "r1", "paths": [file] });
-        // In the app: today's path, no question.
-        assert_eq!(
-            call(&BrowserFileUpload, &ctx, args.clone()).await,
-            Err(unsupported("attaching files to a file input"))
+        // In the app: today's path, no question, no binding.
+        let _ = call(&BrowserFileUpload, &ctx, args.clone()).await;
+        assert!(approvals(&browser).is_empty());
+        assert!(
+            arms(&browser)[0].starts_with("arm:-:-:"),
+            "{:?}",
+            arms(&browser)
         );
-        assert!(approvals(&browser).is_empty());
-        // From outside, the process guard refuses a temp file and nobody is asked;
-        // an allowed path then asks (see the tests above).
-        let outside = as_external(call(&BrowserFileUpload, &ctx, args)).await;
-        assert!(outside.unwrap_err().starts_with("cannot upload "));
-        assert!(approvals(&browser).is_empty());
+        // From outside the process guard judges the path; whether it lets the temp
+        // folder through depends on where TMPDIR is, and nothing is armed unasked.
+        browser.calls.lock().unwrap().clear();
+        let _ = as_external(call(&BrowserFileUpload, &ctx, args)).await;
+        assert_eq!(arms(&browser).is_empty(), approvals(&browser).is_empty());
     }
 }

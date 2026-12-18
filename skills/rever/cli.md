@@ -112,14 +112,17 @@ it; wait for it the same way.
 ## Uploading a file
 
 `browser_file_upload --ref r7 --paths /Users/me/Downloads/report.pdf` fills a
-file input (the ref may be its button). Pass absolute paths only. From outside
-Rever the user is asked each time on the pill of that tab, with the file name,
-folder, size and site. Tell the user to look at Rever. If they do not press
-Allow within 2 minutes, the call fails with "the user did not allow this
-upload". Do not retry it unasked. Up to 10 files and 200 MB per call, from the
-home folder or an external disk. Hidden files and folders, `~/Library`, system
-folders, other users' folders and Rever's own data are refused before the user
-is asked.
+file input (the ref may be its button). Pass one absolute path per call. From
+outside Rever the user is asked each time on the pill of that tab. The pill
+shows the file name, size and folder, and the site that gets it. Tell the user
+to look at Rever. If they do not press Allow within 2 minutes, the call fails
+with "the user did not allow this upload". Do not ask again unasked: after a
+Deny the tab refuses uploads for 30 seconds. The file must be in the home
+folder or on an external disk and at most 200 MB. Hidden files, `~/Library`,
+system folders, other users' folders, Rever's data and key, password or
+cookie files are refused before the user is asked. So is a file input inside
+an embedded frame of another site. Rever sends a copy of the file, so submit
+the form within 30 minutes.
 
 ## Reverse an API only when asked
 

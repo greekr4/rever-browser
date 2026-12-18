@@ -3,7 +3,7 @@
 //! The app's own agent workers hold a per-run key and may call every tool.
 //! Anyone else reached the socket with the token from `control-endpoint.json`
 //! and gets the read and drive tools below. Every registered tool must sit in
-//! exactly one of the four lists; a tool in none counts as a write.
+//! exactly one of the lists; a tool in none counts as a write.
 
 /// The stable code of a refused call.
 pub const APPROVAL_REQUIRED: &str = "approval_required";

@@ -519,8 +519,14 @@ pub trait Browser: Send + Sync {
     }
 
     /// Hand these files to the next file picker the page opens; an empty list
-    /// takes back files that no picker asked for.
-    fn arm_file_paths(&self, _paths: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
+    /// takes back files that no picker asked for. With a `target` (tab number and
+    /// origin) only a picker of that tab whose document has that origin gets them.
+    /// The app drops files no picker took within a few seconds.
+    fn arm_file_paths(
+        &self,
+        _paths: Vec<String>,
+        _target: Option<(u32, String)>,
+    ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err(unsupported("attaching files to a file input")) })
     }
 
