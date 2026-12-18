@@ -8,7 +8,7 @@ use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use rever_tools_api::handoff::{Approval, ApprovalKind, UserOutcome};
 use rever_tools_api::tool::{
-    BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, TabInfo,
+    BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
 };
 use serde_json::Value;
 use servo::{
@@ -23,12 +23,20 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 /// What [`Command::NavigateTab`] answers when its tab is closed.
 pub const TAB_GONE: &str = "the tab is closed";
 
+/// The tab a page command acts on: by index (`for_tab`), or by the tab's stable
+/// number (`for_tab_number`), which never falls onto another tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Index(usize),
+    Number(u32),
+}
+
 /// One request from a tool, answered on the main thread.
 pub enum Command {
-    // The leading `Option<usize>` is a target tab index (None = the active tab);
-    // `for_tab` sets it so a tool can act on a background tab.
-    Page(Option<usize>, Answer<PageInfo>),
-    Navigate(Option<usize>, String, Answer<()>),
+    // The leading `Option<Target>` is the tab (None = the active tab); `for_tab`
+    // and `for_tab_number` set it so a tool can act on a background tab.
+    Page(Option<Target>, Answer<PageInfo>),
+    Navigate(Option<Target>, String, Answer<()>),
     /// Load a URL in the tab with this id, and only there: a tab that closed
     /// answers [`TAB_GONE`].
     NavigateTab(crate::engine::TabId, String, Answer<()>),
@@ -38,8 +46,8 @@ pub enum Command {
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),
-    Evaluate(Option<usize>, String, Answer<Value>),
-    Screenshot(Option<usize>, Answer<Vec<u8>>),
+    Evaluate(Option<Target>, String, Answer<Value>),
+    Screenshot(Option<Target>, Answer<Vec<u8>>),
     Input(Input, Answer<()>),
     Viewport(Answer<(u32, u32)>),
     AddInitScript(String, Answer<String>),
@@ -68,6 +76,8 @@ pub enum Command {
         std::time::Duration,
         Answer<Approval>,
     ),
+    /// The popups of outside agents' actions not reported yet; each is handed out once.
+    TakePopups(Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
     DialogHistory(usize, Answer<(bool, Vec<DialogRecord>)>),
     ClearDialogs(Answer<()>),
@@ -83,14 +93,14 @@ pub enum Command {
     ArmFiles(Vec<String>, Answer<()>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
-        Option<usize>,
+        Option<Target>,
         Option<BrowsingContextId>,
         String,
         Answer<JSValue>,
     ),
     /// The frame an `<iframe>` element holds: the element as `EvaluateIn` answered it.
     FrameOf(
-        Option<usize>,
+        Option<Target>,
         Option<BrowsingContextId>,
         String,
         Answer<BrowsingContextId>,
@@ -116,15 +126,16 @@ pub enum Reach {
 }
 
 impl Command {
-    /// The tab this command acts on.
-    pub fn reach(&self) -> Reach {
+    /// The tab this command acts on. `index_of` says where a target is in the tab
+    /// list now.
+    pub fn reach(&self, index_of: impl Fn(Target) -> usize) -> Reach {
         match self {
             Command::Page(target, _)
             | Command::Navigate(target, ..)
             | Command::Evaluate(target, ..)
             | Command::Screenshot(target, _)
             | Command::EvaluateIn(target, ..)
-            | Command::FrameOf(target, ..) => Reach::Index(*target),
+            | Command::FrameOf(target, ..) => Reach::Index(target.map(index_of)),
             Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
                 Reach::Active
             }
@@ -150,6 +161,7 @@ impl Command {
             | Command::Input(_, answer)
             | Command::SelectTab(_, answer)
             | Command::CloseTab(_, answer) => drop(answer.send(Err(error))),
+            Command::TakePopups(answer) => drop(answer.send(Err(error))),
             _ => {}
         }
     }
@@ -158,8 +170,9 @@ impl Command {
 pub struct AppBrowser {
     commands: UnboundedSender<Command>,
     wake: UnboundedSender<()>,
-    /// The tab a `for_tab` handle acts on; None drives the active tab.
-    target: Option<usize>,
+    /// The tab a `for_tab` or `for_tab_number` handle acts on; None drives the
+    /// active tab.
+    target: Option<Target>,
 }
 
 impl AppBrowser {
@@ -222,7 +235,15 @@ impl Browser for AppBrowser {
         Some(std::sync::Arc::new(AppBrowser {
             commands: self.commands.clone(),
             wake: self.wake.clone(),
-            target: Some(index),
+            target: Some(Target::Index(index)),
+        }))
+    }
+
+    fn for_tab_number(&self, number: u32) -> Option<std::sync::Arc<dyn Browser>> {
+        Some(std::sync::Arc::new(AppBrowser {
+            commands: self.commands.clone(),
+            wake: self.wake.clone(),
+            target: Some(Target::Number(number)),
         }))
     }
 
@@ -324,6 +345,10 @@ impl Browser for AppBrowser {
         timeout: std::time::Duration,
     ) -> BoxFuture<'_, Result<Approval, String>> {
         self.ask(|answer| Command::AskApproval(number, kind, detail, timeout, answer))
+    }
+
+    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        self.ask(Command::TakePopups)
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {

@@ -14,7 +14,7 @@ use rever_tool_profile::external_access::{
 };
 use rever_tools_api::caller::as_external;
 use rever_tools_api::handoff::held_refusal;
-use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry};
+use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
 use serde_json::Value;
@@ -185,23 +185,30 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     res
 }
 
-/// Tell an outside agent about the windows its call opened. Each became a tab of the
-/// agent's, so the note gives the id to read it by or to close it with.
-async fn with_popup_notes(mut res: ToolResult, since: i64, browser: &dyn Browser) -> ToolResult {
-    let Ok(tabs) = browser.tabs().await else {
+/// Tell an outside agent about windows its actions opened. Each became a tab of the
+/// agent's, so the note gives the id to read it by or to close it with. The app hands
+/// each one out once, so a popup that opened after an earlier call ended is told now.
+// shortcut: calls carry no caller id, so the next outside call gets the note even when
+// another outside agent's action opened the window; add one if two agents share an app.
+async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolResult {
+    let Ok(popups) = browser.take_popups().await else {
         return res;
     };
-    let since = u64::try_from(since).unwrap_or(0);
-    let lines: Vec<String> = tabs
+    let lines: Vec<String> = popups
         .iter()
-        .filter(|tab| tab.popup_at != 0 && tab.popup_at >= since)
-        .map(|tab| {
-            let url = if tab.url.is_empty() {
-                "a page that is still loading"
+        .map(|popup| {
+            if popup.closed {
+                return "[popup] a page opened a window, and it was closed at once: agents \
+                    already have the most tabs allowed open. Close a tab with browser_tabs close and repeat \
+                    the action to see it."
+                    .to_owned();
+            }
+            let url = if popup.url.is_empty() {
+                "a page that is still loading".to_owned()
             } else {
-                &tab.url
+                one_line(&popup.url)
             };
-            format!("[popup] tab t{} opened {url}", tab.number)
+            format!("[popup] tab t{} opened {url}", popup.number)
         })
         .collect();
     if !lines.is_empty() {
@@ -360,7 +367,7 @@ impl Shared {
                 let res = if access == Access::ReadOnly {
                     let browser = self.context.browser.as_ref();
                     let res = with_dialog_notes(res, since, browser).await;
-                    with_popup_notes(res, since, browser).await
+                    with_popup_notes(res, browser).await
                 } else {
                     res
                 };
