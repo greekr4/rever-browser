@@ -39,6 +39,22 @@ pub(crate) fn held_now(held: &HeldTabs, tab: Option<u64>) -> bool {
     !held.is_empty() && tab.is_none_or(|tab| held.contains(&tab))
 }
 
+/// The engine ids of the tabs the user holds, and whether the user holds any tab.
+/// A held tab asleep has no engine id, yet it still counts as held.
+fn held_tabs_of(tabs: &[Tab], engine_id: impl Fn(TabId) -> Option<u64>) -> (HashSet<u64>, bool) {
+    let holds = |tab: &&Tab| {
+        tab.control
+            .state
+            .as_ref()
+            .is_some_and(ControlState::user_has_it)
+    };
+    let held = tabs
+        .iter()
+        .filter(holds)
+        .filter_map(|tab| engine_id(tab.id));
+    (held.collect(), tabs.iter().any(|tab| holds(&tab)))
+}
+
 /// The console switch for `any` held tab: a console line names no tab, so while any
 /// tab is held every line is the user's. It goes off only once a pump has ended,
 /// `None` meaning it stays as it is.
@@ -497,18 +513,7 @@ impl Browser {
     }
 
     fn sync_held(&self, pump_ended: bool) {
-        let held = self
-            .tabs
-            .iter()
-            .filter(|tab| {
-                tab.control
-                    .state
-                    .as_ref()
-                    .is_some_and(ControlState::user_has_it)
-            })
-            .filter_map(|tab| self.engine.webview_u64(tab.id))
-            .collect::<HashSet<u64>>();
-        let any = !held.is_empty();
+        let (held, any) = held_tabs_of(&self.tabs, |id| self.engine.webview_u64(id));
         *self
             .held_tabs
             .lock()
@@ -1008,6 +1013,18 @@ mod tests {
         assert_eq!(console_switch(true, false), Some(true));
         assert_eq!(console_switch(false, true), Some(false));
         assert_eq!(console_switch(true, true), Some(true));
+    }
+
+    #[test]
+    fn a_held_tab_asleep_still_counts_as_held() {
+        use crate::app::space::SpaceId;
+        let mut asleep = Tab::new(TabId(1), SpaceId(0), "https://a.test/".into(), "".into());
+        asleep.control.state = Some(ControlState::Stopped);
+        let free = Tab::new(TabId(2), SpaceId(0), "https://b.test/".into(), "".into());
+        // Asleep: no engine id.
+        let (held, any) = held_tabs_of(&[asleep, free], |id| (id != TabId(1)).then_some(9));
+        assert!(held.is_empty());
+        assert!(any);
     }
 
     #[test]

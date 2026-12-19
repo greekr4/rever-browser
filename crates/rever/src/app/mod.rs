@@ -3524,6 +3524,8 @@ impl Browser {
             && self.engine.open_as(tab.id, url, size).is_ok()
         {
             tab.asleep = false;
+            // A held tab's new page is marked from its first request.
+            self.sync_held_tabs();
         }
     }
 
