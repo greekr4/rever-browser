@@ -6368,6 +6368,8 @@ mod tests {
         let downloads = DownloadState::default();
         record(&store, &held, &downloads, tap_request("held", Some(7)));
         record(&store, &held, &downloads, tap_request("other", Some(8)));
+        // Sent by no tab while one is held: it may be the user's, so it is marked.
+        record(&store, &held, &downloads, tap_request("beacon", None));
         let opened = NetworkTapEvent::WebSocketOpened {
             id: "ws".to_owned(),
             url: "ws://127.0.0.1:8099/ws".parse().unwrap(),
@@ -6378,7 +6380,21 @@ mod tests {
         let marked = |id: &str| store.get(id).unwrap().user_held;
         assert!(marked("held"));
         assert!(marked("ws"));
+        assert!(marked("beacon"));
         assert!(!marked("other"));
+    }
+
+    #[test]
+    fn a_request_of_no_tab_is_left_unmarked_while_no_tab_is_held() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        record(
+            &store,
+            &held,
+            &DownloadState::default(),
+            tap_request("beacon", None),
+        );
+        assert!(!store.lock().unwrap().get("beacon").unwrap().user_held);
     }
 
     #[test]

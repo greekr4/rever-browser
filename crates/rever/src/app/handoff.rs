@@ -40,10 +40,10 @@ pub(crate) fn mark_held(store: &mut TrafficStore, held: &HeldTabs, id: &str, tab
     if held.is_empty() {
         return;
     }
-    let Some(tab) = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id)) else {
-        return;
-    };
-    if !held.contains(&tab) {
+    // A request no tab sent (a beacon, a service worker) may be the held tab's:
+    // while any tab is held it is marked too.
+    let tab = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id));
+    if tab.is_some_and(|tab| !held.contains(&tab)) {
         return;
     }
     let inline = (1..=super::MAX_INLINE_SCRIPTS).map(|n| format!("{id}.inline-{n}"));
