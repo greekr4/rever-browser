@@ -1387,9 +1387,91 @@ mod tests {
         "reads another browser's cookie files and the Keychain of the machine the test runs on",
     )];
 
+    /// What the no-argument pass gives a tool that reads the planted records only
+    /// once it has one argument, so it walks them instead of stopping at its check.
+    const SWEEP_ARGS: &[(&str, &str)] = &[("grep_scripts", r#"{"pattern":"MARKER"}"#)];
+
+    /// Tools the no-argument pass cannot run, by why. One that errors there and is on
+    /// no list fails the sweep, and so does a listed one that no longer errors: then
+    /// it walks the planted records and the list must lose it.
+    const SWEEP_NEEDS_ARGUMENTS: &[&str] = &[
+        "browser_click",
+        "browser_click_modified",
+        "browser_click_selector",
+        "browser_drag",
+        "browser_draw",
+        "browser_file_upload",
+        "browser_hand_off",
+        "browser_handle_dialog",
+        "browser_hover",
+        "browser_hover_selector",
+        "browser_insert_text",
+        "browser_navigate",
+        "browser_paste",
+        "browser_press_key",
+        "browser_scroll_element",
+        "browser_select_option",
+        "browser_type",
+        "browser_type_selector",
+        "browser_wait_for",
+        "browser_wait_for_user",
+        "clear_site_data",
+        "cli_describe",
+        "cli_export",
+        "console_get_props",
+        "crypto_chain",
+        "decode_token",
+        "decode_value",
+        "deob_auto",
+        "deob_detect",
+        "detect_antibot_vm",
+        "detect_bundler",
+        "dom_extract",
+        "export_client",
+        "export_python_client",
+        "extract_context",
+        "finding_export",
+        "get_macro",
+        "get_original_source",
+        "get_request",
+        "get_request_initiator",
+        "get_ws_frames",
+        "grep_script",
+        "grep_wasm",
+        "hash_iter",
+        "hmac_compute",
+        "inspect_listeners",
+        "list_sources",
+        "protobuf_decode",
+        "request_diff",
+        "resolve_source",
+        "vision_judge",
+        "wasm_decompile",
+        "wasm_info",
+        "wasm_xref",
+    ];
+
+    /// Tools that read the live page, which this test has none of.
+    const SWEEP_NEEDS_A_PAGE: &[&str] = &[
+        "browser_history",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_snapshot",
+        "crypto_trace_list",
+        "set_viewport",
+        "sw_caches",
+        "sw_list",
+        "ws_capture_list",
+    ];
+
+    /// Tools that walked the store and found nothing but held records.
+    const SWEEP_FINDS_ONLY_HELD: &[&str] = &["security_inspect"];
+
     /// Every tool an outside caller may run, called from outside: once on each held
     /// capture it can name, and once with no arguments (a short timeoutMs where it
-    /// takes one, and the first value of a required choice). A request, a script, a WebSocket frame, a console line, an
+    /// takes one, the first value of a required choice, and [`SWEEP_ARGS`]). The
+    /// first pass mostly tests the server gate: it refuses a held id to every tool
+    /// but the eight in `HIDING_TOOLS` before the tool runs. A request, a script, a WebSocket frame, a console line, an
     /// exception, a dialog, a download and a tab row were planted while the user held
     /// a tab, each with a marker: no reply may carry one. A new tool that reads any
     /// of them fails here until it hides what was held.
@@ -1577,7 +1659,26 @@ mod tests {
                     args.insert(name.into(), first.clone());
                 }
             }
-            check(&def.name, &call(&def.name, Value::Object(args)));
+            if let Some((_, given)) = SWEEP_ARGS.iter().find(|(name, _)| *name == def.name) {
+                let given: Value = serde_json::from_str(given).unwrap();
+                args.extend(given.as_object().unwrap().clone());
+            }
+            let reply = call(&def.name, Value::Object(args));
+            check(&def.name, &reply);
+            let refused =
+                serde_json::from_str::<Value>(&reply).unwrap()["result"]["isError"] == json!(true);
+            let listed = [
+                SWEEP_NEEDS_ARGUMENTS,
+                SWEEP_NEEDS_A_PAGE,
+                SWEEP_FINDS_ONLY_HELD,
+            ]
+            .iter()
+            .any(|list| list.contains(&def.name.as_str()));
+            assert_eq!(
+                refused, listed,
+                "{} refused: {refused}, listed: {listed}: {reply}",
+                def.name
+            );
             swept.push(def.name.clone());
         }
         server.close();
@@ -1616,6 +1717,17 @@ mod tests {
             assert!(
                 swept.iter().any(|name| name == tool),
                 "{tool} not swept: {swept:?}"
+            );
+        }
+        let listed = [
+            SWEEP_NEEDS_ARGUMENTS,
+            SWEEP_NEEDS_A_PAGE,
+            SWEEP_FINDS_ONLY_HELD,
+        ];
+        for tool in listed.iter().copied().flatten() {
+            assert!(
+                swept.iter().any(|name| name == tool),
+                "{tool} is listed but not swept"
             );
         }
         for (tool, _) in SWEEP_SKIPS {
