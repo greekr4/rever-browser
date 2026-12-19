@@ -70,10 +70,15 @@ fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let outside = is_external();
     let (logs, hid): (Vec<ConsoleEntry>, bool) = {
         let store = store(ctx);
+        // Over the whole buffer, not `since`: a note that came and went with `since`
+        // would date the last hidden line.
+        let hid = outside
+            && store
+                .console_since(None)
+                .iter()
+                .any(|entry| entry.user_held);
         let mut logs = store.console_since(since);
-        let all = logs.len();
         logs.retain(|entry| !(outside && entry.user_held));
-        let hid = logs.len() < all;
         let logs = logs
             .get(logs.len().saturating_sub(limit)..)
             .unwrap_or_default()
@@ -363,6 +368,12 @@ mod tests {
             );
             assert_eq!(outside.len(), 2, "{outside:?}");
             assert_eq!(texts(tool.call(&ctx, json!({})).await).len(), 1);
+        }
+        // `since` past the hidden line keeps the note, so it dates nothing.
+        for since in [0, 150, 250] {
+            let call = ConsoleLogs.call(&ctx, json!({ "since": since }));
+            let outside = texts(rever_tools_api::caller::as_external(call).await);
+            assert_eq!(outside.len(), 2, "since {since}: {outside:?}");
         }
     }
 
