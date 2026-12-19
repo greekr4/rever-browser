@@ -45,7 +45,10 @@ pub(crate) fn held_now(held: &HeldTabs, tab: Option<u64>) -> bool {
 /// no reader sees the row unmarked.
 pub(crate) fn mark_held(store: &mut TrafficStore, held: &HeldTabs, id: &str, tab: Option<u64>) {
     let tab = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id));
-    if !held_now(held, tab) {
+    // A request sent while held and answered after Continue: its inline scripts
+    // are the user's too.
+    let request_held = store.get(id).is_some_and(|entry| entry.user_held);
+    if !request_held && !held_now(held, tab) {
         return;
     }
     let inline = (1..=super::MAX_INLINE_SCRIPTS).map(|n| format!("{id}.inline-{n}"));

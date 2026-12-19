@@ -183,7 +183,8 @@ impl DownloadState {
         record
     }
 
-    fn list(&self, limit: usize) -> Vec<DownloadRecord> {
+    /// The newest `limit` downloads the caller may see, oldest first.
+    pub fn list(&self, limit: usize) -> Vec<DownloadRecord> {
         let outside = is_external();
         let records: Vec<_> = locked(&self.records)
             .iter()

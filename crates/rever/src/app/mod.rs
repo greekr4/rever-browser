@@ -433,11 +433,14 @@ fn record(
             let response_headers = headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
             let mime = traffic::mime_of(&response_headers);
             // What this id was classified as decides two things below.
-            let (entry_type, tab) = store
+            let (entry_type, tab, request_held) = store
                 .lock()
                 .unwrap()
                 .get(&id)
-                .map(|request| (Some(request.resource_type.clone()), request.tab_id))
+                .map(|request| {
+                    let kind = Some(request.resource_type.clone());
+                    (kind, request.tab_id, request.user_held)
+                })
                 .unwrap_or_default();
             let is_navigation = entry_type.as_deref() == Some("Document");
             // A WS handshake answers with the http form of the socket URL.
@@ -464,7 +467,8 @@ fn record(
                         &disposition.unwrap_or_default(),
                         &url,
                     );
-                    let user_held = handoff::held_now(held, tab);
+                    // Sent while held and answered after Continue: still the user's.
+                    let user_held = request_held || handoff::held_now(held, tab);
                     downloads.record(&url, &name, &mime, &body, now_ms(), user_held);
                 }
             }
@@ -6441,6 +6445,62 @@ mod tests {
         let store = store.lock().unwrap();
         assert!(store.get("servo-1").unwrap().user_held);
         assert!(!store.get("servo-2").unwrap().user_held);
+    }
+
+    /// A top-level page load of tab 7 and its answer, an attachment or a page with
+    /// an inline script.
+    fn page_load(id: &str, attachment: bool) -> (NetworkTapEvent, NetworkTapEvent) {
+        let url = "http://127.0.0.1:8099/statement?code=1";
+        let request = NetworkTapEvent::Request {
+            id: id.to_owned(),
+            url: url.parse().unwrap(),
+            method: http::Method::GET,
+            headers: http::HeaderMap::new(),
+            body: Vec::new(),
+            body_truncated: false,
+            destination: "Document".to_owned(),
+            webview_id: Some(7),
+        };
+        let mut headers = http::HeaderMap::new();
+        let (kind, body) = if attachment {
+            headers.insert(
+                "Content-Disposition",
+                http::HeaderValue::from_static("attachment; filename=\"s.pdf\""),
+            );
+            ("application/pdf", b"%PDF".to_vec())
+        } else {
+            ("text/html", b"<script>var otp = 1;</script>".to_vec())
+        };
+        headers.insert("Content-Type", http::HeaderValue::from_static(kind));
+        let response = NetworkTapEvent::Response {
+            id: id.to_owned(),
+            url: url.parse().unwrap(),
+            status: 200,
+            headers,
+            body,
+        };
+        (request, response)
+    }
+
+    #[test]
+    fn a_download_or_inline_script_answered_after_continue_keeps_the_mark() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        let downloads = DownloadState::default();
+        // Nothing is written to the Downloads folder.
+        downloads.set_ask_where_to_save(true);
+        let (file, file_answer) = page_load("file", true);
+        let (page, page_answer) = page_load("page", false);
+        held.lock().unwrap().insert(7);
+        record(&store, &held, &downloads, file);
+        record(&store, &held, &downloads, page);
+        // The user presses Continue before the answers land.
+        held.lock().unwrap().clear();
+        record(&store, &held, &downloads, file_answer);
+        record(&store, &held, &downloads, page_answer);
+        assert!(downloads.list(10)[0].user_held);
+        let store = store.lock().unwrap();
+        assert!(store.get("page.inline-1").unwrap().user_held);
     }
 
     #[test]
