@@ -3861,8 +3861,9 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        // A tab that woke has a new engine id.
-        self.sync_held_tabs();
+        // A tab that woke has a new engine id. Last, so the console lines of this
+        // pump were stored while the switch was still on.
+        self.sync_held_tabs_after_pump();
         for (tab, control) in self.engine.take_controls() {
             self.answer_control(tab, control, window, cx);
         }

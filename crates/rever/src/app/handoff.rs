@@ -39,6 +39,13 @@ pub(crate) fn held_now(held: &HeldTabs, tab: Option<u64>) -> bool {
     !held.is_empty() && tab.is_none_or(|tab| held.contains(&tab))
 }
 
+/// The console switch for `any` held tab: a console line names no tab, so while any
+/// tab is held every line is the user's. It goes off only once a pump has ended,
+/// `None` meaning it stays as it is.
+fn console_switch(any: bool, pump_ended: bool) -> Option<bool> {
+    (any || pump_ended).then_some(any)
+}
+
 /// Mark the stored request `id` when its tab is held now: something the user sent
 /// or got there (a sign in, a code) stays private to them. A page's inline scripts
 /// are marked with it. Call it under the store lock the event was stored with, so
@@ -476,8 +483,20 @@ impl Browser {
         cx.notify();
     }
 
-    /// Tell the network tap which tabs the user holds now.
+    /// Tell the network tap which tabs the user holds now. The console switch only
+    /// goes on here: lines printed before a Continue may still wait in the engine's
+    /// queue, so it goes off in [`Self::sync_held_tabs_after_pump`].
     pub(crate) fn sync_held_tabs(&self) {
+        self.sync_held(false);
+    }
+
+    /// As [`Self::sync_held_tabs`], at the end of a pump once its console lines are
+    /// stored: the console switch may go off here.
+    pub(crate) fn sync_held_tabs_after_pump(&self) {
+        self.sync_held(true);
+    }
+
+    fn sync_held(&self, pump_ended: bool) {
         let held = self
             .tabs
             .iter()
@@ -489,17 +508,18 @@ impl Browser {
             })
             .filter_map(|tab| self.engine.webview_u64(tab.id))
             .collect::<HashSet<u64>>();
-        // A console line names no tab: while any tab is held, every line is the user's.
         let any = !held.is_empty();
         *self
             .held_tabs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
-        self.stores
-            .traffic
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_console_held(any);
+        if let Some(on) = console_switch(any, pump_ended) {
+            self.stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_console_held(on);
+        }
     }
 
     /// Whether the user holds the tab with this id.
@@ -979,6 +999,15 @@ mod tests {
             assert!(marked("before"), "answered while held");
             assert!(!marked("other"));
         }
+    }
+
+    #[test]
+    fn the_console_switch_goes_off_only_at_the_end_of_a_pump() {
+        // Continue: lines still queued in the engine are marked in the next pump.
+        assert_eq!(console_switch(false, false), None);
+        assert_eq!(console_switch(true, false), Some(true));
+        assert_eq!(console_switch(false, true), Some(false));
+        assert_eq!(console_switch(true, true), Some(true));
     }
 
     #[test]
