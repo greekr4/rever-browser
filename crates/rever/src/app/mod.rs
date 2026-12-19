@@ -645,8 +645,17 @@ fn place_popups(
 /// Whether a tab left alone for `idle` goes to sleep.
 /// Whether a tab left alone for `idle` goes to sleep. The shown tab never does, and
 /// none does while the agent or a scan works: they drive tabs behind the shown one.
-fn sleeps(shown: bool, asleep: bool, idle: Duration, working: bool, after: Duration) -> bool {
-    !shown && !asleep && !working && idle >= after
+/// Nor does a tab the user holds: its page would send its unload beacons after it
+/// leaves the hold set, unmarked.
+fn sleeps(
+    shown: bool,
+    asleep: bool,
+    idle: Duration,
+    working: bool,
+    after: Duration,
+    held: bool,
+) -> bool {
+    !shown && !asleep && !working && !held && idle >= after
 }
 
 /// How long after a tool drove a tab it still counts as the agent's.
@@ -3535,12 +3544,18 @@ impl Browser {
         let after = tab_sleep_after();
         let active = self.active;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let held = tab
+                .control
+                .state
+                .as_ref()
+                .is_some_and(rever_tools_api::handoff::ControlState::user_has_it);
             if !sleeps(
                 index == active,
                 tab.dormant(),
                 tab.used.elapsed(),
                 working,
                 after,
+                held,
             ) {
                 continue;
             }
@@ -6075,7 +6090,8 @@ mod tests {
             tab.dormant(),
             LONG,
             false,
-            Duration::from_secs(1)
+            Duration::from_secs(1),
+            false
         ));
         assert!(!web_tab(1, "https://a.test/").dormant());
     }
@@ -6193,23 +6209,23 @@ mod tests {
 
     #[test]
     fn background_tab_sleeps_after_long_idle() {
-        assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER));
+        assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn viewed_tab_does_not_sleep_even_after_long_idle() {
-        assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn recently_used_tab_does_not_sleep() {
         let idle = TAB_SLEEP_AFTER - Duration::from_secs(1);
-        assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn no_tab_sleeps_while_agent_or_scan_is_working() {
-        assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
@@ -6319,8 +6335,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_the_user_holds_does_not_sleep() {
+        assert!(!sleeps(false, false, LONG, false, TAB_SLEEP_AFTER, true));
+    }
+
+    #[test]
     fn does_not_put_already_asleep_tab_to_sleep_again() {
-        assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
