@@ -1230,20 +1230,117 @@ mod tests {
         assert_eq!(favicon_ring(None, true), None);
     }
 
-    /// Every registered tool that takes a request id, called from outside on a
-    /// request captured while the user held its tab: none may show its contents.
-    /// A new tool that reads stored requests fails here until it hides them.
+    /// What a held tab left outside the store: a dialog the app answered and a
+    /// download (as the page events and as the app's own history), and the tab's
+    /// own row. The held tab t1 is not the selected one, so page reads run.
+    struct HeldTabPage;
+
+    impl rever_tools_api::tool::Browser for HeldTabPage {
+        fn tabs(
+            &self,
+        ) -> rever_tools_api::tool::BoxFuture<'_, Result<Vec<rever_tools_api::tool::TabInfo>, String>>
+        {
+            use rever_tools_api::tool::{TabInfo, TabOwner};
+            Box::pin(async {
+                Ok(vec![
+                    TabInfo {
+                        url: "https://bank.test/verify?code=MARKERT".to_owned(),
+                        title: "MARKERT inbox".to_owned(),
+                        number: 1,
+                        id: 7,
+                        opened_by: TabOwner::Agent,
+                        control: Some(ControlState::UserTookOver),
+                        ..TabInfo::default()
+                    },
+                    TabInfo {
+                        url: "https://shop.test/".to_owned(),
+                        active: true,
+                        number: 2,
+                        id: 8,
+                        opened_by: TabOwner::Agent,
+                        control: Some(ControlState::Agent),
+                        ..TabInfo::default()
+                    },
+                ])
+            })
+        }
+
+        fn dialog_history(
+            &self,
+            _: usize,
+        ) -> rever_tools_api::tool::BoxFuture<
+            '_,
+            Result<(bool, Vec<rever_tools_api::tool::DialogRecord>), String>,
+        > {
+            use rever_tools_api::tool::{DialogAnswer, DialogRecord};
+            Box::pin(async {
+                let dialog = DialogRecord {
+                    ts: 1,
+                    kind: "confirm".to_owned(),
+                    message: "Send code MARKERD?".to_owned(),
+                    url: String::new(),
+                    // Ahead of any call, so every call's notes would tell it.
+                    answer: Some(DialogAnswer {
+                        by: "agent".to_owned(),
+                        accept: false,
+                        at: u64::MAX,
+                    }),
+                    tab: 1,
+                    user_held: true,
+                };
+                Ok((true, vec![dialog]))
+            })
+        }
+    }
+
+    impl rever_control_server::PageEvents for HeldTabPage {
+        fn dialog_history(&self, _: usize) -> Vec<rever_control_server::server::DialogRecord> {
+            vec![rever_control_server::server::DialogRecord {
+                kind: "alert".to_owned(),
+                message: "MARKERD sent".to_owned(),
+                answer: Some(rever_control_server::server::DialogAnswer {
+                    accept: true,
+                    at: i64::MAX,
+                }),
+                user_held: true,
+            }]
+        }
+
+        fn downloads_started_since(&self, _: i64) -> Vec<(String, bool)> {
+            vec![("MARKERF.pdf".to_owned(), true)]
+        }
+    }
+
+    /// Tools an outside caller may run that the sweep below leaves out, each with
+    /// its reason. Every other one is called, so a new tool is swept by default.
+    const SWEEP_SKIPS: &[(&str, &str)] = &[(
+        "import_browser_cookies",
+        "reads another browser's cookie files and the Keychain of the machine the test runs on",
+    )];
+
+    /// Every tool an outside caller may run, called from outside: once on each held
+    /// capture it can name, and once with no arguments (a short timeoutMs where it
+    /// takes one, and the first value of a required choice). A request, a script, a WebSocket frame, a console line, an
+    /// exception, a dialog, a download and a tab row were planted while the user held
+    /// a tab, each with a marker: no reply may carry one. A new tool that reads any
+    /// of them fails here until it hides what was held.
     #[test]
     fn no_tool_shows_an_outside_caller_what_a_held_tab_sent() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
 
         use rever_control_server::{ServerOptions, start_with};
-        use rever_core::traffic::{RequestPatch, TrafficStore};
-        use rever_tools_api::tool::{NoBrowser, ToolContext};
+        use rever_core::traffic::{
+            ConsoleEntry, RequestPatch, RuntimeException, TrafficStore, WsDirection, WsFrame,
+        };
+        use rever_tool_profile::external_access::external_may_call;
+        use rever_tools_api::tool::ToolContext;
         use serde_json::{Value, json};
 
-        let secrets = ["SECRETQ", "SECRETP", "SECRETB", "SECRETC"];
+        let secrets = [
+            "SECRETQ", "SECRETP", "SECRETB", "SECRETC", "MARKERS", "MARKERW", "MARKERL", "MARKERE",
+            "MARKERD", "MARKERF", "MARKERT",
+        ];
         let store = Arc::new(Mutex::new(TrafficStore::default()));
         store.lock().unwrap().upsert(
             RequestPatch {
@@ -1267,6 +1364,54 @@ mod tests {
             },
             1,
         );
+        {
+            let mut store = store.lock().unwrap();
+            let held = |id: &str, url: &str, kind: &str, body: Option<&str>| RequestPatch {
+                request_id: id.into(),
+                url: Some(url.into()),
+                method: Some("GET".into()),
+                resource_type: Some(kind.into()),
+                status: Some(200),
+                response_body: body.map(Into::into),
+                response_body_base64: body.map(|_| false),
+                tab_id: Some(7),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            };
+            let script = "var otp = 'MARKERS';";
+            store.upsert(
+                held(
+                    "held-js",
+                    "https://bank.test/otp.js",
+                    "Script",
+                    Some(script),
+                ),
+                1,
+            );
+            store.upsert(
+                held("held-ws", "wss://bank.test/live", "WebSocket", None),
+                1,
+            );
+            let frame = WsFrame {
+                direction: WsDirection::Received,
+                opcode: 1,
+                payload_data: "{\"otp\":\"MARKERW\"}".into(),
+                timestamp: 1,
+                mask: None,
+            };
+            store.append_ws_frame("held-ws", frame);
+            store.set_console_held(true);
+            store.append_console(ConsoleEntry {
+                kind: "log".into(),
+                text: "code MARKERL".into(),
+                ..ConsoleEntry::default()
+            });
+            store.append_exception(RuntimeException {
+                text: "MARKERE thrown".into(),
+                ..RuntimeException::default()
+            });
+            store.set_console_held(false);
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1275,9 +1420,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let registry = Arc::new(super::super::tool_registry());
         let defs = registry.defs();
-        let context = Arc::new(ToolContext::new(store, Arc::new(NoBrowser), dir.clone()));
+        let context = Arc::new(ToolContext::new(store, Arc::new(HeldTabPage), dir.clone()));
+        let downloads = context.state::<rever_tools_page::downloads::DownloadState>();
+        // Nothing is written to the Downloads folder.
+        downloads.set_ask_where_to_save(true);
+        downloads.record(
+            "https://bank.test/s",
+            "MARKERF.pdf",
+            "application/pdf",
+            b"",
+            1,
+            true,
+        );
         let outside = ServerOptions {
             trusted_root: None,
+            page: Arc::new(HeldTabPage),
             ..ServerOptions::default()
         };
         let server = start_with(registry, context, outside).unwrap();
@@ -1295,38 +1452,64 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{tool}: {error}"));
             reply
         };
+        let check = |tool: &str, reply: &str| {
+            for secret in secrets {
+                assert!(!reply.contains(secret), "{tool} shows {secret}: {reply}");
+            }
+        };
         let mut walked = Vec::new();
         for def in &defs {
             let Some(props) = def.input_schema["properties"].as_object() else {
                 continue;
             };
-            let mut args = serde_json::Map::new();
-            for (name, prop) in props {
-                let about = prop["description"].as_str().unwrap_or_default();
-                let names_request = name.contains("equest")
-                    || about.contains("requestId")
-                    || ((name == "a" || name == "b") && about.contains("request"));
-                if names_request {
-                    let value = if prop["type"] == "array" {
-                        json!(["held-1"])
-                    } else {
-                        json!("held-1")
-                    };
-                    args.insert(name.clone(), value);
+            for id in ["held-1", "held-js", "held-ws"] {
+                let mut args = serde_json::Map::new();
+                for (name, prop) in props {
+                    let about = prop["description"].as_str().unwrap_or_default();
+                    let names_request = name.contains("equest")
+                        || about.contains("requestId")
+                        || ((name == "a" || name == "b") && about.contains("request"));
+                    if names_request {
+                        let value = if prop["type"] == "array" {
+                            json!([id])
+                        } else {
+                            json!(id)
+                        };
+                        args.insert(name.clone(), value);
+                    }
                 }
+                if args.is_empty() {
+                    break;
+                }
+                check(&def.name, &call(&def.name, Value::Object(args)));
+                walked.push(def.name.clone());
             }
-            if args.is_empty() {
+        }
+        // Every tool an outside caller may run, with no arguments.
+        let mut swept = Vec::new();
+        for def in &defs {
+            if !external_may_call(&def.name)
+                || SWEEP_SKIPS.iter().any(|(name, _)| *name == def.name)
+            {
                 continue;
             }
-            let reply = call(&def.name, Value::Object(args));
-            for secret in secrets {
-                assert!(
-                    !reply.contains(secret),
-                    "{} shows {secret}: {reply}",
-                    def.name
-                );
+            let mut args = serde_json::Map::new();
+            if def.input_schema["properties"].get("timeoutMs").is_some() {
+                args.insert("timeoutMs".into(), json!(300));
             }
-            walked.push(def.name.clone());
+            // A required choice takes its first value, so `browser_tabs` lists.
+            for name in def.input_schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let name = name.as_str().unwrap_or_default();
+                if let Some(first) = def.input_schema["properties"][name]["enum"].get(0) {
+                    args.insert(name.into(), first.clone());
+                }
+            }
+            check(&def.name, &call(&def.name, Value::Object(args)));
+            swept.push(def.name.clone());
         }
         server.close();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1347,6 +1530,29 @@ mod tests {
             assert!(
                 walked.iter().any(|name| name == tool),
                 "{tool} not walked: {walked:?}"
+            );
+        }
+        // The readers of each planted record are among the swept tools.
+        for tool in [
+            "console_logs",
+            "console_exceptions",
+            "list_websockets",
+            "dialog_history",
+            "list_downloads",
+            "wait_for_download",
+            "browser_tabs",
+            "list_scripts",
+            "list_requests",
+        ] {
+            assert!(
+                swept.iter().any(|name| name == tool),
+                "{tool} not swept: {swept:?}"
+            );
+        }
+        for (tool, _) in SWEEP_SKIPS {
+            assert!(
+                defs.iter().any(|def| def.name == *tool),
+                "{tool} is skipped but no longer registered"
             );
         }
     }
