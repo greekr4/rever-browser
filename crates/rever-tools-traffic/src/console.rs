@@ -8,6 +8,7 @@
 //! table to keep and console_get_props has nothing it could look up.
 
 use rever_core::traffic::{ConsoleEntry, RuntimeException};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolContext, ToolDef, unsupported};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::json;
@@ -65,9 +66,12 @@ fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let limit = args.limit(500)?.unwrap_or(100);
     // Copied out: ok_pretty masks each `text` for an outside caller, after the
     // store is unlocked.
+    // A line printed while the user held a tab is theirs alone.
+    let outside = is_external();
     let logs: Vec<ConsoleEntry> = {
         let store = store(ctx);
-        let logs = store.console_since(since);
+        let mut logs = store.console_since(since);
+        logs.retain(|entry| !(outside && entry.user_held));
         logs.get(logs.len().saturating_sub(limit)..)
             .unwrap_or_default()
             .iter()
@@ -93,9 +97,11 @@ tool!(
 fn console_exceptions(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let limit = args.limit(200)?.unwrap_or(50);
     // Copied out, as console_logs does.
+    let outside = is_external();
     let exceptions: Vec<RuntimeException> = {
         let store = store(ctx);
-        let exceptions = store.exceptions();
+        let mut exceptions = store.exceptions();
+        exceptions.retain(|exception| !(outside && exception.user_held));
         exceptions
             .get(exceptions.len().saturating_sub(limit)..)
             .unwrap_or_default()
@@ -269,6 +275,7 @@ mod tests {
                 text: "boom".to_owned(),
                 args: Some(vec![json!({ "type": "string", "value": "boom" })]),
                 stack_trace: None,
+                user_held: false,
             });
         }
         assert_eq!(
@@ -292,6 +299,31 @@ mod tests {
   }
 ]"#
         );
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_never_gets_a_line_added_during_a_hold() {
+        let ctx = ToolContext::for_tests();
+        {
+            let mut store = lock(&ctx.traffic);
+            store.append_console(log(100, "shown"));
+            store.set_console_held(true);
+            store.append_console(log(200, "code MARKER"));
+            store.append_exception(RuntimeException {
+                text: "MARKER thrown".to_owned(),
+                ..RuntimeException::default()
+            });
+            store.set_console_held(false);
+        }
+        let outside = rever_tools_api::caller::as_external;
+        let logs = outside(call(&ConsoleLogs, &ctx, json!({}))).await.unwrap();
+        assert!(logs.contains("shown") && !logs.contains("MARKER"), "{logs}");
+        let thrown = outside(call(&ConsoleExceptions, &ctx, json!({})));
+        let thrown = thrown.await.unwrap();
+        assert!(!thrown.contains("MARKER"), "{thrown}");
+        // The app's own agents see every line.
+        let inside = call(&ConsoleLogs, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("code MARKER"), "{inside}");
     }
 
     #[tokio::test]

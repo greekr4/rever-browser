@@ -485,11 +485,18 @@ impl Browser {
                     .is_some_and(ControlState::user_has_it)
             })
             .filter_map(|tab| self.engine.webview_u64(tab.id))
-            .collect();
+            .collect::<HashSet<u64>>();
+        // A console line names no tab: while any tab is held, every line is the user's.
+        let any = !held.is_empty();
         *self
             .held_tabs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        self.stores
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_console_held(any);
     }
 
     /// Whether the user holds the tab with this id.
