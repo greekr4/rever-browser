@@ -191,6 +191,9 @@ pub struct ConsoleEntry {
     pub args: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_trace: Option<Value>,
+    /// Added while the user held a tab: a caller outside the app never sees it.
+    #[serde(skip)]
+    pub user_held: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -202,6 +205,9 @@ pub struct RuntimeException {
     pub exception: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_trace: Option<Value>,
+    /// Added while the user held a tab: a caller outside the app never sees it.
+    #[serde(skip)]
+    pub user_held: bool,
 }
 
 struct PendingExtraHeaders {
@@ -224,6 +230,8 @@ pub struct TrafficStore {
     ws_frames: HashMap<String, VecDeque<WsFrame>>,
     console_logs: VecDeque<ConsoleEntry>,
     runtime_exceptions: VecDeque<RuntimeException>,
+    /// Set while the user holds any tab: see [`TrafficStore::set_console_held`].
+    console_held: bool,
     // Imported captures are kept apart from the live ring buffer so loading a
     // large HAR can't push out what the user is capturing right now. Ids are
     // `har:<importId>:<index>`.
@@ -460,7 +468,15 @@ impl TrafficStore {
 
     // ── Console logs ────────────────────────────────────────────────────────
 
-    pub fn append_console(&mut self, entry: ConsoleEntry) {
+    /// While `held`, every console line and exception added is marked `user_held`.
+    /// A console event names no tab, and the console panel's own lines none either,
+    /// so the app sets this while the user holds any tab.
+    pub fn set_console_held(&mut self, held: bool) {
+        self.console_held = held;
+    }
+
+    pub fn append_console(&mut self, mut entry: ConsoleEntry) {
+        entry.user_held |= self.console_held;
         self.console_logs.push_back(entry);
         if self.console_logs.len() > MAX_CONSOLE {
             self.console_logs.pop_front();
@@ -484,7 +500,8 @@ impl TrafficStore {
 
     // ── Runtime exceptions ──────────────────────────────────────────────────
 
-    pub fn append_exception(&mut self, entry: RuntimeException) {
+    pub fn append_exception(&mut self, mut entry: RuntimeException) {
+        entry.user_held |= self.console_held;
         self.runtime_exceptions.push_back(entry);
         if self.runtime_exceptions.len() > MAX_EXCEPTIONS {
             self.runtime_exceptions.pop_front();
@@ -1719,6 +1736,24 @@ mod tests {
         };
         assert_eq!(texts(None), ["one", "two"]);
         assert_eq!(texts(Some(15)), ["two"]);
+    }
+
+    #[test]
+    fn console_lines_and_exceptions_added_during_a_hold_are_marked() {
+        let mut store = TrafficStore::default();
+        store.append_console(console(10, "log", "before"));
+        store.set_console_held(true);
+        store.append_console(console(20, "log", "during"));
+        store.append_exception(RuntimeException::default());
+        store.set_console_held(false);
+        store.append_console(console(30, "log", "after"));
+        let held: Vec<bool> = store
+            .console_since(None)
+            .iter()
+            .map(|entry| entry.user_held)
+            .collect();
+        assert_eq!(held, [false, true, false]);
+        assert!(store.exceptions()[0].user_held);
     }
 
     #[test]
