@@ -112,9 +112,14 @@ pub fn detect(src: &str) -> DetectResult {
 }
 
 /// The URL and body of a captured request; an unknown id and an empty body
-/// are the same error.
+/// are the same error. A caller outside the app is refused one captured while
+/// the user held the tab, as the control server refuses it.
 fn captured(ctx: &ToolContext, request_id: &str) -> Result<(String, String), String> {
     let store = traffic(ctx);
+    if store.get(request_id).is_some_and(|r| r.user_held) && rever_tools_api::caller::is_external()
+    {
+        return Err(rever_tools_api::handoff::HELD_REQUEST_REFUSAL.to_owned());
+    }
     store
         .get(request_id)
         .and_then(|r| {
