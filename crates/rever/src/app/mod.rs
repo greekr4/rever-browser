@@ -504,6 +504,15 @@ fn record(
     handoff::mark_held(&mut store, held, &id, tab);
 }
 
+/// Records a request an intercept rule or the scan fence answered, which the tap
+/// never sees: marked as [`record`] marks the tap's.
+fn note_answered(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, patch: RequestPatch) {
+    let (id, tab) = (patch.request_id.clone(), patch.tab_id);
+    let mut store = store.lock().unwrap();
+    store.upsert(patch, now_ms());
+    handoff::mark_held(&mut store, held, &id, tab);
+}
+
 /// Inline scripts of one page kept as entries: each takes a slot of the store's ring.
 const MAX_INLINE_SCRIPTS: usize = 32;
 
@@ -1955,8 +1964,9 @@ impl Browser {
         let held_requests = crate::intercept::Held::default();
         let note = {
             let (store, changed) = (traffic.clone(), traffic_changed.clone());
+            let held = held_tabs.clone();
             move |patch| {
-                store.lock().unwrap().upsert(patch, now_ms());
+                note_answered(&store, &held, patch);
                 changed.store(true, Ordering::Relaxed);
             }
         };
@@ -6382,6 +6392,24 @@ mod tests {
         assert!(marked("ws"));
         assert!(marked("beacon"));
         assert!(!marked("other"));
+    }
+
+    #[test]
+    fn a_request_an_intercept_rule_answered_on_a_held_tab_is_marked() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        held.lock().unwrap().insert(7);
+        let answered = |id: &str, tab| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some("http://127.0.0.1:8099/login?code=1".to_owned()),
+            tab_id: tab,
+            ..RequestPatch::default()
+        };
+        note_answered(&store, &held, answered("servo-1", Some(7)));
+        note_answered(&store, &held, answered("servo-2", Some(8)));
+        let store = store.lock().unwrap();
+        assert!(store.get("servo-1").unwrap().user_held);
+        assert!(!store.get("servo-2").unwrap().user_held);
     }
 
     #[test]
