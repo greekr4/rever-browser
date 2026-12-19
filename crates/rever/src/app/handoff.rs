@@ -29,21 +29,23 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 /// The engine ids of the tabs the user holds now, shared with the network tap.
 pub(crate) type HeldTabs = Arc<Mutex<HashSet<u64>>>;
 
+/// Whether what tab `tab` sent, got or showed now is the user's: the tab is held.
+/// Something no tab is known for (a beacon, a service worker) may be the held tab's,
+/// so it counts while any tab is held.
+pub(crate) fn held_now(held: &HeldTabs, tab: Option<u64>) -> bool {
+    let held = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !held.is_empty() && tab.is_none_or(|tab| held.contains(&tab))
+}
+
 /// Mark the stored request `id` when its tab is held now: something the user sent
 /// or got there (a sign in, a code) stays private to them. A page's inline scripts
 /// are marked with it. Call it under the store lock the event was stored with, so
 /// no reader sees the row unmarked.
 pub(crate) fn mark_held(store: &mut TrafficStore, held: &HeldTabs, id: &str, tab: Option<u64>) {
-    let held = held
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.is_empty() {
-        return;
-    }
-    // A request no tab sent (a beacon, a service worker) may be the held tab's:
-    // while any tab is held it is marked too.
     let tab = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id));
-    if tab.is_some_and(|tab| !held.contains(&tab)) {
+    if !held_now(held, tab) {
         return;
     }
     let inline = (1..=super::MAX_INLINE_SCRIPTS).map(|n| format!("{id}.inline-{n}"));

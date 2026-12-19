@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -44,6 +45,9 @@ pub struct DownloadRecord {
     pub started_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+    /// Made while the user held its tab: a caller outside the app never sees it.
+    #[serde(skip)]
+    pub user_held: bool,
 }
 
 /// The downloads the app detected, shared with the tools (`ctx.state::<DownloadState>()`).
@@ -135,6 +139,7 @@ impl DownloadState {
         mime: &str,
         body: &[u8],
         now: u64,
+        user_held: bool,
     ) -> DownloadRecord {
         let ask = *locked(&self.ask_where_to_save);
         let (filename, save_path) = if ask {
@@ -167,6 +172,7 @@ impl DownloadState {
             save_path,
             started_at: now,
             ended_at: Some(now),
+            user_held,
         };
         let mut records = locked(&self.records);
         records.push(record.clone());
@@ -178,7 +184,12 @@ impl DownloadState {
     }
 
     fn list(&self, limit: usize) -> Vec<DownloadRecord> {
-        let records = locked(&self.records);
+        let outside = is_external();
+        let records: Vec<_> = locked(&self.records)
+            .iter()
+            .filter(|record| !(outside && record.user_held))
+            .cloned()
+            .collect();
         records[records.len().saturating_sub(limit)..].to_vec()
     }
 
@@ -186,8 +197,10 @@ impl DownloadState {
     fn take_next(&self, now: u64) -> Option<DownloadRecord> {
         let records = locked(&self.records);
         let mut reported = locked(&self.reported);
+        let outside = is_external();
         let found = records.iter().find(|record| {
-            record.state != "progressing"
+            !(outside && record.user_held)
+                && record.state != "progressing"
                 && !reported.contains(&record.id)
                 && record.ended_at.unwrap_or(0) >= now.saturating_sub(RECENT_MS)
         })?;
@@ -323,7 +336,14 @@ mod tests {
     #[test]
     fn records_download_saves_it_to_file_and_lists_newest_first() {
         let state = temp();
-        let a = state.record("http://x/a.zip", "a.zip", "application/zip", b"AAA", NOW);
+        let a = state.record(
+            "http://x/a.zip",
+            "a.zip",
+            "application/zip",
+            b"AAA",
+            NOW,
+            false,
+        );
         assert_eq!((a.id, a.total_bytes, a.state.as_str()), (1, 3, "completed"));
         assert_eq!(std::fs::read(&a.save_path).unwrap(), b"AAA");
         // A second download of the same name does not overwrite the first.
@@ -333,6 +353,7 @@ mod tests {
             "application/zip",
             b"BBBB",
             NOW + 1,
+            false,
         );
         assert!(b.save_path.ends_with("a (1).zip"));
         assert_eq!(std::fs::read(&a.save_path).unwrap(), b"AAA");
@@ -347,12 +368,26 @@ mod tests {
     #[test]
     fn wait_returns_each_finished_download_once_and_skips_old_ones() {
         let state = temp();
-        state.record("http://x/a.zip", "a.zip", "application/zip", b"A", NOW);
+        state.record(
+            "http://x/a.zip",
+            "a.zip",
+            "application/zip",
+            b"A",
+            NOW,
+            false,
+        );
         // Returned once, then not again.
         assert_eq!(state.take_next(NOW).map(|d| d.id), Some(1));
         assert_eq!(state.take_next(NOW).map(|d| d.id), None);
         // A download that ended more than 30s ago is not returned.
-        state.record("http://x/b.zip", "b.zip", "application/zip", b"B", NOW);
+        state.record(
+            "http://x/b.zip",
+            "b.zip",
+            "application/zip",
+            b"B",
+            NOW,
+            false,
+        );
         assert_eq!(state.take_next(NOW + 31_000).map(|d| d.id), None);
         let _ = std::fs::remove_dir_all(&state.dir);
     }
@@ -401,6 +436,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_of_a_held_tab_is_hidden_from_an_outside_caller() {
+        let (_, ctx) = context(FakeBrowser::answering([]));
+        let state = ctx.state::<DownloadState>();
+        state.set_ask_where_to_save(true);
+        state.record(
+            "https://bank.test/statement",
+            "MARKER.pdf",
+            "application/pdf",
+            b"",
+            now_ms(),
+            true,
+        );
+        let outside = rever_tools_api::caller::as_external;
+        let listed = outside(call(&ListDownloads, &ctx, json!({})));
+        let listed = listed.await.unwrap();
+        assert!(!listed.contains("MARKER"), "{listed}");
+        let waited = outside(call(&WaitForDownload, &ctx, json!({ "timeoutMs": 200 })));
+        let waited = waited.await.unwrap();
+        assert!(!waited.contains("MARKER"), "{waited}");
+        // The app's own agents and the user still see it, once.
+        let inside = call(&WaitForDownload, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("MARKER.pdf"), "{inside}");
+    }
+
+    #[tokio::test]
     async fn list_downloads_masks_signed_url_for_external_callers() {
         let (_, ctx) = context(FakeBrowser::answering([]));
         let state = ctx.state::<DownloadState>();
@@ -412,6 +472,7 @@ mod tests {
             "application/zip",
             b"",
             NOW,
+            false,
         );
         let inside = call(&ListDownloads, &ctx, json!({})).await.unwrap();
         assert!(inside.contains("s3cr3t-sig"), "{inside}");

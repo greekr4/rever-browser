@@ -433,11 +433,12 @@ fn record(
             let response_headers = headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
             let mime = traffic::mime_of(&response_headers);
             // What this id was classified as decides two things below.
-            let entry_type = store
+            let (entry_type, tab) = store
                 .lock()
                 .unwrap()
                 .get(&id)
-                .map(|request| request.resource_type.clone());
+                .map(|request| (Some(request.resource_type.clone()), request.tab_id))
+                .unwrap_or_default();
             let is_navigation = entry_type.as_deref() == Some("Document");
             // A WS handshake answers with the http form of the socket URL.
             if entry_type.as_deref() == Some("WebSocket") {
@@ -463,7 +464,8 @@ fn record(
                         &disposition.unwrap_or_default(),
                         &url,
                     );
-                    downloads.record(&url, &name, &mime, &body, now_ms());
+                    let user_held = handoff::held_now(held, tab);
+                    downloads.record(&url, &name, &mime, &body, now_ms(), user_held);
                 }
             }
             let length = body.len() as u64;
@@ -4776,6 +4778,7 @@ impl Browser {
                     url: self.tabs[self.active].url.clone(),
                     answer: None,
                     tab: tab.0,
+                    user_held: held,
                 });
                 let opened = self.dialog_log.len() - 1;
                 let answered = |by: &str, accept| {
