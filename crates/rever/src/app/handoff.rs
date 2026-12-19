@@ -11,10 +11,11 @@ use gpui::Context;
 use net::tap::NetworkTapEvent;
 use rever_core::traffic::{RequestPatch, TrafficStore};
 use rever_tools_api::handoff::{
-    Approval, ApprovalKind, ControlState, UserOutcome, handed_off, user_control_refusal,
+    Approval, ApprovalDetail, ControlState, USER_HAS_CONTROL, UserOutcome, handed_off,
+    user_control_refusal,
 };
 use rever_ui_menus::handoff_pill::{
-    ApprovalRequest, HandoffAction, HandoffPillState, REASON_LIMIT, clean_agent_text,
+    HandoffAction, HandoffPillState, REASON_LIMIT, clean_agent_text,
 };
 
 use super::space::SCAN_SPACE;
@@ -77,9 +78,8 @@ pub(crate) fn mark_held(store: &Mutex<TrafficStore>, held: &HeldTabs, id: &str, 
 pub(crate) struct PendingApproval {
     tab: TabId,
     ticket: u64,
-    kind: ApprovalKind,
-    /// Agent text: cleaned by the pill before it shows.
-    detail: String,
+    /// The tool's facts: the pill words them in the app's language.
+    detail: ApprovalDetail,
     /// The tab's origin when it asked, for the quiet time after a Deny.
     origin: String,
     answer: Answer<Approval>,
@@ -133,8 +133,7 @@ impl Handoffs {
         &mut self,
         tab: TabId,
         origin: String,
-        kind: ApprovalKind,
-        detail: String,
+        detail: ApprovalDetail,
         answer: Answer<Approval>,
     ) -> Option<u64> {
         self.withdraw_abandoned();
@@ -152,7 +151,7 @@ impl Handoffs {
             .upload_denied
             .iter()
             .any(|(id, from, _)| *id == tab || (!origin.is_empty() && *from == origin));
-        if kind == ApprovalKind::UploadFile && denied {
+        if is_upload(&detail) && denied {
             let _ = answer.send(Ok(Approval::Denied));
             return None;
         }
@@ -160,7 +159,6 @@ impl Handoffs {
         self.approvals.push(PendingApproval {
             tab,
             ticket: self.tickets,
-            kind,
             detail,
             origin,
             answer,
@@ -188,7 +186,7 @@ impl Handoffs {
             return false;
         };
         let asked = self.approvals.remove(at);
-        if approval == Approval::Denied && asked.kind == ApprovalKind::UploadFile {
+        if approval == Approval::Denied && is_upload(&asked.detail) {
             self.upload_denied
                 .push((tab, asked.origin.clone(), Instant::now()));
         }
@@ -252,6 +250,11 @@ fn after_press(
     }
 }
 
+/// Whether an approval asks for an upload, which a Deny quiets for a while.
+fn is_upload(detail: &ApprovalDetail) -> bool {
+    matches!(detail, ApprovalDetail::UploadFile { .. })
+}
+
 /// What the pill shows on a tab: an approval first, then who holds the tab. The
 /// agent's own state shows only while an outside agent drives the tab.
 fn pill_state(
@@ -260,13 +263,7 @@ fn pill_state(
     driving: bool,
 ) -> Option<HandoffPillState> {
     if let Some(asked) = approval {
-        return Some(HandoffPillState::Approval {
-            request: match asked.kind {
-                ApprovalKind::UploadFile => ApprovalRequest::UploadFile,
-                ApprovalKind::ClearSiteData => ApprovalRequest::ClearSiteData,
-            },
-            detail: Some(asked.detail.clone()),
-        });
+        return Some(HandoffPillState::Approval(asked.detail.clone()));
     }
     match state? {
         ControlState::HandedOff { reason } => Some(HandoffPillState::WaitingForUser {
@@ -287,6 +284,9 @@ pub(crate) fn favicon_ring(state: Option<&ControlState>, asking: bool) -> Option
         _ => Some(asking),
     }
 }
+
+/// [`USER_HAS_CONTROL`] said of the shown tab, next to the tab an agent asked for.
+const SHOWN_HELD: &str = "the user has control of the shown tab";
 
 /// Why an outside caller's `command` must not run: it reads, drives or moves the
 /// view away from a tab the user holds, or opens the site of a tab the user stopped.
@@ -334,15 +334,28 @@ fn held_command_refusal(
         | Command::ArmDialog(..) => active,
         Command::SelectTab(index, _) => {
             // The user's view and keys stay on the tab they hold or answer on.
+            // The refusal names the asked tab and the shown tab the user is on.
             if *index != active {
+                let asked = tabs.get(*index).map(|tab| tab.id.0);
                 if let Some(refusal) = held(active) {
-                    return Some(refusal);
+                    return Some(match asked {
+                        Some(asked) => format!(
+                            "t{asked} cannot be selected now: {}",
+                            refusal.replacen(USER_HAS_CONTROL, SHOWN_HELD, 1)
+                        ),
+                        None => refusal,
+                    });
                 }
                 if let Some(shown) = tabs.get(active).filter(|shown| asking(shown.id)) {
-                    return Some(format!(
-                        "The user is answering an approval on t{}. Try again after they answer.",
-                        shown.id.0
-                    ));
+                    let shown = shown.id.0;
+                    return Some(match asked {
+                        Some(asked) => format!(
+                            "t{asked} cannot be selected now: the user is answering an approval on the shown tab (t{shown}). Try again after they answer."
+                        ),
+                        None => format!(
+                            "The user is answering an approval on t{shown}. Try again after they answer."
+                        ),
+                    });
                 }
             }
             *index
@@ -584,8 +597,7 @@ impl Browser {
     pub(super) fn ask_approval(
         &mut self,
         number: u32,
-        kind: ApprovalKind,
-        detail: String,
+        detail: ApprovalDetail,
         timeout: Duration,
         answer: Answer<Approval>,
         cx: &mut Context<Self>,
@@ -606,7 +618,7 @@ impl Browser {
             .filter(url::Origin::is_tuple)
             .map(|origin| origin.ascii_serialization())
             .unwrap_or_default();
-        let Some(ticket) = self.handoffs.ask(id, origin, kind, detail, answer) else {
+        let Some(ticket) = self.handoffs.ask(id, origin, detail, answer) else {
             return;
         };
         cx.notify();
@@ -640,7 +652,8 @@ impl Browser {
 
 impl Browser {
     /// Set the shown tab up as one `--ui-shot` scene of the hand-off: `none`,
-    /// `driving`, `waiting`, `took-over` or `approval`.
+    /// `driving`, `waiting`, `took-over`, `approval` (an upload) or `clear` (a
+    /// site clear).
     pub(super) fn ui_shot_handoff(&mut self, scene: &str, cx: &mut Context<Self>) {
         let id = self.tabs[self.active].id;
         self.handoffs.answer_approval(id, Approval::Denied);
@@ -662,17 +675,29 @@ impl Browser {
         if scene == "driving" {
             self.watch_agent_marks(cx);
         }
-        if scene == "approval" {
+        let site = "http://127.0.0.1:8765";
+        let asked = match scene {
+            "approval" => Some(ApprovalDetail::UploadFile {
+                name: "report.pdf".to_owned(),
+                bytes: 1_233_920,
+                folder: "~/Downloads".to_owned(),
+                site: site.to_owned(),
+            }),
+            "clear" => Some(ApprovalDetail::ClearSiteData {
+                origin: site.to_owned(),
+                host: "127.0.0.1".to_owned(),
+                cookies: Some(3),
+                shared: None,
+                local: true,
+                session: true,
+            }),
+            _ => None,
+        };
+        if let Some(asked) = asked {
             let (answer, asker) = oneshot::channel();
             // No tool asks in a ui-shot: keep the asker so the question stays up.
             std::mem::forget(asker);
-            self.handoffs.ask(
-                id,
-                String::new(),
-                ApprovalKind::UploadFile,
-                "report.pdf\nfrom ~/Downloads to shop.test".to_owned(),
-                answer,
-            );
+            self.handoffs.ask(id, String::new(), asked, answer);
         }
         cx.notify();
     }
@@ -687,6 +712,26 @@ mod tests {
     fn held() -> ControlState {
         ControlState::HandedOff {
             reason: "Sign in".into(),
+        }
+    }
+
+    fn upload(name: &str) -> ApprovalDetail {
+        ApprovalDetail::UploadFile {
+            name: name.into(),
+            bytes: 3,
+            folder: "~/Downloads".into(),
+            site: "https://a.test".into(),
+        }
+    }
+
+    fn clear(host: &str) -> ApprovalDetail {
+        ApprovalDetail::ClearSiteData {
+            origin: format!("https://{host}"),
+            host: host.into(),
+            cookies: Some(1),
+            shared: None,
+            local: false,
+            session: false,
         }
     }
 
@@ -746,13 +791,7 @@ mod tests {
     fn an_approval_whose_asker_went_away_is_withdrawn_and_the_tab_can_ask_again() {
         let mut handoffs = Handoffs::default();
         let (first, asker) = oneshot::channel();
-        handoffs.ask(
-            TabId(3),
-            "https://a.test".into(),
-            ApprovalKind::UploadFile,
-            "a.pdf".into(),
-            first,
-        );
+        handoffs.ask(TabId(3), "https://a.test".into(), upload("a.pdf"), first);
         assert!(handoffs.approval_on(TabId(3)).is_some());
         // The tool call ends before the user answers.
         drop(asker);
@@ -761,18 +800,12 @@ mod tests {
             "the pill drops it"
         );
         let (second, mut answered) = oneshot::channel();
-        let ticket = handoffs.ask(
-            TabId(3),
-            "https://a.test".into(),
-            ApprovalKind::UploadFile,
-            "b.pdf".into(),
-            second,
-        );
+        let ticket = handoffs.ask(TabId(3), "https://a.test".into(), upload("b.pdf"), second);
         assert!(ticket.is_some(), "asked again at once");
         let shown = handoffs
             .approval_on(TabId(3))
             .map(|asked| asked.detail.clone());
-        assert_eq!(shown.as_deref(), Some("b.pdf"));
+        assert_eq!(shown, Some(upload("b.pdf")));
         assert!(handoffs.answer_approval(TabId(3), Approval::Allowed));
         assert_eq!(answered.try_recv(), Ok(Some(Ok(Approval::Allowed))));
     }
@@ -877,10 +910,23 @@ mod tests {
         #[test]
         fn the_user_view_stays_on_a_held_tab_or_an_open_approval() {
             let select = Command::SelectTab(1, answer());
-            assert!(refusal(&tabs(Some(held())), false, &select).is_some());
-            let asked = refusal(&tabs(None), true, &select).unwrap_or_default();
-            assert!(asked.contains("approval"), "{asked}");
+            // The asked tab is t2; the shown tab t1 is the one to wait for.
+            assert_eq!(
+                refusal(&tabs(Some(held())), false, &select).unwrap_or_default(),
+                "t2 cannot be selected now: the user has control of the shown tab (t1). \
+                 Call browser_wait_for_user { tab: \"t1\" } and go on when it returns done."
+            );
+            assert_eq!(
+                refusal(&tabs(None), true, &select).unwrap_or_default(),
+                "t2 cannot be selected now: the user is answering an approval on the shown tab (t1). Try again after they answer."
+            );
             assert_eq!(refusal(&tabs(None), false, &select), None);
+            // Selecting the held shown tab itself keeps the plain refusal.
+            let same = Command::SelectTab(0, answer());
+            assert_eq!(
+                refusal(&tabs(Some(held())), false, &same),
+                Some(user_control_refusal(1, &held()))
+            );
         }
 
         #[test]
@@ -1047,13 +1093,7 @@ mod tests {
             let mut handoffs = Handoffs::default();
             let (sender, mut answered) = oneshot::channel();
             let ticket = handoffs
-                .ask(
-                    TabId(3),
-                    "https://a.test".into(),
-                    ApprovalKind::UploadFile,
-                    "a.pdf".into(),
-                    sender,
-                )
+                .ask(TabId(3), "https://a.test".into(), upload("a.pdf"), sender)
                 .unwrap();
             assert!(handoffs.approval_on(TabId(3)).is_some());
             match answer {
@@ -1072,23 +1112,11 @@ mod tests {
         let mut handoffs = Handoffs::default();
         // Each asker stays alive: an approval whose asker went away is withdrawn.
         let (sender, _asker) = oneshot::channel();
-        handoffs.ask(
-            TabId(3),
-            "https://a.test".into(),
-            ApprovalKind::UploadFile,
-            "a.pdf".into(),
-            sender,
-        );
+        handoffs.ask(TabId(3), "https://a.test".into(), upload("a.pdf"), sender);
         assert!(handoffs.answer_approval(TabId(3), Approval::Denied));
         let (again, mut again_answer) = oneshot::channel();
         assert_eq!(
-            handoffs.ask(
-                TabId(3),
-                "https://a.test".into(),
-                ApprovalKind::UploadFile,
-                "a.pdf".into(),
-                again
-            ),
+            handoffs.ask(TabId(3), "https://a.test".into(), upload("a.pdf"), again),
             None
         );
         assert_eq!(again_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
@@ -1099,8 +1127,7 @@ mod tests {
             handoffs.ask(
                 TabId(5),
                 "https://a.test".into(),
-                ApprovalKind::UploadFile,
-                "a.pdf".into(),
+                upload("a.pdf"),
                 same_site
             ),
             None
@@ -1110,25 +1137,13 @@ mod tests {
         let (other, _other_asker) = oneshot::channel();
         assert!(
             handoffs
-                .ask(
-                    TabId(4),
-                    "https://b.test".into(),
-                    ApprovalKind::UploadFile,
-                    "a.pdf".into(),
-                    other
-                )
+                .ask(TabId(4), "https://b.test".into(), upload("a.pdf"), other)
                 .is_some()
         );
-        let (clear, _clear_asker) = oneshot::channel();
+        let (clearing, _clear_asker) = oneshot::channel();
         assert!(
             handoffs
-                .ask(
-                    TabId(3),
-                    "https://a.test".into(),
-                    ApprovalKind::ClearSiteData,
-                    "a.test".into(),
-                    clear
-                )
+                .ask(TabId(3), "https://a.test".into(), clear("a.test"), clearing)
                 .is_some()
         );
         handoffs.answer_approval(TabId(3), Approval::Denied);
@@ -1139,13 +1154,7 @@ mod tests {
         let (later, _later_asker) = oneshot::channel();
         assert!(
             handoffs
-                .ask(
-                    TabId(3),
-                    "https://a.test".into(),
-                    ApprovalKind::UploadFile,
-                    "a.pdf".into(),
-                    later
-                )
+                .ask(TabId(3), "https://a.test".into(), upload("a.pdf"), later)
                 .is_some()
         );
     }
@@ -1154,22 +1163,10 @@ mod tests {
     fn a_second_approval_on_a_tab_waits_its_turn_and_closing_denies() {
         let mut handoffs = Handoffs::default();
         let (first, mut first_answer) = oneshot::channel();
-        handoffs.ask(
-            TabId(3),
-            "https://a.test".into(),
-            ApprovalKind::ClearSiteData,
-            "a.test".into(),
-            first,
-        );
+        handoffs.ask(TabId(3), "https://a.test".into(), clear("a.test"), first);
         let (second, mut second_answer) = oneshot::channel();
         assert_eq!(
-            handoffs.ask(
-                TabId(3),
-                "https://a.test".into(),
-                ApprovalKind::UploadFile,
-                "b.pdf".into(),
-                second
-            ),
+            handoffs.ask(TabId(3), "https://a.test".into(), upload("b.pdf"), second),
             None
         );
         assert!(matches!(second_answer.try_recv(), Ok(Some(Err(_)))));
@@ -1181,20 +1178,11 @@ mod tests {
     fn the_pill_shows_an_approval_first_then_who_holds_the_tab() {
         let (sender, _answered) = oneshot::channel();
         let mut handoffs = Handoffs::default();
-        handoffs.ask(
-            TabId(3),
-            "https://a.test".into(),
-            ApprovalKind::UploadFile,
-            "a.pdf".into(),
-            sender,
-        );
+        handoffs.ask(TabId(3), "https://a.test".into(), upload("a.pdf"), sender);
         let asked = handoffs.approval_on(TabId(3));
         assert_eq!(
             pill_state(Some(&held()), asked, true),
-            Some(HandoffPillState::Approval {
-                request: ApprovalRequest::UploadFile,
-                detail: Some("a.pdf".into()),
-            })
+            Some(HandoffPillState::Approval(upload("a.pdf")))
         );
         assert_eq!(
             pill_state(Some(&held()), None, false),

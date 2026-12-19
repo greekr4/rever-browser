@@ -96,13 +96,9 @@ impl UserOutcome {
     }
 }
 
-/// What a tool asks the user to allow, each time. The pill words it with a fixed
-/// sentence, never with agent text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalKind {
-    UploadFile,
-    ClearSiteData,
-}
+/// What a tool asks the user to allow, each time, with the facts the user decides
+/// on. The pill words it in the app's language, never with agent text.
+pub use rever_core::approval::ApprovalDetail;
 
 /// The user's answer to an approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
