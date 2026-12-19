@@ -794,8 +794,9 @@ gesture_tool!(
 
 /// One `browser_tabs` row: index, selected mark, stable id, owner as the caller sees
 /// it, URL and title. The page's own text comes last, on one line and cut short.
-/// A caller outside the app sees a tab the user holds by its address without query
-/// and fragment (a code can ride there) and no title; the row stays so it can wait.
+/// A caller outside the app sees a tab the user holds by its origin (a code can ride
+/// in the path or the query) and no title; the row stays so it can wait. The app
+/// already answers so; this holds for any other engine too.
 fn tab_rows(tabs: &[TabInfo]) -> String {
     let outside = is_external();
     let rows: Vec<String> = tabs
@@ -811,8 +812,12 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
             } else {
                 one_line(&t.title)
             };
+            let origin;
             let url = if held {
-                t.url.split(['?', '#']).next().unwrap_or_default()
+                origin = url::Url::parse(&t.url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_default();
+                &origin
             } else {
                 &t.url
             };
@@ -3664,7 +3669,7 @@ mod tests {
         use rever_tools_api::caller::as_external;
         let (browser, ctx) = context(FakeBrowser::new());
         let mut held = tab(2, TabOwner::Agent);
-        held.url = "https://bank.test/verify?code=MARKER#MARKER".to_owned();
+        held.url = "https://bank.test/verify/MARKER?code=MARKER#MARKER".to_owned();
         held.title = "MARKER inbox".to_owned();
         held.control = Some(ControlState::UserTookOver);
         let mut free = tab(3, TabOwner::Agent);
@@ -3676,7 +3681,7 @@ mod tests {
             .unwrap();
         assert!(!outside.contains("MARKER"), "{outside}");
         assert!(
-            outside.contains("t2 agent https://bank.test/verify (hidden)"),
+            outside.contains("t2 agent https://bank.test (hidden)"),
             "{outside}"
         );
         assert!(outside.contains("https://3.test/ Shop"), "{outside}");

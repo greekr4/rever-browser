@@ -389,18 +389,34 @@ fn stopped_site_refusal(tabs: &[Tab], url: &str) -> Option<String> {
 }
 
 /// A tab's address as a caller may see it. The address of a tab the user holds can
-/// carry a sign-in code, so an outside caller gets it without query and fragment.
+/// carry a sign-in code in its query or its path, so an outside caller gets its
+/// origin only: enough to wait for it.
 pub(crate) fn shown_url(tab: &Tab, external: bool) -> String {
-    let held = tab
-        .control
-        .state
-        .as_ref()
-        .is_some_and(ControlState::user_has_it);
-    if !(external && held) {
+    if !hidden_from(tab, external) {
         return tab.url.clone();
     }
-    let end = tab.url.find(['?', '#']).unwrap_or(tab.url.len());
-    tab.url[..end].to_owned()
+    url::Url::parse(&tab.url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+/// A tab's title as a caller may see it: none for an outside caller while the user
+/// holds the tab.
+pub(crate) fn shown_title(tab: &Tab, external: bool) -> String {
+    if hidden_from(tab, external) {
+        "(hidden)".to_owned()
+    } else {
+        tab.title.to_string()
+    }
+}
+
+fn hidden_from(tab: &Tab, external: bool) -> bool {
+    external
+        && tab
+            .control
+            .state
+            .as_ref()
+            .is_some_and(ControlState::user_has_it)
 }
 
 /// Whether an approval may show on `tab`: an agent tab the user did not stop, or
@@ -926,10 +942,14 @@ mod tests {
 
         #[test]
         fn an_outside_caller_sees_a_held_tab_without_its_query() {
-            let url = "https://bank.test/cb?code=SECRET#state";
-            let held = tab(1, url, Some(held()));
-            assert_eq!(shown_url(&held, true), "https://bank.test/cb");
+            let url = "https://bank.test/reset/SECRET?code=SECRET#state";
+            let mut held = tab(1, url, Some(held()));
+            held.title = "SECRET inbox".into();
+            // The origin only: a code can ride in the path too.
+            assert_eq!(shown_url(&held, true), "https://bank.test");
+            assert_eq!(shown_title(&held, true), "(hidden)");
             assert_eq!(shown_url(&held, false), url);
+            assert_eq!(shown_title(&held, false), "SECRET inbox");
             let agents = tab(2, url, Some(ControlState::Agent));
             assert_eq!(shown_url(&agents, true), url);
         }

@@ -5165,7 +5165,7 @@ impl Browser {
                         }
                         TabInfo {
                             url: handoff::shown_url(tab, external),
-                            title: tab.title.to_string(),
+                            title: handoff::shown_title(tab, external),
                             active: index == self.active,
                             id: self.engine.webview_u64(tab.id).unwrap_or(0),
                             number: tab.id.0,
