@@ -17,6 +17,7 @@ use rever_snapshot::snapshot::{
     RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
 };
 use rever_tools_api::caller::is_external;
+use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
     BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
     ToolRegistry, one_line, outside_may_load,
@@ -793,6 +794,8 @@ gesture_tool!(
 
 /// One `browser_tabs` row: index, selected mark, stable id, owner as the caller sees
 /// it, URL and title. The page's own text comes last, on one line and cut short.
+/// A caller outside the app sees a tab the user holds by its address without query
+/// and fragment (a code can ride there) and no title; the row stays so it can wait.
 fn tab_rows(tabs: &[TabInfo]) -> String {
     let outside = is_external();
     let rows: Vec<String> = tabs
@@ -800,16 +803,24 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
         .enumerate()
         .map(|(i, t)| {
             let mark = if t.active { " *" } else { "  " };
-            let title = if t.title.is_empty() {
+            let held = outside && t.control.as_ref().is_some_and(ControlState::user_has_it);
+            let title = if held {
+                "(hidden)".to_owned()
+            } else if t.title.is_empty() {
                 "(untitled)".to_owned()
             } else {
                 one_line(&t.title)
+            };
+            let url = if held {
+                t.url.split(['?', '#']).next().unwrap_or_default()
+            } else {
+                &t.url
             };
             let owner = t.owner_text(outside);
             format!(
                 "{i}{mark} t{} {owner} {} {title}",
                 t.number,
-                one_line(&url_for_caller(&t.url))
+                one_line(&url_for_caller(url))
             )
         })
         .collect();
@@ -3646,6 +3657,32 @@ mod tests {
             gone,
             mine,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_sees_a_held_tab_without_its_query_or_title() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        let mut held = tab(2, TabOwner::Agent);
+        held.url = "https://bank.test/verify?code=MARKER#MARKER".to_owned();
+        held.title = "MARKER inbox".to_owned();
+        held.control = Some(ControlState::UserTookOver);
+        let mut free = tab(3, TabOwner::Agent);
+        free.title = "Shop".to_owned();
+        *browser.tabs.lock().unwrap() = vec![held, free];
+        let list = json!({ "action": "list" });
+        let outside = as_external(call(&BrowserTabs, &ctx, list.clone()))
+            .await
+            .unwrap();
+        assert!(!outside.contains("MARKER"), "{outside}");
+        assert!(
+            outside.contains("t2 agent https://bank.test/verify (hidden)"),
+            "{outside}"
+        );
+        assert!(outside.contains("https://3.test/ Shop"), "{outside}");
+        // The app's own agents see the whole row.
+        let inside = call(&BrowserTabs, &ctx, list).await.unwrap();
+        assert!(inside.contains("code=MARKER"), "{inside}");
     }
 
     #[tokio::test(start_paused = true)]
