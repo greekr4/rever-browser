@@ -506,6 +506,21 @@ fn record(
     handoff::mark_held(&mut store, held, &id, tab);
 }
 
+/// A dialog as `dialog_history` keeps it. Its address is that of the tab that opened
+/// it, never the shown tab's: that one may be a tab the user holds.
+fn dialog_record(tabs: &[Tab], tab: TabId, kind: &str, message: &str, held: bool) -> DialogRecord {
+    let url = tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone());
+    DialogRecord {
+        ts: now_ms(),
+        kind: kind.to_owned(),
+        message: message.to_owned(),
+        url: url.unwrap_or_default(),
+        answer: None,
+        tab: tab.0,
+        user_held: held,
+    }
+}
+
 /// Records a request an intercept rule or the scan fence answered, which the tap
 /// never sees: marked as [`record`] marks the tap's.
 fn note_answered(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, patch: RequestPatch) {
@@ -4771,15 +4786,8 @@ impl Browser {
                 if self.dialog_log.len() >= 200 {
                     self.dialog_log.remove(0);
                 }
-                self.dialog_log.push(DialogRecord {
-                    ts: now_ms(),
-                    kind: kind.to_owned(),
-                    message: dialog.message().to_owned(),
-                    url: self.tabs[self.active].url.clone(),
-                    answer: None,
-                    tab: tab.0,
-                    user_held: held,
-                });
+                let record = dialog_record(&self.tabs, tab, kind, dialog.message(), held);
+                self.dialog_log.push(record);
                 let opened = self.dialog_log.len() - 1;
                 let answered = |by: &str, accept| {
                     Some(DialogAnswer {
@@ -6395,6 +6403,26 @@ mod tests {
         assert!(marked("ws"));
         assert!(marked("beacon"));
         assert!(!marked("other"));
+    }
+
+    #[test]
+    fn a_dialog_names_the_tab_that_opened_it_and_not_the_shown_one() {
+        // The user holds the shown tab; an agent tab behind it opens an alert.
+        let shown = Tab::new(
+            TabId(1),
+            SpaceId(0),
+            "https://bank.test/verify?code=MARKER".to_owned(),
+            "".into(),
+        );
+        let agent = Tab::new(
+            TabId(2),
+            SpaceId(0),
+            "https://shop.test/".to_owned(),
+            "".into(),
+        );
+        let record = dialog_record(&[shown, agent], TabId(2), "alert", "Saved", false);
+        assert_eq!(record.url, "https://shop.test/");
+        assert!(!serde_json::to_string(&record).unwrap().contains("MARKER"));
     }
 
     #[test]
