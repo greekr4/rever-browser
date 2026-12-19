@@ -1,11 +1,6 @@
 <div align="center">
 
-<img src="./docs/media/logo.png" alt="rever-browser" width="720" />
-
 ### A browser for reverse-engineering web APIs with your coding agent
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
-[![Rust CI](https://github.com/greekr4/rever-browser/actions/workflows/rust-ci.yml/badge.svg)](./.github/workflows/rust-ci.yml)
 
 [한국어](./README.ko.md)
 
@@ -13,40 +8,75 @@
 
 </div>
 
-> **macOS only (Apple Silicon).** On November 19, 2026 a Rust rewrite (GPUI and Servo) replaced the Electron app. Download the signed app below, or build it from source.
+> **macOS only (Apple Silicon).**
 
-## What it does
+## What it is
 
-rever is a desktop browser written in Rust. A [GPUI](https://github.com/zed-industries/gpui) window hosts the [Servo](https://servo.org) engine. You browse a site in a normal tab, and the agent works on the requests that tab makes.
+Rever is a desktop browser you keep installed and signed in. Coding agents such as Claude Code and Codex use it through `revb`, a command line tool that ships inside the app. You sign in to sites yourself. The agent then browses with your session and reads the requests those pages make.
 
-- **One shared browser.** You see every step the agent takes in the real tab.
+Rever is written in Rust. A [GPUI](https://github.com/zed-industries/gpui) window hosts the [Servo](https://servo.org) engine. We picked them to keep memory low, so many tabs and several agents can run at the same time.
+
+## Set up
+
+1. Download the dmg from the [latest release](https://github.com/greekr4/rever-browser/releases/latest), open it and drag the app to Applications. The app is signed but not notarized yet, so macOS blocks the first start. Allow it in System Settings under Privacy & Security with **Open Anyway**.
+2. Install the CLI and the skill:
+
+   ```bash
+   "/Applications/Rever Browser.app/Contents/MacOS/revb" install
+   ```
+
+   This links `~/.local/bin/revb` to the app's CLI and writes the `rever` skill to `~/.claude/skills`, and to `~/.codex/skills` when Codex is installed. A skill folder revb did not write is moved to `skills-backup/rever-<date>` first. `revb uninstall` removes only what `revb install` wrote.
+3. Sign in to the sites you need inside Rever. Then ask your agent to use Rever.
+
+If Rever is not running, `revb` starts it in the background. Run `revb upgrade` yourself when a new release is out.
+
+## What an agent may do
+
+An agent outside Rever may:
+
+- open pages and switch tabs
+- click and type
+- scroll and choose options
+- wait for a page, an element or a request
+- read the page and the traffic Rever captured, with credential headers and tokens masked
+
+It may not:
+
+- read cookies or storage
+- run script of its choosing
+- send or replay requests
+- probe a site
+
+A refused call says so, and `revb` exits with status 3.
+
+Two actions go through you every time. Uploading a file and clearing one site's cookies and storage both wait until you press Allow on the tab in Rever.
+
+An outside agent cannot type into password, one-time code or card fields. Signing in is your step.
+
+## Handing a tab to you
+
+When a page needs a person, such as a sign in or a CAPTCHA, the agent hands the tab to you. A pill on that tab shows why, with **Continue** and **Stop**. Do the step and press Continue, and the agent picks up from there. Stop ends its work on that site.
+
+While you hold the tab the agent cannot read it or drive it. When it gets the tab back, it does not see what was sent while you had it.
+
+## Several agents at once
+
+Tabs an agent opens are marked as its own. An agent cannot close your tabs, and it cannot drive a tab another agent is using. Rever tells agents apart by the process that runs `revb`, so there is nothing to set up.
+
+## In the app
+
 - **Live capture.** The engine's network layer records every request and WebSocket message.
-- **API Map.** List and compare requests. Every endpoint the site calls shows up on one map.
+- **API Map.** Every endpoint the site calls shows up on one map. List requests and compare them.
 - **Code analysis.** Search and deobfuscate JavaScript bundles. Recover source maps and decompile WASM. Hook Web Crypto to catch keys and signatures as they are used.
 - **Replay and edit.** Resend a captured request with the tab's own cookies and TLS, and change it until it works on its own.
 - **Automation.** Save a working flow as a macro, or export a request as a CLI command or Python code.
-- **Red Team mode.** Pick a target and it signs up, logs in, checks pages in parallel and writes a findings report. Requests that change data only go to your own machine and the lab targets you list.
-- **Profiles.** Each profile keeps its own cookies. You can import logged-in sessions from Chromium browsers, Firefox and Safari.
+- **API Scan.** Visits a site's pages and maps the API they call into a report.
+- **Red Team scan.** Pick a target you may test. It signs up and logs in, then checks pages in parallel and writes a findings report. Requests that change data only go to loopback and lab hosts, or to hosts you have proven you own.
+- **Profiles.** Each profile keeps its own cookies. You can bring a signed-in session over from Chrome and other Chromium browsers.
 
-## Install (macOS)
+The scans run their own agent workers, so they need `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
 
-Download `rever-browser-0.3.0-arm64.dmg` from the [v0.3.0 release](https://github.com/greekr4/rever-browser/releases/tag/v0.3.0), open it and drag the app to Applications. Apple Silicon only.
-
-The app is signed with a Developer ID but not notarized yet. On the first launch, right-click the app and choose **Open**, then confirm the dialog. After that it opens normally.
-
-The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
-
-Prefer to build it yourself? See the quick start below.
-
-## Use it from Claude Code or Codex
-
-```bash
-"/Applications/Rever Browser.app/Contents/MacOS/revb" install
-```
-
-This links `~/.local/bin/revb` to the app's CLI and writes the `rever` skill to `~/.claude/skills` (and `~/.codex/skills` when Codex is installed). A skill folder it did not write is moved to `skills-backup/rever-<date>` beside the skills folder. Sign in to sites inside Rever, then ask your agent to use Rever. Outside agents can read pages and captured traffic with credential headers masked, and drive the tabs (navigate, click, type, scroll, switch tabs). Typing into a password field, running script, replaying or sending requests, and cookie or storage reads are refused. Rever's own agents keep full access: the app tells them apart by process, not by a key. `revb uninstall` removes what `revb install` wrote.
-
-## Quick start
+## Build from source
 
 Paste this into Claude Code or any coding agent that can run a shell:
 
@@ -64,7 +94,7 @@ cargo build -p revb
 cargo run -p rever -- <url>       # the first build compiles Servo and takes a while
 ```
 
-The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
+`revb install` works from the app bundle only, so use the release app for the agent setup above.
 
 ## Status
 
