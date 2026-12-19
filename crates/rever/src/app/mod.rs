@@ -365,7 +365,12 @@ fn theme_name(mode: ThemeMode) -> &'static str {
 }
 
 /// Runs on Servo's network threads: record what the tap saw.
-fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: NetworkTapEvent) {
+fn record(
+    store: &Mutex<TrafficStore>,
+    held: &handoff::HeldTabs,
+    downloads: &DownloadState,
+    event: NetworkTapEvent,
+) {
     fn headers<'a>(pairs: impl Iterator<Item = (&'a str, &'a [u8])>) -> Headers {
         let mut map = Headers::new();
         for (name, value) in pairs {
@@ -488,6 +493,7 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
             }
         }
     };
+    let (id, tab) = (patch.request_id.clone(), patch.tab_id);
     let mut store = store.lock().unwrap();
     let tab_id = store.get(&patch.request_id).and_then(|entry| entry.tab_id);
     store.upsert(patch, now_ms());
@@ -495,6 +501,7 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
         script.tab_id = tab_id;
         store.upsert(script, now_ms());
     }
+    handoff::mark_held(&mut store, held, &id, tab);
 }
 
 /// Inline scripts of one page kept as entries: each takes a slot of the store's ring.
@@ -529,7 +536,7 @@ fn inline_script_patches(id: &str, page: &str, status: u16, html: &str) -> Vec<R
 /// The WebSocket events the tap emits: a connection becomes a store entry the
 /// websocket tools filter on (resource type "WebSocket", status 101); frames
 /// append to that entry so get_ws_frames can read them back.
-fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
+fn record_ws(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, event: NetworkTapEvent) {
     let (id, frame) = match event {
         NetworkTapEvent::WebSocketOpened {
             id,
@@ -544,7 +551,7 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
             };
             url.as_mut_url().set_scheme(scheme).ok();
             let patch = RequestPatch {
-                request_id: id,
+                request_id: id.clone(),
                 url: Some(url.to_string()),
                 method: Some("GET".to_owned()),
                 resource_type: Some("WebSocket".to_owned()),
@@ -553,7 +560,9 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
                 tab_id: webview_id,
                 ..RequestPatch::default()
             };
-            store.lock().unwrap().upsert(patch, now_ms());
+            let mut store = store.lock().unwrap();
+            store.upsert(patch, now_ms());
+            handoff::mark_held(&mut store, held, &id, webview_id);
             return;
         }
         NetworkTapEvent::WebSocketFrame {
@@ -579,7 +588,9 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
         // Only the WebSocket variants belong here.
         _ => return,
     };
-    store.lock().unwrap().append_ws_frame(&id, frame);
+    let mut store = store.lock().unwrap();
+    store.append_ws_frame(&id, frame);
+    handoff::mark_held(&mut store, held, &id, None);
 }
 
 /// A tab nobody showed or drove for this long is put to sleep, as Chrome's Memory
@@ -1921,17 +1932,15 @@ impl Browser {
             let downloads = downloads.clone();
             let held = held_tabs.clone();
             net::tap::set_network_tap(move |event| {
-                let (id, tab) = handoff::tap_request(&event);
                 match &event {
                     NetworkTapEvent::WebSocketOpened { .. }
                     | NetworkTapEvent::WebSocketFrame { .. } => {
-                        record_ws(&store, event);
+                        record_ws(&store, &held, event);
                     }
                     NetworkTapEvent::Request { .. } | NetworkTapEvent::Response { .. } => {
-                        record(&store, &downloads, event);
+                        record(&store, &held, &downloads, event);
                     }
                 }
-                handoff::mark_held(&store, &held, &id, tab);
                 changed.store(true, Ordering::Relaxed);
                 let _ = wake.unbounded_send(());
             });
@@ -6337,11 +6346,47 @@ mod tests {
         assert_eq!(patches.len(), MAX_INLINE_SCRIPTS);
     }
 
+    fn tap_request(id: &str, tab: Option<u64>) -> NetworkTapEvent {
+        NetworkTapEvent::Request {
+            id: id.to_owned(),
+            url: "http://127.0.0.1:8099/login".parse().unwrap(),
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+            body: b"code=1".to_vec(),
+            body_truncated: false,
+            destination: String::new(),
+            webview_id: tab,
+        }
+    }
+
+    #[test]
+    fn a_held_tabs_capture_is_stored_already_marked() {
+        // Marked under the lock it is stored with, so no reader sees it unmarked.
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        held.lock().unwrap().insert(7);
+        let downloads = DownloadState::default();
+        record(&store, &held, &downloads, tap_request("held", Some(7)));
+        record(&store, &held, &downloads, tap_request("other", Some(8)));
+        let opened = NetworkTapEvent::WebSocketOpened {
+            id: "ws".to_owned(),
+            url: "ws://127.0.0.1:8099/ws".parse().unwrap(),
+            webview_id: Some(7),
+        };
+        record_ws(&store, &held, opened);
+        let store = store.lock().unwrap();
+        let marked = |id: &str| store.get(id).unwrap().user_held;
+        assert!(marked("held"));
+        assert!(marked("ws"));
+        assert!(!marked("other"));
+    }
+
     #[test]
     fn records_websocket_events_as_connection_entry_with_frames() {
         let store = Mutex::new(TrafficStore::default());
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketOpened {
                 id: "ws-1".to_owned(),
                 url: "ws://127.0.0.1:8779/ws".parse().unwrap(),
@@ -6357,6 +6402,7 @@ mod tests {
 
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketFrame {
                 id: "ws-1".to_owned(),
                 outgoing: true,
@@ -6366,6 +6412,7 @@ mod tests {
         );
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketFrame {
                 id: "ws-1".to_owned(),
                 outgoing: false,
@@ -6409,6 +6456,7 @@ mod tests {
         );
         record(
             &store,
+            &handoff::HeldTabs::default(),
             &DownloadState::default(),
             NetworkTapEvent::Request {
                 id: "ws-2".to_owned(),
@@ -6423,6 +6471,7 @@ mod tests {
         );
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketOpened {
                 id: "ws-2".to_owned(),
                 url: "ws://127.0.0.1:8099/ws".parse().unwrap(),

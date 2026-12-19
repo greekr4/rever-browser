@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::Context;
-use net::tap::NetworkTapEvent;
 use rever_core::traffic::{RequestPatch, TrafficStore};
 use rever_tools_api::handoff::{
     Approval, ApprovalKind, ControlState, UserOutcome, handed_off, user_control_refusal,
@@ -30,30 +29,17 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 /// The engine ids of the tabs the user holds now, shared with the network tap.
 pub(crate) type HeldTabs = Arc<Mutex<HashSet<u64>>>;
 
-/// The request an event of the tap belongs to, and its tab when the event says.
-pub(crate) fn tap_request(event: &NetworkTapEvent) -> (String, Option<u64>) {
-    match event {
-        NetworkTapEvent::Request { id, webview_id, .. }
-        | NetworkTapEvent::WebSocketOpened { id, webview_id, .. } => (id.clone(), *webview_id),
-        NetworkTapEvent::Response { id, .. } | NetworkTapEvent::WebSocketFrame { id, .. } => {
-            (id.clone(), None)
-        }
-    }
-}
-
 /// Mark the stored request `id` when its tab is held now: something the user sent
 /// or got there (a sign in, a code) stays private to them. A page's inline scripts
-/// are marked with it. Call it after the event is stored.
-pub(crate) fn mark_held(store: &Mutex<TrafficStore>, held: &HeldTabs, id: &str, tab: Option<u64>) {
+/// are marked with it. Call it under the store lock the event was stored with, so
+/// no reader sees the row unmarked.
+pub(crate) fn mark_held(store: &mut TrafficStore, held: &HeldTabs, id: &str, tab: Option<u64>) {
     let held = held
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.is_empty() {
         return;
     }
-    let mut store = store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(tab) = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id)) else {
         return;
     };
@@ -962,18 +948,21 @@ mod tests {
                     1,
                 );
             };
+            let mark = |id: &str, tab: Option<u64>| {
+                mark_held(&mut store.lock().unwrap(), &held, id, tab);
+            };
             let marked = |id: &str| store.lock().unwrap().get(id).unwrap().user_held;
             send("before", 7);
-            mark_held(&store, &held, "before", Some(7));
+            mark("before", Some(7));
             held.lock().unwrap().insert(7);
             send("during", 7);
-            mark_held(&store, &held, "during", Some(7));
+            mark("during", Some(7));
             send("other", 8);
-            mark_held(&store, &held, "other", Some(8));
+            mark("other", Some(8));
             // A response finds its tab in the store.
-            mark_held(&store, &held, "before", None);
+            mark("before", None);
             held.lock().unwrap().clear();
-            mark_held(&store, &held, "during", None);
+            mark("during", None);
             assert!(marked("during"));
             assert!(marked("before"), "answered while held");
             assert!(!marked("other"));
