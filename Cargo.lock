@@ -6708,7 +6708,7 @@ dependencies = [
 
 [[package]]
 name = "revb"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -6724,7 +6724,7 @@ dependencies = [
 
 [[package]]
 name = "rever"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "cookie 0.18.2",
@@ -6883,7 +6883,7 @@ dependencies = [
 
 [[package]]
 name = "rever-control-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "getrandom 0.3.4",
  "rever-control",
