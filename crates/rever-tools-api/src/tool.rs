@@ -494,6 +494,9 @@ pub struct DialogRecord {
     /// agent of its own tabs' dialogs only; 0 when unknown.
     #[serde(skip)]
     pub tab: u32,
+    /// Opened while the user held its tab: a caller outside the app never sees it.
+    #[serde(skip)]
+    pub user_held: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
