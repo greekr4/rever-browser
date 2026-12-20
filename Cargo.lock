@@ -7035,6 +7035,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "html5ever 0.39.0",
+ "libc",
  "markup5ever_rcdom",
  "rever-analysis",
  "rever-core",
@@ -7042,6 +7043,7 @@ dependencies = [
  "rever-scope",
  "rever-snapshot",
  "rever-tools-api",
+ "rever-ui-menus",
  "serde",
  "serde_json",
  "tokio",
