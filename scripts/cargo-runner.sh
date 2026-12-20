@@ -11,4 +11,8 @@ if [ -z "$CI" ] && [ -z "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
   (cd "$root" && env -i HOME="$HOME" PATH="$PATH" nohup nice python3 scripts/sweep-target.py \
     >target/sweep.log 2>&1 &)
 fi
+# The [env] Python pins are for SpiderMonkey's build only; keep them out of the app.
+case "$PIP_CONSTRAINT" in
+  */scripts/mozjs-python-constraints.txt) unset PIP_CONSTRAINT UV_CONSTRAINT ;;
+esac
 exec "$@"

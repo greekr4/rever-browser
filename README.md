@@ -32,7 +32,7 @@ rever is a desktop browser written in Rust. A [GPUI](https://github.com/zed-indu
 
 Download `rever-browser-0.3.0-arm64.dmg` from the [v0.3.0 release](https://github.com/greekr4/rever-browser/releases/tag/v0.3.0), open it and drag the app to Applications. Apple Silicon only.
 
-The app is signed with a Developer ID but not notarized yet. On the first launch, right-click the app and choose **Open**, then confirm the dialog. After that it opens normally.
+The app is signed with a Developer ID but not notarized yet, so macOS blocks the first launch. Open the app once and click **Done**. Then go to **System Settings > Privacy & Security**, click **Open Anyway** next to the message about Rever Browser and confirm with your password. After that it opens normally.
 
 The built-in agent needs `claude` (Claude Code) on your PATH. Install `webcrack` if you want JavaScript deobfuscation.
 

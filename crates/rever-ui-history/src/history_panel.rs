@@ -197,16 +197,20 @@ pub fn favicon_host(url: &str) -> Option<String> {
     url_hostname(url).filter(|host| !host.is_empty())
 }
 
-/// Google's s2 service resolves a site's real favicon by hostname.
-pub fn favicon_url(host: &str) -> String {
-    format!("https://www.google.com/s2/favicons?domain={host}&sz=32")
+/// The letter drawn for a host with no saved icon: its first letter or digit after
+/// `www.`, upper case. No icon is ever asked of a third party, which would leak the host.
+pub fn favicon_letter(host: &str) -> Option<char> {
+    let name = host.strip_prefix("www.").unwrap_or(host);
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
 }
 
 /// Where the host keeps the icons of the pages it has shown, one `<host>.png` each.
 static FAVICON_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The host saves a page's icon under [`favicon_file`]; those are shown before asking
-/// the network, which needs an HTTP client the application may not have.
+/// The host saves a page's icon under [`favicon_file`]; a host without one gets a
+/// letter tile, never a network request.
 pub fn set_favicon_dir(dir: PathBuf) {
     let _ = FAVICON_DIR.set(dir);
 }
@@ -224,23 +228,34 @@ fn favicon_file_in(dir: &Path, host: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{host}.png")))
 }
 
-/// The `Favicon` component, shared with the bookmark bar: the site's icon, a grey square
-/// for a URL without a host, and an empty square of the same size while the icon is
-/// loading or when it cannot be loaded. The icon is fetched with the application's HTTP
-/// client; a host that sets none gets the empty square.
+/// The `Favicon` component, shared with the bookmark bar: the icon the page itself gave
+/// (saved by the host), otherwise a grey square with the host's first letter, and a
+/// plain grey square for a URL without a host or an icon file that cannot be loaded.
 pub(crate) fn favicon(url: &str, placeholder: Rgba) -> AnyElement {
-    let square = || div().size(px(16.0)).flex_none().rounded(px(2.0));
-    match favicon_host(url) {
-        None => square().bg(placeholder).into_any_element(),
-        Some(host) => match favicon_file(&host).filter(|file| file.is_file()) {
-            Some(file) => img(file),
-            None => img(favicon_url(&host)),
-        }
-        .size(px(16.0))
-        .flex_none()
-        .rounded(px(2.0))
-        .with_fallback(move || square().into_any_element())
-        .into_any_element(),
+    let square = move || {
+        div()
+            .size(px(16.0))
+            .flex_none()
+            .rounded(px(2.0))
+            .bg(placeholder)
+    };
+    let Some(host) = favicon_host(url) else {
+        return square().into_any_element();
+    };
+    match favicon_file(&host).filter(|file| file.is_file()) {
+        Some(file) => img(file)
+            .size(px(16.0))
+            .flex_none()
+            .rounded(px(2.0))
+            .with_fallback(move || square().into_any_element())
+            .into_any_element(),
+        None => square()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.0))
+            .children(favicon_letter(&host).map(String::from))
+            .into_any_element(),
     }
 }
 
@@ -954,11 +969,12 @@ mod tests {
     }
 
     #[test]
-    fn favicon_url_passes_host_and_size_32_to_google_s2() {
-        assert_eq!(
-            favicon_url("github.com"),
-            "https://www.google.com/s2/favicons?domain=github.com&sz=32"
-        );
+    fn favicon_letter_is_first_letter_of_host_without_www() {
+        assert_eq!(favicon_letter("github.com"), Some('G'));
+        assert_eq!(favicon_letter("www.example.org"), Some('E'));
+        assert_eq!(favicon_letter("127.0.0.1"), Some('1'));
+        assert_eq!(favicon_letter("[::1]"), Some('1'));
+        assert_eq!(favicon_letter("..."), None);
     }
 
     #[test]

@@ -87,9 +87,19 @@ fi
 # Changing the load paths broke the signatures; Apple Silicon runs nothing unsigned.
 # The hardened runtime (--options runtime) blocks JIT, so the JS engine needs the
 # entitlements; sign before the dmg is built so it carries the signed app.
+identity="${SIGN_IDENTITY:--}"
+entitlements=resources/rever.entitlements
+if [ "$identity" = "-" ]; then
+  # An ad hoc signature has no Team ID, so library validation would refuse the bundled
+  # libdav1d and the app would die at launch. Developer ID signing keeps the file as is.
+  entitlements=$(mktemp -t rever-entitlements)
+  cp resources/rever.entitlements "$entitlements"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$entitlements"
+fi
 codesign --force --deep --options runtime \
-  --entitlements resources/rever.entitlements \
-  --sign "${SIGN_IDENTITY:--}" "$app"
+  --entitlements "$entitlements" \
+  --sign "$identity" "$app"
+[ "$entitlements" = resources/rever.entitlements ] || rm -f "$entitlements"
 
 dmg="dist/rever-browser-$version-$(uname -m).dmg"
 rm -f "$dmg"
