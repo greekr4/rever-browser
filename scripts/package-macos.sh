@@ -93,13 +93,14 @@ if [ "$identity" = "-" ]; then
   # An ad hoc signature has no Team ID, so library validation would refuse the bundled
   # libdav1d and the app would die at launch. Developer ID signing keeps the file as is.
   entitlements=$(mktemp -t rever-entitlements)
+  # Removed on any exit, so a failed codesign under set -e leaves no copy behind.
+  trap 'rm -f "$entitlements"' EXIT
   cp resources/rever.entitlements "$entitlements"
   /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "$entitlements"
 fi
 codesign --force --deep --options runtime \
   --entitlements "$entitlements" \
   --sign "$identity" "$app"
-[ "$entitlements" = resources/rever.entitlements ] || rm -f "$entitlements"
 
 dmg="dist/rever-browser-$version-$(uname -m).dmg"
 rm -f "$dmg"

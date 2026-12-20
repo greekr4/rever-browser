@@ -16,7 +16,7 @@ By default `mozjs_sys` downloads a prebuilt SpiderMonkey static library from the
 MOZJS_FROM_SOURCE=1 cargo build -p rever
 ```
 
-`apply-rust-patches.sh` checks every crate it downloads against the sha256 in `patches/SHA256SUMS`. The Python packages SpiderMonkey's configure step installs are pinned in `scripts/mozjs-python-constraints.txt`.
+`apply-rust-patches.sh` checks every crate it downloads against the sha256 in `patches/SHA256SUMS`. The Python packages SpiderMonkey's configure step installs are pinned in `scripts/mozjs-python-constraints.txt`. pip and uv split `PIP_CONSTRAINT` and `UV_CONSTRAINT` on spaces, so the checkout path must not contain a space, or the pin is silently dropped.
 
 `rust-toolchain.toml` pins Rust 1.100.0. Run `rustup toolchain install` in the repo once to install it.
 
