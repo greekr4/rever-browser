@@ -12,7 +12,11 @@ if [ -z "$CI" ] && [ -z "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
     >target/sweep.log 2>&1 &)
 fi
 # The [env] Python pins are for SpiderMonkey's build only; keep them out of the app.
+# Each is checked on its own: a user's own value for either one stays.
 case "$PIP_CONSTRAINT" in
-  */scripts/mozjs-python-constraints.txt) unset PIP_CONSTRAINT UV_CONSTRAINT ;;
+  */scripts/mozjs-python-constraints.txt) unset PIP_CONSTRAINT ;;
+esac
+case "$UV_CONSTRAINT" in
+  */scripts/mozjs-python-constraints.txt) unset UV_CONSTRAINT ;;
 esac
 exec "$@"
