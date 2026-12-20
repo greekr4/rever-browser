@@ -200,7 +200,7 @@ impl Render for BookmarkBar {
                     .on_click(
                         cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(OpenUrl(url.clone()))),
                     )
-                    .child(favicon(&bookmark.url, theme.surface_3))
+                    .child(favicon(&bookmark.url, &theme))
                     .child(
                         // The set width goes one level below the chip's flex item: a flex
                         // item is first measured for its content size, ignoring its own.

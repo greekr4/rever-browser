@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, PromptButton,
-    PromptLevel, Rgba, ScrollHandle, StyledImage, Window, div, img, prelude::*, px,
+    PromptLevel, ScrollHandle, StyledImage, Window, div, img, prelude::*, px,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
@@ -231,7 +231,10 @@ fn favicon_file_in(dir: &Path, host: &str) -> Option<PathBuf> {
 /// The `Favicon` component, shared with the bookmark bar: the icon the page itself gave
 /// (saved by the host), otherwise a grey square with the host's first letter, and a
 /// plain grey square for a URL without a host or an icon file that cannot be loaded.
-pub(crate) fn favicon(url: &str, placeholder: Rgba) -> AnyElement {
+/// The letter takes `text_2`, not the parent's color, so it reads on `surface_3` in
+/// both modes.
+pub(crate) fn favicon(url: &str, theme: &Theme) -> AnyElement {
+    let placeholder = theme.surface_3;
     let square = move || {
         div()
             .size(px(16.0))
@@ -254,6 +257,7 @@ pub(crate) fn favicon(url: &str, placeholder: Rgba) -> AnyElement {
             .items_center()
             .justify_center()
             .text_size(px(10.0))
+            .text_color(theme.text_2)
             .children(favicon_letter(&host).map(String::from))
             .into_any_element(),
     }
@@ -578,7 +582,7 @@ impl Render for HistoryPanel {
                                 .font_family(MONO_FONT)
                                 .child(time_label(entry.visited_at, &Local)),
                         )
-                        .child(favicon(&entry.url, theme.surface_3))
+                        .child(favicon(&entry.url, &theme))
                         .child(entry_text(entry, &theme))
                         .into_any_element()
                 }
