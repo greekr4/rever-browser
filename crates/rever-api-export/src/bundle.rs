@@ -11,6 +11,9 @@ use url::Url;
 /// The bundle version this rever reads. A bundle with a greater `version` is refused.
 pub const BUNDLE_VERSION: u32 = 1;
 pub const KIND: &str = "rever-api";
+/// The User-Agent a call and the curl script send when the bundle names none.
+/// Some APIs refuse a request without one.
+pub const USER_AGENT: &str = "rever-api";
 /// Whether rever's own path sweep could have sent the calls of `command`: a GET of a
 /// sweep path with no query and no body. The sweep fetches inside the page, so the
 /// capture cannot tell these calls from the page's own; a page call that carries a

@@ -13,7 +13,7 @@ use rever_core::time::to_iso_string;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::bundle::{ApiBundle, Auth, AuthMode};
+use crate::bundle::{ApiBundle, Auth, AuthMode, USER_AGENT};
 
 /// The name of each file of the folder.
 pub const API_JSON: &str = "api.json";
@@ -31,9 +31,6 @@ pub const GITIGNORE: &str = ".gitignore";
 pub fn default_root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads")
 }
-
-/// The User-Agent the curl script sends until the user changes it to their own.
-const UA: &str = "rever-api";
 
 /// Why an export folder could not be written. The path comes first, as
 /// [`LoadError`](crate::bundle::LoadError) does.
@@ -124,6 +121,16 @@ impl Export {
         sign_in: Option<SignIn>,
     ) -> Self {
         let keeps_sign_in = bundle.sign_in.is_some();
+        // `api.json` names the User-Agent the curl script and a call send.
+        if !bundle
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("user-agent"))
+        {
+            bundle
+                .headers
+                .insert("user-agent".to_owned(), USER_AGENT.to_owned());
+        }
         let secrets = sign_in.map(|sign_in| {
             bundle.auth = Auth {
                 mode: AuthMode::File,
@@ -314,14 +321,24 @@ pub(crate) fn cli_data(bundle: &ApiBundle) -> CliData {
 /// things the export cannot say for itself.
 fn curl_script(bundle: &ApiBundle) -> String {
     format!(
-        "BASE={}\nUA=\"{UA}\"\n\
+        "BASE={}\nUA={}\n\
          # No sign-in is in this script or in api.json. README.md says where a sign-in goes.\n\
          # Copy one command at a time. Do not run the file whole: it lists the write endpoints too.\n\
          {}\n",
         // `api.json` may be edited by hand: the base is one word whatever it holds.
         single_quoted(&bundle.base_url),
+        single_quoted(user_agent(bundle)),
         export_curl(&cli_data(bundle)),
     )
+}
+
+/// The User-Agent `bundle` names, or [`USER_AGENT`].
+fn user_agent(bundle: &ApiBundle) -> &str {
+    bundle
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map_or(USER_AGENT, |(_, value)| value.as_str())
 }
 
 /// `rever api call` of the first endpoint, the line the CLI export copies.
@@ -646,9 +663,15 @@ mod tests {
                     bundle.base_url.as_str(),
                     bundle.writes,
                     bundle.auth.mode,
-                    bundle.headers.len(),
+                    bundle.headers.iter().collect::<Vec<_>>(),
                 ),
-                ("a.test", "https://a.test", false, AuthMode::None, 0)
+                (
+                    "a.test",
+                    "https://a.test",
+                    false,
+                    AuthMode::None,
+                    vec![(&"user-agent".to_owned(), &"rever-api".to_owned())]
+                )
             );
         }
 
@@ -681,7 +704,7 @@ mod tests {
                 lines[..4],
                 [
                     "BASE='https://a.test'",
-                    "UA=\"rever-api\"",
+                    "UA='rever-api'",
                     "# No sign-in is in this script or in api.json. README.md says where a sign-in goes.",
                     "# Copy one command at a time. Do not run the file whole: it lists the write endpoints too.",
                 ]
