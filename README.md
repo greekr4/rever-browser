@@ -23,12 +23,7 @@ Your coding agent browses them through `revb` and reads the API calls behind eac
 
 Rever is a desktop browser that records every request its tabs make. Two scans are at its heart.
 
-- **API Scan** drives the site for you and maps every API it reaches, including calls that only fire when you click or type. On a site you do not own, requests that would change data are recorded but never sent.
-
-  <a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="API Scan exploring Wikipedia with five agents while the safety fence holds requests that change data." width="800" /></a>
-
-  <sub>Running on Wikipedia, a public site, with the safety fence on.</sub>
-
+- **API Scan** drives the site for you and maps every API it reaches, including calls that only fire when you click or type. On a site you do not own, requests that would change data are recorded but never sent. The scan ends with a report, and the APIs it found can be saved as a CLI.
 - **Red Team** checks the site for security holes and writes a findings report. Aggressive probes only run against loopback, lab hosts and hosts you have verified you own.
 
 You can also work by hand. The API Map shows every endpoint a site calls, and in the Repeater you edit a request, send it and read the response.
@@ -52,7 +47,31 @@ If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a ne
 
 ## Cases
 
-Each case starts with one question to the agent.
+Each case starts with one question.
+
+### What does API Scan find on Wikipedia?
+
+<img src="./docs/media/readme/api-scan.png" alt="Rever's API Scan on Wikipedia with five agents exploring pages side by side, an activity log of their clicks, and the page and endpoint counters in the header." width="800" />
+
+Five agents clicked through Wikipedia and found `GET /w/api.php` and `GET /w/rest.php/v1/search/title`, and page previews came from `GET /api/rest_v1/page/summary/<title>`. The safety fence was on, so requests that would change data were recorded but not sent.
+
+### What do I get when the scan ends?
+
+<img src="./docs/media/readme/report.png" alt="Rever's API Scan report for en.wikipedia.org with the overview counts and an API map of seven endpoints." width="800" />
+
+Rever opens an HTML report in a new tab. It counts reads and writes apart and draws an API map from each host through its paths to every endpoint, with its method and status.
+
+### Can I call those APIs right away?
+
+<img src="./docs/media/readme/export.png" alt="The CLI export part of the Rever report: one generated command per Wikipedia endpoint with its flags." width="800" />
+
+<img src="./docs/media/readme/export-run.png" alt="A terminal listing the exported Wikipedia CLI and running its title search command, which returns three matching articles." width="800" />
+
+Yes. **Export CLI** in the Scan panel saves `api.json` with one command per endpoint, and `rever`, the app's own binary in `Contents/MacOS`, runs them:
+
+```bash
+rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
+```
 
 ### What does Google Translate send when you translate a sentence?
 

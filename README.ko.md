@@ -23,12 +23,7 @@
 
 Rever는 탭이 보내는 모든 요청을 기록하는 데스크톱 브라우저입니다. 중심에는 스캔 두 가지가 있습니다.
 
-- **API Scan**은 사이트를 직접 움직이며 닿는 API를 모두 지도에 담습니다. 클릭하거나 입력해야만 나가는 호출도 들어갑니다. 내 것이 아닌 사이트에서는 데이터를 바꾸는 요청을 기록만 하고 보내지 않습니다.
-
-  <a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="API Scan이 에이전트 다섯 개로 위키백과를 탐색하고 안전 펜스가 데이터를 바꾸는 요청을 붙잡아 둡니다." width="800" /></a>
-
-  <sub>공개 사이트인 위키백과에서 안전 펜스를 켜고 돌린 화면입니다.</sub>
-
+- **API Scan**은 사이트를 직접 움직이며 닿는 API를 모두 지도에 담습니다. 클릭하거나 입력해야만 나가는 호출도 들어갑니다. 내 것이 아닌 사이트에서는 데이터를 바꾸는 요청을 기록만 하고 보내지 않습니다. 스캔이 끝나면 리포트가 남고 찾은 API는 CLI로 저장할 수 있습니다.
 - **Red Team**은 사이트의 보안 구멍을 점검하고 결과 보고서를 씁니다. 공격적인 탐침은 내 컴퓨터와 실습 호스트와 소유를 확인한 호스트에만 보냅니다.
 
 직접 작업할 수도 있습니다. API Map에는 사이트가 부른 엔드포인트가 모두 모이고 Repeater에서는 요청을 고쳐 보내고 응답을 읽습니다.
@@ -52,7 +47,31 @@ Rever가 꺼져 있으면 `revb`가 켭니다. 새 릴리스가 나오면 `revb 
 
 ## 사례
 
-사례마다 에이전트에게 던진 질문 하나에서 시작합니다.
+사례마다 질문 하나에서 시작합니다.
+
+### API Scan은 위키백과에서 무엇을 찾을까?
+
+<img src="./docs/media/readme/api-scan.png" alt="위키백과를 대상으로 한 Rever API Scan 화면입니다. 에이전트 5개가 페이지를 나란히 탐색하고 활동 로그와 페이지 수와 엔드포인트 수가 함께 보입니다." width="800" />
+
+에이전트 다섯 개가 위키백과를 눌러 보며 `GET /w/api.php`와 `GET /w/rest.php/v1/search/title`을 찾았고 문서 미리보기는 `GET /api/rest_v1/page/summary/<제목>`에서 왔습니다. 안전 펜스를 켜 두어서 데이터를 바꾸는 요청은 기록만 하고 보내지 않았습니다.
+
+### 스캔이 끝나면 무엇이 남을까?
+
+<img src="./docs/media/readme/report.png" alt="en.wikipedia.org API Scan 리포트입니다. 개요 숫자와 엔드포인트 7개의 API 지도가 보입니다." width="800" />
+
+Rever가 HTML 리포트를 새 탭에 엽니다. 읽기와 쓰기를 따로 세고 호스트에서 경로를 거쳐 엔드포인트마다 메서드와 상태를 API 지도로 그립니다.
+
+### 찾은 API를 바로 불러 볼 수 있을까?
+
+<img src="./docs/media/readme/export.png" alt="Rever 리포트의 CLI 내보내기 부분입니다. 위키백과 엔드포인트마다 만든 명령과 플래그가 보입니다." width="800" />
+
+<img src="./docs/media/readme/export-run.png" alt="내보낸 위키백과 CLI를 터미널에서 보고 제목 검색 명령을 실행해 문서 3개를 받은 화면입니다." width="800" />
+
+네. Scan 패널의 **Export CLI**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`(`Contents/MacOS`)가 그 명령을 바로 실행합니다.
+
+```bash
+rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
+```
 
 ### 구글 번역은 문장을 번역할 때 무엇을 보낼까?
 
