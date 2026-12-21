@@ -242,7 +242,10 @@ While the user has the tab, every drive tool on it is refused with "the user
 has control of this tab". Page reads are refused too. That covers snapshots and
 screenshots and `dom_extract`. It also covers `browser_wait_for`, console and
 websocket reads, cookie and storage reads and `repeater_send`. Cookies of the
-tab's site and requests to that site are refused from every tab. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
+tab's site and requests to that site are refused from every tab. You cannot
+switch the user away from that tab either. Selecting another tab then reads "tN
+cannot be selected now: the user has control of the shown tab (tM)". The user
+can also take a tab from you by clicking
 or typing in it; wait for it the same way.
 
 After the hand-off you see the page again but not what was sent while the user

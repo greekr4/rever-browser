@@ -1026,7 +1026,7 @@ mod tests {
 
     #[test]
     fn hand_off_wait_approval_armed_files_and_site_clear_act_on_their_tab() {
-        use rever_tools_api::handoff::ApprovalKind;
+        use rever_tools_api::handoff::ApprovalDetail;
         let agents = two_agents();
         let tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
         let hand_off = |number| {
@@ -1041,8 +1041,12 @@ mod tests {
             let (answer, _) = futures::channel::oneshot::channel();
             Command::AskApproval(
                 number,
-                ApprovalKind::UploadFile,
-                "report.pdf".into(),
+                ApprovalDetail::UploadFile {
+                    name: "report.pdf".into(),
+                    bytes: 3,
+                    folder: "~/Downloads".into(),
+                    site: "https://a.test".into(),
+                },
                 Duration::from_secs(120),
                 answer,
             )

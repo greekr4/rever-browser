@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use rever_tools_api::handoff::{Approval, ApprovalKind, user_control_refusal};
+use rever_core::approval::SITE_LIMIT;
+use rever_tools_api::handoff::{Approval, ApprovalDetail, user_control_refusal};
 use rever_tools_api::tool::ToolContext;
 
 use crate::gestures::{entry, snapshotter, upload_to_ref};
@@ -23,8 +24,6 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an attached copy stays for the page to read: the engine opens the file
 /// only when the page reads or sends it.
 pub const COPY_KEEP: Duration = Duration::from_secs(30 * 60);
-/// Characters of one detail line; the pill cuts longer lines.
-pub const LINE_LIMIT: usize = 64;
 /// What an agent reads when the user did not press Allow.
 pub const NOT_ALLOWED: &str = "the user did not allow this upload";
 
@@ -370,24 +369,6 @@ fn copy_out(raw: &str, file: &Checked, root: &Path) -> Result<Staged, String> {
     Ok(copy)
 }
 
-/// `1.2 MB`: a size the user reads at a glance.
-fn size_text(bytes: u64) -> String {
-    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
-    if bytes == 1 {
-        return "1 byte".to_owned();
-    }
-    if bytes < 1024 {
-        return format!("{bytes} bytes");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
-}
-
 /// Characters that hide, reorder or fake blank space, so text reads as something else.
 fn is_hidden(c: char) -> bool {
     c.is_control()
@@ -425,32 +406,6 @@ fn chars(text: &str) -> usize {
     text.chars().count()
 }
 
-/// `text` cut to `max` characters from the front, keeping its end.
-fn keep_end(text: &str, max: usize) -> String {
-    let count = chars(text);
-    if count <= max {
-        return text.to_owned();
-    }
-    let tail: String = text.chars().skip(count - (max - 1)).collect();
-    format!("…{tail}")
-}
-
-/// A file name cut in the middle to `max` characters, its extension kept.
-fn short_name(name: &str, max: usize) -> String {
-    if chars(name) <= max {
-        return name.to_owned();
-    }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && chars(ext) <= 12 => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
-    };
-    let room = max - 1 - chars(&ext);
-    let tail_len = room / 3;
-    let head: String = stem.chars().take(room - tail_len).collect();
-    let tail: String = stem.chars().skip(chars(stem) - tail_len).collect();
-    format!("{}…{}{ext}", head.trim_end(), tail.trim_start())
-}
-
 /// The folder of `real` with the home folder written as `~`.
 fn short_folder(real: &Path, home: Option<&Path>) -> String {
     let folder = real.parent().unwrap_or(real);
@@ -461,19 +416,21 @@ fn short_folder(real: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// The pill's detail, built by the tool and never from page text: the file name
-/// and size, its folder, and the site that gets it, one line each and each at most
-/// [`LINE_LIMIT`] characters so the pill shows them whole.
-pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> String {
+/// The pill's facts, taken by the tool and never from page text: the file name and
+/// size, its folder, and the site that gets it, each one plain line. The pill words
+/// and fits them.
+pub fn approval_detail(file: &Checked, home: Option<&Path>, site: &str) -> ApprovalDetail {
     let name = file
         .real
         .file_name()
         .map(|name| plain(&name.to_string_lossy()))
         .unwrap_or_default();
-    let size = format!(" ({})", size_text(file.stamp.len));
-    let name = short_name(&name, LINE_LIMIT - chars(&size));
-    let folder = keep_end(&plain(&short_folder(&file.real, home)), LINE_LIMIT - 3);
-    format!("{name}{size}\nin {folder}\nto {}", plain(site))
+    ApprovalDetail::UploadFile {
+        name,
+        bytes: file.stamp.len,
+        folder: plain(&short_folder(&file.real, home)),
+        site: plain(site),
+    }
 }
 
 /// The selected tab's number and the site it shows, from the app's own tab list and
@@ -520,7 +477,7 @@ pub async fn upload_for_outside(
     let (number, site) = selected_site(ctx).await?;
     // Cutting a host could hide the name that matters, so a site too long for its
     // line is never shown at all.
-    if chars(&site) > LINE_LIMIT - 3 {
+    if chars(&site) > SITE_LIMIT {
         return Err(
             "this site's address is too long to show to the user. Ask the user to choose the file in Rever"
                 .to_owned(),
@@ -530,7 +487,7 @@ pub async fn upload_for_outside(
     let detail = approval_detail(&file, guard.home.as_deref(), &site);
     let answer = ctx
         .browser
-        .request_user_approval(number, ApprovalKind::UploadFile, detail, APPROVAL_TIMEOUT)
+        .request_user_approval(number, detail, APPROVAL_TIMEOUT)
         .await?;
     match answer {
         Approval::Allowed => {}
@@ -575,7 +532,8 @@ mod tests {
     use super::*;
     use crate::browser::BrowserFileUpload;
     use crate::test_support::{FakeBrowser, call, context};
-    use rever_ui_menus::handoff_pill::approval_lines;
+    use rever_ui_kit::i18n::Lang;
+    use rever_ui_menus::handoff_pill::detail_lines;
 
     /// A home folder in the temp dir, removed on drop. No test reads a real file of
     /// the user.
@@ -800,18 +758,21 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_is_three_whole_lines_the_pill_shows_as_they_are() {
+    fn the_detail_names_the_checked_file_in_plain_text() {
         let home = Home::new();
         let guard = home.guard();
         let one = guard
             .check(&home.file("Downloads/report.pdf", &"x".repeat(2048)))
             .unwrap();
-        let detail = approval_detail(&one, Some(&home.0), "https://shop.test");
         assert_eq!(
-            detail,
-            "report.pdf (2.0 KB)\nin ~/Downloads\nto https://shop.test"
+            approval_detail(&one, Some(&home.0), "https://shop.test"),
+            ApprovalDetail::UploadFile {
+                name: "report.pdf".into(),
+                bytes: 2048,
+                folder: "~/Downloads".into(),
+                site: "https://shop.test".into(),
+            }
         );
-        assert_eq!(approval_lines(&detail), detail.lines().collect::<Vec<_>>());
         let deep = "Downloads/a very deep folder name that goes on and on/and on and on";
         let odd = guard
             .check(&home.file(
@@ -821,31 +782,40 @@ mod tests {
                 "x",
             ))
             .unwrap();
-        let detail = approval_detail(&odd, Some(&home.0), "https://shop.test");
-        let lines: Vec<&str> = detail.lines().collect();
-        assert_eq!(lines.len(), 3, "{detail}");
-        for line in &lines {
-            assert!(chars(line) <= LINE_LIMIT, "{line}");
-            assert!(!line.chars().any(is_hidden), "{line}");
+        let ApprovalDetail::UploadFile {
+            name,
+            bytes,
+            folder,
+            ..
+        } = approval_detail(&odd, Some(&home.0), "https://shop.test")
+        else {
+            panic!("not an upload");
+        };
+        assert_eq!(
+            name,
+            "a fdp.exe and a very very long name that keeps going on.pdf"
+        );
+        assert_eq!(bytes, 1);
+        assert_eq!(folder, format!("~/{deep}"));
+        // The pill words it whole in both languages: no line is cut in the middle.
+        for lang in [Lang::En, Lang::Ko] {
+            let lines = detail_lines(
+                lang,
+                &approval_detail(&odd, Some(&home.0), "https://shop.test"),
+            );
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert!(
+                lines.iter().all(|line| !line.chars().any(is_hidden)),
+                "{lines:?}"
+            );
+            let size = match lang {
+                Lang::En => "on.pdf (1 byte)",
+                Lang::Ko => "on.pdf (1바이트)",
+            };
+            assert!(lines[0].ends_with(size), "{lines:?}");
+            assert!(lines[1].ends_with("/and on and on"), "{lines:?}");
+            assert!(lines[2].ends_with(" https://shop.test"), "{lines:?}");
         }
-        // The pill cleans and cuts nothing more, so every line shows whole.
-        assert_eq!(approval_lines(&detail), lines);
-        assert!(lines[0].starts_with("a fdp.exe and a very"), "{detail}");
-        assert!(lines[0].ends_with("on.pdf (1 byte)"), "{detail}");
-        assert!(lines[1].starts_with("in …"), "{detail}");
-        assert!(lines[1].ends_with("/and on and on"), "{detail}");
-        assert_eq!(lines[2], "to https://shop.test");
-    }
-
-    #[test]
-    fn names_keep_their_extension_and_sizes_read_at_a_glance() {
-        assert_eq!(short_name("short.pdf", 32), "short.pdf");
-        let long = short_name(&format!("{}.pdf", "a".repeat(60)), 32);
-        assert_eq!(chars(&long), 32);
-        assert!(long.ends_with("a.pdf") && long.contains('…'), "{long}");
-        assert_eq!(size_text(12), "12 bytes");
-        assert_eq!(size_text(1536), "1.5 KB");
-        assert_eq!(size_text(200 * 1024 * 1024), "200.0 MB");
     }
 
     /// A page with the button `r1` in tab t3 of https://a.test, and a home folder.
@@ -907,7 +877,15 @@ mod tests {
         assert_eq!(result, Ok(1));
         assert_eq!(
             approvals(&browser),
-            ["approve:t3:UploadFile:report.pdf (3 bytes)\nin ~/Downloads\nto https://a.test"]
+            [format!(
+                "approve:t3:{:?}",
+                ApprovalDetail::UploadFile {
+                    name: "report.pdf".into(),
+                    bytes: 3,
+                    folder: "~/Downloads".into(),
+                    site: "https://a.test".into(),
+                }
+            )]
         );
         let arms = arms(&browser);
         assert_eq!(arms.len(), 2, "{arms:?}");
@@ -1111,11 +1089,11 @@ mod tests {
             assert!(approvals(&browser).is_empty());
             assert_eq!(copies(&ctx), 0);
         }
-        // 61 characters still fit on the line whole.
+        // SITE_LIMIT characters still fit on the line whole.
         let (browser, ctx, home) = page().await;
         let host = format!(
             "{}.vercel.app",
-            "b".repeat(61 - "https://.vercel.app".len())
+            "b".repeat(SITE_LIMIT - "https://.vercel.app".len())
         );
         browser.tabs.lock().unwrap()[0].url = format!("https://{host}/");
         answer(&browser, Approval::Denied);
@@ -1123,7 +1101,7 @@ mod tests {
         let _ = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
         let asked = approvals(&browser);
         assert!(
-            asked[0].ends_with(&format!("\nto https://{host}")),
+            asked[0].contains(&format!("site: \"https://{host}\"")),
             "{asked:?}"
         );
     }

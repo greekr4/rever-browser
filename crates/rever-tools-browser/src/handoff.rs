@@ -123,7 +123,7 @@ mod tests {
 
     use rever_tools_api::caller::as_external;
     use rever_tools_api::handoff::{
-        Approval, ApprovalKind, ControlState, handed_off, held_refusal,
+        Approval, ApprovalDetail, ControlState, handed_off, held_refusal,
     };
     use rever_tools_api::tool::{BoxFuture, Browser, TabInfo, Tool, ToolRegistry};
     use serde_json::json;
@@ -138,7 +138,7 @@ mod tests {
     struct Handoffs {
         tabs: Mutex<Vec<TabInfo>>,
         waits: Mutex<Vec<(u32, oneshot::Sender<UserOutcome>)>>,
-        approvals: Mutex<Vec<(u32, ApprovalKind, oneshot::Sender<Approval>)>>,
+        approvals: Mutex<Vec<(u32, ApprovalDetail, oneshot::Sender<Approval>)>>,
     }
 
     impl Handoffs {
@@ -236,13 +236,15 @@ mod tests {
         fn request_user_approval(
             &self,
             number: u32,
-            kind: ApprovalKind,
-            _detail: String,
+            detail: ApprovalDetail,
             timeout: Duration,
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
                 let (sender, answered) = oneshot::channel();
-                self.approvals.lock().unwrap().push((number, kind, sender));
+                self.approvals
+                    .lock()
+                    .unwrap()
+                    .push((number, detail, sender));
                 match tokio::time::timeout(timeout, answered).await {
                     Ok(answer) => answer.map_err(|_| "the browser window is closed".to_owned()),
                     Err(_) => {
@@ -433,11 +435,14 @@ mod tests {
             let asking = {
                 let browser = browser.clone();
                 tokio::spawn(async move {
-                    let detail = "report.pdf".to_owned();
+                    let detail = ApprovalDetail::UploadFile {
+                        name: "report.pdf".into(),
+                        bytes: 3,
+                        folder: "~/Downloads".into(),
+                        site: "https://shop.test".into(),
+                    };
                     let timeout = Duration::from_secs(60);
-                    browser
-                        .request_user_approval(3, ApprovalKind::UploadFile, detail, timeout)
-                        .await
+                    browser.request_user_approval(3, detail, timeout).await
                 })
             };
             while browser.approvals.lock().unwrap().is_empty() {
@@ -454,8 +459,14 @@ mod tests {
         let answer = browser
             .request_user_approval(
                 3,
-                ApprovalKind::ClearSiteData,
-                "shop.test".into(),
+                ApprovalDetail::ClearSiteData {
+                    origin: "https://shop.test".into(),
+                    host: "shop.test".into(),
+                    cookies: Some(1),
+                    shared: None,
+                    local: false,
+                    session: false,
+                },
                 Duration::from_secs(30),
             )
             .await;
