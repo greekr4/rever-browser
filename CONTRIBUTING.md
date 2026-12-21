@@ -10,6 +10,14 @@ cargo build -p revb
 cargo run -p rever -- <url>       # build and launch the app
 ```
 
+By default `mozjs_sys` downloads a prebuilt SpiderMonkey static library from the `servo/mozjs` GitHub releases. To compile the JS engine from source instead, set `MOZJS_FROM_SOURCE=1` for every build (the first build takes much longer):
+
+```bash
+MOZJS_FROM_SOURCE=1 cargo build -p rever
+```
+
+`apply-rust-patches.sh` checks every crate it downloads against the sha256 in `patches/SHA256SUMS`. The Python packages SpiderMonkey's configure step installs are pinned in `scripts/mozjs-python-constraints.txt`. pip and uv split `PIP_CONSTRAINT` and `UV_CONSTRAINT` on spaces, so the checkout path must not contain a space, or the pin is silently dropped.
+
 `rust-toolchain.toml` pins Rust 1.100.0. Run `rustup toolchain install` in the repo once to install it.
 
 See `CLAUDE.md` for the architecture overview (crates, engine tap, control socket) before touching `crates/rever/` or the `crates/rever-tools-*` crates.
@@ -54,7 +62,7 @@ Each run writes `target/sb/<label>/result.json`. A planted weakness counts as fo
 
 `[TAG] Short description` (≤ ~50 chars), English only. Tags: `[FEAT]` `[MODIFY]` `[FIX]` `[REMOVE]` `[REFACTOR]` `[STYLE]` `[DOCS]` `[TEST]` `[CHORE]`.
 
-Commit messages and PR titles must be English. CI (`commit-lang.yml`) rejects any PR whose commits or title contain Korean (Hangul). Existing Korean history stays as-is.
+Commit messages and PR titles must be English. Existing Korean history stays as-is.
 
 ```
 [FIX] Guard webview attach before dom-ready

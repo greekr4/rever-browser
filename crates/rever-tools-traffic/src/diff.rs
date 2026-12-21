@@ -30,15 +30,20 @@ tool!(
 fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let a = args.required_str("a")?;
     let b = args.required_str("b")?;
-    let store = store(ctx);
-    let Some(req_a) = store.get(a) else {
-        return Err(format!("unknown requestId: {a}"));
+    // Copied out: masking runs after the store is unlocked.
+    let (req_a, req_b) = {
+        let store = store(ctx);
+        let Some(req_a) = store.get(a) else {
+            return Err(format!("unknown requestId: {a}"));
+        };
+        let Some(req_b) = store.get(b) else {
+            return Err(format!("unknown requestId: {b}"));
+        };
+        (
+            held::for_caller(req_a).into_owned(),
+            held::for_caller(req_b).into_owned(),
+        )
     };
-    let Some(req_b) = store.get(b) else {
-        return Err(format!("unknown requestId: {b}"));
-    };
-
-    let (req_a, req_b) = (held::for_caller(req_a), held::for_caller(req_b));
     let mut changes = diff_requests(&req_a, &req_b);
     // A caller outside the app sees that a credential header changed, not its values.
     if rever_tools_api::caller::is_external() {

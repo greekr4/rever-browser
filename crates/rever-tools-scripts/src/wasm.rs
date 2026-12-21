@@ -473,4 +473,42 @@ mod tests {
         let ctx = context(vec![wasm("bad", "http://h/bad.wasm", Some("AAAA"))]);
         assert!(call(WasmXref, &ctx, json!({ "requestId": "bad" })).await.0);
     }
+
+    #[tokio::test]
+    async fn wasm_tools_hide_what_was_captured_while_the_user_held_the_tab_from_outside_callers_only()
+     {
+        use rever_tools_api::caller::as_external;
+
+        let ctx = context(vec![
+            RequestPatch {
+                user_held: Some(true),
+                ..wasm(
+                    "held",
+                    "http://bank.test/otp.wasm?otp=123456",
+                    Some(CHECKSUM_WASM_B64),
+                )
+            },
+            wasm("w1", "http://h/sign.wasm", Some(CHECKSUM_WASM_B64)),
+            RequestPatch {
+                request_id: "login".into(),
+                url: Some("http://bank.test/login.js".into()),
+                resource_type: Some("Script".into()),
+                response_body: Some("HELD_MARK; instance.exports.checksum(2, 3)".into()),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            },
+        ]);
+        let (_, outside) = as_external(call(ListWasm, &ctx, json!({}))).await;
+        assert!(!outside.contains("otp.wasm"), "{outside}");
+        assert!(outside.contains("sign.wasm"), "{outside}");
+        let (_, inside) = call(ListWasm, &ctx, json!({})).await;
+        assert!(inside.contains("otp.wasm?otp=123456"), "{inside}");
+
+        let args = json!({ "requestId": "w1" });
+        let (_, outside) = as_external(call(WasmXref, &ctx, args.clone())).await;
+        assert!(!outside.contains("HELD_MARK"), "{outside}");
+        assert!(outside.contains("\"referenced\": false"), "{outside}");
+        let (_, inside) = call(WasmXref, &ctx, args).await;
+        assert!(inside.contains("HELD_MARK"), "{inside}");
+    }
 }

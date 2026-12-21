@@ -122,8 +122,10 @@ mod tests {
             1,
         );
         let diff = json!({ "a": "1", "b": "2" });
-        let tools: [(&dyn Tool, _); 5] = [
+        let wait = json!({ "path": "/login", "since": 0, "timeoutMs": 1 });
+        let tools: [(&dyn Tool, _); 6] = [
             (&crate::traffic::GetRequest, json!({ "requestId": "1" })),
+            (&crate::wait::WaitForRequest, wait),
             (&crate::traffic::ListRequests, json!({})),
             (&crate::har::HarExport, json!({})),
             (&crate::diff::RequestDiff, diff),

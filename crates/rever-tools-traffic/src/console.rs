@@ -7,8 +7,10 @@
 //! prints that value, no handle is ever issued, and so there is no handle
 //! table to keep and console_get_props has nothing it could look up.
 
+use rever_core::traffic::{ConsoleEntry, RuntimeException};
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolContext, ToolDef, unsupported};
-use rever_tools_api::utils::{ToolResult, ok};
+use rever_tools_api::utils::{Content, ToolResult, ok};
 use serde_json::json;
 
 use crate::args::{Args, int_prop, limit_prop, no_input, prop, schema};
@@ -62,13 +64,43 @@ tool!(
 fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let since = args.since()?;
     let limit = args.limit(500)?.unwrap_or(100);
-    let store = store(ctx);
-    let logs = store.console_since(since);
-    ok_pretty(
-        &logs
+    // Copied out: ok_pretty masks each `text` for an outside caller, after the
+    // store is unlocked.
+    // A line printed while the user held a tab is theirs alone.
+    let outside = is_external();
+    let (logs, hid): (Vec<ConsoleEntry>, bool) = {
+        let store = store(ctx);
+        // Over the whole buffer, not `since`: a note that came and went with `since`
+        // would date the last hidden line.
+        let hid = outside
+            && store
+                .console_since(None)
+                .iter()
+                .any(|entry| entry.user_held);
+        let mut logs = store.console_since(since);
+        logs.retain(|entry| !(outside && entry.user_held));
+        let logs = logs
             .get(logs.len().saturating_sub(limit)..)
-            .unwrap_or_default(),
-    )
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| (*entry).clone())
+            .collect();
+        (logs, hid)
+    };
+    ok_pretty(&logs).map(|result| with_held_note(result, hid))
+}
+
+/// Told to an outside caller when lines were left out, so an empty list does not
+/// read as a clean console. No count: how much the page printed is the user's too.
+const HELD_NOTE: &str = "Console lines are hidden while the user holds a tab.";
+
+fn with_held_note(mut result: ToolResult, hid: bool) -> ToolResult {
+    if hid {
+        result.content.push(Content::Text {
+            text: HELD_NOTE.to_owned(),
+        });
+    }
+    result
 }
 
 tool!(
@@ -86,13 +118,23 @@ tool!(
 
 fn console_exceptions(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let limit = args.limit(200)?.unwrap_or(50);
-    let store = store(ctx);
-    let exceptions = store.exceptions();
-    ok_pretty(
-        &exceptions
+    // Copied out, as console_logs does.
+    let outside = is_external();
+    let (exceptions, hid): (Vec<RuntimeException>, bool) = {
+        let store = store(ctx);
+        let mut exceptions = store.exceptions();
+        let all = exceptions.len();
+        exceptions.retain(|exception| !(outside && exception.user_held));
+        let hid = exceptions.len() < all;
+        let exceptions = exceptions
             .get(exceptions.len().saturating_sub(limit)..)
-            .unwrap_or_default(),
-    )
+            .unwrap_or_default()
+            .iter()
+            .map(|exception| (*exception).clone())
+            .collect();
+        (exceptions, hid)
+    };
+    ok_pretty(&exceptions).map(|result| with_held_note(result, hid))
 }
 
 tool!(
@@ -258,6 +300,7 @@ mod tests {
                 text: "boom".to_owned(),
                 args: Some(vec![json!({ "type": "string", "value": "boom" })]),
                 stack_trace: None,
+                user_held: false,
             });
         }
         assert_eq!(
@@ -281,6 +324,57 @@ mod tests {
   }
 ]"#
         );
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_never_gets_a_line_added_during_a_hold() {
+        let ctx = ToolContext::for_tests();
+        {
+            let mut store = lock(&ctx.traffic);
+            store.append_console(log(100, "shown"));
+            store.set_console_held(true);
+            store.append_console(log(200, "code MARKER"));
+            store.append_exception(RuntimeException {
+                text: "MARKER thrown".to_owned(),
+                ..RuntimeException::default()
+            });
+            store.set_console_held(false);
+        }
+        let outside = rever_tools_api::caller::as_external;
+        let logs = outside(call(&ConsoleLogs, &ctx, json!({}))).await.unwrap();
+        assert!(logs.contains("shown") && !logs.contains("MARKER"), "{logs}");
+        let thrown = outside(call(&ConsoleExceptions, &ctx, json!({})));
+        let thrown = thrown.await.unwrap();
+        assert!(!thrown.contains("MARKER"), "{thrown}");
+        // The app's own agents see every line.
+        let inside = call(&ConsoleLogs, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("code MARKER"), "{inside}");
+        // An empty or short list tells the outside caller why, without a count.
+        let texts = |result: ToolResult| -> Vec<String> {
+            result
+                .content
+                .into_iter()
+                .map(|Content::Text { text }| text)
+                .collect()
+        };
+        use rever_tools_api::tool::Tool;
+        for tool in [&ConsoleLogs as &dyn Tool, &ConsoleExceptions] {
+            let call = tool.call(&ctx, json!({}));
+            let outside = texts(rever_tools_api::caller::as_external(call).await);
+            assert_eq!(
+                outside.last().map(String::as_str),
+                Some(HELD_NOTE),
+                "{outside:?}"
+            );
+            assert_eq!(outside.len(), 2, "{outside:?}");
+            assert_eq!(texts(tool.call(&ctx, json!({})).await).len(), 1);
+        }
+        // `since` past the hidden line keeps the note, so it dates nothing.
+        for since in [0, 150, 250] {
+            let call = ConsoleLogs.call(&ctx, json!({ "since": since }));
+            let outside = texts(rever_tools_api::caller::as_external(call).await);
+            assert_eq!(outside.len(), 2, "since {since}: {outside:?}");
+        }
     }
 
     #[tokio::test]

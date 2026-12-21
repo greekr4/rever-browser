@@ -230,6 +230,7 @@ impl Browser for CancelledConfirm {
                 url: String::new(),
                 answer: Some(answer),
                 tab: 1,
+                user_held: false,
             };
             Ok((true, vec![dialog]))
         })
@@ -272,6 +273,7 @@ impl rever_control_server::PageEvents for OpenConfirm {
             kind: "confirm".to_owned(),
             message: "Pay now?".to_owned(),
             answer: None,
+            user_held: false,
         })
     }
 }
@@ -297,6 +299,94 @@ fn waiting_for_the_user_carries_no_notes_and_runs_under_an_open_dialog() {
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
     let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
     assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
+
+/// A page that did all of it while the user held its tab: a confirm the app
+/// cancelled, an alert answered, a download and, when `open`, a dialog on screen.
+struct HeldPage {
+    open: bool,
+}
+
+impl Browser for HeldPage {
+    fn dialog_history(&self, _: usize) -> BoxFuture<'_, Result<(bool, Vec<DialogRecord>), String>> {
+        Box::pin(async {
+            let answer = DialogAnswer {
+                by: "agent".to_owned(),
+                accept: false,
+                at: u64::MAX,
+            };
+            let dialog = DialogRecord {
+                ts: 1,
+                kind: "confirm".to_owned(),
+                message: "code MARKER?".to_owned(),
+                url: String::new(),
+                answer: Some(answer),
+                tab: 1,
+                user_held: true,
+            };
+            Ok((true, vec![dialog]))
+        })
+    }
+}
+
+impl rever_control_server::PageEvents for HeldPage {
+    fn open_dialog(&self) -> Option<rever_control_server::server::DialogRecord> {
+        self.open
+            .then(|| rever_control_server::server::DialogRecord {
+                kind: "prompt".to_owned(),
+                message: "Enter code MARKER".to_owned(),
+                answer: None,
+                user_held: true,
+            })
+    }
+
+    fn dialog_history(&self, _: usize) -> Vec<rever_control_server::server::DialogRecord> {
+        vec![rever_control_server::server::DialogRecord {
+            kind: "alert".to_owned(),
+            message: "MARKER sent".to_owned(),
+            answer: Some(rever_control_server::server::DialogAnswer {
+                accept: true,
+                at: i64::MAX,
+            }),
+            user_held: true,
+        }]
+    }
+
+    fn downloads_started_since(&self, _: i64) -> Vec<(String, bool)> {
+        vec![("MARKER.pdf".to_owned(), true)]
+    }
+}
+
+#[test]
+fn an_outside_agent_hears_nothing_of_what_a_held_tab_did() {
+    for open in [false, true] {
+        let outside = ServerOptions {
+            trusted_root: None,
+            page: Arc::new(HeldPage { open }),
+            ..ServerOptions::default()
+        };
+        let label = if open { "ho" } else { "hn" };
+        let fixture = Fixture::with_browser(label, outside, Arc::new(HeldPage { open }));
+        let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+        assert!(!reply.to_string().contains("MARKER"), "{reply}");
+        if open {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.starts_with("A page prompt() is open on screen"),
+                "{reply}"
+            );
+        }
+    }
+    // The app's own agent is told the whole message.
+    let inside = ServerOptions {
+        page: Arc::new(HeldPage { open: true }),
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser("hi", inside, Arc::new(HeldPage { open: true }));
+    let reply = fixture.call("browser_click", json!({ "ref": "e1" }));
+    assert!(reply.to_string().contains("Enter code MARKER"), "{reply}");
 }
 
 /// The user's tab t1 and a popup t2 an agent's click opened, which the app hands out

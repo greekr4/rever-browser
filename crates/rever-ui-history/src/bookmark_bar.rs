@@ -11,9 +11,8 @@ use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
 use crate::bookmarks::{Bookmark, BookmarksStore};
-// Same favicon source as HistoryPanel — Google's s2 service resolves the
-// site's real favicon by hostname, so the bar looks like Chrome's without
-// having to capture page-favicon-updated events per tab.
+// Same favicon as HistoryPanel: the icon the page gave, saved by the host, or a
+// letter tile. Nothing is asked of a third party.
 use crate::history_panel::{favicon, single_line};
 use crate::{LocalTokens, OpenUrl};
 
@@ -201,7 +200,7 @@ impl Render for BookmarkBar {
                     .on_click(
                         cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(OpenUrl(url.clone()))),
                     )
-                    .child(favicon(&bookmark.url, theme.surface_3))
+                    .child(favicon(&bookmark.url, &theme))
                     .child(
                         // The set width goes one level below the chip's flex item: a flex
                         // item is first measured for its content size, ignoring its own.

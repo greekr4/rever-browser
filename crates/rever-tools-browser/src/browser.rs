@@ -17,6 +17,7 @@ use rever_snapshot::snapshot::{
     RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
 };
 use rever_tools_api::caller::is_external;
+use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
     BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
     ToolRegistry, one_line, outside_may_load,
@@ -178,7 +179,13 @@ async fn snapshot_after_reporting(
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
             let mut windows = lock(&windows);
-            let triggered = windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
+            let mut triggered =
+                windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
+            // Another tab's requests come in when no tab is named: a caller outside
+            // the app does not see those of a tab the user holds.
+            if is_external() {
+                triggered.shown.retain(|request| !request.user_held);
+            }
             let called = triggered
                 .shown
                 .iter()
@@ -787,6 +794,9 @@ gesture_tool!(
 
 /// One `browser_tabs` row: index, selected mark, stable id, owner as the caller sees
 /// it, URL and title. The page's own text comes last, on one line and cut short.
+/// A caller outside the app sees a tab the user holds by its origin (a code can ride
+/// in the path or the query) and no title; the row stays so it can wait. The app
+/// already answers so; this holds for any other engine too.
 fn tab_rows(tabs: &[TabInfo]) -> String {
     let outside = is_external();
     let rows: Vec<String> = tabs
@@ -794,16 +804,28 @@ fn tab_rows(tabs: &[TabInfo]) -> String {
         .enumerate()
         .map(|(i, t)| {
             let mark = if t.active { " *" } else { "  " };
-            let title = if t.title.is_empty() {
+            let held = outside && t.control.as_ref().is_some_and(ControlState::user_has_it);
+            let title = if held {
+                "(hidden)".to_owned()
+            } else if t.title.is_empty() {
                 "(untitled)".to_owned()
             } else {
                 one_line(&t.title)
+            };
+            let origin;
+            let url = if held {
+                origin = url::Url::parse(&t.url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_default();
+                &origin
+            } else {
+                &t.url
             };
             let owner = t.owner_text(outside);
             format!(
                 "{i}{mark} t{} {owner} {} {title}",
                 t.number,
-                one_line(&url_for_caller(&t.url))
+                one_line(&url_for_caller(url))
             )
         })
         .collect();
@@ -2012,6 +2034,41 @@ mod tests {
         );
         assert!(rest.ends_with(") ---\n#42 POST 201 https://a.test/api/save?x=1"));
         assert_eq!(presses(&browser).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn triggered_requests_leave_out_a_held_tab_for_outside_callers_only() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        snapshot(&browser, &ctx).await;
+        let xhr = |id: &str, url: &str, held: bool| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(url.to_owned()),
+            method: Some("POST".to_owned()),
+            resource_type: Some("XHR".to_owned()),
+            started_at: Some(now_ms()),
+            completed_at: Some(now_ms()),
+            status: Some(200),
+            user_held: held.then_some(true),
+            ..RequestPatch::default()
+        };
+        lock(&ctx.traffic).upsert(
+            xhr("41", "https://bank.test/otp?n=HELDMARK", true),
+            now_ms(),
+        );
+        lock(&ctx.traffic).upsert(xhr("42", "https://a.test/api/save", false), now_ms());
+
+        let click = || call(&BrowserClick, &ctx, json!({ "ref": "r1" }));
+        let outside = rever_tools_api::caller::as_external(click()).await.unwrap();
+        assert!(!outside.contains("HELDMARK"), "{outside}");
+        assert!(
+            outside.contains("#42 POST 200 https://a.test/api/save"),
+            "{outside}"
+        );
+        let inside = click().await.unwrap();
+        assert!(
+            inside.contains("#41 POST 200 https://bank.test/otp?n=HELDMARK"),
+            "{inside}"
+        );
     }
 
     /// The active tab path is what the chat agent and a person's view rely on:
@@ -3605,6 +3662,32 @@ mod tests {
             gone,
             mine,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_sees_a_held_tab_without_its_query_or_title() {
+        use rever_tools_api::caller::as_external;
+        let (browser, ctx) = context(FakeBrowser::new());
+        let mut held = tab(2, TabOwner::Agent);
+        held.url = "https://bank.test/verify/MARKER?code=MARKER#MARKER".to_owned();
+        held.title = "MARKER inbox".to_owned();
+        held.control = Some(ControlState::UserTookOver);
+        let mut free = tab(3, TabOwner::Agent);
+        free.title = "Shop".to_owned();
+        *browser.tabs.lock().unwrap() = vec![held, free];
+        let list = json!({ "action": "list" });
+        let outside = as_external(call(&BrowserTabs, &ctx, list.clone()))
+            .await
+            .unwrap();
+        assert!(!outside.contains("MARKER"), "{outside}");
+        assert!(
+            outside.contains("t2 agent https://bank.test (hidden)"),
+            "{outside}"
+        );
+        assert!(outside.contains("https://3.test/ Shop"), "{outside}");
+        // The app's own agents see the whole row.
+        let inside = call(&BrowserTabs, &ctx, list).await.unwrap();
+        assert!(inside.contains("code=MARKER"), "{inside}");
     }
 
     #[tokio::test(start_paused = true)]

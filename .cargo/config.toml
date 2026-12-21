@@ -3,3 +3,11 @@
 # longer uses (it reached 79GB without it).
 [target.'cfg(unix)']
 runner = "scripts/cargo-runner.sh"
+
+# SpiderMonkey's configure step (mozjs_sys with MOZJS_FROM_SOURCE=1) installs
+# taskcluster-taskgraph from PyPI with uv or pip; pin it and its dependencies to exact
+# versions. It installs into a fresh venv, so mach passes no constraint of its own
+# that would make uv ignore UV_CONSTRAINT.
+[env]
+PIP_CONSTRAINT = { value = "scripts/mozjs-python-constraints.txt", relative = true }
+UV_CONSTRAINT = { value = "scripts/mozjs-python-constraints.txt", relative = true }

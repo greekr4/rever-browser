@@ -1,0 +1,19 @@
+# sha256 of each crate archive patched by scripts/apply-rust-patches.sh, copied from
+# the crates.io index ("cksum") for that exact version. Add a line with every new patch.
+92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c  gpui-0.3.0.crate
+40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52  gpui_platform_apple-0.3.0.crate
+c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd  gpui_platform_macos-0.3.0.crate
+bd6988e400a5b6af7e1deb2c3851563da3fcda84b3f91aa2758d27e50597032e  servo-devtools-0.9.0.crate
+14cae69b05fe40c703915e9ae7634e44979af661dcfe33df8ae0f82a0c1b04d1  servo-layout-0.9.0.crate
+834bd68f32a2e2e0f1469062b6e9470056309fa0d8ab7b0ee9e92e40d514ebb7  servo-net-traits-0.9.0.crate
+4e4a81cdfd98a2462d0aa61223048c4a33cced3839b14f63034b988c8173456f  servo-net-0.9.0.crate
+a28fc8cde8cb0e5fab88cda84bdc0b94ab0d3127decf91af9ecd6b8755dfbbf5  servo-paint-api-0.9.0.crate
+3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8  servo-paint-0.9.0.crate
+4de373d5b338dfb3023d69f2355e80b0545e94fcc1a9ac53f5d3830a868276d5  servo-pixels-0.9.0.crate
+09ad82fec7474c9eb617084276fa3e85ea10bbe33cd50e76b7c57f11b37eb423  servo-script-bindings-0.9.0.crate
+3fc8f877264cb7ff9371003223bbca36fee826d06a0c5937c930af57f3c95208  servo-script-0.9.0.crate
+97f4e7f57e434f65c07a0f284614501f76faa070c4e3c903a7e8c6213ccd3a17  servo-storage-traits-0.9.0.crate
+2fc6c232d334f194f9f0bfbea355182a8c0b38348feee0ffdf6f526aeb8982df  servo-storage-0.9.0.crate
+5de0c1cc3153484a47e50d950e9e03c2b9137e38bb18914005bdb0b141973e4f  servo-0.9.0.crate
+3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3  stylo-0.25.0.crate
+45d338313a83b800bcf8a90080799024d0dcab5785127b2f2c28e5863c908c74  zed-font-kit-0.3.0.crate

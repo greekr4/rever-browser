@@ -917,7 +917,9 @@ fn mask_strings(value: &mut Value) {
 /// Masks secret-named fields at any depth of a JSON body (`password`,
 /// `access_token`, `otp_code`, `code` beside `state`), keeping keys and
 /// structure, then JWTs and URL credentials as [`mask_urls_in`] does. A
-/// `{"key": "password", "value": "…"}` pair masks its value, not its name.
+/// `{"key": "password", "value": "…"}` pair masks its value, not its name. A
+/// string that is base64 of text holding a secret is masked whole, and the
+/// `query` of a GraphQL envelope has its secret-named argument values masked.
 pub fn mask_body_fields(value: &mut Value) {
     fn fields(value: &mut Value, parent: &str) {
         match value {
@@ -947,8 +949,19 @@ pub fn mask_body_fields(value: &mut Value) {
                     // Stripe and the like: `{"card": {"number": "…"}}`.
                     let card_number = parent.eq_ignore_ascii_case("card") && key == "number";
                     let lower = key.to_ascii_lowercase();
-                    if card_number || is_secret_body_field(key, &names, child) {
+                    if card_number
+                        || is_secret_body_field(key, &names, child)
+                        || matches!(child, Value::String(text) if base64_holds_secret(text))
+                    {
                         *child = "****".into();
+                    } else if let Value::String(text) = child
+                        && key == "query"
+                        && looks_like_graphql(text)
+                    {
+                        // A GraphQL envelope: `variables` is masked as JSON, the query here.
+                        if let Cow::Owned(masked) = mask_graphql_args(text) {
+                            *text = masked;
+                        }
                     } else if (child.is_object() || child.is_array())
                         && (is_credential_header(key)
                             || (is_secret_param_among(key, &names)
@@ -964,7 +977,15 @@ pub fn mask_body_fields(value: &mut Value) {
                     }
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(|item| fields(item, parent)),
+            Value::Array(items) => {
+                for item in items {
+                    if matches!(item, Value::String(text) if base64_holds_secret(text)) {
+                        *item = "****".into();
+                    } else {
+                        fields(item, parent);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1190,16 +1211,284 @@ fn mask_multipart(body: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// A secret-named field in XML or GraphQL text, by the rule of JSON body fields.
+/// A bare `key` names an entry there (a plist `<key>`, a lookup `key:` argument),
+/// so it stays visible. `number` says the value is a GraphQL number literal;
+/// XML values are always text.
+fn is_secret_text_field(name: &str, number: bool) -> bool {
+    let value = if number {
+        Value::from(0)
+    } else {
+        Value::String("x".to_owned())
+    };
+    !name.eq_ignore_ascii_case("key") && is_secret_body_field(name, &[], &value)
+}
+
+/// An element that holds only text: `<wsse:Password>…</wsse:Password>`. The closing
+/// name is compared in code (no backreferences in `regex`). No part of it can run
+/// past the next `<`, so `replace_all` stays linear on any body.
+static XML_LEAF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<([A-Za-z_][-\w.:]*)(\s[^<>]*)?>([^<]*)</([A-Za-z_][-\w.:]*)\s*>")
+        .expect("the pattern is a constant")
+});
+/// The opening of an element whose content starts a CDATA section. The section's
+/// end is found in code: an unclosed `<![CDATA[` in a pattern would make every
+/// later match scan to the end of the body.
+static XML_CDATA_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<([A-Za-z_][-\w.:]*)(\s[^<>]*)?><!\[CDATA\[").expect("the pattern is a constant")
+});
+/// An opening or empty element tag with its attributes.
+static XML_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[A-Za-z_][^<>]*>").expect("the pattern is a constant"));
+
+/// An XML document or fragment: an `<?xml` declaration, or text that opens with an
+/// element and is not an HTML page.
+fn looks_like_xml(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.starts_with("<?xml") {
+        return true;
+    }
+    let head = text.get(..14).unwrap_or(text).to_ascii_lowercase();
+    text.starts_with('<')
+        && text[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+        && !head.starts_with("<html")
+}
+
+/// The local part of an XML name: `Password` of `wsse:Password`.
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// XML: the text of a secret-named element (`<password>`, `<wsse:Password>`,
+/// `<SessionToken>`) and the value of a secret-named attribute (`token="…"`) or of
+/// a `value` beside a `key`, `name` or `field` that names a secret, as JSON pairs
+/// are masked. Elements with children, and names such as `title`, `loc` or `d`, stay.
+fn mask_xml_secrets(text: &str) -> Cow<'_, str> {
+    let leaves = XML_LEAF.replace_all(text, |found: &Captures| {
+        let whole = found.get_match();
+        let (open, close) = (&found[1], &found[4]);
+        let content = found.get(3).expect("the group always takes part");
+        let self_closed = found
+            .get(2)
+            .is_some_and(|attrs| attrs.as_str().ends_with('/'));
+        // Every XML value is text: `<token>482913</token>` is masked as `"482913"` is.
+        if open != close
+            || self_closed
+            || content.as_str().trim().is_empty()
+            || !is_secret_text_field(local_name(open), false)
+        {
+            return whole.as_str().to_owned();
+        }
+        let (start, end) = (
+            content.start() - whole.start(),
+            content.end() - whole.start(),
+        );
+        format!("{}****{}", &whole.as_str()[..start], &whole.as_str()[end..])
+    });
+    let sections = mask_xml_cdata_leaves(&leaves);
+    let tags = XML_TAG.replace_all(&sections, |tag: &Captures| {
+        let tag = &tag[0];
+        let attrs: Vec<(&str, regex::Match)> = TAG_ATTR
+            .captures_iter(tag)
+            .filter_map(|attr| {
+                let value = attr
+                    .get(2)
+                    .or_else(|| attr.get(3))
+                    .or_else(|| attr.get(4))?;
+                let name = attr.get(1)?.as_str();
+                // `xmlns:auth="…"` declares a namespace; its value is an address.
+                let declaration = name
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("xmlns"));
+                (!declaration).then(|| (local_name(name), value))
+            })
+            .collect();
+        let names_secret = |(name, value): &(&str, regex::Match)| {
+            matches!(name.to_ascii_lowercase().as_str(), "key" | "name" | "field")
+                && (is_secret_param_among(value.as_str(), &[])
+                    || is_credential_header(value.as_str()))
+        };
+        let pair = attrs.iter().any(names_secret)
+            && attrs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("value"));
+        let mut out = String::with_capacity(tag.len());
+        let mut at = 0;
+        for (name, value) in &attrs {
+            let secret = if pair {
+                name.eq_ignore_ascii_case("value")
+            } else {
+                !matches!(name.to_ascii_lowercase().as_str(), "name" | "field" | "id")
+                    && is_secret_text_field(name, false)
+            };
+            if secret && !value.is_empty() {
+                out.push_str(&tag[at..value.start()]);
+                out.push_str("****");
+                at = value.end();
+            }
+        }
+        out.push_str(&tag[at..]);
+        out
+    });
+    if matches!(
+        (&leaves, &sections, &tags),
+        (Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_))
+    ) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(tags.into_owned())
+}
+
+/// The CDATA section of a secret-named element that holds only that section:
+/// `<SessionToken><![CDATA[…]]></SessionToken>`. One pass: each section is read
+/// once, by the opener before it; an opener inside a section is only text there
+/// and is skipped, and when no `]]>` is left the rest is not searched again.
+fn mask_xml_cdata_leaves(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut at = 0;
+    // The end of the last section read: every opener before it is inside it.
+    let mut section_end = 0;
+    for found in XML_CDATA_OPEN.captures_iter(text) {
+        let whole = found.get_match();
+        if whole.start() < section_end {
+            continue;
+        }
+        let content = whole.end();
+        let Some(end) = text[content..].find("]]>").map(|end| end + content) else {
+            break;
+        };
+        section_end = end + 3;
+        let name = &found[1];
+        let closes = text[section_end..]
+            .strip_prefix("</")
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| rest.trim_start().starts_with('>'));
+        let self_closed = found
+            .get(2)
+            .is_some_and(|attrs| attrs.as_str().ends_with('/'));
+        if !closes
+            || self_closed
+            || text[content..end].trim().is_empty()
+            || !is_secret_text_field(local_name(name), false)
+        {
+            continue;
+        }
+        out.push_str(&text[at..content - "<![CDATA[".len()]);
+        out.push_str("****");
+        at = section_end;
+    }
+    if at == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
+/// An argument or input field written in a GraphQL document with a literal value:
+/// `password: "…"`, `pin: 1234`, a block string. `$pin: String` has no literal.
+static GRAPHQL_ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?-u:\b)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*("""[\s\S]*?"""|"(?:[^"\\\n]|\\.)*"|-?[0-9][0-9.eE+-]*)"#,
+    )
+    .expect("the pattern is a constant")
+});
+
+/// A GraphQL document: an operation or fragment keyword first, or an anonymous
+/// `{ … }` query with no `;` or `=` (which script and JSON-like text have).
+fn looks_like_graphql(text: &str) -> bool {
+    let text = text.trim_start();
+    let word = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    text.contains('{')
+        && (matches!(word, "query" | "mutation" | "subscription" | "fragment")
+            || (text.starts_with('{') && !text.contains([';', '='])))
+}
+
+/// The literal values of secret-named arguments in a GraphQL document, spaces
+/// and all: `login(password: "a b")` becomes `login(password: "****")`.
+fn mask_graphql_args(text: &str) -> Cow<'_, str> {
+    GRAPHQL_ARG.replace_all(text, |found: &Captures| {
+        let value = &found[2];
+        let number = !value.starts_with('"');
+        if value == "\"\"" || !is_secret_text_field(&found[1], number) {
+            return found[0].to_owned();
+        }
+        let head = &found[0][..found[0].len() - value.len()];
+        format!("{head}\"****\"")
+    })
+}
+
+/// The text a base64 value stands for, when it is text: an image or a font
+/// decodes to bytes that are not, and is never decoded past its first 3 KB.
+fn base64_text(value: &str) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    // The alphabet first, so most text is turned away without a copy.
+    let mut length = 0;
+    for b in value.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if !(b.is_ascii_alphanumeric() || b"+/-_=".contains(&b)) {
+            return None;
+        }
+        length += 1;
+    }
+    if length < 16 {
+        return None;
+    }
+    let compact: String = value.split_ascii_whitespace().collect();
+    let decode = |text: &str| {
+        [STANDARD, URL_SAFE, STANDARD_NO_PAD, URL_SAFE_NO_PAD]
+            .iter()
+            .find_map(|engine| engine.decode(text).ok())
+    };
+    let is_text = |bytes: &[u8]| {
+        std::str::from_utf8(bytes).is_ok_and(|text| {
+            text.chars()
+                .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        })
+    };
+    // 4,096 characters are 3,072 whole bytes; a cut UTF-8 sequence at the end is
+    // trimmed by `valid_up_to`.
+    if compact.len() > 4_096 {
+        let head = decode(&compact[..4_096])?;
+        let valid = match std::str::from_utf8(&head) {
+            Ok(_) => head.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return None,
+        };
+        if !is_text(&head[..valid]) {
+            return None;
+        }
+    }
+    let bytes = decode(&compact)?;
+    is_text(&bytes)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
+}
+
+/// Whether a base64 value decodes to text that holds a secret: JSON or a form
+/// with a secret-named field, a JWT, a URL with credentials.
+fn base64_holds_secret(value: &str) -> bool {
+    base64_text(value).is_some_and(|text| matches!(mask_body_secrets(&text), Cow::Owned(_)))
+}
+
 /// A request or response body or a websocket frame as a caller outside the app
 /// may see it. JSON (also behind an XSSI guard, in JSONP or as JSON lines):
 /// [`mask_body_fields`], re-serialized only when something was masked.
 /// Form-encoded: secret-named values, JWTs and URLs inside values. Multipart:
-/// the content of secret-named parts. Any other text (a cut-off JSON frame,
-/// HTML, script): values after a quoted secret-named key, JWTs and URL
-/// credentials, the rest left alone.
+/// the content of secret-named parts. Base64 that decodes to text holding a
+/// secret: all of it, as `****`. XML: secret-named elements and attributes. A
+/// GraphQL document: secret-named argument values. Any other text (a cut-off
+/// JSON frame, HTML, script): values after a quoted secret-named key, JWTs and
+/// URL credentials, the rest left alone.
 pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
     if let Some(masked) = mask_json_body(body) {
         return masked;
+    }
+    // Before the form test: `=` padding makes base64 read as a form.
+    if base64_holds_secret(body) {
+        return Cow::Owned("****".to_owned());
     }
     // A form body may end in a newline: the pairs are judged without it and
     // the whitespace around them comes back as it was.
@@ -1217,7 +1506,14 @@ pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
     }
     let multipart = mask_multipart(body);
     let text = multipart.as_deref().unwrap_or(body);
-    let quoted = mask_quoted_secrets(text);
+    let xml = if looks_like_xml(text) {
+        mask_xml_secrets(text)
+    } else if looks_like_graphql(text) {
+        mask_graphql_args(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    let quoted = mask_quoted_secrets(&xml);
     let script = mask_script_secrets(&quoted);
     let markup = mask_markup_secrets(&script);
     let urls = URL_IN_TEXT.replace_all(&markup, |found: &Captures| {
@@ -2470,5 +2766,222 @@ mod tests {
                 "key": "****",
             })
         );
+    }
+
+    fn b64(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    #[test]
+    fn xml_masks_secret_elements_and_attributes() {
+        let soap = r#"<?xml version="1.0"?><soap:Envelope><soap:Header><wsse:Security><wsse:UsernameToken><wsse:Username>kim</wsse:Username><wsse:Password Type="PasswordText">hunter2 pass</wsse:Password></wsse:UsernameToken></wsse:Security></soap:Header><soap:Body><GetUser><id>7</id></GetUser></soap:Body></soap:Envelope>"#;
+        let masked = mask_body_secrets(soap);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(masked.contains(r#"<wsse:Password Type="PasswordText">****</wsse:Password>"#));
+        assert!(masked.contains("<wsse:Username>kim</wsse:Username>"));
+        assert!(masked.contains("<id>7</id>"));
+
+        let sts = "<Credentials><AccessKeyId>AKIDEXAMPLE</AccessKeyId><SecretAccessKey>s3cr3t/key</SecretAccessKey><SessionToken><![CDATA[made-up-session]]></SessionToken><Expiration>2026-12-19</Expiration></Credentials>";
+        assert_eq!(
+            mask_body_secrets(sts),
+            "<Credentials><AccessKeyId>AKIDEXAMPLE</AccessKeyId><SecretAccessKey>****</SecretAccessKey><SessionToken>****</SessionToken><Expiration>2026-12-19</Expiration></Credentials>"
+        );
+
+        let attrs = r#"<config><auth user="kim" api_key="made-up-key" retries="3"/><entry key="password" value="p@ss"/><entry key="theme" value="dark"/></config>"#;
+        assert_eq!(
+            mask_body_secrets(attrs),
+            r#"<config><auth user="kim" api_key="****" retries="3"/><entry key="password" value="****"/><entry key="theme" value="dark"/></config>"#
+        );
+        // Every XML value is text, so digits under a secret name go as the
+        // JSON string `"482913"` does.
+        let digits = r#"<otp><token>482913</token><pin>1234</pin><retries>3</retries><auth code="9" session="42"/></otp>"#;
+        assert_eq!(
+            mask_body_secrets(digits),
+            r#"<otp><token>****</token><pin>****</pin><retries>3</retries><auth code="9" session="****"/></otp>"#
+        );
+        // A SOAP body without a declaration, cut off before its end.
+        let cut = "<soap:Envelope><soap:Body><Login><user>kim</user><password>hunter2</password><remember>tr";
+        let masked = mask_body_secrets(cut);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(masked.contains("<user>kim</user>"), "{masked}");
+    }
+
+    #[test]
+    fn namespace_declarations_and_html_fragments_stay_readable() {
+        let soap = r#"<soap:Envelope xmlns:soap="http://schemas.test/soap" xmlns:auth="http://schemas.test/auth" xmlns:session="urn:session"><soap:Body><auth:Ping/></soap:Body></soap:Envelope>"#;
+        assert!(matches!(mask_body_secrets(soap), Cow::Borrowed(_)));
+        let form = r#"<form><input name="password" value=""><li key="a">x</li></form>"#;
+        assert!(matches!(mask_body_secrets(form), Cow::Borrowed(_)));
+    }
+
+    /// XML bodies built to make masking slow, by shape, with about `n` openers:
+    /// every `<![CDATA[` left open (the leaf pattern rescanned to the end), and
+    /// many openers sharing one `]]>` with a long run of spaces after the closing
+    /// name or before the `]]>` (each opener re-read the run).
+    fn hostile_xml_bodies(n: usize) -> [(&'static str, String); 3] {
+        let openers = "<a><![CDATA[".repeat(n);
+        let spaces = " ".repeat(13 * n);
+        [
+            (
+                "unclosed",
+                format!(
+                    "<r>{}<password>hunter2</password></r>",
+                    "<a><![CDATA[<b>x</b>".repeat(n)
+                ),
+            ),
+            (
+                "spaces after the closer",
+                format!("{openers}]]></a{spaces}"),
+            ),
+            (
+                "spaces before the closer",
+                format!("{openers}{spaces}]]></a>"),
+            ),
+        ]
+    }
+
+    fn time_to_mask(body: &str) -> std::time::Duration {
+        let started = std::time::Instant::now();
+        let masked = mask_body_secrets(body);
+        let took = started.elapsed();
+        assert!(!masked.contains("hunter2"));
+        took
+    }
+
+    #[test]
+    fn hostile_xml_bodies_are_masked_in_linear_time() {
+        // Full size: 2 MB for the first shape, 80,000 openers and 1 MB of spaces
+        // for the others. Before the fixes the first took 149.5 s and the others
+        // did not finish in 300 s (114 s and 118 s at a quarter of the size).
+        for (shape, body) in hostile_xml_bodies(100_000)
+            .into_iter()
+            .take(1)
+            .chain(hostile_xml_bodies(80_000).into_iter().skip(1))
+        {
+            assert!(body.len() > 1_000_000, "{shape}");
+            let took = time_to_mask(&body);
+            assert!(took < std::time::Duration::from_secs(5), "{shape} {took:?}");
+        }
+        let masked = mask_body_secrets(&hostile_xml_bodies(1_000)[0].1).into_owned();
+        assert!(masked.ends_with("<password>****</password></r>"));
+
+        // Doubling the body must not much more than double the time. The best of
+        // three runs and a small allowance keep a busy machine from failing it.
+        let best = |body: &str| (0..3).map(|_| time_to_mask(body)).min().unwrap();
+        let small = hostile_xml_bodies(10_000);
+        let large = hostile_xml_bodies(20_000);
+        for ((shape, small), (_, large)) in small.iter().zip(&large) {
+            let (once, twice) = (best(small), best(large));
+            assert!(
+                twice < once * 3 + std::time::Duration::from_millis(20),
+                "{shape}: {once:?} at n, {twice:?} at 2n"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_xml_stays_readable() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Release notes</title><link>https://blog.test/</link><item><title>Session tips</title><guid isPermaLink="false">post-42</guid><description><![CDATA[<p>How to keep a session</p>]]></description><pubDate>Fri, 18 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>"#;
+        assert!(matches!(mask_body_secrets(rss), Cow::Borrowed(_)));
+        let sitemap = r#"<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://shop.test/a</loc><lastmod>2026-12-01</lastmod><changefreq>daily</changefreq><priority>0.8</priority></url></urlset>"#;
+        assert!(matches!(mask_body_secrets(sitemap), Cow::Borrowed(_)));
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>Key</title><path id="pin" d="M12 2a10 10 0 1 0 0 20" fill="#000"/><animate attributeName="opacity" keyTimes="0;1" values="0;1"/></svg>"##;
+        assert!(matches!(mask_body_secrets(svg), Cow::Borrowed(_)));
+        let plist = "<plist><dict><key>CFBundleName</key><string>Demo</string></dict></plist>";
+        assert!(matches!(mask_body_secrets(plist), Cow::Borrowed(_)));
+        // S3 errors carry a `Code` that is not an OAuth code.
+        let error = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+        assert!(matches!(mask_body_secrets(error), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn graphql_masks_secret_arguments_in_the_query_and_the_variables() {
+        let envelope = r#"{"operationName":"Login","query":"mutation Login($remember: Boolean) { login(email: \"kim@shop.test\", password: \"hunter2 pass\", remember: $remember) { token } }","variables":{"remember":true,"otp":"123456"}}"#;
+        let masked = mask_body_secrets(envelope);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(!masked.contains("123456"), "{masked}");
+        assert!(masked.contains(r#"password: \"****\""#), "{masked}");
+        assert!(masked.contains("kim@shop.test"), "{masked}");
+        assert!(masked.contains("{ token }"), "{masked}");
+
+        let raw =
+            "mutation { verify(input: {phone: \"010\", pin: 4321, smsCode: \"998877\"}) { ok } }";
+        assert_eq!(
+            mask_body_secrets(raw),
+            "mutation { verify(input: {phone: \"010\", pin: \"****\", smsCode: \"****\"}) { ok } }"
+        );
+
+        let batch = r#"[{"query":"query { me { id } }"},{"query":"mutation { reset(token: \"t0k3n\") { ok } }"}]"#;
+        assert!(!mask_body_secrets(batch).contains("t0k3n"));
+    }
+
+    #[test]
+    fn graphql_without_secret_arguments_stays_readable() {
+        let envelope = r#"{"query":"query Products($first: Int = 10) { products(first: $first, after: \"cursor1\", key: \"home.title\") { edges { node { id name } } } }","variables":{"first":10}}"#;
+        assert!(matches!(mask_body_secrets(envelope), Cow::Borrowed(_)));
+        let raw = "{ product(id: \"42\") { title price } }";
+        assert!(matches!(mask_body_secrets(raw), Cow::Borrowed(_)));
+        // A search box query is not a GraphQL document.
+        let search = r#"{"query":"password manager","page":1}"#;
+        assert!(matches!(mask_body_secrets(search), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn base64_of_text_holding_a_secret_is_masked_whole() {
+        let json = b64(r#"{"user":"kim","password":"hunter2"}"#);
+        assert_eq!(mask_body_secrets(&json), "****");
+        let form = b64("user=kim&access_token=made-up-token");
+        assert_eq!(mask_body_secrets(&form), "****");
+        let jwt = b64("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl");
+        assert_eq!(mask_body_secrets(&jwt), "****");
+        // Wrapped at 76 columns, as MIME writes it.
+        let long = b64(&format!(r#"{{"note":"{}","secret":"x"}}"#, "a".repeat(200)));
+        let wrapped: Vec<String> = long
+            .as_bytes()
+            .chunks(76)
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        assert_eq!(mask_body_secrets(&wrapped.join("\r\n")), "****");
+
+        let value = format!(
+            r#"{{"state":"{}","page":2}}"#,
+            b64(r#"{"sessionId":"s-1"}"#)
+        );
+        assert_eq!(mask_body_secrets(&value), r#"{"state":"****","page":2}"#);
+        let plain = b64(r#"{"theme":"dark","lang":"ko"}"#);
+        let listed = format!(
+            r#"{{"items":["{}","{plain}"]}}"#,
+            b64(r#"{"password":"hunter2"}"#)
+        );
+        let masked = mask_body_secrets(&listed);
+        assert!(masked.starts_with(r#"{"items":["****",""#), "{masked}");
+        assert!(masked.contains(&plain), "{masked}");
+    }
+
+    #[test]
+    fn base64_without_a_secret_and_binary_base64_stay_readable() {
+        let plain = b64(r#"{"theme":"dark","lang":"ko"}"#);
+        assert!(matches!(mask_body_secrets(&plain), Cow::Borrowed(_)));
+        // A PNG and a WOFF2 font decode to bytes that are not text.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend((0..=255u8).cycle().take(6_000));
+        let png = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        assert!(png.len() > 4_096);
+        assert!(matches!(mask_body_secrets(&png), Cow::Borrowed(_)));
+        let font = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(b"wOF2\x00\x01\x00\x00\x00\x00\x10\x00password")
+        };
+        assert!(matches!(mask_body_secrets(&font), Cow::Borrowed(_)));
+        let image = format!(r#"{{"avatar":"{png}","id":"123e4567-e89b-12d3-a456-426614174000"}}"#);
+        assert!(matches!(mask_body_secrets(&image), Cow::Borrowed(_)));
+        // A data URI is not bare base64.
+        let uri = format!(r#"{{"icon":"data:image/png;base64,{png}"}}"#);
+        assert!(matches!(mask_body_secrets(&uri), Cow::Borrowed(_)));
     }
 }
