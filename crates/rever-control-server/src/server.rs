@@ -429,17 +429,10 @@ impl Shared {
     }
 }
 
-/// The addresses an outside call of `tool` reads cookies of or sends to:
-/// `cookie_list`'s `urls`, and the override or captured address of
-/// `replay_request` and `repeater_send`. `captured` finds a request's address.
-fn aimed_urls(tool: &str, args: &Value, captured: impl Fn(&str) -> Option<String>) -> Vec<String> {
+/// The addresses an outside caller gave: `cookie_list`'s `urls` and the override
+/// address of `replay_request` and `repeater_send`.
+fn given_urls(tool: &str, args: &Value) -> Vec<String> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
-    let sent = |override_key: &str| {
-        text(&args[override_key]["url"])
-            .or_else(|| args["requestId"].as_str().and_then(&captured))
-            .into_iter()
-            .collect()
-    };
     match tool {
         "cookie_list" => args["urls"]
             .as_array()
@@ -447,10 +440,47 @@ fn aimed_urls(tool: &str, args: &Value, captured: impl Fn(&str) -> Option<String
             .flatten()
             .filter_map(text)
             .collect(),
-        "replay_request" => sent("overrides"),
-        "repeater_send" => sent("modifications"),
+        "replay_request" => text(&args["overrides"]["url"]).into_iter().collect(),
+        "repeater_send" => text(&args["modifications"]["url"]).into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// The addresses an outside call of `tool` reads cookies or storage of or sends
+/// to: the ones it gave, else the captured address of its `requestId`
+/// (`captured`), else the selected tab's address (`active`) for the reads.
+fn aimed_urls(
+    tool: &str,
+    args: &Value,
+    captured: impl Fn(&str) -> Option<String>,
+    active: Option<&str>,
+) -> Vec<String> {
+    let given = given_urls(tool, args);
+    if !given.is_empty() {
+        return given;
+    }
+    match tool {
+        "replay_request" | "repeater_send" => args["requestId"]
+            .as_str()
+            .and_then(captured)
+            .into_iter()
+            .collect(),
+        "cookie_list" | "local_storage_get" | "session_storage_get" => {
+            active.map(str::to_owned).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `url` is an absolute http or https address with a host. A page fetch
+/// resolves `//host/path` or `/path` against the selected tab, so the site gate
+/// could not see where it goes.
+fn absolute_web_url(url: &str) -> bool {
+    let starts = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    (starts("http://") || starts("https://")) && site_of(url).is_some()
 }
 
 /// Why an outside call aimed at `urls` must not run: the user holds a tab on the
@@ -542,7 +572,23 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         let runtime = shared.runtime.clone();
         // Cookies of a site the user holds a tab on, and requests sent to it, stay
         // the user's whichever tab is active: the jar is shared by every tab.
-        if access == Access::ReadOnly {
+        let site_tools = [
+            "cookie_list",
+            "local_storage_get",
+            "session_storage_get",
+            "replay_request",
+            "repeater_send",
+        ];
+        if access == Access::ReadOnly && site_tools.contains(&name.as_str()) {
+            if let Some(url) = given_urls(&name, &args)
+                .into_iter()
+                .find(|url| !absolute_web_url(url))
+            {
+                return rever_control::socket::Reply::error(format!(
+                    "{url} is not an absolute http or https address. Outside agents must \
+                     give a full address such as https://example.com/path."
+                ));
+            }
             let captured = |id: &str| {
                 let store = shared
                     .context
@@ -551,14 +597,16 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 store.get(id).map(|entry| entry.url.clone())
             };
-            let urls = aimed_urls(&name, &args, captured);
-            if !urls.is_empty() {
-                let tabs = runtime
-                    .block_on(shared.context.browser.tabs())
-                    .unwrap_or_default();
-                if let Some(refusal) = held_site_refusal(&urls, &tabs) {
-                    return rever_control::socket::Reply::refused(APPROVAL_REQUIRED, refusal);
-                }
+            let tabs = runtime
+                .block_on(shared.context.browser.tabs())
+                .unwrap_or_default();
+            let active = tabs
+                .iter()
+                .find(|tab| tab.active)
+                .map(|tab| tab.url.as_str());
+            let urls = aimed_urls(&name, &args, captured, active);
+            if let Some(refusal) = held_site_refusal(&urls, &tabs) {
+                return rever_control::socket::Reply::refused(APPROVAL_REQUIRED, refusal);
             }
         }
         let inner = shared.clone();
@@ -796,30 +844,63 @@ mod tests {
     }
 
     #[test]
-    fn aimed_urls_reads_cookie_urls_and_the_send_target() {
+    fn aimed_urls_reads_cookie_urls_the_send_target_and_else_the_selected_tab() {
         let captured = |id: &str| (id == "1.1").then(|| "https://a.test/login".to_owned());
+        let active = Some("https://www.bank.test/home");
         let urls = json!({ "urls": ["https://a.test/", "https://b.test/"] });
         assert_eq!(
-            aimed_urls("cookie_list", &urls, captured),
+            aimed_urls("cookie_list", &urls, captured, active),
             ["https://a.test/", "https://b.test/"]
         );
-        assert!(aimed_urls("cookie_list", &json!({}), captured).is_empty());
+        for tool in ["cookie_list", "local_storage_get", "session_storage_get"] {
+            assert_eq!(
+                aimed_urls(tool, &json!({}), captured, active),
+                ["https://www.bank.test/home"],
+                "{tool}"
+            );
+        }
         let replay = json!({ "requestId": "1.1" });
         assert_eq!(
-            aimed_urls("replay_request", &replay, captured),
+            aimed_urls("replay_request", &replay, captured, active),
             ["https://a.test/login"]
         );
         let moved = json!({ "requestId": "1.1", "overrides": { "url": "https://c.test/" } });
         assert_eq!(
-            aimed_urls("replay_request", &moved, captured),
+            aimed_urls("replay_request", &moved, captured, active),
             ["https://c.test/"]
         );
         let fresh = json!({ "modifications": { "url": "https://d.test/" } });
         assert_eq!(
-            aimed_urls("repeater_send", &fresh, captured),
+            aimed_urls("repeater_send", &fresh, captured, active),
             ["https://d.test/"]
         );
-        assert!(aimed_urls("list_requests", &urls, captured).is_empty());
+        assert!(aimed_urls("repeater_send", &json!({}), captured, active).is_empty());
+        assert!(aimed_urls("list_requests", &urls, captured, active).is_empty());
+    }
+
+    #[test]
+    fn only_absolute_http_addresses_are_accepted_from_outside() {
+        for good in [
+            "https://bank.test/x",
+            "HTTP://127.0.0.1:9/",
+            "http://localhost/",
+        ] {
+            assert!(absolute_web_url(good), "{good}");
+        }
+        for bad in [
+            "//bank.test/api/x",
+            "/api/x",
+            "api/x",
+            "bank.test",
+            "https:bank.test",
+            "https:\\\\bank.test",
+            " https://bank.test/",
+            "javascript:fetch('/')",
+            "ftp://bank.test/",
+            "https://",
+        ] {
+            assert!(!absolute_web_url(bad), "{bad}");
+        }
     }
 
     #[test]

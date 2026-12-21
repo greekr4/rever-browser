@@ -210,6 +210,38 @@ pub fn mask_credential_headers(value: &mut Value) {
     }
 }
 
+/// A header named like a credential beyond [`is_credential_header`]:
+/// `x-airbnb-api-key`, `x-goog-api-key`, `x-access-token`.
+pub fn is_secret_named_header(name: &str) -> bool {
+    !is_credential_header(name) && is_secret_param(name)
+}
+
+/// Masks the value of every header named like a credential in `headers`: a
+/// header map (`{"X-Goog-Api-Key": "…"}`) or a HAR list of `{name, value}` pairs.
+/// Only header lists: a short secret name such as `key` is no header elsewhere.
+/// Run it beside [`mask_credential_headers`], which masks the fixed names.
+pub fn mask_secret_named_headers(headers: &mut Value) {
+    let mut masked = |name: &str, value: &mut Value| {
+        if let Value::String(text) = value
+            && is_secret_named_header(name)
+        {
+            *text = mask(text);
+        }
+    };
+    match headers {
+        Value::Object(map) => map.iter_mut().for_each(|(name, value)| masked(name, value)),
+        Value::Array(pairs) => {
+            for pair in pairs.iter_mut().filter_map(Value::as_object_mut) {
+                let name = pair.get("name").and_then(Value::as_str).map(str::to_owned);
+                if let (Some(name), Some(value)) = (name, pair.get_mut("value")) {
+                    masked(&name, value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Query parameter names whose values are credentials. Kept narrow on
 /// purpose: an outside agent reads parameter values to document an API, so
 /// a page cursor, a country code or a request signature it studies stays
@@ -1728,6 +1760,27 @@ pub fn scan_request(entry: &StoredRequest) -> Vec<Hit> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secret_named_headers_are_masked_in_maps_and_har_pairs() {
+        let mut map = serde_json::json!({
+            "X-Goog-Api-Key": "fake-goog-key-value-1",
+            "x-access-token": "fake-access-token-2",
+            "Accept": "application/json",
+            "Cookie": "sid=left-to-the-fixed-rule"
+        });
+        mask_secret_named_headers(&mut map);
+        let text = map.to_string();
+        assert!(!text.contains("fake-goog-key-value-1") && !text.contains("fake-access-token-2"));
+        assert!(text.contains("application/json") && text.contains("left-to-the-fixed-rule"));
+        let mut pairs = serde_json::json!([
+            { "name": "X-Airbnb-Api-Key", "value": "fake-airbnb-key-3" },
+            { "name": "Accept", "value": "*/*" }
+        ]);
+        mask_secret_named_headers(&mut pairs);
+        assert!(!pairs.to_string().contains("fake-airbnb-key-3"), "{pairs}");
+        assert_eq!(pairs[1]["value"], "*/*");
+    }
+
     #[test]
     fn url_pieces_cover_relative_addresses_srcset_and_refresh() {
         assert_eq!(mask_url_pieces("/reset?token=abc"), "/reset?token=****");

@@ -860,9 +860,9 @@ fn an_outside_drive_call_on_a_tab_the_user_holds_is_refused_until_continue() {
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
 }
 
-/// The user's selected tab on shop.test and an agent tab on login.bank.test the
-/// agent handed to the user for a sign in, in the background.
-struct HeldInBackground;
+/// The user's selected tab at the given address and an agent tab on
+/// login.bank.test the agent handed to the user for a sign in, in the background.
+struct HeldInBackground(&'static str);
 
 impl Browser for HeldInBackground {
     fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
@@ -871,7 +871,7 @@ impl Browser for HeldInBackground {
                 TabInfo {
                     number: 1,
                     active: true,
-                    url: "https://shop.test/".to_owned(),
+                    url: self.0.to_owned(),
                     ..TabInfo::default()
                 },
                 TabInfo {
@@ -897,7 +897,11 @@ fn an_outside_caller_cannot_reach_the_site_of_a_tab_the_user_holds() {
         trusted_root: None,
         ..ServerOptions::default()
     };
-    let fixture = Fixture::with_browser("hs", outside, Arc::new(HeldInBackground));
+    let fixture = Fixture::with_browser(
+        "hs",
+        outside,
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
     for (tool, args) in [
         (
             "cookie_list",
@@ -921,7 +925,82 @@ fn an_outside_caller_cannot_reach_the_site_of_a_tab_the_user_holds() {
     assert_eq!(fixture.runs(), 0);
     let reply = fixture.call("cookie_list", json!({ "urls": ["https://shop.test/"] }));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
-    let inside = Fixture::with_browser("hsi", ServerOptions::default(), Arc::new(HeldInBackground));
+    let inside = Fixture::with_browser(
+        "hsi",
+        ServerOptions::default(),
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
     let reply = inside.call("cookie_list", json!({ "urls": ["https://bank.test/"] }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+}
+
+/// A schemeless address would be resolved by the page against the selected tab,
+/// out of sight of the site gate, so an outside caller must give a full address.
+#[test]
+fn an_outside_send_needs_an_absolute_http_address() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser(
+        "ab",
+        outside,
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    for (tool, args) in [
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "//bank.test/api/x" } }),
+        ),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "/api/x" } }),
+        ),
+        (
+            "replay_request",
+            json!({ "requestId": "1.1", "overrides": { "url": "//bank.test/x" } }),
+        ),
+        ("cookie_list", json!({ "urls": ["//bank.test/"] })),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], false, "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("is not an absolute http or https address"),
+            "{tool}: {error}"
+        );
+    }
+    assert_eq!(fixture.runs(), 0);
+}
+
+/// Reading cookies or storage with no address reads the selected tab. When that
+/// tab is on the site of a tab the user holds, the read is refused too.
+#[test]
+fn a_read_from_another_tab_of_a_held_site_is_refused() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser(
+        "sa",
+        outside,
+        Arc::new(HeldInBackground("https://www.bank.test/home")),
+    );
+    for tool in ["cookie_list", "local_storage_get", "session_storage_get"] {
+        let reply = fixture.call(tool, json!({}));
+        assert_eq!(reply["code"], "approval_required", "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bank.test (t3)"), "{tool}: {error}");
+    }
+    assert_eq!(fixture.runs(), 0);
+    let free = Fixture::with_browser(
+        "sf",
+        ServerOptions {
+            trusted_root: None,
+            ..ServerOptions::default()
+        },
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    let reply = free.call("local_storage_get", json!({}));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
 }

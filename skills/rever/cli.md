@@ -42,9 +42,14 @@ unmasked, so follow Secrets below.
   and body you give go out, and the method is GET when you give none.
 - `replay_request` returns a redirect to another origin instead of following
   it. `repeater_send` follows no redirect at all while it carries a capture.
+- Give every address in `--urls`, `overrides.url` and `modifications.url` in
+  full, starting with `http://` or `https://`. `//host/path` and `/path` are
+  refused.
 - While the user holds a tab (handed off, taken over or stopped), the cookies
-  of that tab's site and requests to that site are refused with status 3, also
-  when that tab is not the selected one.
+  and storage of that tab's site and requests to that site are refused with
+  status 3, also when that tab is not the selected one. That covers
+  `cookie_list` and the storage reads without an address while the selected
+  tab is on that site.
 - Nothing limits how many requests you send. Send one request at a time and
   never loop over many. Ask the user before one that changes data (anything but
   GET or HEAD).

@@ -312,19 +312,10 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
         rever_core::secret_scan::mask_credential_headers(&mut value);
-        // And any other header named like a credential: x-airbnb-api-key,
-        // x-goog-api-key, x-access-token, as export_client masks them.
+        // And any other header named like a credential: x-airbnb-api-key.
         for key in ["requestHeaders", "responseHeaders"] {
-            let Some(Value::Object(headers)) = value.get_mut(key) else {
-                continue;
-            };
-            for (name, header) in headers.iter_mut() {
-                if let Value::String(text) = header
-                    && !rever_core::secret_scan::is_credential_header(name)
-                    && rever_core::secret_scan::is_secret_param(name)
-                {
-                    *text = rever_core::secret_scan::mask(text);
-                }
+            if let Some(headers) = value.get_mut(key) {
+                rever_core::secret_scan::mask_secret_named_headers(headers);
             }
         }
         // The URL, Referer and Location carry the same credentials in a query,
