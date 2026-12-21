@@ -647,13 +647,19 @@ tool!(
             .unwrap_or("");
         let response = node_fetch(url, sent_method, &headers, sent_body).await?;
         let body = utf16_prefix(&response.body, 10_000);
+        // The echo masks secrets for an outside caller, as get_request shows the body.
+        let shown_body = if rever_tools_api::caller::is_external() {
+            rever_core::secret_scan::mask_body_secrets(sent_body)
+        } else {
+            sent_body.into()
+        };
         Ok(pretty(&json!({
             "status": response.status,
             "statusText": response.status_text,
             "credentialsSent": credentials_sent,
             // What actually went out — a silently-unchanged replay (e.g.
             // overrides in the wrong shape) must be visible to the caller.
-            "sent": { "method": sent_method, "body": utf16_prefix(sent_body, 200) },
+            "sent": { "method": sent_method, "body": utf16_prefix(&shown_body, 200) },
             "headers": response.headers,
             "body": body,
             "truncated": body.len() < response.body.len()
@@ -1598,6 +1604,30 @@ mod tests {
         // A string body without a content type is sent as text.
         assert!(head.contains(&"content-type: text/plain;charset=utf-8".to_owned()));
         assert_eq!(body, "payload");
+    }
+
+    /// An outside agent may replay a captured login, but the echo of what was sent
+    /// masks its password as get_request does. The request itself goes out whole.
+    #[tokio::test]
+    async fn replay_request_by_an_outside_caller_masks_secrets_in_the_echo() {
+        let _scope = scope_guard();
+        let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+        let context = ToolContext::for_tests();
+        let mut patch = capture(&context, "req-1", &format!("{origin}/login"), "POST");
+        patch.request_post_data = Some("user=kim&password=fake-pass-1".to_owned());
+        lock(&context.traffic).upsert(patch, 1);
+        let result = rever_tools_api::caller::as_external(call_json(
+            &ReplayRequest,
+            &context,
+            json!({ "requestId": "req-1" }),
+        ))
+        .await;
+        assert_eq!(result["status"], json!(200));
+        let echo = result["sent"]["body"].as_str().unwrap_or_default();
+        assert!(echo.starts_with("user=kim&password="), "{echo}");
+        assert!(!echo.contains("fake-pass-1"), "{echo}");
+        let (_, body) = split_request(&request.recv().unwrap());
+        assert_eq!(body, "user=kim&password=fake-pass-1");
     }
 
     #[tokio::test]

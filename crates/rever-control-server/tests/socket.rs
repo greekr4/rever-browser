@@ -129,7 +129,14 @@ impl Fixture {
             "browser_type",
             "browser_tabs",
             "browser_evaluate",
+            "auth_dump",
             "cookie_list",
+            "local_storage_get",
+            "session_storage_get",
+            "replay_request",
+            "repeater_send",
+            "raw_http",
+            "sqli_probe",
             "browser_snapshot",
             "set_viewport",
             "browser_wait_for_user",
@@ -633,12 +640,51 @@ fn an_outside_callers_agent_id_reaches_the_tool_and_a_bad_one_is_legacy() {
 fn approval_tools_are_refused_from_outside() {
     let fixture = Fixture::external("xa");
     assert_refused(
-        &fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })),
-        "cookie_list",
+        &fixture.call("auth_dump", json!({ "origin": "http://127.0.0.1:9" })),
+        "auth_dump",
     );
     assert_eq!(fixture.runs(), 0);
     let inside = Fixture::new("ia");
-    assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);
+    assert_eq!(inside.call("auth_dump", json!({}))["ok"], true);
+}
+
+/// The owner opened cookie and storage reads and one chosen request at a time
+/// (replay and repeater) to outside agents on 2026-12-21.
+#[test]
+fn outside_callers_read_cookies_and_storage_and_replay_requests() {
+    let fixture = Fixture::external("xo");
+    let calls = [
+        ("cookie_list", json!({ "urls": ["http://127.0.0.1:9"] })),
+        ("local_storage_get", json!({})),
+        ("session_storage_get", json!({})),
+        ("replay_request", json!({ "requestId": "1.1" })),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "http://127.0.0.1:9/x" } }),
+        ),
+    ];
+    for (tool, args) in &calls {
+        let reply = fixture.call(tool, args.clone());
+        assert_eq!(reply["ok"], true, "{tool}: {reply}");
+    }
+    assert_eq!(fixture.runs(), calls.len());
+}
+
+/// Script, bulk or crafted sends and probes stay closed to outside agents.
+#[test]
+fn script_crafted_sends_and_probes_stay_refused_from_outside() {
+    let fixture = Fixture::external("xs");
+    for (tool, args) in [
+        (
+            "browser_evaluate",
+            json!({ "expression": "document.cookie" }),
+        ),
+        ("raw_http", json!({ "host": "127.0.0.1", "port": 9 })),
+        ("sqli_probe", json!({ "requestId": "1.1" })),
+    ] {
+        assert_refused(&fixture.call(tool, args), tool);
+    }
+    assert_eq!(fixture.runs(), 0);
 }
 
 #[test]
