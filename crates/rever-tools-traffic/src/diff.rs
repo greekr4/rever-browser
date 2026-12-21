@@ -51,13 +51,13 @@ fn request_diff(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         let mut names = rever_core::secret_scan::url_param_names(&req_a.url);
         names.extend(rever_core::secret_scan::url_param_names(&req_b.url));
         for change in &mut changes {
-            let credential = change
+            let credential = change.key.strip_prefix("headers.").is_some_and(|name| {
+                rever_core::secret_scan::is_credential_header(name)
+                    || rever_core::secret_scan::is_secret_named_header(name)
+            }) || change
                 .key
-                .strip_prefix("headers.")
-                .is_some_and(rever_core::secret_scan::is_credential_header)
-                || change.key.strip_prefix("query.").is_some_and(|name| {
-                    rever_core::secret_scan::is_secret_param_among(name, &names)
-                });
+                .strip_prefix("query.")
+                .is_some_and(|name| rever_core::secret_scan::is_secret_param_among(name, &names));
             // `body.<path>`: a JSON body field; `body`: a body that is not JSON.
             let body_field = change
                 .key
@@ -359,6 +359,32 @@ mod tests {
         assert!(!outside.contains("s3cr3t"), "{outside}");
         assert!(
             outside.contains("query.token") && outside.contains("query.page"),
+            "{outside}"
+        );
+    }
+
+    /// A changed header named like a key is masked for an outside caller too.
+    #[tokio::test]
+    async fn masks_a_changed_secret_named_header_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        for (id, key) in [("1", "fake-airbnb-key-one"), ("2", "fake-airbnb-key-two")] {
+            let mut patch = request(id, "http://127.0.0.1:9/api", "GET", "XHR");
+            patch.request_headers = Some(
+                [("X-Airbnb-Api-Key".to_owned(), key.to_owned())]
+                    .into_iter()
+                    .collect(),
+            );
+            put(&ctx, patch, 100);
+        }
+        let args = json!({ "a": "1", "b": "2" });
+        let inside = call(&RequestDiff, &ctx, args.clone()).await.unwrap();
+        assert!(inside.contains("fake-airbnb-key-two"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&RequestDiff, &ctx, args))
+            .await
+            .unwrap();
+        assert!(!outside.contains("fake-airbnb-key"), "{outside}");
+        assert!(
+            outside.to_lowercase().contains("headers.x-airbnb-api-key"),
             "{outside}"
         );
     }

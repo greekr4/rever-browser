@@ -129,7 +129,14 @@ impl Fixture {
             "browser_type",
             "browser_tabs",
             "browser_evaluate",
+            "auth_dump",
             "cookie_list",
+            "local_storage_get",
+            "session_storage_get",
+            "replay_request",
+            "repeater_send",
+            "raw_http",
+            "sqli_probe",
             "browser_snapshot",
             "set_viewport",
             "browser_wait_for_user",
@@ -633,12 +640,51 @@ fn an_outside_callers_agent_id_reaches_the_tool_and_a_bad_one_is_legacy() {
 fn approval_tools_are_refused_from_outside() {
     let fixture = Fixture::external("xa");
     assert_refused(
-        &fixture.call("cookie_list", json!({ "urls": ["https://github.com"] })),
-        "cookie_list",
+        &fixture.call("auth_dump", json!({ "origin": "http://127.0.0.1:9" })),
+        "auth_dump",
     );
     assert_eq!(fixture.runs(), 0);
     let inside = Fixture::new("ia");
-    assert_eq!(inside.call("cookie_list", json!({}))["ok"], true);
+    assert_eq!(inside.call("auth_dump", json!({}))["ok"], true);
+}
+
+/// The owner opened cookie and storage reads and one chosen request at a time
+/// (replay and repeater) to outside agents on 2026-12-21.
+#[test]
+fn outside_callers_read_cookies_and_storage_and_replay_requests() {
+    let fixture = Fixture::external("xo");
+    let calls = [
+        ("cookie_list", json!({ "urls": ["http://127.0.0.1:9"] })),
+        ("local_storage_get", json!({})),
+        ("session_storage_get", json!({})),
+        ("replay_request", json!({ "requestId": "1.1" })),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "http://127.0.0.1:9/x" } }),
+        ),
+    ];
+    for (tool, args) in &calls {
+        let reply = fixture.call(tool, args.clone());
+        assert_eq!(reply["ok"], true, "{tool}: {reply}");
+    }
+    assert_eq!(fixture.runs(), calls.len());
+}
+
+/// Script, bulk or crafted sends and probes stay closed to outside agents.
+#[test]
+fn script_crafted_sends_and_probes_stay_refused_from_outside() {
+    let fixture = Fixture::external("xs");
+    for (tool, args) in [
+        (
+            "browser_evaluate",
+            json!({ "expression": "document.cookie" }),
+        ),
+        ("raw_http", json!({ "host": "127.0.0.1", "port": 9 })),
+        ("sqli_probe", json!({ "requestId": "1.1" })),
+    ] {
+        assert_refused(&fixture.call(tool, args), tool);
+    }
+    assert_eq!(fixture.runs(), 0);
 }
 
 #[test]
@@ -811,5 +857,150 @@ fn an_outside_drive_call_on_a_tab_the_user_holds_is_refused_until_continue() {
         Arc::new(HandedOffTab::default()),
     );
     let reply = inside.call("browser_click", json!({ "ref": "e1" }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+}
+
+/// The user's selected tab at the given address and an agent tab on
+/// login.bank.test the agent handed to the user for a sign in, in the background.
+struct HeldInBackground(&'static str);
+
+impl Browser for HeldInBackground {
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+        Box::pin(async {
+            Ok(vec![
+                TabInfo {
+                    number: 1,
+                    active: true,
+                    url: self.0.to_owned(),
+                    ..TabInfo::default()
+                },
+                TabInfo {
+                    number: 3,
+                    url: "https://login.bank.test/signin".to_owned(),
+                    opened_by: TabOwner::Agent,
+                    control: Some(ControlState::HandedOff {
+                        reason: "Sign in".to_owned(),
+                    }),
+                    ..TabInfo::default()
+                },
+            ])
+        })
+    }
+}
+
+/// While the user holds a tab, its site's cookies and requests to it are refused to
+/// an outside caller with the refusal code (revb exit 3), though that tab is not
+/// the selected one. Other sites and the app's own agents are not affected.
+#[test]
+fn an_outside_caller_cannot_reach_the_site_of_a_tab_the_user_holds() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser(
+        "hs",
+        outside,
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    for (tool, args) in [
+        (
+            "cookie_list",
+            json!({ "urls": ["https://api.bank.test/me"] }),
+        ),
+        (
+            "replay_request",
+            json!({ "requestId": "1.1", "overrides": { "url": "https://bank.test/x" } }),
+        ),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "https://www.bank.test/" } }),
+        ),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], false, "{tool}: {reply}");
+        assert_eq!(reply["code"], "approval_required", "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bank.test (t3)"), "{tool}: {error}");
+    }
+    assert_eq!(fixture.runs(), 0);
+    let reply = fixture.call("cookie_list", json!({ "urls": ["https://shop.test/"] }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    let inside = Fixture::with_browser(
+        "hsi",
+        ServerOptions::default(),
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    let reply = inside.call("cookie_list", json!({ "urls": ["https://bank.test/"] }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+}
+
+/// A schemeless address would be resolved by the page against the selected tab,
+/// out of sight of the site gate, so an outside caller must give a full address.
+#[test]
+fn an_outside_send_needs_an_absolute_http_address() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser(
+        "ab",
+        outside,
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    for (tool, args) in [
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "//bank.test/api/x" } }),
+        ),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "/api/x" } }),
+        ),
+        (
+            "replay_request",
+            json!({ "requestId": "1.1", "overrides": { "url": "//bank.test/x" } }),
+        ),
+        ("cookie_list", json!({ "urls": ["//bank.test/"] })),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], false, "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("is not an absolute http or https address"),
+            "{tool}: {error}"
+        );
+    }
+    assert_eq!(fixture.runs(), 0);
+}
+
+/// Reading cookies or storage with no address reads the selected tab. When that
+/// tab is on the site of a tab the user holds, the read is refused too.
+#[test]
+fn a_read_from_another_tab_of_a_held_site_is_refused() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser(
+        "sa",
+        outside,
+        Arc::new(HeldInBackground("https://www.bank.test/home")),
+    );
+    for tool in ["cookie_list", "local_storage_get", "session_storage_get"] {
+        let reply = fixture.call(tool, json!({}));
+        assert_eq!(reply["code"], "approval_required", "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bank.test (t3)"), "{tool}: {error}");
+    }
+    assert_eq!(fixture.runs(), 0);
+    let free = Fixture::with_browser(
+        "sf",
+        ServerOptions {
+            trusted_root: None,
+            ..ServerOptions::default()
+        },
+        Arc::new(HeldInBackground("https://shop.test/")),
+    );
+    let reply = free.call("local_storage_get", json!({}));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
 }

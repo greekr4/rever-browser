@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_scope::scope::scope_off_warning;
+use rever_scope::scope::{scope_off_warning, site_of};
 use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, READ_TOOLS, external_may_call, refusal_message,
 };
 use rever_tools_api::caller::{AgentId, as_action, as_external_agent};
 use rever_tools_api::handoff::{
-    HELD_REQUEST_REFUSAL, HIDING_TOOLS, PAGE_READS, held_refusal, names_held_request,
+    ControlState, HELD_REQUEST_REFUSAL, HIDING_TOOLS, PAGE_READS, held_refusal, names_held_request,
 };
-use rever_tools_api::tool::{Browser, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
+use rever_tools_api::tool::{Browser, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
 use serde_json::Value;
@@ -429,6 +429,88 @@ impl Shared {
     }
 }
 
+/// The addresses an outside caller gave: `cookie_list`'s `urls` and the override
+/// address of `replay_request` and `repeater_send`.
+fn given_urls(tool: &str, args: &Value) -> Vec<String> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    match tool {
+        "cookie_list" => args["urls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(text)
+            .collect(),
+        "replay_request" => text(&args["overrides"]["url"]).into_iter().collect(),
+        "repeater_send" => text(&args["modifications"]["url"]).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The addresses an outside call of `tool` reads cookies or storage of or sends
+/// to: the ones it gave, else the captured address of its `requestId`
+/// (`captured`), else the selected tab's address (`active`) for the reads.
+fn aimed_urls(
+    tool: &str,
+    args: &Value,
+    captured: impl Fn(&str) -> Option<String>,
+    active: Option<&str>,
+) -> Vec<String> {
+    let given = given_urls(tool, args);
+    if !given.is_empty() {
+        return given;
+    }
+    match tool {
+        "replay_request" | "repeater_send" => args["requestId"]
+            .as_str()
+            .and_then(captured)
+            .into_iter()
+            .collect(),
+        "cookie_list" | "local_storage_get" | "session_storage_get" => {
+            active.map(str::to_owned).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `url` is an absolute http or https address with a host. A page fetch
+/// resolves `//host/path` or `/path` against the selected tab, so the site gate
+/// could not see where it goes.
+fn absolute_web_url(url: &str) -> bool {
+    let starts = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    (starts("http://") || starts("https://")) && site_of(url).is_some()
+}
+
+/// Why an outside call aimed at `urls` must not run: the user holds a tab on the
+/// same site (handed off, taken over or stopped), active or not.
+fn held_site_refusal(urls: &[String], tabs: &[TabInfo]) -> Option<String> {
+    tabs.iter().find_map(|tab| {
+        let state = tab.control.as_ref().filter(|state| state.user_has_it())?;
+        let site = site_of(&tab.url)?;
+        if !urls
+            .iter()
+            .any(|url| site_of(url).as_deref() == Some(site.as_str()))
+        {
+            return None;
+        }
+        let number = tab.number;
+        Some(if *state == ControlState::Stopped {
+            format!(
+                "The user stopped the agent on {site} (t{number}). Its cookies and requests \
+                 to it are closed to you. Tell the user and end your turn."
+            )
+        } else {
+            format!(
+                "The user has a tab on {site} (t{number}), so its cookies and requests to it \
+                 are closed to you until they give it back. Call browser_wait_for_user \
+                 {{ tab: \"t{number}\" }} and retry when it returns done."
+            )
+        })
+    })
+}
+
 /// Whether `res` is a tool's refusal of its arguments. Validating is the tool's
 /// job here, and every tool crate words the refusal as the SDK did.
 fn refused_arguments(res: &ToolResult, tool_name: &str) -> bool {
@@ -488,6 +570,45 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
             );
         }
         let runtime = shared.runtime.clone();
+        // Cookies of a site the user holds a tab on, and requests sent to it, stay
+        // the user's whichever tab is active: the jar is shared by every tab.
+        let site_tools = [
+            "cookie_list",
+            "local_storage_get",
+            "session_storage_get",
+            "replay_request",
+            "repeater_send",
+        ];
+        if access == Access::ReadOnly && site_tools.contains(&name.as_str()) {
+            if let Some(url) = given_urls(&name, &args)
+                .into_iter()
+                .find(|url| !absolute_web_url(url))
+            {
+                return rever_control::socket::Reply::error(format!(
+                    "{url} is not an absolute http or https address. Outside agents must \
+                     give a full address such as https://example.com/path."
+                ));
+            }
+            let captured = |id: &str| {
+                let store = shared
+                    .context
+                    .traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.get(id).map(|entry| entry.url.clone())
+            };
+            let tabs = runtime
+                .block_on(shared.context.browser.tabs())
+                .unwrap_or_default();
+            let active = tabs
+                .iter()
+                .find(|tab| tab.active)
+                .map(|tab| tab.url.as_str());
+            let urls = aimed_urls(&name, &args, captured, active);
+            if let Some(refusal) = held_site_refusal(&urls, &tabs) {
+                return rever_control::socket::Reply::refused(APPROVAL_REQUIRED, refusal);
+            }
+        }
         let inner = shared.clone();
         let agent = AgentId::from_wire(call.agent.as_deref());
         // A socket thread is not a runtime thread, so blocking here is safe.
@@ -705,4 +826,113 @@ fn random_token() -> Result<String, String> {
     getrandom::fill(&mut bytes)
         .map_err(|e| format!("no random bytes for the control token: {e}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn tab(number: u32, url: &str, control: Option<ControlState>) -> TabInfo {
+        TabInfo {
+            number,
+            url: url.to_owned(),
+            control,
+            ..TabInfo::default()
+        }
+    }
+
+    #[test]
+    fn aimed_urls_reads_cookie_urls_the_send_target_and_else_the_selected_tab() {
+        let captured = |id: &str| (id == "1.1").then(|| "https://a.test/login".to_owned());
+        let active = Some("https://www.bank.test/home");
+        let urls = json!({ "urls": ["https://a.test/", "https://b.test/"] });
+        assert_eq!(
+            aimed_urls("cookie_list", &urls, captured, active),
+            ["https://a.test/", "https://b.test/"]
+        );
+        for tool in ["cookie_list", "local_storage_get", "session_storage_get"] {
+            assert_eq!(
+                aimed_urls(tool, &json!({}), captured, active),
+                ["https://www.bank.test/home"],
+                "{tool}"
+            );
+        }
+        let replay = json!({ "requestId": "1.1" });
+        assert_eq!(
+            aimed_urls("replay_request", &replay, captured, active),
+            ["https://a.test/login"]
+        );
+        let moved = json!({ "requestId": "1.1", "overrides": { "url": "https://c.test/" } });
+        assert_eq!(
+            aimed_urls("replay_request", &moved, captured, active),
+            ["https://c.test/"]
+        );
+        let fresh = json!({ "modifications": { "url": "https://d.test/" } });
+        assert_eq!(
+            aimed_urls("repeater_send", &fresh, captured, active),
+            ["https://d.test/"]
+        );
+        assert!(aimed_urls("repeater_send", &json!({}), captured, active).is_empty());
+        assert!(aimed_urls("list_requests", &urls, captured, active).is_empty());
+    }
+
+    #[test]
+    fn only_absolute_http_addresses_are_accepted_from_outside() {
+        for good in [
+            "https://bank.test/x",
+            "HTTP://127.0.0.1:9/",
+            "http://localhost/",
+        ] {
+            assert!(absolute_web_url(good), "{good}");
+        }
+        for bad in [
+            "//bank.test/api/x",
+            "/api/x",
+            "api/x",
+            "bank.test",
+            "https:bank.test",
+            "https:\\\\bank.test",
+            " https://bank.test/",
+            "javascript:fetch('/')",
+            "ftp://bank.test/",
+            "https://",
+        ] {
+            assert!(!absolute_web_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_held_tab_closes_its_whole_site_and_nothing_else() {
+        let handed = ControlState::HandedOff {
+            reason: "Sign in".to_owned(),
+        };
+        let tabs = [
+            tab(1, "https://mail.other.test/", None),
+            tab(2, "https://shop.test/", Some(ControlState::Agent)),
+            tab(3, "https://login.bank.test/signin?next=1", Some(handed)),
+        ];
+        let urls = |list: &[&str]| list.iter().map(|u| (*u).to_owned()).collect::<Vec<_>>();
+        let refusal = held_site_refusal(&urls(&["https://api.bank.test/me"]), &tabs)
+            .expect("bank.test is held");
+        assert!(refusal.contains("bank.test (t3)"), "{refusal}");
+        assert!(refusal.contains("browser_wait_for_user"), "{refusal}");
+        assert!(!refusal.contains("next=1"), "{refusal}");
+        for free in [
+            "https://shop.test/",
+            "https://mail.other.test/",
+            "http://127.0.0.1:9/",
+        ] {
+            assert_eq!(held_site_refusal(&urls(&[free]), &tabs), None, "{free}");
+        }
+        let stopped = [tab(
+            4,
+            "http://127.0.0.1:8080/",
+            Some(ControlState::Stopped),
+        )];
+        let refusal = held_site_refusal(&urls(&["http://localhost:9/x"]), &stopped)
+            .expect("loopback is one site");
+        assert!(refusal.contains("stopped"), "{refusal}");
+    }
 }

@@ -235,6 +235,12 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     if rever_tools_api::caller::is_external() {
         for entry in &mut har_entries {
             rever_core::secret_scan::mask_credential_headers(entry);
+            for side in ["request", "response"] {
+                if let Some(headers) = entry.get_mut(side).and_then(|side| side.get_mut("headers"))
+                {
+                    rever_core::secret_scan::mask_secret_named_headers(headers);
+                }
+            }
             // request.url, queryString pairs, Referer and Location values, and
             // `postData.text` and `content.text` by the body rule of get_request.
             rever_core::secret_scan::mask_urls_in(entry);
@@ -1286,6 +1292,38 @@ mod tests {
             login["response"]["content"]["text"],
             r#"{"access_token":"****","user":"kim"}"#
         );
+    }
+
+    /// A header named like a key or token beyond the fixed credential list is
+    /// masked for an outside caller, as get_request masks it (fake values).
+    #[tokio::test]
+    async fn har_export_masks_secret_named_headers_for_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request("1", "http://127.0.0.1:9/api", "GET", "XHR");
+        patch.request_headers = Some(
+            [
+                ("X-Goog-Api-Key", "fake-goog-key-value-1"),
+                ("Accept", "application/json"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        patch.response_headers = Some(
+            [("X-Access-Token", "fake-access-token-2")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        put(&ctx, patch, 0);
+        let inside = call(&HarExport, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("fake-goog-key-value-1"), "{inside}");
+        let outside = rever_tools_api::caller::as_external(call(&HarExport, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("fake-goog-key-value-1"), "{outside}");
+        assert!(!outside.contains("fake-access-token-2"), "{outside}");
+        assert!(outside.contains("application/json"), "{outside}");
     }
 
     /// `queryString` names are decoded (`query_pairs`), so an encoded `c%6Fde`
