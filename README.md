@@ -13,9 +13,9 @@ Your coding agent browses them through `revb` and reads the API calls behind eac
 
 <br />
 
-<img src="./docs/media/readme/hero.png" alt="TODO: hero image description" width="1000" />
+<img src="./docs/media/readme/case-1.png" alt="Rever showing a crates.io search for serde, with the API Map listing GET /api/v1/crates and the question in the chat box." width="1000" />
 
-<sub>TODO: one line caption for the hero image.</sub>
+<sub>A crates.io search in Rever. The API Map shows the call behind the search box.</sub>
 
 </div>
 
@@ -44,23 +44,23 @@ If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a ne
 
 Each case starts with one question to the agent.
 
-### TODO: question 1
+### What API does the crates.io search box call?
 
-<img src="./docs/media/readme/case-1.png" alt="TODO: case 1 image description" width="800" />
+<img src="./docs/media/readme/case-1.png" alt="Rever showing a crates.io search for serde, with the API Map listing GET /api/v1/crates and the question in the chat box." width="800" />
 
-TODO: the agent's answer in one or two sentences.
+The search box calls `GET /api/v1/crates` with `q=serde` and gets back JSON with a `crates` list and a `meta` object. `meta.total` is the result count and `meta.next_page` is the query for the next page.
 
-### TODO: question 2
+### How does the DEV home feed load more posts when you scroll?
 
-<img src="./docs/media/readme/case-2.png" alt="TODO: case 2 image description" width="800" />
+<img src="./docs/media/readme/case-2.png" alt="Rever showing the scrolled DEV home feed, with the API Map counting four calls to GET /search/feed_content." width="800" />
 
-TODO: the agent's answer in one or two sentences.
+Near the bottom of the feed the page calls `GET /search/feed_content` again with `page` raised by one. Each reply is JSON with the next 15 posts in `result`.
 
-### TODO: question 3
+### What changes in the request when you set the HN Search filter to Past Week?
 
-<img src="./docs/media/readme/case-3.png" alt="TODO: case 3 image description" width="800" />
+<img src="./docs/media/readme/case-3.png" alt="Rever showing HN Search results for rust from the past week, with the API Map listing two POST calls to the Algolia query endpoint." width="800" />
 
-TODO: the agent's answer in one or two sentences.
+Every search goes straight to Algolia as a `POST` to `/1/indexes/Item_dev/query` with a JSON body. Past Week only adds a `created_at_i>` condition for seven days back to `numericFilters`, and the rest of the body stays the same.
 
 ## How it works
 

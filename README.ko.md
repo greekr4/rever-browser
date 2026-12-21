@@ -13,9 +13,9 @@
 
 <br />
 
-<img src="./docs/media/readme/hero.png" alt="TODO: 대표 이미지 설명" width="1000" />
+<img src="./docs/media/readme/case-1.png" alt="crates.io에서 serde를 검색한 Rever 화면입니다. API Map에 GET /api/v1/crates가 보이고 채팅 입력창에 질문이 있습니다." width="1000" />
 
-<sub>TODO: 대표 이미지 아래 한 줄 설명.</sub>
+<sub>Rever에서 crates.io를 검색한 화면. API Map에 검색창 뒤의 호출이 보입니다.</sub>
 
 </div>
 
@@ -44,23 +44,23 @@ Rever가 꺼져 있으면 `revb`가 켭니다. 새 릴리스가 나오면 `revb 
 
 사례마다 에이전트에게 던진 질문 하나에서 시작합니다.
 
-### TODO: 질문 1
+### crates.io 검색창은 어떤 API를 부를까?
 
-<img src="./docs/media/readme/case-1.png" alt="TODO: 사례 1 이미지 설명" width="800" />
+<img src="./docs/media/readme/case-1.png" alt="crates.io에서 serde를 검색한 Rever 화면입니다. API Map에 GET /api/v1/crates가 보이고 채팅 입력창에 질문이 있습니다." width="800" />
 
-TODO: 에이전트의 답을 한두 문장으로.
+검색창은 `q=serde`를 붙여 `GET /api/v1/crates`를 부르고 `crates` 목록과 `meta` 객체가 담긴 JSON을 받습니다. `meta.total`은 결과 수이고 `meta.next_page`는 다음 페이지 쿼리입니다.
 
-### TODO: 질문 2
+### DEV 홈 피드는 스크롤할 때 다음 글을 어떻게 불러올까?
 
-<img src="./docs/media/readme/case-2.png" alt="TODO: 사례 2 이미지 설명" width="800" />
+<img src="./docs/media/readme/case-2.png" alt="스크롤한 DEV 홈 피드 화면입니다. Rever API Map이 GET /search/feed_content 호출 4번을 보여 줍니다." width="800" />
 
-TODO: 에이전트의 답을 한두 문장으로.
+피드 바닥에 가까워지면 페이지가 `page`를 하나 올려 `GET /search/feed_content`를 다시 부릅니다. 응답 JSON의 `result`에 다음 글 15개가 들어 있습니다.
 
-### TODO: 질문 3
+### HN Search에서 기간 필터를 Past Week로 바꾸면 요청의 무엇이 바뀔까?
 
-<img src="./docs/media/readme/case-3.png" alt="TODO: 사례 3 이미지 설명" width="800" />
+<img src="./docs/media/readme/case-3.png" alt="지난 주 rust 검색 결과를 연 Rever 화면입니다. API Map에 Algolia 검색 엔드포인트로 간 POST 호출 2번이 보입니다." width="800" />
 
-TODO: 에이전트의 답을 한두 문장으로.
+검색은 모두 Algolia의 `/1/indexes/Item_dev/query`로 가는 `POST` 요청이고 본문은 JSON입니다. Past Week를 고르면 `numericFilters`에 7일 전 시각의 `created_at_i>` 조건만 더해지고 나머지 본문은 그대로입니다.
 
 ## 작동 방식
 
