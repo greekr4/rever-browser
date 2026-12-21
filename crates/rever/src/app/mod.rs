@@ -5108,15 +5108,6 @@ impl Browser {
                     self.engine.reload(tab);
                     let _ = answer.send(Ok(()));
                 }
-                Command::Evaluate(target, script, answer) => {
-                    let Some(tab) = self.resolve_tab(target) else {
-                        let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
-                        continue;
-                    };
-                    self.engine.evaluate(tab, script, move |result| {
-                        let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
-                    })
-                }
                 Command::EvaluateTab(id, script, answer) => {
                     let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
                     match redteam::tab_position(&ids, id) {

@@ -332,7 +332,6 @@ fn held_command_refusal(
     let index = match command {
         Command::Page(target, _)
         | Command::Navigate(target, ..)
-        | Command::Evaluate(target, ..)
         | Command::Screenshot(target, _)
         | Command::EvaluateIn(target, ..)
         | Command::FrameOf(target, ..) => index_of(*target)?,
@@ -919,7 +918,7 @@ mod tests {
             for command in [
                 Command::Screenshot(None, answer()),
                 Command::Page(None, answer()),
-                Command::Evaluate(Some(Target::Number(1)), "1".into(), answer()),
+                Command::EvaluateIn(Some(Target::Number(1)), None, "1".into(), answer()),
                 Command::EvaluateIn(None, None, "1".into(), answer()),
                 Command::EvaluateTab(TabId(1), "1".into(), answer()),
             ] {

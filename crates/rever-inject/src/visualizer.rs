@@ -246,7 +246,14 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
   // here — so this listener auto-tracks AI-driven movement without any IPC.
   // AI reticle cursor: rotating corner brackets + center dot. The hot-spot is
   // the center — the -15px margins in .cursor put it on the event point.
-  const CURSOR_HTML = '<div class="cursor-corners"><i></i></div><div class="cursor-center"></div>'
+  // Built with DOM calls, not innerHTML: a page that requires Trusted Types (a CSP
+  // with require-trusted-types-for 'script') refuses an HTML string.
+  function cursorParts() {
+    const corners = document.createElement('div'); corners.className = 'cursor-corners'
+    corners.appendChild(document.createElement('i'))
+    const center = document.createElement('div'); center.className = 'cursor-center'
+    return [corners, center]
+  }
 
   let cursorEl = null
   let cursorHideTimer = null
@@ -255,7 +262,7 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
     const r = ensure()
     cursorEl = document.createElement('div')
     cursorEl.className = 'cursor'
-    cursorEl.innerHTML = CURSOR_HTML
+    cursorEl.append(...cursorParts())
     r.appendChild(cursorEl)
     return cursorEl
   }
@@ -725,6 +732,24 @@ mod tests {
         assert!(VISUALIZER_INIT_SCRIPT.contains("host.id = '__rever_ai_overlay_host__'"));
         assert!(VISUALIZER_INIT_SCRIPT.contains("root = host.attachShadow({ mode: 'closed' })"));
         assert!(VISUALIZER_INIT_SCRIPT.contains("z-index:2147483647;pointer-events:none"));
+    }
+
+    #[test]
+    fn writes_no_html_string_a_trusted_types_page_would_refuse() {
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(
+                !VISUALIZER_INIT_SCRIPT
+                    .replace("not innerHTML", "")
+                    .contains(sink),
+                "{sink}"
+            );
+        }
+        assert!(VISUALIZER_INIT_SCRIPT.contains("cursorEl.append(...cursorParts())"));
     }
 
     #[test]
