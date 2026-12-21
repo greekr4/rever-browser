@@ -24,6 +24,11 @@ Your coding agent browses them through `revb` and reads the API calls behind eac
 Rever is a desktop browser that records every request its tabs make. Two scans are at its heart.
 
 - **API Scan** drives the site for you and maps every API it reaches, including calls that only fire when you click or type. On a site you do not own, requests that would change data are recorded but never sent.
+
+  <a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="API Scan exploring Wikipedia with five agents while the safety fence holds requests that change data." width="800" /></a>
+
+  <sub>Running on Wikipedia, a public site, with the safety fence on.</sub>
+
 - **Red Team** checks the site for security holes and writes a findings report. Aggressive probes only run against loopback, lab hosts and hosts you have verified you own.
 
 You can also work by hand. The API Map shows every endpoint a site calls, and in the Repeater you edit a request, send it and read the response.
