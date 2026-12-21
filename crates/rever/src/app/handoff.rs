@@ -696,6 +696,7 @@ impl Browser {
     pub(super) fn ui_shot_handoff(&mut self, scene: &str, cx: &mut Context<Self>) {
         let id = self.tabs[self.active].id;
         self.handoffs.answer_approval(id, Approval::Denied);
+        self.handoffs.upload_denied.clear(); // A scene change is not the user's Deny.
         let tab = &mut self.tabs[self.active];
         tab.control.opened_by = if scene == "none" {
             rever_tools_api::tool::TabOwner::User
