@@ -221,7 +221,7 @@ pub fn is_secret_named_header(name: &str) -> bool {
 /// Only header lists: a short secret name such as `key` is no header elsewhere.
 /// Run it beside [`mask_credential_headers`], which masks the fixed names.
 pub fn mask_secret_named_headers(headers: &mut Value) {
-    let mut masked = |name: &str, value: &mut Value| {
+    let masked = |name: &str, value: &mut Value| {
         if let Value::String(text) = value
             && is_secret_named_header(name)
         {
