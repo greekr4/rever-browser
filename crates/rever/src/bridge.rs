@@ -307,7 +307,7 @@ impl Browser for AppBrowser {
                 );
             }
             let value = self
-                .ask(|answer| Command::EvaluateIn(target, frame, expression.to_owned(), answer))
+                .ask(|answer| Command::EvaluateIn(target, frame, page_script(expression), answer))
                 .await?;
             Ok(js_to_json(&value))
         })

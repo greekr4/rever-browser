@@ -441,7 +441,15 @@ const EVALUATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 /// A failed evaluation as the tools show it: what the script threw, as its message.
 fn evaluation_error(error: JavaScriptEvaluationError) -> String {
     match error {
-        JavaScriptEvaluationError::EvaluationFailure(Some(info)) => info.message,
+        // A thrown string or Symbol reads as Servo words an uncaught one; the tools
+        // showed the value alone before.
+        JavaScriptEvaluationError::EvaluationFailure(Some(info)) => {
+            let message = &info.message;
+            message
+                .strip_prefix("uncaught exception: ")
+                .unwrap_or(message)
+                .to_owned()
+        }
         other => format!("{other:?}"),
     }
 }
@@ -1135,12 +1143,12 @@ impl Engine {
                 Err(generic_channel::TryReceiveError::Empty) => Err(format!(
                     "evaluate: the script did not finish within {timeout:?}"
                 )),
-                // Servo drops the reply when the document goes, and also when the
-                // promise is collected because nothing could ever settle it.
-                Err(_) => Err(
-                    "the page gave no answer: it was left, or its promise can never settle"
-                        .to_owned(),
-                ),
+                // Servo drops the command when the document is not there yet or is
+                // going, and the reply when a promise nothing can settle is collected.
+                // Answer as the old route did, so a caller that polls tries again.
+                Err(_) => Err(evaluation_error(
+                    JavaScriptEvaluationError::DocumentNotFound,
+                )),
             })
         });
     }
@@ -1170,12 +1178,7 @@ impl Engine {
             done(match answered.recv() {
                 Ok(Ok(frame)) => Ok(frame),
                 Ok(Err(error)) => Err(format!("the element holds no frame: {error:?}")),
-                // Servo drops the reply when the document goes, and also when the
-                // promise is collected because nothing could ever settle it.
-                Err(_) => Err(
-                    "the page gave no answer: it was left, or its promise can never settle"
-                        .to_owned(),
-                ),
+                Err(_) => Err("the frame is gone".to_owned()),
             })
         });
     }
@@ -1499,6 +1502,8 @@ mod tests {
         top_level_const_twice: Vec<Result<serde_json::Value, String>>,
         thrown: Result<serde_json::Value, String>,
         rejected: Result<serde_json::Value, String>,
+        /// Rejections and a throw with values that are no Error.
+        not_errors: Vec<Result<serde_json::Value, String>>,
         eval_inside_a_call: serde_json::Value,
         cursor: Result<serde_json::Value, String>,
     }
@@ -1592,6 +1597,12 @@ mod tests {
                 ],
                 thrown: evaluate("nope()").await,
                 rejected: evaluate("Promise.reject(new Error('no'))").await,
+                // A rejection Servo could not turn into text panicked its script thread.
+                not_errors: vec![
+                    evaluate("Promise.reject(Symbol('async'))").await,
+                    evaluate("Promise.reject(Object.create(null))").await,
+                    evaluate("throw 'text'").await,
+                ],
                 eval_inside_a_call: evaluate(
                     "let out = 'ran'; try { eval('1') } catch (e) { out = e.message } out",
                 )
@@ -1621,6 +1632,11 @@ mod tests {
             top_level_const_twice: vec![Ok(serde_json::json!("q")), Ok(serde_json::json!("q"))],
             thrown: Err("nope is not defined".to_owned()),
             rejected: Err("no".to_owned()),
+            not_errors: vec![
+                Err("unknown (can't convert to string)".to_owned()),
+                Err("unknown (can't convert to string)".to_owned()),
+                Err("text".to_owned()),
+            ],
             eval_inside_a_call: serde_json::json!(eval_inside_a_call),
             cursor: Ok(serde_json::json!("shown")),
         };
@@ -1659,6 +1675,56 @@ mod tests {
         }
         let site = csp_site("");
         assert_eq!(run_page_tools(page, &site), expected("ran"), "no CSP");
+    }
+
+    /// A tab that has just opened has no document for a script yet. That answers as
+    /// a document that is not there, which a polling tool tries again, and
+    /// `browser_wait_for` waits for the text instead of failing at its first poll.
+    fn a_script_before_the_first_document_is_tried_again(page: &mut Headless) {
+        let site = csp_site("script-src 'self'");
+        let open = |page: &mut Headless| {
+            page.tab = page
+                .engine
+                .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+                .unwrap();
+        };
+        open(page);
+        let (sender, answered) = std::sync::mpsc::channel();
+        page.engine
+            .evaluate_in(page.tab, None, "1".to_owned(), move |result| {
+                drop(sender.send(result))
+            });
+        let answer = RefCell::new(None);
+        page.spin(|_| {
+            if let Ok(result) = answered.try_recv() {
+                *answer.borrow_mut() = Some(result);
+            }
+            answer.borrow().is_some()
+        });
+        assert_eq!(
+            answer.into_inner(),
+            Some(Err("DocumentNotFound".to_owned()))
+        );
+        page.engine.close(page.tab);
+
+        open(page);
+        let waited = page.through_bridge(|browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser,
+                std::env::temp_dir(),
+            );
+            let args = serde_json::json!({ "text": "Go", "timeoutMs": 10000 });
+            let tool = registry.find("browser_wait_for").unwrap();
+            let call = tool.call(&ctx, args);
+            let result = rever_control_server::as_tool_call(call).await;
+            let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+            (result.is_error, text.clone())
+        });
+        assert!(!waited.0, "{}", waited.1);
+        page.engine.close(page.tab);
     }
 
     /// A script that never ends answers at the timeout instead of holding its caller.
@@ -1706,6 +1772,7 @@ mod tests {
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
+        a_script_before_the_first_document_is_tried_again(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
