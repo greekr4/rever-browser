@@ -365,7 +365,12 @@ fn theme_name(mode: ThemeMode) -> &'static str {
 }
 
 /// Runs on Servo's network threads: record what the tap saw.
-fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: NetworkTapEvent) {
+fn record(
+    store: &Mutex<TrafficStore>,
+    held: &handoff::HeldTabs,
+    downloads: &DownloadState,
+    event: NetworkTapEvent,
+) {
     fn headers<'a>(pairs: impl Iterator<Item = (&'a str, &'a [u8])>) -> Headers {
         let mut map = Headers::new();
         for (name, value) in pairs {
@@ -428,11 +433,15 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
             let response_headers = headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
             let mime = traffic::mime_of(&response_headers);
             // What this id was classified as decides two things below.
-            let entry_type = store
+            let (entry_type, tab, request_held) = store
                 .lock()
                 .unwrap()
                 .get(&id)
-                .map(|request| request.resource_type.clone());
+                .map(|request| {
+                    let kind = Some(request.resource_type.clone());
+                    (kind, request.tab_id, request.user_held)
+                })
+                .unwrap_or_default();
             let is_navigation = entry_type.as_deref() == Some("Document");
             // A WS handshake answers with the http form of the socket URL.
             if entry_type.as_deref() == Some("WebSocket") {
@@ -458,7 +467,9 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
                         &disposition.unwrap_or_default(),
                         &url,
                     );
-                    downloads.record(&url, &name, &mime, &body, now_ms());
+                    // Sent while held and answered after Continue: still the user's.
+                    let user_held = request_held || handoff::held_now(held, tab);
+                    downloads.record(&url, &name, &mime, &body, now_ms(), user_held);
                 }
             }
             let length = body.len() as u64;
@@ -488,6 +499,7 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
             }
         }
     };
+    let (id, tab) = (patch.request_id.clone(), patch.tab_id);
     let mut store = store.lock().unwrap();
     let tab_id = store.get(&patch.request_id).and_then(|entry| entry.tab_id);
     store.upsert(patch, now_ms());
@@ -495,6 +507,31 @@ fn record(store: &Mutex<TrafficStore>, downloads: &DownloadState, event: Network
         script.tab_id = tab_id;
         store.upsert(script, now_ms());
     }
+    handoff::mark_held(&mut store, held, &id, tab);
+}
+
+/// A dialog as `dialog_history` keeps it. Its address is that of the tab that opened
+/// it, never the shown tab's: that one may be a tab the user holds.
+fn dialog_record(tabs: &[Tab], tab: TabId, kind: &str, message: &str, held: bool) -> DialogRecord {
+    let url = tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone());
+    DialogRecord {
+        ts: now_ms(),
+        kind: kind.to_owned(),
+        message: message.to_owned(),
+        url: url.unwrap_or_default(),
+        answer: None,
+        tab: tab.0,
+        user_held: held,
+    }
+}
+
+/// Records a request an intercept rule or the scan fence answered, which the tap
+/// never sees: marked as [`record`] marks the tap's.
+fn note_answered(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, patch: RequestPatch) {
+    let (id, tab) = (patch.request_id.clone(), patch.tab_id);
+    let mut store = store.lock().unwrap();
+    store.upsert(patch, now_ms());
+    handoff::mark_held(&mut store, held, &id, tab);
 }
 
 /// Inline scripts of one page kept as entries: each takes a slot of the store's ring.
@@ -529,7 +566,7 @@ fn inline_script_patches(id: &str, page: &str, status: u16, html: &str) -> Vec<R
 /// The WebSocket events the tap emits: a connection becomes a store entry the
 /// websocket tools filter on (resource type "WebSocket", status 101); frames
 /// append to that entry so get_ws_frames can read them back.
-fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
+fn record_ws(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, event: NetworkTapEvent) {
     let (id, frame) = match event {
         NetworkTapEvent::WebSocketOpened {
             id,
@@ -544,7 +581,7 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
             };
             url.as_mut_url().set_scheme(scheme).ok();
             let patch = RequestPatch {
-                request_id: id,
+                request_id: id.clone(),
                 url: Some(url.to_string()),
                 method: Some("GET".to_owned()),
                 resource_type: Some("WebSocket".to_owned()),
@@ -553,7 +590,9 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
                 tab_id: webview_id,
                 ..RequestPatch::default()
             };
-            store.lock().unwrap().upsert(patch, now_ms());
+            let mut store = store.lock().unwrap();
+            store.upsert(patch, now_ms());
+            handoff::mark_held(&mut store, held, &id, webview_id);
             return;
         }
         NetworkTapEvent::WebSocketFrame {
@@ -579,7 +618,9 @@ fn record_ws(store: &Mutex<TrafficStore>, event: NetworkTapEvent) {
         // Only the WebSocket variants belong here.
         _ => return,
     };
-    store.lock().unwrap().append_ws_frame(&id, frame);
+    let mut store = store.lock().unwrap();
+    store.append_ws_frame(&id, frame);
+    handoff::mark_held(&mut store, held, &id, None);
 }
 
 /// A tab nobody showed or drove for this long is put to sleep, as Chrome's Memory
@@ -604,8 +645,17 @@ fn place_popups(
 /// Whether a tab left alone for `idle` goes to sleep.
 /// Whether a tab left alone for `idle` goes to sleep. The shown tab never does, and
 /// none does while the agent or a scan works: they drive tabs behind the shown one.
-fn sleeps(shown: bool, asleep: bool, idle: Duration, working: bool, after: Duration) -> bool {
-    !shown && !asleep && !working && idle >= after
+/// Nor does a tab the user holds: its page would send its unload beacons after it
+/// leaves the hold set, unmarked.
+fn sleeps(
+    shown: bool,
+    asleep: bool,
+    idle: Duration,
+    working: bool,
+    after: Duration,
+    held: bool,
+) -> bool {
+    !shown && !asleep && !working && !held && idle >= after
 }
 
 /// How long after a tool drove a tab it still counts as the agent's.
@@ -1921,17 +1971,15 @@ impl Browser {
             let downloads = downloads.clone();
             let held = held_tabs.clone();
             net::tap::set_network_tap(move |event| {
-                let (id, tab) = handoff::tap_request(&event);
                 match &event {
                     NetworkTapEvent::WebSocketOpened { .. }
                     | NetworkTapEvent::WebSocketFrame { .. } => {
-                        record_ws(&store, event);
+                        record_ws(&store, &held, event);
                     }
                     NetworkTapEvent::Request { .. } | NetworkTapEvent::Response { .. } => {
-                        record(&store, &downloads, event);
+                        record(&store, &held, &downloads, event);
                     }
                 }
-                handoff::mark_held(&store, &held, &id, tab);
                 changed.store(true, Ordering::Relaxed);
                 let _ = wake.unbounded_send(());
             });
@@ -1946,8 +1994,9 @@ impl Browser {
         let held_requests = crate::intercept::Held::default();
         let note = {
             let (store, changed) = (traffic.clone(), traffic_changed.clone());
+            let held = held_tabs.clone();
             move |patch| {
-                store.lock().unwrap().upsert(patch, now_ms());
+                note_answered(&store, &held, patch);
                 changed.store(true, Ordering::Relaxed);
             }
         };
@@ -3484,6 +3533,8 @@ impl Browser {
             && self.engine.open_as(tab.id, url, size).is_ok()
         {
             tab.asleep = false;
+            // A held tab's new page is marked from its first request.
+            self.sync_held_tabs();
         }
     }
 
@@ -3493,12 +3544,18 @@ impl Browser {
         let after = tab_sleep_after();
         let active = self.active;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let held = tab
+                .control
+                .state
+                .as_ref()
+                .is_some_and(rever_tools_api::handoff::ControlState::user_has_it);
             if !sleeps(
                 index == active,
                 tab.dormant(),
                 tab.used.elapsed(),
                 working,
                 after,
+                held,
             ) {
                 continue;
             }
@@ -3821,8 +3878,9 @@ impl Browser {
                 eprintln!("[devtools] {:?}", self.engine.devtools());
             }
         }
-        // A tab that woke has a new engine id.
-        self.sync_held_tabs();
+        // A tab that woke has a new engine id. Last, so the console lines of this
+        // pump were stored while the switch was still on.
+        self.sync_held_tabs_after_pump();
         for (tab, control) in self.engine.take_controls() {
             self.answer_control(tab, control, window, cx);
         }
@@ -4750,14 +4808,8 @@ impl Browser {
                 if self.dialog_log.len() >= 200 {
                     self.dialog_log.remove(0);
                 }
-                self.dialog_log.push(DialogRecord {
-                    ts: now_ms(),
-                    kind: kind.to_owned(),
-                    message: dialog.message().to_owned(),
-                    url: self.tabs[self.active].url.clone(),
-                    answer: None,
-                    tab: tab.0,
-                });
+                let record = dialog_record(&self.tabs, tab, kind, dialog.message(), held);
+                self.dialog_log.push(record);
                 let opened = self.dialog_log.len() - 1;
                 let answered = |by: &str, accept| {
                     Some(DialogAnswer {
@@ -5128,7 +5180,7 @@ impl Browser {
                         }
                         TabInfo {
                             url: handoff::shown_url(tab, external),
-                            title: tab.title.to_string(),
+                            title: handoff::shown_title(tab, external),
                             active: index == self.active,
                             id: self.engine.webview_u64(tab.id).unwrap_or(0),
                             number: tab.id.0,
@@ -6051,7 +6103,8 @@ mod tests {
             tab.dormant(),
             LONG,
             false,
-            Duration::from_secs(1)
+            Duration::from_secs(1),
+            false
         ));
         assert!(!web_tab(1, "https://a.test/").dormant());
     }
@@ -6169,23 +6222,23 @@ mod tests {
 
     #[test]
     fn background_tab_sleeps_after_long_idle() {
-        assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER));
+        assert!(sleeps(false, false, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn viewed_tab_does_not_sleep_even_after_long_idle() {
-        assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(true, false, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn recently_used_tab_does_not_sleep() {
         let idle = TAB_SLEEP_AFTER - Duration::from_secs(1);
-        assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, false, idle, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
     fn no_tab_sleeps_while_agent_or_scan_is_working() {
-        assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, false, LONG, true, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
@@ -6295,8 +6348,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_the_user_holds_does_not_sleep() {
+        assert!(!sleeps(false, false, LONG, false, TAB_SLEEP_AFTER, true));
+    }
+
+    #[test]
     fn does_not_put_already_asleep_tab_to_sleep_again() {
-        assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER));
+        assert!(!sleeps(false, true, LONG, false, TAB_SLEEP_AFTER, false));
     }
 
     #[test]
@@ -6350,11 +6408,157 @@ mod tests {
         assert_eq!(patches.len(), MAX_INLINE_SCRIPTS);
     }
 
+    fn tap_request(id: &str, tab: Option<u64>) -> NetworkTapEvent {
+        NetworkTapEvent::Request {
+            id: id.to_owned(),
+            url: "http://127.0.0.1:8099/login".parse().unwrap(),
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+            body: b"code=1".to_vec(),
+            body_truncated: false,
+            destination: String::new(),
+            webview_id: tab,
+        }
+    }
+
+    #[test]
+    fn a_held_tabs_capture_is_stored_already_marked() {
+        // Marked under the lock it is stored with, so no reader sees it unmarked.
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        held.lock().unwrap().insert(7);
+        let downloads = DownloadState::default();
+        record(&store, &held, &downloads, tap_request("held", Some(7)));
+        record(&store, &held, &downloads, tap_request("other", Some(8)));
+        // Sent by no tab while one is held: it may be the user's, so it is marked.
+        record(&store, &held, &downloads, tap_request("beacon", None));
+        let opened = NetworkTapEvent::WebSocketOpened {
+            id: "ws".to_owned(),
+            url: "ws://127.0.0.1:8099/ws".parse().unwrap(),
+            webview_id: Some(7),
+        };
+        record_ws(&store, &held, opened);
+        let store = store.lock().unwrap();
+        let marked = |id: &str| store.get(id).unwrap().user_held;
+        assert!(marked("held"));
+        assert!(marked("ws"));
+        assert!(marked("beacon"));
+        assert!(!marked("other"));
+    }
+
+    #[test]
+    fn a_dialog_names_the_tab_that_opened_it_and_not_the_shown_one() {
+        // The user holds the shown tab; an agent tab behind it opens an alert.
+        let shown = Tab::new(
+            TabId(1),
+            SpaceId(0),
+            "https://bank.test/verify?code=MARKER".to_owned(),
+            "".into(),
+        );
+        let agent = Tab::new(
+            TabId(2),
+            SpaceId(0),
+            "https://shop.test/".to_owned(),
+            "".into(),
+        );
+        let record = dialog_record(&[shown, agent], TabId(2), "alert", "Saved", false);
+        assert_eq!(record.url, "https://shop.test/");
+        assert!(!serde_json::to_string(&record).unwrap().contains("MARKER"));
+    }
+
+    #[test]
+    fn a_request_an_intercept_rule_answered_on_a_held_tab_is_marked() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        held.lock().unwrap().insert(7);
+        let answered = |id: &str, tab| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some("http://127.0.0.1:8099/login?code=1".to_owned()),
+            tab_id: tab,
+            ..RequestPatch::default()
+        };
+        note_answered(&store, &held, answered("servo-1", Some(7)));
+        note_answered(&store, &held, answered("servo-2", Some(8)));
+        let store = store.lock().unwrap();
+        assert!(store.get("servo-1").unwrap().user_held);
+        assert!(!store.get("servo-2").unwrap().user_held);
+    }
+
+    /// A top-level page load of tab 7 and its answer, an attachment or a page with
+    /// an inline script.
+    fn page_load(id: &str, attachment: bool) -> (NetworkTapEvent, NetworkTapEvent) {
+        let url = "http://127.0.0.1:8099/statement?code=1";
+        let request = NetworkTapEvent::Request {
+            id: id.to_owned(),
+            url: url.parse().unwrap(),
+            method: http::Method::GET,
+            headers: http::HeaderMap::new(),
+            body: Vec::new(),
+            body_truncated: false,
+            destination: "Document".to_owned(),
+            webview_id: Some(7),
+        };
+        let mut headers = http::HeaderMap::new();
+        let (kind, body) = if attachment {
+            headers.insert(
+                "Content-Disposition",
+                http::HeaderValue::from_static("attachment; filename=\"s.pdf\""),
+            );
+            ("application/pdf", b"%PDF".to_vec())
+        } else {
+            ("text/html", b"<script>var otp = 1;</script>".to_vec())
+        };
+        headers.insert("Content-Type", http::HeaderValue::from_static(kind));
+        let response = NetworkTapEvent::Response {
+            id: id.to_owned(),
+            url: url.parse().unwrap(),
+            status: 200,
+            headers,
+            body,
+        };
+        (request, response)
+    }
+
+    #[test]
+    fn a_download_or_inline_script_answered_after_continue_keeps_the_mark() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        let downloads = DownloadState::default();
+        // Nothing is written to the Downloads folder.
+        downloads.set_ask_where_to_save(true);
+        let (file, file_answer) = page_load("file", true);
+        let (page, page_answer) = page_load("page", false);
+        held.lock().unwrap().insert(7);
+        record(&store, &held, &downloads, file);
+        record(&store, &held, &downloads, page);
+        // The user presses Continue before the answers land.
+        held.lock().unwrap().clear();
+        record(&store, &held, &downloads, file_answer);
+        record(&store, &held, &downloads, page_answer);
+        assert!(downloads.list(10)[0].user_held);
+        let store = store.lock().unwrap();
+        assert!(store.get("page.inline-1").unwrap().user_held);
+    }
+
+    #[test]
+    fn a_request_of_no_tab_is_left_unmarked_while_no_tab_is_held() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        record(
+            &store,
+            &held,
+            &DownloadState::default(),
+            tap_request("beacon", None),
+        );
+        assert!(!store.lock().unwrap().get("beacon").unwrap().user_held);
+    }
+
     #[test]
     fn records_websocket_events_as_connection_entry_with_frames() {
         let store = Mutex::new(TrafficStore::default());
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketOpened {
                 id: "ws-1".to_owned(),
                 url: "ws://127.0.0.1:8779/ws".parse().unwrap(),
@@ -6370,6 +6574,7 @@ mod tests {
 
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketFrame {
                 id: "ws-1".to_owned(),
                 outgoing: true,
@@ -6379,6 +6584,7 @@ mod tests {
         );
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketFrame {
                 id: "ws-1".to_owned(),
                 outgoing: false,
@@ -6422,6 +6628,7 @@ mod tests {
         );
         record(
             &store,
+            &handoff::HeldTabs::default(),
             &DownloadState::default(),
             NetworkTapEvent::Request {
                 id: "ws-2".to_owned(),
@@ -6436,6 +6643,7 @@ mod tests {
         );
         record_ws(
             &store,
+            &handoff::HeldTabs::default(),
             NetworkTapEvent::WebSocketOpened {
                 id: "ws-2".to_owned(),
                 url: "ws://127.0.0.1:8099/ws".parse().unwrap(),

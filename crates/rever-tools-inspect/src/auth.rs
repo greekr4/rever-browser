@@ -115,8 +115,8 @@ async fn auth_dump(ctx: &ToolContext, origin: Option<&str>) -> Result<String, St
 
 fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResult {
     let request_id = args.get("requestId").and_then(Value::as_str).unwrap_or("");
-    let store = traffic(ctx);
-    let Some(entry) = store.get(request_id) else {
+    // Copied out: masking runs after the store is unlocked.
+    let Some(entry) = traffic(ctx).get(request_id).cloned() else {
         return err(format!("unknown requestId: {request_id}"));
     };
     let external = rever_tools_api::caller::is_external();

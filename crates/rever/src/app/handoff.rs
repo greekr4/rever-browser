@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::Context;
-use net::tap::NetworkTapEvent;
 use rever_core::traffic::{RequestPatch, TrafficStore};
 use rever_tools_api::handoff::{
     Approval, ApprovalDetail, ControlState, USER_HAS_CONTROL, UserOutcome, handed_off,
@@ -31,34 +30,49 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 /// The engine ids of the tabs the user holds now, shared with the network tap.
 pub(crate) type HeldTabs = Arc<Mutex<HashSet<u64>>>;
 
-/// The request an event of the tap belongs to, and its tab when the event says.
-pub(crate) fn tap_request(event: &NetworkTapEvent) -> (String, Option<u64>) {
-    match event {
-        NetworkTapEvent::Request { id, webview_id, .. }
-        | NetworkTapEvent::WebSocketOpened { id, webview_id, .. } => (id.clone(), *webview_id),
-        NetworkTapEvent::Response { id, .. } | NetworkTapEvent::WebSocketFrame { id, .. } => {
-            (id.clone(), None)
-        }
-    }
+/// Whether what tab `tab` sent, got or showed now is the user's: the tab is held.
+/// Something no tab is known for (a beacon, a service worker) may be the held tab's,
+/// so it counts while any tab is held.
+pub(crate) fn held_now(held: &HeldTabs, tab: Option<u64>) -> bool {
+    let held = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !held.is_empty() && tab.is_none_or(|tab| held.contains(&tab))
+}
+
+/// The engine ids of the tabs the user holds, and whether the user holds any tab.
+/// A held tab asleep has no engine id, yet it still counts as held.
+fn held_tabs_of(tabs: &[Tab], engine_id: impl Fn(TabId) -> Option<u64>) -> (HashSet<u64>, bool) {
+    let holds = |tab: &&Tab| {
+        tab.control
+            .state
+            .as_ref()
+            .is_some_and(ControlState::user_has_it)
+    };
+    let held = tabs
+        .iter()
+        .filter(holds)
+        .filter_map(|tab| engine_id(tab.id));
+    (held.collect(), tabs.iter().any(|tab| holds(&tab)))
+}
+
+/// The console switch for `any` held tab: a console line names no tab, so while any
+/// tab is held every line is the user's. It goes off only once a pump has ended,
+/// `None` meaning it stays as it is.
+fn console_switch(any: bool, pump_ended: bool) -> Option<bool> {
+    (any || pump_ended).then_some(any)
 }
 
 /// Mark the stored request `id` when its tab is held now: something the user sent
 /// or got there (a sign in, a code) stays private to them. A page's inline scripts
-/// are marked with it. Call it after the event is stored.
-pub(crate) fn mark_held(store: &Mutex<TrafficStore>, held: &HeldTabs, id: &str, tab: Option<u64>) {
-    let held = held
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.is_empty() {
-        return;
-    }
-    let mut store = store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(tab) = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id)) else {
-        return;
-    };
-    if !held.contains(&tab) {
+/// are marked with it. Call it under the store lock the event was stored with, so
+/// no reader sees the row unmarked.
+pub(crate) fn mark_held(store: &mut TrafficStore, held: &HeldTabs, id: &str, tab: Option<u64>) {
+    let tab = tab.or_else(|| store.get(id).and_then(|entry| entry.tab_id));
+    // A request sent while held and answered after Continue: its inline scripts
+    // are the user's too.
+    let request_held = store.get(id).is_some_and(|entry| entry.user_held);
+    if !request_held && !held_now(held, tab) {
         return;
     }
     let inline = (1..=super::MAX_INLINE_SCRIPTS).map(|n| format!("{id}.inline-{n}"));
@@ -388,18 +402,34 @@ fn stopped_site_refusal(tabs: &[Tab], url: &str) -> Option<String> {
 }
 
 /// A tab's address as a caller may see it. The address of a tab the user holds can
-/// carry a sign-in code, so an outside caller gets it without query and fragment.
+/// carry a sign-in code in its query or its path, so an outside caller gets its
+/// origin only: enough to wait for it.
 pub(crate) fn shown_url(tab: &Tab, external: bool) -> String {
-    let held = tab
-        .control
-        .state
-        .as_ref()
-        .is_some_and(ControlState::user_has_it);
-    if !(external && held) {
+    if !hidden_from(tab, external) {
         return tab.url.clone();
     }
-    let end = tab.url.find(['?', '#']).unwrap_or(tab.url.len());
-    tab.url[..end].to_owned()
+    url::Url::parse(&tab.url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+/// A tab's title as a caller may see it: none for an outside caller while the user
+/// holds the tab.
+pub(crate) fn shown_title(tab: &Tab, external: bool) -> String {
+    if hidden_from(tab, external) {
+        "(hidden)".to_owned()
+    } else {
+        tab.title.to_string()
+    }
+}
+
+fn hidden_from(tab: &Tab, external: bool) -> bool {
+    external
+        && tab
+            .control
+            .state
+            .as_ref()
+            .is_some_and(ControlState::user_has_it)
 }
 
 /// Whether an approval may show on `tab`: an agent tab the user did not stop, or
@@ -498,23 +528,32 @@ impl Browser {
         cx.notify();
     }
 
-    /// Tell the network tap which tabs the user holds now.
+    /// Tell the network tap which tabs the user holds now. The console switch only
+    /// goes on here: lines printed before a Continue may still wait in the engine's
+    /// queue, so it goes off in [`Self::sync_held_tabs_after_pump`].
     pub(crate) fn sync_held_tabs(&self) {
-        let held = self
-            .tabs
-            .iter()
-            .filter(|tab| {
-                tab.control
-                    .state
-                    .as_ref()
-                    .is_some_and(ControlState::user_has_it)
-            })
-            .filter_map(|tab| self.engine.webview_u64(tab.id))
-            .collect();
+        self.sync_held(false);
+    }
+
+    /// As [`Self::sync_held_tabs`], at the end of a pump once its console lines are
+    /// stored: the console switch may go off here.
+    pub(crate) fn sync_held_tabs_after_pump(&self) {
+        self.sync_held(true);
+    }
+
+    fn sync_held(&self, pump_ended: bool) {
+        let (held, any) = held_tabs_of(&self.tabs, |id| self.engine.webview_u64(id));
         *self
             .held_tabs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        if let Some(on) = console_switch(any, pump_ended) {
+            self.stores
+                .traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_console_held(on);
+        }
     }
 
     /// Whether the user holds the tab with this id.
@@ -949,10 +988,14 @@ mod tests {
 
         #[test]
         fn an_outside_caller_sees_a_held_tab_without_its_query() {
-            let url = "https://bank.test/cb?code=SECRET#state";
-            let held = tab(1, url, Some(held()));
-            assert_eq!(shown_url(&held, true), "https://bank.test/cb");
+            let url = "https://bank.test/reset/SECRET?code=SECRET#state";
+            let mut held = tab(1, url, Some(held()));
+            held.title = "SECRET inbox".into();
+            // The origin only: a code can ride in the path too.
+            assert_eq!(shown_url(&held, true), "https://bank.test");
+            assert_eq!(shown_title(&held, true), "(hidden)");
             assert_eq!(shown_url(&held, false), url);
+            assert_eq!(shown_title(&held, false), "SECRET inbox");
             let agents = tab(2, url, Some(ControlState::Agent));
             assert_eq!(shown_url(&agents, true), url);
         }
@@ -1008,22 +1051,46 @@ mod tests {
                     1,
                 );
             };
+            let mark = |id: &str, tab: Option<u64>| {
+                mark_held(&mut store.lock().unwrap(), &held, id, tab);
+            };
             let marked = |id: &str| store.lock().unwrap().get(id).unwrap().user_held;
             send("before", 7);
-            mark_held(&store, &held, "before", Some(7));
+            mark("before", Some(7));
             held.lock().unwrap().insert(7);
             send("during", 7);
-            mark_held(&store, &held, "during", Some(7));
+            mark("during", Some(7));
             send("other", 8);
-            mark_held(&store, &held, "other", Some(8));
+            mark("other", Some(8));
             // A response finds its tab in the store.
-            mark_held(&store, &held, "before", None);
+            mark("before", None);
             held.lock().unwrap().clear();
-            mark_held(&store, &held, "during", None);
+            mark("during", None);
             assert!(marked("during"));
             assert!(marked("before"), "answered while held");
             assert!(!marked("other"));
         }
+    }
+
+    #[test]
+    fn the_console_switch_goes_off_only_at_the_end_of_a_pump() {
+        // Continue: lines still queued in the engine are marked in the next pump.
+        assert_eq!(console_switch(false, false), None);
+        assert_eq!(console_switch(true, false), Some(true));
+        assert_eq!(console_switch(false, true), Some(false));
+        assert_eq!(console_switch(true, true), Some(true));
+    }
+
+    #[test]
+    fn a_held_tab_asleep_still_counts_as_held() {
+        use crate::app::space::SpaceId;
+        let mut asleep = Tab::new(TabId(1), SpaceId(0), "https://a.test/".into(), "".into());
+        asleep.control.state = Some(ControlState::Stopped);
+        let free = Tab::new(TabId(2), SpaceId(0), "https://b.test/".into(), "".into());
+        // Asleep: no engine id.
+        let (held, any) = held_tabs_of(&[asleep, free], |id| (id != TabId(1)).then_some(9));
+        assert!(held.is_empty());
+        assert!(any);
     }
 
     #[test]
@@ -1220,20 +1287,199 @@ mod tests {
         assert_eq!(favicon_ring(None, true), None);
     }
 
-    /// Every registered tool that takes a request id, called from outside on a
-    /// request captured while the user held its tab: none may show its contents.
-    /// A new tool that reads stored requests fails here until it hides them.
+    /// What a held tab left outside the store: a dialog the app answered and a
+    /// download (as the page events and as the app's own history), and the tab's
+    /// own row. The held tab t1 is not the selected one, so page reads run.
+    struct HeldTabPage;
+
+    impl rever_tools_api::tool::Browser for HeldTabPage {
+        fn tabs(
+            &self,
+        ) -> rever_tools_api::tool::BoxFuture<'_, Result<Vec<rever_tools_api::tool::TabInfo>, String>>
+        {
+            use rever_tools_api::tool::{TabInfo, TabOwner};
+            Box::pin(async {
+                Ok(vec![
+                    TabInfo {
+                        url: "https://bank.test/verify?code=MARKERT".to_owned(),
+                        title: "MARKERT inbox".to_owned(),
+                        number: 1,
+                        id: 7,
+                        opened_by: TabOwner::Agent,
+                        control: Some(ControlState::UserTookOver),
+                        ..TabInfo::default()
+                    },
+                    TabInfo {
+                        url: "https://shop.test/".to_owned(),
+                        active: true,
+                        number: 2,
+                        id: 8,
+                        opened_by: TabOwner::Agent,
+                        control: Some(ControlState::Agent),
+                        ..TabInfo::default()
+                    },
+                ])
+            })
+        }
+
+        fn dialog_history(
+            &self,
+            _: usize,
+        ) -> rever_tools_api::tool::BoxFuture<
+            '_,
+            Result<(bool, Vec<rever_tools_api::tool::DialogRecord>), String>,
+        > {
+            use rever_tools_api::tool::{DialogAnswer, DialogRecord};
+            Box::pin(async {
+                let dialog = DialogRecord {
+                    ts: 1,
+                    kind: "confirm".to_owned(),
+                    message: "Send code MARKERD?".to_owned(),
+                    url: String::new(),
+                    // Ahead of any call, so every call's notes would tell it.
+                    answer: Some(DialogAnswer {
+                        by: "agent".to_owned(),
+                        accept: false,
+                        at: u64::MAX,
+                    }),
+                    tab: 1,
+                    user_held: true,
+                };
+                Ok((true, vec![dialog]))
+            })
+        }
+    }
+
+    impl rever_control_server::PageEvents for HeldTabPage {
+        fn dialog_history(&self, _: usize) -> Vec<rever_control_server::server::DialogRecord> {
+            vec![rever_control_server::server::DialogRecord {
+                kind: "alert".to_owned(),
+                message: "MARKERD sent".to_owned(),
+                answer: Some(rever_control_server::server::DialogAnswer {
+                    accept: true,
+                    at: i64::MAX,
+                }),
+                user_held: true,
+            }]
+        }
+
+        fn downloads_started_since(&self, _: i64) -> Vec<(String, bool)> {
+            vec![("MARKERF.pdf".to_owned(), true)]
+        }
+    }
+
+    /// Tools an outside caller may run that the sweep below leaves out, each with
+    /// its reason. Every other one is called, so a new tool is swept by default.
+    const SWEEP_SKIPS: &[(&str, &str)] = &[(
+        "import_browser_cookies",
+        "reads another browser's cookie files and the Keychain of the machine the test runs on",
+    )];
+
+    /// What the no-argument pass gives a tool that reads the planted records only
+    /// once it has one argument, so it walks them instead of stopping at its check.
+    const SWEEP_ARGS: &[(&str, &str)] = &[("grep_scripts", r#"{"pattern":"MARKER"}"#)];
+
+    /// Tools the no-argument pass cannot run, by why. One that errors there and is on
+    /// no list fails the sweep, and so does a listed one that no longer errors: then
+    /// it walks the planted records and the list must lose it.
+    const SWEEP_NEEDS_ARGUMENTS: &[&str] = &[
+        "browser_click",
+        "browser_click_modified",
+        "browser_click_selector",
+        "browser_drag",
+        "browser_draw",
+        "browser_file_upload",
+        "browser_hand_off",
+        "browser_handle_dialog",
+        "browser_hover",
+        "browser_hover_selector",
+        "browser_insert_text",
+        "browser_navigate",
+        "browser_paste",
+        "browser_press_key",
+        "browser_scroll_element",
+        "browser_select_option",
+        "browser_type",
+        "browser_type_selector",
+        "browser_wait_for",
+        "browser_wait_for_user",
+        "clear_site_data",
+        "cli_describe",
+        "cli_export",
+        "console_get_props",
+        "crypto_chain",
+        "decode_token",
+        "decode_value",
+        "deob_auto",
+        "deob_detect",
+        "detect_antibot_vm",
+        "detect_bundler",
+        "dom_extract",
+        "export_client",
+        "export_python_client",
+        "extract_context",
+        "finding_export",
+        "get_macro",
+        "get_original_source",
+        "get_request",
+        "get_request_initiator",
+        "get_ws_frames",
+        "grep_script",
+        "grep_wasm",
+        "hash_iter",
+        "hmac_compute",
+        "inspect_listeners",
+        "list_sources",
+        "protobuf_decode",
+        "request_diff",
+        "resolve_source",
+        "vision_judge",
+        "wasm_decompile",
+        "wasm_info",
+        "wasm_xref",
+    ];
+
+    /// Tools that read the live page, which this test has none of.
+    const SWEEP_NEEDS_A_PAGE: &[&str] = &[
+        "browser_history",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_snapshot",
+        "crypto_trace_list",
+        "set_viewport",
+        "sw_caches",
+        "sw_list",
+        "ws_capture_list",
+    ];
+
+    /// Tools that walked the store and found nothing but held records.
+    const SWEEP_FINDS_ONLY_HELD: &[&str] = &["security_inspect"];
+
+    /// Every tool an outside caller may run, called from outside: once on each held
+    /// capture it can name, and once with no arguments (a short timeoutMs where it
+    /// takes one, the first value of a required choice, and [`SWEEP_ARGS`]). The
+    /// first pass mostly tests the server gate: it refuses a held id to every tool
+    /// but the eight in `HIDING_TOOLS` before the tool runs. A request, a script, a WebSocket frame, a console line, an
+    /// exception, a dialog, a download and a tab row were planted while the user held
+    /// a tab, each with a marker: no reply may carry one. A new tool that reads any
+    /// of them fails here until it hides what was held.
     #[test]
     fn no_tool_shows_an_outside_caller_what_a_held_tab_sent() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
 
         use rever_control_server::{ServerOptions, start_with};
-        use rever_core::traffic::{RequestPatch, TrafficStore};
-        use rever_tools_api::tool::{NoBrowser, ToolContext};
+        use rever_core::traffic::{
+            ConsoleEntry, RequestPatch, RuntimeException, TrafficStore, WsDirection, WsFrame,
+        };
+        use rever_tool_profile::external_access::external_may_call;
+        use rever_tools_api::tool::ToolContext;
         use serde_json::{Value, json};
 
-        let secrets = ["SECRETQ", "SECRETP", "SECRETB", "SECRETC"];
+        let secrets = [
+            "SECRETQ", "SECRETP", "SECRETB", "SECRETC", "MARKERS", "MARKERW", "MARKERL", "MARKERE",
+            "MARKERD", "MARKERF", "MARKERT",
+        ];
         let store = Arc::new(Mutex::new(TrafficStore::default()));
         store.lock().unwrap().upsert(
             RequestPatch {
@@ -1257,6 +1503,54 @@ mod tests {
             },
             1,
         );
+        {
+            let mut store = store.lock().unwrap();
+            let held = |id: &str, url: &str, kind: &str, body: Option<&str>| RequestPatch {
+                request_id: id.into(),
+                url: Some(url.into()),
+                method: Some("GET".into()),
+                resource_type: Some(kind.into()),
+                status: Some(200),
+                response_body: body.map(Into::into),
+                response_body_base64: body.map(|_| false),
+                tab_id: Some(7),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            };
+            let script = "var otp = 'MARKERS';";
+            store.upsert(
+                held(
+                    "held-js",
+                    "https://bank.test/otp.js",
+                    "Script",
+                    Some(script),
+                ),
+                1,
+            );
+            store.upsert(
+                held("held-ws", "wss://bank.test/live", "WebSocket", None),
+                1,
+            );
+            let frame = WsFrame {
+                direction: WsDirection::Received,
+                opcode: 1,
+                payload_data: "{\"otp\":\"MARKERW\"}".into(),
+                timestamp: 1,
+                mask: None,
+            };
+            store.append_ws_frame("held-ws", frame);
+            store.set_console_held(true);
+            store.append_console(ConsoleEntry {
+                kind: "log".into(),
+                text: "code MARKERL".into(),
+                ..ConsoleEntry::default()
+            });
+            store.append_exception(RuntimeException {
+                text: "MARKERE thrown".into(),
+                ..RuntimeException::default()
+            });
+            store.set_console_held(false);
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1265,9 +1559,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let registry = Arc::new(super::super::tool_registry());
         let defs = registry.defs();
-        let context = Arc::new(ToolContext::new(store, Arc::new(NoBrowser), dir.clone()));
+        let context = Arc::new(ToolContext::new(store, Arc::new(HeldTabPage), dir.clone()));
+        let downloads = context.state::<rever_tools_page::downloads::DownloadState>();
+        // Nothing is written to the Downloads folder.
+        downloads.set_ask_where_to_save(true);
+        downloads.record(
+            "https://bank.test/s",
+            "MARKERF.pdf",
+            "application/pdf",
+            b"",
+            1,
+            true,
+        );
         let outside = ServerOptions {
             trusted_root: None,
+            page: Arc::new(HeldTabPage),
             ..ServerOptions::default()
         };
         let server = start_with(registry, context, outside).unwrap();
@@ -1285,38 +1591,83 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{tool}: {error}"));
             reply
         };
+        let check = |tool: &str, reply: &str| {
+            for secret in secrets {
+                assert!(!reply.contains(secret), "{tool} shows {secret}: {reply}");
+            }
+        };
         let mut walked = Vec::new();
         for def in &defs {
             let Some(props) = def.input_schema["properties"].as_object() else {
                 continue;
             };
-            let mut args = serde_json::Map::new();
-            for (name, prop) in props {
-                let about = prop["description"].as_str().unwrap_or_default();
-                let names_request = name.contains("equest")
-                    || about.contains("requestId")
-                    || ((name == "a" || name == "b") && about.contains("request"));
-                if names_request {
-                    let value = if prop["type"] == "array" {
-                        json!(["held-1"])
-                    } else {
-                        json!("held-1")
-                    };
-                    args.insert(name.clone(), value);
+            for id in ["held-1", "held-js", "held-ws"] {
+                let mut args = serde_json::Map::new();
+                for (name, prop) in props {
+                    let about = prop["description"].as_str().unwrap_or_default();
+                    let names_request = name.contains("equest")
+                        || about.contains("requestId")
+                        || ((name == "a" || name == "b") && about.contains("request"));
+                    if names_request {
+                        let value = if prop["type"] == "array" {
+                            json!([id])
+                        } else {
+                            json!(id)
+                        };
+                        args.insert(name.clone(), value);
+                    }
                 }
+                if args.is_empty() {
+                    break;
+                }
+                check(&def.name, &call(&def.name, Value::Object(args)));
+                walked.push(def.name.clone());
             }
-            if args.is_empty() {
+        }
+        // Every tool an outside caller may run, with no arguments.
+        let mut swept = Vec::new();
+        for def in &defs {
+            if !external_may_call(&def.name)
+                || SWEEP_SKIPS.iter().any(|(name, _)| *name == def.name)
+            {
                 continue;
             }
-            let reply = call(&def.name, Value::Object(args));
-            for secret in secrets {
-                assert!(
-                    !reply.contains(secret),
-                    "{} shows {secret}: {reply}",
-                    def.name
-                );
+            let mut args = serde_json::Map::new();
+            if def.input_schema["properties"].get("timeoutMs").is_some() {
+                args.insert("timeoutMs".into(), json!(300));
             }
-            walked.push(def.name.clone());
+            // A required choice takes its first value, so `browser_tabs` lists.
+            for name in def.input_schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let name = name.as_str().unwrap_or_default();
+                if let Some(first) = def.input_schema["properties"][name]["enum"].get(0) {
+                    args.insert(name.into(), first.clone());
+                }
+            }
+            if let Some((_, given)) = SWEEP_ARGS.iter().find(|(name, _)| *name == def.name) {
+                let given: Value = serde_json::from_str(given).unwrap();
+                args.extend(given.as_object().unwrap().clone());
+            }
+            let reply = call(&def.name, Value::Object(args));
+            check(&def.name, &reply);
+            let refused =
+                serde_json::from_str::<Value>(&reply).unwrap()["result"]["isError"] == json!(true);
+            let listed = [
+                SWEEP_NEEDS_ARGUMENTS,
+                SWEEP_NEEDS_A_PAGE,
+                SWEEP_FINDS_ONLY_HELD,
+            ]
+            .iter()
+            .any(|list| list.contains(&def.name.as_str()));
+            assert_eq!(
+                refused, listed,
+                "{} refused: {refused}, listed: {listed}: {reply}",
+                def.name
+            );
+            swept.push(def.name.clone());
         }
         server.close();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1337,6 +1688,40 @@ mod tests {
             assert!(
                 walked.iter().any(|name| name == tool),
                 "{tool} not walked: {walked:?}"
+            );
+        }
+        // The readers of each planted record are among the swept tools.
+        for tool in [
+            "console_logs",
+            "console_exceptions",
+            "list_websockets",
+            "dialog_history",
+            "list_downloads",
+            "wait_for_download",
+            "browser_tabs",
+            "list_scripts",
+            "list_requests",
+        ] {
+            assert!(
+                swept.iter().any(|name| name == tool),
+                "{tool} not swept: {swept:?}"
+            );
+        }
+        let listed = [
+            SWEEP_NEEDS_ARGUMENTS,
+            SWEEP_NEEDS_A_PAGE,
+            SWEEP_FINDS_ONLY_HELD,
+        ];
+        for tool in listed.iter().copied().flatten() {
+            assert!(
+                swept.iter().any(|name| name == tool),
+                "{tool} is listed but not swept"
+            );
+        }
+        for (tool, _) in SWEEP_SKIPS {
+            assert!(
+                defs.iter().any(|def| def.name == *tool),
+                "{tool} is skipped but no longer registered"
             );
         }
     }

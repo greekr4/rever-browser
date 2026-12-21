@@ -86,18 +86,26 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let request_id = args.required_str("requestId")?;
     let since = args.since()?;
     let limit = args.limit(500)?.unwrap_or(100);
-    let store = store(ctx);
-    // Check the request exists first, so a wrong id gets a clear error
-    // instead of an empty list.
-    let Some(entry) = store.get(request_id) else {
-        return Err(format!(
-            "unknown requestId: {request_id} — use list_websockets to find valid IDs"
-        ));
+    // Copied out: masking runs after the store is unlocked.
+    let (entry, newest) = {
+        let store = store(ctx);
+        // Check the request exists first, so a wrong id gets a clear error
+        // instead of an empty list.
+        let Some(entry) = store.get(request_id) else {
+            return Err(format!(
+                "unknown requestId: {request_id} — use list_websockets to find valid IDs"
+            ));
+        };
+        let frames = store.ws_frames(request_id, since);
+        let newest = frames
+            .get(frames.len().saturating_sub(limit)..)
+            .unwrap_or_default()
+            .iter()
+            .map(|frame| (*frame).clone())
+            .collect::<Vec<_>>();
+        (entry.clone(), newest)
     };
-    let frames = store.ws_frames(request_id, since);
-    let newest = frames
-        .get(frames.len().saturating_sub(limit)..)
-        .unwrap_or_default();
+    let entry = &entry;
     let formatted: Vec<Value> = newest
         .iter()
         .map(|f| {

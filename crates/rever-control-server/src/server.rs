@@ -55,6 +55,9 @@ pub struct DialogRecord {
     pub message: String,
     /// Who closed it and how; unset while it is still open.
     pub answer: Option<DialogAnswer>,
+    /// Opened while the user held its tab (or any tab, when its tab is not known):
+    /// a caller outside the app never reads its message.
+    pub user_held: bool,
 }
 
 /// The page-side facts and effects the TypeScript took from `chrome-cdp`,
@@ -71,8 +74,9 @@ pub trait PageEvents: Send + Sync {
         Vec::new()
     }
 
-    /// File names of the downloads started at or after `since` (epoch milliseconds).
-    fn downloads_started_since(&self, _since: i64) -> Vec<String> {
+    /// File names of the downloads started at or after `since` (epoch milliseconds),
+    /// each with whether it was made while the user held its tab.
+    fn downloads_started_since(&self, _since: i64) -> Vec<(String, bool)> {
         Vec::new()
     }
 
@@ -125,17 +129,22 @@ impl Drop for AgentBusy {
 }
 
 /// Tell the agent about dialogs answered, downloads started and an unscoped attack tool — all invisible otherwise.
+/// A caller `outside` the app hears nothing of what a tab the user held did.
 fn with_page_notes(
     mut res: ToolResult,
     since: i64,
     tool_name: &str,
     page: &dyn PageEvents,
+    outside: bool,
 ) -> ToolResult {
     let mut lines: Vec<String> = scope_off_warning(tool_name).into_iter().collect();
     for dialog in page.dialog_history(100) {
         let Some(answer) = dialog.answer.filter(|answer| answer.at >= since) else {
             continue;
         };
+        if outside && dialog.user_held {
+            continue;
+        }
         // Page text on one line: a message cannot start a line that reads as a note.
         lines.push(format!(
             "[page {}] \"{}\" → auto-answered {}",
@@ -144,7 +153,10 @@ fn with_page_notes(
             if answer.accept { "OK" } else { "Cancel" }
         ));
     }
-    for filename in page.downloads_started_since(since) {
+    for (filename, user_held) in page.downloads_started_since(since) {
+        if outside && user_held {
+            continue;
+        }
         lines.push(format!(
             "[download started] \"{}\" → call wait_for_download for the saved file",
             one_line(&filename)
@@ -167,6 +179,8 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     let since = u64::try_from(since).unwrap_or(0);
     let lines: Vec<String> = dialogs
         .into_iter()
+        // Only an outside caller is told: never of a tab the user held.
+        .filter(|dialog| !dialog.user_held)
         .filter_map(|dialog| {
             let answer = dialog
                 .answer
@@ -351,6 +365,13 @@ impl Shared {
         let hand_off = matches!(name, "browser_hand_off" | "browser_wait_for_user");
         // An open dialog blocks the page, so any page command would hang until the user answers.
         if let Some(open) = self.page.open_dialog().filter(|_| !hand_off) {
+            // What a page says in a tab the user holds is theirs alone.
+            if open.user_held && access == Access::ReadOnly {
+                return err(format!(
+                    "A page {}() is open on screen and waits for the user. Ask the user to answer it, then retry.",
+                    open.kind
+                ));
+            }
             return err(format!(
                 "A page {}() is open on screen and waits for the user: \"{}\". Ask the user to answer it, then retry.",
                 open.kind, open.message
@@ -380,7 +401,8 @@ impl Shared {
                 let res = if refused_arguments(&res, name) || hand_off {
                     res
                 } else {
-                    with_page_notes(res, since, name, self.page.as_ref())
+                    let outside = access == Access::ReadOnly;
+                    with_page_notes(res, since, name, self.page.as_ref(), outside)
                 };
                 let res = if access == Access::ReadOnly && !hand_off {
                     let browser = self.context.browser.as_ref();

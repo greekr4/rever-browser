@@ -5,6 +5,7 @@
 //! (`Browser::dialog_history` and its neighbours); an engine without them has an
 //! empty history and reports the two switches as unsupported.
 
+use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
 use serde_json::{Value, json};
 
@@ -52,11 +53,15 @@ tool!(
     |ctx, args| {
         let limit = args.0.get("limit").and_then(Value::as_u64).unwrap_or(50);
         // An engine without native dialog handling has no history and the default switch.
-        let (auto_dismiss, native) = ctx
+        let (auto_dismiss, mut native) = ctx
             .browser
             .dialog_history(limit as usize)
             .await
             .unwrap_or((true, Vec::new()));
+        // What a page said while the user held its tab is theirs alone.
+        if is_external() {
+            native.retain(|dialog| !dialog.user_held);
+        }
         // Page-side history (from the injected override). A page that cannot answer
         // has none: this never fails the call.
         let page_history = match ctx
@@ -155,6 +160,52 @@ mod tests {
             browser.calls(),
             ["evaluate:JSON.stringify(window.__revDialogHistory || [])"]
         );
+    }
+
+    /// A page that opened one dialog while the user held its tab and one after.
+    struct HeldDialog;
+
+    impl rever_tools_api::tool::Browser for HeldDialog {
+        fn dialog_history(
+            &self,
+            _: usize,
+        ) -> rever_tools_api::tool::BoxFuture<
+            '_,
+            Result<(bool, Vec<rever_tools_api::tool::DialogRecord>), String>,
+        > {
+            let dialog = |message: &str, user_held| rever_tools_api::tool::DialogRecord {
+                ts: 1,
+                kind: "alert".to_owned(),
+                message: message.to_owned(),
+                url: String::new(),
+                answer: None,
+                tab: 1,
+                user_held,
+            };
+            Box::pin(async move {
+                Ok((
+                    true,
+                    vec![dialog("code MARKER", true), dialog("saved", false)],
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_never_sees_a_dialog_of_a_held_tab() {
+        let dir = std::env::temp_dir().join("rever-tools-page-held-dialog");
+        let ctx = rever_tools_api::tool::ToolContext::new(
+            std::sync::Arc::default(),
+            std::sync::Arc::new(HeldDialog),
+            dir,
+        );
+        let outside = rever_tools_api::caller::as_external(call(&DialogHistory, &ctx, json!({})))
+            .await
+            .unwrap();
+        assert!(!outside.contains("MARKER"), "{outside}");
+        assert!(outside.contains("saved"), "{outside}");
+        let inside = call(&DialogHistory, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("code MARKER"), "{inside}");
     }
 
     #[tokio::test]

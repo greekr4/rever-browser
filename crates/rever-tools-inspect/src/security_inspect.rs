@@ -164,9 +164,13 @@ fn security_inspect(ctx: &ToolContext, url: Option<&str>) -> ToolResult {
         limit: Some(200),
         ..ListFilter::default()
     };
+    // A caller outside the app does not read what was captured while the user
+    // held the tab, response headers included.
+    let external = rever_tools_api::caller::is_external();
     let candidates: Vec<_> = store
         .list(&filter)
         .into_iter()
+        .filter(|r| !(external && r.user_held))
         .filter(|r| match url.filter(|url| !url.is_empty()) {
             Some(url) => r.url == url,
             None => r.resource_type == "Document",
@@ -758,5 +762,38 @@ mod tests {
             text,
             "Input validation error: Invalid arguments for tool security_inspect: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"url\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
         );
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_does_not_inspect_a_document_captured_while_the_user_held_the_tab() {
+        let ctx = ToolContext::for_tests();
+        store(
+            &ctx,
+            document(
+                "d1",
+                "https://site.test/good",
+                3000,
+                Some(arqoven_headers()),
+            ),
+        );
+        let mut held = Headers::new();
+        held.insert(
+            "Content-Security-Policy".into(),
+            "default-src 'nonce-HELDMARK'".into(),
+        );
+        store(
+            &ctx,
+            RequestPatch {
+                user_held: Some(true),
+                ..document("d2", "https://site.test/held", 3001, Some(held))
+            },
+        );
+        let outside = rever_tools_api::caller::as_external(inspect(&ctx, json!({}))).await;
+        assert_eq!(outside, (false, GOOD_REPORT.to_owned()));
+        let by_url = json!({ "url": "https://site.test/held" });
+        let outside = rever_tools_api::caller::as_external(inspect(&ctx, by_url.clone())).await;
+        assert!(!outside.1.contains("HELDMARK"), "{}", outside.1);
+        let (_, inside) = inspect(&ctx, json!({})).await;
+        assert!(inside.contains("HELDMARK"), "{inside}");
     }
 }
