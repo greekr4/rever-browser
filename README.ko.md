@@ -49,7 +49,7 @@ Rever가 꺼져 있으면 `revb`가 켭니다. 새 릴리스가 나오면 `revb 
 
 ### API Scan은 위키백과에서 무엇을 찾을까?
 
-<img src="./docs/media/readme/api-scan.png" alt="위키백과를 대상으로 한 Rever API Scan 화면입니다. 에이전트 5개가 페이지를 나란히 탐색하고 활동 로그와 페이지 수와 엔드포인트 수가 함께 보입니다." width="800" />
+<a href="./docs/media/readme/api-scan.png"><img src="./docs/media/readme/api-scan.gif" alt="위키백과를 대상으로 한 Rever API Scan 화면입니다. 에이전트 5개가 페이지를 나란히 탐색하고 활동 로그와 페이지 수와 엔드포인트 수가 함께 보입니다." width="800" /></a>
 
 에이전트 다섯 개가 위키백과를 돌아다니며 `GET /w/api.php`와 `GET /w/rest.php/v1/search/title`을 찾았고 문서 미리보기는 `GET /api/rest_v1/page/summary/<제목>`에서 왔습니다. 안전 펜스를 켜 두어서 데이터를 바꾸는 요청은 기록만 하고 보내지 않았습니다.
 
