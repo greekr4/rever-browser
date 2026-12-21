@@ -80,12 +80,22 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
     let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access| {
         let args = call.args;
         let text = match call.tool.as_str() {
-            // Stands in for the server's rule: a gated tool needs the agent key.
-            "cookie_list" if access == Access::ReadOnly => return Reply::refused(
-                "approval_required",
-                rever_tool_profile::external_access::refusal_message("cookie_list"),
-            ),
+            // Real tool names meet the server's own rule for an outside caller.
+            name @ ("cookie_list" | "local_storage_get" | "session_storage_get"
+            | "replay_request" | "repeater_send" | "auth_dump" | "console_eval"
+            | "sqli_probe" | "cookie_delete" | "local_storage_clear")
+                if access == Access::ReadOnly
+                    && !rever_tool_profile::external_access::external_may_call(name) =>
+            {
+                return Reply::refused(
+                    "approval_required",
+                    rever_tool_profile::external_access::refusal_message(name),
+                );
+            }
             "cookie_list" => "cookies".into(),
+            name @ ("local_storage_get" | "session_storage_get" | "replay_request"
+            | "repeater_send" | "auth_dump" | "console_eval" | "sqli_probe"
+            | "cookie_delete" | "local_storage_clear") => format!("{name} ran"),
             "__catalog" => return Reply::result(json!({"version": env!("CARGO_PKG_VERSION"), "tools":[
                 {"name":"echo", "description":"Echo arguments. More.", "inputSchema":{"properties":{"tab":{"type":"integer"}}}}
             ]})),
@@ -346,12 +356,53 @@ fn a_refused_call_exits_with_status_3() {
     let (dir, _server) = fixture();
     let (code, out, err) = run_code(
         &dir,
-        &["call", "cookie_list", "{}"],
+        &["call", "console_eval", "{}"],
         "",
         &[("REVER_NO_LAUNCH", "1")],
     );
     assert_eq!(code, 3, "{out} {err}");
-    assert!(err.contains("cookie_list is not open to outside agents. Do it in Rever yourself, or ask the agent inside Rever. (error code: approval_required)"), "{err}");
+    assert!(err.contains("console_eval is not open to outside agents. Do it in Rever yourself, or ask the agent inside Rever. (error code: approval_required)"), "{err}");
+}
+
+/// Script, probes, profile-wide clears and the auth header dump stay closed to an
+/// outside agent.
+#[test]
+fn still_closed_tools_exit_with_status_3() {
+    let (dir, _server) = fixture();
+    for tool in [
+        "console_eval",
+        "sqli_probe",
+        "cookie_delete",
+        "local_storage_clear",
+        "auth_dump",
+    ] {
+        let (code, out, err) =
+            run_code(&dir, &["call", tool, "{}"], "", &[("REVER_NO_LAUNCH", "1")]);
+        assert_eq!(code, 3, "{tool}: {out} {err}");
+        assert!(
+            err.contains(&format!("{tool} is not open to outside agents")),
+            "{err}"
+        );
+    }
+}
+
+/// The owner opened cookie and storage reads and replay and repeater to outside
+/// agents on 2026-12-21.
+#[test]
+fn an_outside_agent_reads_cookies_and_storage_and_replays_requests() {
+    let (dir, _server) = fixture();
+    let env = [("REVER_NO_LAUNCH", "1")];
+    let (code, out, err) = run_code(&dir, &["call", "cookie_list"], "", &env);
+    assert_eq!((code, out.as_str()), (0, "cookies\n"), "{err}");
+    for tool in [
+        "local_storage_get",
+        "session_storage_get",
+        "replay_request",
+        "repeater_send",
+    ] {
+        let (code, out, err) = run_code(&dir, &["call", tool, "{}"], "", &env);
+        assert_eq!((code, out), (0, format!("{tool} ran\n")), "{err}");
+    }
 }
 
 #[test]
@@ -359,7 +410,7 @@ fn a_refused_call_inside_a_step_file_stops_the_run_with_status_3() {
     let (dir, _server) = fixture();
     let steps = json!([
         {"tool":"number"},
-        {"tool":"cookie_list"},
+        {"tool":"console_eval"},
         {"tool":"echo"}
     ]);
     let (code, out, err) = run_code(
@@ -371,7 +422,7 @@ fn a_refused_call_inside_a_step_file_stops_the_run_with_status_3() {
     assert_eq!(code, 3, "{out} {err}");
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([3]));
     assert!(
-        err.contains("step 2 (cookie_list): cookie_list is not open to outside agents"),
+        err.contains("step 2 (console_eval): console_eval is not open to outside agents"),
         "{err}"
     );
 }
@@ -380,13 +431,13 @@ fn a_refused_call_inside_a_step_file_stops_the_run_with_status_3() {
 fn a_revb_the_app_started_runs_writes() {
     let (dir, _server) = fixture_trusting(Some(std::process::id()));
     let env = [("REVER_NO_LAUNCH", "1")];
-    let (code, out, err) = run_code(&dir, &["call", "cookie_list"], "", &env);
-    assert_eq!((code, out.as_str()), (0, "cookies\n"), "{err}");
-    let steps = json!([{"tool":"cookie_list"}]).to_string();
+    let (code, out, err) = run_code(&dir, &["call", "console_eval"], "", &env);
+    assert_eq!((code, out.as_str()), (0, "console_eval ran\n"), "{err}");
+    let steps = json!([{"tool":"console_eval"}]).to_string();
     let (code, out, _) = run_code(&dir, &["run", "-"], &steps, &env);
     assert_eq!(
         (code, serde_json::from_str::<Value>(&out).unwrap()),
-        (0, json!(["cookies"]))
+        (0, json!(["console_eval ran"]))
     );
 }
 
@@ -590,11 +641,11 @@ fn run_last_prints_only_the_final_result_or_the_failed_step() {
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert_eq!(err, "revb: step 2 (fail): refused\n");
 
-    let refused = json!([{"tool":"number"}, {"tool":"cookie_list"}]);
+    let refused = json!([{"tool":"number"}, {"tool":"console_eval"}]);
     let (code, out, err) = run_code(&dir, &["run", "--last", "-"], &refused.to_string(), &[]);
     assert_eq!((code, out.as_str()), (3, ""), "{err}");
     assert!(
-        err.contains("step 2 (cookie_list): cookie_list is not open"),
+        err.contains("step 2 (console_eval): console_eval is not open"),
         "{err}"
     );
 }

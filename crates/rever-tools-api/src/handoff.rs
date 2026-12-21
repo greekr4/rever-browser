@@ -137,8 +137,10 @@ pub fn names_held_request(args: &Value, held: &[String]) -> bool {
     }
 }
 
-/// Read tools that show what is in a page: refused on a tab the user holds as the
-/// drive tools are. Listing tabs and waiting for the user stay open.
+/// Read tools that show what is in a page, its cookies or its storage, and
+/// repeater_send, whose fetch runs in the page with its cookies: refused on a tab
+/// the user holds as the drive tools are, so a sign in stays the user's alone.
+/// Listing tabs and waiting for the user stay open.
 pub const PAGE_READS: &[&str] = &[
     "browser_screenshot",
     "browser_snapshot",
@@ -146,8 +148,12 @@ pub const PAGE_READS: &[&str] = &[
     "console_exceptions",
     "console_get_props",
     "console_logs",
+    "cookie_list",
     "dom_extract",
     "get_ws_frames",
+    "local_storage_get",
+    "repeater_send",
+    "session_storage_get",
 ];
 
 /// The tab an outside call of `tool` acts on, as an index of `tabs`: its `tab`
@@ -223,6 +229,24 @@ mod tests {
         assert!(refusal.contains("t3"), "{refusal}");
         let named = held_refusal("browser_navigate", &json!({ "tab": "t3" }), true, &tabs());
         assert!(named.is_some());
+    }
+
+    /// Cookies, storage and an in-page fetch of a tab the user holds for a sign in
+    /// stay the user's until they give the tab back.
+    #[test]
+    fn cookie_storage_and_repeater_calls_on_a_held_tab_are_refused() {
+        for tool in [
+            "cookie_list",
+            "local_storage_get",
+            "session_storage_get",
+            "repeater_send",
+        ] {
+            assert!(PAGE_READS.contains(&tool), "{tool}");
+            assert!(
+                held_refusal(tool, &json!({}), false, &tabs()).is_some(),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

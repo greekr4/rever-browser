@@ -2,8 +2,8 @@
 //!
 //! The app's own agent workers hold a per-run key and may call every tool.
 //! Anyone else reached the socket with the token from `control-endpoint.json`
-//! and gets the read and drive tools below. Every registered tool must sit in
-//! exactly one of the lists; a tool in none counts as a write.
+//! and gets the read, drive and send tools below. Every registered tool must sit
+//! in exactly one of the lists; a tool in none counts as a write.
 
 /// The stable code of a refused call.
 pub const APPROVAL_REQUIRED: &str = "approval_required";
@@ -16,8 +16,9 @@ pub fn refusal_message(tool: &str) -> String {
 }
 
 /// Tools that only read what Rever already holds: captured traffic, the page as
-/// it is, stored findings and saved definitions. None of them sends a request,
-/// runs page script of the caller's choosing or changes stored state.
+/// it is, its cookies and web storage, stored findings and saved definitions.
+/// None of them sends a request, runs page script of the caller's choosing or
+/// changes stored state.
 pub const READ_TOOLS: &[&str] = &[
     // Captured traffic and console.
     "console_exceptions",
@@ -82,6 +83,12 @@ pub const READ_TOOLS: &[&str] = &[
     "sw_caches",
     "sw_list",
     "wait_for_download",
+    // Cookies and web storage, values included (owner decision 2026-12-21). The
+    // storage reads are a fixed app script; none works on a tab the user holds
+    // (rever_tools_api::handoff::PAGE_READS).
+    "cookie_list",
+    "local_storage_get",
+    "session_storage_get",
     // Debugger and intercept state.
     "bp_list",
     "bp_status",
@@ -132,20 +139,27 @@ pub const DRIVE_TOOLS: &[&str] = &[
     "vision_judge",
 ];
 
-/// Tools that read the user's session secrets (cookies, tokens in storage).
+/// Tools that hand out more than cookies and storage, or start a program.
 /// External callers are refused them as they are refused writes.
 pub const APPROVAL_TOOLS: &[&str] = &[
+    // Also returns recent Authorization and API key headers, which captured
+    // requests show an outside caller masked.
     "auth_dump",
-    "cookie_list",
-    "local_storage_get",
-    "session_storage_get",
     // Only runs the webcrack program; deob_auto and wasm_decompile skip
     // their programs for outside callers instead.
     "deobfuscate_script",
 ];
 
-/// Tools that act beyond driving the page: they send or replay requests, run
-/// script, change cookies, storage, rules or stored state.
+/// Tools that send one request the caller chose, as the app's Client tab does:
+/// replay a captured request or send a new one (owner decision 2026-12-21). The
+/// scope guard still applies, a request captured while the user held its tab
+/// stays refused (rever_tools_api::handoff::HIDING_TOOLS), and repeater_send,
+/// whose fetch runs in the page, is refused on a tab the user holds. Bulk and
+/// crafted sends (burst_send, intruder_run, raw_http) and probes stay writes.
+pub const SEND_TOOLS: &[&str] = &["replay_request", "repeater_send"];
+
+/// Tools that act beyond driving the page: they send requests in bulk or crafted
+/// by hand, probe, run script, change cookies, storage, rules or stored state.
 pub const WRITE_TOOLS: &[&str] = &[
     // Traffic and console.
     "console_clear",
@@ -202,7 +216,6 @@ pub const WRITE_TOOLS: &[&str] = &[
     "intercept_fail",
     "intercept_fulfill",
     "intercept_remove",
-    "replay_request",
     // Red Team.
     "finding_add",
     "finding_remove",
@@ -227,7 +240,6 @@ pub const WRITE_TOOLS: &[&str] = &[
     "grpc_call",
     "intruder_run",
     "raw_http",
-    "repeater_send",
     // Probes.
     "cache_poison_probe",
     "cmd_probe",
@@ -272,13 +284,17 @@ pub fn is_classified(name: &str) -> bool {
     READ_TOOLS.contains(&name)
         || DRIVE_TOOLS.contains(&name)
         || APPROVAL_TOOLS.contains(&name)
+        || SEND_TOOLS.contains(&name)
         || WRITE_TOOLS.contains(&name)
         || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 /// Whether an external caller may run `name`. Unknown tools are writes.
 pub fn external_may_call(name: &str) -> bool {
-    READ_TOOLS.contains(&name) || DRIVE_TOOLS.contains(&name) || USER_ALLOWS_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name)
+        || DRIVE_TOOLS.contains(&name)
+        || SEND_TOOLS.contains(&name)
+        || USER_ALLOWS_TOOLS.contains(&name)
 }
 
 #[cfg(test)]
@@ -350,11 +366,15 @@ mod tests {
             "browser_evaluate",
             "console_eval",
             "bp_eval_in_frame",
-            "replay_request",
-            "repeater_send",
+            "exec_trace",
+            "inject_run_now",
             "intruder_run",
+            "raw_http",
+            "grpc_call",
             "burst_send",
             "sqli_probe",
+            "idor_probe",
+            "noauth_probe",
             "intercept_add",
             "override_add",
             "inject_add",
@@ -382,17 +402,75 @@ mod tests {
     }
 
     #[test]
-    fn secret_reads_need_approval() {
+    fn approval_tools_stay_refused() {
         for name in [
-            "cookie_list",
+            // Also hands out Authorization headers, which captured requests mask.
             "auth_dump",
-            "local_storage_get",
-            "session_storage_get",
             // Starts the webcrack program, which an outside caller may not do.
             "deobfuscate_script",
         ] {
             assert!(APPROVAL_TOOLS.contains(&name), "{name}");
             assert!(is_classified(name));
+            assert!(!external_may_call(name), "{name}");
+        }
+    }
+
+    /// The owner opened cookie and web storage reads to outside agents on
+    /// 2026-12-21. Writing or clearing them stays closed.
+    #[test]
+    fn cookie_and_storage_reads_are_open_and_their_writes_are_not() {
+        for name in ["cookie_list", "local_storage_get", "session_storage_get"] {
+            assert!(READ_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+        for name in [
+            "cookie_set",
+            "cookie_delete",
+            "local_storage_set",
+            "local_storage_delete",
+            "local_storage_clear",
+            "session_storage_set",
+            "session_storage_delete",
+            "session_storage_clear",
+        ] {
+            assert!(WRITE_TOOLS.contains(&name), "{name}");
+            assert!(!external_may_call(name), "{name}");
+        }
+    }
+
+    /// The owner opened one chosen request at a time to outside agents on
+    /// 2026-12-21: the app's replay and repeater. Bulk, crafted and probing sends
+    /// stay closed.
+    #[test]
+    fn replay_and_repeater_are_open_and_bulk_sends_are_not() {
+        for name in ["replay_request", "repeater_send"] {
+            assert!(SEND_TOOLS.contains(&name), "{name}");
+            assert!(!WRITE_TOOLS.contains(&name), "{name}");
+            assert!(external_may_call(name), "{name}");
+        }
+        for name in [
+            "burst_send",
+            "intruder_run",
+            "raw_http",
+            "grpc_call",
+            "ws_send",
+            "fetch_body",
+            "redteam_start",
+        ] {
+            assert!(!external_may_call(name), "{name}");
+        }
+    }
+
+    /// Every probe stays closed to outside agents, whatever else opens.
+    #[test]
+    fn probes_stay_refused() {
+        let probes: Vec<&str> = WRITE_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| name.ends_with("_probe") || name.ends_with("_test"))
+            .collect();
+        assert!(probes.len() >= 20, "{probes:?}");
+        for name in probes.iter().chain(&["pickle_gadget"]) {
             assert!(!external_may_call(name), "{name}");
         }
     }
@@ -456,6 +534,7 @@ mod tests {
         for name in READ_TOOLS
             .iter()
             .chain(DRIVE_TOOLS)
+            .chain(SEND_TOOLS)
             .chain(USER_ALLOWS_TOOLS)
             .filter(|name| clears(name))
         {
@@ -465,8 +544,8 @@ mod tests {
 
     #[test]
     fn refusal_names_the_tool_and_where_to_do_it() {
-        let text = refusal_message("cookie_list");
-        assert!(text.starts_with("cookie_list "), "{text}");
+        let text = refusal_message("browser_evaluate");
+        assert!(text.starts_with("browser_evaluate "), "{text}");
         assert!(text.contains("in Rever yourself") && text.contains("agent inside Rever"));
         assert!(!text.contains("read-only"), "{text}");
     }
@@ -477,6 +556,7 @@ mod tests {
             .iter()
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
+            .chain(SEND_TOOLS)
             .chain(WRITE_TOOLS)
             .chain(USER_ALLOWS_TOOLS)
             .copied()

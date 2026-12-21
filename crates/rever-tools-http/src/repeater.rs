@@ -7,7 +7,7 @@
 //! capture-not-send fence to the in-page fetch automatically; this tool only
 //! adds the up-front scope check, as the TypeScript's `repeaterSendRaw` did.
 
-use rever_scope::scope::scope_block_for_url;
+use rever_scope::scope::{same_origin, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -54,6 +54,13 @@ fn forbidden_fetch_header(name: &str) -> bool {
 /// `format!`-interpolated to avoid escaping the many `{}` in the JS body.
 /// Public so the repeater UI panel can send through the same engine path.
 pub fn build_eval_expression(spec: &RequestSpec) -> String {
+    build_eval_expression_with(spec, true)
+}
+
+/// [`build_eval_expression`], with `follow_redirects` false for a send that must
+/// not follow a redirect anywhere: the page cannot see where one goes, so it
+/// returns an error instead of the redirect.
+pub fn build_eval_expression_with(spec: &RequestSpec, follow_redirects: bool) -> String {
     let headers: serde_json::Map<String, Value> = spec
         .headers
         .iter()
@@ -71,6 +78,14 @@ pub fn build_eval_expression(spec: &RequestSpec) -> String {
         .replace("__HEADERS__", &Value::Object(headers).to_string())
         .replace("__BODYLINE__", &body_line)
         .replace("__URL__", &json_str(&spec.url))
+        .replace(
+            "__REDIRECT__",
+            if follow_redirects {
+                "'follow'"
+            } else {
+                "'manual'"
+            },
+        )
         .replace("__MAXBYTES__", &MAX_BODY_BYTES.to_string())
 }
 
@@ -89,13 +104,21 @@ const TEMPLATE: &str = r#"
       method: __METHOD__,
       headers: __HEADERS__,
       credentials: 'include',
-      redirect: 'follow',
+      redirect: __REDIRECT__,
       cache: 'no-store',
       signal: __revAc.signal
     }
     __BODYLINE__
     const res = await fetch(__URL__, init)
     clearTimeout(__revTimer)
+    if (res.type === 'opaqueredirect') {
+      return {
+        status: 0, statusText: '', headers: {}, body: '',
+        bodyTruncated: false, bodyByteLength: 0,
+        timeMs: Math.round(performance.now() - t0),
+        error: 'repeater: redirect not followed. A capture sent by an outside agent never follows a redirect. replay_request follows it on the same origin and shows where it goes.'
+      }
+    }
     const buf = await res.arrayBuffer()
     const bytes = new Uint8Array(buf)
     const total = bytes.length
@@ -133,6 +156,31 @@ const TEMPLATE: &str = r#"
 })()
 "#;
 
+/// The request to send and whether it carries the capture's headers and body. An
+/// outside caller that aims a capture at another origin sends only what it gave
+/// (`modifications`), as a fresh request: the capture would reach a host of its
+/// choosing. The app's own callers keep the capture.
+fn outside_spec(
+    store: &rever_core::traffic::TrafficStore,
+    request_id: Option<&str>,
+    mods: Option<&crate::request_spec::Mods>,
+    external: bool,
+) -> Result<(RequestSpec, bool), String> {
+    let spec = build_request_spec(store, request_id, mods)?;
+    let captured = request_id
+        .and_then(|id| store.get(id))
+        .map(|stored| &stored.url);
+    match captured {
+        Some(captured)
+            if external && spec.url != *captured && !same_origin(&spec.url, captured) =>
+        {
+            Ok((build_request_spec(store, None, mods)?, false))
+        }
+        Some(_) => Ok((spec, true)),
+        None => Ok((spec, false)),
+    }
+}
+
 pub struct RepeaterSend;
 
 impl Tool for RepeaterSend {
@@ -163,13 +211,14 @@ impl Tool for RepeaterSend {
         Box::pin(async move {
             let request_id = args["requestId"].as_str();
             let mods = parse_mods(&args["modifications"]);
-            let spec = {
+            let external = rever_tools_api::caller::is_external();
+            let (spec, carried) = {
                 let store = ctx
                     .traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match build_request_spec(&store, request_id, mods.as_ref()) {
-                    Ok(spec) => spec,
+                match outside_spec(&store, request_id, mods.as_ref(), external) {
+                    Ok(built) => built,
                     Err(error) => return err(error),
                 }
             };
@@ -177,7 +226,10 @@ impl Tool for RepeaterSend {
             if let Some(block) = scope_block_for_url(Some(&spec.url)) {
                 return err(block);
             }
-            match ctx.browser.evaluate(&build_eval_expression(&spec)).await {
+            // The page cannot show where a redirect goes, so an outside caller's
+            // capture follows none: its headers could reach another origin.
+            let expression = build_eval_expression_with(&spec, !(external && carried));
+            match ctx.browser.evaluate(&expression).await {
                 Ok(response) => ok(pretty(&response)),
                 Err(error) => ok(pretty(&json!({
                     "status": 0, "statusText": "", "headers": {}, "body": "",
@@ -254,6 +306,81 @@ mod tests {
         ] {
             assert!(!expr.contains(ph), "{ph} not resolved");
         }
+    }
+
+    /// A store with one captured login POST to 127.0.0.1:9 carrying a fake token.
+    fn login_store() -> rever_core::traffic::TrafficStore {
+        let mut store = rever_core::traffic::TrafficStore::default();
+        store.upsert(
+            rever_core::traffic::RequestPatch {
+                request_id: "req-1".to_owned(),
+                url: Some("http://127.0.0.1:9/login".to_owned()),
+                method: Some("POST".to_owned()),
+                request_headers: Some(Headers::from([(
+                    "Authorization".to_owned(),
+                    "Bearer fake-token".to_owned(),
+                )])),
+                request_post_data: Some("password=fake-pass".to_owned()),
+                ..Default::default()
+            },
+            1,
+        );
+        store
+    }
+
+    fn to(url: &str) -> crate::request_spec::Mods {
+        crate::request_spec::Mods {
+            url: Some(url.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_outside_send_to_another_origin_drops_the_captured_headers_and_body() {
+        let store = login_store();
+        let mods = crate::request_spec::Mods {
+            set_headers: Some(Headers::from([("X-Mine".to_owned(), "1".to_owned())])),
+            ..to("http://127.0.0.1:10/collect")
+        };
+        let (spec, carried) = outside_spec(&store, Some("req-1"), Some(&mods), true).unwrap();
+        assert!(!carried);
+        assert_eq!(spec.url, "http://127.0.0.1:10/collect");
+        assert_eq!(spec.method, "GET");
+        assert_eq!(spec.body, None);
+        assert_eq!(
+            spec.headers,
+            Headers::from([("X-Mine".to_owned(), "1".to_owned())])
+        );
+        let expression = build_eval_expression_with(&spec, !carried);
+        assert!(!expression.contains("fake-token") && !expression.contains("fake-pass"));
+        assert!(expression.contains("redirect: 'follow'"));
+    }
+
+    #[test]
+    fn an_outside_send_on_the_same_origin_keeps_the_capture_and_follows_no_redirect() {
+        let store = login_store();
+        let mods = to("http://127.0.0.1:9/login?again=1");
+        let (spec, carried) = outside_spec(&store, Some("req-1"), Some(&mods), true).unwrap();
+        assert!(carried);
+        assert_eq!(spec.method, "POST");
+        assert_eq!(spec.body.as_deref(), Some("password=fake-pass"));
+        assert_eq!(
+            spec.headers.get("Authorization").map(String::as_str),
+            Some("Bearer fake-token")
+        );
+        let expression = build_eval_expression_with(&spec, !carried);
+        assert!(expression.contains("redirect: 'manual'"), "{expression}");
+        assert!(!expression.contains("__REDIRECT__"));
+    }
+
+    #[test]
+    fn the_apps_own_send_to_another_origin_keeps_the_capture() {
+        let store = login_store();
+        let mods = to("http://127.0.0.1:10/collect");
+        let (spec, carried) = outside_spec(&store, Some("req-1"), Some(&mods), false).unwrap();
+        assert!(carried);
+        assert_eq!(spec.body.as_deref(), Some("password=fake-pass"));
+        assert!(build_eval_expression(&spec).contains("redirect: 'follow'"));
     }
 
     #[test]

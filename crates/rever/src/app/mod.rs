@@ -5676,12 +5676,13 @@ mod tests {
     }
 
     /// Fails when a tool is added without saying whether an external agent may
-    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, WRITE_TOOLS
-    /// or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.
+    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, SEND_TOOLS,
+    /// WRITE_TOOLS or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.
     #[test]
     fn every_registered_tool_has_an_external_access_class() {
         use rever_tool_profile::external_access::{
-            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, USER_ALLOWS_TOOLS, WRITE_TOOLS, is_classified,
+            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, SEND_TOOLS, USER_ALLOWS_TOOLS, WRITE_TOOLS,
+            is_classified,
         };
         let mut names: Vec<String> = tool_registry()
             .defs()
@@ -5696,6 +5697,7 @@ mod tests {
             .iter()
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
+            .chain(SEND_TOOLS)
             .chain(WRITE_TOOLS)
             .chain(USER_ALLOWS_TOOLS)
             .filter(|name| !names.iter().any(|known| known == *name))
