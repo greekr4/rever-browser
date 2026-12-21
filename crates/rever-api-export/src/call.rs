@@ -18,7 +18,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::bundle::{
-    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, is_sign_in_path, walks,
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, USER_AGENT,
+    is_sign_in_path, walks,
 };
 
 /// How long one request may take.
@@ -450,6 +451,13 @@ impl Runner {
             .collect();
         // The fixed XHR mark and the header flags given.
         headers.extend(built.headers);
+        // A bundle exported before `api.json` named one still sends the curl script's.
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        {
+            headers.insert(0, ("user-agent".to_owned(), USER_AGENT.to_owned()));
+        }
         let is_json = json.is_some();
         let body = json.or(built.body);
         if body.is_some() {
@@ -1738,6 +1746,32 @@ mod tests {
                     ("authorization".to_owned(), "Bearer abc".to_owned()),
                 ]
             );
+        }
+
+        /// The User-Agent a read sends when the bundle's `headers` are `headers`: the
+        /// one the user set, or the curl script's for a bundle that names none.
+        #[rstest]
+        #[case::an_old_bundle_without_headers(json!({}), "rever-api")]
+        #[case::the_user_set_one(json!({ "User-Agent": "my-tool/1.0" }), "my-tool/1.0")]
+        fn a_call_sends_the_user_agent_of_the_bundle_or_the_default(
+            #[case] headers: Value,
+            #[case] sent: &str,
+        ) {
+            let mut value: Value =
+                serde_json::from_str(crate::test_support::BUNDLE).expect("the fixture is JSON");
+            value["headers"] = headers;
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            let (runner, _) = runner(&bundle, Credentials::None, ok(""));
+            let request = runner
+                .plan(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .expect("plans");
+            let agents: Vec<&str> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(agents, [sent]);
         }
 
         #[test]
