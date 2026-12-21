@@ -483,6 +483,21 @@ impl HumanInput {
         modifiers: &[&str],
         repeat: Option<f64>,
     ) -> Result<(), String> {
+        self.press_key_in(browser, key, modifiers, repeat, None)
+            .await
+    }
+
+    /// [`Self::press_key`] in the tab at index `tab`, through that tab's own handle
+    /// `browser`. Servo hands a key to its webview without a hit test, so a hidden
+    /// tab gets it too and the tab is never selected for it.
+    pub(crate) async fn press_key_in(
+        &self,
+        browser: &Arc<dyn Browser>,
+        key: &str,
+        modifiers: &[&str],
+        repeat: Option<f64>,
+        tab: Option<usize>,
+    ) -> Result<(), String> {
         // The user's clipboard stays out of an outside agent's reach both ways.
         if is_external() && clipboard_chord(key, modifiers) {
             return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
@@ -492,8 +507,10 @@ impl HumanInput {
                 "Press a key at most {OUTSIDE_REPEAT} times in one call."
             ));
         }
-        let held = self.hold_tab(browser.as_ref(), None).await?;
-        let tab = held.key;
+        let held = self.hold_tab(browser.as_ref(), tab).await?;
+        // A named tab's handle sends each key to that tab whichever tab is selected,
+        // so only a call without one checks the selection did not change.
+        let tab = if tab.is_some() { None } else { held.key };
         let deadline = outside_deadline();
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did

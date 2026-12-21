@@ -187,6 +187,20 @@ pub(crate) async fn drive_target(ctx: &ToolContext, args: &Args) -> Result<Optio
     Ok(tab)
 }
 
+/// `tab` addressed by its stable number when the backend lists one, so keys sent one
+/// at a time never fall onto another tab when a tab before it closes.
+pub(crate) async fn pinned_tab(ctx: &ToolContext, tab: Tab) -> Tab {
+    let tabs = ctx.browser.tabs().await.unwrap_or_default();
+    let number = tabs.get(tab.index).map(|info| info.number);
+    match number
+        .filter(|n| *n != 0)
+        .and_then(|n| ctx.browser.for_tab_number(n))
+    {
+        Some(browser) => Tab { browser, ..tab },
+        None => tab,
+    }
+}
+
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the
 /// active tab when absent. For the snapshotter-free tools (evaluate, screenshot).
 pub(crate) async fn tab_browser(

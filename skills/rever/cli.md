@@ -220,6 +220,10 @@ typing, a selection or a load there is refused, also with `--tab`, because two
 agents in one tab undo each other's work. Open your own tab instead. You may
 close a gone agent's tab. Each agent may keep 6 tabs open and all agents
 together 18; a gone agent's tabs count for the 18 until someone closes them.
+Pass `--tab` on every call. `browser_scroll` and `browser_press_key` and
+`browser_history` take it too. Then your actions run in your own tab and do not
+wait for other agents. Without it they act in the selected tab and take turns
+with every other agent.
 An agent with no process to check (`REVB_AGENT`, a terminal session) counts as
 gone after 30 minutes without a call. Dialog notes and `browser_handle_dialog`
 answers are per agent: they cover your tabs and the user's. When you call revb

@@ -3515,6 +3515,15 @@ impl Browser {
         Some(self.tabs[index].id)
     }
 
+    /// [`Self::resolve_tab`] for a command that names a tab; `active` as before for one
+    /// that does not.
+    fn named_or_active(&mut self, target: Option<bridge::Target>, active: TabId) -> Option<TabId> {
+        match target {
+            Some(_) => self.resolve_tab(target),
+            None => Some(active),
+        }
+    }
+
     /// Open a sleeping tab's page again, and count the tab as used now. The page gets
     /// the size of the shown tab's page, so it is not laid out twice.
     fn wake_tab(&mut self, index: usize) {
@@ -5096,13 +5105,17 @@ impl Browser {
                     });
                     let _ = answer.send(loaded);
                 }
-                Command::Back(answer) => {
-                    self.engine.back(tab);
-                    let _ = answer.send(Ok(()));
+                Command::Back(target, answer) => {
+                    let moved = self
+                        .named_or_active(target, tab)
+                        .map(|id| self.engine.back(id));
+                    let _ = answer.send(moved.ok_or_else(|| bridge::TAB_GONE.to_owned()));
                 }
-                Command::Forward(answer) => {
-                    self.engine.forward(tab);
-                    let _ = answer.send(Ok(()));
+                Command::Forward(target, answer) => {
+                    let moved = self
+                        .named_or_active(target, tab)
+                        .map(|id| self.engine.forward(id));
+                    let _ = answer.send(moved.ok_or_else(|| bridge::TAB_GONE.to_owned()));
                 }
                 Command::Reload(answer) => {
                     self.engine.reload(tab);
@@ -5140,7 +5153,13 @@ impl Browser {
                         .detach();
                     }
                 }
-                Command::Input(input, answer) => {
+                Command::Input(target, input, answer) => {
+                    // A key reaches a hidden tab; a pointer event finds nothing there,
+                    // since Servo hit tests only the webviews it paints.
+                    let Some(tab) = self.named_or_active(target, tab) else {
+                        let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
+                        continue;
+                    };
                     for event in bridge::input_events(&input, scale) {
                         self.engine.input(tab, event);
                     }

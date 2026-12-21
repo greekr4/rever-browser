@@ -378,7 +378,7 @@
   },
   {
     "name": "browser_history",
-    "description": "Move back or forward in the tab's own history. browser_navigate to the previous URL is NOT the same thing: it pushes a new entry, so the page sees a fresh load rather than a restore and anything keyed off popstate or history length behaves differently. Errors when there is nothing to go to. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Move back or forward in the tab's own history. browser_navigate to the previous URL is NOT the same thing: it pushes a new entry, so the page sees a fresh load rather than a restore and anything keyed off popstate or history length behaves differently. Errors when there is nothing to go to. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to move a background tab without selecting it.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -390,6 +390,20 @@
             "forward"
           ],
           "description": "Which way to move"
+        },
+        "tab": {
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -451,7 +465,7 @@
   },
   {
     "name": "browser_press_key",
-    "description": "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -480,6 +494,20 @@
         "repeat": {
           "description": "Press this many times (default 1)",
           "type": "number"
+        },
+        "tab": {
+          "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       },
       "required": [
@@ -588,7 +616,7 @@
   },
   {
     "name": "browser_scroll",
-    "description": "Scroll the page. Provide either absolute y or relative deltaY (in pixels). Useful for infinite-scroll sites.",
+    "description": "Scroll the page. Provide either absolute y or relative deltaY (in pixels). Useful for infinite-scroll sites. Pass `tab` (browser_tabs index or id) to scroll a background tab without selecting it; that tab's window is scrolled from script rather than by mouse wheel.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -600,6 +628,20 @@
         "deltaY": {
           "description": "Relative scroll delta in px (positive = down)",
           "type": "number"
+        },
+        "tab": {
+          "description": "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "string",
+              "pattern": "^t?[0-9]+$"
+            }
+          ]
         }
       }
     }

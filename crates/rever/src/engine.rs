@@ -1384,7 +1384,7 @@ mod tests {
                             let _ = answer.send(result);
                         })
                 }
-                Command::Input(input, answer) => {
+                Command::Input(_, input, answer) => {
                     for event in crate::bridge::input_events(&input, 1.0) {
                         self.engine.input(self.tab, event);
                     }

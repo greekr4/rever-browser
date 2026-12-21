@@ -286,7 +286,10 @@ pub(crate) fn popup_control(
 pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool) {
     // Exhaustive on purpose: a new command must say which tab it touches, or none.
     match command {
-        Command::Navigate(target, ..) => (Some(*target), true),
+        Command::Navigate(target, ..)
+        | Command::Back(target, _)
+        | Command::Forward(target, _)
+        | Command::Input(target, ..) => (Some(*target), true),
         Command::NavigateTab(id, ..) => (Some(Some(Target::Number(id.0))), true),
         Command::Page(target, ..)
         | Command::EvaluateIn(target, ..)
@@ -294,11 +297,7 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         | Command::Screenshot(target, ..) => (Some(*target), false),
         Command::EvaluateTab(id, ..) => (Some(Some(Target::Number(id.0))), false),
         // A viewport change reloads the tab in front.
-        Command::Back(_)
-        | Command::Forward(_)
-        | Command::Reload(_)
-        | Command::Input(..)
-        | Command::SetViewport(..) => (Some(None), true),
+        Command::Reload(_) | Command::SetViewport(..) => (Some(None), true),
         // Handing a tab to the user, waiting on it and a question on its pill all act
         // on that tab, so they stay with the agent that owns it.
         Command::HandOff(number, ..)
@@ -827,10 +826,19 @@ mod tests {
     fn only_a_load_or_an_input_counts_as_acting_in_a_tab() {
         let (answer, _) = futures::channel::oneshot::channel();
         let input = Command::Input(
+            None,
             rever_tools_api::tool::Input::Key { key: "a".into() },
             answer,
         );
         assert_eq!(command_reach(&input), (Some(None), true));
+        // Keys and history moves for a named tab act in that tab, not the one in front.
+        let (answer, _) = futures::channel::oneshot::channel();
+        let key = rever_tools_api::tool::Input::Key { key: "a".into() };
+        let input = Command::Input(Some(Target::Number(3)), key, answer);
+        assert_eq!(command_reach(&input), (Some(Some(Target::Number(3))), true));
+        let (answer, _) = futures::channel::oneshot::channel();
+        let back = Command::Back(Some(Target::Index(2)), answer);
+        assert_eq!(command_reach(&back), (Some(Some(Target::Index(2))), true));
         let (answer, _) = futures::channel::oneshot::channel();
         let target = Some(Target::Number(3));
         let navigate = Command::Navigate(target, "https://a.test/".into(), answer);

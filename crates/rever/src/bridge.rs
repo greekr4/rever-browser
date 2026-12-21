@@ -44,11 +44,11 @@ pub enum Command {
     /// Evaluate in the tab with this id, and only there: a tab that closed answers
     /// [`TAB_GONE`].
     EvaluateTab(crate::engine::TabId, String, Answer<Value>),
-    Back(Answer<()>),
-    Forward(Answer<()>),
+    Back(Option<Target>, Answer<()>),
+    Forward(Option<Target>, Answer<()>),
     Reload(Answer<()>),
     Screenshot(Option<Target>, Answer<Vec<u8>>),
-    Input(Input, Answer<()>),
+    Input(Option<Target>, Input, Answer<()>),
     Viewport(Answer<(u32, u32)>),
     AddInitScript(String, Answer<String>),
     RemoveInitScript(String, Answer<()>),
@@ -133,9 +133,11 @@ impl Command {
             | Command::Screenshot(target, _)
             | Command::EvaluateIn(target, ..)
             | Command::FrameOf(target, ..) => Reach::Index(target.map(index_of)),
-            Command::Back(_) | Command::Forward(_) | Command::Reload(_) | Command::Input(..) => {
-                Reach::Active
+            // Without a tab these act in the tab in front, as they always did.
+            Command::Back(target, _) | Command::Forward(target, _) | Command::Input(target, ..) => {
+                target.map_or(Reach::Active, |target| Reach::Index(Some(index_of(target))))
             }
+            Command::Reload(_) => Reach::Active,
             // Closing can move the owner's view as selecting does.
             Command::SelectTab(..) | Command::CloseTab(..) => Reach::Switch,
             _ => Reach::Free,
@@ -158,10 +160,10 @@ impl Command {
             | Command::NavigateTab(_, _, answer)
             | Command::SetViewport(_, answer)
             | Command::ArmDialog(_, _, answer)
-            | Command::Back(answer)
-            | Command::Forward(answer)
+            | Command::Back(_, answer)
+            | Command::Forward(_, answer)
             | Command::Reload(answer)
-            | Command::Input(_, answer)
+            | Command::Input(_, _, answer)
             | Command::SelectTab(_, answer)
             | Command::CloseTab(_, answer)
             | Command::HandOff(_, _, answer)
@@ -272,11 +274,13 @@ impl Browser for AppBrowser {
     }
 
     fn back(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(Command::Back)
+        let target = self.target;
+        self.ask(move |answer| Command::Back(target, answer))
     }
 
     fn forward(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(Command::Forward)
+        let target = self.target;
+        self.ask(move |answer| Command::Forward(target, answer))
     }
 
     fn reload(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -326,7 +330,8 @@ impl Browser for AppBrowser {
     }
 
     fn input(&self, input: Input) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(|answer| Command::Input(input, answer))
+        let target = self.target;
+        self.ask(move |answer| Command::Input(target, input, answer))
     }
 
     fn viewport(&self) -> BoxFuture<'_, Result<(u32, u32), String>> {
@@ -644,6 +649,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn keys_and_history_reach_the_named_tab_or_the_one_in_front() {
+        let index_of = |_| 4;
+        let (answer, _) = futures::channel::oneshot::channel();
+        let key = Input::Key { key: "a".into() };
+        assert_eq!(
+            Command::Input(None, key.clone(), answer).reach(index_of),
+            Reach::Active
+        );
+        let (answer, _) = futures::channel::oneshot::channel();
+        let named = Some(Target::Number(7));
+        assert_eq!(
+            Command::Input(named, key, answer).reach(index_of),
+            Reach::Index(Some(4))
+        );
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(Command::Back(None, answer).reach(index_of), Reach::Active);
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(
+            Command::Forward(named, answer).reach(index_of),
+            Reach::Index(Some(4))
+        );
+    }
 
     #[test]
     fn a_refused_hand_off_wait_approval_arm_or_clear_answers_with_the_refusal() {
