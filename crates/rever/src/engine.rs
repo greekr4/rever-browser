@@ -9,11 +9,11 @@ use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue, Notification,
-    PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
-    ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewId,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
+    JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest, PrefValue,
+    RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext, Theme,
+    UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand,
+    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -432,6 +432,17 @@ impl Drop for Page {
         for surface in self.shown.get_mut().drain(..) {
             self.context.recycle_presented(surface);
         }
+    }
+}
+
+/// How long [`Engine::evaluate_in`] waits for a script and the promise it returns.
+const EVALUATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A failed evaluation as the tools show it: what the script threw, as its message.
+fn evaluation_error(error: JavaScriptEvaluationError) -> String {
+    match error {
+        JavaScriptEvaluationError::EvaluationFailure(Some(info)) => info.message,
+        other => format!("{other:?}"),
     }
 }
 
@@ -1057,6 +1068,7 @@ impl Engine {
     }
 
     /// Evaluate JavaScript in the tab; `done` runs later, on the main thread.
+    /// The page's CSP does not apply to `script`, as with [`Engine::evaluate_in`].
     pub fn evaluate(
         &self,
         id: TabId,
@@ -1087,13 +1099,26 @@ impl Engine {
     }
 
     /// Evaluate JavaScript in a frame's document, whatever its origin (`None`: the
-    /// tab's own). A promise is awaited. `done` runs on a thread of its own: the
-    /// answer does not come through `pump`, so something has to wait for it.
+    /// tab's own). A promise is awaited, for [`EVALUATE_TIMEOUT`] at most. Servo
+    /// compiles the script itself, so the page's CSP does not apply to it (it still
+    /// applies to any `eval` the script calls). `done` runs on a thread of its own:
+    /// the answer does not come through `pump`, so something has to wait for it.
     pub fn evaluate_in(
         &self,
         id: TabId,
         frame: Option<BrowsingContextId>,
         script: String,
+        done: impl FnOnce(Result<JSValue, String>) + Send + 'static,
+    ) {
+        self.evaluate_in_within(id, frame, script, EVALUATE_TIMEOUT, done);
+    }
+
+    fn evaluate_in_within(
+        &self,
+        id: TabId,
+        frame: Option<BrowsingContextId>,
+        script: String,
+        timeout: std::time::Duration,
         done: impl FnOnce(Result<JSValue, String>) + Send + 'static,
     ) {
         let Some((sender, answered)) = generic_channel::channel() else {
@@ -1104,10 +1129,18 @@ impl Engine {
             return done(Err(error));
         }
         std::thread::spawn(move || {
-            done(match answered.recv() {
+            done(match answered.try_recv_timeout(timeout) {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(error)) => Err(format!("{error:?}")),
-                Err(_) => Err("the frame is gone".to_owned()),
+                Ok(Err(error)) => Err(evaluation_error(error)),
+                Err(generic_channel::TryReceiveError::Empty) => Err(format!(
+                    "evaluate: the script did not finish within {timeout:?}"
+                )),
+                // Servo drops the reply when the document goes, and also when the
+                // promise is collected because nothing could ever settle it.
+                Err(_) => Err(
+                    "the page gave no answer: it was left, or its promise can never settle"
+                        .to_owned(),
+                ),
             })
         });
     }
@@ -1137,7 +1170,12 @@ impl Engine {
             done(match answered.recv() {
                 Ok(Ok(frame)) => Ok(frame),
                 Ok(Err(error)) => Err(format!("the element holds no frame: {error:?}")),
-                Err(_) => Err("the frame is gone".to_owned()),
+                // Servo drops the reply when the document goes, and also when the
+                // promise is collected because nothing could ever settle it.
+                Err(_) => Err(
+                    "the page gave no answer: it was left, or its promise can never settle"
+                        .to_owned(),
+                ),
             })
         });
     }
@@ -1279,18 +1317,96 @@ mod tests {
                 if started.elapsed() > std::time::Duration::from_secs(10) {
                     return false;
                 }
-                for event in self.engine.pump() {
-                    match event {
-                        EngineEvent::FrameReady(tab) if tab == self.tab => {
-                            self.shown = self.engine.frame(tab);
-                        }
-                        EngineEvent::Cursor => self.cursor_events += 1,
-                        _ => {}
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.pump_once();
             }
             true
+        }
+
+        fn pump_once(&mut self) {
+            for event in self.engine.pump() {
+                match event {
+                    EngineEvent::FrameReady(tab) if tab == self.tab => {
+                        self.shown = self.engine.frame(tab);
+                    }
+                    EngineEvent::Cursor => self.cursor_events += 1,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        /// Run `work` on a thread of its own with a browser that sends its commands
+        /// here, as the tools' calls reach the app's main thread, and answer them
+        /// from this engine until it ends.
+        fn through_bridge<T, F>(
+            &mut self,
+            work: impl FnOnce(Arc<dyn rever_tools_api::tool::Browser>) -> F,
+        ) -> T
+        where
+            T: Send + 'static,
+            F: std::future::Future<Output = T> + Send + 'static,
+        {
+            let (commands, mut queue) = futures::channel::mpsc::unbounded();
+            let (wake, _wakes) = futures::channel::mpsc::unbounded();
+            let work = work(Arc::new(crate::bridge::AppBrowser::new(commands, wake)));
+            let worker = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(work)
+            });
+            let started = std::time::Instant::now();
+            while !worker.is_finished() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(120),
+                    "the work through the bridge did not end"
+                );
+                while let Ok(command) = queue.try_recv() {
+                    self.answer(command);
+                }
+                self.pump_once();
+            }
+            worker.join().unwrap()
+        }
+
+        /// The commands the page tools send, answered as the app does for one tab.
+        fn answer(&mut self, command: crate::bridge::Command) {
+            use crate::bridge::Command;
+            match command {
+                Command::ByAgent(command, ..) => self.answer(*command),
+                Command::Evaluate(_, script, answer) => {
+                    self.engine.evaluate(self.tab, script, move |result| {
+                        let _ = answer.send(result.map(|value| crate::bridge::js_to_json(&value)));
+                    })
+                }
+                Command::EvaluateIn(_, frame, script, answer) => {
+                    self.engine
+                        .evaluate_in(self.tab, frame, script, move |result| {
+                            let _ = answer.send(result);
+                        })
+                }
+                Command::Input(input, answer) => {
+                    for event in crate::bridge::input_events(&input, 1.0) {
+                        self.engine.input(self.tab, event);
+                    }
+                    let _ = answer.send(Ok(()));
+                }
+                Command::Viewport(answer) => {
+                    let size = self.engine.size(self.tab).unwrap_or_default();
+                    let _ = answer.send(Ok((size.width, size.height)));
+                }
+                Command::Tabs(answer) => {
+                    let tab = rever_tools_api::tool::TabInfo {
+                        active: true,
+                        id: 1,
+                        number: 1,
+                        ..Default::default()
+                    };
+                    let _ = answer.send(Ok(vec![tab]));
+                }
+                other => other.refuse("not served by this test".to_owned()),
+            }
         }
 
         fn evaluate(&mut self, script: &str) -> String {
@@ -1326,6 +1442,261 @@ mod tests {
         format!("http://{address}/slow.css")
     }
 
+    /// A site that sends `csp` with its page (none when empty): a field, a button
+    /// and a tall body, and `/app.js`, its own script, which logs what the tools do
+    /// and whether the page itself may use `eval` and `Function`.
+    fn csp_site(csp: &'static str) -> String {
+        use std::io::{Read, Write};
+        const PAGE: &str = "<!doctype html><title>csp</title>\
+            <input id=q aria-label=Search><button id=go>Go</button>\
+            <div style=\"height:3000px\"></div>\
+            <script>window.inline = 'ran';</script><script src=\"/app.js\"></script>";
+        const SCRIPT: &str = "window.log = [];\
+            document.getElementById('go').addEventListener('click', () => log.push('click'));\
+            document.getElementById('q').addEventListener('keydown', (e) => log.push(e.key));\
+            window.pageEval = 'ran'; try { eval('1') } catch (e) { window.pageEval = 'blocked' }\
+            window.pageFunction = 'ran';\
+            try { new Function('return 1')() } catch (e) { window.pageFunction = 'blocked' }\
+            window.first = 'loaded';";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let (kind, header, body) = if request[..read].starts_with(b"GET /app.js") {
+                    ("text/javascript", String::new(), SCRIPT)
+                } else if csp.is_empty() {
+                    ("text/html", String::new(), PAGE)
+                } else {
+                    (
+                        "text/html",
+                        format!("Content-Security-Policy: {csp}\r\n"),
+                        PAGE,
+                    )
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{header}Content-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    /// What an outside agent's page tools and evaluate calls give on a page.
+    #[derive(Debug, PartialEq)]
+    struct ToolRun {
+        snapshot_has_refs: bool,
+        click: String,
+        typed: String,
+        key: String,
+        scroll: String,
+        log: serde_json::Value,
+        value: serde_json::Value,
+        title: Result<serde_json::Value, String>,
+        promise: Result<serde_json::Value, String>,
+        later: Result<serde_json::Value, String>,
+        top_level_const_twice: Vec<Result<serde_json::Value, String>>,
+        thrown: Result<serde_json::Value, String>,
+        rejected: Result<serde_json::Value, String>,
+        eval_inside_a_call: serde_json::Value,
+        cursor: Result<serde_json::Value, String>,
+    }
+
+    /// The ref of the first snapshot line that names `role`.
+    fn ref_of(snapshot: &str, role: &str) -> String {
+        let line = snapshot
+            .lines()
+            .find(|line| line.contains(role) && line.contains("[ref="))
+            .unwrap_or_else(|| panic!("no {role} in the snapshot:\n{snapshot}"));
+        let start = line.find("[ref=").unwrap() + 5;
+        line[start..line[start..].find(']').unwrap() + start].to_owned()
+    }
+
+    fn run_page_tools(page: &mut Headless, url: &str) -> ToolRun {
+        page.tab = page
+            .engine
+            .open(Url::parse(url).unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#, "{url}");
+        assert!(
+            page.spin(|page| page.shown.is_some()),
+            "{url} never painted"
+        );
+        let run = page.through_bridge(|browser| async move {
+            use rever_tools_api::utils::Content;
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser.clone(),
+                std::env::temp_dir(),
+            );
+            let call = |name: &'static str, args: serde_json::Value| {
+                let tool = registry.find(name).unwrap();
+                let ctx = &ctx;
+                async move {
+                    let call = tool.call(ctx, args);
+                    let call = rever_tools_api::caller::as_external(call);
+                    let result = rever_control_server::as_tool_call(call).await;
+                    let Content::Text { text } = &result.content[0];
+                    if result.is_error {
+                        format!("error: {text}")
+                    } else {
+                        text.clone()
+                    }
+                }
+            };
+            let snapshot = call("browser_snapshot", serde_json::json!({})).await;
+            let field = ref_of(&snapshot, "textbox");
+            let button = ref_of(&snapshot, "button");
+            let click = call("browser_click", serde_json::json!({ "ref": button })).await;
+            let typed = call(
+                "browser_type",
+                serde_json::json!({ "ref": field, "text": "hi" }),
+            )
+            .await;
+            let key = call(
+                "browser_press_key",
+                serde_json::json!({ "key": "Enter", "ref": field }),
+            )
+            .await;
+            let scroll = call("browser_scroll", serde_json::json!({ "deltaY": 200 })).await;
+            let evaluate = |script: &'static str| {
+                let browser = browser.clone();
+                async move { browser.evaluate(script).await }
+            };
+            const TOP_LEVEL_CONST: &str = "const field = document.getElementById('q'); field.id";
+            ToolRun {
+                snapshot_has_refs: !snapshot.starts_with("error"),
+                click: click.lines().next().unwrap_or_default().to_owned(),
+                typed: typed.lines().next().unwrap_or_default().to_owned(),
+                key: key.lines().next().unwrap_or_default().to_owned(),
+                scroll: if scroll.starts_with("scrolled, scrollY=0") || scroll.starts_with("error")
+                {
+                    scroll
+                } else {
+                    "scrolled".to_owned()
+                },
+                log: evaluate("log").await.unwrap_or_default(),
+                value: evaluate("document.getElementById('q').value")
+                    .await
+                    .unwrap_or_default(),
+                title: evaluate("document.title").await,
+                promise: evaluate("(async () => document.title + '!')()").await,
+                later: evaluate("new Promise((done) => setTimeout(() => done('later'), 300))")
+                    .await,
+                top_level_const_twice: vec![
+                    evaluate(TOP_LEVEL_CONST).await,
+                    evaluate(TOP_LEVEL_CONST).await,
+                ],
+                thrown: evaluate("nope()").await,
+                rejected: evaluate("Promise.reject(new Error('no'))").await,
+                eval_inside_a_call: evaluate(
+                    "let out = 'ran'; try { eval('1') } catch (e) { out = e.message } out",
+                )
+                .await
+                .unwrap_or_default(),
+                cursor: evaluate("window.__reverAi.showCursorAt(5, 5); 'shown'").await,
+            }
+        });
+        page.engine.close(page.tab);
+        run
+    }
+
+    /// An outside agent's page tools work on a page whose CSP allows no `eval`, as on
+    /// one without a CSP, and the page itself still may not use `eval` or `Function`.
+    fn page_tools_run_under_a_strict_csp(page: &mut Headless) {
+        let expected = |eval_inside_a_call: &str| ToolRun {
+            snapshot_has_refs: true,
+            click: "clicked r2".to_owned(),
+            typed: "typed into r1".to_owned(),
+            key: "pressed Enter".to_owned(),
+            scroll: "scrolled".to_owned(),
+            log: serde_json::json!(["click", "h", "i", "Enter"]),
+            value: serde_json::json!("hi"),
+            title: Ok(serde_json::json!("csp")),
+            promise: Ok(serde_json::json!("csp!")),
+            later: Ok(serde_json::json!("later")),
+            top_level_const_twice: vec![Ok(serde_json::json!("q")), Ok(serde_json::json!("q"))],
+            thrown: Err("nope is not defined".to_owned()),
+            rejected: Err("no".to_owned()),
+            eval_inside_a_call: serde_json::json!(eval_inside_a_call),
+            cursor: Ok(serde_json::json!("shown")),
+        };
+        let page_own = |page: &mut Headless| {
+            [
+                page.evaluate("window.inline"),
+                page.evaluate("window.pageEval"),
+                page.evaluate("window.pageFunction"),
+            ]
+        };
+        for csp in [
+            "script-src 'self'",
+            "script-src 'self'; require-trusted-types-for 'script'",
+        ] {
+            let site = csp_site(csp);
+            assert_eq!(
+                run_page_tools(page, &site),
+                expected("call to eval() blocked by CSP"),
+                "{csp}"
+            );
+            page.tab = page
+                .engine
+                .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+                .unwrap();
+            assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+            assert_eq!(
+                page_own(page),
+                [
+                    "Ok(Undefined)".to_owned(),
+                    r#"Ok(String("blocked"))"#.to_owned(),
+                    r#"Ok(String("blocked"))"#.to_owned(),
+                ],
+                "the page's own inline script, eval and Function under {csp}"
+            );
+            page.engine.close(page.tab);
+        }
+        let site = csp_site("");
+        assert_eq!(run_page_tools(page, &site), expected("ran"), "no CSP");
+    }
+
+    /// A script that never ends answers at the timeout instead of holding its caller.
+    fn an_evaluation_that_never_ends_answers_at_the_timeout(page: &mut Headless) {
+        page.open("<!doctype html><p>wait</p>");
+        // A script sent before the page replaced its first document would go with it.
+        let loaded =
+            (0..200).any(|_| page.evaluate("document.body.textContent") == r#"Ok(String("wait"))"#);
+        assert!(loaded, "the page did not load");
+        let (sender, answered) = std::sync::mpsc::channel();
+        page.engine.evaluate_in_within(
+            page.tab,
+            None,
+            // The timer holds the promise: one nothing holds is collected and dropped.
+            "new Promise((done) => setTimeout(done, 60000))".to_owned(),
+            std::time::Duration::from_millis(300),
+            move |result| drop(sender.send(result)),
+        );
+        let answer = RefCell::new(None);
+        page.spin(|_| {
+            if let Ok(result) = answered.try_recv() {
+                *answer.borrow_mut() = Some(result);
+            }
+            answer.borrow().is_some()
+        });
+        assert_eq!(
+            answer.into_inner(),
+            Some(Err(
+                "evaluate: the script did not finish within 300ms".to_owned()
+            ))
+        );
+    }
+
     /// One test for every check that needs a running Servo: it starts once in a process.
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
@@ -1338,6 +1709,8 @@ mod tests {
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
+        page_tools_run_under_a_strict_csp(&mut page);
+        an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
