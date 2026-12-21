@@ -1375,11 +1375,6 @@ mod tests {
             use crate::bridge::Command;
             match command {
                 Command::ByAgent(command, ..) => self.answer(*command),
-                Command::Evaluate(_, script, answer) => {
-                    self.engine.evaluate(self.tab, script, move |result| {
-                        let _ = answer.send(result.map(|value| crate::bridge::js_to_json(&value)));
-                    })
-                }
                 Command::EvaluateIn(_, frame, script, answer) => {
                     self.engine
                         .evaluate_in(self.tab, frame, script, move |result| {

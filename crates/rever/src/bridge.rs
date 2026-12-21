@@ -47,10 +47,6 @@ pub enum Command {
     Back(Answer<()>),
     Forward(Answer<()>),
     Reload(Answer<()>),
-    // shortcut: no tool sends it since `evaluate` goes by `EvaluateIn`; remove it and
-    // its match arms once PR #304, which holds app/handoff.rs, has landed.
-    #[allow(dead_code)]
-    Evaluate(Option<Target>, String, Answer<Value>),
     Screenshot(Option<Target>, Answer<Vec<u8>>),
     Input(Input, Answer<()>),
     Viewport(Answer<(u32, u32)>),
@@ -134,7 +130,6 @@ impl Command {
         match self {
             Command::Page(target, _)
             | Command::Navigate(target, ..)
-            | Command::Evaluate(target, ..)
             | Command::Screenshot(target, _)
             | Command::EvaluateIn(target, ..)
             | Command::FrameOf(target, ..) => Reach::Index(target.map(index_of)),
@@ -153,9 +148,7 @@ impl Command {
         // caller as "the browser window is closed" instead of the refusal.
         match self {
             Command::Page(_, answer) => drop(answer.send(Err(error))),
-            Command::Evaluate(_, _, answer) | Command::EvaluateTab(_, _, answer) => {
-                drop(answer.send(Err(error)))
-            }
+            Command::EvaluateTab(_, _, answer) => drop(answer.send(Err(error))),
             Command::InterfaceAsk(_, _, answer) => drop(answer.send(Err(error))),
             Command::Screenshot(_, answer) => drop(answer.send(Err(error))),
             Command::EvaluateIn(_, _, _, answer) => drop(answer.send(Err(error))),
