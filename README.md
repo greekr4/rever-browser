@@ -1,16 +1,31 @@
 <div align="center">
 
-### An agent browser built in Rust, with the Servo engine tuned for reverse engineering web APIs
+<img src="./docs/media/logo.png" alt="Rever Browser logo" width="720" />
 
-[한국어](./README.ko.md)
+# Rever Browser
 
-<!-- demo video -->
+**An agent browser built in Rust, with the Servo engine tuned for reverse engineering web APIs.**
+
+Sign in to your sites once and leave Rever open.<br />
+Your coding agent browses them through `revb` and reads the API calls behind each page.
+
+<sub>[한국어](./README.ko.md)</sub>
+
+<br />
+
+<img src="./docs/media/readme/hero.png" alt="TODO: hero image description" width="1000" />
+
+<sub>TODO: one line caption for the hero image.</sub>
 
 </div>
 
-Sign in to your sites once and leave Rever open. Coding agents such as Claude Code and Codex browse those sites through `revb` and read the API calls each page makes.
+## What it does
 
-## Install
+Rever is a desktop browser that records every request its tabs make. Coding agents such as Claude Code and Codex drive it through `revb`, a CLI that ships inside the app. The agent works in your signed-in session, and its answers come from the requests it saw.
+
+You can do the same work by hand. The API Map shows every endpoint a site calls, and the Repeater resends a request until it works on its own. API Scan maps a site's API into a report. The Red Team scan checks pages for vulnerabilities, and its requests that change data only go to loopback and lab hosts or to hosts you have proven you own.
+
+## Getting started
 
 1. Download the dmg from the [latest release](https://github.com/greekr4/rever-browser/releases/latest), open it and drag the app to Applications.
 2. The app is signed with a Developer ID but not notarized yet, so macOS blocks the first launch. Open the app once and click **Done**. Then go to **System Settings > Privacy & Security**, click **Open Anyway** next to the message about Rever Browser and confirm with your password.
@@ -23,23 +38,38 @@ Sign in to your sites once and leave Rever open. Coding agents such as Claude Co
    This links `~/.local/bin/revb` to the app's CLI and writes the `rever` skill to `~/.claude/skills`, and to `~/.codex/skills` when Codex is installed. A skill folder revb did not write is moved to `skills-backup/rever-<date>` first. `revb uninstall` removes only what `revb install` wrote.
 4. Sign in to your sites inside Rever. Then ask your agent to use Rever.
 
-If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a new release is out.
+If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a new release is out. The scans run Claude Code workers, so they need `claude` on your PATH.
 
-## In Rever
+## Cases
 
-With you at the controls, Rever's own tools do the whole job.
+Each case starts with one question to the agent.
 
-- **Capture.** Every request and WebSocket message a tab makes is recorded.
-- **API Map.** Every endpoint a site calls shows up on one map.
-- **Code analysis.** Search and deobfuscate JavaScript bundles. Recover source maps and decompile WASM. Hook Web Crypto to catch keys and signatures as they are used.
-- **Repeater.** Resend a captured request with the tab's cookies and change it until it works on its own. Export it as a CLI command or Python code.
-- **API Scan.** Visits a site's pages and maps the API they call into a report.
-- **Red Team scan.** Signs up with a throwaway account when the site has a login wall, then checks pages in parallel and writes a findings report. Requests that change data only go to loopback and lab hosts, or to hosts you have proven you own.
-- **Profiles.** Each profile keeps its own cookies. You can bring a signed-in session over from Chrome and other Chromium browsers.
+### TODO: question 1
 
-The scans run Claude Code workers, so they need `claude` on your PATH. Install `webcrack` for JavaScript deobfuscation.
+<img src="./docs/media/readme/case-1.png" alt="TODO: case 1 image description" width="800" />
 
-## Agents through revb
+TODO: the agent's answer in one or two sentences.
+
+### TODO: question 2
+
+<img src="./docs/media/readme/case-2.png" alt="TODO: case 2 image description" width="800" />
+
+TODO: the agent's answer in one or two sentences.
+
+### TODO: question 3
+
+<img src="./docs/media/readme/case-3.png" alt="TODO: case 3 image description" width="800" />
+
+TODO: the agent's answer in one or two sentences.
+
+## How it works
+
+1. **You ask.** Ask your coding agent about a site, for example which API its search calls.
+2. **The agent drives Rever through revb.** It opens the site in its own tab with your session, then clicks, types and scrolls the way a person would.
+3. **Rever captures the traffic.** Every request the page makes is recorded, and its endpoints show up in the API Map.
+4. **The agent reads the evidence.** It reads the requests behind the feature and answers you, or writes a client from them.
+
+## What agents can do through revb
 
 An agent outside Rever can:
 
