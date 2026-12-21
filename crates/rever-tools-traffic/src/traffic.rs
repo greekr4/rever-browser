@@ -320,6 +320,7 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             };
             for (name, header) in headers.iter_mut() {
                 if let Value::String(text) = header
+                    && !rever_core::secret_scan::is_credential_header(name)
                     && rever_core::secret_scan::is_secret_param(name)
                 {
                     *text = rever_core::secret_scan::mask(text);
@@ -544,7 +545,7 @@ mod tests {
         .await
         .unwrap();
         assert!(outside.contains("application/json"), "{outside}");
-        assert!(outside.contains("\"user\":\"kim\""), "{outside}");
+        assert!(outside.contains(r#"\"user\":\"kim\""#), "{outside}");
         let inside = call(&GetRequest, &ctx, json!({ "requestId": "1" }))
             .await
             .unwrap();
