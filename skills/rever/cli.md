@@ -28,12 +28,26 @@ Captured requests show credential headers masked.
   says so. Ask the user; if they agree, call `browser_handle_dialog` with
   `--accept=true` and repeat the action.
 
-You may also read the cookies and web storage of the pages you work on
-(`cookie_list`, `local_storage_get`, `session_storage_get`) and send one request
-at a time: `replay_request` replays a captured request, `repeater_send` sends a
-captured or new request from the selected tab. Values come back unmasked, so
-follow Secrets below. Replays count as side effects: ask the user before one
-that changes data (anything but GET or HEAD).
+You may also read cookies and web storage and send requests. Values come back
+unmasked, so follow Secrets below.
+
+- `cookie_list --urls <url>` reads the cookies of any URL in the profile,
+  httpOnly ones included. Without `--urls` it reads the selected tab's site.
+  `local_storage_get` and `session_storage_get` read the selected tab.
+- `replay_request` sends a captured request again from Rever, with the page's
+  cookies. `repeater_send` sends a captured or a new request from the selected
+  tab. Both let you change the method, address, headers and body.
+- A captured request you move to another origin (a different scheme, host or
+  port) carries none of its captured headers or body. Only the method, headers
+  and body you give go out, and the method is GET when you give none.
+- `replay_request` returns a redirect to another origin instead of following
+  it. `repeater_send` follows no redirect at all while it carries a capture.
+- While the user holds a tab (handed off, taken over or stopped), the cookies
+  of that tab's site and requests to that site are refused with status 3, also
+  when that tab is not the selected one.
+- Nothing limits how many requests you send. Send one request at a time and
+  never loop over many. Ask the user before one that changes data (anything but
+  GET or HEAD).
 
 Other tools (evaluate script, writing or clearing cookies and storage,
 `auth_dump`, bulk or crafted sends such as `raw_http` and `intruder_run`,
@@ -227,7 +241,8 @@ any tab is refused.
 While the user has the tab, every drive tool on it is refused with "the user
 has control of this tab". Page reads are refused too. That covers snapshots and
 screenshots and `dom_extract`. It also covers `browser_wait_for`, console and
-websocket reads, cookie and storage reads and `repeater_send`. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
+websocket reads, cookie and storage reads and `repeater_send`. Cookies of the
+tab's site and requests to that site are refused from every tab. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
 or typing in it; wait for it the same way.
 
 After the hand-off you see the page again but not what was sent while the user

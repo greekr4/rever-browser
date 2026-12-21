@@ -34,9 +34,11 @@ const USAGE: &str = "revb: drive Rever Browser
   revb uninstall [--dry-run]     remove only what revb install wrote
   revb upgrade                   download the newest signed dmg and open it
 
-Agents outside Rever may read and drive pages, read cookies and storage, and
-replay or send one request at a time. Script, probes and bulk sends are refused.
-A refused call exits with status 3.
+Agents outside Rever may read and drive pages, read the cookies of any site and
+the storage of the selected tab, and replay or send requests. A capture moved to
+another origin carries none of its headers or body. Nothing limits the rate, so
+send one request at a time. A site whose tab the user holds is refused, and so
+are script, probes and bulk sends. A refused call exits with status 3.
 
 If the app is not running, revb starts it in the background and waits for its
 first tab (30 s). Only one of several parallel calls starts it.

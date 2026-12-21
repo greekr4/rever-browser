@@ -859,3 +859,69 @@ fn an_outside_drive_call_on_a_tab_the_user_holds_is_refused_until_continue() {
     let reply = inside.call("browser_click", json!({ "ref": "e1" }));
     assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
 }
+
+/// The user's selected tab on shop.test and an agent tab on login.bank.test the
+/// agent handed to the user for a sign in, in the background.
+struct HeldInBackground;
+
+impl Browser for HeldInBackground {
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+        Box::pin(async {
+            Ok(vec![
+                TabInfo {
+                    number: 1,
+                    active: true,
+                    url: "https://shop.test/".to_owned(),
+                    ..TabInfo::default()
+                },
+                TabInfo {
+                    number: 3,
+                    url: "https://login.bank.test/signin".to_owned(),
+                    opened_by: TabOwner::Agent,
+                    control: Some(ControlState::HandedOff {
+                        reason: "Sign in".to_owned(),
+                    }),
+                    ..TabInfo::default()
+                },
+            ])
+        })
+    }
+}
+
+/// While the user holds a tab, its site's cookies and requests to it are refused to
+/// an outside caller with the refusal code (revb exit 3), though that tab is not
+/// the selected one. Other sites and the app's own agents are not affected.
+#[test]
+fn an_outside_caller_cannot_reach_the_site_of_a_tab_the_user_holds() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let fixture = Fixture::with_browser("hs", outside, Arc::new(HeldInBackground));
+    for (tool, args) in [
+        (
+            "cookie_list",
+            json!({ "urls": ["https://api.bank.test/me"] }),
+        ),
+        (
+            "replay_request",
+            json!({ "requestId": "1.1", "overrides": { "url": "https://bank.test/x" } }),
+        ),
+        (
+            "repeater_send",
+            json!({ "modifications": { "url": "https://www.bank.test/" } }),
+        ),
+    ] {
+        let reply = fixture.call(tool, args);
+        assert_eq!(reply["ok"], false, "{tool}: {reply}");
+        assert_eq!(reply["code"], "approval_required", "{tool}: {reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bank.test (t3)"), "{tool}: {error}");
+    }
+    assert_eq!(fixture.runs(), 0);
+    let reply = fixture.call("cookie_list", json!({ "urls": ["https://shop.test/"] }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    let inside = Fixture::with_browser("hsi", ServerOptions::default(), Arc::new(HeldInBackground));
+    let reply = inside.call("cookie_list", json!({ "urls": ["https://bank.test/"] }));
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+}
