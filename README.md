@@ -21,9 +21,14 @@ Your coding agent browses them through `revb` and reads the API calls behind eac
 
 ## What it does
 
-Rever is a desktop browser that records every request its tabs make. Coding agents such as Claude Code and Codex drive it through `revb`, a CLI that ships inside the app. The agent works in your signed-in session, and its answers come from the requests it saw.
+Rever is a desktop browser that records every request its tabs make. Two scans are at its heart.
 
-You can do the same work by hand. The API Map shows every endpoint a site calls, and the Repeater resends a request until it works on its own. API Scan maps a site's API into a report. The Red Team scan checks pages for vulnerabilities, and its requests that change data only go to loopback and lab hosts or to hosts you have proven you own.
+- **API Scan** drives the site for you and maps every API it reaches, including calls that only fire when you click or type. On a site you do not own, requests that would change data are recorded but never sent.
+- **Red Team** checks the site for security holes and writes a findings report. Aggressive probes only run against loopback, lab hosts and hosts you have verified you own.
+
+You can also work by hand. The API Map shows every endpoint a site calls, and in the Repeater you edit a request, send it and read the response.
+
+Rever has its own agent chat, so you can work with an agent without leaving the browser. It runs Claude Code, and Codex or any other agent that speaks ACP (Agent Client Protocol). Coding agents outside Rever drive it through `revb`, a CLI that ships inside the app.
 
 ## Getting started
 
@@ -64,7 +69,7 @@ Almost everything goes through one endpoint, `POST https://gql.twitch.tv/gql`, a
 
 ## How it works
 
-1. **You ask.** Ask your coding agent about a site, for example which API its search calls.
+1. **You ask.** Ask your coding agent about a site in your terminal or in Rever's chat, for example which API its search calls.
 2. **The agent drives Rever through revb.** It opens the site in its own tab with your session, then clicks, types and scrolls the way a person would.
 3. **Rever captures the traffic.** Every request the page makes is recorded, and its endpoints show up in the API Map.
 4. **The agent reads the evidence.** It reads the requests behind the feature and answers you, or writes a client from them.
