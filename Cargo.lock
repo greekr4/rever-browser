@@ -7043,6 +7043,7 @@ dependencies = [
  "rever-scope",
  "rever-snapshot",
  "rever-tools-api",
+ "rever-ui-kit",
  "rever-ui-menus",
  "serde",
  "serde_json",

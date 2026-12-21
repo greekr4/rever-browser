@@ -154,8 +154,8 @@ pub fn build_request_spec(
 
     let body = match mods.map(|m| &m.body) {
         Some(Some(body)) => body.clone(),
-        Some(None) => None,
-        None => stored.request_post_data,
+        // Modifications without `body` leave the captured body alone.
+        Some(None) | None => stored.request_post_data,
     };
 
     Ok(RequestSpec {
@@ -343,6 +343,27 @@ mod tests {
     fn missing_both_request_id_and_url_is_error() {
         let store = TrafficStore::default();
         assert!(build_request_spec(&store, None, None).is_err());
+    }
+
+    #[test]
+    fn mods_without_body_keep_the_captured_body_and_null_clears_it() {
+        let mut store = TrafficStore::default();
+        store.upsert(
+            RequestPatch {
+                request_id: "r1".to_owned(),
+                url: Some("https://x.test/a".to_owned()),
+                method: Some("POST".to_owned()),
+                request_post_data: Some("a=1".to_owned()),
+                ..RequestPatch::default()
+            },
+            1,
+        );
+        let kept = parse_mods(&serde_json::json!({ "method": "PUT" }));
+        let spec = build_request_spec(&store, Some("r1"), kept.as_ref()).unwrap();
+        assert_eq!(spec.body.as_deref(), Some("a=1"));
+        let cleared = parse_mods(&serde_json::json!({ "body": null }));
+        let spec = build_request_spec(&store, Some("r1"), cleared.as_ref()).unwrap();
+        assert_eq!(spec.body, None);
     }
 
     #[test]

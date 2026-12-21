@@ -245,6 +245,21 @@ pub fn scope_block_for_url(url: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Whether `a` and `b` share scheme, host and port. A URL that does not parse
+/// shares an origin with nothing.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// The site of `url` the way cookies see it: its registrable domain, with every
+/// loopback spelling as one site and no port. None when it has no host.
+pub fn site_of(url: &str) -> Option<String> {
+    hostname_of(url).map(|host| registrable_domain(&host))
+}
+
 /// A one-line nudge on active-attack tool results while no scope is enforced.
 pub fn scope_off_warning(tool_name: &str) -> Option<String> {
     if !lock(&ALLOWED).is_empty() || !ALWAYS_RISKY_TOOLS.contains(&tool_name) {
@@ -257,6 +272,34 @@ pub fn scope_off_warning(tool_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_origin_needs_scheme_host_and_port() {
+        assert!(same_origin(
+            "http://127.0.0.1:9/a",
+            "http://127.0.0.1:9/b?x=1"
+        ));
+        assert!(same_origin("https://a.test/x", "https://a.test:443/y"));
+        assert!(!same_origin("http://a.test/x", "https://a.test/x"));
+        assert!(!same_origin("http://127.0.0.1:9/", "http://127.0.0.1:10/"));
+        assert!(!same_origin("https://a.test/", "https://b.a.test/"));
+        assert!(!same_origin("not a url", "not a url"));
+    }
+
+    #[test]
+    fn site_of_folds_subdomains_and_loopback_ports() {
+        assert_eq!(site_of("https://www.a.test/x").as_deref(), Some("a.test"));
+        assert_eq!(
+            site_of("https://login.a.test:8443/").as_deref(),
+            Some("a.test")
+        );
+        assert_eq!(site_of("http://127.0.0.1:9/").as_deref(), Some("localhost"));
+        assert_eq!(
+            site_of("http://localhost:8080/").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(site_of(""), None);
+    }
+
     use super::*;
     use crate::isolated;
 

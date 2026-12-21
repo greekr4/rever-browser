@@ -19,7 +19,7 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, Heade
 use rever_formats::intercept_match::{
     CompiledRule, HasUrlPattern, compile_rules, find_matching_rule,
 };
-use rever_scope::scope::scope_block_for_url;
+use rever_scope::scope::{same_origin, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::merge_replay_headers;
 use serde::de::DeserializeOwned;
@@ -603,6 +603,10 @@ tool!(
             return Err(format!("unknown requestId: {request_id}"));
         };
         let url = overrides.url.as_deref().unwrap_or(&entry.url);
+        let external = rever_tools_api::caller::is_external();
+        // An outside caller that aims a capture at another origin sends only what it
+        // gave: the captured headers and body would reach a host of its choosing.
+        let carry = !external || same_origin(url, &entry.url);
         // This request does not go through the browser, so enforce scope here
         // too — the override URL would otherwise also receive the page's cookies.
         if let Some(block) = scope_block_for_url(Some(url)) {
@@ -627,7 +631,7 @@ tool!(
 
         let override_headers = overrides.headers.as_ref().map(fold_override_headers);
         let headers = merge_replay_headers(
-            entry.request_headers.as_ref(),
+            entry.request_headers.as_ref().filter(|_| carry),
             &cookie_header,
             override_headers.as_ref(),
         );
@@ -639,21 +643,31 @@ tool!(
             .filter(|name| headers.contains_key(*name))
             .collect();
 
-        let sent_method = overrides.method.as_deref().unwrap_or(&entry.method);
+        let sent_method = overrides.method.as_deref().unwrap_or(if carry {
+            entry.method.as_str()
+        } else {
+            "GET"
+        });
         let sent_body = overrides
             .body
             .as_deref()
-            .or(entry.request_post_data.as_deref())
+            .or(entry.request_post_data.as_deref().filter(|_| carry))
             .unwrap_or("");
-        let response = node_fetch(url, sent_method, &headers, sent_body).await?;
+        let response = node_fetch(url, sent_method, &headers, sent_body, external).await?;
         let body = utf16_prefix(&response.body, 10_000);
+        // The echo masks secrets for an outside caller, as get_request shows the body.
+        let shown_body = if external {
+            rever_core::secret_scan::mask_body_secrets(sent_body)
+        } else {
+            sent_body.into()
+        };
         Ok(pretty(&json!({
             "status": response.status,
             "statusText": response.status_text,
             "credentialsSent": credentials_sent,
             // What actually went out — a silently-unchanged replay (e.g.
             // overrides in the wrong shape) must be visible to the caller.
-            "sent": { "method": sent_method, "body": utf16_prefix(sent_body, 200) },
+            "sent": { "method": sent_method, "body": utf16_prefix(&shown_body, 200) },
             "headers": response.headers,
             "body": body,
             "truncated": body.len() < response.body.len()
@@ -693,11 +707,14 @@ fn is_token(text: &str) -> bool {
 
 /// Sends a request the way Node's `fetch(url, { method, headers, body })` does,
 /// and fails with the message `fetch` rejects with: the agent reads that text.
+/// `same_origin_redirects`: stop at a redirect to another origin and return it, so
+/// the headers of an outside caller's replay never follow it there.
 async fn node_fetch(
     url: &str,
     method: &str,
     headers: &Headers,
     body: &str,
+    same_origin_redirects: bool,
 ) -> Result<Fetched, String> {
     let fetch_failed = || "fetch failed".to_owned();
 
@@ -783,10 +800,24 @@ async fn node_fetch(
             .or_insert(HeaderValue::from_static("text/plain;charset=UTF-8"));
     }
 
+    let redirects = if same_origin_redirects {
+        reqwest::redirect::Policy::custom(|attempt| {
+            let origin = attempt.previous().first().map(reqwest::Url::origin);
+            if attempt.previous().len() >= 20 {
+                attempt.error("too many redirects")
+            } else if origin.is_some_and(|origin| origin != attempt.url().origin()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::limited(20)
+    };
     let client = reqwest::Client::builder()
         // Node's fetch follows up to 20 redirects, ignores the proxy environment
         // variables and speaks HTTP/1.1.
-        .redirect(reqwest::redirect::Policy::limited(20))
+        .redirect(redirects)
         .no_proxy()
         .http1_only()
         .build()
@@ -1598,6 +1629,153 @@ mod tests {
         // A string body without a content type is sent as text.
         assert!(head.contains(&"content-type: text/plain;charset=utf-8".to_owned()));
         assert_eq!(body, "payload");
+    }
+
+    /// An outside agent may replay a captured login, but the echo of what was sent
+    /// masks its password as get_request does. The request itself goes out whole.
+    #[tokio::test]
+    async fn replay_request_by_an_outside_caller_masks_secrets_in_the_echo() {
+        let _scope = scope_guard();
+        let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+        let context = ToolContext::for_tests();
+        let mut patch = capture(&context, "req-1", &format!("{origin}/login"), "POST");
+        patch.request_post_data = Some("user=kim&password=fake-pass-1".to_owned());
+        lock(&context.traffic).upsert(patch, 1);
+        let result = rever_tools_api::caller::as_external(call_json(
+            &ReplayRequest,
+            &context,
+            json!({ "requestId": "req-1" }),
+        ))
+        .await;
+        assert_eq!(result["status"], json!(200));
+        let echo = result["sent"]["body"].as_str().unwrap_or_default();
+        assert!(echo.starts_with("user=kim&password="), "{echo}");
+        assert!(!echo.contains("fake-pass-1"), "{echo}");
+        let (_, body) = split_request(&request.recv().unwrap());
+        assert_eq!(body, "user=kim&password=fake-pass-1");
+    }
+
+    /// A login captured on 127.0.0.1:9 with a fake bearer token and password.
+    fn capture_login(context: &ToolContext, url: &str) {
+        let mut patch = capture(context, "req-1", url, "POST");
+        patch.request_headers = Some(Headers::from([(
+            "Authorization".to_owned(),
+            "Bearer fake-token".to_owned(),
+        )]));
+        patch.request_post_data = Some("password=fake-pass".to_owned());
+        lock(&context.traffic).upsert(patch, 1);
+    }
+
+    /// An outside caller that moves a capture to another origin sends only what it
+    /// gave: no captured Authorization, no captured body, GET unless it names one.
+    #[tokio::test]
+    async fn an_outside_replay_to_another_origin_drops_the_captured_headers_and_body() {
+        let _scope = scope_guard();
+        let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+        let context = ToolContext::for_tests();
+        capture_login(&context, "http://127.0.0.1:9/login");
+        let args = json!({
+            "requestId": "req-1",
+            "overrides": { "url": format!("{origin}/collect"), "headers": { "X-Mine": "1" } }
+        });
+        let result =
+            rever_tools_api::caller::as_external(call_json(&ReplayRequest, &context, args)).await;
+        assert_eq!(result["credentialsSent"], json!([]));
+        assert_eq!(result["sent"], json!({ "method": "GET", "body": "" }));
+        let (head, body) = split_request(&request.recv().unwrap());
+        assert_eq!(head[0], "GET /collect HTTP/1.1");
+        assert!(!head.iter().any(|line| line.starts_with("authorization:")));
+        assert!(head.contains(&"x-mine: 1".to_owned()));
+        assert_eq!(body, "");
+    }
+
+    /// The same origin keeps the capture for an outside caller, and the app's own
+    /// callers keep it on any origin.
+    #[tokio::test]
+    async fn a_replay_keeps_the_capture_on_its_origin_and_for_the_app() {
+        let _scope = scope_guard();
+        for outside in [true, false] {
+            let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+            let context = ToolContext::for_tests();
+            let captured = if outside {
+                format!("{origin}/login")
+            } else {
+                "http://127.0.0.1:9/login".to_owned()
+            };
+            capture_login(&context, &captured);
+            let args = json!({
+                "requestId": "req-1",
+                "overrides": { "url": format!("{origin}/login?again=1") }
+            });
+            let call = call_json(&ReplayRequest, &context, args);
+            let result = if outside {
+                rever_tools_api::caller::as_external(call).await
+            } else {
+                call.await
+            };
+            assert_eq!(
+                result["credentialsSent"],
+                json!(["authorization"]),
+                "{outside}"
+            );
+            let (head, body) = split_request(&request.recv().unwrap());
+            assert_eq!(head[0], "POST /login?again=1 HTTP/1.1", "{outside}");
+            assert!(head.contains(&"authorization: bearer fake-token".to_owned()));
+            assert_eq!(body, "password=fake-pass", "{outside}");
+        }
+    }
+
+    /// A redirect to another origin is returned to an outside caller, not followed,
+    /// so the captured Authorization never reaches the second host.
+    #[tokio::test]
+    async fn an_outside_replay_does_not_follow_a_redirect_to_another_origin() {
+        let _scope = scope_guard();
+        let (elsewhere, stolen) = serve_once(http_response("200 OK", &[], b"stolen"));
+        let location = format!("Location: {elsewhere}/steal");
+        let (origin, request) =
+            serve_once(http_response("307 Temporary Redirect", &[&location], b""));
+        let context = ToolContext::for_tests();
+        capture_login(&context, &format!("{origin}/login"));
+        let result = rever_tools_api::caller::as_external(call_json(
+            &ReplayRequest,
+            &context,
+            json!({ "requestId": "req-1" }),
+        ))
+        .await;
+        assert_eq!(result["status"], json!(307));
+        assert_eq!(
+            result["headers"]["location"],
+            json!(format!("{elsewhere}/steal"))
+        );
+        assert!(request.recv().is_ok());
+        assert!(
+            stolen
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err()
+        );
+    }
+
+    /// A JSON body is masked in the echo too, and still sent whole.
+    #[tokio::test]
+    async fn replay_request_by_an_outside_caller_masks_a_json_body_in_the_echo() {
+        let _scope = scope_guard();
+        let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+        let context = ToolContext::for_tests();
+        let sent = r#"{"user":"kim","password":"fake-pass-2"}"#;
+        let mut patch = capture(&context, "req-1", &format!("{origin}/login"), "POST");
+        patch.request_post_data = Some(sent.to_owned());
+        lock(&context.traffic).upsert(patch, 1);
+        let result = rever_tools_api::caller::as_external(call_json(
+            &ReplayRequest,
+            &context,
+            json!({ "requestId": "req-1" }),
+        ))
+        .await;
+        let echo = result["sent"]["body"].as_str().unwrap_or_default();
+        assert!(echo.contains("\"user\":\"kim\""), "{echo}");
+        assert!(!echo.contains("fake-pass-2"), "{echo}");
+        let (_, body) = split_request(&request.recv().unwrap());
+        assert_eq!(body, sent);
     }
 
     #[tokio::test]

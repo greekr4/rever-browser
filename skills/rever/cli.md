@@ -28,13 +28,39 @@ Captured requests show credential headers masked.
   says so. Ask the user; if they agree, call `browser_handle_dialog` with
   `--accept=true` and repeat the action.
 
-Other tools (evaluate script, cookies and storage, replay or send requests,
+You may also read cookies and web storage and send requests. Values come back
+unmasked, so follow Secrets below.
+
+- `cookie_list --urls <url>` reads the cookies of any URL in the profile,
+  httpOnly ones included. Without `--urls` it reads the selected tab's site.
+  `local_storage_get` and `session_storage_get` read the selected tab.
+- `replay_request` sends a captured request again from Rever, with the page's
+  cookies. `repeater_send` sends a captured or a new request from the selected
+  tab. Both let you change the method, address, headers and body.
+- A captured request you move to another origin (a different scheme, host or
+  port) carries none of its captured headers or body. Only the method, headers
+  and body you give go out, and the method is GET when you give none.
+- `replay_request` returns a redirect to another origin instead of following
+  it. `repeater_send` follows no redirect at all while it carries a capture.
+- Give every address in `--urls`, `overrides.url` and `modifications.url` in
+  full, starting with `http://` or `https://`. `//host/path` and `/path` are
+  refused.
+- While the user holds a tab (handed off, taken over or stopped), the cookies
+  and storage of that tab's site and requests to that site are refused with
+  status 3, also when that tab is not the selected one. That covers
+  `cookie_list` and the storage reads without an address while the selected
+  tab is on that site.
+- Nothing limits how many requests you send. Send one request at a time and
+  never loop over many. Ask the user before one that changes data (anything but
+  GET or HEAD).
+
+Other tools (evaluate script, writing or clearing cookies and storage,
+`auth_dump`, bulk or crafted sends such as `raw_http` and `intruder_run`,
 probes, intercepts, overrides, breakpoints, macros) are refused with
 `<tool> is not open to outside agents. ... (error code: approval_required)`
 and revb exits with status 3. Do not retry or look for another tool that does
 the same thing; ask the user to do that step in Rever or ask the agent inside
 Rever. `revb md <url>` works; `revb eval` is refused.
-The one cookie tool you may run is `import_browser_cookies` (see Signed out).
 
 ## Signed out
 
@@ -219,8 +245,12 @@ any tab is refused.
 
 While the user has the tab, every drive tool on it is refused with "the user
 has control of this tab". Page reads are refused too. That covers snapshots and
-screenshots and `dom_extract`. It also covers `browser_wait_for` and console and
-websocket reads. You cannot switch the user away from that tab either. The user can also take a tab from you by clicking
+screenshots and `dom_extract`. It also covers `browser_wait_for`, console and
+websocket reads, cookie and storage reads and `repeater_send`. Cookies of the
+tab's site and requests to that site are refused from every tab. You cannot
+switch the user away from that tab either. Selecting another tab then reads "tN
+cannot be selected now: the user has control of the shown tab (tM)". The user
+can also take a tab from you by clicking
 or typing in it; wait for it the same way.
 
 After the hand-off you see the page again but not what was sent while the user
@@ -291,9 +321,10 @@ the user's other tabs. `--tab t3` matches one tab only. A timeout is not an erro
 
 ## Secrets
 
-`get_request`, `auth_dump`, `cookie_list` and storage reads can return real
-cookies, tokens and API keys from the user's sessions (outside Rever the headers
-come masked and the other three are refused). Do not print them in your answer,
+`get_request`, `auth_dump`, `cookie_list`, storage reads and replay results can
+return real cookies, tokens and API keys from the user's sessions (outside
+Rever the headers of `get_request` and the body `replay_request` echoes come
+masked, and `auth_dump` is refused). Do not print them in your answer,
 write them to files or put them in commands. Prefer `export_client` and
 `scan_secrets`, which mask them (keep `export_client` at its default), and
 describe auth by header name. Never read or copy `control-endpoint.json`.

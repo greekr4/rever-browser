@@ -2121,9 +2121,9 @@ impl Browser {
                 settle(1800).await;
                 // The hand-off pill and the favicon ring: no agent (as before this
                 // feature), the agent driving, waiting for the user, taken over, and
-                // an approval.
+                // the two approvals.
                 for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-                    for scene in ["none", "driving", "waiting", "took-over", "approval"] {
+                    for scene in ["none", "driving", "waiting", "took-over", "approval", "clear"] {
                         let _ = this.update(cx, |this, cx| {
                             this.theme_mode = mode;
                             this.rebuild_views(cx);
@@ -5108,15 +5108,6 @@ impl Browser {
                     self.engine.reload(tab);
                     let _ = answer.send(Ok(()));
                 }
-                Command::Evaluate(target, script, answer) => {
-                    let Some(tab) = self.resolve_tab(target) else {
-                        let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
-                        continue;
-                    };
-                    self.engine.evaluate(tab, script, move |result| {
-                        let _ = answer.send(result.map(|value| bridge::js_to_json(&value)));
-                    })
-                }
                 Command::EvaluateTab(id, script, answer) => {
                     let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
                     match redteam::tab_position(&ids, id) {
@@ -5375,8 +5366,8 @@ impl Browser {
                     let _ = answer.send(self.hand_off(number, &reason, cx));
                 }
                 Command::WaitForUser(number, answer) => self.wait_for_user(number, answer),
-                Command::AskApproval(number, kind, detail, timeout, answer) => {
-                    self.ask_approval(number, kind, detail, timeout, answer, cx);
+                Command::AskApproval(number, detail, timeout, answer) => {
+                    self.ask_approval(number, detail, timeout, answer, cx);
                 }
                 Command::TakePopups(agent, answer) => {
                     let _ = answer.send(Ok(self.take_popups(agent.as_ref())));
@@ -5604,12 +5595,13 @@ mod tests {
         assert_eq!(agent_dialog_answer(None, false, false, "confirm"), None);
     }
 
-    /// clear_site_data's approval detail reads whole on the pill: the cookies of the
-    /// host on every port, how many its parent domain shares, then the storage of
-    /// the exact origin, each within the pill's line limit and none elided.
+    /// clear_site_data's approval detail reads whole on the pill in both languages:
+    /// the cookies of the host on every port, how many its parent domain shares,
+    /// then the storage of the exact origin, each within the pill's line limit.
     #[test]
     fn clear_site_data_detail_fits_the_pill_lines() {
         use rever_tools_api::tool::Cookie;
+        use rever_ui_menus::handoff_pill::detail_lines;
         let host = "accounts.example.co.kr";
         let cookie = |domain: &str| Cookie {
             domain: domain.to_owned(),
@@ -5631,11 +5623,19 @@ mod tests {
             all,
         );
         assert_eq!(
-            rever_ui_menus::handoff_pill::approval_lines(&detail),
+            detail_lines(Lang::En, &detail),
             [
                 "3 cookies of accounts.example.co.kr (all ports)",
                 "2 of them are shared with all of example.co.kr",
                 "https://accounts.example.co.kr:8443: local and session storage"
+            ]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &detail),
+            [
+                "쿠키: 3개 (accounts.example.co.kr 모든 포트)",
+                "공유 쿠키: 2개 (example.co.kr 전체)",
+                "저장소: https://accounts.example.co.kr:8443 (로컬과 세션)"
             ]
         );
         let storage_only = rever_tools_page::site_data::approval_detail(
@@ -5645,8 +5645,12 @@ mod tests {
             all,
         );
         assert_eq!(
-            rever_ui_menus::handoff_pill::approval_lines(&storage_only),
+            detail_lines(Lang::En, &storage_only),
             ["http://127.0.0.1:8099: local and session storage"]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &storage_only),
+            ["저장소: http://127.0.0.1:8099 (로컬과 세션)"]
         );
         // A long origin is cut in the middle: its scheme stays on screen.
         let long = rever_tools_page::site_data::approval_detail(
@@ -5655,7 +5659,7 @@ mod tests {
             None,
             all,
         );
-        let lines = rever_ui_menus::handoff_pill::approval_lines(&long);
+        let lines = detail_lines(Lang::En, &long);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("http://customer"), "{}", lines[0]);
         assert!(lines[0].ends_with("session storage"), "{}", lines[0]);
@@ -5663,12 +5667,13 @@ mod tests {
     }
 
     /// Fails when a tool is added without saying whether an external agent may
-    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, WRITE_TOOLS
-    /// or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.
+    /// run it. Add the name to READ_TOOLS, DRIVE_TOOLS, APPROVAL_TOOLS, SEND_TOOLS,
+    /// WRITE_TOOLS or USER_ALLOWS_TOOLS in rever-tool-profile/src/external_access.rs.
     #[test]
     fn every_registered_tool_has_an_external_access_class() {
         use rever_tool_profile::external_access::{
-            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, USER_ALLOWS_TOOLS, WRITE_TOOLS, is_classified,
+            APPROVAL_TOOLS, DRIVE_TOOLS, READ_TOOLS, SEND_TOOLS, USER_ALLOWS_TOOLS, WRITE_TOOLS,
+            is_classified,
         };
         let mut names: Vec<String> = tool_registry()
             .defs()
@@ -5683,6 +5688,7 @@ mod tests {
             .iter()
             .chain(DRIVE_TOOLS)
             .chain(APPROVAL_TOOLS)
+            .chain(SEND_TOOLS)
             .chain(WRITE_TOOLS)
             .chain(USER_ALLOWS_TOOLS)
             .filter(|name| !names.iter().any(|known| known == *name))

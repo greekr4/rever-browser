@@ -289,7 +289,6 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         Command::Navigate(target, ..) => (Some(*target), true),
         Command::NavigateTab(id, ..) => (Some(Some(Target::Number(id.0))), true),
         Command::Page(target, ..)
-        | Command::Evaluate(target, ..)
         | Command::EvaluateIn(target, ..)
         | Command::FrameOf(target, ..)
         | Command::Screenshot(target, ..) => (Some(*target), false),
@@ -839,7 +838,7 @@ mod tests {
         // A snapshot or an extract is a script of the tool: it reads, unless the call
         // that sent it acts (see agent_refusal).
         let (answer, _) = futures::channel::oneshot::channel();
-        let read = Command::Evaluate(target, "document.title".into(), answer);
+        let read = Command::EvaluateIn(target, None, "document.title".into(), answer);
         assert_eq!(command_reach(&read), (Some(target), false));
         let (answer, _) = futures::channel::oneshot::channel();
         assert_eq!(
@@ -992,7 +991,7 @@ mod tests {
         let tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
         let evaluate = |number| {
             let (answer, _) = futures::channel::oneshot::channel();
-            Command::Evaluate(Some(Target::Number(number)), "act()".into(), answer)
+            Command::EvaluateIn(Some(Target::Number(number)), None, "act()".into(), answer)
         };
         let refusal = |caller, command: &Command, acting| {
             agent_refusal(&tabs, 0, &agents, Some(caller), command, acting)
@@ -1026,7 +1025,7 @@ mod tests {
 
     #[test]
     fn hand_off_wait_approval_armed_files_and_site_clear_act_on_their_tab() {
-        use rever_tools_api::handoff::ApprovalKind;
+        use rever_tools_api::handoff::ApprovalDetail;
         let agents = two_agents();
         let tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
         let hand_off = |number| {
@@ -1041,8 +1040,12 @@ mod tests {
             let (answer, _) = futures::channel::oneshot::channel();
             Command::AskApproval(
                 number,
-                ApprovalKind::UploadFile,
-                "report.pdf".into(),
+                ApprovalDetail::UploadFile {
+                    name: "report.pdf".into(),
+                    bytes: 3,
+                    folder: "~/Downloads".into(),
+                    site: "https://a.test".into(),
+                },
                 Duration::from_secs(120),
                 answer,
             )

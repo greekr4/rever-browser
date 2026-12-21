@@ -1,3 +1,28 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/bindings/error.rs b/dom/bindings/error.rs
+--- a/dom/bindings/error.rs	2026-12-21 12:18:56
++++ b/dom/bindings/error.rs	2026-12-21 12:19:12
+@@ -335,8 +335,20 @@
+                     column: scripted_caller.col + 1,
+                 }
+             },
++            // Rever: a Symbol or an object without toString cannot become a string.
++            // This panicked and took the process down when a WebDriver script's
++            // promise was rejected with one. Say what SpiderMonkey says for that throw.
+             _ => {
+-                panic!("uncaught exception: failed to stringify primitive");
++                if JS_IsExceptionPending(cx) {
++                    unsafe { JS_ClearPendingException(cx) };
++                }
++                let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
++                ErrorInfo {
++                    message: "uncaught exception: unknown (can't convert to string)".to_owned(),
++                    filename: scripted_caller.filename,
++                    lineno: scripted_caller.line,
++                    column: scripted_caller.col + 1,
++                }
+             },
+         }
+     }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/animation_manager.rs b/dom/document/animation_manager.rs
 --- a/dom/document/animation_manager.rs	2026-12-11 13:44:12
 +++ b/dom/document/animation_manager.rs	2026-12-11 13:44:12
