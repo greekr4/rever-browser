@@ -13,9 +13,9 @@ Your coding agent browses them through `revb` and reads the API calls behind eac
 
 <br />
 
-<img src="./docs/media/readme/case-1.png" alt="Rever showing a crates.io search for serde, with the API Map listing GET /api/v1/crates and the question in the chat box." width="1000" />
+<img src="./docs/media/readme/hero.png" alt="Rever showing Airbnb search results for Seoul with three filters on, above the API Map where POST /api/v3/StaysSearch was called three times." width="1000" />
 
-<sub>A crates.io search in Rever. The API Map shows the call behind the search box.</sub>
+<sub>One Airbnb search made 107 calls, and 59 of them went to a single tracking endpoint. The listings come from StaysSearch.</sub>
 
 </div>
 
@@ -44,23 +44,23 @@ If Rever is not running, `revb` starts it. Run `revb upgrade` yourself when a ne
 
 Each case starts with one question to the agent.
 
-### What API does the crates.io search box call?
+### What does Google Translate send when you translate a sentence?
 
-<img src="./docs/media/readme/case-1.png" alt="Rever showing a crates.io search for serde, with the API Map listing GET /api/v1/crates and the question in the chat box." width="800" />
+<img src="./docs/media/readme/case-1.png" alt="Rever showing Google Translate turning &quot;Where is the nearest subway station?&quot; into Korean, above the API Map with POST /_/TranslateWebserverUi/data/batchexecute." width="800" />
 
-The search box calls `GET /api/v1/crates` with `q=serde` and gets back JSON with a `crates` list and a `meta` object. `meta.total` is the result count and `meta.next_page` is the query for the next page.
+It sends `POST /_/TranslateWebserverUi/data/batchexecute?rpcids=MkEWBc` with one form field, `f.req`, which holds a JSON array packed inside a string. The reply starts with `)]}'` and keeps the translation deep inside nested arrays.
 
-### How does the DEV home feed load more posts when you scroll?
+### What API does Wikipedia's search box call while you type?
 
-<img src="./docs/media/readme/case-2.png" alt="Rever showing the scrolled DEV home feed, with the API Map counting four calls to GET /search/feed_content." width="800" />
+<img src="./docs/media/readme/case-2.png" alt="Rever showing the Wikipedia suggestion list for &quot;Rust programming&quot; above the API Map, where GET /w/rest.php/v1/search/title was called three times." width="800" />
 
-Near the bottom of the feed the page calls `GET /search/feed_content` again with `page` raised by one. Each reply is JSON with the next 15 posts in `result`.
+Each pause in typing calls `GET /w/rest.php/v1/search/title?q=<text>&limit=10`, three times here. The JSON reply holds the suggestions in `pages`.
 
-### What changes in the request when you set the HN Search filter to Past Week?
+### How does Twitch load a category page?
 
-<img src="./docs/media/readme/case-3.png" alt="Rever showing HN Search results for rust from the past week, with the API Map listing two POST calls to the Algolia query endpoint." width="800" />
+<img src="./docs/media/readme/case-3.png" alt="Rever showing the Twitch Just Chatting category page above the API Map, where POST /gql on gql.twitch.tv is the busiest endpoint." width="800" />
 
-Every search goes straight to Algolia as a `POST` to `/1/indexes/Item_dev/query` with a JSON body. Past Week only adds a `created_at_i>` condition for seven days back to `numericFilters`, and the rest of the body stays the same.
+Almost everything goes through one endpoint, `POST https://gql.twitch.tv/gql`, as JSON arrays that batch several named operations. Each operation sends a persisted query hash instead of GraphQL text, and the channel list comes from `DirectoryPage_Game`.
 
 ## How it works
 

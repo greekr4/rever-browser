@@ -13,9 +13,9 @@
 
 <br />
 
-<img src="./docs/media/readme/case-1.png" alt="crates.io에서 serde를 검색한 Rever 화면입니다. API Map에 GET /api/v1/crates가 보이고 채팅 입력창에 질문이 있습니다." width="1000" />
+<img src="./docs/media/readme/hero.png" alt="필터 3개를 켠 에어비앤비 서울 검색 결과 아래에 Rever API Map이 POST /api/v3/StaysSearch 호출 3번을 보여 줍니다." width="1000" />
 
-<sub>Rever에서 crates.io를 검색한 화면. API Map에 검색창 뒤의 호출이 보입니다.</sub>
+<sub>에어비앤비 검색 한 번에 호출이 107번 나갔고 그중 59번이 추적 엔드포인트 하나로 갔습니다. 숙소 목록은 StaysSearch에서 옵니다.</sub>
 
 </div>
 
@@ -44,23 +44,23 @@ Rever가 꺼져 있으면 `revb`가 켭니다. 새 릴리스가 나오면 `revb 
 
 사례마다 에이전트에게 던진 질문 하나에서 시작합니다.
 
-### crates.io 검색창은 어떤 API를 부를까?
+### 구글 번역은 문장을 번역할 때 무엇을 보낼까?
 
-<img src="./docs/media/readme/case-1.png" alt="crates.io에서 serde를 검색한 Rever 화면입니다. API Map에 GET /api/v1/crates가 보이고 채팅 입력창에 질문이 있습니다." width="800" />
+<img src="./docs/media/readme/case-1.png" alt="구글 번역이 &quot;Where is the nearest subway station?&quot;을 한국어로 옮긴 화면 아래에 Rever API Map이 POST /_/TranslateWebserverUi/data/batchexecute를 보여 줍니다." width="800" />
 
-검색창은 `q=serde`를 붙여 `GET /api/v1/crates`를 부르고 `crates` 목록과 `meta` 객체가 담긴 JSON을 받습니다. `meta.total`은 결과 수이고 `meta.next_page`는 다음 페이지 쿼리입니다.
+`POST /_/TranslateWebserverUi/data/batchexecute?rpcids=MkEWBc`에 폼 필드 `f.req` 하나를 보내고 그 값은 문자열 안에 JSON 배열을 넣은 모양입니다. 응답은 `)]}'`로 시작하고 번역문은 중첩 배열 깊은 곳에 들어 있습니다.
 
-### DEV 홈 피드는 스크롤할 때 다음 글을 어떻게 불러올까?
+### 위키백과 검색창은 글자를 칠 때 어떤 API를 부를까?
 
-<img src="./docs/media/readme/case-2.png" alt="스크롤한 DEV 홈 피드 화면입니다. Rever API Map이 GET /search/feed_content 호출 4번을 보여 줍니다." width="800" />
+<img src="./docs/media/readme/case-2.png" alt="&quot;Rust programming&quot;을 입력한 위키백과 추천 목록 아래에 Rever API Map이 GET /w/rest.php/v1/search/title 호출 3번을 보여 줍니다." width="800" />
 
-피드 바닥에 가까워지면 페이지가 `page`를 하나 올려 `GET /search/feed_content`를 다시 부릅니다. 응답 JSON의 `result`에 다음 글 15개가 들어 있습니다.
+타자를 멈출 때마다 `GET /w/rest.php/v1/search/title?q=<입력값>&limit=10`을 부르고 여기서는 3번 불렀습니다. 응답 JSON의 `pages`에 추천 목록이 들어 있습니다.
 
-### HN Search에서 기간 필터를 Past Week로 바꾸면 요청의 무엇이 바뀔까?
+### 트위치는 카테고리 페이지를 어떻게 불러올까?
 
-<img src="./docs/media/readme/case-3.png" alt="지난 주 rust 검색 결과를 연 Rever 화면입니다. API Map에 Algolia 검색 엔드포인트로 간 POST 호출 2번이 보입니다." width="800" />
+<img src="./docs/media/readme/case-3.png" alt="트위치 Just Chatting 카테고리 화면 아래에 Rever API Map이 gql.twitch.tv의 POST /gql을 가장 많이 불린 엔드포인트로 보여 줍니다." width="800" />
 
-검색은 모두 Algolia의 `/1/indexes/Item_dev/query`로 가는 `POST` 요청이고 본문은 JSON입니다. Past Week를 고르면 `numericFilters`에 7일 전 시각의 `created_at_i>` 조건만 더해지고 나머지 본문은 그대로입니다.
+거의 모든 데이터가 엔드포인트 하나 `POST https://gql.twitch.tv/gql`로 오가고 본문은 이름 붙은 작업 여러 개를 묶은 JSON 배열입니다. 작업마다 GraphQL 문장 대신 저장된 쿼리 해시를 보내고 채널 목록은 `DirectoryPage_Game`에서 옵니다.
 
 ## 작동 방식
 
