@@ -623,7 +623,7 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use rever_tools_api::handoff::{Approval, ApprovalKind};
+    use rever_tools_api::handoff::{Approval, ApprovalDetail};
     use rever_tools_api::tool::{BoxFuture, Browser, Input, PageInfo, TabInfo, Tool, ToolContext};
     use rever_tools_api::utils::Content;
     use serde_json::{Value, json};
@@ -650,7 +650,7 @@ pub(crate) mod test_support {
         /// What `for_tab` hands out, by tab index.
         pub tab_pages: Vec<Arc<FakeBrowser>>,
         /// The user's answers to `request_user_approval`, in order; `TimedOut` once
-        /// they run out. Each request is recorded as `approve:t<number>:<kind>:<detail>`.
+        /// they run out. Each request is recorded as `approve:t<number>:<detail as Debug>`.
         pub approvals: Mutex<VecDeque<Approval>>,
         /// Runs once while the user reads the next approval: the page or a file
         /// changing before the answer.
@@ -892,12 +892,11 @@ pub(crate) mod test_support {
         fn request_user_approval(
             &self,
             number: u32,
-            kind: ApprovalKind,
-            detail: String,
+            detail: ApprovalDetail,
             _timeout: std::time::Duration,
         ) -> BoxFuture<'_, Result<Approval, String>> {
             Box::pin(async move {
-                self.record(format!("approve:t{number}:{kind:?}:{detail}"));
+                self.record(format!("approve:t{number}:{detail:?}"));
                 let hook = self.on_approval.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook(self);

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use rever_core::traffic::TrafficStore;
 use serde_json::Value;
 
-use crate::handoff::{Approval, ApprovalKind, ControlState, UserOutcome};
+use crate::handoff::{Approval, ApprovalDetail, ControlState, UserOutcome};
 use crate::utils::ToolResult;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -645,13 +645,11 @@ pub trait Browser: Send + Sync {
     }
 
     /// Show an approval on the pill of this tab and wait for the user's answer, at
-    /// most `timeout`. `detail` is agent text: up to three short lines, each cleaned
-    /// before it shows.
+    /// most `timeout`. The pill words `detail` in the app's language.
     fn request_user_approval(
         &self,
         _number: u32,
-        _kind: ApprovalKind,
-        _detail: String,
+        _detail: ApprovalDetail,
         _timeout: std::time::Duration,
     ) -> BoxFuture<'_, Result<Approval, String>> {
         Box::pin(async { Err(unsupported("asking the user for an approval")) })
