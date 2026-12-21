@@ -312,7 +312,22 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
         rever_core::secret_scan::mask_credential_headers(&mut value);
-        // The URL, Referer and Location carry the same credentials in a query.
+        // And any other header named like a credential: x-airbnb-api-key,
+        // x-goog-api-key, x-access-token, as export_client masks them.
+        for key in ["requestHeaders", "responseHeaders"] {
+            let Some(Value::Object(headers)) = value.get_mut(key) else {
+                continue;
+            };
+            for (name, header) in headers.iter_mut() {
+                if let Value::String(text) = header
+                    && rever_core::secret_scan::is_secret_param(name)
+                {
+                    *text = rever_core::secret_scan::mask(text);
+                }
+            }
+        }
+        // The URL, Referer and Location carry the same credentials in a query,
+        // and the request and response bodies their secret fields.
         rever_core::secret_scan::mask_urls_in(&mut value);
         serde_json::to_string_pretty(&value)
     } else {
@@ -464,6 +479,76 @@ mod tests {
         assert!(!outside.contains("secret-token-value"), "{outside}");
         assert!(!outside.contains("s3cr3t-session-value"), "{outside}");
         assert!(outside.contains("*/*"), "{outside}");
+    }
+
+    /// Every output mode of get_request hides session cookies, any header named
+    /// like a key or token, and the secret fields of both bodies from an outside
+    /// caller (values are fake, on 127.0.0.1).
+    #[tokio::test]
+    async fn get_request_masks_every_credential_header_and_body_secret_outside() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = request("1", "http://127.0.0.1:9/api", "POST", "XHR");
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        patch.request_headers = Some(pairs(&[
+            ("Cookie", "sid=fake-cookie-value-1"),
+            ("Authorization", "Bearer fake-bearer-value-2"),
+            ("X-Airbnb-Api-Key", "fake-airbnb-key-value-3"),
+            ("x-goog-api-key", "fake-goog-key-value-4"),
+            ("X-Access-Token", "fake-access-token-value-5"),
+            ("api-key", "fake-plain-key-value-6"),
+            ("Accept", "application/json"),
+        ]));
+        patch.request_post_data = Some(r#"{"user":"kim","password":"fake-pass-value-7"}"#.into());
+        patch.response_headers = Some(pairs(&[(
+            "Set-Cookie",
+            "sid=fake-set-cookie-value-8; Path=/",
+        )]));
+        patch.response_body = Some(r#"{"ok":true,"api_key":"fake-body-key-value-9"}"#.into());
+        put(&ctx, patch, 0);
+        let secrets = [
+            "fake-cookie-value-1",
+            "fake-bearer-value-2",
+            "fake-airbnb-key-value-3",
+            "fake-goog-key-value-4",
+            "fake-access-token-value-5",
+            "fake-plain-key-value-6",
+            "fake-pass-value-7",
+            "fake-set-cookie-value-8",
+            "fake-body-key-value-9",
+        ];
+        for args in [
+            json!({ "requestId": "1" }),
+            json!({ "requestId": "1", "full": true }),
+            json!({ "requestId": "1", "full": false }),
+        ] {
+            let outside =
+                rever_tools_api::caller::as_external(call(&GetRequest, &ctx, args.clone()))
+                    .await
+                    .unwrap();
+            for secret in secrets {
+                assert!(
+                    !outside.contains(secret),
+                    "{args} shows {secret}: {outside}"
+                );
+            }
+        }
+        let outside = rever_tools_api::caller::as_external(call(
+            &GetRequest,
+            &ctx,
+            json!({ "requestId": "1", "full": true }),
+        ))
+        .await
+        .unwrap();
+        assert!(outside.contains("application/json"), "{outside}");
+        assert!(outside.contains("\"user\":\"kim\""), "{outside}");
+        let inside = call(&GetRequest, &ctx, json!({ "requestId": "1" }))
+            .await
+            .unwrap();
+        assert!(inside.contains("fake-airbnb-key-value-3"), "{inside}");
     }
 
     fn with_body(mut patch: RequestPatch, body: &str) -> RequestPatch {
