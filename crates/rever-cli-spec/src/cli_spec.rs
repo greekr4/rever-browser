@@ -1030,8 +1030,9 @@ fn joins_alone(seg: &str) -> bool {
     looks_like_value(seg) && (seg.bytes().any(|b| b.is_ascii_digit()) || seg.len() >= LONG_VALUE)
 }
 
-fn is_slot(seg: &str) -> bool {
-    seg.starts_with('{') && seg.contains('}')
+/// What a slot keeps behind its name: `.json` of `{id0}.json`. None for no slot.
+fn slot_ending(seg: &str) -> Option<&str> {
+    Some(seg.strip_prefix('{')?.split_once('}')?.1)
 }
 
 /// For each row `(group, path, shape)`, its path with one value segment made a slot
@@ -1039,50 +1040,57 @@ fn is_slot(seg: &str) -> bool {
 /// origin). Rows of one group with as many segments, equal but in one segment past the
 /// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
 /// there [looks like a value](looks_like_value) fold, and a row whose value [joins
-/// alone](joins_alone) folds beside a slot already there. A row without a shape
+/// alone](joins_alone) folds beside a slot already there. A value with the ending of such
+/// a slot keeps it (`bob2.json` beside `{id0}.json` is `{}.json`). A row without a shape
 /// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
 /// not on their order.
 pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
-    // and whether the row holds a slot there already.
-    type Family<'a> = ((&'a str, &'a str, usize, String), bool);
-    fn families<'a>((group, path, shape): &(&'a str, &str, Option<&'a str>)) -> Vec<Family<'a>> {
+    // and the ending of the slot the row holds there already.
+    type Key<'a> = (&'a str, &'a str, usize, String);
+    type Family<'a> = (Key<'a>, Option<&'a str>);
+    fn families<'a>((group, path, shape): &(&'a str, &'a str, Option<&'a str>)) -> Vec<Family<'a>> {
         let Some(shape) = *shape else {
             return Vec::new();
         };
         let segs: Vec<&str> = path.split('/').collect();
         // Index 0 is the empty part before the leading slash, 1 the first segment.
         (2..segs.len())
-            .filter(|&at| is_slot(segs[at]) || looks_like_value(segs[at]))
+            .filter(|&at| slot_ending(segs[at]).is_some() || looks_like_value(segs[at]))
             .map(|at| {
                 let mut masked = segs.clone();
                 masked[at] = "*";
-                ((*group, shape, at, masked.join("/")), is_slot(segs[at]))
+                ((*group, shape, at, masked.join("/")), slot_ending(segs[at]))
             })
             .collect()
     }
-    // (values, a slot is there) of each family.
-    let mut counts: BTreeMap<(&str, &str, usize, String), (usize, bool)> = BTreeMap::new();
+    // (values, the endings of the slots there) of each family.
+    let mut counts: BTreeMap<Key, (usize, Vec<&str>)> = BTreeMap::new();
     for row in rows {
         for (key, slot) in families(row) {
             let count = counts.entry(key).or_default();
-            count.0 += usize::from(!slot);
-            count.1 |= slot;
+            count.0 += usize::from(slot.is_none());
+            count.1.extend(slot);
         }
     }
     rows.iter()
         .map(|row| {
             let mut segs: Vec<&str> = row.1.split('/').collect();
-            let qualifies = |key: &(&str, &str, usize, String)| {
-                let (values, slot) = counts[key];
-                values >= VALUE_SIBLINGS || (slot && joins_alone(segs[key.2]))
+            let qualifies = |key: &Key| {
+                let (values, slots) = &counts[key];
+                *values >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
             };
             // The largest family wins; of two as large, the one whose segment comes first.
             let (key, _) = families(row)
                 .into_iter()
-                .filter(|(key, slot)| !slot && qualifies(key))
+                .filter(|(key, slot)| slot.is_none() && qualifies(key))
                 .max_by_key(|(key, _)| (counts[key].0, std::cmp::Reverse(key.2)))?;
-            segs[key.2] = "{}";
+            let value = segs[key.2];
+            let fits = |end: &&&str| value.strip_suffix(**end).is_some_and(looks_like_value);
+            let endings = counts[&key].1.iter().filter(fits);
+            let ending = endings.max_by_key(|end| end.len()).copied();
+            let slot = format!("{{}}{}", ending.unwrap_or_default());
+            segs[key.2] = &slot;
             Some(segs.join("/"))
         })
         .collect()
@@ -4012,6 +4020,24 @@ mod tests {
             ("https://t.test/users/14/files/file03", item),
         ];
         assert_eq!(compiled_paths(&urls), ["/users/{id0}/files/{id1}"]);
+    }
+
+    #[test]
+    fn a_value_beside_a_slot_with_an_ending_keeps_the_ending() {
+        let item = r#"{"id":1,"name":"n"}"#;
+        let urls = [
+            ("https://t.test/users/1.json", item),
+            ("https://t.test/users/bob2.json", item),
+            ("https://t.test/users/kim3", item),
+        ];
+        assert_eq!(compiled_paths(&urls), ["/users/{id0}", "/users/{id0}.json"]);
+        assert_eq!(compiled_paths(&urls[..2]), ["/users/{id0}.json"]);
+        // `v2` is a version and no value, so it does not fit the slot `{id0}.json`.
+        let urls = ["1.json", "v2.json"].map(|name| format!("https://t.test/schema/{name}"));
+        assert_eq!(
+            compiled_paths(&[(&urls[0], item), (&urls[1], item)]),
+            ["/schema/{id0}", "/schema/{id0}.json"]
+        );
     }
 
     #[test]

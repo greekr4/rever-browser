@@ -838,16 +838,28 @@ pub fn is_noise_asset(url: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// The default filter shared by the API Map and both scan reports. Unlike the
-/// traffic list, the map also hides JSON under /api/ and browser preflights.
+/// The API Map's default filter: what a scan report leaves out
+/// ([`hidden_report_endpoint`]) and every path that ends in `.json`, `/api/` included.
+/// The panel has a switch that shows them.
 pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
+    hidden_report_endpoint(method, url) || lower_path(url).ends_with(".json")
+}
+
+/// What both scan reports, their exports and the scan's activity leave out: browser
+/// preflights, framework files and static files. A path that ends in `.json` is not one
+/// of them, whatever its name: only calls the pages made with fetch or XHR get this far
+/// (`rever_api_export::capture::is_api_call`), so the page asked for it as data. A
+/// `.json` the page loaded as a script, an image or its manifest never does.
+pub fn hidden_report_endpoint(method: &str, url: &str) -> bool {
     if method.eq_ignore_ascii_case("OPTIONS") {
         return true;
     }
     let path = lower_path(url);
     path.split('/').any(|segment| segment == "_next")
         || NOISE_PATHS.iter().any(|part| path.contains(part))
-        || NOISE_ASSET_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
+        || NOISE_ASSET_EXTENSIONS
+            .iter()
+            .any(|ext| *ext != ".json" && path.ends_with(ext))
 }
 
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
@@ -922,6 +934,36 @@ mod tests {
         for url in ["https://x.com/api/v1/items.json", "/api/feed.json?page=2"] {
             assert!(!is_noise_asset(url), "{url} should not be noise");
         }
+    }
+
+    #[test]
+    fn a_json_path_is_hidden_on_the_map_and_not_in_a_report() {
+        for url in [
+            "/products.json",
+            "https://x.com/api/items.JSON?page=2",
+            "/users/{id0}.json",
+            "/locales/ko.json",
+        ] {
+            assert!(hidden_map_endpoint("GET", url), "{url} on the map");
+            assert!(!hidden_report_endpoint("GET", url), "{url} in a report");
+        }
+    }
+
+    #[test]
+    fn preflights_framework_files_and_static_files_are_hidden_everywhere() {
+        for (method, url) in [
+            ("OPTIONS", "/api/items.json"),
+            ("GET", "/_next/data/b1/home.json"),
+            ("GET", "/_next/image"),
+            ("GET", "/config.js"),
+            ("GET", "/config.js.map?v=.json"),
+            ("GET", "/fonts/inter.woff2"),
+        ] {
+            assert!(hidden_map_endpoint(method, url), "{url} on the map");
+            assert!(hidden_report_endpoint(method, url), "{url} in a report");
+        }
+        assert!(!hidden_map_endpoint("GET", "/api/items"));
+        assert!(!hidden_report_endpoint("GET", "/api/items"));
     }
 
     #[test]

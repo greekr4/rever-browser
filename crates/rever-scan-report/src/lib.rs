@@ -649,16 +649,21 @@ fn points_at(f: &Finding, ep: &EndpointRow) -> bool {
 }
 
 /// `/api/order/{id0}/cancel` (shelf) and `/api/order/:id/cancel` (map) match
-/// `/api/order/42/cancel`.
+/// `/api/order/42/cancel`, and `{id0}.json` and `:id.json` match `42.json`.
 fn path_matches(template: &str, path: &str) -> bool {
     fn segs(p: &str) -> Vec<&str> {
         p.split('/').filter(|s| !s.is_empty()).collect()
+    }
+    // What a slot keeps behind the id.
+    fn ending(slot: &str) -> Option<&str> {
+        slot.strip_prefix(":id")
+            .or_else(|| Some(slot.strip_prefix('{')?.split_once('}')?.1))
     }
     let (t, p) = (segs(template), segs(path));
     t.len() == p.len()
         && t.iter()
             .zip(&p)
-            .all(|(t, p)| t == p || *t == ":id" || (t.starts_with('{') && t.ends_with('}')))
+            .all(|(t, p)| t == p || ending(t).is_some_and(|end| p.ends_with(end)))
 }
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {

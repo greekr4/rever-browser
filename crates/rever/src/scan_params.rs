@@ -11,10 +11,12 @@
 //! shows its type only. A key of a JSON map that looks like data is written `{key}`.
 
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, Arrival, EndpointMap};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
+use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::secret_scan::is_sensitive_field;
@@ -142,6 +144,44 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
+/// The ending of a path segment `<id>.json`, for the ids the shelf makes `{id0}.json` of.
+/// A name that only starts like a UUID (`20261223-1200-daily.json`) is none.
+fn json_of_id(segment: &str) -> Option<&str> {
+    let (id, ending) = segment.split_at_checked(segment.len().checked_sub(".json".len())?)?;
+    let uuid = id.len() == 36 && id.split('-').count() == 5;
+    (ending.eq_ignore_ascii_case(".json")
+        && !id.is_empty()
+        && is_id(id)
+        && (uuid || !id.contains('-')))
+    .then_some(ending)
+}
+
+/// `row` for the map of a scan, with `<id>.json` written `:id.json`. The map itself reads
+/// only the start of a UUID, so `<uuid>.json` and `<uuid>` would be one endpoint, and it
+/// would keep a row for each `<number>.json`. A copy has only the fields the map reads.
+pub(crate) fn map_row(row: &StoredRequest) -> Cow<'_, StoredRequest> {
+    let path = row.url.split(['?', '#']).next().unwrap_or_default();
+    if !path.split('/').any(|segment| json_of_id(segment).is_some()) {
+        return Cow::Borrowed(row);
+    }
+    let segments: Vec<Cow<str>> = path
+        .split('/')
+        .map(|segment| match json_of_id(segment) {
+            Some(ending) => format!(":id{ending}").into(),
+            None => segment.into(),
+        })
+        .collect();
+    Cow::Owned(StoredRequest {
+        request_id: row.request_id.clone(),
+        method: row.method.clone(),
+        url: segments.join("/"),
+        status: row.status,
+        tab_id: row.tab_id,
+        started_at: row.started_at,
+        ..StoredRequest::default()
+    })
+}
+
 /// Per-scan budget for retained rows. Charge for the row, its strings and header
 /// entries, not just bodies. Never copy a stack or a binary response.
 const KEEP_BYTES: usize = 8 * 1024 * 1024;
@@ -193,7 +233,7 @@ impl ScanCapture {
                     let Self { map, pending, .. } = &mut *capture;
                     let before = map.entries().len();
                     let queued = pending.len();
-                    map.observe(&row, pending);
+                    map.observe(&map_row(&row), pending);
                     if map.entries().len() == before {
                         pending.truncate(queued);
                     }
@@ -212,7 +252,7 @@ impl ScanCapture {
         if self.active {
             for row in rows.iter().rev() {
                 if scan_row(row, since, &self.tabs) && is_api_call(row) {
-                    self.map.observe(row, &mut arrivals);
+                    self.map.observe(&map_row(row), &mut arrivals);
                 }
             }
         }
@@ -246,7 +286,7 @@ impl KeptCalls {
         if crate::scan_report::hidden_endpoint(&row.method, &row.url) {
             return;
         }
-        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&row) else {
+        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(&row)) else {
             return;
         };
         // Group ids before a shelf command exists. Final assignment uses the
@@ -1705,9 +1745,272 @@ mod tests {
             .unwrap()
             .observe(&live.list(&Default::default()), 100);
         let named = scan.note_endpoints(&arrivals);
-        assert_eq!(named.len(), 1);
-        assert_eq!(named[0].1.key, format!("GET {BASE}/api/cart"));
-        assert_eq!(scan.activity.total, 1);
+        let named: Vec<&str> = named.iter().map(|(_, first)| first.key.as_str()).collect();
+        let shown = ["/api/cart.json", "/data.JSON", "/api/cart"];
+        assert_eq!(named, shown.map(|path| format!("GET {BASE}{path}")));
+        assert_eq!(scan.activity.total, 3);
+    }
+
+    /// `.json` says nothing about what an address is: how the page loaded it does. A
+    /// path the pages fetched is one endpoint in every table, and a file they loaded
+    /// another way is in none.
+    #[test]
+    fn a_json_path_the_pages_fetched_is_in_every_table_of_the_scan() {
+        let calls = [
+            ("GET", "Fetch", "/products.json"),
+            ("POST", "XHR", "/api/search.json"),
+            // One endpoint of two calls. The map writes both as `/posts/:id.json`.
+            (
+                "GET",
+                "Fetch",
+                "/posts/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json",
+            ),
+            (
+                "GET",
+                "Fetch",
+                "/posts/0a1b2c3d-3d4e-5f60-7182-93a4b5c6d7e8.json",
+            ),
+            // Loaded as a script too: one call as data is enough.
+            ("GET", "Script", "/feed.json"),
+            ("GET", "Fetch", "/feed.json"),
+            // Not certain: a file or an answer.
+            ("GET", "Fetch", "/locales/ko.json"),
+            ("GET", "Manifest", "/manifest.json"),
+            ("GET", "Script", "/bundle.json"),
+            ("GET", "Stylesheet", "/theme.json"),
+            ("GET", "Image", "/sprite.json"),
+            ("GET", "Document", "/raw.json"),
+            // `import data from './module.json'`
+            ("GET", "Other", "/module.json"),
+            ("GET", "Fetch", "/_next/data/build/home.json"),
+            ("OPTIONS", "Fetch", "/products.json"),
+            ("GET", "Script", "/app.js"),
+        ];
+        let mut live = TrafficStore::default();
+        let mut scan = watch(&mut live);
+        for (n, (method, kind, path)) in calls.into_iter().enumerate() {
+            let mut row = live_call(n, path);
+            row.method = Some(method.into());
+            row.resource_type = Some(kind.into());
+            if path == "/app.js" {
+                row.response_body = Some(
+                    "fetch('/products.json');fetch('/api/unseen.json');fetch('/a.woff2')".into(),
+                );
+            }
+            live.upsert(row, 100);
+        }
+        let arrivals = scan
+            .capture
+            .lock()
+            .unwrap()
+            .observe(&live.list(&Default::default()), 100);
+        scan.note_endpoints(&arrivals);
+        scan.refresh_site_endpoints(true);
+        let rows = freeze(&scan, &live);
+        let scripts =
+            crate::scan_report::source_rows(BASE, &live.live_snapshot(), &scan.site_calls);
+        let mut client = rever_ui_client::store::ClientStore::new(None);
+        client.ingest(&std::sync::Mutex::new(live), 100);
+        let shelf = client.shelf().sites();
+
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        let shown = [
+            "GET /feed.json",
+            "GET /locales/ko.json",
+            "GET /posts/{id0}.json",
+            "GET /products.json",
+            "POST /api/search.json",
+        ];
+        let seen = scan.api_seen();
+        let read = crate::scan_report::api_shelf(shelf, 100);
+        let mut hosts =
+            crate::scan_report::report_hosts(read.clone(), &seen, &scan.site_calls, BASE, &rows);
+        mark(&mut hosts, &rows, &seen);
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
+        let of_rows = |rows: &[EndpointRow]| {
+            let name = |row: &EndpointRow| format!("{} {}", row.method, row.path);
+            sorted(rows.iter().map(name).collect())
+        };
+        assert_eq!(of_rows(&input.endpoints), shown, "the report");
+        assert!(
+            input
+                .endpoints
+                .iter()
+                .all(|row| !row.earlier_session
+                    && row.shelf.as_ref().is_some_and(|e| !e.report_only))
+        );
+        let post = input.endpoints.iter().find(|r| r.path.contains("/posts/"));
+        assert_eq!(post.map(|row| row.calls), Some(2));
+
+        let exported = crate::scan_report::api_hosts(&read, &seen, &scan.site_calls, BASE);
+        let commands = exported.full.iter().flat_map(|host| &host.site.endpoints);
+        let commands = commands.map(|e| format!("{} {}", e.command.method, e.command.path));
+        assert_eq!(sorted(commands.collect()), shown, "the export");
+
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let keys = tables
+            .keys()
+            .map(|(_, method, path)| format!("{method} {path}"));
+        assert_eq!(sorted(keys.collect()), shown, "the parameter tables");
+
+        let items = crate::scan_summary::items(&input.endpoints, &rows);
+        let keys = items
+            .iter()
+            .map(|item| format!("{} {}", item.key.1, item.key.2));
+        assert_eq!(sorted(keys.collect()), shown, "the summaries");
+
+        assert_eq!(scan.activity.total, shown.len(), "the activity log");
+        assert_eq!(scan.site_endpoints(), shown.len(), "the count of the scan");
+
+        let held =
+            crate::scan_report::framework_rows(shelf, &scan.api_seen_all(), &hosts, BASE, 100);
+        assert_eq!(
+            of_rows(&held),
+            ["GET /_next/data/build/home.json", "OPTIONS /products.json"],
+            "the files behind the switch"
+        );
+
+        // A path only a script names has no call to go by: it is listed as not sent.
+        let named = crate::scan_report::api_source(BASE, &scripts, &seen, &scan.site_calls);
+        let named = named.endpoints.iter().map(|e| (e.url.as_str(), e.seen));
+        assert_eq!(
+            named.collect::<Vec<_>>(),
+            [("/products.json", true), ("/api/unseen.json", false)],
+            "found in source"
+        );
+
+        let red_team = crate::scan_report::report_input(
+            Default::default(),
+            BASE,
+            &scan.capture.lock().unwrap().map.sorted(),
+            shelf,
+            Vec::new(),
+            String::new(),
+        );
+        assert_eq!(
+            of_rows(&red_team.endpoints),
+            [
+                "GET /feed.json",
+                "GET /locales/ko.json",
+                "GET /posts/:id.json",
+                "GET /products.json",
+                "POST /api/search.json",
+            ],
+            "the Red Team report"
+        );
+        assert!(red_team.endpoints.iter().all(|row| row.shelf.is_some()));
+    }
+
+    #[test]
+    fn the_map_of_a_scan_gets_the_ending_of_an_id_and_no_name() {
+        let id = "9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8";
+        let mapped = |path: &str| {
+            let row = StoredRequest {
+                url: format!("{BASE}{path}"),
+                ..Default::default()
+            };
+            map_row(&row).url.strip_prefix(BASE).unwrap().to_owned()
+        };
+        assert_eq!(mapped(&format!("/a/{id}.json/b?c=1")), "/a/:id.json/b");
+        assert_eq!(mapped("/users/12.JSON"), "/users/:id.JSON");
+        for path in [
+            &format!("/a/{id}"),
+            // A name that starts like a UUID. The shelf holds it as a name too.
+            "/reports/20261223-1200-daily.json",
+            &format!("/a/{id}.en.json"),
+            "/config.json?v=1",
+            "/.json",
+            "/",
+        ] {
+            assert_eq!(mapped(path), path);
+        }
+    }
+
+    /// `/posts/<id>` and `/posts/<id>.json` are two endpoints, and the numbers of one
+    /// `/users/<n>.json` are one, in both reports and in the counts of the scan.
+    #[test]
+    fn an_id_with_a_json_ending_is_an_endpoint_of_its_own() {
+        let mut live = TrafficStore::default();
+        let mut scan = watch(&mut live);
+        for (n, path) in [
+            "/posts/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8",
+            "/posts/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json",
+            "/posts/0a1b2c3d-3d4e-5f60-7182-93a4b5c6d7e8.json",
+            "/jobs/12.json",
+            // Still open when the scan ends, so the shelf does not hold it.
+            "/jobs/13",
+            "/users/1.json",
+            "/users/2.json",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = live_call(n, path);
+            if path == "/jobs/13" {
+                row.status = None;
+            }
+            live.upsert(row, 100);
+        }
+        let arrivals = scan
+            .capture
+            .lock()
+            .unwrap()
+            .observe(&live.list(&Default::default()), 100);
+        scan.note_endpoints(&arrivals);
+        let rows = freeze(&scan, &live);
+        let mut client = rever_ui_client::store::ClientStore::new(None);
+        client.ingest(&std::sync::Mutex::new(live), 100);
+        let shelf = client.shelf().sites();
+        let table = |rows: &[EndpointRow]| {
+            let mut rows: Vec<(String, usize)> =
+                rows.iter().map(|r| (r.path.clone(), r.calls)).collect();
+            rows.sort();
+            rows
+        };
+        let expect = |rows: [(&str, usize); 5]| rows.map(|(path, calls)| (path.to_owned(), calls));
+
+        let seen = scan.api_seen();
+        let read = crate::scan_report::api_shelf(shelf, 100);
+        let mut hosts =
+            crate::scan_report::report_hosts(read, &seen, &scan.site_calls, BASE, &rows);
+        mark(&mut hosts, &rows, &seen);
+        let input =
+            crate::scan_report::api_report_input(Default::default(), BASE, &seen, &hosts, 100);
+        assert_eq!(
+            table(&input.endpoints),
+            expect([
+                ("/jobs/{id0}", 1),
+                ("/jobs/{id0}.json", 1),
+                ("/posts/{id0}", 1),
+                ("/posts/{id0}.json", 2),
+                ("/users/{id0}.json", 2),
+            ])
+        );
+        assert!(input.endpoints.iter().all(|row| !row.earlier_session));
+
+        let red_team = crate::scan_report::report_input(
+            Default::default(),
+            BASE,
+            &scan.capture.lock().unwrap().map.sorted(),
+            shelf,
+            Vec::new(),
+            String::new(),
+        );
+        assert_eq!(
+            table(&red_team.endpoints),
+            expect([
+                ("/jobs/:id", 1),
+                ("/jobs/:id.json", 1),
+                ("/posts/:id", 1),
+                ("/posts/:id.json", 2),
+                ("/users/:id.json", 2),
+            ])
+        );
+        assert_eq!(scan.activity.total, 5);
     }
 
     #[test]
