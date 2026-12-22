@@ -2,7 +2,7 @@
 //! from the page's scripts, next to what the scan saw in traffic. Secrets arrive
 //! masked; this module never sees a full value.
 
-use rever_analysis::source_scan::SourceFindings;
+use rever_analysis::source_scan::{SourceFindings, UNKNOWN_METHOD};
 
 use crate::esc;
 
@@ -83,9 +83,16 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings) {
         out.push_str("<p class=\"note\">The scripts name nothing more.</p>\n</section>\n");
         return;
     }
-    let endpoints = found.endpoints.iter().map(|e| {
+    // What the scan did not send comes first, so the cap of the table does not hide it.
+    let mut endpoints: Vec<_> = found.endpoints.iter().collect();
+    endpoints.sort_by_key(|e| e.commented || e.seen);
+    let endpoints = endpoints.into_iter().map(|e| {
         let (class, label) = match (e.commented, e.seen) {
             (true, _) => ("commented", "commented out"),
+            // Another method of the path can be the one that was sent.
+            (false, true) if e.method == UNKNOWN_METHOD => {
+                ("unsent", "path in traffic (method not known)")
+            }
             (false, true) => ("seen", "in traffic"),
             (false, false) => ("unsent", "not sent"),
         };
@@ -197,6 +204,7 @@ mod tests {
                     url: format!("/api/item{n}"),
                     script: "/a.js".to_owned(),
                     line: 1,
+                    seen: n < 7,
                     ..SourceEndpoint::default()
                 })
                 .collect(),
@@ -205,21 +213,30 @@ mod tests {
         let mut out = String::new();
         section(&mut out, &found);
         assert_eq!(out.matches("<tr><td").count(), MAX_ROWS);
-        assert!(out.contains(&format!("/api/item{}<", MAX_ROWS - 1)));
-        assert!(!out.contains(&format!("/api/item{}<", MAX_ROWS)));
+        // Those that the scan sent.
+        assert!(out.contains(&format!("/api/item{}<", MAX_ROWS + 6)));
+        assert!(!out.contains("/api/item6<"));
         assert!(out.contains("<p class=\"note\">7 more not shown.</p>"));
     }
 
     #[test]
     fn section_marks_unsent_rows_and_escapes_text() {
         let found = SourceFindings {
-            endpoints: vec![SourceEndpoint {
-                method: "PUT".to_owned(),
-                url: "/api/<profile>".to_owned(),
-                script: "/static/api.js".to_owned(),
-                line: 46,
-                ..SourceEndpoint::default()
-            }],
+            endpoints: vec![
+                SourceEndpoint {
+                    method: "PUT".to_owned(),
+                    url: "/api/<profile>".to_owned(),
+                    script: "/static/api.js".to_owned(),
+                    line: 46,
+                    ..SourceEndpoint::default()
+                },
+                SourceEndpoint {
+                    method: UNKNOWN_METHOD.to_owned(),
+                    url: "/api/cart".to_owned(),
+                    seen: true,
+                    ..SourceEndpoint::default()
+                },
+            ],
             secrets: vec![SourceSecret {
                 kind: "bearer-token".to_owned(),
                 location: "/ response-body".to_owned(),
@@ -230,6 +247,8 @@ mod tests {
         let mut out = String::new();
         section(&mut out, &found);
         assert!(out.contains("<span class=\"src unsent\">not sent</span></td>"));
+        assert!(out.contains(">path in traffic (method not known)</span></td>"));
+        assert!(!out.contains(">in traffic</span>"));
         assert!(!out.contains(">static<"));
         assert!(out.contains("/api/&lt;profile&gt;"));
         assert!(out.contains("Bear…1a2b (35 chars)"));
