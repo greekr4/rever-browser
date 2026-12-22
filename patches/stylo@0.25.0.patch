@@ -15,3 +15,18 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          // If either both or none are supported, then use the preferred color scheme
          // to determine whether the user wants dark mode.
          return self.color_scheme() == PrefersColorScheme::Dark;
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/servo/animation.rs b/servo/animation.rs
+--- a/servo/animation.rs	2006-07-24 10:21:28
++++ b/servo/animation.rs	2026-12-22 15:20:00
+@@ -629,7 +629,10 @@
+             return false;
+         }
+ 
+-        self.iterate_by(1.) == 1.
++        // rever: past every iteration that has ended, not only one a tick. A page that was
++        // hidden, or gets few frames, is many short iterations behind: it stood still on the
++        // last keyframe until it had caught up, one tick for each.
++        self.iterate_by(((time - self.started_at) / self.duration).max(1.)) >= 1.
+     }
+ 
+     /// Attempts to advance this animation by `n` iterations, but stops when reaching
