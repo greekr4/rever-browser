@@ -2879,11 +2879,12 @@ mod tests {
                         );
                         return;
                     }
+                    // The parser holds the first 1,024 bytes back to look for an encoding.
+                    let first = format!("<!doctype html><!--{:2000}--><p>START</p>", "");
+                    let length = first.len() + "<p>END".len();
                     let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\n{head}Content-Length: 33\r\n\r\n<!doctype html><p>START</p>"
-                        )
-                        .as_bytes(),
+                        format!("HTTP/1.1 200 OK\r\n{head}Content-Length: {length}\r\n\r\n{first}")
+                            .as_bytes(),
                     );
                     if path == "/slow" {
                         std::thread::sleep(std::time::Duration::from_millis(600));

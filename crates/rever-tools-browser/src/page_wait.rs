@@ -821,9 +821,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_page_loading_before_a_navigation_is_waited_for_first() {
-        // The engine drops a load that starts while another one goes on.
-        let mut story = to_a_new_page(0, 2000, 2050);
+    async fn an_address_does_not_wait_for_the_load_it_replaces() {
+        // The old page waits for a server that never answers. The address replaces that load.
+        let mut story = to_a_new_page(0, 60, 120);
         story.remove(0);
         let (browser, ctx) = told(story).await;
         browser
@@ -831,15 +831,10 @@ mod tests {
             .await
             .unwrap();
         let start = Instant::now();
-        let args = json!({ "url": "https://a.test/other" });
-        let text = call(&BrowserNavigate, &ctx, args).await;
-        // The fake goes nowhere else, but it was asked only once the first page was there.
-        assert!(text.unwrap_err().contains("did not start to load"));
-        assert!(start.elapsed() >= Duration::from_millis(3000));
-        assert_eq!(
-            browser.calls().last().unwrap(),
-            "navigate:https://a.test/other"
-        );
+        let args = json!({ "url": "https://a.test/new" });
+        let text = call(&BrowserNavigate, &ctx, args).await.unwrap();
+        assert!(text.contains("url: https://a.test/new\n"), "{text}");
+        assert!(start.elapsed() < Duration::from_millis(600));
     }
 
     #[tokio::test(start_paused = true)]
