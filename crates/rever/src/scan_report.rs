@@ -9,11 +9,12 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::panic::{UnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use rever_analysis::endpoints::site_of;
-use rever_analysis::source_scan::{SourceFindings, SourceSecret, scan_sources};
+use rever_analysis::source_scan::{ID, SourceFindings, SourceSecret, UNKNOWN_METHOD, scan_sources};
 use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli, looks_like_value};
 use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
@@ -974,7 +975,7 @@ pub(crate) fn api_source(
         .iter()
         .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
         .collect();
-    let mut found = scan_sources(&bodies);
+    let mut found = guarded(|| scan_sources(&bodies));
     // The API map's static rule (#217) holds here too: a font, a bundle or a Next.js
     // build path named in a script is no API call.
     found.endpoints.retain(|e| {
@@ -988,7 +989,15 @@ pub(crate) fn api_source(
         .constants
         .retain(|c| c.value.starts_with('/') || on_site(&c.value));
     found.sockets.retain(|s| on_site(&s.url));
+    // `/users/me` that a script spells out is not the `/users/{id}` next to it.
+    let spelled: HashSet<&str> = found.endpoints.iter().map(|e| bare_path(&e.url)).collect();
+    let rest: Vec<ApiEndpoint> = seen
+        .iter()
+        .filter(|ep| !spelled.contains(bare_path(&ep.path)))
+        .cloned()
+        .collect();
     for e in &mut found.endpoints {
+        let seen = if e.url.contains(ID) { &rest } else { seen };
         e.seen = seen_in(seen, &e.method, &e.url);
         e.url = scrub(&e.url);
     }
@@ -1019,6 +1028,12 @@ pub(crate) fn api_source(
         }
     }
     found
+}
+
+/// What `pass` finds, or nothing when it panics: it reads scripts nobody trusts, and it
+/// runs on the UI thread. That can cost the table of the report, not the app.
+fn guarded(pass: impl FnOnce() -> SourceFindings + UnwindSafe) -> SourceFindings {
+    catch_unwind(pass).unwrap_or_default()
 }
 
 /// The shared mask (`rever_core::secret_scan::mask`) made stricter for a report that
@@ -1114,26 +1129,34 @@ pub(crate) fn page_path(url: &str) -> String {
     ))
 }
 
-/// Whether the scan saw `method url` in traffic. The query is ignored, and an `:id`
-/// segment of the map matches any segment.
-fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+/// The path of `url` without its query.
+fn bare_path(url: &str) -> &str {
     let path = url_path(url);
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let segs: Vec<&str> = path.split('/').collect();
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
+/// Whether the scan saw `method url` in traffic. The query is ignored. An `:id` segment
+/// of the map matches any segment, and so does what the script computes ([`ID`]) next to
+/// the text it spells out. [`UNKNOWN_METHOD`] matches any method.
+fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+    let fits = |theirs: &str, ours: &str| {
+        theirs == ours
+            || theirs.starts_with(':')
+            || match (ours.split_once(ID), ours.rsplit_once(ID)) {
+                (Some((start, _)), Some((_, end))) => {
+                    theirs.len() > start.len() + end.len()
+                        && theirs.starts_with(start)
+                        && theirs.ends_with(end)
+                }
+                _ => false,
+            }
+    };
+    let segs: Vec<&str> = bare_path(url).split('/').collect();
     seen.iter().any(|ep| {
-        let theirs: Vec<&str> = ep
-            .path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .split('/')
-            .collect();
-        ep.method.eq_ignore_ascii_case(method)
+        let theirs: Vec<&str> = bare_path(&ep.path).split('/').collect();
+        (method == UNKNOWN_METHOD || ep.method.eq_ignore_ascii_case(method))
             && theirs.len() == segs.len()
-            && theirs
-                .iter()
-                .zip(&segs)
-                .all(|(t, s)| t == s || t.starts_with(':'))
+            && theirs.iter().zip(&segs).all(|(t, s)| fits(t, s))
     })
 }
 
@@ -1609,6 +1632,78 @@ pub(crate) mod tests {
         for secret in &found.secrets {
             assert!(!secret.masked.contains("9f8e7d6c5b4a"), "{secret:?}");
         }
+    }
+
+    #[test]
+    fn a_panic_in_the_source_pass_costs_only_its_table() {
+        let found = guarded(|| panic!("a script the pass cannot read"));
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn api_source_knows_a_sent_call_behind_a_computed_segment() {
+        use rever_core::traffic::RequestPatch;
+        let origin = "http://127.0.0.1:8120";
+        let mut store = TrafficStore::default();
+        store.upsert(
+            RequestPatch {
+                request_id: "1".to_owned(),
+                url: Some(format!("{origin}/app.js")),
+                method: Some("GET".to_owned()),
+                resource_type: Some("Script".to_owned()),
+                status: Some(200),
+                response_body: Some(
+                    "const api = (path, options) => fetch(path, options);
+api(`/api/products/${sku}`);
+api(`/api/orders/${number}`);
+api(`/api/orders/${number}/track`);
+api(`/api/export/${id}.txt`);
+api('/api/users/me');
+api(`/api/users/${id}`);
+api('/api/report', init);
+api('/api/carts/mine', init);
+api(`/api/carts/${id}`);"
+                        .to_owned(),
+                ),
+                response_body_base64: Some(false),
+                ..RequestPatch::default()
+            },
+            1,
+        );
+        let target = "http://127.0.0.1:8120/";
+        let calls = store_calls(target, &store);
+        let found = api_source(
+            target,
+            &source_rows(target, &store.live_snapshot(), &calls),
+            &[
+                seen(origin, "GET", "/api/products/KIT-1"),
+                seen(origin, "GET", "/api/orders/:id"),
+                seen(origin, "GET", "/api/export/7.csv"),
+                seen(origin, "GET", "/api/users/me"),
+                seen(origin, "POST", "/api/report"),
+                seen(origin, "GET", "/api/carts/mine"),
+            ],
+            &calls,
+        );
+        let rows: Vec<(&str, &str, bool)> = found
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.seen))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("GET", "/api/products/{id}", true),
+                ("GET", "/api/orders/{id}", true),
+                ("GET", "/api/orders/{id}/track", false),
+                ("GET", "/api/export/{id}.txt", false),
+                ("GET", "/api/users/me", true),
+                ("GET", "/api/users/{id}", false),
+                ("?", "/api/report", true),
+                ("?", "/api/carts/mine", true),
+                ("GET", "/api/carts/{id}", false),
+            ]
+        );
     }
 
     /// Made-up secrets in every place the static pass reads: code, a comment, a URL
