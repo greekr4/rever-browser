@@ -508,6 +508,52 @@ pub struct DialogAnswer {
     pub at: u64,
 }
 
+/// A script, style, frame or `fetch` request a page sent, noted when it goes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentRequest {
+    /// Its place among all the page sent, from 1.
+    pub number: u64,
+    pub url: String,
+    /// When it went out (epoch ms).
+    pub at_ms: u64,
+    /// `fetch` or `XMLHttpRequest`. The load event waits for any other one.
+    pub call: bool,
+}
+
+/// What the engine knows of one page's loads and input. A tool compares two of them to
+/// see what its action set off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadState {
+    /// Navigations of the page since it opened, its first load included: by a link, a
+    /// script, a tool or the history, never those of its frames. One may count twice.
+    pub navigations: u64,
+    /// The last navigation's document is not shown yet: scripts still run in the page
+    /// before it.
+    pub pending: bool,
+    /// The last navigation has not ended: no load event yet, and not stopped either.
+    pub loading: bool,
+    /// The address the pending navigation asked for and when (epoch ms).
+    pub awaited: Option<(String, u64)>,
+    /// How often the page asked for a document. A step in its history may need none.
+    pub asked: u64,
+    /// How often the page came to show another document or another address.
+    pub shown: u64,
+    /// Frames the page painted.
+    pub frames: u64,
+    /// The page has not handled every input event the tools sent.
+    pub input_waits: bool,
+    /// Button presses of the tools the engine dropped, because the page had nothing
+    /// painted where they went.
+    pub input_lost: u64,
+    /// The same for the tools' pointer moves and releases.
+    pub moves_lost: u64,
+    /// The page's last requests, oldest first.
+    pub sent: std::collections::VecDeque<SentRequest>,
+    pub sent_count: u64,
+    /// When a navigation started or ended, or a request went out, last.
+    pub changed_at: Option<std::time::Instant>,
+}
+
 /// What tools may ask of the page they are driving. It addresses the tab the agent
 /// is working in. Every method has a default that reports the operation as
 /// unsupported, so an engine implements what it can and tools degrade with a clear
@@ -550,6 +596,16 @@ pub trait Browser: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async { Err(unsupported("evaluate in a frame")) })
     }
+
+    /// The loads and input of the page with this [`TabInfo::id`], read at once. `None`
+    /// when the engine does not report them.
+    fn load_state(&self, _page: u64) -> Option<LoadState> {
+        None
+    }
+
+    /// The navigation that was pending at `navigations` leads to no page: the page shown
+    /// is not being left.
+    fn leads_nowhere(&self, _page: u64, _navigations: u64) {}
 
     /// The visible page as PNG bytes.
     fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, String>> {

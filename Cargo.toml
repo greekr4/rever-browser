@@ -23,7 +23,10 @@ servo-net = { path = "vendor/servo-net" }
 servo-net-traits = { path = "vendor/servo-net-traits" }
 # The memory report must not take an observable array's proxy for a DOM object.
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
+# Documents kept for going back can be dropped, and none is left behind in the tab.
+servo-constellation = { path = "vendor/servo-constellation" }
 # `<img loading="lazy">`: Servo 0.9 loads every image of a page at once.
+# A document that cannot wait in the session history as it is loads again on the way back.
 # A CSS animation starts when the page is first rendered and not while a stylesheet blocks it.
 servo-script = { path = "vendor/servo-script" }
 # AVIF images: Servo 0.9 decodes none. Needs libdav1d and pkg-config on the build machine.

@@ -160,6 +160,8 @@ impl Browser {
             Err(error) => eprintln!("rever: match & replace was not saved: {error}"),
         }
         rever_scope::match_replace::set_rules(rules);
+        // Going back must not show a page made under the old rules.
+        self.engine.drop_kept_documents();
         self.match_replace = None;
         cx.notify();
     }

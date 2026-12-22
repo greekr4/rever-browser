@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest};
-use rever_tools_api::tool::{TabOwner, ToolContext, ToolDef};
+use rever_tools_api::tool::{TabInfo, TabOwner, ToolContext, ToolDef};
 use rever_tools_api::utils::ToolResult;
 use serde_json::json;
 use tokio::time::Instant;
@@ -15,6 +15,10 @@ use crate::traffic::{resolve_tab, to_summary};
 use crate::{ok_pretty, store};
 
 const POLL: Duration = Duration::from_millis(250);
+/// How often a wait tells the app that an agent still works in the tabs it waits on.
+/// Without a command for 5 seconds a tab counts as left: its frames then come slower,
+/// or not at all when another tab is in front.
+const RENEW: Duration = Duration::from_secs(2);
 const DEFAULT_TIMEOUT_MS: i64 = 8000;
 const MAX_TIMEOUT_MS: i64 = 30000;
 
@@ -97,6 +101,30 @@ async fn own_tabs(
     Some(ids)
 }
 
+/// Keep the tabs a call waits on running, by asking for their address: the tab named, an
+/// outside agent's own tabs, or the tab the tools act on. The user's tab in front is not
+/// the one an agent with tabs of its own waits on.
+async fn keep_running(ctx: &ToolContext, named: Option<u64>, selected: Option<u64>) {
+    let Ok(tabs) = ctx.browser.tabs().await else {
+        return;
+    };
+    let own = named.is_none() && tabs.iter().any(TabInfo::mine);
+    for tab in &tabs {
+        let waited_on = if own {
+            tab.mine()
+        } else {
+            named.or(selected) == Some(tab.id)
+        };
+        // A sleeping tab has no id: it has no page to keep running.
+        if waited_on
+            && tab.id != 0
+            && let Some(page) = ctx.browser.for_tab_number(tab.number)
+        {
+            let _ = page.page().await;
+        }
+    }
+}
+
 async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, String> {
     let given = |key| Ok::<_, String>(args.str(key)?.filter(|value| !value.is_empty()));
     let wanted = Wanted {
@@ -123,7 +151,12 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
     let start = Instant::now();
     let waited_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut renewed: Option<Instant> = None;
     loop {
+        if renewed.is_none_or(|at| at.elapsed() >= RENEW) {
+            renewed = Some(Instant::now());
+            keep_running(ctx, named, selected).await;
+        }
         // The guard is dropped before the sleep: it cannot be held across an await.
         // Agent tabs are read on every poll: a popup a click opened counts too.
         let tabs = own_tabs(ctx, named, selected).await;
@@ -166,9 +199,9 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use rever_tools_api::tool::ToolContext;
+    use rever_tools_api::tool::{BoxFuture, Browser, PageInfo, TabAgent, ToolContext};
     use serde_json::{Value, json};
 
     use super::*;
@@ -299,6 +332,65 @@ mod tests {
             .unwrap();
         assert_eq!(inside, outside);
         assert!(!outside.contains("secret-token-value"), "{outside}");
+    }
+
+    /// Three tabs: the user's in front, one of the calling agent, one of another agent.
+    /// Notes the number of every tab asked for its address.
+    #[derive(Clone, Default)]
+    struct Tabs {
+        target: Option<u32>,
+        asked: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl Browser for Tabs {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let agent_tab = |number, mine| TabInfo {
+                id: u64::from(number),
+                number,
+                opened_by: TabOwner::Agent,
+                agent: Some(TabAgent {
+                    label: String::new(),
+                    gone: false,
+                    mine,
+                }),
+                ..TabInfo::default()
+            };
+            let front = TabInfo {
+                active: true,
+                id: 1,
+                number: 1,
+                ..TabInfo::default()
+            };
+            Box::pin(async move { Ok(vec![front, agent_tab(2, true), agent_tab(3, false)]) })
+        }
+
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            Some(Arc::new(Self {
+                target: Some(number),
+                ..self.clone()
+            }))
+        }
+
+        fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
+            self.asked.lock().unwrap().extend(self.target);
+            Box::pin(async { Err("not read".to_owned()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_keeps_the_tab_it_waits_on_running() {
+        for (args, asked) in [
+            // At once and every 2 seconds.
+            (json!({ "timeoutMs": 5_000 }), vec![2, 2, 2]),
+            (json!({ "timeoutMs": 1_000, "tab": "t1" }), vec![1]),
+        ] {
+            let tabs = Tabs::default();
+            let ctx =
+                ToolContext::new(Arc::default(), Arc::new(tabs.clone()), std::env::temp_dir());
+            let waited = call_json(&WaitForRequest, &ctx, args).await;
+            assert_eq!(waited["timedOut"], json!(true));
+            assert_eq!(*tabs.asked.lock().unwrap(), asked);
+        }
     }
 
     #[tokio::test(start_paused = true)]

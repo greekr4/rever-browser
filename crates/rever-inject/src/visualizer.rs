@@ -25,7 +25,9 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
       transition: opacity 120ms ease;
     }
     .cursor.visible { opacity: 1; }
-    .cursor-corners { position: absolute; inset: 0; animation: cur-spin 4s linear infinite; transition: transform 100ms ease; }
+    .cursor-corners { position: absolute; inset: 0; transition: transform 100ms ease; }
+    /* Only while it is seen: a page with a running animation keeps painting. */
+    .cursor.visible .cursor-corners { animation: cur-spin 4s linear infinite; }
     .cursor-corners::before, .cursor-corners::after,
     .cursor-corners i::before, .cursor-corners i::after {
       content: ''; position: absolute; width: 9px; height: 9px;
@@ -277,6 +279,11 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
   function setCursorPress(pressed) {
     const c = getCursor()
     if (pressed) c.classList.add('press'); else c.classList.remove('press')
+  }
+  // A press that is over before a frame could show it.
+  function tapCursor() {
+    setCursorPress(true)
+    setTimeout(() => setCursorPress(false), 120)
   }
 
   // ── Typing beam ───────────────────────────────────────────────────────────────
@@ -661,7 +668,7 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
   // Object.getOwnPropertyNames / Reflect.ownKeys to hide it from WASM scanners.
   Object.defineProperty(window, '__reverAi', {
     value: {
-      flashRect, flashElement, pulseAt, showCursorAt, setCursorPress, typeKey,
+      flashRect, flashElement, pulseAt, showCursorAt, setCursorPress, tapCursor, typeKey,
       navSweep, scanPage, shutter, evalHudStart, evalHudDone, extractHighlight
     },
     enumerable: false,
@@ -676,12 +683,13 @@ mod tests {
     use super::*;
 
     /// The helpers `window.__reverAi` exposes, in the order the script lists them.
-    const API: [&str; 12] = [
+    const API: [&str; 13] = [
         "flashRect",
         "flashElement",
         "pulseAt",
         "showCursorAt",
         "setCursorPress",
+        "tapCursor",
         "typeKey",
         "navSweep",
         "scanPage",
@@ -712,8 +720,8 @@ mod tests {
         }
         let exposed = format!(
             "    value: {{\n      {},\n      {}\n    }},",
-            API[..6].join(", "),
-            API[6..].join(", ")
+            API[..7].join(", "),
+            API[7..].join(", ")
         );
         assert!(VISUALIZER_INIT_SCRIPT.contains(&exposed));
     }
@@ -725,6 +733,20 @@ mod tests {
             VISUALIZER_INIT_SCRIPT
                 .contains("    enumerable: false,\n    configurable: true,\n    writable: false\n")
         );
+    }
+
+    #[test]
+    fn nothing_animates_without_end_once_the_cursor_and_the_caret_are_hidden() {
+        let endless: Vec<&str> = VISUALIZER_INIT_SCRIPT
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("infinite"))
+            .collect();
+        // The scan card goes away with its element.
+        assert_eq!(endless.len(), 3);
+        for rule in [".cursor.visible ", ".beam.visible ", ".hud-scan "] {
+            assert!(endless.iter().any(|line| line.starts_with(rule)), "{rule}");
+        }
     }
 
     #[test]
