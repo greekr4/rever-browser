@@ -2610,11 +2610,13 @@ mod tests {
                         );
                         continue;
                     }
-                    "/late" => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    "/late" | "/late-once" => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
                     _ => {}
                 }
                 let (header, more) = match path {
-                    "/no-store" | "/once" => ("Cache-Control: no-store\r\n", ""),
+                    "/no-store" | "/once" | "/late-once" => ("Cache-Control: no-store\r\n", ""),
                     "/frame" => ("", "<iframe srcdoc=inner></iframe>"),
                     "/worker" => ("", "<script>new Worker('/worker.js')</script>"),
                     "/loading" => ("", "<img src=/never>"),
@@ -2907,10 +2909,12 @@ mod tests {
     }
 
     /// A script that never ends holds every page of its site. The second address after it
-    /// gets a new thread, whether its page is shown or behind the page of another site.
+    /// gets a new thread, whether its page is shown or behind the page of another site. A
+    /// step in the history that ends the load of that address leaves a tab that still loads.
     fn a_script_that_never_ends_holds_only_one_address(page: &mut Headless) {
         for behind in [false, true] {
             let site = open_site(page);
+            visit(page, &site, "/late-once");
             visit(page, &site, "/a");
             page.evaluate("setTimeout(() => { while (true); }, 0)");
             wait(page, 200);
@@ -2923,17 +2927,26 @@ mod tests {
                 visit(page, &other, "/b");
             }
             page.engine.load(page.tab, site.join("/c").unwrap());
-            wait(page, 3200);
+            wait(page, 9000);
+            if !behind {
+                page.engine.load(page.tab, site.join("/never").unwrap());
+                wait(page, 200);
+                page.engine.back(page.tab);
+                wait(page, 200);
+            }
             page.engine.load(page.tab, site.join("/d").unwrap());
-            wait(page, 500);
+            wait(page, 1000);
             answers(page, WHERE, "/d undefined").unwrap();
+            page.evaluate("window.mark = 'kept'");
             page.engine.back(page.tab);
             let left = if behind {
                 "/b kept"
             } else {
-                "/start undefined"
+                "/late-once undefined"
             };
             answers(page, WHERE, left).unwrap();
+            page.engine.forward(page.tab);
+            answers(page, WHERE, "/d kept").unwrap();
             page.engine.close(page.tab);
         }
     }
