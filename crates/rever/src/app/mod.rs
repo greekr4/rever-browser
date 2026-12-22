@@ -61,7 +61,8 @@ use rever_ui_state::constants::AcpAgentId;
 use crate::permissions::ChatRules;
 use rever_ui_state::spaces::{self as space_rules, SavedSpaces};
 use rever_ui_state::tabs::{
-    STORE_KEY as TABS_KEY, Tab as SessionTab, parse_saved_tabs, serialize_tabs,
+    NEW_TAB_URL, STORE_KEY as TABS_KEY, Tab as SessionTab, address_text, parse_saved_tabs,
+    serialize_tabs,
 };
 use servo::{
     ColorPicker, ContextMenu, ContextMenuAction, EmbedderControl, JSValue, RgbColor, SelectElement,
@@ -96,10 +97,6 @@ mod space;
 mod tab_control;
 mod tools;
 mod upload_arm;
-
-pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
-/// What the "+" button opens, as in TabBar.tsx.
-const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The terminal uses English even when other panels and reports are localized.
 pub(crate) const SCAN_TAB_LANG: Lang = Lang::En;
@@ -1245,10 +1242,10 @@ fn agent_pick_refusal(tab: &Tab) -> Option<String> {
 
 /// The pages to open at start, with the titles their tabs show until they load, and
 /// which of them is shown: the URL of the command line, else the tabs the last run
-/// left open (as Chrome continues where you left off), else the home page.
+/// left open (as Chrome continues where you left off), else a blank tab.
 fn start_pages(asked: Option<Url>, saved: Option<&str>) -> (Vec<(Url, String)>, usize) {
     let home = |url: Option<Url>| {
-        let url = url.unwrap_or_else(|| Url::parse(DEFAULT_URL).expect("the home page is a URL"));
+        let url = url.unwrap_or_else(|| Url::parse(NEW_TAB_URL).expect("the new tab is a URL"));
         (vec![(url, String::new())], 0)
     };
     let Some(saved) = parse_saved_tabs(saved).filter(|_| asked.is_none()) else {
@@ -2986,7 +2983,7 @@ impl Browser {
         );
         views
             .address
-            .update(cx, |input, cx| input.set_text(url, cx));
+            .update(cx, |input, cx| input.set_text(address_text(&url), cx));
 
         let this = cx.weak_entity();
         // The menus read language and theme on every render, so a switch shows at once.
@@ -3917,7 +3914,7 @@ impl Browser {
                     // Do not overwrite what the user is typing.
                     let address = &self.views.address;
                     if tab == active && !address.focus_handle(cx).is_focused(window) {
-                        address.update(cx, |input, cx| input.set_text(url.clone(), cx));
+                        address.update(cx, |input, cx| input.set_text(address_text(&url), cx));
                     }
                     let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
                         continue;
@@ -4245,13 +4242,15 @@ impl Browser {
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
         self.views
             .address
-            .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
+            .update(cx, |input, cx| input.set_text(address_text(url), cx));
         self.navigate(url, cx);
     }
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(url) = Url::parse(NEW_TAB_URL) {
             self.open_tab(url, window, cx);
+            // A blank page takes no text, so typing starts in the address bar.
+            window.focus(&self.views.address.focus_handle(cx), cx);
         }
     }
 
@@ -4343,7 +4342,7 @@ impl Browser {
         let url = self.tabs[index].url.clone();
         self.views
             .address
-            .update(cx, |input, cx| input.set_text(url, cx));
+            .update(cx, |input, cx| input.set_text(address_text(&url), cx));
         self.fit_page(window, cx);
         // The tab paints again now, not at the next network event.
         self.update_painting();
@@ -6607,10 +6606,10 @@ mod tests {
             (urls(&pages), active),
             (vec!["https://asked.test/".to_owned()], 0)
         );
-        // 저장된 것이 없거나 쓸 수 없으면 홈 페이지다.
+        // 저장된 것이 없거나 쓸 수 없으면 빈 탭이다.
         for nothing in [None, Some("{}"), Some(r#"{"tabs":[{"url":"??"}]}"#)] {
             let (pages, active) = start_pages(None, nothing);
-            assert_eq!((urls(&pages), active), (vec![DEFAULT_URL.to_owned()], 0));
+            assert_eq!((urls(&pages), active), (vec!["about:blank".to_owned()], 0));
         }
         // 보던 탭 번호가 범위를 넘으면 마지막 탭이다.
         let far =

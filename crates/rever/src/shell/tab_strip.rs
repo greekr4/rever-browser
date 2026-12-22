@@ -10,7 +10,7 @@ use gpui::{
     px, rgb,
 };
 use rever_ui_kit::theme::Theme;
-use rever_ui_state::tabs::address_text;
+use rever_ui_state::tabs::{NEW_TAB_URL, address_text};
 
 use super::{icon, icon_button};
 use crate::app::{Browser, Layout, TabKind};
@@ -479,7 +479,8 @@ impl Browser {
             })
             .child(agent_ring(
                 self.favicon_ring(index),
-                match tab.favicon.clone() {
+                // Kept for the way forward: a blank tab shows no icon of the page it left.
+                match tab.favicon.clone().filter(|_| tab.url != NEW_TAB_URL) {
                     Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
                     None if tab.kind == TabKind::Client => {
                         icon("client", 16.0, dim).into_any_element()
