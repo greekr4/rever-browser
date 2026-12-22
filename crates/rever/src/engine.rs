@@ -2430,6 +2430,9 @@ mod tests {
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
         an_address_replaces_the_load_under_way(&mut page);
+        an_address_replaces_a_step_that_hangs(&mut page);
+        a_script_that_never_ends_holds_only_one_address(&mut page);
+        a_timer_that_is_due_while_its_page_unloads_ends_quietly(&mut page);
         a_body_that_was_cut_answers_no_other_request(&mut page);
         the_page_that_came_back_keeps_its_title(&mut page);
         a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(&mut page);
@@ -2636,6 +2639,13 @@ mod tests {
                         "<script>addEventListener('pagehide', () => {\
                         const end = Date.now() + 100; while (Date.now() < end);\
                         document.title = 'left'; })</script>",
+                    ),
+                    // Cannot be kept, and has a timer that is due at any moment.
+                    "/due" => (
+                        "Cache-Control: no-store\r\n",
+                        "<script>const loop = new MessageChannel();\
+                        loop.port1.onmessage = () => { setTimeout(() => 0);\
+                        loop.port2.postMessage(0); }; loop.port2.postMessage(0);</script>",
                     ),
                     // Still unloading when the user is back.
                     "/slow-to-leave" => (
@@ -2853,19 +2863,128 @@ mod tests {
         answers(page, "location.pathname", "/loading-frame").unwrap();
         visit(page, &site, "/d");
         page.engine.close(page.tab);
+
+        // The first page of a tab may hang too.
+        page.tab = page
+            .engine
+            .open(site.join("/never").unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        wait(page, 200);
+        visit(page, &site, "/a");
+        page.engine.close(page.tab);
     }
 
-    /// A site whose `/slow` answers come in two halves 600 ms apart, and whose `/broken`
-    /// ends after the first half the first time. Both may be stored, and the server says
-    /// each time that they did not change.
-    fn halves_site() -> Url {
+    /// An address given while a step in the history hangs ends that step and the ones
+    /// behind it. The history goes on from the page that was shown.
+    fn an_address_replaces_a_step_that_hangs(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        visit(page, &site, "/once");
+        visit(page, &site, "/b");
+        // Two steps back, the second one waits for the first.
+        page.engine.back(page.tab);
+        wait(page, 200);
+        page.engine.back(page.tab);
+        wait(page, 200);
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine.close(page.tab);
+
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        visit(page, &site, "/once");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.engine.forward(page.tab);
+        wait(page, 200);
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/start undefined").unwrap();
+        page.engine.close(page.tab);
+    }
+
+    /// A script that never ends holds every page of its site. The second address after it
+    /// gets a new thread, whether its page is shown or behind the page of another site.
+    fn a_script_that_never_ends_holds_only_one_address(page: &mut Headless) {
+        for behind in [false, true] {
+            let site = open_site(page);
+            visit(page, &site, "/a");
+            page.evaluate("setTimeout(() => { while (true); }, 0)");
+            wait(page, 200);
+            if behind {
+                let mut other = site.clone();
+                other.set_host(Some("localhost")).unwrap();
+                // The page that hangs would not say that it is still there.
+                page.engine.load(page.tab, other.join("/b").unwrap());
+                wait(page, 500);
+                visit(page, &other, "/b");
+            }
+            page.engine.load(page.tab, site.join("/c").unwrap());
+            wait(page, 3200);
+            page.engine.load(page.tab, site.join("/d").unwrap());
+            wait(page, 500);
+            answers(page, WHERE, "/d undefined").unwrap();
+            page.engine.back(page.tab);
+            let left = if behind {
+                "/b kept"
+            } else {
+                "/start undefined"
+            };
+            answers(page, WHERE, left).unwrap();
+            page.engine.close(page.tab);
+        }
+    }
+
+    /// A page that unloads clears its timers. One that is due then must find nothing to
+    /// do, and not end the script thread with every page in it.
+    fn a_timer_that_is_due_while_its_page_unloads_ends_quietly(page: &mut Headless) {
+        let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = std::panic::take_hook();
+        let count = panics.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("Script"))
+            {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            hook(info);
+        }));
+        let panics = || panics.load(std::sync::atomic::Ordering::Relaxed);
+        let site = open_site(page);
+        let mut other = site.clone();
+        other.set_host(Some("localhost")).unwrap();
+        // The timer has to come between two messages of the browser, so not every page left
+        // meets it. Each address is of another site: the thread of the page that is left
+        // must not be busy with the new one.
+        for turn in 0..40 {
+            let next = if turn % 2 == 0 { &other } else { &site };
+            page.engine.load(page.tab, next.join("/due").unwrap());
+            let loaded = answers(page, WHERE, "/due undefined");
+            assert_eq!(panics(), 0);
+            loaded.unwrap();
+            page.evaluate("window.mark = 'kept'");
+        }
+        page.engine.close(page.tab);
+        drop(std::panic::take_hook());
+    }
+
+    /// A site whose `/slow` holds the second half of an answer back while the flag is set,
+    /// and whose `/broken` ends after the first half the first time. Both may be stored,
+    /// and the server says each time that they did not change.
+    fn halves_site() -> (Url, Arc<std::sync::atomic::AtomicBool>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = hold.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let broken = broken.clone();
+                let (broken, held) = (broken.clone(), held.clone());
                 std::thread::spawn(move || {
                     let mut request = [0; 4096];
                     let read = stream.read(&mut request).unwrap_or(0);
@@ -2886,8 +3005,8 @@ mod tests {
                         format!("HTTP/1.1 200 OK\r\n{head}Content-Length: {length}\r\n\r\n{first}")
                             .as_bytes(),
                     );
-                    if path == "/slow" {
-                        std::thread::sleep(std::time::Duration::from_millis(600));
+                    while path == "/slow" && held.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     let breaks = path == "/broken"
                         && broken.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -2897,14 +3016,15 @@ mod tests {
                 });
             }
         });
-        Url::parse(&format!("http://{address}/")).unwrap()
+        (Url::parse(&format!("http://{address}/")).unwrap(), hold)
     }
 
     /// A page that was left while it came in, or that broke off, is whole when it is asked
     /// for again, and so is a body that two requests want at the same time.
     fn a_body_that_was_cut_answers_no_other_request(page: &mut Headless) {
         const TEXT: &str = "document.body ? document.body.textContent : ''";
-        let site = halves_site();
+        let (site, hold) = halves_site();
+        let hold = |held| hold.store(held, std::sync::atomic::Ordering::Relaxed);
         let start = site.join("/start").unwrap();
         page.tab = page
             .engine
@@ -2913,25 +3033,35 @@ mod tests {
         answers(page, TEXT, "STARTEND").unwrap();
         for path in ["/slow", "/broken"] {
             let url = site.join(path).unwrap();
+            hold(true);
             page.engine.load(page.tab, url.clone());
             answers(page, TEXT, "START").unwrap_or_else(|seen| panic!("{path}: {seen}"));
             page.engine.load(page.tab, start.clone());
             answers(page, "location.pathname", "/start").unwrap();
+            hold(false);
             page.engine.load(page.tab, url);
             answers(page, TEXT, "STARTEND").unwrap_or_else(|seen| panic!("{path}: {seen}"));
         }
-        // The second request finds the first one still coming in, and then cancelled.
-        page.evaluate(
-            "window.got = ''; (async () => {\
-            const text = async (url, signal) => (await fetch(url, { signal })).text();\
-            const later = () => new Promise((done) => setTimeout(done, 150));\
-            text('/slow?1'); await later(); got += (await text('/slow?1')).slice(-3);\
-            const stop = new AbortController();\
-            text('/slow?2', stop.signal).catch(() => 0); await later();\
-            const second = text('/slow?2'); await later(); stop.abort();\
-            got += (await second).slice(-3); })(); 0",
-        );
-        answers(page, "got", "ENDEND").unwrap();
+        // The second request finds the first one still coming in. That one then ends, is
+        // cancelled, or leaves the cache.
+        for case in ["ends", "stops", "cleared"] {
+            hold(true);
+            page.evaluate(&format!(
+                "window.got = ''; window.stop = new AbortController();\
+                window.text = async (signal) => (await fetch('/slow?{case}', {{ signal }})).text();\
+                text(stop.signal).catch(() => 0);\
+                setTimeout(() => text().then((all) => {{ got = all.slice(-3); }}), 100); 0"
+            ));
+            wait(page, 300);
+            match case {
+                "stops" => drop(page.evaluate("stop.abort()")),
+                "cleared" => page.engine.release_caches(),
+                _ => {}
+            }
+            wait(page, 100);
+            hold(false);
+            answers(page, "got", "END").unwrap_or_else(|seen| panic!("{case}: {seen}"));
+        }
         page.engine.close(page.tab);
     }
 
