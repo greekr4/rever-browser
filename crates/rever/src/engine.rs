@@ -2718,6 +2718,20 @@ mod tests {
         page.evaluate("history.pushState(0, '', '#state')");
         answers(page, WHERE, "/a kept").unwrap();
         visit(page, &site, "/c");
+
+        // Closing the kept pages is no navigation, which a tool would wait for.
+        page.engine.load(page.tab, site.join("/loading").unwrap());
+        answers(page, "location.pathname", "/loading").unwrap();
+        let state = |page: &Headless| {
+            let key = page.engine.webview_u64(page.tab)?;
+            let state = page.engine.page_loads.get(key)?;
+            Some((state.navigations, state.pending))
+        };
+        let before = state(page);
+        assert!(before.is_some_and(|(_, pending)| !pending), "{before:?}");
+        page.engine.drop_kept_documents();
+        wait(page, 200);
+        assert_eq!(state(page), before);
         page.engine.close(page.tab);
     }
 

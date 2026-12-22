@@ -1,6 +1,6 @@
-diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs b/constellation.rs
---- a/constellation.rs	2006-07-24 10:21:28
-+++ b/constellation.rs	2026-12-22 17:38:19
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/constellation.rs b/constellation.rs
+--- a/constellation.rs	2026-12-22 19:00:00
++++ b/constellation.rs	2026-12-22 19:00:00
 @@ -2062,10 +2062,21 @@
                      source_pipeline_id,
                      ScriptToConstellationMessage::GetWebGPUChan(response_sender),
@@ -25,10 +25,11 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
              },
              ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
                  self.handle_iframe_size_msg(webview_id, iframe_sizes)
-@@ -3137,9 +3148,17 @@
+@@ -3136,10 +3147,18 @@
+         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
              return;
          };
- 
++
 +        let webview_id = pipeline.webview_id;
 +
 +        // rever: only a kept document is lost, so the page that is shown stays.
@@ -36,7 +37,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
 +            self.trim_history_to(webview_id, 0);
 +            return;
 +        }
-+
+ 
          // Treat send error the same as receiving a panic message
          self.handle_panic_in_webview(
 -            pipeline.webview_id,
@@ -63,21 +64,49 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
                  self.notify_history_changed(webview_id);
              },
          }
-@@ -4629,6 +4651,13 @@
+@@ -4607,12 +4629,16 @@
+             return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
+         };
+ 
++        // rever: closing the kept documents is no navigation.
++        let navigates = !matches!(traversal_request.direction, TraversalDirection::Back(0));
+         webview
+             .session_history_traversal_request_queue
+             .push_back(traversal_request);
+         // Report the traversal as a navigation before applying it: it may have to wait for a
+         // previous traversal to finish, and nothing else reports its start.
+-        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
++        if navigates {
++            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
++        }
+         self.apply_queued_session_history_traversal_requests(webview_id);
+     }
+ 
+@@ -4628,6 +4654,13 @@
+             FxHashMap::<PipelineId, (Option<HistoryStateId>, ServoUrl)>::default();
          let mut url_to_load = FxHashMap::<PipelineId, ServoUrl>::default();
          let webview_id = traversal_request.webview_id;
- 
++
 +        // rever: `WebView::go_back(0)` goes nowhere. It asks for the documents that are
 +        // kept for going back or forward to be closed now.
 +        if matches!(traversal_request.direction, TraversalDirection::Back(0)) {
 +            self.close_kept_documents(webview_id);
 +            return Some(traversal_request);
 +        }
-+
+ 
          {
              let Some(webview) = self.webviews.get_mut(&webview_id) else {
-                 warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
-@@ -4896,6 +4925,22 @@
+@@ -4874,7 +4907,8 @@
+         while let Some(traversal_request) =
+             self.apply_next_queued_session_history_traversal_request(webview_id)
+         {
+-            completed_any = true;
++            completed_any |=
++                !matches!(traversal_request.direction, TraversalDirection::Back(0));
+             self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
+         }
+ 
+@@ -4896,6 +4930,22 @@
          browsing_context_id: BrowsingContextId,
          new_reloader: NeedsToReload,
      ) -> Option<PipelineId> {
@@ -100,7 +129,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
          let new_pipeline_id = match new_reloader {
              NeedsToReload::No(pipeline_id) => pipeline_id,
              NeedsToReload::Yes(pipeline_id, mut load_data) => {
-@@ -5099,7 +5144,8 @@
+@@ -5099,7 +5149,8 @@
              old_history_state_id: old_state_id,
              old_url,
          };
@@ -110,10 +139,12 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
          self.notify_history_changed(webview_id);
      }
  
-@@ -5874,13 +5920,70 @@
+@@ -5872,15 +5923,72 @@
+                 self.fully_active_descendant_browsing_contexts_iter(change.browsing_context_id)
+                     .any(|nested_ctx| nested_ctx.id == focused_browsing_context_id)
          })
-     }
- 
++    }
++
 +    /// rever: close the documents of the entries that a hash link or `pushState` dropped
 +    /// from the future. Nothing leads back to them: Servo 0.9 kept them until the tab
 +    /// was closed.
@@ -123,8 +154,8 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
 +                self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
 +            }
 +        }
-+    }
-+
+     }
+ 
 +    /// rever: whether the tab or frame of this pipeline shows it. Closing it then leaves
 +    /// the tab empty, and nothing can load in it again.
 +    fn is_shown(&self, pipeline_id: PipelineId) -> bool {
@@ -183,7 +214,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
  
              // The past is stored with older entries at the front.
              // We reverse the iter so that newer entries are at the front and then
-@@ -5910,6 +6013,9 @@
+@@ -5910,6 +6018,9 @@
  
          let mut dead_pipelines = vec![];
          for evicted_id in pipelines_to_evict {
@@ -193,7 +224,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
              let Some(load_data) = self.refresh_load_data(evicted_id) else {
                  continue;
              };
-@@ -5918,6 +6024,7 @@
+@@ -5918,6 +6029,7 @@
              self.close_pipeline(evicted_id, DiscardBrowsingContext::No);
          }
  
@@ -201,7 +232,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
          if let Some(webview) = self.webviews.get_mut(&webview_id) {
              for (alive_id, dead) in dead_pipelines {
                  webview
-@@ -5925,6 +6032,7 @@
+@@ -5925,6 +6037,7 @@
                      .replace_reloader(NeedsToReload::No(alive_id), dead);
              }
          };
@@ -209,7 +240,7 @@ diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs 
      }
  
      #[servo_tracing::instrument(skip_all)]
-@@ -6261,6 +6369,11 @@
+@@ -6261,6 +6374,11 @@
      // Discard the pipeline for a given document, udpdate the joint session history.
      #[servo_tracing::instrument(skip_all)]
      fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
