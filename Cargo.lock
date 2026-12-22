@@ -8257,8 +8257,6 @@ dependencies = [
 [[package]]
 name = "servo-constellation"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6adad68f2692691a0e4ac3db314c3b9128aa7db3d9720974bb192d7582589323"
 dependencies = [
  "accesskit",
  "backtrace",

@@ -1,0 +1,223 @@
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/constellation.rs b/constellation.rs
+--- a/constellation.rs	2006-07-24 10:21:28
++++ b/constellation.rs	2026-12-22 17:38:19
+@@ -2062,10 +2062,21 @@
+                     source_pipeline_id,
+                     ScriptToConstellationMessage::GetWebGPUChan(response_sender),
+                 ),
+-            ScriptToConstellationMessage::TitleChanged(pipeline, title) => {
+-                if let Some(pipeline) = self.pipelines.get_mut(&pipeline) {
++            ScriptToConstellationMessage::TitleChanged(pipeline_id, title) => {
++                if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+                     pipeline.title = title;
+                 }
++                // rever: a page may change its title while it is being left, after the page
++                // that came back has told its own. That one tells it again.
++                if self.is_kept(pipeline_id) &&
++                    let Some(shown) = self.shown_document(webview_id)
++                {
++                    self.send_message_to_pipeline(
++                        shown,
++                        ScriptThreadMessage::GetTitle(shown),
++                        "Asking for the title after closure",
++                    );
++                }
+             },
+             ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
+                 self.handle_iframe_size_msg(webview_id, iframe_sizes)
+@@ -3137,9 +3148,17 @@
+             return;
+         };
+ 
++        let webview_id = pipeline.webview_id;
++
++        // rever: only a kept document is lost, so the page that is shown stays.
++        if self.is_kept(pipeline_id) {
++            self.trim_history_to(webview_id, 0);
++            return;
++        }
++
+         // Treat send error the same as receiving a panic message
+         self.handle_panic_in_webview(
+-            pipeline.webview_id,
++            webview_id,
+             &format!("Send failed ({error})"),
+             &None,
+         );
+@@ -3217,6 +3236,8 @@
+             return warn!("failed pipeline is missing");
+         };
+ 
++        // rever: the crash page closes the kept documents too, so their entries must load.
++        self.trim_history_to(webview_id, 0);
+         self.close_browsing_context_children(
+             webview_id,
+             browsing_context_id,
+@@ -4584,7 +4605,8 @@
+                     old_url,
+                 };
+ 
+-                webview.session_history.push_diff(diff);
++                let dropped = webview.session_history.push_diff(diff);
++                self.close_dropped_documents(dropped);
+                 self.notify_history_changed(webview_id);
+             },
+         }
+@@ -4629,6 +4651,13 @@
+         let mut url_to_load = FxHashMap::<PipelineId, ServoUrl>::default();
+         let webview_id = traversal_request.webview_id;
+ 
++        // rever: `WebView::go_back(0)` goes nowhere. It asks for the documents that are
++        // kept for going back or forward to be closed now.
++        if matches!(traversal_request.direction, TraversalDirection::Back(0)) {
++            self.close_kept_documents(webview_id);
++            return Some(traversal_request);
++        }
++
+         {
+             let Some(webview) = self.webviews.get_mut(&webview_id) else {
+                 warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
+@@ -4896,6 +4925,22 @@
+         browsing_context_id: BrowsingContextId,
+         new_reloader: NeedsToReload,
+     ) -> Option<PipelineId> {
++        // rever: a load of the tab that is still under way belongs to the entry that is
++        // left. If it ended later it would take the place of the page that the user went
++        // back to. A frame's load goes on: the page around it waits for its end.
++        let superseded = self
++            .browsing_contexts
++            .get(&browsing_context_id)
++            .filter(|context| context.parent_pipeline_id.is_none())
++            .and_then(|context| self.webviews.get_mut(&context.webview_id))
++            .map(|webview| {
++                webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
++            })
++            .unwrap_or_default();
++        for change in superseded {
++            self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
++        }
++
+         let new_pipeline_id = match new_reloader {
+             NeedsToReload::No(pipeline_id) => pipeline_id,
+             NeedsToReload::Yes(pipeline_id, mut load_data) => {
+@@ -5099,7 +5144,8 @@
+             old_history_state_id: old_state_id,
+             old_url,
+         };
+-        webview.session_history.push_diff(diff);
++        let dropped = webview.session_history.push_diff(diff);
++        self.close_dropped_documents(dropped);
+         self.notify_history_changed(webview_id);
+     }
+ 
+@@ -5874,13 +5920,70 @@
+         })
+     }
+ 
++    /// rever: close the documents of the entries that a hash link or `pushState` dropped
++    /// from the future. Nothing leads back to them: Servo 0.9 kept them until the tab
++    /// was closed.
++    fn close_dropped_documents(&mut self, dropped: Vec<SessionHistoryDiff>) {
++        for pipeline_id in dropped.iter().filter_map(|diff| diff.alive_new_pipeline()) {
++            if !self.is_shown(pipeline_id) {
++                self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
++            }
++        }
++    }
++
++    /// rever: whether the tab or frame of this pipeline shows it. Closing it then leaves
++    /// the tab empty, and nothing can load in it again.
++    fn is_shown(&self, pipeline_id: PipelineId) -> bool {
++        self.pipelines
++            .get(&pipeline_id)
++            .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
++            .is_some_and(|context| context.pipeline_id == pipeline_id)
++    }
++
++    /// rever: whether the document only waits in the session history: it is not shown, and
++    /// not on its way to be.
++    fn is_kept(&self, pipeline_id: PipelineId) -> bool {
++        !self.is_shown(pipeline_id) &&
++            self.pipelines
++                .get(&pipeline_id)
++                .and_then(|pipeline| self.webviews.get(&pipeline.webview_id))
++                .is_some_and(|webview| !webview.pipeline_is_pending(pipeline_id))
++    }
++
++    fn shown_document(&self, webview_id: WebViewId) -> Option<PipelineId> {
++        self.browsing_contexts
++            .get(&BrowsingContextId::from(webview_id))
++            .map(|context| context.pipeline_id)
++    }
++
++    /// rever: close every document this webview keeps besides the one it shows. One of
++    /// the same site is then garbage in the page's own runtime, so that is collected. One
++    /// of another site takes its script thread with it.
++    fn close_kept_documents(&mut self, webview_id: WebViewId) {
++        if !self.trim_history_to(webview_id, 0) {
++            return;
++        }
++        if let Some(pipeline_id) = self.shown_document(webview_id) {
++            self.send_message_to_pipeline(
++                pipeline_id,
++                ScriptThreadMessage::TriggerGarbageCollection,
++                "Collecting garbage after closure",
++            );
++        }
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn trim_history(&mut self, webview_id: WebViewId) {
++        self.trim_history_to(webview_id, pref!(session_history_max_length) as usize);
++    }
++
++    /// Returns whether a document was closed.
++    fn trim_history_to(&mut self, webview_id: WebViewId, history_length: usize) -> bool {
+         let pipelines_to_evict = {
+             let Some(webview) = self.webviews.get_mut(&webview_id) else {
+-                return warn!("Not trimming history for non-existent WebView ({webview_id:}");
++                warn!("Not trimming history for non-existent WebView ({webview_id:}");
++                return false;
+             };
+-            let history_length = pref!(session_history_max_length) as usize;
+ 
+             // The past is stored with older entries at the front.
+             // We reverse the iter so that newer entries are at the front and then
+@@ -5910,6 +6013,9 @@
+ 
+         let mut dead_pipelines = vec![];
+         for evicted_id in pipelines_to_evict {
++            if self.is_shown(evicted_id) {
++                continue;
++            }
+             let Some(load_data) = self.refresh_load_data(evicted_id) else {
+                 continue;
+             };
+@@ -5918,6 +6024,7 @@
+             self.close_pipeline(evicted_id, DiscardBrowsingContext::No);
+         }
+ 
++        let closed_any = !dead_pipelines.is_empty();
+         if let Some(webview) = self.webviews.get_mut(&webview_id) {
+             for (alive_id, dead) in dead_pipelines {
+                 webview
+@@ -5925,6 +6032,7 @@
+                     .replace_reloader(NeedsToReload::No(alive_id), dead);
+             }
+         };
++        closed_any
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+@@ -6261,6 +6369,11 @@
+     // Discard the pipeline for a given document, udpdate the joint session history.
+     #[servo_tracing::instrument(skip_all)]
+     fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
++        // rever: the user was back before the document had finished unloading. It loads
++        // itself again (`Document::set_activity`).
++        if self.is_shown(pipeline_id) {
++            return;
++        }
+         let Some(load_data) = self.refresh_load_data(pipeline_id) else {
+             return warn!("{}: Discarding closed pipeline", pipeline_id);
+         };

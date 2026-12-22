@@ -1853,6 +1853,8 @@ pub(crate) struct Browser {
     space_shots_at: Instant,
     /// What the process holds, for the development build's overlay.
     pub memory: crate::memory::MemoryWatch,
+    /// Whether the last memory pass found the app over its budget.
+    over_budget: bool,
     /// The link a wheel-button press landed on; its release opens it in a new tab.
     pub wheel_link: Option<Url>,
     /// Page frames shown in the last full second, and the count of the running one.
@@ -3235,6 +3237,7 @@ impl Browser {
             space_shots: Vec::new(),
             space_shots_at: Instant::now(),
             memory: Default::default(),
+            over_budget: false,
             wheel_link: None,
             fps: 0,
             frames: 0,
@@ -3635,6 +3638,14 @@ impl Browser {
         }
         let budget = memory_budget(std::env::var("REVER_MEMORY_BUDGET_MB").ok().as_deref());
         let footprint = crate::memory::footprint().unwrap_or(0);
+        let was_over = std::mem::replace(&mut self.over_budget, footprint > budget);
+        if self.over_budget {
+            self.engine.drop_kept_documents();
+            // That may be enough: a tab is only chosen when the next pass is over too.
+            if !was_over {
+                return;
+            }
+        }
         if let Some(index) = over_budget_victim(&self.tab_states(), footprint, budget) {
             self.sleep_for_memory(index, window);
             cx.notify();

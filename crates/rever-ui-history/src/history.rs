@@ -57,18 +57,26 @@ impl HistoryStore {
         self.push_at(entry, now_ms());
     }
 
-    /// [`push`](Self::push) with the clock passed in.
+    /// [`push`](Self::push) with the clock passed in. A visit without a title takes the
+    /// last one known for its address: going back to a page that was kept does not
+    /// report a title when it is the same as that of the page left.
     pub fn push_at(&mut self, entry: NewHistoryEntry, now_ms: u64) {
         let repeat = self
             .entries
             .last()
             .is_some_and(|last| last.tab_id == entry.tab_id && last.url == entry.url);
         if !repeat {
+            let title = if entry.title.is_empty() {
+                let known = self.entries.iter().rev().find(|old| old.url == entry.url);
+                known.map(|old| old.title.clone()).unwrap_or_default()
+            } else {
+                entry.title
+            };
             self.entries.push(HistoryEntry {
                 id: new_id('h', now_ms),
                 tab_id: entry.tab_id,
                 url: entry.url,
-                title: entry.title,
+                title,
                 visited_at: now_ms,
             });
             let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
@@ -217,6 +225,18 @@ mod tests {
         store.push_at(visit("t1", "https://b.test/", "B"), 2);
         store.push_at(visit("t1", "https://a.test/", "A"), 3);
         assert_eq!(store.entries().len(), 3);
+    }
+
+    #[test]
+    fn visit_without_title_takes_last_title_of_its_address() {
+        let mut store = empty_store();
+        store.push_at(visit("t1", "https://a.test/", "Shop"), 1);
+        store.push_at(visit("t1", "https://a.test/item", ""), 2);
+        store.push_at(visit("t1", "https://a.test/", ""), 3);
+        let titles: Vec<_> = store.entries().iter().map(|entry| &entry.title).collect();
+        assert_eq!(titles, ["Shop", "", "Shop"]);
+        store.update_title("t1", "https://a.test/", "New");
+        assert_eq!(store.entries()[2].title, "New");
     }
 
     #[test]

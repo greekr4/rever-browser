@@ -206,7 +206,7 @@ class Event {
 }
 
 function makeView(extra) {
-  return Object.assign({ getComputedStyle: computedStyle, Event, innerWidth: 1000, innerHeight: 800 }, extra)
+  return Object.assign({ getComputedStyle: computedStyle, Event, innerWidth: 1000, innerHeight: 800, addEventListener() {} }, extra)
 }
 
 // ---- the page ---------------------------------------------------------------

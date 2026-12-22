@@ -34,6 +34,11 @@ fn flip_rows(pixels: &mut [u8], stride: usize) {
 /// `REVER_DEBUGGING_SERVER=1` starts Servo's debugging server, for the breakpoint tools.
 const DEBUGGING_SERVER_ENV: &str = "REVER_DEBUGGING_SERVER";
 
+/// How many documents a tab keeps alive behind the one it shows, and ahead of it: going
+/// back to one takes a frame and no load. Servo's 20 let a tab that had walked through
+/// news sites hold 16GB. A long Wikipedia article costs about 27MB.
+const KEPT_DOCUMENTS: i64 = 1;
+
 /// How many addresses the in-memory HTTP cache answers for.
 const HTTP_CACHE_ADDRESSES: u64 = 1000;
 
@@ -602,10 +607,7 @@ impl Engine {
             // Web-platform features Servo ships but leaves off by default (see
             // `enable_web_features`). React/editor sites fail without them.
             .preferences(servo::Preferences {
-                // Servo keeps the last 20 documents of every tab alive for an instant
-                // "back", and as many ahead: a tab that had walked through news sites
-                // held 16GB. None is kept: going back loads the page again.
-                session_history_max_length: 0,
+                session_history_max_length: KEPT_DOCUMENTS,
                 // The breakpoint tools drive pages through Servo's debugging server.
                 // It keeps the source of every script and every console message of
                 // every page visited, for a client that may attach later: 60MB after
@@ -848,15 +850,27 @@ impl Engine {
         if let Some(report) = self.memory.lock().ok().and_then(|mut slot| slot.take()) {
             events.push(EngineEvent::Memory(report));
         }
+        address_first(&mut events);
         events
     }
 
-    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache.
+    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache and the
+    /// documents kept for going back.
     // shortcut: WebRender's own memory pressure call (a servo-paint patch) freed
     // nothing measurable on Wikipedia tabs, so it is not made; try it again for
     // image-heavy pages.
     pub fn release_caches(&self) {
         self.servo.network_manager().clear_cache();
+        self.drop_kept_documents();
+    }
+
+    /// Close the documents every tab keeps for going back; going back then loads the page
+    /// again. Costs nothing when none is kept.
+    pub fn drop_kept_documents(&self) {
+        for page in &self.pages {
+            // No step at all: our servo-constellation patch closes them for it.
+            page.webview.go_back(0);
+        }
     }
 
     /// Ask Servo what each page holds; the answer comes as [`EngineEvent::Memory`].
@@ -1028,6 +1042,8 @@ impl Engine {
         self.servo
             .site_data_manager()
             .set_cookie_for_url(url, cookie, None);
+        // A kept page was made for the session of before.
+        self.drop_kept_documents();
     }
 
     /// Clear the localStorage and sessionStorage of the origin of `url` and of no
@@ -1050,6 +1066,8 @@ impl Engine {
             .site_data_manager()
             .clear_storage_for_origin(url, which)
             .ok_or("the storage of this origin could not be cleared")?;
+        // A kept page still shows what it had read.
+        self.drop_kept_documents();
         Ok((
             held.contains(servo::StorageType::Local),
             held.contains(servo::StorageType::Session),
@@ -1078,6 +1096,8 @@ impl Engine {
     fn apply_user_agent(&self, user_agent: &str) {
         self.servo
             .set_preference("user_agent", PrefValue::Str(user_agent.to_owned()));
+        // A kept page was made for the other identity.
+        self.drop_kept_documents();
     }
 
     /// The port of Servo's debugging server and the token that admits a client;
@@ -1309,6 +1329,8 @@ impl Engine {
         let script_id = self.next_script.to_string();
         self.next_script += 1;
         self.init_scripts.push((script_id.clone(), id, script));
+        // A kept page was made without the script.
+        self.drop_kept_documents();
         Some(script_id)
     }
 
@@ -1325,6 +1347,7 @@ impl Engine {
         if let Some(page) = self.page(tab) {
             page.scripts.remove_script(script);
         }
+        self.drop_kept_documents();
         true
     }
 
@@ -1339,6 +1362,12 @@ impl Engine {
 const ZOOM_STEPS: [f32; 15] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
+
+/// Titles and icons last. On the way back to a kept page its address and its title come
+/// at once and over two channels, and the app files a title under the address it knows.
+fn address_first(events: &mut [EngineEvent]) {
+    events.sort_by_key(|event| matches!(event, EngineEvent::Title(..) | EngineEvent::Favicon(..)));
+}
 
 /// Servo hands the icon in one of several layouts; the tab strip wants RGBA.
 fn page_theme(dark: bool) -> Theme {
@@ -1386,6 +1415,33 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_address_comes_before_the_title_and_icon_of_its_page() {
+        let tab = TabId(1);
+        let mut events = vec![
+            EngineEvent::Title(tab, "first".to_owned()),
+            EngineEvent::Opened {
+                id: tab,
+                opener: TabId(0),
+            },
+            EngineEvent::Favicon(tab, RgbaImage::new(1, 1)),
+            EngineEvent::Url(tab, "https://a.test/".to_owned()),
+            EngineEvent::Title(tab, "second".to_owned()),
+        ];
+        address_first(&mut events);
+        let order: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                EngineEvent::Title(_, title) => title.as_str(),
+                EngineEvent::Opened { .. } => "opened",
+                EngineEvent::Favicon(..) => "icon",
+                EngineEvent::Url(..) => "address",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, ["opened", "address", "first", "icon", "second"]);
     }
 
     #[test]
@@ -1936,6 +1992,11 @@ mod tests {
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
+        going_back_shows_the_page_that_was_left(&mut page);
+        going_back_ends_the_load_under_way(&mut page);
+        the_page_that_came_back_keeps_its_title(&mut page);
+        a_page_that_cannot_wait_is_loaded_again_on_the_way_back(&mut page);
+        a_page_left_for_good_is_closed(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
@@ -1988,25 +2049,28 @@ mod tests {
     /// Windows Servo still holds for pages that were left: its memory report names
     /// each `url(…)-zombie-N`.
     fn zombie_windows(page: &mut Headless) -> usize {
+        windows(page, |name| name.contains("-zombie-"))
+    }
+
+    /// Windows in Servo's memory report whose name there is `wanted`.
+    fn windows(page: &mut Headless, wanted: fn(&str) -> bool) -> usize {
         use servo::profile_traits::mem::MemoryReportResult;
         let answer = Arc::new(Mutex::new(None));
         let slot = answer.clone();
         let answered = servo_base::generic_channel::GenericCallback::new(
             move |result: Result<MemoryReportResult, _>| {
                 let Ok(result) = result else { return };
-                let zombies = result
+                let found = result
                     .results
                     .into_iter()
                     .flat_map(|process| process.reports)
                     .filter(|report| {
-                        report.path.iter().any(|part| part.contains("-zombie-"))
-                            && report
-                                .path
-                                .last()
-                                .is_some_and(|part| part.starts_with("Window "))
+                        // `.., url(<address>)-<n>, Window [<count>]`
+                        matches!(report.path.as_slice(), [.., name, kind]
+                            if wanted(name) && kind.starts_with("Window "))
                     })
                     .count();
-                *slot.lock().unwrap() = Some(zombies);
+                *slot.lock().unwrap() = Some(found);
             },
         )
         .unwrap();
@@ -2066,6 +2130,291 @@ mod tests {
             zombies <= 2,
             "{zombies} of {DATABASE_ROUNDS} pages that opened a database are still held"
         );
+        page.engine.close(page.tab);
+    }
+
+    /// A site whose pages say `loaded` in `window.first` and keep the longest time their
+    /// timer stood still in `window.gap`. The path names what else a page has.
+    fn history_site() -> Url {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+                match path {
+                    "/never" => {
+                        unanswered.push(stream);
+                        continue;
+                    }
+                    "/events" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                        );
+                        unanswered.push(stream);
+                        continue;
+                    }
+                    "/worker.js" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\
+                            Content-Length: 1\r\nConnection: close\r\n\r\n0",
+                        );
+                        continue;
+                    }
+                    "/late" => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    _ => {}
+                }
+                let (header, more) = match path {
+                    "/no-store" => ("Cache-Control: no-store\r\n", ""),
+                    "/frame" => ("", "<iframe srcdoc=inner></iframe>"),
+                    "/worker" => ("", "<script>new Worker('/worker.js')</script>"),
+                    "/loading" => ("", "<img src=/never>"),
+                    "/stream" => ("", "<script>new EventSource('/events')</script>"),
+                    "/database" => ("", "<script>indexedDB.open('waits', 1)</script>"),
+                    "/request" => ("", "<script>onload = () => fetch('/never')</script>"),
+                    "/blob" => ("", "<script>window.blob = new Blob(['text'])</script>"),
+                    "/renames" => (
+                        "",
+                        "<script>addEventListener('pagehide', () => {\
+                        const end = Date.now() + 100; while (Date.now() < end);\
+                        document.title = 'left'; })</script>",
+                    ),
+                    // Still unloading when the user is back.
+                    "/slow-to-leave" => (
+                        "",
+                        "<script>addEventListener('unload', () => {\
+                        const end = Date.now() + 500; while (Date.now() < end); })</script>",
+                    ),
+                    _ => ("", ""),
+                };
+                let body = format!(
+                    "<!doctype html><title>{path}</title><button>go</button>{more}<script>\
+                    let last = Date.now(); window.gap = 0;\
+                    setInterval(() => {{ const now = Date.now();\
+                    gap = Math.max(gap, now - last); last = now; }}, 10);\
+                    onresize = () => {{ window.resized = true }};\
+                    window.first = 'loaded';</script>"
+                );
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{header}Content-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Url::parse(&format!("http://{address}/")).unwrap()
+    }
+
+    /// Wait until the page answers `wanted` to `script`; says what it answered last.
+    fn answers(page: &mut Headless, script: &str, wanted: &str) -> Result<(), String> {
+        let wanted = format!("Ok(String({wanted:?}))");
+        let mut seen = String::new();
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(10) {
+            seen = page.evaluate(script);
+            if seen == wanted {
+                return Ok(());
+            }
+        }
+        Err(format!("{script}: {seen} and not {wanted}"))
+    }
+
+    /// The path of the page shown once it has loaded, and what [`visit`] left there.
+    const WHERE: &str = "document.readyState === 'complete' && window.first === 'loaded' \
+        ? location.pathname + ' ' + window.mark : 'loading'";
+
+    /// Load `path` in the open tab and leave a mark, which a page loaded again has not.
+    fn visit(page: &mut Headless, site: &Url, path: &str) {
+        page.engine.load(page.tab, site.join(path).unwrap());
+        answers(page, WHERE, &format!("{path} undefined")).unwrap();
+        page.evaluate("window.mark = 'kept'");
+    }
+
+    fn wait(page: &mut Headless, millis: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        page.spin(|_| std::time::Instant::now() >= until);
+    }
+
+    fn open_site(page: &mut Headless) -> Url {
+        let site = history_site();
+        page.tab = page
+            .engine
+            .open(site.join("/start").unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        answers(page, WHERE, "/start undefined").unwrap();
+        site
+    }
+
+    /// A tab keeps the document it left, with its state and without running it, and as
+    /// many as [`KEPT_DOCUMENTS`]. The app can drop them.
+    fn going_back_shows_the_page_that_was_left(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        // Whatever the snapshot put into the page is of the time before.
+        page.through_bridge(|browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser,
+                std::env::temp_dir(),
+            );
+            let snapshot = registry.find("browser_snapshot").unwrap();
+            let _ = snapshot.call(&ctx, serde_json::json!({})).await;
+        });
+        let refs = "String(window.__reverSnapshot.refs.size)";
+        answers(page, refs, "1").unwrap();
+        visit(page, &site, "/b");
+        page.engine.resize(page.tab, PhysicalSize::new(500, 300));
+        wait(page, 600);
+
+        page.shown = None;
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        answers(page, refs, "0").unwrap();
+        answers(page, "String(window.gap >= 500)", "true").unwrap();
+        answers(page, "String(window.resized)", "true").unwrap();
+        assert!(
+            page.spin(|page| page.shown.is_some()),
+            "the page that came back was not painted"
+        );
+
+        page.engine.forward(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+
+        // One document is kept: the page before it loads again.
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a undefined").unwrap();
+
+        visit(page, &site, "/d");
+        page.evaluate("window.mark = 'kept'");
+        visit(page, &site, "/e");
+        page.engine.drop_kept_documents();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/d undefined").unwrap();
+        // The cap holds again after that.
+        visit(page, &site, "/f");
+        visit(page, &site, "/g");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/f kept").unwrap();
+        page.engine.close(page.tab);
+    }
+
+    /// Going back ends the load under way: the page that came back stays and counts as
+    /// loaded, and the tab still loads.
+    fn going_back_ends_the_load_under_way(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        page.engine.load(page.tab, site.join("/loading").unwrap());
+        answers(page, "location.pathname", "/loading").unwrap();
+        assert!(!page.engine.loaded(page.tab));
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        assert!(
+            page.spin(|page| page.engine.loaded(page.tab)),
+            "the page that came back was not reported as loaded"
+        );
+
+        visit(page, &site, "/b");
+        page.evaluate("location.replace('/late')");
+        wait(page, 100);
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        wait(page, 900);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.evaluate("history.pushState(0, '', '#state')");
+        answers(page, WHERE, "/a kept").unwrap();
+        visit(page, &site, "/c");
+        page.engine.close(page.tab);
+    }
+
+    /// A page that changes its title while it is left does not rename the one that came
+    /// back. They are of two sites, so nothing orders the two titles.
+    fn the_page_that_came_back_keeps_its_title(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        let mut other = site.clone();
+        other.set_host(Some("localhost")).unwrap();
+        visit(page, &other, "/renames");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        wait(page, 400);
+        let title = page.engine.page(page.tab).unwrap().webview.page_title();
+        assert_eq!(title.as_deref(), Some("/a"));
+        page.engine.close(page.tab);
+    }
+
+    /// Servo does not pause what these pages have, and a page that must not be stored is
+    /// not to come back after a sign-out.
+    fn a_page_that_cannot_wait_is_loaded_again_on_the_way_back(page: &mut Headless) {
+        let site = open_site(page);
+        for path in [
+            "/no-store",
+            "/frame",
+            "/worker",
+            "/stream",
+            "/database",
+            "/request",
+            "/blob",
+            "/slow-to-leave",
+        ] {
+            visit(page, &site, path);
+            let next = site.join("/next").unwrap();
+            page.engine.load(page.tab, next.clone());
+            assert!(
+                page.spin(|page| {
+                    let shown = page
+                        .engine
+                        .page(page.tab)
+                        .and_then(|page| page.webview.url());
+                    shown.is_some_and(|url| url.as_str() == next.as_str())
+                }),
+                "{path} was not left"
+            );
+            // At once: the page may still be unloading, and must not be closed while it
+            // is the one shown.
+            page.engine.back(page.tab);
+            answers(page, WHERE, &format!("{path} undefined")).unwrap();
+        }
+        page.engine.close(page.tab);
+    }
+
+    /// A page that `pushState` or a hash link takes out of the history is closed. Servo
+    /// 0.9 kept its document until the tab was closed.
+    fn a_page_left_for_good_is_closed(page: &mut Headless) {
+        let site = open_site(page);
+        for (path, step) in [
+            ("/dropped-by-state", "history.pushState(0, '', '#state')"),
+            ("/dropped-by-hash", "location.hash = 'hash'"),
+        ] {
+            visit(page, &site, path);
+            page.engine.back(page.tab);
+            answers(page, "location.pathname", "/start").unwrap();
+            let live = |page: &mut Headless| {
+                windows(page, |name| {
+                    name.contains("/dropped-by-") && !name.contains("-zombie-")
+                })
+            };
+            assert_eq!(live(page), 1, "{path} waits ahead");
+            page.evaluate(step);
+            let started = std::time::Instant::now();
+            while live(page) > 0 {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "{path} is still alive"
+                );
+            }
+        }
         page.engine.close(page.tab);
     }
 
