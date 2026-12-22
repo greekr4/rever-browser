@@ -10,15 +10,18 @@ use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
-    JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest, PrefValue,
-    RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext, Theme,
-    UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand,
-    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, InputEventId, InputEventResult,
+    JSValue, JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest,
+    PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext,
+    Theme, UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId,
+    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
 use url::Url;
+
+use crate::page_loads::PageLoads;
 
 /// GL hands a frame over bottom row first: put the rows `stride` bytes long upright.
 fn flip_rows(pixels: &mut [u8], stride: usize) {
@@ -208,7 +211,7 @@ type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(Option<u64>, WebResourceLoad)>>>
 
 /// A WebView id hashed to a u64: the same fixed-seed hash the network tap stamps
 /// onto captured requests, so a request the app answers itself names its tab too.
-fn webview_key(id: WebViewId) -> u64 {
+pub(crate) fn webview_key(id: WebViewId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     id.hash(&mut hasher);
@@ -225,6 +228,7 @@ struct Delegate {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    page_loads: PageLoads,
     notifications: Rc<Cell<bool>>,
     ime_control: ImeControl,
 }
@@ -236,7 +240,8 @@ impl Delegate {
 }
 
 impl WebViewDelegate for Delegate {
-    fn notify_new_frame_ready(&self, _: WebView) {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        self.page_loads.painted(webview_key(webview.id()));
         self.push(EngineEvent::FrameReady(self.tab));
     }
 
@@ -268,6 +273,7 @@ impl WebViewDelegate for Delegate {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
             }))
@@ -277,6 +283,7 @@ impl WebViewDelegate for Delegate {
         if rever_scope::fence::is_scan_tab(webview_key(parent.id())) {
             rever_scope::fence::add_scan_tab(webview_key(webview.id()));
         }
+        self.page_loads.opened(webview_key(webview.id()));
         self.opened.borrow_mut().push(Page {
             id,
             webview,
@@ -296,6 +303,8 @@ impl WebViewDelegate for Delegate {
     }
 
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        self.page_loads
+            .sent(webview_key(webview.id()), &load.request);
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
             hook(Some(webview_key(webview.id())), load);
         }
@@ -333,13 +342,25 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
+    fn notify_load_status_changed(&self, webview: WebView, status: servo::LoadStatus) {
+        self.page_loads.status(webview_key(webview.id()), status);
         if matches!(status, servo::LoadStatus::Started) {
             self.push(EngineEvent::LoadStarted(self.tab));
         }
     }
 
-    fn notify_url_changed(&self, _: WebView, url: Url) {
+    fn notify_input_event_handled(
+        &self,
+        webview: WebView,
+        event: InputEventId,
+        result: InputEventResult,
+    ) {
+        self.page_loads
+            .handled(webview_key(webview.id()), event, result);
+    }
+
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        self.page_loads.shows(webview_key(webview.id()), &url);
         self.push(EngineEvent::Url(self.tab, url.into()));
     }
 
@@ -652,6 +673,9 @@ pub struct Engine {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    page_loads: PageLoads,
+    /// Where Servo reports the navigations of the pages to `page_loads`.
+    load_status: Option<generic_channel::GenericSender<WebDriverLoadStatusMessage>>,
     /// Pages may show notifications (the menu's switch).
     notifications: Rc<Cell<bool>>,
     /// Set while a native text control (`<input>`/`<textarea>`) is focused; see
@@ -675,10 +699,12 @@ impl Engine {
     /// on the main thread.
     /// `profile_dir` is where Servo keeps its persistent state (cookies, HSTS,
     /// auth cache) between runs.
+    /// `page_loads` is kept up to date with every page's loads and input.
     pub fn new(
         wake: impl Fn() + Send + Sync + 'static,
         scale: f32,
         profile_dir: std::path::PathBuf,
+        page_loads: PageLoads,
     ) -> Self {
         // Servo's TLS stack needs a process-wide crypto provider; GPUI may have installed one already.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -746,6 +772,8 @@ impl Engine {
             opened: Rc::default(),
             controls: Rc::default(),
             loads,
+            load_status: page_loads.listen(),
+            page_loads,
             notifications: Rc::default(),
             ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
@@ -825,11 +853,14 @@ impl Engine {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
+        self.page_loads.opened(webview_key(webview.id()));
+        self.watch_loads(&webview);
         self.pages.push(Page {
             id,
             webview,
@@ -843,6 +874,17 @@ impl Engine {
             shown: Default::default(),
         });
         Ok(())
+    }
+
+    /// Have Servo report the page's navigations to `page_loads`.
+    fn watch_loads(&self, webview: &WebView) {
+        if let Some(sender) = &self.load_status {
+            self.servo
+                .execute_webdriver_command(WebDriverCommandMsg::AddLoadStatusSender(
+                    webview.id(),
+                    sender.clone(),
+                ));
+        }
     }
 
     /// Whether the tab is being painted ([`Engine::set_painting`]).
@@ -916,6 +958,9 @@ impl Engine {
     }
 
     pub fn close(&mut self, id: TabId) {
+        if let Some(page) = self.webview_u64(id) {
+            self.page_loads.closed(page);
+        }
         self.pages.retain(|page| page.id != id);
     }
 
@@ -947,6 +992,7 @@ impl Engine {
         // A window a page opened has not been told the color scheme yet.
         for page in self.opened.borrow().iter() {
             page.webview.notify_theme_change(page_theme(self.dark));
+            self.watch_loads(&page.webview);
         }
         self.pages.append(&mut self.opened.borrow_mut());
         let mut events = std::mem::take(&mut *self.events.borrow_mut());
@@ -1267,6 +1313,7 @@ impl Engine {
 
     pub fn reload(&self, id: TabId) {
         if let Some(page) = self.page(id) {
+            self.page_loads.reloads(webview_key(page.webview.id()));
             page.webview.reload();
         }
     }
@@ -1466,6 +1513,22 @@ impl Engine {
             page.input_at.set(Some(std::time::Instant::now()));
             page.frames.set_slow(false);
             page.webview.notify_input_event(event);
+        }
+    }
+
+    /// [`Engine::input`] for a tool, which reads in `page_loads` when the page is done
+    /// with the events.
+    pub fn tool_input(&self, id: TabId, events: Vec<InputEvent>) {
+        if let Some(page) = self.page(id) {
+            let sent = events
+                .into_iter()
+                .map(|event| {
+                    let press = matches!(&event, InputEvent::MouseButton(button)
+                        if button.action == servo::MouseButtonAction::Down);
+                    (page.webview.notify_input_event(event), press)
+                })
+                .collect();
+            self.page_loads.input(webview_key(page.webview.id()), sent);
         }
     }
 }
@@ -1671,7 +1734,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rever-engine-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self {
-                engine: Engine::new(|| {}, 1.0, dir.join("profile")),
+                engine: Engine::new(|| {}, 1.0, dir.join("profile"), PageLoads::default()),
                 tab: TabId(0),
                 shown: None,
                 cursor_events: 0,
@@ -1725,7 +1788,10 @@ mod tests {
         {
             let (commands, mut queue) = futures::channel::mpsc::unbounded();
             let (wake, _wakes) = futures::channel::mpsc::unbounded();
-            let work = work(Arc::new(crate::bridge::AppBrowser::new(commands, wake)));
+            let loads = self.engine.page_loads.clone();
+            let work = work(Arc::new(crate::bridge::AppBrowser::new(
+                commands, wake, loads,
+            )));
             let worker = std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1759,9 +1825,16 @@ mod tests {
                         })
                 }
                 Command::Input(_, input, answer) => {
-                    for event in crate::bridge::input_events(&input, 1.0) {
-                        self.engine.input(self.tab, event);
-                    }
+                    let events = crate::bridge::input_events(&input, 1.0);
+                    self.engine.tool_input(self.tab, events);
+                    let _ = answer.send(Ok(()));
+                }
+                Command::Navigate(_, url, answer) => {
+                    self.engine.load(self.tab, Url::parse(&url).unwrap());
+                    let _ = answer.send(Ok(()));
+                }
+                Command::Back(_, answer) => {
+                    self.engine.back(self.tab);
                     let _ = answer.send(Ok(()));
                 }
                 Command::Viewport(answer) => {
@@ -1771,7 +1844,7 @@ mod tests {
                 Command::Tabs(answer) => {
                     let tab = rever_tools_api::tool::TabInfo {
                         active: true,
-                        id: 1,
+                        id: self.engine.webview_u64(self.tab).unwrap_or(0),
                         number: 1,
                         ..Default::default()
                     };
@@ -2132,6 +2205,147 @@ mod tests {
         );
     }
 
+    /// A site with a first page, and a second one its server takes 600 ms to answer.
+    /// `/empty` answers without a page and `/moved` leads to the second page.
+    fn slow_site() -> String {
+        use std::io::{Read, Write};
+        const FIRST: &str = "<!doctype html><title>first</title>\
+            <a href=/second>Second</a><button id=b>Act</button>\
+            <script>window.log = [];\
+            for (const type of ['mouseover', 'mousedown', 'mouseup', 'click'])\
+            document.getElementById('b').addEventListener(type, (e) => log.push(type + e.isTrusted));\
+            </script>";
+        const SECOND: &str = "<!doctype html><title>second</title><button>There</button>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    if path == "/second" {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                    }
+                    let (status, header, body) = match path {
+                        "/" => ("200 OK", "", FIRST),
+                        "/second" => ("200 OK", "", SECOND),
+                        "/moved" => ("302 Found", "Location: /second\r\n", ""),
+                        _ => ("204 No Content", "", ""),
+                    };
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{header}\
+                            Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    /// Every action answers with the page it led to, never with the one it left, and an
+    /// action that leads nowhere does not wait for a page.
+    fn actions_answer_with_the_page_they_led_to(page: &mut Headless) {
+        let site = slow_site();
+        page.tab = page
+            .engine
+            .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        page.shown = None;
+        assert!(page.spin(|page| page.shown.is_some()), "never painted");
+        let steps = page.through_bridge(|browser| async move {
+            use serde_json::json;
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser.clone(),
+                std::env::temp_dir(),
+            );
+            let mut steps: Vec<(&str, String, u128)> = Vec::new();
+            let mut call = async |step: &'static str, name: &str, args: serde_json::Value| {
+                let start = std::time::Instant::now();
+                let result = registry.find(name).unwrap().call(&ctx, args).await;
+                let took = start.elapsed().as_millis();
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                steps.push((step, text.clone(), took));
+                text.clone()
+            };
+            let first = call("look", "browser_snapshot", json!({})).await;
+            let button = ref_of(&first, "button");
+            call("act", "browser_click", json!({ "ref": button })).await;
+            let log = browser.evaluate("log.join()").await;
+            // The cursor a click shows hides after 1.5 s and fades out: the page rests then.
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            let id = browser.tabs().await.unwrap()[0].id;
+            let frames = || browser.load_state(id).map(|state| state.frames);
+            let before = frames();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let rested = (before, frames());
+            let first = call("look", "browser_snapshot", json!({})).await;
+            let link = ref_of(&first, "link");
+            call("click", "browser_click", json!({ "ref": link })).await;
+            let first = call("back", "browser_history", json!({ "direction": "back" })).await;
+            let link = ref_of(&first, "link");
+            let enter = json!({ "key": "Enter", "ref": link });
+            call("key", "browser_press_key", enter).await;
+            let first = call("back", "browser_history", json!({ "direction": "back" })).await;
+            assert!(first.contains("title: first"), "{first}");
+            for (step, path) in [("empty", "empty"), ("same", ""), ("moved", "moved")] {
+                let url = format!("{site}{path}");
+                call(step, "browser_navigate", json!({ "url": url })).await;
+            }
+            browser
+                .evaluate("history.pushState(1, '', '#here')")
+                .await
+                .unwrap();
+            call("inside", "browser_history", json!({ "direction": "back" })).await;
+            browser.evaluate("history.pushState(1, '')").await.unwrap();
+            call("step", "browser_history", json!({ "direction": "back" })).await;
+            (steps, log, rested)
+        });
+        page.engine.close(page.tab);
+        let (steps, log, rested) = steps;
+        for (step, text, took) in &steps {
+            eprintln!(
+                "{step}: {took} ms, {}",
+                text.lines().next().unwrap_or_default()
+            );
+        }
+        let of = |name: &str| {
+            let (_, text, took) = steps.iter().find(|(step, ..)| *step == name).unwrap();
+            (text.as_str(), *took)
+        };
+        assert_eq!(
+            log,
+            Ok("mouseovertrue,mousedowntrue,mouseuptrue,clicktrue".into())
+        );
+        assert!(rested.0.is_some_and(|frames| frames > 0), "{rested:?}");
+        assert_eq!(rested.0, rested.1, "the hidden cursor still animates");
+        for step in ["click", "key", "moved"] {
+            let (text, took) = of(step);
+            assert!(text.contains("title: second"), "{step}: {text}");
+            assert!((600..2500).contains(&took), "{step}: {took}");
+        }
+        assert!(of("back").0.contains("title: first"), "{}", of("back").0);
+        for (step, title) in [
+            ("empty", "first"),
+            ("same", "first"),
+            ("inside", "second"),
+            ("step", "second"),
+        ] {
+            let (text, _) = of(step);
+            assert!(text.contains(&format!("title: {title}")), "{step}: {text}");
+            let nowhere = text.contains("[the address opened no page");
+            assert_eq!(nowhere, step == "empty", "{step}: {text}");
+        }
+    }
+
     /// One test for every check that needs a running Servo: it starts once in a process.
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
@@ -2153,6 +2367,7 @@ mod tests {
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
+        actions_answer_with_the_page_they_led_to(&mut page);
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         a_script_before_the_first_document_is_tried_again(&mut page);
         tokio::runtime::Builder::new_current_thread()

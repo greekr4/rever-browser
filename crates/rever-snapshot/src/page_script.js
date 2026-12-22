@@ -1429,7 +1429,7 @@ function (command, arg) {
           if (cover && (a.cover !== 'layer' || !partOfField(cover, el))) {
             const line = candidateLine(cover, refsByElement())
             const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
-            return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
+            return { covered: true, error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
           }
           // picked: what the overlay flash reads back once. The caller clears it.
           state.picked = el

@@ -9,7 +9,8 @@ use futures::channel::oneshot;
 use rever_tools_api::caller::AgentId;
 use rever_tools_api::handoff::{Approval, ApprovalDetail, UserOutcome};
 use rever_tools_api::tool::{
-    BoxFuture, Browser, Cookie, DialogRecord, Input, OriginStorage, PageInfo, PopupReceipt, TabInfo,
+    BoxFuture, Browser, Cookie, DialogRecord, Input, LoadState, OriginStorage, PageInfo,
+    PopupReceipt, TabInfo,
 };
 use serde_json::Value;
 use servo::{
@@ -18,6 +19,8 @@ use servo::{
     WheelMode,
 };
 use servo_base::id::BrowsingContextId;
+
+use crate::page_loads::PageLoads;
 
 type Answer<T> = oneshot::Sender<Result<T, String>>;
 
@@ -195,14 +198,20 @@ pub struct AppBrowser {
     /// The tab a `for_tab` or `for_tab_number` handle acts on; None drives the
     /// active tab.
     target: Option<Target>,
+    loads: PageLoads,
 }
 
 impl AppBrowser {
-    pub fn new(commands: UnboundedSender<Command>, wake: UnboundedSender<()>) -> Self {
+    pub fn new(
+        commands: UnboundedSender<Command>,
+        wake: UnboundedSender<()>,
+        loads: PageLoads,
+    ) -> Self {
         Self {
             commands,
             wake,
             target: None,
+            loads,
         }
     }
 
@@ -262,6 +271,7 @@ impl Browser for AppBrowser {
             commands: self.commands.clone(),
             wake: self.wake.clone(),
             target: Some(Target::Index(index)),
+            loads: self.loads.clone(),
         }))
     }
 
@@ -270,6 +280,7 @@ impl Browser for AppBrowser {
             commands: self.commands.clone(),
             wake: self.wake.clone(),
             target: Some(Target::Number(number)),
+            loads: self.loads.clone(),
         }))
     }
 
@@ -322,6 +333,14 @@ impl Browser for AppBrowser {
         let script = page_script(expression);
         let answer = self.ask(|answer| Command::EvaluateIn(target, None, script, answer));
         Box::pin(async move { answer.await.map(|value| js_to_json(&value)) })
+    }
+
+    fn load_state(&self, page: u64) -> Option<LoadState> {
+        self.loads.get(page)
+    }
+
+    fn leads_nowhere(&self, page: u64, navigations: u64) {
+        self.loads.leads_nowhere(page, navigations);
     }
 
     fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
@@ -723,7 +742,7 @@ mod tests {
     ) {
         let (commands, queue) = futures::channel::mpsc::unbounded::<Command>();
         let (wake, _) = futures::channel::mpsc::unbounded::<()>();
-        (AppBrowser::new(commands, wake), queue)
+        (AppBrowser::new(commands, wake, PageLoads::default()), queue)
     }
 
     #[test]

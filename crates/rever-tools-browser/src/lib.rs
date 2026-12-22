@@ -59,6 +59,7 @@ pub mod handoff;
 pub mod human_input;
 pub mod insert_text;
 pub mod markdown;
+mod page_wait;
 pub mod ui_crawl;
 pub mod upload;
 pub mod wait;
@@ -140,6 +141,8 @@ pub(crate) fn selected_tab_only(args: &Args) -> Result<(), String> {
     }
 }
 
+pub(crate) const HUMAN_IN_TAB: &str = "human moves the pointer, and only the selected tab has one. Select the tab first and leave out tab, or leave out human.";
+
 /// A tab named by the `tab` arg and the handle that drives it without switching
 /// the user's tab.
 pub(crate) struct Tab {
@@ -206,24 +209,27 @@ pub(crate) async fn tab_browser(
 /// The tab a call that polls stays on: the `tab` arg, or the tab selected when the
 /// call starts, resolved once to its stable number so the call never moves to
 /// another tab and fails once that tab closes. A backend that cannot list tabs or
-/// address them by number gives the handle [`tab_browser`] gives.
+/// address them by number gives the handle [`tab_browser`] gives. The page's
+/// [`TabInfo::id`](rever_tools_api::tool::TabInfo::id) comes with it when it is known.
 pub(crate) async fn pinned_browser(
     ctx: &ToolContext,
     args: &Args,
-) -> Result<Arc<dyn Browser>, String> {
+) -> Result<(Arc<dyn Browser>, Option<u64>), String> {
     let named = TabRef::parse(args.0.get("tab"))?;
     if let Ok(tabs) = ctx.browser.tabs().await {
         let index = match named {
             Some(tab) => Some(tab.index_in(&tabs)?),
             None => tabs.iter().position(|tab| tab.active),
         };
-        if let Some(number) = index.map(|index| tabs[index].number).filter(|n| *n != 0)
-            && let Some(browser) = ctx.browser.for_tab_number(number)
+        if let Some(tab) = index
+            .map(|index| &tabs[index])
+            .filter(|tab| tab.number != 0)
+            && let Some(browser) = ctx.browser.for_tab_number(tab.number)
         {
-            return Ok(browser);
+            return Ok((browser, Some(tab.id)));
         }
     }
-    tab_browser(ctx, args).await
+    Ok((tab_browser(ctx, args).await?, None))
 }
 
 /// A panic in another call must not take the tool state down with it.
@@ -616,6 +622,16 @@ impl Args {
         self.0.get(key)?.as_f64()
     }
 
+    /// How the call's `human` argument moves the pointer. A tab named by `tab` gets no
+    /// real pointer, so asking for a person's there is refused, not ignored.
+    pub(crate) fn pointer(&self) -> Result<human_input::Pointer, String> {
+        match (self.opt_bool("human"), self.0.get("tab")) {
+            (Some(true), Some(_)) => Err(HUMAN_IN_TAB.to_owned()),
+            (Some(true), None) => Ok(human_input::Pointer::Human),
+            _ => Ok(human_input::Pointer::Direct),
+        }
+    }
+
     pub(crate) fn opt_strings(&self, key: &str) -> Option<Vec<&str>> {
         let items = self.0.get(key)?.as_array()?;
         Some(items.iter().filter_map(Value::as_str).collect())
@@ -629,7 +645,9 @@ pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
 
     use rever_tools_api::handoff::{Approval, ApprovalDetail};
-    use rever_tools_api::tool::{BoxFuture, Browser, Input, PageInfo, TabInfo, Tool, ToolContext};
+    use rever_tools_api::tool::{
+        BoxFuture, Browser, Input, LoadState, PageInfo, TabInfo, Tool, ToolContext,
+    };
     use rever_tools_api::utils::Content;
     use serde_json::{Value, json};
 
@@ -666,6 +684,11 @@ pub(crate) mod test_support {
         /// Takes armed files, recorded as `arm:t<number>:<origin>:<paths>` (`-` for no
         /// target); without it arming files is unsupported, as in an engine without pickers.
         pub accepts_files: bool,
+        /// What the engine reports and what the page is, each from a time on: ms after
+        /// the first input or navigation. The first entry also holds before it. Empty:
+        /// an engine that does not report loads.
+        pub story: Mutex<Vec<(u64, LoadState, Value)>>,
+        pub acted: Mutex<Option<tokio::time::Instant>>,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -716,6 +739,20 @@ pub(crate) mod test_support {
         fn record(&self, call: String) {
             self.calls.lock().unwrap().push(call);
         }
+
+        fn act(&self) {
+            let mut acted = self.acted.lock().unwrap();
+            acted.get_or_insert_with(tokio::time::Instant::now);
+        }
+
+        /// The entry of `story` that holds now.
+        fn chapter(&self) -> Option<(LoadState, Value)> {
+            let acted = *self.acted.lock().unwrap();
+            let ms = acted.map_or(0, |acted| acted.elapsed().as_millis() as u64);
+            let story = self.story.lock().unwrap();
+            let now = story.iter().rev().find(|(from, ..)| *from <= ms)?;
+            Some((now.1.clone(), now.2.clone()))
+        }
     }
 
     impl Browser for FakeBrowser {
@@ -730,6 +767,7 @@ pub(crate) mod test_support {
 
         fn navigate<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
+                self.act();
                 self.record(format!("navigate:{url}"));
                 *self.url.lock().unwrap() = url.to_owned();
                 Ok(())
@@ -738,6 +776,7 @@ pub(crate) mod test_support {
 
         fn back(&self) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async {
+                self.act();
                 self.record("back".to_owned());
                 Ok(())
             })
@@ -745,6 +784,7 @@ pub(crate) mod test_support {
 
         fn forward(&self) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async {
+                self.act();
                 self.record("forward".to_owned());
                 Ok(())
             })
@@ -771,6 +811,9 @@ pub(crate) mod test_support {
                         .map_or("", |at| &expression[at + 2..]);
                     self.record(format!("script:{call}"));
                     if call.starts_with("(\"capture\"") {
+                        if let Some((_, page)) = self.chapter() {
+                            return Ok(page);
+                        }
                         return self
                             .capture
                             .lock()
@@ -811,6 +854,10 @@ pub(crate) mod test_support {
 
         fn screenshot(&self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
             Box::pin(async { Ok(vec![0x89, b'P', b'N', b'G']) })
+        }
+
+        fn load_state(&self, _page: u64) -> Option<LoadState> {
+            self.chapter().map(|(state, _)| state)
         }
 
         fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
@@ -917,6 +964,7 @@ pub(crate) mod test_support {
                 if self.fail_input {
                     return Err("input is broken".to_owned());
                 }
+                self.act();
                 self.inputs.lock().unwrap().push(input);
                 Ok(())
             })
