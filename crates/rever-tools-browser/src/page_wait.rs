@@ -22,6 +22,13 @@ const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// How long the wait goes on once the page is there: for its load event, and for the
 /// requests it sent. An image that hangs or a page that polls forever ends here.
 const THERE_LIMIT: Duration = Duration::from_millis(1500);
+/// What a page does in its time to react, in frames: about 250 ms of one that has the
+/// processor for itself. One that shares it with others gets longer: the script a click
+/// asked for had come there and had not run yet when the time was over.
+const REACT_FRAMES: u64 = 12;
+/// A page that painted nothing for this long shows nothing that moves, so its frames do
+/// not tell how far it is. After a pointer action the cursor turns for 1.5 s.
+const STILL: Duration = Duration::from_millis(300);
 /// How long a page may take to handle the input of the action.
 const INPUT_LIMIT: Duration = Duration::from_secs(1);
 /// How long a navigation may take to start.
@@ -256,6 +263,7 @@ impl<'a> Watch<'a> {
         let mut there = None;
         let mut answered = None;
         let mut renewed = start;
+        let mut painted = (start, 0);
         loop {
             if renewed.elapsed() >= RENEW {
                 renewed = Instant::now();
@@ -283,6 +291,9 @@ impl<'a> Watch<'a> {
                 changed = now;
             }
             let quiet = now - changed;
+            if painted.1 != state.frames {
+                painted = (now, state.frames);
+            }
             let nowhere = state.pending && self.nowhere(&state, now, quiet, &mut answered);
             if nowhere {
                 let browser = &self.ctx.browser;
@@ -294,14 +305,17 @@ impl<'a> Watch<'a> {
                     return Err(Missing::NotAnswered);
                 }
             } else if !state.input_waits || now - start >= INPUT_LIMIT {
-                let waited = now - *there.get_or_insert(now);
+                let (since, frames) = *there.get_or_insert((now, state.frames));
+                let waited = now - since;
                 let moved = navigated || state.shown > self.before.shown;
-                let react = match self.expect {
-                    Expect::React(time) if !navigated => time,
-                    Expect::Load | Expect::Move if !moved => START_LIMIT,
-                    _ => Duration::ZERO,
+                let (react, react_frames) = match self.expect {
+                    Expect::React(time) if !navigated => (time, REACT_FRAMES),
+                    Expect::Load | Expect::Move if !moved => (START_LIMIT, 0),
+                    _ => (Duration::ZERO, 0),
                 };
-                let busy = loading || calls > 0 || (parts > 0 && quiet < PART_LIMIT);
+                let behind =
+                    state.frames.saturating_sub(frames) < react_frames && now - painted.0 < STILL;
+                let busy = loading || calls > 0 || (parts > 0 && quiet < PART_LIMIT) || behind;
                 let done = waited >= react && !busy && quiet >= QUIET;
                 if done || waited >= THERE_LIMIT || now >= self.until {
                     match self.expect {
@@ -882,6 +896,35 @@ mod tests {
         let said = call(&BrowserClickModified, &ctx, args).await;
         let down = |input: &&Input| matches!(input, Input::MouseButton { down: true, .. });
         (said, browser.inputs().iter().filter(down).count())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_short_of_processor_time_gets_longer_to_react() {
+        // It paints every `frame` ms and opens what the click asked for after 7 frames.
+        let click = async |frame: u64| {
+            let story = (0..60)
+                .map(|n| {
+                    let shown = if n < 7 { "closed" } else { "open" };
+                    (
+                        n * frame,
+                        LoadState {
+                            frames: n,
+                            ..idle()
+                        },
+                        page(shown),
+                    )
+                })
+                .collect();
+            run(&BrowserClick, json!({ "ref": "r1" }), story).await
+        };
+        for (frame, least, most) in [(16, 300, 350), (60, 720, 800), (250, 1500, 1600)] {
+            let (text, took) = click(frame).await;
+            let text = text.unwrap();
+            let open = text.contains("url: https://a.test/open\n");
+            // A page that needs longer than the limit is not waited for.
+            assert_eq!(open, frame < 250, "{frame}: {text}");
+            assert!((least..most).contains(&took), "{frame}: {took}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
