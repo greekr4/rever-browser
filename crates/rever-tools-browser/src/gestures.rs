@@ -637,7 +637,12 @@ async fn pick_files(ctx: &ToolContext, r: &str) -> Result<bool, String> {
 
 /// The page's address, or nothing when it cannot be read.
 pub(crate) async fn page_url(ctx: &ToolContext) -> String {
-    match ctx.browser.evaluate("location.href").await {
+    page_url_in(ctx.browser.as_ref()).await
+}
+
+/// [`page_url`] through a tab's own handle.
+pub(crate) async fn page_url_in(browser: &dyn Browser) -> String {
+    match browser.evaluate("location.href").await {
         Ok(Value::String(url)) => url,
         _ => String::new(),
     }
@@ -654,14 +659,46 @@ pub(crate) async fn page_url(ctx: &ToolContext) -> String {
 /// its history is, not where in it it stands, so the one case refused here is a
 /// history of a single entry; the caller reads the address once the move settled.
 pub(crate) async fn navigate_history(ctx: &ToolContext, direction: &str) -> Result<(), String> {
-    let length = ctx.browser.evaluate("history.length").await.ok();
+    navigate_history_in(ctx.browser.as_ref(), direction).await
+}
+
+/// [`navigate_history`] through a tab's own handle: a background tab moves without
+/// being selected.
+pub(crate) async fn navigate_history_in(
+    browser: &dyn Browser,
+    direction: &str,
+) -> Result<(), String> {
+    let length = browser.evaluate("history.length").await.ok();
     if length.and_then(|length| length.as_f64()) == Some(1.0) {
         return Err(format!("nothing to go {direction} to — at entry 1 of 1"));
     }
     match direction {
-        "back" => ctx.browser.back().await,
-        _ => ctx.browser.forward().await,
+        "back" => browser.back().await,
+        _ => browser.forward().await,
     }
+}
+
+/// Scroll the window of a background tab from script, to `absolute_y` or by
+/// `delta_y`. A wheel would be dropped there: Servo hit tests only the webviews it
+/// paints. Returns the page's `scrollY` afterwards.
+pub(crate) async fn scroll_in(
+    ctx: &ToolContext,
+    tab: &Tab,
+    delta_y: f64,
+    absolute_y: Option<f64>,
+) -> Result<f64, String> {
+    let _held = hold_tab(ctx, Some(tab.index)).await?;
+    let call = match absolute_y {
+        Some(y) => format!("scrollTo(0, {y})"),
+        None => format!("scrollBy(0, {delta_y})"),
+    };
+    let after = tab
+        .browser
+        .evaluate(&format!("(window.{call}, window.scrollY)"))
+        .await?;
+    after
+        .as_f64()
+        .ok_or_else(|| "the page did not report its scroll position".to_owned())
 }
 
 #[derive(Clone, Copy, Debug)]

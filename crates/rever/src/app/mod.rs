@@ -73,6 +73,7 @@ use crate::agent::ChatAgent;
 use crate::bridge;
 use crate::chat_agents::{self, PickerHost};
 use crate::engine::{Engine, EngineEvent, TabId};
+use crate::memory::Pressure;
 use crate::panels::{self, Stores, Views};
 
 pub(crate) use chat::{
@@ -691,8 +692,10 @@ struct TabState {
 
 /// Painted: the tab on screen, and a tab an agent is driving (a scan worker reads and
 /// clicks behind the shown tab, and throttled timers would slow it down).
-fn paints(tab: &TabState) -> bool {
-    tab.shown || tab.agent
+/// A tab on screen in a window nobody can see is not painted: Servo then stops its
+/// animations, as other browsers do for a covered window.
+fn paints(tab: &TabState, window_hidden: bool) -> bool {
+    (tab.shown && !window_hidden) || tab.agent
 }
 
 /// A screenshot waiting for its tab's next frame: the tab, where the PNG goes, and when
@@ -701,6 +704,27 @@ type WaitingShot = (TabId, oneshot::Sender<Result<Vec<u8>, String>>, Instant);
 
 /// How long a screenshot of a tab that was not painting waits for its first frame.
 const SHOT_WAIT: Duration = Duration::from_secs(2);
+
+/// Input for a tab that was not painting, held until it paints a frame: the tab, the
+/// events, the answer, and when it was asked for.
+type WaitingInput = (
+    TabId,
+    Vec<servo::InputEvent>,
+    oneshot::Sender<Result<(), String>>,
+    Instant,
+);
+
+/// Whether `events` must wait for the tab to paint a frame first. Servo hit tests only
+/// the webviews in its last scene, so a pointer or wheel event sent to a hidden one, or
+/// to one shown again that has not painted since, is dropped without an error. A key goes to the focused element and needs no frame, unless
+/// earlier input of the same tab still waits: then it waits too, to keep the order.
+fn input_waits_for_frame(events: &[servo::InputEvent], hit_testable: bool, queued: bool) -> bool {
+    queued
+        || (!hit_testable
+            && events
+                .iter()
+                .any(|event| !matches!(event, servo::InputEvent::Keyboard(_))))
+}
 
 /// A screenshot of a tab that just started painting is answered with the frame it
 /// paints next: its last one predates the agent, or is blank when it never painted.
@@ -1672,8 +1696,12 @@ pub(crate) struct Browser {
     agent_marks_watched: bool,
     /// A wake after a wheel event is already on its way.
     wheel_wake_due: bool,
+    /// No part of the window is on screen (covered, minimized, on another Space).
+    window_hidden: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
+    /// Pointer and wheel input for tabs that were not painting, waiting for a frame.
+    waiting_inputs: Vec<WaitingInput>,
     /// Height of the open bottom chip panel; the user drags its top edge.
     pub panel_height: f32,
     /// Docked (takes height from the page, the old split) or, by default, floating over
@@ -2022,6 +2050,33 @@ impl Browser {
             }
         })
         .detach();
+        let (pressed, mut pressures) = futures::channel::mpsc::unbounded();
+        crate::memory::watch_pressure(move |pressure| {
+            let _ = pressed.unbounded_send(pressure);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(pressure) = pressures.next().await {
+                let relieved = this.update_in(cx, |this, window, cx| {
+                    this.relieve_memory(pressure, window, cx)
+                });
+                if relieved.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The offscreen windows of a check or a capture run are never on screen.
+        if self_check.is_none() && ui_shot.is_none() {
+            let this = cx.weak_entity();
+            window
+                .observe_window_visibility(move |visibility, _, cx| {
+                    let _ = this.update(cx, |this, _| {
+                        this.window_hidden = !visibility.is_visible();
+                        this.update_painting();
+                    });
+                })
+                .detach();
+        }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
         // The preview run starts from a clean data dir, so the first-run onboarding
@@ -3241,7 +3296,9 @@ impl Browser {
             tool_external: false,
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
+            waiting_inputs: Vec::new(),
             wheel_wake_due: false,
+            window_hidden: false,
             panel_height: 320.0,
             panel_docked,
             panel_drag: None,
@@ -3515,6 +3572,15 @@ impl Browser {
         Some(self.tabs[index].id)
     }
 
+    /// [`Self::resolve_tab`] for a command that names a tab; `active` as before for one
+    /// that does not.
+    fn named_or_active(&mut self, target: Option<bridge::Target>, active: TabId) -> Option<TabId> {
+        match target {
+            Some(_) => self.resolve_tab(target),
+            None => Some(active),
+        }
+    }
+
     /// Open a sleeping tab's page again, and count the tab as used now. The page gets
     /// the size of the shown tab's page, so it is not laid out twice.
     fn wake_tab(&mut self, index: usize) {
@@ -3570,14 +3636,47 @@ impl Browser {
         let budget = memory_budget(std::env::var("REVER_MEMORY_BUDGET_MB").ok().as_deref());
         let footprint = crate::memory::footprint().unwrap_or(0);
         if let Some(index) = over_budget_victim(&self.tab_states(), footprint, budget) {
-            let tab = &mut self.tabs[index];
-            self.engine.close(tab.id);
-            tab.asleep = true;
-            if let Some(frame) = tab.frame.take() {
-                frame.release(window);
-            }
+            self.sleep_for_memory(index, window);
             cx.notify();
         }
+    }
+
+    /// Close the page of the tab at `index`; the tab stays and loads it again when used.
+    fn sleep_for_memory(&mut self, index: usize, window: &mut Window) {
+        let tab = &mut self.tabs[index];
+        self.engine.close(tab.id);
+        tab.asleep = true;
+        if let Some(frame) = tab.frame.take() {
+            frame.release(window);
+        }
+    }
+
+    /// macOS reported memory pressure: give back what is not on screen. Servo's caches
+    /// and the oldest captured response bodies go (each row keeps its metadata and says
+    /// its body was released); under critical pressure the tabs nobody has looked at or
+    /// driven for a minute also go to sleep, as they do past the memory budget.
+    fn relieve_memory(&mut self, pressure: Pressure, window: &mut Window, cx: &mut Context<Self>) {
+        let before = crate::memory::footprint().unwrap_or(0);
+        self.engine.release_caches();
+        let bodies = self.stores.traffic.lock().unwrap().release_bodies();
+        if bodies > 0 {
+            self.traffic_changed.store(true, Ordering::Relaxed);
+        }
+        let mut slept = 0;
+        if pressure == Pressure::Critical {
+            // Each pass picks a tab that is not asleep yet, so this ends.
+            while let Some(index) = over_budget_victim(&self.tab_states(), 1, 0) {
+                self.sleep_for_memory(index, window);
+                slept += 1;
+            }
+        }
+        // No malloc_zone_pressure_relief here: under high pressure on macOS 26 the
+        // page traffic it adds may meet the kernel bug that zeroes reused pages.
+        eprintln!(
+            "[memory] {pressure:?} pressure at {}: released {bodies} captured bodies and put {slept} tabs to sleep",
+            crate::memory::megabytes(before)
+        );
+        cx.notify();
     }
 
     /// The tab's last frame as PNG bytes.
@@ -3630,11 +3729,17 @@ impl Browser {
         .detach();
     }
 
-    /// Paint only the tabs someone is looking at or driving.
+    /// Paint only the tabs someone is looking at or driving, and a tab whose input
+    /// waits for a frame.
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
             if !state.asleep {
-                self.engine.set_painting(tab.id, paints(&state));
+                let waited = self
+                    .waiting_inputs
+                    .iter()
+                    .any(|waiting| waiting.0 == tab.id);
+                self.engine
+                    .set_painting(tab.id, paints(&state, self.window_hidden) || waited);
             }
         }
     }
@@ -3827,6 +3932,22 @@ impl Browser {
                 self.waiting_shots.push((tab, answer, asked));
             }
         }
+        // Input that waited for its tab to paint, in the order it came.
+        for (tab, events, answer, asked) in std::mem::take(&mut self.waiting_inputs) {
+            if !self.tabs.iter().any(|open| open.id == tab) {
+                let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
+            } else if shot_ready(self.engine.hit_testable(tab), asked.elapsed()) {
+                if !self.engine.hit_testable(tab) {
+                    self.engine.input_waited_out(tab);
+                }
+                for event in events {
+                    self.engine.input(tab, event);
+                }
+                let _ = answer.send(Ok(()));
+            } else {
+                self.waiting_inputs.push((tab, events, answer, asked));
+            }
+        }
         let painted = frame_ready || !behind.is_empty();
         // The rail's pictures follow the agents' pages, twice a second at most. Only
         // while the Scan tab is shown: on leaving it they are let go.
@@ -3967,6 +4088,7 @@ impl Browser {
             || self.agent_busy
             || self.scan.is_some()
             || !self.waiting_shots.is_empty()
+            || !self.waiting_inputs.is_empty()
             || thumbs_taken
         {
             cx.notify();
@@ -5096,13 +5218,17 @@ impl Browser {
                     });
                     let _ = answer.send(loaded);
                 }
-                Command::Back(answer) => {
-                    self.engine.back(tab);
-                    let _ = answer.send(Ok(()));
+                Command::Back(target, answer) => {
+                    let moved = self
+                        .named_or_active(target, tab)
+                        .map(|id| self.engine.back(id));
+                    let _ = answer.send(moved.ok_or_else(|| bridge::TAB_GONE.to_owned()));
                 }
-                Command::Forward(answer) => {
-                    self.engine.forward(tab);
-                    let _ = answer.send(Ok(()));
+                Command::Forward(target, answer) => {
+                    let moved = self
+                        .named_or_active(target, tab)
+                        .map(|id| self.engine.forward(id));
+                    let _ = answer.send(moved.ok_or_else(|| bridge::TAB_GONE.to_owned()));
                 }
                 Command::Reload(answer) => {
                     self.engine.reload(tab);
@@ -5140,8 +5266,29 @@ impl Browser {
                         .detach();
                     }
                 }
-                Command::Input(input, answer) => {
-                    for event in bridge::input_events(&input, scale) {
+                Command::Input(target, input, answer) => {
+                    // A key reaches a hidden tab; a pointer event finds nothing there,
+                    // since Servo hit tests only the webviews it paints.
+                    let Some(tab) = self.named_or_active(target, tab) else {
+                        let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
+                        continue;
+                    };
+                    let events = bridge::input_events(&input, scale);
+                    let queued = self.waiting_inputs.iter().any(|waiting| waiting.0 == tab);
+                    if input_waits_for_frame(&events, self.engine.hit_testable(tab), queued) {
+                        // A covered window paints no tab an agent left alone: paint it
+                        // and send the events with its next frame.
+                        self.engine.set_painting(tab, true);
+                        self.waiting_inputs
+                            .push((tab, events, answer, Instant::now()));
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SHOT_WAIT).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                        continue;
+                    }
+                    for event in events {
                         self.engine.input(tab, event);
                     }
                     let _ = answer.send(Ok(()));
@@ -6313,16 +6460,47 @@ mod tests {
     }
 
     #[test]
+    fn pointer_input_waits_for_a_frame_of_a_tab_that_does_not_paint() {
+        use rever_tools_api::tool::Input;
+        let wheel = bridge::input_events(
+            &Input::Wheel {
+                x: 10.0,
+                y: 10.0,
+                dx: 0.0,
+                dy: 100.0,
+            },
+            1.0,
+        );
+        let key = bridge::input_events(
+            &Input::Key {
+                key: "Enter".to_owned(),
+            },
+            1.0,
+        );
+        // Servo would drop the wheel: the hidden webview is not hit tested.
+        assert!(input_waits_for_frame(&wheel, false, false));
+        assert!(!input_waits_for_frame(&wheel, true, false));
+        // A key reaches a hidden page, unless input before it still waits.
+        assert!(!input_waits_for_frame(&key, false, false));
+        assert!(input_waits_for_frame(&key, true, true));
+    }
+
+    #[test]
     fn paints_only_shown_tabs_and_agent_tabs() {
-        assert!(paints(&TabState {
+        let shown = TabState {
             shown: true,
             ..idle(0)
-        }));
-        assert!(paints(&TabState {
+        };
+        let agent = TabState {
             agent: true,
             ..idle(0)
-        }));
-        assert!(!paints(&idle(0)));
+        };
+        assert!(paints(&shown, false));
+        assert!(paints(&agent, false));
+        assert!(!paints(&idle(0), false));
+        // A covered window: only the agent's tab keeps painting.
+        assert!(!paints(&shown, true));
+        assert!(paints(&agent, true));
     }
 
     #[test]

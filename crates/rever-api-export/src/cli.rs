@@ -11,7 +11,7 @@ use rever_cli_spec::cli_spec::{Record, describe_cli};
 use crate::bundle::{ApiBundle, LoadError};
 use crate::call::{Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
-use crate::folder::{Export, SIGN_IN_JSON, default_root};
+use crate::folder::{Export, SIGN_IN_JSON, default_root, released_note};
 use crate::send::Verified;
 
 const USAGE: &str = "usage:
@@ -208,11 +208,14 @@ pub fn export(
 ) -> Output {
     let export = Capture::load(input).and_then(|capture| {
         let (site, calls) = capture.site(origin)?;
+        let released = capture.released_bodies(&site.base_url);
         let mut bundle = ApiBundle::from_capture(site, calls);
         bundle.generator = format!("rever {version}");
-        Ok::<_, LoadError>(Export::of_bundle(bundle, now, out, rever, None))
+        let mut export = Export::of_bundle(bundle, now, out, rever, None);
+        export.note_released(released);
+        Ok::<_, LoadError>((export, released_note(released)))
     });
-    let export = match export {
+    let (export, note) = match export {
         Ok(export) => export,
         Err(error) => return failed(format!("rever api: {error}")),
     };
@@ -225,9 +228,10 @@ pub fn export(
     };
     Output {
         stdout: format!(
-            "{}\n{} endpoint(s).\n\nList commands and flags:\n{}\n\nCall one from a terminal:\n{}\n\nSee README.md for details.\n",
+            "{}\n{} endpoint(s).\n{note}{}\nList commands and flags:\n{}\n\nCall one from a terminal:\n{}\n\nSee README.md for details.\n",
             export.dir.display(),
             bundle.endpoints.len(),
+            if note.is_empty() { "" } else { "\n" },
             export.files.list_command,
             export.files.call_command,
         ),
@@ -691,6 +695,37 @@ mod tests {
                     "See README.md for details.",
                 ]
             );
+        }
+
+        #[test]
+        fn a_call_whose_body_was_released_is_named_in_stdout_and_the_readme() {
+            let scratch = Scratch::new("cli-export-released");
+            let mut entry = har_entry(Some("xhr"), "GET", "https://a.test/api/items", 200, &[]);
+            entry["response"]["content"]["comment"] = rever_core::traffic::RELEASED_BODY.into();
+            let input = scratch.path().join("capture.har");
+            fs::write(&input, har(&[entry])).expect("writes the HAR");
+            let out = scratch.path().join("out");
+            let output = exported(&input, &out, None);
+            let readme = fs::read_to_string(out.join(FOLDER).join("README.md")).expect("README");
+            let said = "1 captured call(s) of this site had their response body released";
+            assert!(
+                output
+                    .stdout
+                    .lines()
+                    .nth(2)
+                    .is_some_and(|line| line.starts_with(said))
+            );
+            assert!(
+                readme.contains("## Missing answers") && readme.contains(said),
+                "{readme}"
+            );
+            // A capture that kept every body says nothing about it.
+            let kept = exported(
+                &token_har(scratch.path()),
+                &scratch.path().join("kept"),
+                None,
+            );
+            assert!(!kept.stdout.contains("body released"), "{}", kept.stdout);
         }
 
         #[test]

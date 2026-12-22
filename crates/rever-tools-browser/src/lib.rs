@@ -149,11 +149,16 @@ pub(crate) struct Tab {
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
 /// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
-/// another tab when the list shrinks; its index now keys the snapshot refs.
+/// another tab when the list shrinks; its index now keys the snapshot refs. An index
+/// is pinned the same way to the number its tab has now, when the backend lists one.
 pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
     let (index, number) = match TabRef::parse(args.0.get("tab"))? {
         None => return Ok(None),
-        Some(TabRef::Index(index)) => (index, None),
+        Some(TabRef::Index(index)) => {
+            let tabs = ctx.browser.tabs().await.unwrap_or_default();
+            let number = tabs.get(index).map(|info| info.number).filter(|n| *n != 0);
+            (index, number)
+        }
         Some(TabRef::Number(number)) => {
             let tabs = ctx.browser.tabs().await?;
             (TabRef::Number(number).index_in(&tabs)?, Some(number))

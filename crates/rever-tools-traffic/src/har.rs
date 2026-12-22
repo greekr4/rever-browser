@@ -22,6 +22,13 @@ const HAR_RESPONSE_SIZE_LIMIT: usize = 50 * 1024 * 1024;
 // Keep pages bounded. The cursor lets the caller fetch older entries.
 const HAR_PAGE_BYTES: usize = 900 * 1024;
 
+/// Why a row has no response body, when it had one that was not kept.
+fn body_not_kept(row: &StoredRequest) -> Option<String> {
+    row.response_body_error
+        .clone()
+        .or_else(|| (row.response_body_truncated == Some(true)).then(|| "body not kept".to_owned()))
+}
+
 fn set(object: &mut Value, key: &str, value: impl Into<Value>) {
     if let Some(map) = object.as_object_mut() {
         map.insert(key.to_owned(), value.into());
@@ -96,6 +103,13 @@ fn har_entry(full: &StoredRequest, include_bodies: bool) -> Result<Option<Value>
                 format!("truncated (original {body_units} bytes)"),
             );
         }
+    }
+    // A body the app let go of says so, as the drawer and get_request do: an empty
+    // `content` alone reads as an empty answer.
+    if full.response_body.is_none()
+        && let Some(note) = body_not_kept(full)
+    {
+        set(&mut content, "comment", note);
     }
 
     Ok(Some(json!({
@@ -523,6 +537,24 @@ mod tests {
   }
 }"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_released_body_is_marked_in_the_har_and_read_back_marked() {
+        use rever_core::traffic::RELEASED_BODY;
+        let ctx = ToolContext::for_tests();
+        let mut patch = request("1", "https://a.test/api", "GET", "XHR");
+        patch.status = Some(200);
+        patch.response_body_truncated = Some(true);
+        patch.response_body_error = Some(RELEASED_BODY.to_owned());
+        put(&ctx, patch, 0);
+        let har = call_json(&HarExport, &ctx, json!({})).await;
+        let content = &entries(&har)[0]["response"]["content"];
+        assert_eq!(content["comment"], RELEASED_BODY, "{content}");
+        assert!(content.get("text").is_none(), "{content}");
+        let rows = har_to_entries(&har, "t").unwrap().entries;
+        assert_eq!(rows[0].response_body, None);
+        assert_eq!(rows[0].response_body_error.as_deref(), Some(RELEASED_BODY));
     }
 
     #[tokio::test]

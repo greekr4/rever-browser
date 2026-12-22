@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
 
 use crate::bundle::LoadError;
@@ -25,6 +25,9 @@ pub struct Capture {
     path: PathBuf,
     sites: Vec<ShelfSite>,
     calls: Vec<CapturedCall>,
+    /// The URLs of answered API calls whose body Rever released under memory pressure:
+    /// their answers are missing from what was compiled.
+    released: Vec<String>,
 }
 
 impl Capture {
@@ -45,6 +48,12 @@ impl Capture {
                 .filter(|row| is_api_call(row) && row.status.is_some())
                 .map(captured_call)
                 .collect();
+            let released = imported
+                .entries
+                .iter()
+                .filter(|row| released(row))
+                .map(|row| row.url.clone())
+                .collect();
             let now = imported
                 .entries
                 .iter()
@@ -57,6 +66,7 @@ impl Capture {
                 path: path.to_owned(),
                 sites: shelf.sites().to_vec(),
                 calls,
+                released,
             });
         }
         let site = serde_json::from_value::<ShelfSite>(value)
@@ -65,7 +75,16 @@ impl Capture {
             path: path.to_owned(),
             sites: vec![versioned(site, path)?],
             calls: Vec::new(),
+            released: Vec::new(),
         })
+    }
+
+    /// How many answered calls to `base_url` lost their body to memory pressure.
+    pub fn released_bodies(&self, base_url: &str) -> usize {
+        self.released
+            .iter()
+            .filter(|url| on_site(url, base_url))
+            .count()
     }
 
     /// The site of `origin` or, when `origin` is `None`, the first one with the most
@@ -177,6 +196,30 @@ pub fn is_api_call(row: &StoredRequest) -> bool {
             }))
 }
 
+/// Whether `url` is an address of the site at `base_url`.
+fn on_site(url: &str, base_url: &str) -> bool {
+    url.strip_prefix(base_url)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+/// How many answered API calls to `base_url` in `rows` lost their body to memory
+/// pressure ([`RELEASED_BODY`]): an export compiled from them misses their answers.
+pub fn released_count<'a>(
+    rows: impl IntoIterator<Item = &'a StoredRequest>,
+    base_url: &str,
+) -> usize {
+    rows.into_iter()
+        .filter(|row| released(row) && on_site(&row.url, base_url))
+        .count()
+}
+
+/// An answered API call whose body Rever released under memory pressure.
+fn released(row: &StoredRequest) -> bool {
+    is_api_call(row)
+        && row.status.is_some()
+        && row.response_body_error.as_deref() == Some(RELEASED_BODY)
+}
+
 /// What the compiler reads of a captured request.
 pub fn captured_call(row: &StoredRequest) -> CapturedCall {
     let headers = row.request_headers.as_ref();
@@ -201,6 +244,25 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
 mod tests {
     use super::*;
     use crate::test_support::{Scratch, har as har_text, har_entry, site_file};
+
+    #[test]
+    fn released_count_counts_answered_api_calls_of_the_site_that_lost_their_body() {
+        let row = |url: &str, kind: &str, error: Option<&str>| StoredRequest {
+            url: url.to_owned(),
+            resource_type: kind.to_owned(),
+            status: Some(200),
+            response_body_error: error.map(str::to_owned),
+            ..StoredRequest::default()
+        };
+        let rows = [
+            row("https://a.test/api/1", "XHR", Some(RELEASED_BODY)),
+            row("https://a.test/api/2?x=1", "Fetch", Some(RELEASED_BODY)),
+            row("https://a.test/api/3", "XHR", None),
+            row("https://a.test/app.js", "Script", Some(RELEASED_BODY)),
+            row("https://a.testing/api/4", "XHR", Some(RELEASED_BODY)),
+        ];
+        assert_eq!(released_count(&rows, "https://a.test"), 2);
+    }
 
     /// The sites of `capture` by base URL.
     fn origins(capture: &Capture) -> Vec<&str> {

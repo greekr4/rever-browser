@@ -240,7 +240,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         // Without a surface the request is dropped, which leaves the link dead.
-        let Ok(context) = SoftwareRenderingContext::new(self.context.size()) else {
+        let Ok(context) = page_context(self.context.size()) else {
             return;
         };
         let context = Rc::new(context);
@@ -277,6 +277,7 @@ impl WebViewDelegate for Delegate {
             context,
             scripts,
             hidden: Cell::new(false),
+            framed: ShownFrames::default(),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -393,6 +394,89 @@ fn free_port() -> u16 {
         .map_or(0, |address| address.port())
 }
 
+/// Frames a page shown again paints before a wheel or a click reaches it. Measured on
+/// a covered window: the first wheel sent with the first frame was lost, one sent a
+/// tenth of a second later was not. The first frame only puts the page back in the
+/// scene; the second follows its own new display list.
+const HIT_TEST_FRAMES: u8 = 2;
+
+/// Frames a page painted since it was last shown, as far as hit testing cares.
+#[derive(Default)]
+struct ShownFrames(Cell<u8>);
+
+impl ShownFrames {
+    /// Shown again: the page is not in the hit test yet.
+    fn shown(&self) {
+        self.0.set(0);
+    }
+
+    fn painted(&self) {
+        self.0.set(self.0.get().saturating_add(1));
+    }
+
+    /// Input waited the whole limit for the frames: count them as painted, so a page
+    /// that paints no second frame does not hold every later event that long too.
+    fn waited_out(&self) {
+        self.0.set(self.0.get().max(HIT_TEST_FRAMES));
+    }
+
+    fn ready(&self) -> bool {
+        self.0.get() >= HIT_TEST_FRAMES
+    }
+}
+
+/// How often pages get an animation frame.
+const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
+
+/// Starts the pages' animation frames at most [`FRAME_INTERVAL`] apart. Servo's own
+/// timer starts one every 8ms, and every frame of an animated page lays out and builds
+/// the whole document again: an idle Wikipedia article (a pulsing dot in its header)
+/// kept 0.85 of a core busy with frames a 60Hz screen never showed.
+struct FramePacer(std::sync::mpsc::Sender<Box<dyn Fn() + Send>>);
+
+impl FramePacer {
+    fn start(interval: std::time::Duration) -> Self {
+        let (sender, frames) = std::sync::mpsc::channel::<Box<dyn Fn() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("FramePacer".to_owned())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                while let Ok(first) = frames.recv() {
+                    let due = last + interval;
+                    let now = std::time::Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                    last = std::time::Instant::now();
+                    first();
+                    // Every page that asked for this frame starts it now.
+                    for start in frames.try_iter() {
+                        start();
+                    }
+                }
+            });
+        Self(sender)
+    }
+}
+
+impl servo::RefreshDriver for FramePacer {
+    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
+        // Without the thread the frame starts at once, as unpaced as Servo's own.
+        if let Err(unsent) = self.0.send(start) {
+            (unsent.0)();
+        }
+    }
+}
+
+/// A page's surface, its animation frames paced by the one [`FramePacer`].
+fn page_context(size: PhysicalSize<u32>) -> Result<SoftwareRenderingContext, impl std::fmt::Debug> {
+    thread_local! {
+        static PACER: Rc<FramePacer> = Rc::new(FramePacer::start(FRAME_INTERVAL));
+    }
+    let pacer: Rc<dyn servo::RefreshDriver> = PACER.with(Rc::clone);
+    SoftwareRenderingContext::new_with_refresh_driver(size, pacer)
+}
+
 #[derive(Clone)]
 struct Waker(Arc<dyn Fn() + Send + Sync>);
 
@@ -413,6 +497,8 @@ struct Page {
     scripts: Rc<UserContentManager>,
     /// Hidden from painting: Servo stops its animations and throttles its timers.
     hidden: Cell<bool>,
+    /// Frames painted since the page was last shown.
+    framed: ShownFrames,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -615,7 +701,7 @@ impl Engine {
         session_of: Option<TabId>,
     ) -> Result<(), String> {
         let context = Rc::new(
-            SoftwareRenderingContext::new(size)
+            page_context(size)
                 .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
         );
         let scripts = Rc::new(UserContentManager::new(&self.servo));
@@ -653,6 +739,7 @@ impl Engine {
             context,
             scripts,
             hidden: Cell::new(false),
+            framed: ShownFrames::default(),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -662,6 +749,21 @@ impl Engine {
     /// Whether the tab is being painted ([`Engine::set_painting`]).
     pub fn painting(&self, id: TabId) -> bool {
         self.page(id).is_some_and(|page| !page.hidden.get())
+    }
+
+    /// Pointer and wheel events reach the page: it paints, and painted
+    /// [`HIT_TEST_FRAMES`] frames since it was last shown.
+    pub fn hit_testable(&self, id: TabId) -> bool {
+        self.page(id)
+            .is_some_and(|page| !page.hidden.get() && page.framed.ready())
+    }
+
+    /// Input for the tab waited the whole limit for its frames: from now on it counts as
+    /// hit testable until it is shown again.
+    pub fn input_waited_out(&self, id: TabId) {
+        if let Some(page) = self.page(id) {
+            page.framed.waited_out();
+        }
     }
 
     /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
@@ -677,6 +779,7 @@ impl Engine {
         }
         page.hidden.set(!paint);
         if paint {
+            page.framed.shown();
             page.context.unpark();
             page.webview.show();
         } else {
@@ -735,10 +838,25 @@ impl Engine {
         }
         self.pages.append(&mut self.opened.borrow_mut());
         let mut events = std::mem::take(&mut *self.events.borrow_mut());
+        for event in &events {
+            if let EngineEvent::FrameReady(id) = event
+                && let Some(page) = self.page(*id)
+            {
+                page.framed.painted();
+            }
+        }
         if let Some(report) = self.memory.lock().ok().and_then(|mut slot| slot.take()) {
             events.push(EngineEvent::Memory(report));
         }
         events
+    }
+
+    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache.
+    // shortcut: WebRender's own memory pressure call (a servo-paint patch) freed
+    // nothing measurable on Wikipedia tabs, so it is not made; try it again for
+    // image-heavy pages.
+    pub fn release_caches(&self) {
+        self.servo.network_manager().clear_cache();
     }
 
     /// Ask Servo what each page holds; the answer comes as [`EngineEvent::Memory`].
@@ -1270,6 +1388,56 @@ mod tests {
         assert_eq!(even, [1, 2, 3, 4]);
     }
 
+    #[test]
+    fn a_page_shown_again_is_hit_testable_after_two_frames_or_the_wait() {
+        let frames = ShownFrames::default();
+        assert!(!frames.ready());
+        frames.painted();
+        assert!(!frames.ready());
+        // The limit passed with one frame: later input goes at once.
+        frames.waited_out();
+        assert!(frames.ready());
+        frames.painted();
+        assert!(frames.ready());
+        // Shown again, it waits for its own frames again.
+        frames.shown();
+        assert!(!frames.ready());
+        frames.painted();
+        frames.painted();
+        assert!(frames.ready());
+    }
+
+    #[test]
+    fn frame_pacer_starts_frames_an_interval_apart_and_each_one_asked() {
+        use servo::RefreshDriver;
+        let interval = std::time::Duration::from_millis(40);
+        let pacer = FramePacer::start(interval);
+        let (sender, started) = std::sync::mpsc::channel();
+        for frame in 0..3 {
+            // Two pages ask for every frame: both start with it.
+            for page in 0..2 {
+                let sender = sender.clone();
+                pacer.observe_next_frame(Box::new(move || {
+                    let _ = sender.send((frame, page, std::time::Instant::now()));
+                }));
+            }
+            let wait = std::time::Duration::from_secs(5);
+            let first = started.recv_timeout(wait).expect("a frame");
+            let second = started.recv_timeout(wait).expect("the other page");
+            assert_eq!((first.0, second.0), (frame, frame));
+        }
+        // Asked again at once, the next frame still waits out the interval.
+        let asked = std::time::Instant::now();
+        let sender = sender.clone();
+        pacer.observe_next_frame(Box::new(move || {
+            let _ = sender.send((3, 0, std::time::Instant::now()));
+        }));
+        let (_, _, at) = started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a frame");
+        assert!(at.duration_since(asked) >= interval / 2);
+    }
+
     /// Pages as the app runs them, but without a window: Servo is pumped and every
     /// frame it reports is painted. Servo starts once in a process, so one test owns this.
     struct Headless {
@@ -1384,7 +1552,7 @@ mod tests {
                             let _ = answer.send(result);
                         })
                 }
-                Command::Input(input, answer) => {
+                Command::Input(_, input, answer) => {
                     for event in crate::bridge::input_events(&input, 1.0) {
                         self.engine.input(self.tab, event);
                     }

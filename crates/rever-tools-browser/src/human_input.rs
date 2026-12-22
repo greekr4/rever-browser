@@ -483,6 +483,21 @@ impl HumanInput {
         modifiers: &[&str],
         repeat: Option<f64>,
     ) -> Result<(), String> {
+        self.press_key_in(browser, key, modifiers, repeat, None)
+            .await
+    }
+
+    /// [`Self::press_key`] in the tab at index `tab`, through that tab's own handle
+    /// `browser`. Servo hands a key to its webview without a hit test, so a hidden
+    /// tab gets it too and the tab is never selected for it.
+    pub(crate) async fn press_key_in(
+        &self,
+        browser: &Arc<dyn Browser>,
+        key: &str,
+        modifiers: &[&str],
+        repeat: Option<f64>,
+        tab: Option<usize>,
+    ) -> Result<(), String> {
         // The user's clipboard stays out of an outside agent's reach both ways.
         if is_external() && clipboard_chord(key, modifiers) {
             return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
@@ -492,8 +507,10 @@ impl HumanInput {
                 "Press a key at most {OUTSIDE_REPEAT} times in one call."
             ));
         }
-        let held = self.hold_tab(browser.as_ref(), None).await?;
-        let tab = held.key;
+        let held = self.hold_tab(browser.as_ref(), tab).await?;
+        // A named tab's handle sends each key to that tab whichever tab is selected,
+        // so only a call without one checks the selection did not change.
+        let tab = if tab.is_some() { None } else { held.key };
         let deadline = outside_deadline();
         // A page that has not been interacted with DROPS key events and reports
         // no error — pressing Escape straight after a navigation silently did
@@ -627,12 +644,37 @@ impl HumanInput {
             self.pause(14.0, 26.0).await;
         }
 
-        let after = browser.evaluate("({ scrollY: window.scrollY })").await?;
-        after
-            .get("scrollY")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "the page did not report its scroll position".to_owned())
+        let mut y = scroll_y(browser.as_ref()).await?;
+        // The last wheel moves the page with a later frame (once the page answered it,
+        // or 33 ms on), so a read right after it can be a chunk short. Read again
+        // until two reads agree.
+        if delta != 0.0 && delta.is_finite() {
+            for _ in 0..SETTLE_READS {
+                sleep_ms(SETTLE_GAP_MS).await;
+                match scroll_y(browser.as_ref()).await {
+                    Ok(next) if next != y => y = next,
+                    _ => break,
+                }
+            }
+        }
+        Ok(y)
     }
+}
+
+/// Reads of the scroll position after a scroll, at most, while it still moves.
+const SETTLE_READS: usize = 6;
+/// Time between two of those reads: past the 33 ms a page has to answer a wheel, plus
+/// a frame.
+const SETTLE_GAP_MS: f64 = 50.0;
+
+/// The page's `scrollY`.
+async fn scroll_y(browser: &dyn Browser) -> Result<f64, String> {
+    browser
+        .evaluate("({ scrollY: window.scrollY })")
+        .await?
+        .get("scrollY")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| "the page did not report its scroll position".to_owned())
 }
 
 /// What one character is as a key event.
@@ -1330,7 +1372,27 @@ mod tests {
         assert!((9..=12).contains(&inputs.len()), "{}", inputs.len());
         let total = wheel_total(&inputs, Point { x: 40.0, y: 70.0 });
         assert!((total - 950.0).abs() < 1e-6);
-        assert_eq!(browser.calls(), ["evaluate:({ scrollY: window.scrollY })"]);
+        // Read once more to see the page settled; the fake has no second answer.
+        assert_eq!(
+            browser.calls(),
+            ["evaluate:({ scrollY: window.scrollY })"; 2]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_returns_the_position_once_the_page_stops_moving() {
+        // The last chunk lands after the first read: the second read sees it.
+        let (browser, ctx) = context(FakeBrowser::answering([
+            Ok(json!({ "scrollY": 880 })),
+            Ok(json!({ "scrollY": 950 })),
+            Ok(json!({ "scrollY": 950 })),
+        ]));
+        let human = human_at(40.0, 70.0);
+        assert_eq!(human.scroll(&ctx.browser, 950.0, None).await, Ok(950.0));
+        assert_eq!(
+            browser.calls(),
+            ["evaluate:({ scrollY: window.scrollY })"; 3]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1351,6 +1413,7 @@ mod tests {
             browser.calls(),
             [
                 "evaluate:window.scrollY",
+                "evaluate:({ scrollY: window.scrollY })",
                 "evaluate:({ scrollY: window.scrollY })"
             ]
         );

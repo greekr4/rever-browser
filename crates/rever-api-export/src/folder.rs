@@ -94,7 +94,29 @@ impl std::fmt::Debug for SignIn {
     }
 }
 
+/// What an export says of calls whose body Rever released under memory pressure:
+/// nothing when there were none.
+pub fn released_note(released: usize) -> String {
+    if released == 0 {
+        return String::new();
+    }
+    format!(
+        "{released} captured call(s) of this site had their response body released when the system ran low on memory, so the answer shape of those calls is not in api.json. Capture them again to add it."
+    )
+}
+
 impl Export {
+    /// Say in the README that `released` calls of the site lost their body to memory
+    /// pressure ([`released_note`]). Nothing changes when there were none.
+    pub fn note_released(&mut self, released: usize) {
+        let note = released_note(released);
+        if !note.is_empty() {
+            self.files
+                .readme
+                .push_str(&format!("\n## Missing answers\n\n{note}\n"));
+        }
+    }
+
     /// The export of a shelf `site` on the day of `now` (epoch milliseconds), under
     /// `root`, with CLI examples using `rever`. Nothing is written.
     ///

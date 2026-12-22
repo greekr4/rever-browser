@@ -334,17 +334,15 @@ fn held_command_refusal(
         | Command::Navigate(target, ..)
         | Command::Screenshot(target, _)
         | Command::EvaluateIn(target, ..)
-        | Command::FrameOf(target, ..) => index_of(*target)?,
+        | Command::FrameOf(target, ..)
+        | Command::Back(target, _)
+        | Command::Forward(target, _)
+        | Command::Input(target, ..) => index_of(*target)?,
         Command::NavigateTab(id, ..) | Command::EvaluateTab(id, ..) => {
             tabs.iter().position(|tab| tab.id == *id)?
         }
         // These act on the shown tab whatever tab the call named.
-        Command::Back(_)
-        | Command::Forward(_)
-        | Command::Reload(_)
-        | Command::Input(..)
-        | Command::SetViewport(..)
-        | Command::ArmDialog(..) => active,
+        Command::Reload(_) | Command::SetViewport(..) | Command::ArmDialog(..) => active,
         Command::SelectTab(index, _) => {
             // The user's view and keys stay on the tab they hold or answer on.
             // The refusal names the asked tab and the shown tab the user is on.

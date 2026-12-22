@@ -30,8 +30,8 @@ use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
-    hover_ref, hover_selector, navigate_history, page_url, refuse_secret_focus, snapshotter,
-    snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref, wait_for_settle,
+    hover_ref, hover_selector, navigate_history_in, page_url_in, refuse_secret_focus, scroll_in,
+    snapshotter, snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref,
     wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Mouse, Point, named_keys};
@@ -160,6 +160,17 @@ async fn snapshot_after_reporting(
     tab: Option<&Tab>,
     action_result: &str,
 ) -> (String, Vec<(String, String)>) {
+    snapshot_reporting(ctx, tab, action_result, Some(Settle::default())).await
+}
+
+/// [`snapshot_after_reporting`] that waits for the network only with `settle`: an
+/// action that loads nothing has nothing to wait for.
+async fn snapshot_reporting(
+    ctx: &ToolContext,
+    tab: Option<&Tab>,
+    action_result: &str,
+    settle: Option<Settle>,
+) -> (String, Vec<(String, String)>) {
     // Capture before the settle wait so requests the action kicks off *during*
     // settling are included; the lookback absorbs any that raced just ahead.
     let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
@@ -171,7 +182,9 @@ async fn snapshot_after_reporting(
     };
     let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
     let outcome: Result<(String, Vec<(String, String)>), String> = async {
-        wait_for_settle_in(ctx, Settle::default(), tab_id).await;
+        if let Some(settle) = settle {
+            wait_for_settle_in(ctx, settle, tab_id).await;
+        }
         let snap = snapshotter_for(ctx, tab.map(|tab| tab.index))
             .take_snapshot(browser.as_ref(), SnapshotOptions::default())
             .await?;
@@ -962,7 +975,10 @@ tool!(
         })
         .await?;
         let url = one_line(&url_for_caller(&url));
-        Ok(snapshot_after(ctx, &format!("selected tab {index}: {url}")).await)
+        // Selecting loads nothing, so the snapshot does not wait for the network (it
+        // waited 750 ms or more, and longer while any other tab was loading).
+        let action = format!("selected tab {index}: {url}");
+        Ok(snapshot_reporting(ctx, None, &action, None).await.0)
     }
 );
 
@@ -1090,7 +1106,7 @@ tool!(
     BrowserHistory,
     ToolDef::new(
         "browser_history",
-        "Move back or forward in the tab's own history. browser_navigate to the previous URL is NOT the same thing: it pushes a new entry, so the page sees a fresh load rather than a restore and anything keyed off popstate or history length behaves differently. Errors when there is nothing to go to. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+        "Move back or forward in the tab's own history. browser_navigate to the previous URL is NOT the same thing: it pushes a new entry, so the page sees a fresh load rather than a restore and anything keyed off popstate or history length behaves differently. Errors when there is nothing to go to. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to move a background tab without selecting it.",
         schema(
             json!({
                 "direction": {
@@ -1098,16 +1114,26 @@ tool!(
                     "enum": ["back", "forward"],
                     "description": "Which way to move",
                 },
+                "tab": tab_ref_schema(TAB),
             }),
             &["direction"]
         )
     ),
     |ctx, args| {
         let direction = args.str("direction");
-        // Not while a gesture in the selected tab is between its check and its keys.
+        let tab = drive_target(ctx, args).await?;
+        if let Some(refusal) = tab
+            .as_ref()
+            .and_then(|tab| scan_tab_refusal(ctx, Some(tab)))
+        {
+            return Ok(refusal);
+        }
+        let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+        let tab_index = tab.as_ref().map(|tab| tab.index);
+        // Not while a gesture in that tab is between its check and its keys.
         crate::gestures::bounded(ctx, async {
-            let _held = crate::gestures::hold_tab(ctx, None).await?;
-            navigate_history(ctx, direction).await
+            let _held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            navigate_history_in(browser.as_ref(), direction).await
         })
         .await?;
         let settle = Settle {
@@ -1115,11 +1141,15 @@ tool!(
             timeout_ms: 3000,
             ..Settle::default()
         };
-        wait_for_settle(ctx, settle).await;
+        let tab_id = match tab_index {
+            Some(index) => webview_id(ctx, index).await,
+            None => None,
+        };
+        wait_for_settle_in(ctx, settle, tab_id).await;
         // The address the move arrived at; the TypeScript named the history entry
         // it was heading for.
-        let url = page_url(ctx).await;
-        Ok(snapshot_after(ctx, &format!("went {direction} to {url}")).await)
+        let url = page_url_in(browser.as_ref()).await;
+        Ok(snapshot_after_in(ctx, tab.as_ref(), &format!("went {direction} to {url}")).await)
     }
 );
 
@@ -1182,7 +1212,7 @@ gesture_tool!(
     ToolDef::new(
         "browser_press_key",
         &format!(
-            "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: {}. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+            "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: {}. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
             named_keys().join(", ")
         ),
         schema(
@@ -1201,6 +1231,7 @@ gesture_tool!(
                     "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
                 },
                 "repeat": opt("number", "Press this many times (default 1)"),
+                "tab": tab_ref_schema(REF_TAB),
             }),
             &["key"]
         )
@@ -1209,14 +1240,25 @@ gesture_tool!(
         let key = args.str("key");
         let modifiers = args.opt_strings("modifiers").unwrap_or_default();
         let repeat = args.opt_number("repeat");
+        let tab = drive_target(ctx, args).await?;
+        if let Some(refusal) = tab
+            .as_ref()
+            .and_then(|tab| scan_tab_refusal(ctx, Some(tab)))
+        {
+            return Ok(refusal);
+        }
+        let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+        let tab_index = tab.as_ref().map(|tab| tab.index);
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {
-            snapshotter(ctx).focus_ref(ctx.browser.as_ref(), r).await?;
+            snapshotter_for(ctx, tab_index)
+                .focus_ref(browser.as_ref(), r)
+                .await?;
         }
         // Keys one at a time, Space or a paste chord would get round the
         // browser_type refusal, so no key reaches a secret field.
-        refuse_secret_focus(ctx.browser.as_ref()).await?;
+        refuse_secret_focus(browser.as_ref()).await?;
         ctx.state::<HumanInput>()
-            .press_key(&ctx.browser, key, &modifiers, repeat)
+            .press_key_in(browser, key, &modifiers, repeat, tab_index)
             .await?;
         let times = match repeat {
             Some(repeat) if repeat > 1.0 => format!(" x{}", js_number(repeat)),
@@ -1224,7 +1266,8 @@ gesture_tool!(
         };
         let mut combo = modifiers;
         combo.push(key);
-        Ok(snapshot_after(ctx, &format!("pressed {}{times}", combo.join("+"))).await)
+        let action = format!("pressed {}{times}", combo.join("+"));
+        Ok(snapshot_after_in(ctx, tab.as_ref(), &action).await)
     }
 );
 
@@ -1356,21 +1399,32 @@ gesture_tool!(
     BrowserScroll,
     ToolDef::new(
         "browser_scroll",
-        "Scroll the page. Provide either absolute y or relative deltaY (in pixels). Useful for infinite-scroll sites.",
+        "Scroll the page. Provide either absolute y or relative deltaY (in pixels). Useful for infinite-scroll sites. Pass `tab` (browser_tabs index or id) to scroll a background tab without selecting it; that tab's window is scrolled from script rather than by mouse wheel.",
         schema(
             json!({
                 "y": opt("number", "Absolute scroll position in px from top"),
                 "deltaY": opt("number", "Relative scroll delta in px (positive = down)"),
+                "tab": tab_ref_schema(TAB),
             }),
             &[]
         )
     ),
     |ctx, args| {
         let delta_y = args.opt_number("deltaY").unwrap_or(0.0);
-        let scroll_y = ctx
-            .state::<HumanInput>()
-            .scroll(&ctx.browser, delta_y, args.opt_number("y"))
-            .await?;
+        let y = args.opt_number("y");
+        let scroll_y = match drive_target(ctx, args).await? {
+            None => {
+                ctx.state::<HumanInput>()
+                    .scroll(&ctx.browser, delta_y, y)
+                    .await?
+            }
+            Some(tab) => {
+                if let Some(refusal) = scan_tab_refusal(ctx, Some(&tab)) {
+                    return Ok(refusal);
+                }
+                scroll_in(ctx, &tab, delta_y, y).await?
+            }
+        };
         Ok(format!("scrolled, scrollY={}", js_number(scroll_y)))
     }
 );
@@ -2153,6 +2207,161 @@ mod tests {
             .into();
         let (browser, ctx) = context(browser);
         (browser, tabs, ctx)
+    }
+
+    /// Tab 1 of [`background_tabs`] is still the one in front: nothing selected it.
+    fn front_is_tab_0(browser: &FakeBrowser) {
+        let tabs = browser.tabs.lock().unwrap();
+        assert_eq!(tabs.iter().position(|tab| tab.active), Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_with_tab_moves_that_tab_from_script_without_selecting_it() {
+        let (browser, [one, two], ctx) = background_tabs();
+        one.evaluations.lock().unwrap().push_back(Ok(json!(650)));
+        let text = call(&BrowserScroll, &ctx, json!({ "deltaY": 650, "tab": 1 })).await;
+        assert_eq!(text, Ok("scrolled, scrollY=650".to_owned()));
+        assert_eq!(
+            one.calls(),
+            ["evaluate:(window.scrollBy(0, 650), window.scrollY)"]
+        );
+        let text = call(&BrowserScroll, &ctx, json!({ "y": 0, "tab": "1" })).await;
+        assert_eq!(
+            (text, one.calls().last().cloned()),
+            (
+                Err("the page did not report its scroll position".to_owned()),
+                Some("evaluate:(window.scrollTo(0, 0), window.scrollY)".to_owned())
+            )
+        );
+        // No wheel anywhere: Servo would drop it in a tab it does not paint.
+        assert!(browser.inputs().is_empty() && one.inputs().is_empty());
+        assert!(browser.calls().is_empty() && two.calls().is_empty());
+        front_is_tab_0(&browser);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn press_key_with_tab_sends_the_key_through_that_tabs_handle() {
+        let (browser, [one, two], ctx) = background_tabs();
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        one.calls.lock().unwrap().clear();
+        one.evaluations.lock().unwrap().push_back(Ok(json!(true)));
+        let args = json!({ "key": "Enter", "ref": "r1", "tab": 1 });
+        let text = call(&BrowserPressKey, &ctx, args).await.unwrap();
+        assert!(text.starts_with("pressed Enter\n\n--- snapshot"), "{text}");
+        assert!(text.contains("button \"Save\" [ref=r1]"), "{text}");
+        let calls = one.calls();
+        // Focused by tab 1's own ref, checked for focus there, then its snapshot.
+        assert_eq!(
+            calls[..2],
+            [
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})",
+                "evaluate:document.hasFocus()",
+            ]
+        );
+        assert_eq!(
+            one.inputs(),
+            [Input::Key {
+                key: "Enter".into()
+            }]
+        );
+        assert!(browser.inputs().is_empty() && two.inputs().is_empty());
+        assert!(browser.calls().is_empty() && two.calls().is_empty());
+        front_is_tab_0(&browser);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_with_tab_moves_that_tab_and_reads_its_address() {
+        let (browser, [one, two], ctx) = background_tabs();
+        *one.evaluations.lock().unwrap() = [Ok(json!(3)), Ok(json!("https://b.test/prev"))].into();
+        let text = call(
+            &BrowserHistory,
+            &ctx,
+            json!({ "direction": "back", "tab": 1 }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            text.starts_with("went back to https://b.test/prev\n\n--- snapshot"),
+            "{text}"
+        );
+        assert!(text.contains("button \"Save\" [ref=r1]"), "{text}");
+        assert_eq!(
+            one.calls()[..3],
+            ["evaluate:history.length", "back", "evaluate:location.href"]
+        );
+        assert!(browser.calls().is_empty() && two.calls().is_empty());
+        front_is_tab_0(&browser);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_three_tools_without_tab_act_in_the_selected_tab_as_before() {
+        let (browser, [one, two], ctx) = background_tabs();
+        let scrolled = json!({ "scrollY": 120 });
+        browser.evaluations.lock().unwrap().push_back(Ok(scrolled));
+        let text = call(&BrowserScroll, &ctx, json!({ "deltaY": 120 })).await;
+        assert_eq!(text, Ok("scrolled, scrollY=120".to_owned()));
+        // The wheel, not script, in the tab in front.
+        assert!(
+            browser
+                .inputs()
+                .iter()
+                .all(|input| matches!(input, Input::Wheel { .. }))
+        );
+        assert!(!browser.inputs().is_empty());
+        browser.inputs.lock().unwrap().clear();
+        browser
+            .evaluations
+            .lock()
+            .unwrap()
+            .push_back(Ok(json!(true)));
+        call(&BrowserPressKey, &ctx, json!({ "key": "Escape" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            browser.inputs(),
+            [Input::Key {
+                key: "Escape".into()
+            }]
+        );
+        browser.evaluations.lock().unwrap().push_back(Ok(json!(2)));
+        call(&BrowserHistory, &ctx, json!({ "direction": "forward" }))
+            .await
+            .unwrap();
+        assert!(browser.calls().contains(&"forward".to_owned()));
+        assert!(one.calls().is_empty() && two.calls().is_empty());
+        assert!(one.inputs().is_empty() && two.inputs().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_three_tools_refuse_a_closed_or_unknown_tab_before_acting() {
+        let (browser, [one, two], ctx) = background_tabs();
+        for (tab, number) in browser.tabs.lock().unwrap().iter_mut().zip(1..) {
+            tab.number = number;
+        }
+        // t2 closed: the list holds t1 and t3 now.
+        browser.tabs.lock().unwrap().remove(1);
+        let closed = "no open tab t2. Call browser_tabs to see the open tabs.";
+        let unknown = unsupported("driving a tab by index");
+        for (tool, args) in [
+            (&BrowserScroll as &dyn Tool, json!({ "deltaY": 650 })),
+            (&BrowserPressKey, json!({ "key": "Escape" })),
+            (&BrowserHistory, json!({ "direction": "back" })),
+        ] {
+            let with = |tab: Value| {
+                let mut args = args.clone();
+                args["tab"] = tab;
+                call(tool, &ctx, args)
+            };
+            assert_eq!(with(json!("t2")).await, Err(closed.to_owned()));
+            // No handle for an index the engine has no tab at.
+            assert_eq!(with(json!(7)).await, Err(unknown.clone()));
+        }
+        assert!(browser.calls().is_empty() && browser.inputs().is_empty());
+        for tab in [&one, &two] {
+            assert!(tab.calls().is_empty() && tab.inputs().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3974,6 +4183,9 @@ mod tests {
                 &BrowserSelectOption,
                 json!({ "ref": "r1", "tab": 2, "values": ["a"] }),
             ),
+            (&BrowserScroll, json!({ "deltaY": 650, "tab": 2 })),
+            (&BrowserPressKey, json!({ "key": "Escape", "tab": 2 })),
+            (&BrowserHistory, json!({ "direction": "back", "tab": 2 })),
         ] {
             let error = as_claude(tool, args).await.unwrap_err();
             assert!(error.starts_with(refused), "{error}");
