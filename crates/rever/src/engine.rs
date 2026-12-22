@@ -240,7 +240,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         // Without a surface the request is dropped, which leaves the link dead.
-        let Ok(context) = SoftwareRenderingContext::new(self.context.size()) else {
+        let Ok(context) = page_context(self.context.size()) else {
             return;
         };
         let context = Rc::new(context);
@@ -391,6 +391,58 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .map_or(0, |address| address.port())
+}
+
+/// How often pages get an animation frame.
+const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
+
+/// Starts the pages' animation frames at most [`FRAME_INTERVAL`] apart. Servo's own
+/// timer starts one every 8ms, and every frame of an animated page lays out and builds
+/// the whole document again: an idle Wikipedia article (a pulsing dot in its header)
+/// kept 0.85 of a core busy with frames a 60Hz screen never showed.
+struct FramePacer(std::sync::mpsc::Sender<Box<dyn Fn() + Send>>);
+
+impl FramePacer {
+    fn start(interval: std::time::Duration) -> Self {
+        let (sender, frames) = std::sync::mpsc::channel::<Box<dyn Fn() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("FramePacer".to_owned())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                while let Ok(first) = frames.recv() {
+                    let due = last + interval;
+                    let now = std::time::Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                    last = std::time::Instant::now();
+                    first();
+                    // Every page that asked for this frame starts it now.
+                    for start in frames.try_iter() {
+                        start();
+                    }
+                }
+            });
+        Self(sender)
+    }
+}
+
+impl servo::RefreshDriver for FramePacer {
+    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
+        // Without the thread the frame starts at once, as unpaced as Servo's own.
+        if let Err(unsent) = self.0.send(start) {
+            (unsent.0)();
+        }
+    }
+}
+
+/// A page's surface, its animation frames paced by the one [`FramePacer`].
+fn page_context(size: PhysicalSize<u32>) -> Result<SoftwareRenderingContext, impl std::fmt::Debug> {
+    thread_local! {
+        static PACER: Rc<FramePacer> = Rc::new(FramePacer::start(FRAME_INTERVAL));
+    }
+    let pacer: Rc<dyn servo::RefreshDriver> = PACER.with(Rc::clone);
+    SoftwareRenderingContext::new_with_refresh_driver(size, pacer)
 }
 
 #[derive(Clone)]
@@ -615,7 +667,7 @@ impl Engine {
         session_of: Option<TabId>,
     ) -> Result<(), String> {
         let context = Rc::new(
-            SoftwareRenderingContext::new(size)
+            page_context(size)
                 .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
         );
         let scripts = Rc::new(UserContentManager::new(&self.servo));
@@ -739,6 +791,14 @@ impl Engine {
             events.push(EngineEvent::Memory(report));
         }
         events
+    }
+
+    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache.
+    // shortcut: WebRender's own memory pressure call (a servo-paint patch) freed
+    // nothing measurable on Wikipedia tabs, so it is not made; try it again for
+    // image-heavy pages.
+    pub fn release_caches(&self) {
+        self.servo.network_manager().clear_cache();
     }
 
     /// Ask Servo what each page holds; the answer comes as [`EngineEvent::Memory`].
@@ -1268,6 +1328,37 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn frame_pacer_starts_frames_an_interval_apart_and_each_one_asked() {
+        use servo::RefreshDriver;
+        let interval = std::time::Duration::from_millis(40);
+        let pacer = FramePacer::start(interval);
+        let (sender, started) = std::sync::mpsc::channel();
+        for frame in 0..3 {
+            // Two pages ask for every frame: both start with it.
+            for page in 0..2 {
+                let sender = sender.clone();
+                pacer.observe_next_frame(Box::new(move || {
+                    let _ = sender.send((frame, page, std::time::Instant::now()));
+                }));
+            }
+            let wait = std::time::Duration::from_secs(5);
+            let first = started.recv_timeout(wait).expect("a frame");
+            let second = started.recv_timeout(wait).expect("the other page");
+            assert_eq!((first.0, second.0), (frame, frame));
+        }
+        // Asked again at once, the next frame still waits out the interval.
+        let asked = std::time::Instant::now();
+        let sender = sender.clone();
+        pacer.observe_next_frame(Box::new(move || {
+            let _ = sender.send((3, 0, std::time::Instant::now()));
+        }));
+        let (_, _, at) = started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a frame");
+        assert!(at.duration_since(asked) >= interval / 2);
     }
 
     /// Pages as the app runs them, but without a window: Servo is pumped and every

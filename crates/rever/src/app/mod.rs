@@ -73,6 +73,7 @@ use crate::agent::ChatAgent;
 use crate::bridge;
 use crate::chat_agents::{self, PickerHost};
 use crate::engine::{Engine, EngineEvent, TabId};
+use crate::memory::Pressure;
 use crate::panels::{self, Stores, Views};
 
 pub(crate) use chat::{
@@ -691,8 +692,10 @@ struct TabState {
 
 /// Painted: the tab on screen, and a tab an agent is driving (a scan worker reads and
 /// clicks behind the shown tab, and throttled timers would slow it down).
-fn paints(tab: &TabState) -> bool {
-    tab.shown || tab.agent
+/// A tab on screen in a window nobody can see is not painted: Servo then stops its
+/// animations, as other browsers do for a covered window.
+fn paints(tab: &TabState, window_hidden: bool) -> bool {
+    (tab.shown && !window_hidden) || tab.agent
 }
 
 /// A screenshot waiting for its tab's next frame: the tab, where the PNG goes, and when
@@ -1672,6 +1675,8 @@ pub(crate) struct Browser {
     agent_marks_watched: bool,
     /// A wake after a wheel event is already on its way.
     wheel_wake_due: bool,
+    /// No part of the window is on screen (covered, minimized, on another Space).
+    window_hidden: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
     /// Height of the open bottom chip panel; the user drags its top edge.
@@ -2022,6 +2027,33 @@ impl Browser {
             }
         })
         .detach();
+        let (pressed, mut pressures) = futures::channel::mpsc::unbounded();
+        crate::memory::watch_pressure(move |pressure| {
+            let _ = pressed.unbounded_send(pressure);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(pressure) = pressures.next().await {
+                let relieved = this.update_in(cx, |this, window, cx| {
+                    this.relieve_memory(pressure, window, cx)
+                });
+                if relieved.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The offscreen windows of a check or a capture run are never on screen.
+        if self_check.is_none() && ui_shot.is_none() {
+            let this = cx.weak_entity();
+            window
+                .observe_window_visibility(move |visibility, _, cx| {
+                    let _ = this.update(cx, |this, _| {
+                        this.window_hidden = !visibility.is_visible();
+                        this.update_painting();
+                    });
+                })
+                .detach();
+        }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
         // The preview run starts from a clean data dir, so the first-run onboarding
@@ -3242,6 +3274,7 @@ impl Browser {
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
             wheel_wake_due: false,
+            window_hidden: false,
             panel_height: 320.0,
             panel_docked,
             panel_drag: None,
@@ -3579,14 +3612,46 @@ impl Browser {
         let budget = memory_budget(std::env::var("REVER_MEMORY_BUDGET_MB").ok().as_deref());
         let footprint = crate::memory::footprint().unwrap_or(0);
         if let Some(index) = over_budget_victim(&self.tab_states(), footprint, budget) {
-            let tab = &mut self.tabs[index];
-            self.engine.close(tab.id);
-            tab.asleep = true;
-            if let Some(frame) = tab.frame.take() {
-                frame.release(window);
-            }
+            self.sleep_for_memory(index, window);
             cx.notify();
         }
+    }
+
+    /// Close the page of the tab at `index`; the tab stays and loads it again when used.
+    fn sleep_for_memory(&mut self, index: usize, window: &mut Window) {
+        let tab = &mut self.tabs[index];
+        self.engine.close(tab.id);
+        tab.asleep = true;
+        if let Some(frame) = tab.frame.take() {
+            frame.release(window);
+        }
+    }
+
+    /// macOS reported memory pressure: give back what is not on screen. Servo's caches
+    /// and the oldest captured response bodies go (each row keeps its metadata and says
+    /// its body was released); under critical pressure the tabs nobody has looked at or
+    /// driven for a minute also go to sleep, as they do past the memory budget.
+    fn relieve_memory(&mut self, pressure: Pressure, window: &mut Window, cx: &mut Context<Self>) {
+        let before = crate::memory::footprint().unwrap_or(0);
+        self.engine.release_caches();
+        let bodies = self.stores.traffic.lock().unwrap().release_bodies();
+        if bodies > 0 {
+            self.traffic_changed.store(true, Ordering::Relaxed);
+        }
+        let mut slept = 0;
+        if pressure == Pressure::Critical {
+            // Each pass picks a tab that is not asleep yet, so this ends.
+            while let Some(index) = over_budget_victim(&self.tab_states(), 1, 0) {
+                self.sleep_for_memory(index, window);
+                slept += 1;
+            }
+        }
+        crate::memory::release_unused();
+        eprintln!(
+            "[memory] {pressure:?} pressure at {}: released {bodies} captured bodies and put {slept} tabs to sleep",
+            crate::memory::megabytes(before)
+        );
+        cx.notify();
     }
 
     /// The tab's last frame as PNG bytes.
@@ -3643,7 +3708,8 @@ impl Browser {
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
             if !state.asleep {
-                self.engine.set_painting(tab.id, paints(&state));
+                self.engine
+                    .set_painting(tab.id, paints(&state, self.window_hidden));
             }
         }
     }
@@ -6333,15 +6399,20 @@ mod tests {
 
     #[test]
     fn paints_only_shown_tabs_and_agent_tabs() {
-        assert!(paints(&TabState {
+        let shown = TabState {
             shown: true,
             ..idle(0)
-        }));
-        assert!(paints(&TabState {
+        };
+        let agent = TabState {
             agent: true,
             ..idle(0)
-        }));
-        assert!(!paints(&idle(0)));
+        };
+        assert!(paints(&shown, false));
+        assert!(paints(&agent, false));
+        assert!(!paints(&idle(0), false));
+        // A covered window: only the agent's tab keeps painting.
+        assert!(!paints(&shown, true));
+        assert!(paints(&agent, true));
     }
 
     #[test]
