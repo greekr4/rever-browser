@@ -19,6 +19,11 @@ pub const MAX_BODY_CHARS: usize = 8 * 1024 * 1024;
 /// Budget for all bodies together, in bytes held; past it the oldest bodies are
 /// dropped (metadata stays).
 pub const MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// What the bodies may hold after the system reported memory pressure: see
+/// [`TrafficStore::release_bodies`].
+pub const PRESSURE_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// The body error of a response body given back under memory pressure.
+pub const RELEASED_BODY: &str = "Released when the system ran low on memory";
 /// A binary body is cut to this many bytes before base64, which grows it by a third
 /// to about [`MAX_BODY_CHARS`].
 pub const MAX_BINARY_BODY_BYTES: usize = MAX_BODY_CHARS / 4 * 3;
@@ -371,20 +376,35 @@ impl TrafficStore {
             // frame map grows forever as requests churn through the ring buffer.
             self.ws_frames.remove(&oldest);
         }
-        if self.total_body_bytes <= MAX_TOTAL_BODY_BYTES {
-            return;
-        }
-        // Over the global budget: empty the oldest response bodies first, and the
-        // oldest request bodies only when that was not enough (a replay needs them).
-        // The entry itself stays so its metadata (URL, status, ...) is still reachable.
-        for requests in [false, true] {
+        self.empty_bodies(MAX_TOTAL_BODY_BYTES, false);
+    }
+
+    /// The system is low on memory: empty the oldest response bodies until the bodies
+    /// held fit [`PRESSURE_BODY_BYTES`]. A row the user holds keeps its body, request
+    /// bodies stay (a replay needs them), and a row keeps its metadata with
+    /// [`RELEASED_BODY`] where its body was. Returns how many bodies went.
+    pub fn release_bodies(&mut self) -> usize {
+        self.empty_bodies(PRESSURE_BODY_BYTES, true)
+    }
+
+    /// Empty the oldest response bodies first, and the oldest request bodies only when
+    /// that was not enough, until the bodies held fit `budget`. The entry itself stays
+    /// so its metadata (URL, status, ...) is still reachable. Under `pressure` only
+    /// response bodies of rows the user does not hold go, and say why.
+    fn empty_bodies(&mut self, budget: usize, pressure: bool) -> usize {
+        let mut emptied = 0;
+        let kinds: &[bool] = if pressure { &[false] } else { &[false, true] };
+        for &requests in kinds {
             for id in &self.order {
-                if self.total_body_bytes <= MAX_TOTAL_BODY_BYTES {
-                    return;
+                if self.total_body_bytes <= budget {
+                    return emptied;
                 }
                 let Some(entry) = self.entries.get_mut(id) else {
                     continue;
                 };
+                if pressure && entry.user_held {
+                    continue;
+                }
                 let body = if requests {
                     &entry.request_post_data
                 } else {
@@ -408,9 +428,14 @@ impl TrafficStore {
                 if let Some(body) = body.take_if(|body| !body.is_empty()) {
                     self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
                     *truncated = Some(true);
+                    emptied += 1;
+                    if pressure {
+                        entry.response_body_error = Some(RELEASED_BODY.to_owned());
+                    }
                 }
             }
         }
+        emptied
     }
 
     /// Newest first.
@@ -1102,6 +1127,79 @@ mod tests {
                 Some(format!(r#"{{"n":{n}}}"#).as_str())
             );
         }
+    }
+
+    #[test]
+    fn memory_pressure_releases_old_response_bodies_and_keeps_the_rest() {
+        let mut store = TrafficStore::default();
+        let left = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = left.clone();
+        store.observe_evictions(Some(Box::new(move |row, leaving| {
+            seen.lock().unwrap().push((row.request_id.clone(), leaving));
+        })));
+        let chunk = 6 * 1024 * 1024;
+        // Oldest first: one the user holds, then five plain ones with a request body.
+        store.upsert(
+            RequestPatch {
+                user_held: Some(true),
+                ..body("held", "h".repeat(chunk))
+            },
+            1,
+        );
+        for n in 0..5 {
+            let id = format!("row-{n}");
+            store.upsert(
+                RequestPatch {
+                    url: Some(format!("https://a.test/{n}")),
+                    status: Some(200),
+                    request_post_data: Some(format!(r#"{{"n":{n}}}"#)),
+                    ..body(&id, "a".repeat(chunk))
+                },
+                1,
+            );
+        }
+        let released = store.release_bodies();
+        // 36MB of response bodies: the oldest go until the rest fit the pressure budget,
+        // and the one the user holds stays whatever its age.
+        assert_eq!(released, 4);
+        assert!(store.total_body_bytes <= PRESSURE_BODY_BYTES);
+        assert_eq!(store.len(), 6);
+        assert_eq!(
+            store
+                .get("held")
+                .unwrap()
+                .response_body
+                .as_ref()
+                .map(String::len),
+            Some(chunk)
+        );
+        for n in 0..5 {
+            let row = store.get(&format!("row-{n}")).unwrap();
+            // Nothing but the response body goes: the row, its request body and its
+            // metadata stay, and the body says why it is gone.
+            assert_eq!(row.url, format!("https://a.test/{n}"));
+            assert_eq!(row.status, Some(200));
+            assert_eq!(
+                row.request_post_data.as_deref(),
+                Some(format!(r#"{{"n":{n}}}"#).as_str())
+            );
+            if n < 4 {
+                assert_eq!(row.response_body, None);
+                assert_eq!(row.response_body_truncated, Some(true));
+                assert_eq!(row.response_body_error.as_deref(), Some(RELEASED_BODY));
+            } else {
+                assert_eq!(row.response_body.as_ref().map(String::len), Some(chunk));
+                assert_eq!(row.response_body_error, None);
+            }
+        }
+        // A scan sees each body before it goes.
+        let seen: Vec<_> = left.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            ["row-0", "row-1", "row-2", "row-3"].map(|id| (id.to_owned(), false))
+        );
+        // Under the budget there is nothing more to release.
+        assert_eq!(store.release_bodies(), 0);
     }
 
     #[test]
