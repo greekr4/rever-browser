@@ -111,8 +111,8 @@ const MAX_URL: usize = 2048;
 /// The most helpers of a pass and values of one name.
 const MAX_NAMES: usize = 200;
 /// What one pass may read, in bytes. The app gives it 16 MiB at most, and 16 MiB of real
-/// libraries take half of this. A script written to be slow is read again and again: it ends
-/// the pass, which then has what it found so far.
+/// libraries take up to two thirds of this. A script written to be slow is read again and
+/// again: it ends the pass, which then has what it found so far.
 const STEPS: usize = 400_000_000;
 
 thread_local! {
@@ -470,8 +470,8 @@ impl<'a> Source<'a> {
     }
 
     fn add(&mut self, kind: Kind, start: usize, parent: usize) -> usize {
-        // It takes memory, too.
-        spend(64);
+        // It takes memory, too: 40 bytes and what a growing list leaves behind.
+        spend(160);
         self.blocks.push(Block {
             kind,
             range: start..self.body.len(),
