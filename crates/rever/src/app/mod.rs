@@ -3646,7 +3646,8 @@ impl Browser {
                 slept += 1;
             }
         }
-        crate::memory::release_unused();
+        // No malloc_zone_pressure_relief here: under high pressure on macOS 26 the
+        // page traffic it adds may meet the kernel bug that zeroes reused pages.
         eprintln!(
             "[memory] {pressure:?} pressure at {}: released {bodies} captured bodies and put {slept} tabs to sleep",
             crate::memory::megabytes(before)
