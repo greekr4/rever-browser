@@ -2052,7 +2052,6 @@ impl Browser {
                 if looked.is_err() {
                     break;
                 }
-                crate::memory::release_unused();
             }
         })
         .detach();

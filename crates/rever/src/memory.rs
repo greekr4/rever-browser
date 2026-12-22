@@ -74,23 +74,6 @@ pub fn page_bytes(report: &[(String, u64)], url: &str) -> Option<u64> {
     sizes.peek().is_some().then(|| sizes.sum())
 }
 
-/// Hand the allocator's free pages back to the system. What a page freed when it was
-/// left otherwise stays in the process's footprint: after a walk through a few news
-/// sites that was most of it.
-#[cfg(target_os = "macos")]
-pub fn release_unused() {
-    unsafe extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
-    }
-    // SAFETY: a null zone means every zone, and a goal of zero means all that can go.
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn release_unused() {}
-
 /// How low the system is on memory, as macOS reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressure {
