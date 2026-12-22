@@ -2429,6 +2429,8 @@ mod tests {
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
+        an_address_replaces_the_load_under_way(&mut page);
+        a_body_that_was_cut_answers_no_other_request(&mut page);
         the_page_that_came_back_keeps_its_title(&mut page);
         a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(&mut page);
         a_page_that_cannot_wait_is_loaded_again_on_the_way_back(&mut page);
@@ -2579,13 +2581,15 @@ mod tests {
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut unanswered = Vec::new();
+            let mut asked = false;
             for mut stream in listener.incoming().flatten() {
                 let mut request = [0; 4096];
                 let read = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]);
                 let path = request.split([' ', '?']).nth(1).unwrap_or_default();
                 match path {
-                    "/never" => {
+                    "/once" if !asked => asked = true,
+                    "/never" | "/once" => {
                         unanswered.push(stream);
                         continue;
                     }
@@ -2607,10 +2611,11 @@ mod tests {
                     _ => {}
                 }
                 let (header, more) = match path {
-                    "/no-store" => ("Cache-Control: no-store\r\n", ""),
+                    "/no-store" | "/once" => ("Cache-Control: no-store\r\n", ""),
                     "/frame" => ("", "<iframe srcdoc=inner></iframe>"),
                     "/worker" => ("", "<script>new Worker('/worker.js')</script>"),
                     "/loading" => ("", "<img src=/never>"),
+                    "/loading-frame" => ("", "<iframe src=/never></iframe>"),
                     // Without the timer below: a page that animates is ticked at up to
                     // 33 FPS by any message to its script thread, whatever its frames do.
                     "/moving" => (
@@ -2820,6 +2825,112 @@ mod tests {
         page.engine.drop_kept_documents();
         wait(page, 200);
         assert_eq!(state(page), before);
+        page.engine.close(page.tab);
+    }
+
+    /// A server that never answers holds the tab only until the next address: whoever
+    /// asked for the page that does not come, and also when it is a page to go back to.
+    fn an_address_replaces_the_load_under_way(page: &mut Headless) {
+        let site = open_site(page);
+        let never = site.join("/never").unwrap();
+        page.engine.load(page.tab, never.clone());
+        wait(page, 200);
+        page.engine.load(page.tab, never);
+        wait(page, 200);
+        visit(page, &site, "/a");
+        page.evaluate("location.href = '/never'");
+        wait(page, 200);
+        visit(page, &site, "/once");
+        visit(page, &site, "/b");
+        page.engine.back(page.tab);
+        wait(page, 200);
+        answers(page, WHERE, "/b kept").unwrap();
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine
+            .load(page.tab, site.join("/loading-frame").unwrap());
+        answers(page, "location.pathname", "/loading-frame").unwrap();
+        visit(page, &site, "/d");
+        page.engine.close(page.tab);
+    }
+
+    /// A site whose `/slow` answers come in two halves 600 ms apart, and whose `/broken`
+    /// ends after the first half the first time. Both may be stored, and the server says
+    /// each time that they did not change.
+    fn halves_site() -> Url {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let broken = broken.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                    let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+                    let head = "Content-Type: text/html\r\nETag: \"1\"\r\n\
+                        Cache-Control: max-age=0, must-revalidate\r\nConnection: close\r\n";
+                    if request.contains("if-none-match") {
+                        let _ = stream.write_all(
+                            format!("HTTP/1.1 304 Not Modified\r\n{head}\r\n").as_bytes(),
+                        );
+                        return;
+                    }
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\n{head}Content-Length: 33\r\n\r\n<!doctype html><p>START</p>"
+                        )
+                        .as_bytes(),
+                    );
+                    if path == "/slow" {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                    }
+                    let breaks = path == "/broken"
+                        && broken.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if !breaks {
+                        let _ = stream.write_all(b"<p>END");
+                    }
+                });
+            }
+        });
+        Url::parse(&format!("http://{address}/")).unwrap()
+    }
+
+    /// A page that was left while it came in, or that broke off, is whole when it is asked
+    /// for again, and so is a body that two requests want at the same time.
+    fn a_body_that_was_cut_answers_no_other_request(page: &mut Headless) {
+        const TEXT: &str = "document.body ? document.body.textContent : ''";
+        let site = halves_site();
+        let start = site.join("/start").unwrap();
+        page.tab = page
+            .engine
+            .open(start.clone(), PhysicalSize::new(400, 300))
+            .unwrap();
+        answers(page, TEXT, "STARTEND").unwrap();
+        for path in ["/slow", "/broken"] {
+            let url = site.join(path).unwrap();
+            page.engine.load(page.tab, url.clone());
+            answers(page, TEXT, "START").unwrap_or_else(|seen| panic!("{path}: {seen}"));
+            page.engine.load(page.tab, start.clone());
+            answers(page, "location.pathname", "/start").unwrap();
+            page.engine.load(page.tab, url);
+            answers(page, TEXT, "STARTEND").unwrap_or_else(|seen| panic!("{path}: {seen}"));
+        }
+        // The second request finds the first one still coming in, and then cancelled.
+        page.evaluate(
+            "window.got = ''; (async () => {\
+            const text = async (url, signal) => (await fetch(url, { signal })).text();\
+            const later = () => new Promise((done) => setTimeout(done, 150));\
+            text('/slow?1'); await later(); got += (await text('/slow?1')).slice(-3);\
+            const stop = new AbortController();\
+            text('/slow?2', stop.signal).catch(() => 0); await later();\
+            const second = text('/slow?2'); await later(); stop.abort();\
+            got += (await second).slice(-3); })(); 0",
+        );
+        answers(page, "got", "ENDEND").unwrap();
         page.engine.close(page.tab);
     }
 

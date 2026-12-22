@@ -1,7 +1,125 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/constellation.rs b/constellation.rs
 --- a/constellation.rs	2026-12-22 19:00:00
 +++ b/constellation.rs	2026-12-22 19:00:00
-@@ -2062,10 +2062,21 @@
+@@ -959,6 +959,7 @@
+         parent_pipeline_id: Option<PipelineId>,
+         load_data: &LoadData,
+         is_private: bool,
++        reuse: bool,
+     ) -> Result<Rc<EventLoop>, SendError> {
+         let registered_domain_name = if load_data
+             .creation_sandboxing_flag_set
+@@ -969,12 +970,14 @@
+             registered_domain_name(&load_data.url)
+         };
+ 
+-        if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
+-            load_data,
+-            webview_id,
+-            parent_pipeline_id,
+-            &registered_domain_name,
+-        ) {
++        if reuse &&
++            let Some(event_loop) = self.get_event_loop_for_new_pipeline(
++                load_data,
++                webview_id,
++                parent_pipeline_id,
++                &registered_domain_name,
++            )
++        {
+             return Ok(event_loop);
+         }
+ 
+@@ -1003,30 +1006,20 @@
+         is_private: bool,
+         target_snapshot_params: TargetSnapshotParams,
+         name: Option<String>,
+-    ) {
++    ) -> bool {
+         if self.shutting_down {
+-            return;
++            return false;
+         }
+ 
+         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
+         let (webview_hidden, webview_state) = {
+             let Some(webview) = self.webviews.get(&webview_id) else {
+                 warn!("Tried to create Pipeline for unknown WebViewId: {webview_id:?}");
+-                return;
++                return false;
+             };
+             (webview.hidden(), webview.state())
+         };
+ 
+-        let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
+-            webview_id,
+-            parent_pipeline_id,
+-            &load_data,
+-            is_private,
+-        ) {
+-            Ok(event_loop) => event_loop,
+-            Err(error) => return self.handle_send_error(new_pipeline_id, error),
+-        };
+-
+         let user_content_manager_id = self
+             .webviews
+             .get(&webview_id)
+@@ -1044,13 +1037,29 @@
+             target_snapshot_params,
+             frame_name: name,
+         };
+-        let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
++        // rever: the script thread the page would share may have panicked, which nothing told
++        // yet. The page gets a new one then.
++        let mut spawn = |reuse| {
++            let event_loop = self.get_or_create_event_loop_for_new_pipeline(
++                webview_id,
++                parent_pipeline_id,
++                &new_pipeline_info.load_data,
++                is_private,
++                reuse,
++            )?;
++            Pipeline::spawn(new_pipeline_info.clone(), event_loop, self, webview_hidden)
++        };
++        let pipeline = match spawn(true).or_else(|_| spawn(false)) {
+             Ok(pipeline) => pipeline,
+-            Err(error) => return self.handle_send_error(new_pipeline_id, error),
++            Err(error) => {
++                self.handle_send_error(new_pipeline_id, error);
++                return false;
++            },
+         };
+ 
+         assert!(!self.pipelines.contains_key(&new_pipeline_id));
+         self.pipelines.insert(new_pipeline_id, pipeline);
++        true
+     }
+ 
+     /// Get an iterator for the fully active browsing contexts in a subtree.
+@@ -1347,8 +1356,8 @@
+                 self.handle_allow_navigation_response(pipeline_id, allowed);
+             },
+             // Load a new page from a typed url
+-            // If there is already a pending page (self.pending_changes), it will not be overridden;
+-            // However, if the id is not encompassed by another change, it will be.
++            // rever: it replaces a page that is still pending (self.pending_changes). A
++            // server that never answers would otherwise hold the tab for ever.
+             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
+                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
+ 
+@@ -1363,6 +1372,11 @@
+                         return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                     },
+                 };
++                // After a crash the tab has no page until the crash page is there, and nothing
++                // loads in it before that.
++                if self.pipelines.contains_key(&pipeline_id) {
++                    self.close_superseded_loads(ctx_id);
++                }
+                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
+                 // bypassing schedule_navigation.
+                 self.load_url(
+@@ -2062,10 +2076,21 @@
                      source_pipeline_id,
                      ScriptToConstellationMessage::GetWebGPUChan(response_sender),
                  ),
@@ -25,26 +143,61 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              },
              ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
                  self.handle_iframe_size_msg(webview_id, iframe_sizes)
-@@ -3137,9 +3148,17 @@
-             return;
+@@ -3138,11 +3163,8 @@
          };
  
-+        let webview_id = pipeline.webview_id;
-+
-+        // rever: only a kept document is lost, so the page that is shown stays.
-+        if self.is_kept(pipeline_id) {
-+            self.trim_history_to(webview_id, 0);
-+            return;
+         // Treat send error the same as receiving a panic message
+-        self.handle_panic_in_webview(
+-            pipeline.webview_id,
+-            &format!("Send failed ({error})"),
+-            &None,
+-        );
++        let event_loop_id = pipeline.event_loop.id();
++        self.handle_dead_event_loop(event_loop_id, format!("Send failed ({error})"), None);
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+@@ -3163,16 +3185,38 @@
+             return;
+         };
+         debug!("Panic handler for {event_loop_id:?}: {reason:?}",);
++        self.handle_dead_event_loop(event_loop_id, reason, backtrace);
++    }
+ 
++    /// rever: a script thread is gone and every document it ran with it. One that was
++    /// being closed is dropped too: its answer never comes, and it would keep the dead
++    /// event loop in use for the next page of the site.
++    fn handle_dead_event_loop(
++        &mut self,
++        event_loop_id: ScriptEventLoopId,
++        reason: String,
++        backtrace: Option<String>,
++    ) {
+         let mut webview_ids = HashSet::new();
+         let mut crashed_pipelines = Vec::new();
++        let mut kept = Vec::new();
+         for pipeline in self.pipelines.values() {
+             if pipeline.event_loop.id() == event_loop_id {
+                 crashed_pipelines.push(pipeline.id);
+-                webview_ids.insert(pipeline.webview_id);
++                if self.is_kept(pipeline.id) {
++                    kept.push((pipeline.webview_id, pipeline.id));
++                } else {
++                    webview_ids.insert(pipeline.webview_id);
++                }
+             }
+         }
+ 
++        // A kept document loads again when the user goes back to it. The page that is
++        // shown stays, when it runs in another thread.
++        for (webview_id, pipeline_id) in kept {
++            self.handle_discard_document(webview_id, pipeline_id);
 +        }
 +
-         // Treat send error the same as receiving a panic message
-         self.handle_panic_in_webview(
--            pipeline.webview_id,
-+            webview_id,
-             &format!("Send failed ({error})"),
-             &None,
-         );
-@@ -3217,6 +3236,8 @@
+         for webview_id in webview_ids {
+             self.handle_panic_in_webview(webview_id, &reason, &backtrace);
+         }
+@@ -3217,6 +3261,8 @@
              return warn!("failed pipeline is missing");
          };
  
@@ -53,7 +206,50 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.close_browsing_context_children(
              webview_id,
              browsing_context_id,
-@@ -4584,7 +4605,8 @@
+@@ -3242,7 +3288,7 @@
+         };
+ 
+         let is_private = false;
+-        self.new_pipeline(
++        if !self.new_pipeline(
+             new_pipeline_id,
+             browsing_context_id,
+             webview_id,
+@@ -3253,7 +3299,9 @@
+             is_private,
+             TargetSnapshotParams::default(),
+             None,
+-        );
++        ) {
++            return;
++        }
+ 
+         let Some(webview) = self.webviews.get_mut(&webview_id) else {
+             return warn!("Adding pending change to unknown WebView: {webview_id:?}");
+@@ -4457,7 +4505,7 @@
+                 let new_pipeline_id = PipelineId::new();
+                 // Report the navigation before creating the pipeline.
+                 self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
+-                self.new_pipeline(
++                if !self.new_pipeline(
+                     new_pipeline_id,
+                     browsing_context_id,
+                     webview_id,
+@@ -4468,7 +4516,12 @@
+                     is_private,
+                     target_snapshot_params,
+                     None,
+-                );
++                ) {
++                    // rever: a pending change without a pipeline never ends, and no address
++                    // loads in this webview again.
++                    self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
++                    return None;
++                }
+ 
+                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                     webview.add_pending_change(SessionHistoryChange {
+@@ -4584,7 +4637,8 @@
                      old_url,
                  };
  
@@ -63,7 +259,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  self.notify_history_changed(webview_id);
              },
          }
-@@ -4607,12 +4629,16 @@
+@@ -4607,12 +4661,16 @@
              return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
          };
  
@@ -81,7 +277,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.apply_queued_session_history_traversal_requests(webview_id);
      }
  
-@@ -4629,6 +4655,13 @@
+@@ -4629,6 +4687,13 @@
          let mut url_to_load = FxHashMap::<PipelineId, ServoUrl>::default();
          let webview_id = traversal_request.webview_id;
  
@@ -95,7 +291,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          {
              let Some(webview) = self.webviews.get_mut(&webview_id) else {
                  warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
-@@ -4874,7 +4907,8 @@
+@@ -4874,7 +4939,8 @@
          while let Some(traversal_request) =
              self.apply_next_queued_session_history_traversal_request(webview_id)
          {
@@ -105,13 +301,14 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
          }
  
-@@ -4896,6 +4930,22 @@
-         browsing_context_id: BrowsingContextId,
-         new_reloader: NeedsToReload,
-     ) -> Option<PipelineId> {
-+        // rever: a load of the tab that is still under way belongs to the entry that is
-+        // left. If it ended later it would take the place of the page that the user went
-+        // back to. A frame's load goes on: the page around it waits for its end.
+@@ -4885,6 +4951,24 @@
+         }
+     }
+ 
++    /// rever: ends the loads of a tab that are still under way, because the user or a
++    /// history step sends the tab to another place. A frame's load goes on: the page
++    /// around it waits for its end.
++    fn close_superseded_loads(&mut self, browsing_context_id: BrowsingContextId) {
 +        let superseded = self
 +            .browsing_contexts
 +            .get(&browsing_context_id)
@@ -124,11 +321,50 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        for change in superseded {
 +            self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
 +        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#activate-history-entry>
+     ///
+     /// Activate the history entry indicated by the given [`NeedsToReload`]. Returns the
+@@ -4896,6 +4980,11 @@
+         browsing_context_id: BrowsingContextId,
+         new_reloader: NeedsToReload,
+     ) -> Option<PipelineId> {
++        // rever: a load of the tab that is still under way belongs to the entry that is
++        // left. If it ended later it would take the place of the page that the user went
++        // back to.
++        self.close_superseded_loads(browsing_context_id);
 +
          let new_pipeline_id = match new_reloader {
              NeedsToReload::No(pipeline_id) => pipeline_id,
              NeedsToReload::Yes(pipeline_id, mut load_data) => {
-@@ -5099,7 +5149,8 @@
+@@ -4936,7 +5025,7 @@
+                         WebDriverLoadStatus::NavigationStart,
+                     );
+                 }
+-                self.new_pipeline(
++                if !self.new_pipeline(
+                     new_pipeline_id,
+                     browsing_context_id,
+                     webview_id,
+@@ -4950,7 +5039,15 @@
+                     // a discarded document properly.
+                     TargetSnapshotParams::default(),
+                     None,
+-                );
++                ) {
++                    if parent_pipeline_id.is_none() {
++                        self.send_webdriver_load_status(
++                            webview_id,
++                            WebDriverLoadStatus::NavigationStop,
++                        );
++                    }
++                    return None;
++                }
+ 
+                 let webview = self
+                     .webviews
+@@ -5099,7 +5196,8 @@
              old_history_state_id: old_state_id,
              old_url,
          };
@@ -138,12 +374,31 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          self.notify_history_changed(webview_id);
      }
  
-@@ -5872,40 +5923,99 @@
-                 self.fully_active_descendant_browsing_contexts_iter(change.browsing_context_id)
-                     .any(|nested_ctx| nested_ctx.id == focused_browsing_context_id)
+@@ -5769,7 +5867,12 @@
+                     for diff in diffs_to_close {
+                         match diff {
+                             SessionHistoryDiff::BrowsingContext { new_reloader, .. } => {
+-                                if let Some(pipeline_id) = new_reloader.alive_pipeline_id() {
++                                // rever: the page that is left is in the future when the
++                                // address replaced a step back that was still loading. It
++                                // is the one behind the new page now.
++                                if let Some(pipeline_id) = new_reloader.alive_pipeline_id() &&
++                                    pipeline_id != old_pipeline_id
++                                {
+                                     pipelines_to_close.push(pipeline_id);
+                                 }
+                             },
+@@ -5874,38 +5977,97 @@
          })
-+    }
-+
+     }
+ 
+-    #[servo_tracing::instrument(skip_all)]
+-    fn trim_history(&mut self, webview_id: WebViewId) {
+-        let pipelines_to_evict = {
+-            let Some(webview) = self.webviews.get_mut(&webview_id) else {
+-                return warn!("Not trimming history for non-existent WebView ({webview_id:}");
+-            };
+-            let history_length = pref!(session_history_max_length) as usize;
 +    /// rever: close the documents of the entries that a hash link or `pushState` dropped
 +    /// from the future. Nothing leads back to them: Servo 0.9 kept them until the tab
 +    /// was closed.
@@ -153,8 +408,19 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
 +            }
 +        }
-     }
++    }
  
+-            // The past is stored with older entries at the front.
+-            // We reverse the iter so that newer entries are at the front and then
+-            // skip _n_ entries and evict the remaining entries.
+-            let past_trim = webview
+-                .session_history
+-                .past
+-                .iter()
+-                .rev()
+-                .map(|diff| diff.alive_old_pipeline())
+-                .skip(history_length)
+-                .flatten();
 +    /// rever: whether the tab or frame of this pipeline shows it. Closing it then leaves
 +    /// the tab empty, and nothing can load in it again.
 +    fn is_shown(&self, pipeline_id: PipelineId) -> bool {
@@ -163,7 +429,17 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
 +            .is_some_and(|context| context.pipeline_id == pipeline_id)
 +    }
-+
+ 
+-            // The future is stored with oldest entries front, so we must
+-            // reverse the iterator like we do for the `past`.
+-            let future_trim = webview
+-                .session_history
+-                .future
+-                .iter()
+-                .rev()
+-                .map(|diff| diff.alive_new_pipeline())
+-                .skip(history_length)
+-                .flatten();
 +    /// rever: whether the document only waits in the session history: it is not shown, and
 +    /// not on its way to be.
 +    fn is_kept(&self, pipeline_id: PipelineId) -> bool {
@@ -173,7 +449,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                .and_then(|pipeline| self.webviews.get(&pipeline.webview_id))
 +                .is_some_and(|webview| !webview.pipeline_is_pending(pipeline_id))
 +    }
-+
+ 
+-            past_trim.chain(future_trim).collect::<Vec<_>>()
 +    fn shown_document(&self, webview_id: WebViewId) -> Option<PipelineId> {
 +        self.browsing_contexts
 +            .get(&BrowsingContextId::from(webview_id))
@@ -196,8 +473,8 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        }
 +    }
 +
-     #[servo_tracing::instrument(skip_all)]
-     fn trim_history(&mut self, webview_id: WebViewId) {
++    #[servo_tracing::instrument(skip_all)]
++    fn trim_history(&mut self, webview_id: WebViewId) {
 +        self.trim_history_to(webview_id, pref!(session_history_max_length) as usize);
 +    }
 +
@@ -206,39 +483,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    /// not count, and the documents of frames are counted apart: a frame that went on must
 +    /// not push out the page behind. Returns whether a document was closed.
 +    fn trim_history_to(&mut self, webview_id: WebViewId, history_length: usize) -> bool {
-         let pipelines_to_evict = {
--            let Some(webview) = self.webviews.get_mut(&webview_id) else {
--                return warn!("Not trimming history for non-existent WebView ({webview_id:}");
++        let pipelines_to_evict = {
 +            let Some(webview) = self.webviews.get(&webview_id) else {
 +                warn!("Not trimming history for non-existent WebView ({webview_id:}");
 +                return false;
-             };
--            let history_length = pref!(session_history_max_length) as usize;
--
--            // The past is stored with older entries at the front.
--            // We reverse the iter so that newer entries are at the front and then
--            // skip _n_ entries and evict the remaining entries.
--            let past_trim = webview
--                .session_history
--                .past
--                .iter()
--                .rev()
--                .map(|diff| diff.alive_old_pipeline())
--                .skip(history_length)
--                .flatten();
--
--            // The future is stored with oldest entries front, so we must
--            // reverse the iterator like we do for the `past`.
--            let future_trim = webview
--                .session_history
--                .future
--                .iter()
--                .rev()
--                .map(|diff| diff.alive_new_pipeline())
--                .skip(history_length)
--                .flatten();
--
--            past_trim.chain(future_trim).collect::<Vec<_>>()
++            };
 +            let past_the_limit = |diffs: &[SessionHistoryDiff],
 +                                  alive: fn(&SessionHistoryDiff) -> Option<PipelineId>| {
 +                let (mut pages, mut frames) = (Vec::new(), Vec::new());
@@ -266,7 +515,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          };
  
          let mut dead_pipelines = vec![];
-@@ -5918,6 +6028,7 @@
+@@ -5918,6 +6080,7 @@
              self.close_pipeline(evicted_id, DiscardBrowsingContext::No);
          }
  
@@ -274,7 +523,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          if let Some(webview) = self.webviews.get_mut(&webview_id) {
              for (alive_id, dead) in dead_pipelines {
                  webview
-@@ -5925,6 +6036,7 @@
+@@ -5925,6 +6088,7 @@
                      .replace_reloader(NeedsToReload::No(alive_id), dead);
              }
          };
@@ -282,7 +531,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  
      #[servo_tracing::instrument(skip_all)]
-@@ -6261,6 +6373,11 @@
+@@ -6261,6 +6425,11 @@
      // Discard the pipeline for a given document, udpdate the joint session history.
      #[servo_tracing::instrument(skip_all)]
      fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {

@@ -26,6 +26,8 @@ const THERE_LIMIT: Duration = Duration::from_millis(1500);
 /// processor for itself. One that shares it with others gets longer: the script a click
 /// asked for had come there and had not run yet when the time was over.
 const REACT_FRAMES: u64 = 12;
+/// The same for [`QUIET`]: the script that answered last still has to run.
+const QUIET_FRAMES: u64 = 6;
 /// A page that painted nothing for this long shows nothing that moves, so its frames do
 /// not tell how far it is. After a pointer action the cursor turns for 1.5 s.
 const STILL: Duration = Duration::from_millis(300);
@@ -137,25 +139,6 @@ impl Before {
             tokio::time::sleep(POLL / 4).await;
         }
     }
-
-    /// Wait for a navigation that still goes on, since the engine drops one that starts
-    /// meanwhile, and look at the page again.
-    pub(crate) async fn once_free(&mut self, ctx: &ToolContext) -> Result<(), String> {
-        let Some((page, state)) = self.page.clone() else {
-            return Ok(());
-        };
-        if !state.pending {
-            return Ok(());
-        }
-        let expect = Expect::React(Duration::ZERO);
-        let mut watch = Watch::new(ctx, page, state, self.at_ms, expect);
-        watch.arrived().await.map_err(|_| {
-            "Another page is still loading in this tab. Wait for it with browser_wait_for, or open the address in a new tab with browser_tabs.".to_owned()
-        })?;
-        self.page = ctx.browser.load_state(page).map(|state| (page, state));
-        self.at_ms = now_ms();
-        Ok(())
-    }
 }
 
 /// What the engine knows of the page now: of the tab named, or of the selected one.
@@ -259,7 +242,7 @@ impl<'a> Watch<'a> {
     pub(crate) async fn arrived(&mut self) -> Result<(), Missing> {
         let start = Instant::now();
         let mut seen = None;
-        let mut changed = start;
+        let mut changed = (start, 0);
         let mut there = None;
         let mut answered = None;
         let mut renewed = start;
@@ -288,9 +271,9 @@ impl<'a> Watch<'a> {
             );
             if seen != Some(key) {
                 seen = Some(key);
-                changed = now;
+                changed = (now, state.frames);
             }
-            let quiet = now - changed;
+            let quiet = now - changed.0;
             if painted.1 != state.frames {
                 painted = (now, state.frames);
             }
@@ -308,13 +291,15 @@ impl<'a> Watch<'a> {
                 let (since, frames) = *there.get_or_insert((now, state.frames));
                 let waited = now - since;
                 let moved = navigated || state.shown > self.before.shown;
-                let (react, react_frames) = match self.expect {
-                    Expect::React(time) if !navigated => (time, REACT_FRAMES),
-                    Expect::Load | Expect::Move if !moved => (START_LIMIT, 0),
-                    _ => (Duration::ZERO, 0),
+                let reacts = matches!(self.expect, Expect::React(_)) && !navigated;
+                let react = match self.expect {
+                    Expect::React(time) if reacts => time,
+                    Expect::Load | Expect::Move if !moved => START_LIMIT,
+                    _ => Duration::ZERO,
                 };
-                let behind =
-                    state.frames.saturating_sub(frames) < react_frames && now - painted.0 < STILL;
+                let behind = reacts
+                    && now - painted.0 < STILL
+                    && state.frames < (frames + REACT_FRAMES).max(changed.1 + QUIET_FRAMES);
                 let busy = loading || calls > 0 || (parts > 0 && quiet < PART_LIMIT) || behind;
                 let done = waited >= react && !busy && quiet >= QUIET;
                 if done || waited >= THERE_LIMIT || now >= self.until {
@@ -896,6 +881,24 @@ mod tests {
         let said = call(&BrowserClickModified, &ctx, args).await;
         let down = |input: &&Input| matches!(input, Input::MouseButton { down: true, .. });
         (said, browser.inputs().iter().filter(down).count())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_script_that_just_came_gets_frames_to_run() {
+        // A frame every 60 ms. The script comes with frame 8 and opens the box at frame 13.
+        let story = (0..60)
+            .map(|n| {
+                let state = LoadState {
+                    frames: n,
+                    sent_count: u64::from(n >= 8),
+                    ..idle()
+                };
+                (n * 60, state, page(if n < 13 { "closed" } else { "open" }))
+            })
+            .collect();
+        let (text, took) = run(&BrowserClick, json!({ "ref": "r1" }), story).await;
+        assert!(text.unwrap().contains("url: https://a.test/open\n"));
+        assert!((840..920).contains(&took), "{took}");
     }
 
     #[tokio::test(start_paused = true)]

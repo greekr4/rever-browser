@@ -522,8 +522,7 @@ tool!(
         // Not while a gesture in that tab is between its check and its keys.
         let tab_index = tab.as_ref().map(|tab| tab.index);
         let before = crate::gestures::bounded(ctx, async {
-            let mut held = crate::gestures::hold_tab(ctx, tab_index).await?;
-            held.before.once_free(ctx).await?;
+            let held = crate::gestures::hold_tab(ctx, tab_index).await?;
             browser.navigate(url).await?;
             Ok(held.done())
         })
