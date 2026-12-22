@@ -1,10 +1,12 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/connector.rs b/connector.rs
---- a/connector.rs	2006-07-24 10:21:28
-+++ b/connector.rs	2026-12-11 10:32:11
-@@ -665,6 +665,25 @@
+--- a/connector.rs	2026-12-22 19:00:00
++++ b/connector.rs	2026-12-22 19:00:00
+@@ -663,6 +663,25 @@
+             ),
+         }
      }
- }
- 
++}
++
 +/// rever patch: a TCP stream to `host:port` for a connection the HTTP client does not
 +/// make (a WebSocket), through the proxy when one is set. Without it a WebSocket left
 +/// the machine directly while the page's own requests went to the proxy.
@@ -22,14 +24,86 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        .await
 +        .map(TokioIo::into_inner)
 +        .map_err(|error| std::io::Error::other(format!("{error:?}")))
-+}
-+
- pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+ }
  
- pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+ pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+@@ -681,6 +700,9 @@
+         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
+         .timer(TokioTimer::new())
++        // rever: every request to a host shares one HTTP/2 connection. Without a ping a dead
++        // one is never noticed, and no page of that host answers again.
++        .http2_keep_alive_interval(Duration::from_secs(10))
+         // This is necessary for hyper to reap unused idle keep-alive connections.
+         .pool_timer(TokioTimer::new())
+         // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fetch/methods.rs b/fetch/methods.rs
+--- a/fetch/methods.rs	2026-12-22 19:00:00
++++ b/fetch/methods.rs	2026-12-22 19:00:00
+@@ -857,6 +857,12 @@
+         }
+         // overloaded similarly to process_response
+         target.process_response_eof(request, &response);
++        // rever: others may wait for the body of a synchronous request too.
++        context
++            .state
++            .http_cache
++            .update_awaiting_consumers(request, &response)
++            .await;
+         return response;
+     }
+ 
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_cache.rs b/http_cache.rs
+--- a/http_cache.rs	2026-12-22 19:00:00
++++ b/http_cache.rs	2026-12-22 19:00:00
+@@ -22,7 +22,7 @@
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::http_status::HttpStatus;
+-use net_traits::request::{CacheMode, Request};
++use net_traits::request::{CacheMode, Request, RequestMode};
+ use net_traits::response::{Response, ResponseBody};
+ use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
+ use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
+@@ -169,6 +169,13 @@
+         if self.aborted.load(Ordering::Acquire) {
+             return false;
+         }
++        // rever: a page does not wait for the body of another load. That one may belong to
++        // a page the user left, on a connection that never brings the rest.
++        if request.mode == RequestMode::Navigate &&
++            matches!(*self.body.lock(), ResponseBody::Receiving(_))
++        {
++            return false;
++        }
+         if !self.vary_header_matches(&request.headers) {
+             return false;
+         }
+@@ -972,6 +979,7 @@
+             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
+ 
+         constructed_response.body = cached_resource.body.clone();
++        constructed_response.aborted = cached_resource.aborted.clone();
+ 
+         constructed_response
+             .status
+@@ -1042,10 +1050,9 @@
+         // ie we don't want to wake-up 200 awaiting consumers with a 206.
+         let lock = cached_resources.read().await;
+         let relevant_cached_resources = lock.iter().filter(|resource| {
+-            if actual_response.is_network_error() {
+-                return *resource.body.lock() == ResponseBody::Empty;
+-            }
+-            resource.status == actual_response.status
++            // rever: a response that was blocked after it came is a network error here, and
++            // its stored body is done. Nothing else would wake those who wait for it.
++            actual_response.is_network_error() || resource.status == actual_response.status
+         });
+ 
+         for cached_resource in relevant_cached_resources {
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_loader.rs b/http_loader.rs
---- a/http_loader.rs	2006-07-24 10:21:28
-+++ b/http_loader.rs	2026-12-15 11:44:12
+--- a/http_loader.rs	2026-12-22 19:00:00
++++ b/http_loader.rs	2026-12-22 19:00:00
 @@ -651,6 +651,8 @@
          Ok(request) => request,
          Err(error) => return Err(NetworkError::HttpError(error.to_string())),
@@ -39,10 +113,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      *request.headers_mut() = headers.clone();
  
      let connect_end = CrossProcessInstant::now();
-@@ -661,6 +663,24 @@
+@@ -660,6 +662,24 @@
+ 
      let host = request.uri().host().unwrap_or("").to_owned();
      let override_manager = context.state.override_manager.clone();
-     #[cfg(feature = "devtools")]
++    #[cfg(feature = "devtools")]
 +    let (tap_id, tap_url, tap_method, tap_headers, tap_bytes, tap_destination, tap_webview_id) = (
 +        request_id.map(|id| id.to_string()).unwrap_or_default(),
 +        url.clone(),
@@ -60,10 +135,9 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            hasher.finish()
 +        }),
 +    );
-+    #[cfg(feature = "devtools")]
+     #[cfg(feature = "devtools")]
      let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
          request_id.map(|value| value.to_owned()),
-         pipeline_id,
 @@ -683,6 +703,17 @@
          .and_then(move |res| {
              // TODO(#21271) response_start: immediately after receiving first byte of response
@@ -82,7 +156,119 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              let msg = if let Some(request_id) = request_id {
                  let send_end = CrossProcessInstant::now();
                  if let Some(pipeline_id) = pipeline_id {
-@@ -2355,6 +2386,13 @@
+@@ -1616,6 +1647,7 @@
+ 
+     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
+     let should_wait = {
++        let mut refreshed = false;
+         // Enter critical section on cache entry.
+         let mut cache_guard = block_for_cache_ready(
+             context,
+@@ -1676,11 +1708,23 @@
+                 match &mut response {
+                     Some(response) => {
+                         response.cache_state = CacheState::Validated;
++                        refreshed = true;
+                     },
+                     // The validated entry was no longer in the cache when we expected it to be.
++                    // rever: ask for it whole. The user got an error page here.
+                     None => {
+                         *done_chan = None;
+-                        return Response::network_error(NetworkError::CacheError);
++                        drop(cache_guard);
++                        remove_validators(&mut fetch_params.request);
++                        fetch_params.request.cache_mode = CacheMode::Reload;
++                        return http_network_or_cache_fetch(
++                            fetch_params,
++                            authentication_fetch_flag,
++                            cors_flag,
++                            done_chan,
++                            context,
++                        )
++                        .await;
+                     },
+                 }
+             }
+@@ -1698,7 +1742,10 @@
+                     cache_guard.insert(http_request, forward_response);
+                 }
+             }
+-            false
++            // rever: a stored response that was still receiving its body when the server
++            // confirmed it is waited for like any other one. Its body reached nobody here:
++            // the page, script or style sheet came out empty.
++            refreshed
+         } else {
+             true
+         }
+@@ -1710,6 +1757,25 @@
+         // Note: this means only the fetch from which the original network response originated
+         // will be able to stream it; all others receive a cached response in one chunk.
+         wait_for_inflight_requests(done_chan, &mut response).await;
++
++        // rever: the load that was to bring the body was cancelled or broke off, or the
++        // cache was cleared under it. Ask the network then, as the cache's comment on
++        // cancelled loads says.
++        let cut = response.as_ref().is_some_and(|response| {
++            response.aborted.load(Ordering::Acquire) ||
++                matches!(*response.body.lock(), ResponseBody::Receiving(_))
++        });
++        if cut {
++            remove_validators(&mut fetch_params.request);
++            return http_network_or_cache_fetch(
++                fetch_params,
++                authentication_fetch_flag,
++                cors_flag,
++                done_chan,
++                context,
++            )
++            .await;
++        }
+     }
+ 
+     let http_request = &mut http_fetch_params.request;
+@@ -2002,26 +2068,37 @@
+         let _ = fetch(revalidation_request, &mut target, &context).await;
+         revalidation_guard.store(false, Ordering::Release);
+     });
++}
++
++/// rever: a request that starts over must not ask again whether an entry is still valid. It
++/// has no entry any more, and would hand out the bare 304.
++fn remove_validators(request: &mut Request) {
++    request.headers.remove(header::IF_NONE_MATCH);
++    request.headers.remove(header::IF_MODIFIED_SINCE);
+ }
+ 
+ /// Wait for a cached response from channel.
+ /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
+ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
+-    if let Some(ref mut ch) = *done_chan {
++    if let Some((sender, mut receiver)) = done_chan.take() {
++        // rever: only the senders of the cache may keep the wait open. They go with the
++        // entry when it leaves the cache before its load ends.
++        drop(sender);
+         // The cache constructed a response with a body of ResponseBody::Receiving.
+         // We wait for the response in the cache to "finish",
+         // with a body of either Done or Cancelled.
+         assert!(response.is_some());
+ 
+         loop {
+-            match ch.1.recv().await {
++            match receiver.recv().await {
+                 Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
+                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
+                 Some(Data::Cancelled) => {
+                     // The response was cancelled while the fetch was ongoing.
+                     break;
+                 },
+-                None => panic!("HTTP cache should always send Done or Cancelled"),
++                // rever: the entry left the cache before its load ended.
++                None => break,
+             }
+         }
+     }
+@@ -2355,6 +2432,13 @@
          request.url()
      );
      response.headers = response_stream.headers().clone();
@@ -96,7 +282,26 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      response.referrer = request.referrer.to_url().cloned();
      response.referrer_policy = request.referrer_policy;
  
-@@ -2429,7 +2467,9 @@
+@@ -2386,6 +2470,10 @@
+ 
+     let done_sender2 = done_sender.clone();
+     let done_sender3 = done_sender.clone();
++    // rever: marked before the body changes, so that the cache never takes a body that was
++    // cut for a complete one.
++    let aborted = response.aborted.clone();
++    let aborted2 = aborted.clone();
+     let timing_ptr2 = fetch_params.timing_info.clone();
+     let timing_ptr3 = fetch_params.timing_info.clone();
+     let url1 = request.url();
+@@ -2420,6 +2508,7 @@
+             .into_body()
+             .try_fold(response_body, move |response_body_accumulator, chunk| {
+                 if cancellation_listener.cancelled() {
++                    aborted.store(true, Ordering::Release);
+                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
+                     let _ = done_sender.send(Data::Cancelled);
+                     return future::ready(Err(std::io::Error::new(
+@@ -2429,7 +2518,9 @@
                  }
                  if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
                      body.extend_from_slice(&chunk);
@@ -107,7 +312,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  }
                  future::ready(Ok(response_body_accumulator))
              })
-@@ -2442,6 +2482,31 @@
+@@ -2442,6 +2533,31 @@
                  };
                  // This allocation may be retained by the http-cache.
                  completed_body.shrink_to_fit();
@@ -139,6 +344,14 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                  // If devtools is disabled avoid cloning, since the result would
                  // be unused anyway.
                  #[cfg(feature = "devtools")]
+@@ -2470,6 +2586,7 @@
+                 future::ready(Ok(()))
+             })
+             .map_err(move |error| {
++                aborted2.store(true, Ordering::Release);
+                 if let std::io::ErrorKind::InvalidData = error.kind() {
+                     debug!("Content decompression error for {:?}", url2);
+                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/image_cache.rs b/image_cache.rs
 --- a/image_cache.rs	2006-07-24 10:21:28
 +++ b/image_cache.rs	2026-12-11 10:32:11

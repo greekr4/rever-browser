@@ -18,15 +18,16 @@ use rever_snapshot::snapshot::{
     focus_selector_secret, point_for_selector, point_to_type_into,
 };
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{Browser, ToolContext};
+use rever_tools_api::tool::{Browser, LoadState, ToolContext};
 use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
 use crate::cdp_eval::fire;
 use crate::human_input::{
-    HumanInput, Mouse, Point, TabHold, TabKey, outside_typing_limit, selected_tab,
+    HumanInput, Mouse, Point, Pointer, TabHold, TabKey, outside_typing_limit, selected_tab,
 };
+use crate::page_wait::{Before, CALL_END};
 use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
 
 pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
@@ -71,6 +72,7 @@ pub(crate) async fn bounded<T>(
         APP_CALL
     };
     let human = human(ctx);
+    let call = CALL_END.scope(Instant::now() + limit, call);
     let mut call = std::pin::pin!(crate::human_input::CALL.scope(id, call));
     let result = match tokio::time::timeout(limit, &mut call).await {
         Ok(result) => result,
@@ -149,15 +151,19 @@ fn described(entry: &RefEntry) -> String {
 
 /// Click a ref of a background tab from script. `Browser::input` reaches only
 /// the active tab. Returns what was clicked.
-pub(crate) async fn click_ref_in(ctx: &ToolContext, tab: &Tab, r: &str) -> Result<String, String> {
-    let _held = hold_tab(ctx, Some(tab.index)).await?;
+pub(crate) async fn click_ref_in(
+    ctx: &ToolContext,
+    tab: &Tab,
+    r: &str,
+) -> Result<(String, Before), String> {
+    let held = hold_tab(ctx, Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
     snapshotter
         .act_on_ref(tab.browser.as_ref(), r, RefAction::Click)
         .await?;
-    Ok(described(&entry))
+    Ok((described(&entry), held.done()))
 }
 
 /// Put text into a ref of a background tab from script. With `submit` its form
@@ -168,8 +174,8 @@ pub(crate) async fn type_ref_in(
     r: &str,
     text: &str,
     submit: bool,
-) -> Result<String, String> {
-    let _held = hold_tab(ctx, Some(tab.index)).await?;
+) -> Result<(String, Before), String> {
+    let held = hold_tab(ctx, Some(tab.index)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.index));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
@@ -186,7 +192,7 @@ pub(crate) async fn type_ref_in(
             .act_on_ref(browser, r, RefAction::Submit)
             .await?;
     }
-    Ok(described(&entry))
+    Ok((described(&entry), held.done()))
 }
 
 /// Note where a scan worker acts on its own tab, for the scan view to mark. Only a
@@ -252,116 +258,245 @@ fn short(selector: &str, max: usize) -> String {
     }
 }
 
-/// The shared start of every pointer gesture: thinking pause → cursor move →
-/// flash. The overlay flash appears only once the cursor has arrived.
+/// Longest wait for the frame that follows a scroll: only an element of a frame needs
+/// it, since the engine finds the frame under a point in what was painted last.
+const SCROLLED_FRAME: Duration = Duration::from_millis(100);
+
+/// Longest wait for the first frame of a page that dropped a press.
+const FIRST_FRAME: Duration = Duration::from_millis(500);
+
+/// What a press the engine dropped twice says.
+const DROPPED: &str = "The page dropped the press because it had not painted anything there yet. Nothing was pressed. Take a snapshot, then try again.";
+
+/// What a double click says when the engine dropped one of its presses. The other one may
+/// have done anything, so the gesture is not done again.
+const HALF_PRESSED: &str = "Part of the gesture reached the page: it took one press of the double click and dropped the other. Take a snapshot to see what that did, then decide.";
+
+/// What a dropped press says when its page is gone.
+const ANOTHER_PAGE: &str = "The page went on to another one before the press. Nothing was pressed. Take a snapshot, then try again.";
+
+/// The shared start of every pointer gesture: the cursor goes to the point, after a
+/// thinking pause and along a path for [`Pointer::Human`], then the overlay flash.
+/// Returns where the cursor is.
 async fn approach(
     ctx: &ToolContext,
+    held: &TabHold,
     point: RefPoint,
     element: &str,
-    label: &str,
-    kind: &str,
-) -> Result<(), String> {
+    (action, label): (&str, &str),
+    pointer: Pointer,
+) -> Result<Point, String> {
     let human = human(ctx);
-    human.thinking_pause().await;
-    human.mouse_move(&ctx.browser, point.x, point.y).await?;
+    let to = Point {
+        x: point.x,
+        y: point.y,
+    };
+    let at = match pointer {
+        Pointer::Human => {
+            human.thinking_pause().await;
+            human.mouse_move(&ctx.browser, to.x, to.y).await?;
+            to
+        }
+        Pointer::Direct => {
+            if point.scrolled {
+                let page = ctx.browser.as_ref();
+                held.before.next_frame(page, SCROLLED_FRAME).await;
+            }
+            human.point_at(&ctx.browser, to).await?
+        }
+    };
     fire(
         &ctx.browser,
         format!(
-            "(() => {{ const el = {element}; if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, '{kind}') }})()",
+            "(() => {{ const el = {element}; if (el && window.__reverAi) window.__reverAi.flashElement(el, {}, '{action}') }})()",
             js_str(label)
         ),
     );
+    Ok(at)
+}
+
+/// A gesture with a button.
+#[derive(Clone, Copy)]
+enum Pressing<'a> {
+    /// A click at the point the pointer is on.
+    Click(Point, Mouse<'a>),
+    Drag(Point, Point),
+}
+
+impl Pressing<'_> {
+    /// How many times the button goes down.
+    fn presses(&self) -> u64 {
+        match self {
+            Self::Click(_, mouse) => mouse.presses(),
+            Self::Drag(..) => 1,
+        }
+    }
+}
+
+/// Do a gesture with a button and wait until the page handled it. A page that was just
+/// opened may have painted nothing there yet and the engine drops the press then: the
+/// gesture is done once more with the next frame, if that is still the same page's and
+/// nothing of the gesture landed.
+async fn press(
+    ctx: &ToolContext,
+    held: &TabHold,
+    mut gesture: Pressing<'_>,
+    pointer: Pointer,
+) -> Result<(), String> {
+    let human = human(ctx);
+    let page = ctx.browser.as_ref();
+    let first = held.before.state();
+    let mut lost = first.map_or(0, |state| state.input_lost);
+    for _ in 0..2 {
+        match gesture {
+            Pressing::Click(at, mouse) => {
+                human
+                    .press_release(&ctx.browser, at.x, at.y, mouse, pointer)
+                    .await?;
+            }
+            Pressing::Drag(from, to) => human.drag(&ctx.browser, from, to, pointer).await?,
+        }
+        let now = held.before.lost_input(page).await;
+        human.press_handled();
+        if now <= lost {
+            return Ok(());
+        }
+        if now - lost < gesture.presses() {
+            return Err(HALF_PRESSED.to_owned());
+        }
+        lost = now;
+        held.before.next_frame(page, FIRST_FRAME).await;
+        let another = held
+            .before
+            .look(page)
+            .is_some_and(|now| now.pending || first.is_some_and(|first| now.shown != first.shown));
+        if another {
+            return Err(ANOTHER_PAGE.to_owned());
+        }
+        // The page dropped the move to the point as well.
+        if let (Pressing::Click(at, _), Pointer::Direct) = (&mut gesture, pointer) {
+            *at = human.point_at(&ctx.browser, *at).await?;
+        }
+    }
+    Err(DROPPED.to_owned())
+}
+
+/// Leave the pointer on a point it was just moved to. A page that had painted nothing
+/// there yet did not see the move: it gets another one with the next frame.
+async fn rest(ctx: &ToolContext, held: &TabHold, at: Point) -> Result<(), String> {
+    let page = ctx.browser.as_ref();
+    held.before.lost_input(page).await;
+    let lost = |state: &LoadState| state.moves_lost;
+    if held.before.look(page).as_ref().map(lost) > held.before.state().map(lost) {
+        held.before.next_frame(page, FIRST_FRAME).await;
+        human(ctx).point_at(&ctx.browser, at).await?;
+    }
     Ok(())
 }
 
-async fn click_at(
+pub(crate) async fn click_ref(
     ctx: &ToolContext,
-    point: RefPoint,
-    element: &str,
-    label: &str,
-    mouse: Mouse<'_>,
-) -> Result<(), String> {
-    approach(ctx, point, element, label, "click").await?;
-    human(ctx)
-        .press_release(&ctx.browser, point.x, point.y, mouse)
-        .await
+    r: &str,
+    pointer: Pointer,
+) -> Result<Before, String> {
+    click_ref_with(ctx, r, Mouse::default(), pointer).await
 }
 
-pub(crate) async fn click_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
-    let label = named("AI click", &entry(ctx, r)?, 32);
-    let point = snapshotter(ctx)
-        .point_for_ref(ctx.browser.as_ref(), r)
-        .await?;
-    click_at(ctx, point, &ref_element(r), &label, Mouse::default()).await
-}
-
-/// Right-click, middle-click or double-click a ref.
+/// Click a ref, with the right or middle button or twice when `mouse` says so.
 pub(crate) async fn click_ref_with(
     ctx: &ToolContext,
     r: &str,
     mouse: Mouse<'_>,
-) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
+    pointer: Pointer,
+) -> Result<Before, String> {
+    let held = hold_tab(ctx, None).await?;
     let entry = entry(ctx, r)?;
-    let kind = if mouse.click_count == Some(2.0) {
-        "double-click".to_owned()
+    let label = if mouse == Mouse::default() {
+        named("AI click", &entry, 32)
+    } else if mouse.click_count == Some(2.0) {
+        named("AI double-click", &entry, 28)
     } else {
-        format!("{}-click", mouse.button.unwrap_or("left"))
+        let action = format!("AI {}-click", mouse.button.unwrap_or("left"));
+        named(&action, &entry, 28)
     };
-    let label = named(&format!("AI {kind}"), &entry, 28);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
-    click_at(ctx, point, &ref_element(r), &label, mouse).await
+    let shown = ("click", label.as_str());
+    let at = approach(ctx, &held, point, &ref_element(r), shown, pointer).await?;
+    press(ctx, &held, Pressing::Click(at, mouse), pointer).await?;
+    Ok(held.done())
 }
 
 /// Same sequence as a click WITHOUT the press/release — the cursor just arrives
 /// and stays, so :hover styles / mouseover-driven menus stay open.
-pub(crate) async fn hover_ref(ctx: &ToolContext, r: &str) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
+pub(crate) async fn hover_ref(
+    ctx: &ToolContext,
+    r: &str,
+    pointer: Pointer,
+) -> Result<Before, String> {
+    let held = hold_tab(ctx, None).await?;
     let label = named("AI hover", &entry(ctx, r)?, 32);
     let point = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
-    approach(ctx, point, &ref_element(r), &label, "hover").await
+    let shown = ("hover", label.as_str());
+    let at = approach(ctx, &held, point, &ref_element(r), shown, pointer).await?;
+    rest(ctx, &held, at).await?;
+    Ok(held.done())
 }
 
-/// Same human-shaped sequence as a click, then focus + type (+ optional Enter).
+/// The same sequence as a click, then focus + type (+ optional Enter).
 pub(crate) async fn type_ref(
     ctx: &ToolContext,
     r: &str,
     text: &str,
     submit: bool,
-) -> Result<(), String> {
+    pointer: Pointer,
+) -> Result<Before, String> {
     outside_typing_limit(text)?;
     let held = hold_tab(ctx, None).await?;
     let label = named("AI type →", &entry(ctx, r)?, 24);
     let snapshotter = snapshotter(ctx);
     let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
-    approach(ctx, point, &ref_element(r), &label, "type").await?;
-    let human = human(ctx);
-    human
-        .press_release(&ctx.browser, point.x, point.y, Mouse::default())
-        .await?;
+    let shown = ("type", label.as_str());
+    let at = approach(ctx, &held, point, &ref_element(r), shown, pointer).await?;
+    press(ctx, &held, Pressing::Click(at, Mouse::default()), pointer).await?;
     // Focus the target element. Required so the key events land in it.
     snapshotter.focus_ref(ctx.browser.as_ref(), r).await?;
     refuse_secret_focus_in(ctx.browser.as_ref(), held.key).await?;
-    human.type_text(&ctx.browser, text, submit, held.key).await
+    human(ctx)
+        .type_text(&ctx.browser, text, submit, held.key)
+        .await?;
+    Ok(held.done())
 }
 
-pub(crate) async fn hover_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
+pub(crate) async fn hover_selector(
+    ctx: &ToolContext,
+    selector: &str,
+    pointer: Pointer,
+) -> Result<Before, String> {
+    let held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
-    approach(ctx, point, SELECTOR_ELEMENT, &label, "hover").await
+    let shown = ("hover", label.as_str());
+    let at = approach(ctx, &held, point, SELECTOR_ELEMENT, shown, pointer).await?;
+    rest(ctx, &held, at).await?;
+    Ok(held.done())
 }
 
-pub(crate) async fn click_selector(ctx: &ToolContext, selector: &str) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
+pub(crate) async fn click_selector(
+    ctx: &ToolContext,
+    selector: &str,
+    pointer: Pointer,
+) -> Result<Before, String> {
+    let held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
-    click_at(ctx, point, SELECTOR_ELEMENT, &label, Mouse::default()).await
+    let shown = ("click", label.as_str());
+    let at = approach(ctx, &held, point, SELECTOR_ELEMENT, shown, pointer).await?;
+    press(ctx, &held, Pressing::Click(at, Mouse::default()), pointer).await?;
+    Ok(held.done())
 }
 
 /// Refuse an outside agent's keys when the element that would receive them is a
@@ -400,16 +535,15 @@ pub(crate) async fn type_selector(
     selector: &str,
     text: &str,
     submit: bool,
-) -> Result<(), String> {
+    pointer: Pointer,
+) -> Result<Before, String> {
     outside_typing_limit(text)?;
     let held = hold_tab(ctx, None).await?;
     let point = point_to_type_into(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI type → \"{}\"", short(selector, 24));
-    approach(ctx, point, SELECTOR_ELEMENT, &label, "type").await?;
-    let human = human(ctx);
-    human
-        .press_release(&ctx.browser, point.x, point.y, Mouse::default())
-        .await?;
+    let shown = ("type", label.as_str());
+    let at = approach(ctx, &held, point, SELECTOR_ELEMENT, shown, pointer).await?;
+    press(ctx, &held, Pressing::Click(at, Mouse::default()), pointer).await?;
     // Found again by the page script, not by `picked`, which the page or another
     // call could have changed since the point was measured. An outside agent's
     // focus and secret check go in one call.
@@ -420,7 +554,10 @@ pub(crate) async fn type_selector(
     } else {
         focus_selector(browser, selector).await?;
     }
-    human.type_text(&ctx.browser, text, submit, held.key).await
+    human(ctx)
+        .type_text(&ctx.browser, text, submit, held.key)
+        .await?;
+    Ok(held.done())
 }
 
 /// Press, move and release inside one element — a canvas stroke, a signature
@@ -433,8 +570,9 @@ pub(crate) async fn draw_on_ref(
     r: &str,
     from: Point,
     to: Point,
-) -> Result<(), String> {
-    let _held = hold_tab(ctx, None).await?;
+    pointer: Pointer,
+) -> Result<Before, String> {
+    let held = hold_tab(ctx, None).await?;
     let bounds = snapshotter(ctx)
         .point_for_ref(ctx.browser.as_ref(), r)
         .await?;
@@ -443,9 +581,26 @@ pub(crate) async fn draw_on_ref(
         x: bounds.left + bounds.width * f.x.clamp(0.0, 1.0),
         y: bounds.top + bounds.height * f.y.clamp(0.0, 1.0),
     };
-    let human = human(ctx);
-    human.thinking_pause().await;
-    human.drag(&ctx.browser, pt(from), pt(to)).await
+    drag(ctx, &held, bounds.scrolled, pt(from), pt(to), pointer).await?;
+    Ok(held.done())
+}
+
+/// Drag with the button held, once the pointer may start.
+async fn drag(
+    ctx: &ToolContext,
+    held: &TabHold,
+    scrolled: bool,
+    from: Point,
+    to: Point,
+    pointer: Pointer,
+) -> Result<(), String> {
+    if pointer == Pointer::Human {
+        human(ctx).thinking_pause().await;
+    } else if scrolled {
+        let page = ctx.browser.as_ref();
+        held.before.next_frame(page, SCROLLED_FRAME).await;
+    }
+    press(ctx, held, Pressing::Drag(from, to), pointer).await
 }
 
 /// A cheap fingerprint of the drop target, used to tell whether a drag that
@@ -505,11 +660,14 @@ pub(crate) async fn drag_ref(
     ctx: &ToolContext,
     from_ref: &str,
     to_ref: &str,
-) -> Result<&'static str, String> {
-    let _held = hold_tab(ctx, None).await?;
+    pointer: Pointer,
+) -> Result<(&'static str, Before), String> {
+    let held = hold_tab(ctx, None).await?;
     let snapshotter = snapshotter(ctx);
-    let point = async |r: &str| -> Result<Point, String> {
+    let mut scrolled = false;
+    let mut point = async |r: &str| -> Result<Point, String> {
         let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
+        scrolled |= point.scrolled;
         Ok(Point {
             x: point.x,
             y: point.y,
@@ -523,20 +681,24 @@ pub(crate) async fn drag_ref(
     point(to_ref).await?;
     let from = point(from_ref).await?;
     let to = point(to_ref).await?;
-    let human = human(ctx);
-    human.thinking_pause().await;
     // Try the browser's own drag machinery first: a draggable element takes over
     // on mousedown and mouse events after that are invisible to the page. Fall
     // back to the held-button gesture, which is what pointer-based sortables
     // (dnd-kit, SortableJS in pointer mode) listen for.
-    if human.native_drag(&ctx.browser, from, to).await? {
-        return Ok("native");
+    if human(ctx).native_drag(&ctx.browser, from, to).await? {
+        return Ok(("native", held.done()));
     }
 
     let before = drop_signature(ctx, to_ref).await?;
-    human.drag(&ctx.browser, from, to).await?;
-    if drop_signature(ctx, to_ref).await? != before {
-        return Ok("pointer");
+    match drag(ctx, &held, scrolled, from, to, pointer).await {
+        // The middle of a wide element is outside the window, where no press lands.
+        Err(text) if text == DROPPED => {}
+        dragged => {
+            dragged?;
+            if drop_signature(ctx, to_ref).await? != before {
+                return Ok(("pointer", held.done()));
+            }
+        }
     }
 
     // Neither real-input path reached the page. That happens with HTML5
@@ -546,7 +708,7 @@ pub(crate) async fn drag_ref(
     // handlers run, but the events carry isTrusted=false, so the caller is told
     // which path ran rather than being left to assume the drag was genuine.
     synthesise_drag(ctx, from_ref, to_ref).await?;
-    Ok("synthetic")
+    Ok(("synthetic", held.done()))
 }
 
 /// Attach files to a file input.
@@ -561,7 +723,7 @@ pub(crate) async fn upload_to_ref(
     r: &str,
     paths: &[&str],
     target: Option<(u32, String)>,
-) -> Result<usize, String> {
+) -> Result<(usize, Before), String> {
     entry(ctx, r)?;
     let missing: Vec<&str> = paths
         .iter()
@@ -584,13 +746,10 @@ pub(crate) async fn upload_to_ref(
     let _ = ctx.browser.arm_file_paths(Vec::new(), None).await;
     // shortcut: attaching the very same files again reads as "nothing changed";
     // ask the engine whether the picker opened if that case matters.
-    if !attached? {
-        return Err(
-            "no file picker took the files — pass the ref of the file input or of the button that opens it"
-                .to_owned(),
-        );
-    }
-    Ok(paths.len())
+    let before = attached?.ok_or(
+        "no file picker took the files — pass the ref of the file input or of the button that opens it",
+    )?;
+    Ok((paths.len(), before))
 }
 
 /// Takes back armed files when an upload call ends before it could.
@@ -607,32 +766,35 @@ impl Drop for Disarm {
     }
 }
 
-/// Click the ref and tell whether a file input took the armed files.
-async fn pick_files(ctx: &ToolContext, r: &str) -> Result<bool, String> {
+/// Click the ref. The page before that, or `None` when no file input took the armed
+/// files.
+async fn pick_files(ctx: &ToolContext, r: &str) -> Result<Option<Before>, String> {
     // What every file input holds, to tell whether the picker took the files.
     let held = "JSON.stringify([...document.querySelectorAll('input[type=file]')].map((i) => [...i.files].map((f) => [f.name, f.size, f.lastModified])))";
     let before = ctx.browser.evaluate(held).await?;
     // The input itself is often hidden behind a styled button: when it cannot be
     // pointed at, it is clicked from script instead.
-    match click_ref(ctx, r).await {
-        Ok(()) => {}
+    let page = match click_ref(ctx, r, Pointer::Direct).await {
+        Ok(page) => page,
         Err(_) => {
+            let page = Before::now(ctx.browser.as_ref(), None).await;
             ctx.browser
                 .evaluate(&format!(
                     "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
                     ref_element(r)
                 ))
                 .await?;
+            page
         }
-    }
+    };
     // The picker is answered on the engine's next turns.
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         if ctx.browser.evaluate(held).await? != before {
-            return Ok(true);
+            return Ok(Some(page));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The page's address, or nothing when it cannot be read.
@@ -784,6 +946,11 @@ mod tests {
         browser.calls.lock().unwrap().clear();
     }
 
+    /// Whether the gesture went well, without the page it started from.
+    fn ended<T>(result: Result<T, String>) -> Result<(), String> {
+        result.map(|_| ())
+    }
+
     fn presses(inputs: &[Input]) -> Vec<Input> {
         inputs
             .iter()
@@ -799,7 +966,7 @@ mod tests {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
 
-        click_ref(&ctx, "r1").await.unwrap();
+        click_ref(&ctx, "r1", Pointer::Direct).await.unwrap();
 
         assert_eq!(browser.calls(), [POINT_R1]);
         let inputs = browser.inputs();
@@ -821,10 +988,16 @@ mod tests {
     async fn rejects_unknown_ref_without_touching_page() {
         let (browser, ctx) = context(FakeBrowser::new());
         let unknown = Err("unknown ref \"r9\" — call browser_snapshot first".to_owned());
-        assert_eq!(click_ref(&ctx, "r9").await, unknown);
-        assert_eq!(hover_ref(&ctx, "r9").await, unknown);
-        assert_eq!(type_ref(&ctx, "r9", "x", false).await, unknown);
-        assert_eq!(click_ref_with(&ctx, "r9", Mouse::default()).await, unknown);
+        assert_eq!(ended(click_ref(&ctx, "r9", Pointer::Direct).await), unknown);
+        assert_eq!(ended(hover_ref(&ctx, "r9", Pointer::Direct).await), unknown);
+        assert_eq!(
+            ended(type_ref(&ctx, "r9", "x", false, Pointer::Direct).await),
+            unknown
+        );
+        assert_eq!(
+            ended(click_ref_with(&ctx, "r9", Mouse::default(), Pointer::Direct).await),
+            unknown
+        );
         assert!(browser.calls().is_empty() && browser.inputs().is_empty());
     }
 
@@ -833,7 +1006,10 @@ mod tests {
         let gone = "ref \"r1\" is no longer on the page — call browser_snapshot again";
         let (browser, ctx) = context(FakeBrowser::new().with_actions([json!({ "error": gone })]));
         snapshot(&browser, &ctx).await;
-        assert_eq!(click_ref(&ctx, "r1").await, Err(gone.to_owned()));
+        assert_eq!(
+            ended(click_ref(&ctx, "r1", Pointer::Direct).await),
+            Err(gone.to_owned())
+        );
         assert!(browser.inputs().is_empty());
     }
 
@@ -841,7 +1017,7 @@ mod tests {
     async fn hover_moves_cursor_without_pressing() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
-        hover_ref(&ctx, "r1").await.unwrap();
+        hover_ref(&ctx, "r1", Pointer::Direct).await.unwrap();
         let inputs = browser.inputs();
         assert!(!inputs.is_empty() && presses(&inputs).is_empty());
         settle_overlay().await;
@@ -857,7 +1033,9 @@ mod tests {
     async fn typing_clicks_and_focuses_then_types_chars() {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
-        type_ref(&ctx, "r1", "hi", true).await.unwrap();
+        type_ref(&ctx, "r1", "hi", true, Pointer::Direct)
+            .await
+            .unwrap();
         assert_eq!(
             browser.calls(),
             [
@@ -898,7 +1076,9 @@ mod tests {
             button: Some("right"),
             click_count: None,
         };
-        click_ref_with(&ctx, "r1", right).await.unwrap();
+        click_ref_with(&ctx, "r1", right, Pointer::Direct)
+            .await
+            .unwrap();
         let sent: Vec<Input> = browser
             .inputs()
             .into_iter()
@@ -924,15 +1104,17 @@ mod tests {
         );
         browser.inputs.lock().unwrap().clear();
 
-        // The default button and count is the plain click, with its own label.
-        click_ref_with(&ctx, "r1", Mouse::default()).await.unwrap();
+        // The default button and count is the plain click.
+        click_ref_with(&ctx, "r1", Mouse::default(), Pointer::Direct)
+            .await
+            .unwrap();
         assert_eq!(presses(&browser.inputs()).len(), 2);
         settle_overlay().await;
         assert!(
             browser
                 .overlay()
                 .iter()
-                .any(|call| call.contains("\"AI left-click \\\"Save\\\"\", 'click'"))
+                .any(|call| call.contains("\"AI click \\\"Save\\\"\", 'click'"))
         );
     }
 
@@ -940,7 +1122,9 @@ mod tests {
     async fn clicks_by_selector_in_same_order_and_shortens_long_selector_label() {
         let (browser, ctx) = context(FakeBrowser::new());
         let selector = "div.results > ul.list > li.item:nth-child(3) > a";
-        click_selector(&ctx, selector).await.unwrap();
+        click_selector(&ctx, selector, Pointer::Direct)
+            .await
+            .unwrap();
         assert_eq!(
             browser.calls(),
             [format!(
@@ -954,7 +1138,7 @@ mod tests {
         }));
 
         let (browser, ctx) = context(FakeBrowser::new());
-        hover_selector(&ctx, "#q").await.unwrap();
+        hover_selector(&ctx, "#q", Pointer::Direct).await.unwrap();
         assert!(presses(&browser.inputs()).is_empty());
         settle_overlay().await;
         assert!(
@@ -972,7 +1156,7 @@ mod tests {
                 .with_actions([json!({ "error": "no element matches selector: #x" })]),
         );
         assert_eq!(
-            click_selector(&ctx, "#x").await,
+            ended(click_selector(&ctx, "#x", Pointer::Direct).await),
             Err("no element matches selector: #x".to_owned())
         );
         assert!(browser.inputs().is_empty());
@@ -981,7 +1165,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn selector_typing_focuses_element_then_types() {
         let (browser, ctx) = context(FakeBrowser::new());
-        type_selector(&ctx, "#q", "a", false).await.unwrap();
+        type_selector(&ctx, "#q", "a", false, Pointer::Direct)
+            .await
+            .unwrap();
         assert_eq!(browser.calls()[1], focus_call("#q"));
         assert_eq!(
             presses(&browser.inputs()).last(),
@@ -1026,7 +1212,9 @@ mod tests {
     async fn every_selector_form_clicks_and_flashes_the_element_it_named() {
         for selector in SELECTOR_FORMS {
             let (browser, ctx) = context(FakeBrowser::new());
-            click_selector(&ctx, selector).await.unwrap();
+            click_selector(&ctx, selector, Pointer::Direct)
+                .await
+                .unwrap();
             assert_eq!(browser.calls(), [point_call(selector)], "{selector}");
             assert_eq!(presses(&browser.inputs()).len(), 2, "{selector}");
             settle_overlay().await;
@@ -1049,7 +1237,7 @@ mod tests {
     async fn every_selector_form_types_into_the_element_it_named() {
         for selector in SELECTOR_FORMS {
             let (browser, ctx) = context(FakeBrowser::new());
-            as_external(type_selector(&ctx, selector, "hi", false))
+            as_external(type_selector(&ctx, selector, "hi", false, Pointer::Direct))
                 .await
                 .unwrap();
             // Focused and checked in one call, then checked again before each later key.
@@ -1101,7 +1289,16 @@ mod tests {
                     FakeBrowser::new().with_actions([point.clone(), json!({ "ok": kind })]);
                 let (browser, ctx) = context(browser);
                 assert_eq!(
-                    as_external(type_selector(&ctx, selector, "secret", false)).await,
+                    ended(
+                        as_external(type_selector(
+                            &ctx,
+                            selector,
+                            "secret",
+                            false,
+                            Pointer::Direct
+                        ))
+                        .await
+                    ),
                     Err(field.refusal().to_owned()),
                     "{selector} on {kind}"
                 );
@@ -1130,7 +1327,16 @@ mod tests {
         ]);
         let (browser, ctx) = context(browser);
         assert_eq!(
-            as_external(type_selector(&ctx, "text=Email", "me\nhunter2", false)).await,
+            ended(
+                as_external(type_selector(
+                    &ctx,
+                    "text=Email",
+                    "me\nhunter2",
+                    false,
+                    Pointer::Direct
+                ))
+                .await
+            ),
             Err(SecretField::Password.refusal().to_owned())
         );
         let typed: Vec<Input> = presses(&browser.inputs())[2..].to_vec();
@@ -1160,7 +1366,7 @@ mod tests {
         ]);
         let (browser, ctx) = context(browser);
         assert_eq!(
-            as_external(type_selector(&ctx, "#q", "a", true)).await,
+            ended(as_external(type_selector(&ctx, "#q", "a", true, Pointer::Direct)).await),
             Err(SecretField::Password.refusal().to_owned())
         );
         assert!(
@@ -1178,8 +1384,8 @@ mod tests {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let (first, second) = tokio::join!(
-            type_ref(&ctx, "r1", "aaaa", false),
-            type_ref(&ctx, "r1", "bbbb", false)
+            type_ref(&ctx, "r1", "aaaa", false, Pointer::Direct),
+            type_ref(&ctx, "r1", "bbbb", false, Pointer::Direct)
         );
         first.unwrap();
         second.unwrap();
@@ -1229,7 +1435,7 @@ mod tests {
         let (browser, ctx) = context(FakeBrowser::new());
         snapshot(&browser, &ctx).await;
         let long = "a".repeat(OUTSIDE_TYPED_CHARS + 1);
-        let typed = as_external(type_ref(&ctx, "r1", &long, false)).await;
+        let typed = as_external(type_ref(&ctx, "r1", &long, false, Pointer::Direct)).await;
         assert!(typed.unwrap_err().contains("browser_insert_text"));
         let human = human(&ctx);
         let pressed = as_external(human.press_key(&ctx.browser, "a", &[], Some(51.0))).await;
@@ -1343,8 +1549,11 @@ mod tests {
             }
             two_tabs(&browser, 1);
         };
-        let (typed, ()) = tokio::join!(as_external(type_ref(&ctx, "r1", "abcdef", false)), switch);
-        assert_eq!(typed, Err(TAB_CHANGED.to_owned()));
+        let (typed, ()) = tokio::join!(
+            as_external(type_ref(&ctx, "r1", "abcdef", false, Pointer::Direct)),
+            switch
+        );
+        assert_eq!(ended(typed), Err(TAB_CHANGED.to_owned()));
         let keys = browser
             .inputs()
             .iter()
@@ -1383,7 +1592,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_app_types_without_a_check_per_key() {
         let (browser, ctx) = context(FakeBrowser::new());
-        type_selector(&ctx, "#q", "abc", false).await.unwrap();
+        type_selector(&ctx, "#q", "abc", false, Pointer::Direct)
+            .await
+            .unwrap();
         assert!(!browser.calls().iter().any(|call| call == FOCUS_SECRET));
     }
 
@@ -1393,7 +1604,9 @@ mod tests {
         snapshot(&browser, &ctx).await;
         // The box the fake reports: left 80, top 40, 40 wide, 20 high.
         let (from, to) = (Point { x: 0.25, y: 0.5 }, Point { x: 2.0, y: -1.0 });
-        draw_on_ref(&ctx, "r1", from, to).await.unwrap();
+        draw_on_ref(&ctx, "r1", from, to, Pointer::Direct)
+            .await
+            .unwrap();
         assert_eq!(
             presses(&browser.inputs()),
             [
@@ -1423,7 +1636,10 @@ mod tests {
         *browser.evaluations.lock().unwrap() =
             [Ok(json!("bin|0|")), Ok(json!("bin|1|Card"))].into();
 
-        assert_eq!(drag_ref(&ctx, "r1", "r2").await, Ok("pointer"));
+        let how = drag_ref(&ctx, "r1", "r2", Pointer::Direct)
+            .await
+            .map(|(how, _)| how);
+        assert_eq!(how, Ok("pointer"));
 
         let calls = browser.calls();
         // Both elements are measured twice before anything moves.
@@ -1444,7 +1660,10 @@ mod tests {
         *browser.evaluations.lock().unwrap() =
             [Ok(json!("bin|0|")), Ok(json!("bin|0|")), Ok(json!("ok"))].into();
 
-        assert_eq!(drag_ref(&ctx, "r1", "r2").await, Ok("synthetic"));
+        let how = drag_ref(&ctx, "r1", "r2", Pointer::Direct)
+            .await
+            .map(|(how, _)| how);
+        assert_eq!(how, Ok("synthetic"));
         let calls = browser.calls();
         let last = calls.last().unwrap();
         assert!(last.contains(
@@ -1456,7 +1675,7 @@ mod tests {
         *browser.evaluations.lock().unwrap() =
             [Ok(json!(null)), Ok(json!(null)), Ok(json!("gone"))].into();
         assert_eq!(
-            drag_ref(&ctx, "r1", "r2").await,
+            ended(drag_ref(&ctx, "r1", "r2", Pointer::Direct).await),
             Err("a dragged ref is no longer on the page — call browser_snapshot again".to_owned())
         );
     }
@@ -1465,7 +1684,7 @@ mod tests {
     async fn file_upload_checks_ref_and_files_then_reports_unsupported() {
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
-            upload_to_ref(&ctx, "r1", &[], None).await,
+            ended(upload_to_ref(&ctx, "r1", &[], None).await),
             Err("unknown ref \"r1\" — call browser_snapshot first".to_owned())
         );
         snapshot(&browser, &ctx).await;
@@ -1473,20 +1692,22 @@ mod tests {
         let here = std::env::current_exe().unwrap();
         let here = here.to_str().unwrap();
         assert_eq!(
-            upload_to_ref(
-                &ctx,
-                "r1",
-                &["/no/such/a.png", here, "/no/such/b.png"],
-                None
-            )
-            .await,
+            ended(
+                upload_to_ref(
+                    &ctx,
+                    "r1",
+                    &["/no/such/a.png", here, "/no/such/b.png"],
+                    None
+                )
+                .await
+            ),
             Err(
                 "file(s) not found: /no/such/a.png, /no/such/b.png — pass absolute paths"
                     .to_owned()
             )
         );
         assert_eq!(
-            upload_to_ref(&ctx, "r1", &[here], None).await,
+            ended(upload_to_ref(&ctx, "r1", &[here], None).await),
             Err(unsupported("attaching files to a file input"))
         );
         assert!(browser.calls().is_empty());

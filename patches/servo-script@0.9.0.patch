@@ -97,7 +97,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document.rs b/dom/document/document.rs
 --- a/dom/document/document.rs	2006-07-24 10:21:28
-+++ b/dom/document/document.rs	2026-12-11 10:34:36
++++ b/dom/document/document.rs	2026-12-22 17:05:33
 @@ -598,6 +598,8 @@
      fired_unload: Cell<bool>,
      /// List of responsive images
@@ -107,7 +107,66 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  
      /// [`NavigationTiming`] information for this [`Document`].
      /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
-@@ -3338,6 +3340,61 @@
+@@ -1193,6 +1195,16 @@
+         self.window().resume(cx);
+         media.resume(&client_context_id);
+ 
++        // rever: this document was given up when it was left, and the user was back before
++        // the constellation had closed it. Its sockets and timers are gone: load it again.
++        if self.fired_unload.get() && !self.salvageable.get() {
++            let window = DomRoot::from_ref(self.window());
++            window
++                .Location(cx)
++                .reload_without_origin_check(cx, &window);
++            return;
++        }
++
+         if self.ready_state.get() != DocumentReadyState::Complete {
+             return;
+         }
+@@ -1228,6 +1240,14 @@
+                 let event = event.upcast::<Event>();
+                 event.set_trusted(true);
+                 window.dispatch_event_with_target_override(cx, event);
++                // rever: nothing loads on the way back to a kept document, so nothing else
++                // tells the embedder that the page is there.
++                if window.is_top_level() {
++                    document.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
++                        document.webview_id(),
++                        LoadStatus::Complete,
++                    ));
++                }
+             }))
+     }
+ 
+@@ -2457,12 +2477,26 @@
+         can_unload
+     }
+ 
++    /// rever: whether the document can wait in the session history and come back as it is.
++    /// Servo does not pause what is named here when a document is left, or cannot resume
++    /// it, so a document that has any of it is loaded again on the way back.
++    fn can_wait_in_history(&self) -> bool {
++        self.ready_state.get() == DocumentReadyState::Complete &&
++            self.iframes().iter().next().is_none() &&
++            self.active_media_elements.borrow().is_empty() &&
++            !self.window.as_global_scope().cannot_wait_in_history()
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
+     pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
+         if self.window_detached() {
+             return;
+         }
+ 
++        if !self.can_wait_in_history() {
++            self.salvageable.set(false);
++        }
++
+         // TODO: Step 1, increase the event loop's termination nesting level by 1.
+         // Step 2
+         self.incr_ignore_opens_during_unload_counter();
+@@ -3338,6 +3372,66 @@
          }
      }
  
@@ -148,28 +207,33 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +            app_units::Au::from_f32_px(viewport.width),
 +            app_units::Au::from_f32_px(viewport.height),
 +        );
-+        for image in waiting {
++        // Every box is read from one layout before any image starts to load. A start makes
++        // the layout stale, so a read after it laid the page out again for each image.
++        self.window()
++            .reflow_for_non_flushing_update_the_rendering_queries(cx);
++        let (near, far): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|image| {
 +            let node = image.upcast::<Node>();
 +            // An image without a box (`display: none`, not in the document) is not near.
-+            let near = node.is_connected() &&
-+                node.border_box(cx).is_some_and(|rect| {
++            node.is_connected() &&
++                node.border_box_without_reflow().is_some_and(|rect| {
 +                    rect.max_y() > -margin &&
 +                        rect.min_y() < height + margin &&
 +                        rect.max_x() > -margin &&
 +                        rect.min_x() < width + margin
-+                });
-+            if near {
-+                image.resume_lazy_load(cx);
-+            } else {
-+                self.register_lazy_image(&image);
-+            }
++                })
++        });
++        for image in far {
++            self.register_lazy_image(&image);
++        }
++        for image in near {
++            image.resume_lazy_load(cx);
 +        }
 +    }
 +
      pub(crate) fn register_responsive_image(&self, img: &HTMLImageElement) {
          self.responsive_images.borrow_mut().push(Dom::from_ref(img));
      }
-@@ -4474,6 +4531,7 @@
+@@ -4474,6 +4568,7 @@
              active_parser_was_aborted: Cell::new(false),
              fired_unload: Cell::new(false),
              responsive_images: Default::default(),
@@ -177,6 +241,67 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              navigation_timing: Default::default(),
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document_event_handler.rs b/dom/document/document_event_handler.rs
+--- a/dom/document/document_event_handler.rs	2026-12-22 19:00:00
++++ b/dom/document/document_event_handler.rs	2026-12-22 19:00:00
+@@ -633,17 +633,27 @@
+         let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+ 
+         let common_ancestor = match related_target.as_ref() {
+-            Some(related_target) => event_target
+-                .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
+-                .unwrap_or_else(|| DomRoot::from_ref(event_target)),
+-            None => DomRoot::from_ref(event_target),
++            Some(related_target) => Some(
++                event_target
++                    .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
++                    .unwrap_or_else(|| DomRoot::from_ref(event_target)),
++            ),
++            // rever: a pointer that was over nothing of this document yet enters the element
++            // under it and all of its ancestors. Leaving stays without events: the pointer
++            // may only have gone into an iframe inside of them.
++            None if event_type == FireMouseEventType::Enter => None,
++            None => Some(DomRoot::from_ref(event_target)),
+         };
+ 
+         // We need to create a target chain in case the event target shares
+         // its boundaries with its ancestors.
+         let mut targets: Vec<_> = event_target
+             .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+-            .take_while(|node| *node != *common_ancestor)
++            .take_while(|node| {
++                common_ancestor
++                    .as_ref()
++                    .is_none_or(|ancestor| *node != **ancestor)
++            })
+             .map(|node| node.as_rooted())
+             .collect();
+ 
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/dom/globalscope/globalscope.rs b/dom/globalscope/globalscope.rs
+--- a/dom/globalscope/globalscope.rs	2006-07-24 10:21:28
++++ b/dom/globalscope/globalscope.rs	2026-12-22 16:07:32
+@@ -2024,6 +2024,21 @@
+             });
+     }
+ 
++    /// rever: whether this global has something that goes on while its document is not the
++    /// one shown (a request, an event stream, a worker, a database connection), or that
++    /// leaving the document takes from it (its blobs and files).
++    pub(crate) fn cannot_wait_in_history(&self) -> bool {
++        let mut streams = false;
++        self.event_source_tracker
++            .for_each(|source: DomRoot<EventSource>| streams |= source.ReadyState() != 2);
++        streams ||
++            self.fetch_group().has_requests_in_flight() ||
++            !self.blob_state.borrow().is_empty() ||
++            !self.list_auto_close_worker.borrow().is_empty() ||
++            self.indexeddb_factory()
++                .is_some_and(|factory| factory.has_connections())
++    }
++
+     pub(crate) fn disable_owned_worker_animation_frame_providers(&self) {
+         for worker in &*self.list_auto_close_worker.borrow() {
+             worker
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/html/document_metadata/htmlstyleelement.rs b/dom/html/document_metadata/htmlstyleelement.rs
 --- a/dom/html/document_metadata/htmlstyleelement.rs	2006-07-24 10:21:28
 +++ b/dom/html/document_metadata/htmlstyleelement.rs	2026-12-11 10:34:36
@@ -308,10 +433,19 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/indexeddb/idbfactory.rs b/dom/indexeddb/idbfactory.rs
 --- a/dom/indexeddb/idbfactory.rs	2026-12-17 18:44:28
-+++ b/dom/indexeddb/idbfactory.rs	2026-12-17 18:44:28
-@@ -493,6 +493,12 @@
++++ b/dom/indexeddb/idbfactory.rs	2026-12-22 15:49:07
+@@ -492,7 +492,21 @@
+         Ok(())
      }
  
++    /// rever: whether a page opened a database here. One it closed still counts.
++    pub(crate) fn has_connections(&self) -> bool {
++        self.connections
++            .borrow()
++            .values()
++            .any(|requests| !requests.is_empty())
++    }
++
      pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
 +        // The backend callback holds a `Trusted` reference to this factory. That
 +        // roots the factory and through it the whole window. Kept here it made the
@@ -573,15 +707,192 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
      }
  }
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/script_thread.rs b/event_loop/script_thread.rs
---- a/event_loop/script_thread.rs	2006-07-24 10:21:28
-+++ b/event_loop/script_thread.rs	2026-12-11 10:34:36
-@@ -1258,6 +1258,9 @@
+--- a/event_loop/script_thread.rs	2026-12-22 19:00:00
++++ b/event_loop/script_thread.rs	2026-12-22 19:00:00
+@@ -49,7 +49,7 @@
+ };
+ use encoding_rs::Encoding;
+ use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
+-use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
++use headers::{CacheControl, HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+ use http::header::REFRESH;
+ use hyper_serde::Serde;
+ use jiff::ZonedDateTime;
+@@ -1257,6 +1257,9 @@
+             // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
              // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
              document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
- 
++
 +            // rever: lazy images are observed the same way, at the same point.
 +            document.load_lazy_images_near_viewport(cx);
-+
+ 
              // See <https://github.com/whatwg/html/issues/12704>.
              // Unspecified, but necessary: Any of the previous callbacks may have put the
-             // document into a render-blocked state. If that's the case, then abort the
+@@ -1301,18 +1304,24 @@
+         &self,
+         no_gc: &NoGC,
+         built_any_display_lists: bool,
++        cursor_refreshes: &[PipelineId],
+     ) {
+         let needs_rendering_update = self
+             .documents
+             .borrow()
+             .iter()
+             .any(|(_, document)| document.needs_rendering_update(no_gc));
+-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
++        let is_animating = |document: &Document| {
+             document.is_fully_active() &&
+                 !document.window().throttled() &&
+                 (document.animation_manager().running_animation_count() != 0 ||
+                     document.has_active_request_animation_frame_callbacks())
+-        });
++        };
++        let running_animations = self
++            .documents
++            .borrow()
++            .iter()
++            .any(|(_, document)| is_animating(&document));
+ 
+         // If we are not running animations and no rendering update is
+         // necessary, just exit early and schedule the next rendering update
+@@ -1326,6 +1335,28 @@
+         // next animation tick / rendering opportunity.
+         if running_animations && built_any_display_lists {
+             return;
++        }
++
++        // rever: with the pointer over a page, the renderer asks for the cursor again for
++        // every frame it is about to paint, and the tick follows that paint. The request
++        // alone must not start an update sooner: the embedder slows the frames of a window
++        // without focus, and the timer below would keep the page at 33 FPS. An animating
++        // page of another WebView in this thread gets no tick from that paint.
++        if running_animations && !needs_rendering_update && !cursor_refreshes.is_empty() {
++            let documents = self.documents.borrow();
++            let tick_follows = documents
++                .iter()
++                .filter(|(_, document)| is_animating(document))
++                .all(|(_, document)| {
++                    cursor_refreshes.iter().any(|id| {
++                        documents
++                            .find_document(*id)
++                            .is_some_and(|painted| painted.webview_id() == document.webview_id())
++                    })
++                });
++            if tick_follows {
++                return;
++            }
+         }
+ 
+         // There are two possibilities: rendering needs to be updated or we are
+@@ -1433,6 +1464,19 @@
+                 None => break,
+             }
+         }
++
++        // rever: see `maybe_schedule_rendering_opportunity_after_ipc_message`.
++        // The pages whose cursor is looked at again, if nothing else came.
++        let cursor_refreshes: SmallVec<[PipelineId; 2]> = sequential
++            .iter()
++            .map(|message| match message {
++                MixedMessage::FromConstellation(ScriptThreadMessage::RefreshCursor(id)) => {
++                    Some(*id)
++                },
++                _ => None,
++            })
++            .collect::<Option<_>>()
++            .unwrap_or_default();
+ 
+         debug!("Processing {} messages", sequential.len());
+         for message in sequential.drain(..) {
+@@ -1471,6 +1515,7 @@
+         self.maybe_schedule_rendering_opportunity_after_ipc_message(
+             cx.no_gc(),
+             built_any_display_lists,
++            &cursor_refreshes,
+         );
+ 
+         ControlFlow::Continue(())
+@@ -3186,9 +3231,11 @@
+ 
+     /// Window was resized, but this script was not active, so don't reflow yet
+     fn handle_resize_inactive_msg(&self, id: PipelineId, new_viewport_details: ViewportDetails) {
+-        let window = self.documents.borrow().find_window(id)
+-            .expect("ScriptThread: received a resize msg for a pipeline not in this script thread. This is a bug.");
+-        window.set_viewport_details(new_viewport_details);
++        // rever: a document kept for going back learns of the new size when it is shown again:
++        // the event waits until then. An `about:blank` that gave its window away has none.
++        if let Some(window) = self.documents.borrow().find_window(id) {
++            window.add_resize_event(new_viewport_details, WindowSizeType::Resize);
++        }
+     }
+ 
+     /// We have received notification that the response associated with a load has completed.
+@@ -3746,6 +3793,17 @@
+             .into();
+         document.set_referrer_policy(referrer_policy);
+ 
++        // rever: a page that must not be stored, which is how signed-in pages are often
++        // sent, is not kept for the way back either.
++        if metadata
++            .headers
++            .as_deref()
++            .and_then(|headers| headers.typed_get::<CacheControl>())
++            .is_some_and(|cache| cache.no_store())
++        {
++            document.make_document_unsalvageable();
++        }
++
+         self.documents
+             .borrow_mut()
+             .insert(incomplete.pipeline_id, &document);
+@@ -4205,6 +4263,16 @@
+             .borrow_mut()
+             .push((incomplete.pipeline_id, context));
+ 
++        // rever: the constellation sees that this thread takes up new pages. It asks for
++        // nothing that is not so already.
++        let _ = self.senders.pipeline_to_constellation_sender.send((
++            incomplete.webview_id(),
++            incomplete.pipeline_id,
++            ScriptToConstellationMessage::ChangeRunningAnimationsState(
++                embedder_traits::AnimationState::NoAnimationsPresent,
++            ),
++        ));
++
+         let request_builder = incomplete.request_builder();
+         incomplete.controller = FetchController::new(
+             request_builder.id,
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/event_loop/timers.rs b/event_loop/timers.rs
+--- a/event_loop/timers.rs	2026-12-22 19:00:00
++++ b/event_loop/timers.rs	2026-12-22 19:00:00
+@@ -695,6 +695,9 @@
+     }
+ 
+     pub(crate) fn clear(&self) {
++        // rever: the event of the next timer may be on its way already. It would find no
++        // timer here, and `fire_timer` panicked.
++        self.invalidate_expected_event_id();
+         self.timers.borrow_mut().clear();
+         self.js_timers.clear();
+     }
+diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/fetch/fetch.rs b/fetch/fetch.rs
+--- a/fetch/fetch.rs	2006-07-24 10:21:28
++++ b/fetch/fetch.rs	2026-12-22 16:07:32
+@@ -195,6 +195,17 @@
+         Some(request.as_rooted())
+     }
+ 
++    /// rever: whether [`Self::terminate`] would cancel a request that the page waits for.
++    pub(crate) fn has_requests_in_flight(&self) -> bool {
++        self.fetch_records.values().any(|record| {
++            record.cancelling_invalidates_salvageability &&
++                record
++                    .controller
++                    .as_ref()
++                    .is_some_and(|controller| !controller.keep_alive())
++        })
++    }
++
+     /// <https://fetch.spec.whatwg.org/#concept-fetch-group-terminate>
+     ///
+     /// Returns `true` if any fetches were cancelled and `false` otherwise.

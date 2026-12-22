@@ -28,7 +28,7 @@ use url::Url;
 use crate::gestures::{
     Settle, click_ref, navigate_history, page_url, snapshotter, wait_for_settle,
 };
-use crate::human_input::HumanInput;
+use crate::human_input::{HumanInput, Pointer};
 use crate::{js_number, js_space, lock, no_tab, now_ms, schema, tab_schema};
 
 const ACTION_WINDOW_MS: u64 = 500;
@@ -210,7 +210,8 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         clicks += 1;
 
         let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
-        let clicked = crate::gestures::bounded(ctx, click_ref(ctx, &next.r#ref)).await;
+        let clicked =
+            crate::gestures::bounded(ctx, click_ref(ctx, &next.r#ref, Pointer::Direct)).await;
         if clicked.is_err() {
             result.elements.push(ElemResult {
                 label: next.label,

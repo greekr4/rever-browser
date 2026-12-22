@@ -3,21 +3,25 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dpi::PhysicalSize;
 use image::RgbaImage;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
-    JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest, PrefValue,
-    RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext, Theme,
-    UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId, WebDriverScriptCommand,
-    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, InputEventId, InputEventResult,
+    JSValue, JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest,
+    PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext,
+    Theme, UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId,
+    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
 use url::Url;
+
+use crate::page_loads::PageLoads;
 
 /// GL hands a frame over bottom row first: put the rows `stride` bytes long upright.
 fn flip_rows(pixels: &mut [u8], stride: usize) {
@@ -33,6 +37,12 @@ fn flip_rows(pixels: &mut [u8], stride: usize) {
 
 /// `REVER_DEBUGGING_SERVER=1` starts Servo's debugging server, for the breakpoint tools.
 const DEBUGGING_SERVER_ENV: &str = "REVER_DEBUGGING_SERVER";
+
+/// How many pages a tab keeps alive behind the one it shows, and ahead of it, and how many
+/// documents of their frames: going back to one takes a frame and no load. Servo's 20 let
+/// a tab that had walked through news sites hold 16GB. A long Wikipedia article costs
+/// about 27MB.
+const KEPT_DOCUMENTS: i64 = 1;
 
 /// How many addresses the in-memory HTTP cache answers for.
 const HTTP_CACHE_ADDRESSES: u64 = 1000;
@@ -202,7 +212,7 @@ type LoadHook = Rc<RefCell<Option<Box<dyn FnMut(Option<u64>, WebResourceLoad)>>>
 
 /// A WebView id hashed to a u64: the same fixed-seed hash the network tap stamps
 /// onto captured requests, so a request the app answers itself names its tab too.
-fn webview_key(id: WebViewId) -> u64 {
+pub(crate) fn webview_key(id: WebViewId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     id.hash(&mut hasher);
@@ -219,6 +229,7 @@ struct Delegate {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    page_loads: PageLoads,
     notifications: Rc<Cell<bool>>,
     ime_control: ImeControl,
 }
@@ -230,7 +241,8 @@ impl Delegate {
 }
 
 impl WebViewDelegate for Delegate {
-    fn notify_new_frame_ready(&self, _: WebView) {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        self.page_loads.painted(webview_key(webview.id()));
         self.push(EngineEvent::FrameReady(self.tab));
     }
 
@@ -240,7 +252,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         // Without a surface the request is dropped, which leaves the link dead.
-        let Ok(context) = page_context(self.context.size()) else {
+        let Ok((context, frames)) = page_context(self.context.size()) else {
             return;
         };
         let context = Rc::new(context);
@@ -262,6 +274,7 @@ impl WebViewDelegate for Delegate {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
             }))
@@ -271,6 +284,7 @@ impl WebViewDelegate for Delegate {
         if rever_scope::fence::is_scan_tab(webview_key(parent.id())) {
             rever_scope::fence::add_scan_tab(webview_key(webview.id()));
         }
+        self.page_loads.opened(webview_key(webview.id()));
         self.opened.borrow_mut().push(Page {
             id,
             webview,
@@ -278,6 +292,8 @@ impl WebViewDelegate for Delegate {
             scripts,
             hidden: Cell::new(false),
             framed: ShownFrames::default(),
+            frames,
+            input_at: Cell::new(None),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -288,6 +304,8 @@ impl WebViewDelegate for Delegate {
     }
 
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        self.page_loads
+            .sent(webview_key(webview.id()), &load.request);
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
             hook(Some(webview_key(webview.id())), load);
         }
@@ -325,13 +343,25 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
+    fn notify_load_status_changed(&self, webview: WebView, status: servo::LoadStatus) {
+        self.page_loads.status(webview_key(webview.id()), status);
         if matches!(status, servo::LoadStatus::Started) {
             self.push(EngineEvent::LoadStarted(self.tab));
         }
     }
 
-    fn notify_url_changed(&self, _: WebView, url: Url) {
+    fn notify_input_event_handled(
+        &self,
+        webview: WebView,
+        event: InputEventId,
+        result: InputEventResult,
+    ) {
+        self.page_loads
+            .handled(webview_key(webview.id()), event, result);
+    }
+
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        self.page_loads.shows(webview_key(webview.id()), &url);
         self.push(EngineEvent::Url(self.tab, url.into()));
     }
 
@@ -428,53 +458,142 @@ impl ShownFrames {
 /// How often pages get an animation frame.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
+/// How often a page on screen in a window without focus gets one
+/// ([`Engine::set_slow_frames`]). An idle Wikipedia article then takes 4.4 times fewer
+/// instructions and 8.7 times less energy than at the full rate, but only 15% less CPU
+/// time: macOS moves work this light to its efficiency cores and to a lower clock.
+const SLOW_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long after the last input to a page its frames stay at the full rate: a hover, a
+/// wheel or a click in a window without focus still moves smoothly to its end.
+const INPUT_FULL_RATE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An animation frame a page asked for.
+struct AskedFrame {
+    start: Box<dyn Fn() + Send>,
+    /// The page's frames are slowed. Read again until the frame starts: a page back at
+    /// the full rate gets the frame it waits for at once.
+    slow: Arc<AtomicBool>,
+    at: std::time::Instant,
+}
+
+enum PacerMessage {
+    Frame(AskedFrame),
+    /// A page is back at the full rate: look at the waiting frames again.
+    FullRate,
+}
+
 /// Starts the pages' animation frames at most [`FRAME_INTERVAL`] apart. Servo's own
 /// timer starts one every 8ms, and every frame of an animated page lays out and builds
 /// the whole document again: an idle Wikipedia article (a pulsing dot in its header)
 /// kept 0.85 of a core busy with frames a 60Hz screen never showed.
-struct FramePacer(std::sync::mpsc::Sender<Box<dyn Fn() + Send>>);
+struct FramePacer(std::sync::mpsc::Sender<PacerMessage>);
 
 impl FramePacer {
-    fn start(interval: std::time::Duration) -> Self {
-        let (sender, frames) = std::sync::mpsc::channel::<Box<dyn Fn() + Send>>();
+    fn start(interval: std::time::Duration, slow_interval: std::time::Duration) -> Self {
+        let (sender, messages) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("FramePacer".to_owned())
-            .spawn(move || {
-                let mut last = std::time::Instant::now();
-                while let Ok(first) = frames.recv() {
-                    let due = last + interval;
-                    let now = std::time::Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
-                    }
-                    last = std::time::Instant::now();
-                    first();
-                    // Every page that asked for this frame starts it now.
-                    for start in frames.try_iter() {
-                        start();
-                    }
-                }
-            });
+            .spawn(move || Self::run(&messages, interval, slow_interval));
         Self(sender)
     }
-}
 
-impl servo::RefreshDriver for FramePacer {
-    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
-        // Without the thread the frame starts at once, as unpaced as Servo's own.
-        if let Err(unsent) = self.0.send(start) {
-            (unsent.0)();
+    fn run(
+        messages: &std::sync::mpsc::Receiver<PacerMessage>,
+        interval: std::time::Duration,
+        slow_interval: std::time::Duration,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut waiting: Vec<AskedFrame> = Vec::new();
+        // When the last frame at the full rate started. A slow page's frame does not
+        // count: it would push back the next frame of a page at the full rate.
+        let mut last = std::time::Instant::now();
+        loop {
+            let due = |frame: &AskedFrame| {
+                if frame.slow.load(Ordering::Relaxed) {
+                    frame.at + slow_interval
+                } else {
+                    last + interval
+                }
+            };
+            let message = match waiting.iter().map(due).min() {
+                None => messages.recv().map_err(RecvTimeoutError::from),
+                Some(first) => messages
+                    .recv_timeout(first.saturating_duration_since(std::time::Instant::now())),
+            };
+            match message {
+                Ok(PacerMessage::Frame(frame)) => waiting.push(frame),
+                Ok(PacerMessage::FullRate) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = std::time::Instant::now();
+                    // Every page whose frame is due starts it now.
+                    let (starting, later): (Vec<_>, Vec<_>) =
+                        waiting.into_iter().partition(|frame| due(frame) <= now);
+                    waiting = later;
+                    if starting
+                        .iter()
+                        .any(|frame| !frame.slow.load(Ordering::Relaxed))
+                    {
+                        last = now;
+                    }
+                    for frame in starting {
+                        (frame.start)();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// The driver of one page's frames, at the full rate until slowed.
+    fn page(&self) -> PageFrames {
+        PageFrames {
+            pacer: self.0.clone(),
+            slow: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-/// A page's surface, its animation frames paced by the one [`FramePacer`].
-fn page_context(size: PhysicalSize<u32>) -> Result<SoftwareRenderingContext, impl std::fmt::Debug> {
-    thread_local! {
-        static PACER: Rc<FramePacer> = Rc::new(FramePacer::start(FRAME_INTERVAL));
+/// One page's animation frames, started by the thread of the [`FramePacer`].
+struct PageFrames {
+    pacer: std::sync::mpsc::Sender<PacerMessage>,
+    slow: Arc<AtomicBool>,
+}
+
+impl PageFrames {
+    fn set_slow(&self, slow: bool) {
+        if self.slow.swap(slow, Ordering::Relaxed) && !slow {
+            let _ = self.pacer.send(PacerMessage::FullRate);
+        }
     }
-    let pacer: Rc<dyn servo::RefreshDriver> = PACER.with(Rc::clone);
-    SoftwareRenderingContext::new_with_refresh_driver(size, pacer)
+}
+
+impl servo::RefreshDriver for PageFrames {
+    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
+        let frame = AskedFrame {
+            start,
+            slow: self.slow.clone(),
+            at: std::time::Instant::now(),
+        };
+        // Without the thread the frame starts at once, as unpaced as Servo's own.
+        if let Err(std::sync::mpsc::SendError(PacerMessage::Frame(frame))) =
+            self.pacer.send(PacerMessage::Frame(frame))
+        {
+            (frame.start)();
+        }
+    }
+}
+
+/// A page's surface, and its animation frames paced by the one [`FramePacer`].
+fn page_context(
+    size: PhysicalSize<u32>,
+) -> Result<(SoftwareRenderingContext, Rc<PageFrames>), impl std::fmt::Debug> {
+    thread_local! {
+        static PACER: FramePacer = FramePacer::start(FRAME_INTERVAL, SLOW_FRAME_INTERVAL);
+    }
+    let frames = Rc::new(PACER.with(FramePacer::page));
+    SoftwareRenderingContext::new_with_refresh_driver(size, frames.clone())
+        .map(|context| (context, frames))
 }
 
 #[derive(Clone)]
@@ -499,6 +618,10 @@ struct Page {
     hidden: Cell<bool>,
     /// Frames painted since the page was last shown.
     framed: ShownFrames,
+    /// Starts the page's animation frames.
+    frames: Rc<PageFrames>,
+    /// When the page last got input, of the user or of an agent.
+    input_at: Cell<Option<std::time::Instant>>,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -551,6 +674,9 @@ pub struct Engine {
     opened: Rc<RefCell<Vec<Page>>>,
     controls: Controls,
     loads: LoadHook,
+    page_loads: PageLoads,
+    /// Where Servo reports the navigations of the pages to `page_loads`.
+    load_status: Option<generic_channel::GenericSender<WebDriverLoadStatusMessage>>,
     /// Pages may show notifications (the menu's switch).
     notifications: Rc<Cell<bool>>,
     /// Set while a native text control (`<input>`/`<textarea>`) is focused; see
@@ -574,10 +700,12 @@ impl Engine {
     /// on the main thread.
     /// `profile_dir` is where Servo keeps its persistent state (cookies, HSTS,
     /// auth cache) between runs.
+    /// `page_loads` is kept up to date with every page's loads and input.
     pub fn new(
         wake: impl Fn() + Send + Sync + 'static,
         scale: f32,
         profile_dir: std::path::PathBuf,
+        page_loads: PageLoads,
     ) -> Self {
         // Servo's TLS stack needs a process-wide crypto provider; GPUI may have installed one already.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -602,10 +730,7 @@ impl Engine {
             // Web-platform features Servo ships but leaves off by default (see
             // `enable_web_features`). React/editor sites fail without them.
             .preferences(servo::Preferences {
-                // Servo keeps the last 20 documents of every tab alive for an instant
-                // "back", and as many ahead: a tab that had walked through news sites
-                // held 16GB. None is kept: going back loads the page again.
-                session_history_max_length: 0,
+                session_history_max_length: KEPT_DOCUMENTS,
                 // The breakpoint tools drive pages through Servo's debugging server.
                 // It keeps the source of every script and every console message of
                 // every page visited, for a client that may attach later: 60MB after
@@ -648,6 +773,8 @@ impl Engine {
             opened: Rc::default(),
             controls: Rc::default(),
             loads,
+            load_status: page_loads.listen(),
+            page_loads,
             notifications: Rc::default(),
             ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
@@ -700,10 +827,9 @@ impl Engine {
         size: PhysicalSize<u32>,
         session_of: Option<TabId>,
     ) -> Result<(), String> {
-        let context = Rc::new(
-            page_context(size)
-                .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
-        );
+        let (context, frames) = page_context(size)
+            .map_err(|error| format!("could not create a rendering surface: {error:?}"))?;
+        let context = Rc::new(context);
         let scripts = Rc::new(UserContentManager::new(&self.servo));
         // `window.__reverAi`: the tools call it to show what the agent does on the page.
         // Windows the page opens share this manager, so they get it too.
@@ -728,11 +854,14 @@ impl Engine {
                 opened: self.opened.clone(),
                 controls: self.controls.clone(),
                 loads: self.loads.clone(),
+                page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
+        self.page_loads.opened(webview_key(webview.id()));
+        self.watch_loads(&webview);
         self.pages.push(Page {
             id,
             webview,
@@ -740,10 +869,23 @@ impl Engine {
             scripts,
             hidden: Cell::new(false),
             framed: ShownFrames::default(),
+            frames,
+            input_at: Cell::new(None),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
         Ok(())
+    }
+
+    /// Have Servo report the page's navigations to `page_loads`.
+    fn watch_loads(&self, webview: &WebView) {
+        if let Some(sender) = &self.load_status {
+            self.servo
+                .execute_webdriver_command(WebDriverCommandMsg::AddLoadStatusSender(
+                    webview.id(),
+                    sender.clone(),
+                ));
+        }
     }
 
     /// Whether the tab is being painted ([`Engine::set_painting`]).
@@ -790,6 +932,19 @@ impl Engine {
         }
     }
 
+    /// Start the tab's animation frames only every [`SLOW_FRAME_INTERVAL`], or at the
+    /// full rate again: then the frame it waits for starts at once. A page that got
+    /// input within [`INPUT_FULL_RATE`] is not slowed yet.
+    pub fn set_slow_frames(&self, id: TabId, slow: bool) {
+        if let Some(page) = self.page(id) {
+            let used = page
+                .input_at
+                .get()
+                .is_some_and(|at| at.elapsed() < INPUT_FULL_RATE);
+            page.frames.set_slow(slow && !used);
+        }
+    }
+
     /// Give the frames the window was given of `id` back to its page: none of them is
     /// drawn any more.
     pub fn forget_shown(&self, id: TabId) {
@@ -804,6 +959,9 @@ impl Engine {
     }
 
     pub fn close(&mut self, id: TabId) {
+        if let Some(page) = self.webview_u64(id) {
+            self.page_loads.closed(page);
+        }
         self.pages.retain(|page| page.id != id);
     }
 
@@ -835,6 +993,7 @@ impl Engine {
         // A window a page opened has not been told the color scheme yet.
         for page in self.opened.borrow().iter() {
             page.webview.notify_theme_change(page_theme(self.dark));
+            self.watch_loads(&page.webview);
         }
         self.pages.append(&mut self.opened.borrow_mut());
         let mut events = std::mem::take(&mut *self.events.borrow_mut());
@@ -848,15 +1007,27 @@ impl Engine {
         if let Some(report) = self.memory.lock().ok().and_then(|mut slot| slot.take()) {
             events.push(EngineEvent::Memory(report));
         }
+        address_first(&mut events);
         events
     }
 
-    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache.
+    /// Drop what Servo keeps only to be faster: the in-memory HTTP cache and the
+    /// documents kept for going back.
     // shortcut: WebRender's own memory pressure call (a servo-paint patch) freed
     // nothing measurable on Wikipedia tabs, so it is not made; try it again for
     // image-heavy pages.
     pub fn release_caches(&self) {
         self.servo.network_manager().clear_cache();
+        self.drop_kept_documents();
+    }
+
+    /// Close the documents every tab keeps for going back; going back then loads the page
+    /// again. Costs nothing when none is kept.
+    pub fn drop_kept_documents(&self) {
+        for page in &self.pages {
+            // No step at all: our servo-constellation patch closes them for it.
+            page.webview.go_back(0);
+        }
     }
 
     /// Ask Servo what each page holds; the answer comes as [`EngineEvent::Memory`].
@@ -1028,6 +1199,8 @@ impl Engine {
         self.servo
             .site_data_manager()
             .set_cookie_for_url(url, cookie, None);
+        // A kept page was made for the session of before.
+        self.drop_kept_documents();
     }
 
     /// Clear the localStorage and sessionStorage of the origin of `url` and of no
@@ -1050,6 +1223,8 @@ impl Engine {
             .site_data_manager()
             .clear_storage_for_origin(url, which)
             .ok_or("the storage of this origin could not be cleared")?;
+        // A kept page still shows what it had read.
+        self.drop_kept_documents();
         Ok((
             held.contains(servo::StorageType::Local),
             held.contains(servo::StorageType::Session),
@@ -1078,6 +1253,8 @@ impl Engine {
     fn apply_user_agent(&self, user_agent: &str) {
         self.servo
             .set_preference("user_agent", PrefValue::Str(user_agent.to_owned()));
+        // A kept page was made for the other identity.
+        self.drop_kept_documents();
     }
 
     /// The port of Servo's debugging server and the token that admits a client;
@@ -1137,6 +1314,7 @@ impl Engine {
 
     pub fn reload(&self, id: TabId) {
         if let Some(page) = self.page(id) {
+            self.page_loads.reloads(webview_key(page.webview.id()));
             page.webview.reload();
         }
     }
@@ -1309,6 +1487,8 @@ impl Engine {
         let script_id = self.next_script.to_string();
         self.next_script += 1;
         self.init_scripts.push((script_id.clone(), id, script));
+        // A kept page was made without the script.
+        self.drop_kept_documents();
         Some(script_id)
     }
 
@@ -1325,12 +1505,31 @@ impl Engine {
         if let Some(page) = self.page(tab) {
             page.scripts.remove_script(script);
         }
+        self.drop_kept_documents();
         true
     }
 
     pub fn input(&self, id: TabId, event: InputEvent) {
         if let Some(page) = self.page(id) {
+            page.input_at.set(Some(std::time::Instant::now()));
+            page.frames.set_slow(false);
             page.webview.notify_input_event(event);
+        }
+    }
+
+    /// [`Engine::input`] for a tool, which reads in `page_loads` when the page is done
+    /// with the events.
+    pub fn tool_input(&self, id: TabId, events: Vec<InputEvent>) {
+        if let Some(page) = self.page(id) {
+            let sent = events
+                .into_iter()
+                .map(|event| {
+                    let press = matches!(&event, InputEvent::MouseButton(button)
+                        if button.action == servo::MouseButtonAction::Down);
+                    (page.webview.notify_input_event(event), press)
+                })
+                .collect();
+            self.page_loads.input(webview_key(page.webview.id()), sent);
         }
     }
 }
@@ -1339,6 +1538,12 @@ impl Engine {
 const ZOOM_STEPS: [f32; 15] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
+
+/// Titles and icons last. On the way back to a kept page its address and its title come
+/// at once and over two channels, and the app files a title under the address it knows.
+fn address_first(events: &mut [EngineEvent]) {
+    events.sort_by_key(|event| matches!(event, EngineEvent::Title(..) | EngineEvent::Favicon(..)));
+}
 
 /// Servo hands the icon in one of several layouts; the tab strip wants RGBA.
 fn page_theme(dark: bool) -> Theme {
@@ -1389,6 +1594,33 @@ mod tests {
     }
 
     #[test]
+    fn an_address_comes_before_the_title_and_icon_of_its_page() {
+        let tab = TabId(1);
+        let mut events = vec![
+            EngineEvent::Title(tab, "first".to_owned()),
+            EngineEvent::Opened {
+                id: tab,
+                opener: TabId(0),
+            },
+            EngineEvent::Favicon(tab, RgbaImage::new(1, 1)),
+            EngineEvent::Url(tab, "https://a.test/".to_owned()),
+            EngineEvent::Title(tab, "second".to_owned()),
+        ];
+        address_first(&mut events);
+        let order: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                EngineEvent::Title(_, title) => title.as_str(),
+                EngineEvent::Opened { .. } => "opened",
+                EngineEvent::Favicon(..) => "icon",
+                EngineEvent::Url(..) => "address",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, ["opened", "address", "first", "icon", "second"]);
+    }
+
+    #[test]
     fn a_page_shown_again_is_hit_testable_after_two_frames_or_the_wait() {
         let frames = ShownFrames::default();
         assert!(!frames.ready());
@@ -1407,35 +1639,73 @@ mod tests {
         assert!(frames.ready());
     }
 
+    /// Ask for a frame of the page; the channel hears when it starts.
+    fn ask_frame(page: &PageFrames) -> std::sync::mpsc::Receiver<std::time::Instant> {
+        use servo::RefreshDriver;
+        let (sender, started) = std::sync::mpsc::channel();
+        page.observe_next_frame(Box::new(move || {
+            let _ = sender.send(std::time::Instant::now());
+        }));
+        started
+    }
+
+    const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
     #[test]
     fn frame_pacer_starts_frames_an_interval_apart_and_each_one_asked() {
-        use servo::RefreshDriver;
         let interval = std::time::Duration::from_millis(40);
-        let pacer = FramePacer::start(interval);
-        let (sender, started) = std::sync::mpsc::channel();
-        for frame in 0..3 {
+        let pacer = FramePacer::start(interval, interval * 100);
+        let pages = [pacer.page(), pacer.page()];
+        let mut last: Option<std::time::Instant> = None;
+        for _ in 0..4 {
             // Two pages ask for every frame: both start with it.
-            for page in 0..2 {
-                let sender = sender.clone();
-                pacer.observe_next_frame(Box::new(move || {
-                    let _ = sender.send((frame, page, std::time::Instant::now()));
-                }));
+            let [first, second] = pages
+                .each_ref()
+                .map(ask_frame)
+                .map(|started| started.recv_timeout(FRAME_WAIT).expect("a frame"));
+            // Asked again at once, the next frame still waits out the interval.
+            if let Some(last) = last {
+                assert!(first.duration_since(last) >= interval / 2);
             }
-            let wait = std::time::Duration::from_secs(5);
-            let first = started.recv_timeout(wait).expect("a frame");
-            let second = started.recv_timeout(wait).expect("the other page");
-            assert_eq!((first.0, second.0), (frame, frame));
+            last = Some(second);
         }
-        // Asked again at once, the next frame still waits out the interval.
+    }
+
+    #[test]
+    fn a_slowed_page_waits_longer_and_holds_no_other_page_back() {
+        let interval = std::time::Duration::from_millis(10);
+        let slow_interval = std::time::Duration::from_millis(400);
+        let pacer = FramePacer::start(interval, slow_interval);
+        let (slowed, full) = (pacer.page(), pacer.page());
+        slowed.set_slow(true);
         let asked = std::time::Instant::now();
-        let sender = sender.clone();
-        pacer.observe_next_frame(Box::new(move || {
-            let _ = sender.send((3, 0, std::time::Instant::now()));
-        }));
-        let (_, _, at) = started
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("a frame");
-        assert!(at.duration_since(asked) >= interval / 2);
+        let slow_frame = ask_frame(&slowed);
+        let mut frames = 0;
+        let at = loop {
+            ask_frame(&full).recv_timeout(FRAME_WAIT).expect("a frame");
+            frames += 1;
+            if let Ok(at) = slow_frame.try_recv() {
+                break at;
+            }
+        };
+        assert!(at.duration_since(asked) >= slow_interval);
+        assert!(frames > 1, "the other page got no frame meanwhile");
+    }
+
+    #[test]
+    fn a_page_back_at_the_full_rate_gets_its_waiting_frame_at_once() {
+        let slow_interval = std::time::Duration::from_secs(60);
+        let pacer = FramePacer::start(std::time::Duration::from_millis(10), slow_interval);
+        let page = pacer.page();
+        page.set_slow(true);
+        let started = ask_frame(&page);
+        assert!(
+            started
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        page.set_slow(false);
+        started.recv_timeout(FRAME_WAIT).expect("the waiting frame");
     }
 
     /// Pages as the app runs them, but without a window: Servo is pumped and every
@@ -1465,7 +1735,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rever-engine-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self {
-                engine: Engine::new(|| {}, 1.0, dir.join("profile")),
+                engine: Engine::new(|| {}, 1.0, dir.join("profile"), PageLoads::default()),
                 tab: TabId(0),
                 shown: None,
                 cursor_events: 0,
@@ -1519,7 +1789,10 @@ mod tests {
         {
             let (commands, mut queue) = futures::channel::mpsc::unbounded();
             let (wake, _wakes) = futures::channel::mpsc::unbounded();
-            let work = work(Arc::new(crate::bridge::AppBrowser::new(commands, wake)));
+            let loads = self.engine.page_loads.clone();
+            let work = work(Arc::new(crate::bridge::AppBrowser::new(
+                commands, wake, loads,
+            )));
             let worker = std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1553,9 +1826,16 @@ mod tests {
                         })
                 }
                 Command::Input(_, input, answer) => {
-                    for event in crate::bridge::input_events(&input, 1.0) {
-                        self.engine.input(self.tab, event);
-                    }
+                    let events = crate::bridge::input_events(&input, 1.0);
+                    self.engine.tool_input(self.tab, events);
+                    let _ = answer.send(Ok(()));
+                }
+                Command::Navigate(_, url, answer) => {
+                    self.engine.load(self.tab, Url::parse(&url).unwrap());
+                    let _ = answer.send(Ok(()));
+                }
+                Command::Back(_, answer) => {
+                    self.engine.back(self.tab);
                     let _ = answer.send(Ok(()));
                 }
                 Command::Viewport(answer) => {
@@ -1565,7 +1845,7 @@ mod tests {
                 Command::Tabs(answer) => {
                     let tab = rever_tools_api::tool::TabInfo {
                         active: true,
-                        id: 1,
+                        id: self.engine.webview_u64(self.tab).unwrap_or(0),
                         number: 1,
                         ..Default::default()
                     };
@@ -1926,6 +2206,215 @@ mod tests {
         );
     }
 
+    /// A site with a first page, and a second one its server takes 600 ms to answer.
+    /// `/empty` answers without a page and `/moved` leads to the second page.
+    fn slow_site() -> String {
+        use std::io::{Read, Write};
+        const FIRST: &str = "<!doctype html><title>first</title>\
+            <a href=/second>Second</a><button id=b>Act</button>\
+            <script>window.log = []; window.entered = 0;\
+            document.getElementById('b').onmouseenter = () => entered++;\
+            for (const type of ['mouseover', 'mousedown', 'mouseup', 'click'])\
+            document.getElementById('b').addEventListener(type, (e) => log.push(type + e.isTrusted));\
+            </script>";
+        const SECOND: &str = "<!doctype html><title>second</title><button>There</button>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    if path == "/second" {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                    }
+                    let (status, header, body) = match path {
+                        "/" => ("200 OK", "", FIRST),
+                        "/second" => ("200 OK", "", SECOND),
+                        "/moved" => ("302 Found", "Location: /second\r\n", ""),
+                        _ => ("204 No Content", "", ""),
+                    };
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{header}\
+                            Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    /// The pointer comes from outside: the first gesture in a document enters the element
+    /// under it and what is around that, whatever the gesture is. It opens no menu on its
+    /// way there.
+    fn the_first_gesture_in_a_page_enters_its_target_and_nothing_else(page: &mut Headless) {
+        use serde_json::{Value, json};
+        type Args = fn(&str, &str) -> Value;
+        let gestures: [(&str, Args); 5] = [
+            ("browser_hover", |one, _| json!({ "ref": one })),
+            ("browser_click", |one, _| json!({ "ref": one })),
+            (
+                "browser_click_modified",
+                |one, _| json!({ "ref": one, "clickCount": 2 }),
+            ),
+            ("browser_draw", |one, _| {
+                let (from, to) = (json!({ "x": 0.2, "y": 0.5 }), json!({ "x": 0.8, "y": 0.5 }));
+                json!({ "ref": one, "from": from, "to": to })
+            }),
+            ("browser_drag", |one, two| json!({ "from": one, "to": two })),
+        ];
+        for (tool, args) in gestures {
+            page.open(
+                "<!doctype html><style>nav { position: fixed; left: 0; top: 0; width: 40px;\
+                height: 40px; } div { position: absolute; left: 100px; top: 100px; }\
+                button { width: 90px; height: 100px; }</style><nav>Menu</nav>\
+                <div><button>One</button><button>Two</button></div><script>window.log = [];\
+                for (const node of document.querySelectorAll('nav, div, button'))\
+                for (const type of ['pointerenter', 'mouseenter'])\
+                node.addEventListener(type, (e) => log.push(\
+                `${node.localName} ${type} ${e.isTrusted}`));</script>",
+            );
+            assert!(page.spin(|page| page.shown.is_some()), "never painted");
+            let (said, log) = page.through_bridge(move |browser| async move {
+                let mut registry = rever_tools_api::tool::ToolRegistry::default();
+                rever_tools_browser::register(&mut registry);
+                let ctx = rever_tools_api::tool::ToolContext::new(
+                    Arc::default(),
+                    browser.clone(),
+                    std::env::temp_dir(),
+                );
+                let call = async |name: &str, args: Value| {
+                    let result = registry.find(name).unwrap().call(&ctx, args).await;
+                    let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                    text.clone()
+                };
+                let snapshot = call("browser_snapshot", json!({})).await;
+                let args = args(&ref_of(&snapshot, "\"One\""), &ref_of(&snapshot, "\"Two\""));
+                let said = call(tool, args).await;
+                (said, browser.evaluate("log.join()").await)
+            });
+            let mut wanted = "div pointerenter true,div mouseenter true,\
+                button pointerenter true,button mouseenter true"
+                .to_owned();
+            if tool == "browser_drag" {
+                wanted += ",button pointerenter true,button mouseenter true";
+            }
+            assert_eq!(log, Ok(wanted.into()), "{tool}: {said}");
+            page.engine.close(page.tab);
+        }
+    }
+
+    /// Every action answers with the page it led to, never with the one it left, and an
+    /// action that leads nowhere does not wait for a page.
+    fn actions_answer_with_the_page_they_led_to(page: &mut Headless) {
+        let site = slow_site();
+        page.tab = page
+            .engine
+            .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        page.shown = None;
+        assert!(page.spin(|page| page.shown.is_some()), "never painted");
+        let steps = page.through_bridge(|browser| async move {
+            use serde_json::json;
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser.clone(),
+                std::env::temp_dir(),
+            );
+            let mut steps: Vec<(&str, String, u128)> = Vec::new();
+            let mut call = async |step: &'static str, name: &str, args: serde_json::Value| {
+                let start = std::time::Instant::now();
+                let result = registry.find(name).unwrap().call(&ctx, args).await;
+                let took = start.elapsed().as_millis();
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                steps.push((step, text.clone(), took));
+                text.clone()
+            };
+            let first = call("look", "browser_snapshot", json!({})).await;
+            let button = ref_of(&first, "button");
+            let first = call("hover", "browser_hover", json!({ "ref": button })).await;
+            let button = ref_of(&first, "button");
+            call("act", "browser_click", json!({ "ref": button })).await;
+            let log = browser.evaluate("entered + log.join()").await;
+            // The cursor a click shows hides after 1.5 s and fades out: the page rests then.
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            let id = browser.tabs().await.unwrap()[0].id;
+            let frames = || browser.load_state(id).map(|state| state.frames);
+            let before = frames();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let rested = (before, frames());
+            let first = call("look", "browser_snapshot", json!({})).await;
+            let link = ref_of(&first, "link");
+            call("click", "browser_click", json!({ "ref": link })).await;
+            let first = call("back", "browser_history", json!({ "direction": "back" })).await;
+            let kept = browser.evaluate("log.length").await;
+            let link = ref_of(&first, "link");
+            let enter = json!({ "key": "Enter", "ref": link });
+            call("key", "browser_press_key", enter).await;
+            let first = call("back", "browser_history", json!({ "direction": "back" })).await;
+            assert!(first.contains("title: first"), "{first}");
+            for (step, path) in [("empty", "empty"), ("same", ""), ("moved", "moved")] {
+                let url = format!("{site}{path}");
+                call(step, "browser_navigate", json!({ "url": url })).await;
+            }
+            browser
+                .evaluate("history.pushState(1, '', '#here')")
+                .await
+                .unwrap();
+            call("inside", "browser_history", json!({ "direction": "back" })).await;
+            browser.evaluate("history.pushState(1, '')").await.unwrap();
+            call("step", "browser_history", json!({ "direction": "back" })).await;
+            (steps, log, rested, kept)
+        });
+        page.engine.close(page.tab);
+        let (steps, log, rested, kept) = steps;
+        for (step, text, took) in &steps {
+            eprintln!(
+                "{step}: {took} ms, {}",
+                text.lines().next().unwrap_or_default()
+            );
+        }
+        let of = |name: &str| {
+            let (_, text, took) = steps.iter().find(|(step, ..)| *step == name).unwrap();
+            (text.as_str(), *took)
+        };
+        assert_eq!(
+            log,
+            Ok("1mouseovertrue,mousedowntrue,mouseuptrue,clicktrue".into())
+        );
+        assert!(rested.0.is_some_and(|frames| frames > 0), "{rested:?}");
+        assert_eq!(rested.0, rested.1, "the hidden cursor still animates");
+        for step in ["click", "key", "moved"] {
+            let (text, took) = of(step);
+            assert!(text.contains("title: second"), "{step}: {text}");
+            assert!((600..10_000).contains(&took), "{step}: {took}");
+        }
+        assert!(of("back").0.contains("title: first"), "{}", of("back").0);
+        // The page that was left comes back without a load to wait for: sooner than the
+        // click led to a page its server holds back, and that wait has a limit of 1 s.
+        assert_eq!(kept, Ok(4.into()), "loaded again");
+        assert!(of("back").1 < of("click").1, "back: {}", of("back").1);
+        for (step, title) in [
+            ("empty", "first"),
+            ("same", "first"),
+            ("inside", "second"),
+            ("step", "second"),
+        ] {
+            let (text, _) = of(step);
+            assert!(text.contains(&format!("title: {title}")), "{step}: {text}");
+            let nowhere = text.contains("[the address opened no page");
+            assert_eq!(nowhere, step == "empty", "{step}: {text}");
+        }
+    }
+
     /// One test for every check that needs a running Servo: it starts once in a process.
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
@@ -1934,11 +2423,26 @@ mod tests {
         a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
+        a_slowed_page_ticks_less_until_input(&mut page);
+        an_animation_shorter_than_a_frame_keeps_moving(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
+        going_back_shows_the_page_that_was_left(&mut page);
+        going_back_ends_the_load_under_way(&mut page);
+        an_address_replaces_the_load_under_way(&mut page);
+        an_address_replaces_a_step_that_hangs(&mut page);
+        a_script_that_never_ends_holds_only_one_address(&mut page);
+        a_timer_that_is_due_while_its_page_unloads_ends_quietly(&mut page);
+        a_body_that_was_cut_answers_no_other_request(&mut page);
+        the_page_that_came_back_keeps_its_title(&mut page);
+        a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(&mut page);
+        a_page_that_cannot_wait_is_loaded_again_on_the_way_back(&mut page);
+        a_page_left_for_good_is_closed(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
+        the_first_gesture_in_a_page_enters_its_target_and_nothing_else(&mut page);
+        actions_answer_with_the_page_they_led_to(&mut page);
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         a_script_before_the_first_document_is_tried_again(&mut page);
         tokio::runtime::Builder::new_current_thread()
@@ -1988,25 +2492,28 @@ mod tests {
     /// Windows Servo still holds for pages that were left: its memory report names
     /// each `url(…)-zombie-N`.
     fn zombie_windows(page: &mut Headless) -> usize {
+        windows(page, |name| name.contains("-zombie-"))
+    }
+
+    /// Windows in Servo's memory report whose name there is `wanted`.
+    fn windows(page: &mut Headless, wanted: fn(&str) -> bool) -> usize {
         use servo::profile_traits::mem::MemoryReportResult;
         let answer = Arc::new(Mutex::new(None));
         let slot = answer.clone();
         let answered = servo_base::generic_channel::GenericCallback::new(
             move |result: Result<MemoryReportResult, _>| {
                 let Ok(result) = result else { return };
-                let zombies = result
+                let found = result
                     .results
                     .into_iter()
                     .flat_map(|process| process.reports)
                     .filter(|report| {
-                        report.path.iter().any(|part| part.contains("-zombie-"))
-                            && report
-                                .path
-                                .last()
-                                .is_some_and(|part| part.starts_with("Window "))
+                        // `.., url(<address>)-<n>, Window [<count>]`
+                        matches!(report.path.as_slice(), [.., name, kind]
+                            if wanted(name) && kind.starts_with("Window "))
                     })
                     .count();
-                *slot.lock().unwrap() = Some(zombies);
+                *slot.lock().unwrap() = Some(found);
             },
         )
         .unwrap();
@@ -2066,6 +2573,624 @@ mod tests {
             zombies <= 2,
             "{zombies} of {DATABASE_ROUNDS} pages that opened a database are still held"
         );
+        page.engine.close(page.tab);
+    }
+
+    /// A site whose pages say `loaded` in `window.first` and keep the longest time their
+    /// timer stood still in `window.gap`. The path names what else a page has.
+    fn history_site() -> Url {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            let mut asked = false;
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+                match path {
+                    "/once" if !asked => asked = true,
+                    "/never" | "/once" => {
+                        unanswered.push(stream);
+                        continue;
+                    }
+                    "/events" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                        );
+                        unanswered.push(stream);
+                        continue;
+                    }
+                    "/worker.js" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\
+                            Content-Length: 1\r\nConnection: close\r\n\r\n0",
+                        );
+                        continue;
+                    }
+                    "/late" | "/late-once" => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    _ => {}
+                }
+                let (header, more) = match path {
+                    "/no-store" | "/once" | "/late-once" => ("Cache-Control: no-store\r\n", ""),
+                    "/frame" => ("", "<iframe srcdoc=inner></iframe>"),
+                    "/worker" => ("", "<script>new Worker('/worker.js')</script>"),
+                    "/loading" => ("", "<img src=/never>"),
+                    "/loading-frame" => ("", "<iframe src=/never></iframe>"),
+                    // Without the timer below: a page that animates is ticked at up to
+                    // 33 FPS by any message to its script thread, whatever its frames do.
+                    "/moving" => (
+                        "",
+                        "<style>@keyframes turn { to { transform: rotate(360deg); } }\
+                        #box { width: 80px; height: 80px; background: #1f6f3a;\
+                        animation: turn 3s linear infinite; }</style><div id=box></div>\
+                        <script>window.setInterval = () => 0; window.ticks = 0;\
+                        (function tick() { window.ticks++; requestAnimationFrame(tick); })();\
+                        </script>",
+                    ),
+                    "/stream" => ("", "<script>new EventSource('/events')</script>"),
+                    "/database" => ("", "<script>indexedDB.open('waits', 1)</script>"),
+                    "/request" => ("", "<script>onload = () => fetch('/never')</script>"),
+                    "/blob" => ("", "<script>window.blob = new Blob(['text'])</script>"),
+                    "/renames" => (
+                        "",
+                        "<script>addEventListener('pagehide', () => {\
+                        const end = Date.now() + 100; while (Date.now() < end);\
+                        document.title = 'left'; })</script>",
+                    ),
+                    // Cannot be kept, and has a timer that is due at any moment.
+                    "/due" => (
+                        "Cache-Control: no-store\r\n",
+                        "<script>const loop = new MessageChannel();\
+                        loop.port1.onmessage = () => { setTimeout(() => 0);\
+                        loop.port2.postMessage(0); }; loop.port2.postMessage(0);</script>",
+                    ),
+                    // Still unloading when the user is back.
+                    "/slow-to-leave" => (
+                        "",
+                        "<script>addEventListener('unload', () => {\
+                        const end = Date.now() + 500; while (Date.now() < end); })</script>",
+                    ),
+                    _ => ("", ""),
+                };
+                let body = format!(
+                    "<!doctype html><title>{path}</title><button>go</button>{more}<script>\
+                    let last = Date.now(); window.gap = 0;\
+                    setInterval(() => {{ const now = Date.now();\
+                    gap = Math.max(gap, now - last); last = now; }}, 10);\
+                    onresize = () => {{ window.resized = true }};\
+                    window.first = 'loaded';</script>"
+                );
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{header}Content-Length: {}\r\n\
+                        Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Url::parse(&format!("http://{address}/")).unwrap()
+    }
+
+    /// Wait until the page answers `wanted` to `script`; says what it answered last.
+    fn answers(page: &mut Headless, script: &str, wanted: &str) -> Result<(), String> {
+        let wanted = format!("Ok(String({wanted:?}))");
+        let mut seen = String::new();
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(10) {
+            seen = page.evaluate(script);
+            if seen == wanted {
+                return Ok(());
+            }
+        }
+        Err(format!("{script}: {seen} and not {wanted}"))
+    }
+
+    /// The path of the page shown once it has loaded, and what [`visit`] left there.
+    const WHERE: &str = "document.readyState === 'complete' && window.first === 'loaded' \
+        ? location.pathname + ' ' + window.mark : 'loading'";
+
+    /// Load `path` in the open tab and leave a mark, which a page loaded again has not.
+    fn visit(page: &mut Headless, site: &Url, path: &str) {
+        page.engine.load(page.tab, site.join(path).unwrap());
+        answers(page, WHERE, &format!("{path} undefined")).unwrap();
+        page.evaluate("window.mark = 'kept'");
+    }
+
+    fn wait(page: &mut Headless, millis: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        page.spin(|_| std::time::Instant::now() >= until);
+    }
+
+    fn open_site(page: &mut Headless) -> Url {
+        let site = history_site();
+        page.tab = page
+            .engine
+            .open(site.join("/start").unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        answers(page, WHERE, "/start undefined").unwrap();
+        site
+    }
+
+    /// A tab keeps the document it left, with its state and without running it, and as
+    /// many as [`KEPT_DOCUMENTS`]. The app can drop them.
+    fn going_back_shows_the_page_that_was_left(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        // Whatever the snapshot put into the page is of the time before.
+        page.through_bridge(|browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser,
+                std::env::temp_dir(),
+            );
+            let snapshot = registry.find("browser_snapshot").unwrap();
+            let _ = snapshot.call(&ctx, serde_json::json!({})).await;
+        });
+        let refs = "String(window.__reverSnapshot.refs.size)";
+        answers(page, refs, "1").unwrap();
+        visit(page, &site, "/b");
+        page.engine.resize(page.tab, PhysicalSize::new(500, 300));
+        wait(page, 600);
+
+        page.shown = None;
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        answers(page, refs, "0").unwrap();
+        answers(page, "String(window.gap >= 500)", "true").unwrap();
+        answers(page, "String(window.resized)", "true").unwrap();
+        assert!(
+            page.spin(|page| page.shown.is_some()),
+            "the page that came back was not painted"
+        );
+
+        page.engine.forward(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+
+        // One document is kept: the page before it loads again.
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a undefined").unwrap();
+
+        visit(page, &site, "/d");
+        page.evaluate("window.mark = 'kept'");
+        visit(page, &site, "/e");
+        page.engine.drop_kept_documents();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/d undefined").unwrap();
+        // The cap holds again after that.
+        visit(page, &site, "/f");
+        visit(page, &site, "/g");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/f kept").unwrap();
+
+        // Steps inside a page and in its frame are no pages: the one behind it stays.
+        visit(page, &site, "/h");
+        visit(page, &site, "/i");
+        page.evaluate("history.pushState(1, '', '#one')");
+        page.evaluate("history.pushState(2, '', '#two')");
+        for step in ["/i#one", "/i"] {
+            page.engine.back(page.tab);
+            answers(page, "location.pathname + location.hash", step).unwrap();
+        }
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/h kept").unwrap();
+        visit(page, &site, "/frame");
+        page.evaluate("frames[0].location.href = '/j'");
+        let framed = "frames[0].document.readyState + frames[0].location.pathname";
+        answers(page, framed, "complete/j").unwrap();
+        page.engine.back(page.tab);
+        answers(page, framed, "completesrcdoc").unwrap();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/h kept").unwrap();
+        page.engine.close(page.tab);
+    }
+
+    /// Going back ends the load under way: the page that came back stays and counts as
+    /// loaded, and the tab still loads.
+    fn going_back_ends_the_load_under_way(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        page.engine.load(page.tab, site.join("/loading").unwrap());
+        answers(page, "location.pathname", "/loading").unwrap();
+        assert!(!page.engine.loaded(page.tab));
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        assert!(
+            page.spin(|page| page.engine.loaded(page.tab)),
+            "the page that came back was not reported as loaded"
+        );
+
+        visit(page, &site, "/b");
+        page.evaluate("location.replace('/late')");
+        wait(page, 100);
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        wait(page, 900);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.evaluate("history.pushState(0, '', '#state')");
+        answers(page, WHERE, "/a kept").unwrap();
+        visit(page, &site, "/c");
+
+        // Closing the kept pages is no navigation, which a tool would wait for.
+        page.engine.load(page.tab, site.join("/loading").unwrap());
+        answers(page, "location.pathname", "/loading").unwrap();
+        let state = |page: &Headless| {
+            let key = page.engine.webview_u64(page.tab)?;
+            let state = page.engine.page_loads.get(key)?;
+            Some((state.navigations, state.pending))
+        };
+        // The page may answer a script before the engine hears that it is there.
+        let there = |page: &Headless| state(page).is_some_and(|(_, pending)| !pending);
+        assert!(page.spin(there), "{:?}", state(page));
+        let before = state(page);
+        page.engine.drop_kept_documents();
+        wait(page, 200);
+        assert_eq!(state(page), before);
+        page.engine.close(page.tab);
+    }
+
+    /// A server that never answers holds the tab only until the next address: whoever
+    /// asked for the page that does not come, and also when it is a page to go back to.
+    fn an_address_replaces_the_load_under_way(page: &mut Headless) {
+        let site = open_site(page);
+        let never = site.join("/never").unwrap();
+        page.engine.load(page.tab, never.clone());
+        wait(page, 200);
+        page.engine.load(page.tab, never);
+        wait(page, 200);
+        visit(page, &site, "/a");
+        page.evaluate("location.href = '/never'");
+        wait(page, 200);
+        visit(page, &site, "/once");
+        visit(page, &site, "/b");
+        page.engine.back(page.tab);
+        wait(page, 200);
+        answers(page, WHERE, "/b kept").unwrap();
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine
+            .load(page.tab, site.join("/loading-frame").unwrap());
+        answers(page, "location.pathname", "/loading-frame").unwrap();
+        visit(page, &site, "/d");
+        page.engine.close(page.tab);
+
+        // The first page of a tab may hang too.
+        page.tab = page
+            .engine
+            .open(site.join("/never").unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        wait(page, 200);
+        visit(page, &site, "/a");
+        page.engine.close(page.tab);
+    }
+
+    /// An address given while a step in the history hangs ends that step and the ones
+    /// behind it. The history goes on from the page that was shown.
+    fn an_address_replaces_a_step_that_hangs(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        visit(page, &site, "/once");
+        visit(page, &site, "/b");
+        // Two steps back, the second one waits for the first.
+        page.engine.back(page.tab);
+        wait(page, 200);
+        page.engine.back(page.tab);
+        wait(page, 200);
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/b kept").unwrap();
+        page.engine.close(page.tab);
+
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        visit(page, &site, "/once");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.engine.forward(page.tab);
+        wait(page, 200);
+        visit(page, &site, "/c");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/start undefined").unwrap();
+        page.engine.close(page.tab);
+    }
+
+    /// A script that never ends holds every page of its site. The second address after it
+    /// gets a new thread, whether its page is shown or behind the page of another site. A
+    /// step in the history that ends the load of that address leaves a tab that still loads.
+    fn a_script_that_never_ends_holds_only_one_address(page: &mut Headless) {
+        for behind in [false, true] {
+            let site = open_site(page);
+            visit(page, &site, "/late-once");
+            visit(page, &site, "/a");
+            page.evaluate("setTimeout(() => { while (true); }, 0)");
+            wait(page, 200);
+            if behind {
+                let mut other = site.clone();
+                other.set_host(Some("localhost")).unwrap();
+                // The page that hangs would not say that it is still there.
+                page.engine.load(page.tab, other.join("/b").unwrap());
+                wait(page, 500);
+                visit(page, &other, "/b");
+            }
+            page.engine.load(page.tab, site.join("/c").unwrap());
+            wait(page, 9000);
+            if !behind {
+                page.engine.load(page.tab, site.join("/never").unwrap());
+                wait(page, 200);
+                page.engine.back(page.tab);
+                wait(page, 200);
+            }
+            page.engine.load(page.tab, site.join("/d").unwrap());
+            wait(page, 1000);
+            answers(page, WHERE, "/d undefined").unwrap();
+            page.evaluate("window.mark = 'kept'");
+            page.engine.back(page.tab);
+            let left = if behind {
+                "/b kept"
+            } else {
+                "/late-once undefined"
+            };
+            answers(page, WHERE, left).unwrap();
+            page.engine.forward(page.tab);
+            answers(page, WHERE, "/d kept").unwrap();
+            page.engine.close(page.tab);
+        }
+    }
+
+    /// A page that unloads clears its timers. One that is due then must find nothing to
+    /// do, and not end the script thread with every page in it.
+    fn a_timer_that_is_due_while_its_page_unloads_ends_quietly(page: &mut Headless) {
+        let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = std::panic::take_hook();
+        let count = panics.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("Script"))
+            {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            hook(info);
+        }));
+        let panics = || panics.load(std::sync::atomic::Ordering::Relaxed);
+        let site = open_site(page);
+        let mut other = site.clone();
+        other.set_host(Some("localhost")).unwrap();
+        // The timer has to come between two messages of the browser, so not every page left
+        // meets it. Each address is of another site: the thread of the page that is left
+        // must not be busy with the new one.
+        for turn in 0..40 {
+            let next = if turn % 2 == 0 { &other } else { &site };
+            page.engine.load(page.tab, next.join("/due").unwrap());
+            let loaded = answers(page, WHERE, "/due undefined");
+            assert_eq!(panics(), 0);
+            loaded.unwrap();
+            page.evaluate("window.mark = 'kept'");
+        }
+        page.engine.close(page.tab);
+        drop(std::panic::take_hook());
+    }
+
+    /// A site whose `/slow` holds the second half of an answer back while the flag is set,
+    /// and whose `/broken` ends after the first half the first time. Both may be stored,
+    /// and the server says each time that they did not change.
+    fn halves_site() -> (Url, Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = hold.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (broken, held) = (broken.clone(), held.clone());
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                    let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+                    let head = "Content-Type: text/html\r\nETag: \"1\"\r\n\
+                        Cache-Control: max-age=0, must-revalidate\r\nConnection: close\r\n";
+                    if request.contains("if-none-match") {
+                        let _ = stream.write_all(
+                            format!("HTTP/1.1 304 Not Modified\r\n{head}\r\n").as_bytes(),
+                        );
+                        return;
+                    }
+                    // The parser holds the first 1,024 bytes back to look for an encoding.
+                    let first = format!("<!doctype html><!--{:2000}--><p>START</p>", "");
+                    let length = first.len() + "<p>END".len();
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\n{head}Content-Length: {length}\r\n\r\n{first}")
+                            .as_bytes(),
+                    );
+                    while path == "/slow" && held.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    let breaks = path == "/broken"
+                        && broken.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if !breaks {
+                        let _ = stream.write_all(b"<p>END");
+                    }
+                });
+            }
+        });
+        (Url::parse(&format!("http://{address}/")).unwrap(), hold)
+    }
+
+    /// A page that was left while it came in, or that broke off, is whole when it is asked
+    /// for again, and so is a body that two requests want at the same time.
+    fn a_body_that_was_cut_answers_no_other_request(page: &mut Headless) {
+        const TEXT: &str = "document.body ? document.body.textContent : ''";
+        let (site, hold) = halves_site();
+        let hold = |held| hold.store(held, std::sync::atomic::Ordering::Relaxed);
+        let start = site.join("/start").unwrap();
+        page.tab = page
+            .engine
+            .open(start.clone(), PhysicalSize::new(400, 300))
+            .unwrap();
+        answers(page, TEXT, "STARTEND").unwrap();
+        for path in ["/slow", "/broken"] {
+            let url = site.join(path).unwrap();
+            hold(true);
+            page.engine.load(page.tab, url.clone());
+            answers(page, TEXT, "START").unwrap_or_else(|seen| panic!("{path}: {seen}"));
+            page.engine.load(page.tab, start.clone());
+            answers(page, "location.pathname", "/start").unwrap();
+            hold(false);
+            page.engine.load(page.tab, url);
+            answers(page, TEXT, "STARTEND").unwrap_or_else(|seen| panic!("{path}: {seen}"));
+        }
+        // The second request finds the first one still coming in. That one then ends, is
+        // cancelled, or leaves the cache.
+        for case in ["ends", "stops", "cleared"] {
+            hold(true);
+            page.evaluate(&format!(
+                "window.got = ''; window.stop = new AbortController();\
+                window.text = async (signal) => (await fetch('/slow?{case}', {{ signal }})).text();\
+                text(stop.signal).catch(() => 0);\
+                setTimeout(() => text().then((all) => {{ got = all.slice(-3); }}), 100); 0"
+            ));
+            wait(page, 300);
+            match case {
+                "stops" => drop(page.evaluate("stop.abort()")),
+                "cleared" => page.engine.release_caches(),
+                _ => {}
+            }
+            wait(page, 100);
+            hold(false);
+            answers(page, "got", "END").unwrap_or_else(|seen| panic!("{case}: {seen}"));
+        }
+        page.engine.close(page.tab);
+    }
+
+    /// A page that changes its title while it is left does not rename the one that came
+    /// back. They are of two sites, so nothing orders the two titles.
+    fn the_page_that_came_back_keeps_its_title(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/a");
+        let mut other = site.clone();
+        other.set_host(Some("localhost")).unwrap();
+        visit(page, &other, "/renames");
+        page.engine.back(page.tab);
+        answers(page, WHERE, "/a kept").unwrap();
+        wait(page, 400);
+        let title = page.engine.page(page.tab).unwrap().webview.page_title();
+        assert_eq!(title.as_deref(), Some("/a"));
+        page.engine.close(page.tab);
+    }
+
+    /// In a window without focus a page that comes back is painted and stays slowed, the
+    /// kept one and the one loaded again after memory pressure. An agent that takes the
+    /// tab gets the full rate.
+    fn a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/moving");
+        visit(page, &site, "/b");
+        page.engine.set_slow_frames(page.tab, true);
+        for mark in ["kept", "undefined"] {
+            // The middle of the box in the page to go back to.
+            let boxed = |page: &Headless| page.shown_pixel(48, 70).map(|color| color[1] == 111);
+            assert!(page.spin(|page| boxed(page) == Some(false)));
+            let left = std::time::Instant::now();
+            page.engine.back(page.tab);
+            assert!(
+                page.spin(|page| boxed(page) == Some(true)),
+                "the {mark} page was not painted"
+            );
+            eprintln!("back while slowed ({mark}): {:?}", left.elapsed());
+            answers(page, WHERE, &format!("/moving {mark}")).unwrap();
+            let slowed = ticks_per_second(page);
+            assert!((1..=15).contains(&slowed), "{mark}: {slowed} ticks slowed");
+            page.engine.set_slow_frames(page.tab, false);
+            let driven = ticks_per_second(page);
+            assert!(
+                clearly_more(driven, slowed),
+                "{mark}: {driven} ticks driven and {slowed} slowed"
+            );
+
+            visit(page, &site, "/b");
+            page.engine.set_slow_frames(page.tab, true);
+            page.engine.release_caches();
+        }
+        page.engine.close(page.tab);
+    }
+
+    /// Servo does not pause what these pages have, and a page that must not be stored is
+    /// not to come back after a sign-out.
+    fn a_page_that_cannot_wait_is_loaded_again_on_the_way_back(page: &mut Headless) {
+        let site = open_site(page);
+        for path in [
+            "/no-store",
+            "/frame",
+            "/worker",
+            "/stream",
+            "/database",
+            "/request",
+            "/blob",
+            "/slow-to-leave",
+        ] {
+            visit(page, &site, path);
+            let next = site.join("/next").unwrap();
+            page.engine.load(page.tab, next.clone());
+            assert!(
+                page.spin(|page| {
+                    let shown = page
+                        .engine
+                        .page(page.tab)
+                        .and_then(|page| page.webview.url());
+                    shown.is_some_and(|url| url.as_str() == next.as_str())
+                }),
+                "{path} was not left"
+            );
+            // At once: the page may still be unloading, and must not be closed while it
+            // is the one shown.
+            page.engine.back(page.tab);
+            answers(page, WHERE, &format!("{path} undefined")).unwrap();
+        }
+        page.engine.close(page.tab);
+    }
+
+    /// A page that `pushState` or a hash link takes out of the history is closed. Servo
+    /// 0.9 kept its document until the tab was closed.
+    fn a_page_left_for_good_is_closed(page: &mut Headless) {
+        let site = open_site(page);
+        for (path, step) in [
+            ("/dropped-by-state", "history.pushState(0, '', '#state')"),
+            ("/dropped-by-hash", "location.hash = 'hash'"),
+        ] {
+            visit(page, &site, path);
+            page.engine.back(page.tab);
+            answers(page, "location.pathname", "/start").unwrap();
+            let live = |page: &mut Headless| {
+                windows(page, |name| {
+                    name.contains("/dropped-by-") && !name.contains("-zombie-")
+                })
+            };
+            assert_eq!(live(page), 1, "{path} waits ahead");
+            page.evaluate(step);
+            let started = std::time::Instant::now();
+            while live(page) > 0 {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "{path} is still alive"
+                );
+            }
+        }
         page.engine.close(page.tab);
     }
 
@@ -2607,6 +3732,86 @@ mod tests {
             ),
             r#"Ok(String("rgb(31, 111, 58) animationstart,animationend"))"#
         );
+    }
+
+    /// The animation frames the page's script counts per second.
+    fn ticks_per_second(page: &mut Headless) -> u128 {
+        let count = |page: &mut Headless| {
+            let text = page.evaluate("String(window.ticks)");
+            text.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u128>()
+                .unwrap()
+        };
+        let started = std::time::Instant::now();
+        let before = count(page);
+        page.spin(|_| started.elapsed().as_millis() > 1000);
+        (count(page) - before) * 1000 / started.elapsed().as_millis()
+    }
+
+    /// More ticks than a slowed page's, by more than two such counts differ. No fixed
+    /// number: a loaded machine paints less.
+    fn clearly_more(ticks: u128, slowed: u128) -> bool {
+        ticks * 2 > slowed * 3
+    }
+
+    fn a_slowed_page_ticks_less_until_input(page: &mut Headless) {
+        page.open(
+            "<!doctype html><style>@keyframes turn { to { transform: rotate(360deg); } }\
+            #box { width: 80px; height: 80px; background: #1f6f3a; animation: turn 3s linear infinite; }\
+            </style><div id=box></div><script>window.ticks = 0;\
+            (function tick() { window.ticks++; requestAnimationFrame(tick); })();</script>",
+        );
+        assert!(page.spin(|page| {
+            page.shown_pixel(40, 40)
+                .is_some_and(|color| color[1] == 111)
+        }));
+        // The pointer stays on the page: Servo then looks at the cursor with every frame,
+        // and each look made the script thread start a frame of its own (servo-script patch).
+        let point = servo::WebViewPoint::Device(euclid::Point2D::new(200.0, 200.0));
+        let moved = InputEvent::MouseMove(servo::MouseMoveEvent::new(point));
+        page.engine.input(page.tab, moved.clone());
+        page.engine.set_slow_frames(page.tab, true);
+        let used = ticks_per_second(page);
+
+        let input = std::time::Instant::now();
+        page.spin(|_| input.elapsed() > INPUT_FULL_RATE);
+        page.engine.set_slow_frames(page.tab, true);
+        let slowed = ticks_per_second(page);
+        assert!((1..=15).contains(&slowed), "{slowed} ticks while slowed");
+        assert!(
+            clearly_more(used, slowed),
+            "slowed within a moment of input: {used} ticks and {slowed}"
+        );
+
+        page.engine.input(page.tab, moved);
+        let used = ticks_per_second(page);
+        assert!(
+            clearly_more(used, slowed),
+            "{used} ticks after input and {slowed} while slowed"
+        );
+
+        page.engine.close(page.tab);
+    }
+
+    fn an_animation_shorter_than_a_frame_keeps_moving(page: &mut Headless) {
+        page.open(
+            "<!doctype html><style>@keyframes grow { from { width: 0; } to { width: 100px; } }\
+            #box { height: 80px; background: #1f6f3a; animation: grow 5ms linear infinite; }\
+            </style><div id=box></div>",
+        );
+        // One iteration a frame, it fell behind for good and stood at its full width, as
+        // one under 100ms would in a slowed page (stylo patch).
+        let mut widths = std::collections::BTreeSet::new();
+        let moves = (0..500).any(|_| {
+            let width = page.evaluate("getComputedStyle(document.getElementById('box')).width");
+            // An answer before the box is there is an error.
+            if width.contains("px") {
+                widths.insert(width);
+            }
+            widths.len() > 3
+        });
+        assert!(moves, "the box stood still: {widths:?}");
+        page.engine.close(page.tab);
     }
 
     fn a_tab_that_is_not_painted_keeps_its_page_and_paints_again(page: &mut Headless) {

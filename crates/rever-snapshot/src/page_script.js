@@ -22,6 +22,14 @@ function (command, arg) {
     state = { ids: new WeakMap(), next: 1, last: null, refs: new Map(), crossFrames: new Map() }
     // Non-enumerable, so a page that lists its own globals does not see it.
     Object.defineProperty(window, KEY, { value: state, configurable: true })
+    // The page can come back as it was. The refs of that time then name other elements
+    // than the snapshot the caller read last, so they go when the page is left. Not by
+    // `window`, which is the next page's by then.
+    window.addEventListener('pagehide', () => {
+      state.last = null
+      state.refs = new Map()
+      state.crossFrames = new Map()
+    })
   }
 
   const idOf = (node) => {
@@ -1421,7 +1429,7 @@ function (command, arg) {
           if (cover && (a.cover !== 'layer' || !partOfField(cover, el))) {
             const line = candidateLine(cover, refsByElement())
             const what = line.indexOf('no ref ') === 0 ? line.slice(7) : line
-            return { error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
+            return { covered: true, error: 'the element is covered by ' + what + ' at its centre. Close that first or pick another element.' }
           }
           // picked: what the overlay flash reads back once. The caller clears it.
           state.picked = el

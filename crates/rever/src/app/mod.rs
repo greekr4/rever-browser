@@ -698,6 +698,17 @@ fn paints(tab: &TabState, window_hidden: bool) -> bool {
     (tab.shown && !window_hidden) || tab.agent
 }
 
+/// The animations of a page on screen run slower while its window has no focus. They do
+/// not stop: the window may be on a second screen, in sight of the user. A tab an agent
+/// drives, nearly always in such a window, keeps the full rate. So does one whose input
+/// waits for a frame (`waited`) or came a moment ago ([`Engine::set_slow_frames`]).
+// shortcut: no rule for audio and video, since this build plays none (Servo's dummy media
+// backend); with a real one, keep a playing page at the full rate
+// (`notify_media_session_event`, which Web Audio does not send).
+fn slows(tab: &TabState, window_focused: bool, waited: bool) -> bool {
+    !window_focused && !tab.agent && !waited
+}
+
 /// A screenshot waiting for its tab's next frame: the tab, where the PNG goes, and when
 /// it was asked for.
 type WaitingShot = (TabId, oneshot::Sender<Result<Vec<u8>, String>>, Instant);
@@ -1698,6 +1709,8 @@ pub(crate) struct Browser {
     wheel_wake_due: bool,
     /// No part of the window is on screen (covered, minimized, on another Space).
     window_hidden: bool,
+    /// The window is the one the user types in.
+    window_focused: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
     /// Pointer and wheel input for tabs that were not painting, waiting for a frame.
@@ -1853,6 +1866,8 @@ pub(crate) struct Browser {
     space_shots_at: Instant,
     /// What the process holds, for the development build's overlay.
     pub memory: crate::memory::MemoryWatch,
+    /// Whether the last memory pass found the app over its budget.
+    over_budget: bool,
     /// The link a wheel-button press landed on; its release opens it in a new tab.
     pub wheel_link: Option<Url>,
     /// Page frames shown in the last full second, and the count of the running one.
@@ -1984,7 +1999,12 @@ impl Browser {
         let agent_wake = wake.clone();
         let (tool_tx, tool_commands) = futures::channel::mpsc::unbounded();
         let tool_tx_app = tool_tx.clone();
-        let tool_browser = Arc::new(bridge::AppBrowser::new(tool_tx, wake.clone()));
+        let page_loads = crate::page_loads::PageLoads::default();
+        let tool_browser = Arc::new(bridge::AppBrowser::new(
+            tool_tx,
+            wake.clone(),
+            page_loads.clone(),
+        ));
         let traffic = Arc::new(Mutex::new(TrafficStore::default()));
         let debug_endpoint = crate::debug::Endpoint::default();
         let (control, intercept, downloads, tool_context) = start_control(
@@ -2018,6 +2038,7 @@ impl Browser {
             },
             window.scale_factor(),
             data_dir().join("servo-profile"),
+            page_loads,
         );
         let held_requests = crate::intercept::Held::default();
         let note = {
@@ -2046,7 +2067,6 @@ impl Browser {
                 if looked.is_err() {
                     break;
                 }
-                crate::memory::release_unused();
             }
         })
         .detach();
@@ -2066,7 +2086,8 @@ impl Browser {
         })
         .detach();
         // The offscreen windows of a check or a capture run are never on screen.
-        if self_check.is_none() && ui_shot.is_none() {
+        let offscreen = self_check.is_some() || ui_shot.is_some();
+        if !offscreen {
             let this = cx.weak_entity();
             window
                 .observe_window_visibility(move |visibility, _, cx| {
@@ -2076,6 +2097,11 @@ impl Browser {
                     });
                 })
                 .detach();
+            cx.observe_window_activation(window, |this, window, _| {
+                this.window_focused = window.is_window_active();
+                this.update_painting();
+            })
+            .detach();
         }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
@@ -3235,6 +3261,7 @@ impl Browser {
             space_shots: Vec::new(),
             space_shots_at: Instant::now(),
             memory: Default::default(),
+            over_budget: false,
             wheel_link: None,
             fps: 0,
             frames: 0,
@@ -3299,6 +3326,7 @@ impl Browser {
             waiting_inputs: Vec::new(),
             wheel_wake_due: false,
             window_hidden: false,
+            window_focused: offscreen || window.is_window_active(),
             panel_height: 320.0,
             panel_docked,
             panel_drag: None,
@@ -3635,6 +3663,14 @@ impl Browser {
         }
         let budget = memory_budget(std::env::var("REVER_MEMORY_BUDGET_MB").ok().as_deref());
         let footprint = crate::memory::footprint().unwrap_or(0);
+        let was_over = std::mem::replace(&mut self.over_budget, footprint > budget);
+        if self.over_budget {
+            self.engine.drop_kept_documents();
+            // That may be enough: a tab is only chosen when the next pass is over too.
+            if !was_over {
+                return;
+            }
+        }
         if let Some(index) = over_budget_victim(&self.tab_states(), footprint, budget) {
             self.sleep_for_memory(index, window);
             cx.notify();
@@ -3730,7 +3766,7 @@ impl Browser {
     }
 
     /// Paint only the tabs someone is looking at or driving, and a tab whose input
-    /// waits for a frame.
+    /// waits for a frame; slow the animations of those nobody works in.
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
             if !state.asleep {
@@ -3740,6 +3776,8 @@ impl Browser {
                     .any(|waiting| waiting.0 == tab.id);
                 self.engine
                     .set_painting(tab.id, paints(&state, self.window_hidden) || waited);
+                self.engine
+                    .set_slow_frames(tab.id, slows(&state, self.window_focused, waited));
             }
         }
     }
@@ -3940,9 +3978,7 @@ impl Browser {
                 if !self.engine.hit_testable(tab) {
                     self.engine.input_waited_out(tab);
                 }
-                for event in events {
-                    self.engine.input(tab, event);
-                }
+                self.engine.tool_input(tab, events);
                 let _ = answer.send(Ok(()));
             } else {
                 self.waiting_inputs.push((tab, events, answer, asked));
@@ -5199,10 +5235,18 @@ impl Browser {
                         .map_err(|error| format!("invalid URL: {error}"))
                         .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
-                            let tab = self
-                                .resolve_tab(target)
+                            let index = self
+                                .target_index(target)
                                 .ok_or_else(|| bridge::TAB_GONE.to_owned())?;
-                            self.engine.load(tab, url);
+                            if self.tabs[index].asleep {
+                                // Its page opens at the new address. A load sent right after
+                                // it opened at the old one would be dropped.
+                                self.tabs[index].url = url.to_string();
+                                self.wake_tab(index);
+                            } else {
+                                self.wake_tab(index);
+                                self.engine.load(self.tabs[index].id, url);
+                            }
                             Ok(())
                         });
                     let _ = answer.send(loaded);
@@ -5288,9 +5332,7 @@ impl Browser {
                         .detach();
                         continue;
                     }
-                    for event in events {
-                        self.engine.input(tab, event);
-                    }
+                    self.engine.tool_input(tab, events);
                     let _ = answer.send(Ok(()));
                 }
                 Command::InterfaceAsk(op, payload, answer) => {
@@ -5474,6 +5516,10 @@ impl Browser {
                         .map(|load| crate::intercept::answer(load, decision))
                         .ok_or_else(|| format!("no paused request {request_id}"));
                     let _ = answer.send(decided);
+                }
+                Command::DropKeptPages(answer) => {
+                    self.engine.drop_kept_documents();
+                    let _ = answer.send(Ok(()));
                 }
                 Command::SetViewport(mobile, answer) => {
                     self.set_viewport(mobile, window, cx);
@@ -6483,6 +6529,22 @@ mod tests {
         // A key reaches a hidden page, unless input before it still waits.
         assert!(!input_waits_for_frame(&key, false, false));
         assert!(input_waits_for_frame(&key, true, true));
+    }
+
+    #[test]
+    fn slows_only_tabs_no_agent_drives_in_a_window_without_focus() {
+        let shown = TabState {
+            shown: true,
+            ..idle(0)
+        };
+        let agent = TabState {
+            agent: true,
+            ..shown
+        };
+        assert!(slows(&shown, false, false));
+        assert!(!slows(&shown, true, false));
+        assert!(!slows(&agent, false, false));
+        assert!(!slows(&shown, false, true), "its input waits for a frame");
     }
 
     #[test]

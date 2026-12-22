@@ -125,7 +125,7 @@ tool!(
     BrowserWaitFor,
     ToolDef::new(
         "browser_wait_for",
-        "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
+        "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. `loadState` never holds for a page that is being left: while a navigation goes on it waits for the next page. For a navigation that may start later, give the `url` of the new page too. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
         schema(
             json!({
                 "selector": {
@@ -204,7 +204,12 @@ tool!(
             });
         }
         // Resolved once: every poll asks this tab, whichever tab is selected later.
-        let browser = crate::pinned_browser(ctx, args).await?;
+        let (browser, page) = crate::pinned_browser(ctx, args).await?;
+        // The navigations of the page so far, or `None` while one goes on.
+        let stays = || match page.and_then(|page| browser.load_state(page)) {
+            Some(state) => (!state.pending).then_some(state.navigations),
+            None => Some(0),
+        };
         let expr = format!("[{}]", checks.join(", "));
         let waited_for: serde_json::Map<String, Value> = given
             .iter()
@@ -227,6 +232,7 @@ tool!(
         };
         loop {
             polls += 1;
+            let stayed = stays();
             let mut answers: Option<Vec<bool>> = None;
             if !checks.is_empty() {
                 match eval_in_page(browser.as_ref(), &expr).await {
@@ -276,6 +282,10 @@ tool!(
                 } else {
                     others.next() == Some(true)
                 };
+                // The answer is that of a page being left.
+                if *key == "loadState" && (stayed.is_none() || stays() != stayed) {
+                    *held = false;
+                }
             }
             if met.iter().all(|held| *held) {
                 return Ok(json!({
@@ -324,7 +334,7 @@ mod tests {
     use std::sync::Arc;
 
     use rever_tools_api::caller::as_external;
-    use rever_tools_api::tool::{Browser, TabInfo};
+    use rever_tools_api::tool::{Browser, LoadState, TabInfo};
 
     use super::*;
     use crate::test_support::{FakeBrowser, call, context};
@@ -555,6 +565,41 @@ mod tests {
             );
             assert_eq!(browser.calls(), [format!("evaluate:[{check}]")]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_state_does_not_hold_for_a_page_being_left() {
+        let state = |navigations, pending| LoadState {
+            navigations,
+            pending,
+            ..LoadState::default()
+        };
+        let page = FakeBrowser {
+            story: std::sync::Mutex::new(vec![
+                (0, state(2, true), Value::Null),
+                (600, state(2, false), Value::Null),
+            ]),
+            acted: std::sync::Mutex::new(Some(Instant::now())),
+            ..FakeBrowser::answering((0..4).map(|_| Ok(json!([true]))))
+        };
+        let browser = FakeBrowser {
+            tab_pages: vec![Arc::new(page)],
+            ..FakeBrowser::new()
+        };
+        *browser.tabs.lock().unwrap() = vec![TabInfo {
+            id: 7,
+            number: 1,
+            active: true,
+            ..TabInfo::default()
+        }];
+        let (_, ctx) = context(browser);
+        assert_eq!(
+            call(&BrowserWaitFor, &ctx, json!({ "loadState": "load" })).await,
+            Ok(
+                "{\"ready\":true,\"waitedMs\":750,\"polls\":4,\"waitedFor\":{\"loadState\":\"load\"}}"
+                    .to_owned()
+            )
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,6 +8,7 @@
 //! image results.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,8 +20,8 @@ use rever_snapshot::snapshot::{
 use rever_tools_api::caller::is_external;
 use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
-    BoxFuture, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext, ToolDef,
-    ToolRegistry, one_line, outside_may_load,
+    BoxFuture, LoadState, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext,
+    ToolDef, ToolRegistry, one_line, outside_may_load,
 };
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
@@ -30,12 +31,12 @@ use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
-    hover_ref, hover_selector, navigate_history_in, page_url_in, refuse_secret_focus, scroll_in,
-    snapshotter, snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref,
-    wait_for_settle_in,
+    hover_ref, hover_selector, navigate_history_in, refuse_secret_focus, scroll_in, snapshotter,
+    snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref, wait_for_settle_in,
 };
-use crate::human_input::{HumanInput, Mouse, Point, named_keys};
+use crate::human_input::{HumanInput, Mouse, Point, is_named_key, named_keys};
 use crate::markdown;
+use crate::page_wait::{Before, Expect, Missing, Watch, page_state};
 use crate::ui_crawl::was_blocked;
 use crate::{
     Args, Tab, drive_target, js_number, js_round, js_space, lock, no_tab, now_ms, pretty, schema,
@@ -103,20 +104,26 @@ fn preview(text: &str) -> String {
     }
 }
 
-// Requests started within this window before snapshot_after is entered are
-// still credited to the action — covers a fetch that fires on the same tick
-// the action resolves, just before we read the clock.
+// A tab that is only selected gets the requests of this window before the call.
 // shortcut: correlates by a time window, not true causal linkage. Recurring
 // background endpoints are filtered out; a one-off unrelated request in the
 // same window still shows. Upgrade to initiator-stack correlation if that bites.
 const ACTION_WINDOW_MS: u64 = 500;
 
-/// Wait for the page to settle, then take a fresh snapshot. Used by
+/// Wait for what the action set off, then take a fresh snapshot. Used by
 /// click/type/navigate to bundle the post-action page state into the same
 /// tool response — saves the agent a separate browser_snapshot round-trip
 /// and makes the previous snapshot's refs explicitly stale.
-pub(crate) async fn snapshot_after(ctx: &ToolContext, action_result: &str) -> String {
-    snapshot_after_in(ctx, None, action_result).await
+///
+/// The snapshot is never of the page an action left: when the next one does not come
+/// in time, the result says so and has none.
+pub(crate) async fn snapshot_after(
+    ctx: &ToolContext,
+    before: &Before,
+    expect: Expect,
+    action_result: &str,
+) -> Result<String, String> {
+    snapshot_after_in(ctx, None, before, expect, action_result).await
 }
 
 /// A URL as the caller may see it: whole inside the app, with credential values
@@ -149,45 +156,98 @@ fn triggered_for_caller(block: String) -> String {
 pub(crate) async fn snapshot_after_in(
     ctx: &ToolContext,
     tab: Option<&Tab>,
+    before: &Before,
+    expect: Expect,
     action_result: &str,
-) -> String {
-    snapshot_after_reporting(ctx, tab, action_result).await.0
+) -> Result<String, String> {
+    let after = Some((before, expect));
+    Ok(snapshot_reporting(ctx, tab, action_result, after).await?.0)
+}
+
+/// Why there is no snapshot of a page that did not come. An action that went on to a slow
+/// page was done: a macro then goes on to its next step, which may wait for that page.
+fn no_page(action_result: &str, missing: Missing) -> Result<String, String> {
+    match missing {
+        Missing::NotStarted => Err(format!(
+            "{action_result}, but the page did not start to load. Try again, or open the address in a new tab with browser_tabs."
+        )),
+        // The action reads "went back" or "went forward".
+        Missing::NoEntry => Err(format!(
+            "There is nothing to {} to.",
+            action_result.replace("went", "go")
+        )),
+        Missing::NotAnswered => Ok(format!(
+            "{action_result}\n\nThe action was done, so do not repeat it. The new page did not answer yet, so there is no snapshot. Call browser_wait_for with loadState \"load\", then browser_snapshot."
+        )),
+    }
 }
 
 /// [`snapshot_after_in`], and the method and URL of each request the action set off.
-async fn snapshot_after_reporting(
-    ctx: &ToolContext,
-    tab: Option<&Tab>,
-    action_result: &str,
-) -> (String, Vec<(String, String)>) {
-    snapshot_reporting(ctx, tab, action_result, Some(Settle::default())).await
-}
-
-/// [`snapshot_after_reporting`] that waits for the network only with `settle`: an
-/// action that loads nothing has nothing to wait for.
+/// Without `after` nothing loads and there is nothing to wait for.
 async fn snapshot_reporting(
     ctx: &ToolContext,
     tab: Option<&Tab>,
     action_result: &str,
-    settle: Option<Settle>,
-) -> (String, Vec<(String, String)>) {
-    // Capture before the settle wait so requests the action kicks off *during*
-    // settling are included; the lookback absorbs any that raced just ahead.
-    let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
+    after: Option<(&Before, Expect)>,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let since = after.map_or_else(
+        || now_ms().saturating_sub(ACTION_WINDOW_MS),
+        |(before, _)| before.at_ms,
+    );
+    // A scan reads the requests of a page more than the page: its workers keep the wait
+    // for a quiet network.
+    let worker = tab.is_some_and(|tab| ctx.state::<ExploreShare>().is_worker(tab.index));
+    let mut watch = match after {
+        Some((before, expect)) if !worker => Watch::start(ctx, tab, before, expect).await,
+        _ => None,
+    };
     // The store is shared by every tab. A named tab's webview id narrows the wait
     // and the requests to it. The active tab's handle does not say which tab it is.
-    let tab_id = match tab {
-        Some(tab) => webview_id(ctx, tab.index).await,
-        None => None,
+    let tab_id = match (tab, &watch) {
+        (Some(_), Some(watch)) => Some(watch.page),
+        (Some(tab), None) => webview_id(ctx, tab.index).await,
+        (None, _) => None,
     };
-    let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
-    let outcome: Result<(String, Vec<(String, String)>), String> = async {
-        if let Some(settle) = settle {
-            wait_for_settle_in(ctx, settle, tab_id).await;
+    if let (None, Some((_, expect))) = (&watch, after) {
+        let mut settle = Settle::default();
+        if matches!(expect, Expect::Move) {
+            // The answer is a restored page or a whole load.
+            (settle.min_wait_ms, settle.timeout_ms) = (800, 3000);
         }
-        let snap = snapshotter_for(ctx, tab.map(|tab| tab.index))
+        wait_for_settle_in(ctx, settle, tab_id).await;
+    }
+    let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
+    let snapshotter = snapshotter_for(ctx, tab.map(|tab| tab.index));
+    // A page may go on to another one while it is read: a redirect by script, or a
+    // navigation that started late. Read again then.
+    // shortcut: three pages in a row at most, a page that never stays is read as it is.
+    let mut looks = 0;
+    let snap = loop {
+        looks += 1;
+        if let Some(watch) = &mut watch {
+            let mut arrived = watch.arrived().await;
+            if let (Ok(()), None, 1, Some((before, _))) = (arrived, tab, looks, after)
+                && watch.popup(before).await
+            {
+                arrived = watch.arrived().await;
+            }
+            if let Err(missing) = arrived {
+                return no_page(action_result, missing).map(|text| (text, Vec::new()));
+            }
+        }
+        let snap = snapshotter
             .take_snapshot(browser.as_ref(), SnapshotOptions::default())
-            .await?;
+            .await;
+        if looks == 3 || !watch.as_ref().is_some_and(Watch::went_on) {
+            break snap;
+        }
+    };
+    let note = if watch.as_ref().is_some_and(Watch::led_nowhere) {
+        "\n[the address opened no page: it may be a download or an empty answer. This is the page before it.]"
+    } else {
+        ""
+    };
+    let outcome = snap.map(|snap| {
         let (triggered, called) = {
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
@@ -210,22 +270,25 @@ async fn snapshot_reporting(
             )
         };
         let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap).unwrap_or(snap.tree);
+        let url = url_for_caller(&snap.url);
+        let landed = match after {
+            Some((_, Expect::Move)) => format!(" to {url}"),
+            _ => String::new(),
+        };
         let text = format!(
-            "{action_result}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {}\ntitle: {}\n\n{tree}{}{}",
-            url_for_caller(&snap.url),
+            "{action_result}{landed}{note}\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: {url}\ntitle: {}\n\n{tree}{}{}",
             snap.title,
             filter_note(&snap.stats),
             triggered_for_caller(triggered)
         );
-        Ok((text, called))
-    }
-    .await;
-    outcome.unwrap_or_else(|e| {
+        (text, called)
+    });
+    Ok(outcome.unwrap_or_else(|e| {
         (
             format!("{action_result}\n\n[auto-snapshot failed: {e}]"),
             Vec::new(),
         )
-    })
+    }))
 }
 
 /// The label a claim and a snapshot mark use for an element: `button "Save"`.
@@ -416,6 +479,14 @@ fn strings(description: &str) -> Value {
 }
 
 const TAB: &str = "Tab from browser_tabs, as an index or an id like t3 (default: the selected tab)";
+/// The `human` argument of the pointer tools.
+fn human_arg() -> Value {
+    opt(
+        "boolean",
+        "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+    )
+}
+
 const REF_TAB: &str =
     "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)";
 
@@ -450,16 +521,18 @@ tool!(
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         // Not while a gesture in that tab is between its check and its keys.
         let tab_index = tab.as_ref().map(|tab| tab.index);
-        crate::gestures::bounded(ctx, async {
-            let _held = crate::gestures::hold_tab(ctx, tab_index).await?;
-            browser.navigate(url).await
+        let before = crate::gestures::bounded(ctx, async {
+            let held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            browser.navigate(url).await?;
+            Ok(held.done())
         })
         .await?;
         // The TypeScript swept as soon as the new document was parsed. `Browser`
         // has no such moment to hook, so the sweep is fired once the navigation
         // has been handed over; it is cosmetic either way.
         visualize(browser, "navSweep", &[]);
-        Ok(snapshot_after_in(ctx, tab.as_ref(), &format!("navigated to {url}")).await)
+        let action = format!("navigated to {url}");
+        snapshot_after_in(ctx, tab.as_ref(), &before, Expect::Load, &action).await
     }
 );
 
@@ -486,16 +559,23 @@ tool!(
     |ctx, args| {
         let tab = tab_target(ctx, args).await?;
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
+        let index = tab.as_ref().map(|tab| tab.index);
+        let state = page_state(ctx.browser.as_ref(), index).await;
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
+            settled: state.as_ref().is_some_and(settled),
         };
-        let index = tab.as_ref().map(|tab| tab.index);
         let snap = snapshotter_for(ctx, index)
             .take_snapshot(browser.as_ref(), opts)
             .await?;
         let tree = marked_tree(ctx, index, &snap).unwrap_or(snap.tree);
+        let leaving = if state.is_some_and(|state| state.pending) {
+            "[another page is loading in this tab: this is the page before it. Call browser_wait_for with loadState \"load\" and take a snapshot again.]\n"
+        } else {
+            ""
+        };
         let mut text = format!(
-            "url: {}\ntitle: {}\n\n{tree}{}",
+            "{leaving}url: {}\ntitle: {}\n\n{tree}{}",
             url_for_caller(&snap.url),
             snap.title,
             filter_note(&snap.stats)
@@ -506,6 +586,13 @@ tool!(
         Ok(budgeted(ctx, text))
     }
 );
+
+/// Whether a page is past its load: what it shows no longer comes from a layout that is
+/// still being made.
+fn settled(state: &LoadState) -> bool {
+    let quiet = Duration::from_millis(500);
+    !state.loading && state.changed_at.is_some_and(|at| at.elapsed() >= quiet)
+}
 
 /// What a call is told when it would act outside the tabs of the scan that explores.
 const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it ends a page \
@@ -604,24 +691,25 @@ gesture_tool!(
     BrowserClick,
     ToolDef::new(
         "browser_click",
-        "Click the element identified by ref (from the latest browser_snapshot). Scrolls into view, performs a human-like mouse move, then clicks. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+        "Click the element identified by ref (from the latest browser_snapshot). Scrolls into view, then sends a real mouse press and release at its center. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
+                "human": human_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
         )
     ),
     |ctx, args| {
-        let r = args.str("ref");
+        let (r, pointer) = (args.str("ref"), args.pointer()?);
         let tab = drive_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
         let Some(tab) = tab else {
-            click_ref(ctx, r).await?;
-            return Ok(snapshot_after(ctx, &format!("clicked {r}")).await);
+            let before = click_ref(ctx, r, pointer).await?;
+            return snapshot_after(ctx, &before, Expect::STEP, &format!("clicked {r}")).await;
         };
         if ctx.state::<ExploreShare>().is_worker(tab.index)
             && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
@@ -635,11 +723,12 @@ gesture_tool!(
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let what = click_ref_in(ctx, &tab, r)
+        let (what, before) = click_ref_in(ctx, &tab, r)
             .await
             .inspect_err(|_| gate.failed(ctx, &tab))?;
         let action = format!("clicked {r} ({what})");
-        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        let after = Some((&before, Expect::STEP));
+        let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
         gate.done(ctx, &tab, &called);
         Ok(text)
     }
@@ -649,10 +738,11 @@ gesture_tool!(
     BrowserHover,
     ToolDef::new(
         "browser_hover",
-        "Hover over the element identified by ref (from the latest browser_snapshot). Scrolls into view and performs a human-like mouse move WITHOUT clicking — use it to open hover-triggered dropdown menus, tooltips and mega-navs. Returns a fresh snapshot so the hover-revealed content is visible. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+        "Hover over the element identified by ref (from the latest browser_snapshot). Scrolls into view and moves the real pointer onto it WITHOUT clicking — use it to open hover-triggered dropdown menus, tooltips and mega-navs. Returns a fresh snapshot so the hover-revealed content is visible. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
+                "human": human_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
@@ -661,8 +751,8 @@ gesture_tool!(
     |ctx, args| {
         no_tab(args)?;
         let r = args.str("ref");
-        hover_ref(ctx, r).await?;
-        Ok(snapshot_after(ctx, &format!("hovered {r}")).await)
+        let before = hover_ref(ctx, r, args.pointer()?).await?;
+        snapshot_after(ctx, &before, Expect::DELAYED, &format!("hovered {r}")).await
     }
 );
 
@@ -679,6 +769,7 @@ gesture_tool!(
                     "boolean",
                     "If true, dispatches an Enter keydown after typing (default false)"
                 ),
+                "human": human_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref", "text"]
@@ -687,6 +778,7 @@ gesture_tool!(
     |ctx, args| {
         let (r, submit) = (args.str("ref"), args.opt_bool("submit").unwrap_or(false));
         let suffix = if submit { " + submit" } else { "" };
+        let pointer = args.pointer()?;
         let tab = drive_target(ctx, args).await?;
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
@@ -701,8 +793,9 @@ gesture_tool!(
             }
         }
         let Some(tab) = tab else {
-            type_ref(ctx, r, args.str("text"), submit).await?;
-            return Ok(snapshot_after(ctx, &format!("typed into {r}{suffix}")).await);
+            let before = type_ref(ctx, r, args.str("text"), submit, pointer).await?;
+            let action = format!("typed into {r}{suffix}");
+            return snapshot_after(ctx, &before, Expect::DELAYED, &action).await;
         };
         // Enter can send a message without an explicit press on its Send button.
         if submit
@@ -720,11 +813,12 @@ gesture_tool!(
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let what = type_ref_in(ctx, &tab, r, args.str("text"), submit)
+        let (what, before) = type_ref_in(ctx, &tab, r, args.str("text"), submit)
             .await
             .inspect_err(|_| gate.failed(ctx, &tab))?;
         let action = format!("typed into {r} ({what}){suffix}");
-        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        let after = Some((&before, Expect::DELAYED));
+        let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
         gate.done(ctx, &tab, &called);
         Ok(text)
     }
@@ -746,12 +840,14 @@ gesture_tool!(
     |ctx, args| {
         let r = args.str("ref");
         let delta_y = args.opt_number("deltaY").unwrap_or(0.0);
-        let _held = crate::gestures::hold_tab(ctx, None).await?;
+        let held = crate::gestures::hold_tab(ctx, None).await?;
         let top = snapshotter(ctx)
             .scroll_ref_by(ctx.browser.as_ref(), r, delta_y)
             .await?;
         let action = format!("scrolled {r} to {}px", js_number(js_round(top)));
-        Ok(snapshot_after(ctx, &action).await)
+        // The next gesture does not wait for this snapshot.
+        let before = held.done();
+        snapshot_after(ctx, &before, Expect::STEP, &action).await
     }
 );
 
@@ -784,14 +880,16 @@ gesture_tool!(
                     "Start point as fractions of the element box, e.g. {\"x\":0.1,\"y\":0.5}"
                 ),
                 "to": point_schema("End point as fractions of the element box"),
+                "human": human_arg(),
             }),
             &["ref", "from", "to"]
         )
     ),
     |ctx, args| {
         let r = args.str("ref");
-        draw_on_ref(ctx, r, point_arg(args, "from"), point_arg(args, "to")).await?;
-        Ok(snapshot_after(ctx, &format!("drew on {r}")).await)
+        let (from, to) = (point_arg(args, "from"), point_arg(args, "to"));
+        let before = draw_on_ref(ctx, r, from, to, args.pointer()?).await?;
+        snapshot_after(ctx, &before, Expect::STEP, &format!("drew on {r}")).await
     }
 );
 
@@ -978,7 +1076,7 @@ tool!(
         // Selecting loads nothing, so the snapshot does not wait for the network (it
         // waited 750 ms or more, and longer while any other tab was loading).
         let action = format!("selected tab {index}: {url}");
-        Ok(snapshot_reporting(ctx, None, &action, None).await.0)
+        Ok(snapshot_reporting(ctx, None, &action, None).await?.0)
     }
 );
 
@@ -1092,13 +1190,14 @@ tool!(
     |ctx, args| {
         let r = args.str("ref");
         let paths = args.opt_strings("paths").unwrap_or_default();
-        let attached = if rever_tools_api::caller::is_external() {
+        let (attached, before) = if rever_tools_api::caller::is_external() {
             let guard = crate::upload::Guard::of_process(&ctx.data_dir);
             crate::upload::upload_for_outside(ctx, r, &paths, &guard).await?
         } else {
             crate::gestures::bounded(ctx, upload_to_ref(ctx, r, &paths, None)).await?
         };
-        Ok(snapshot_after(ctx, &format!("attached {attached} file(s) to {r}")).await)
+        let action = format!("attached {attached} file(s) to {r}");
+        snapshot_after(ctx, &before, Expect::STEP, &action).await
     }
 );
 
@@ -1131,25 +1230,14 @@ tool!(
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let tab_index = tab.as_ref().map(|tab| tab.index);
         // Not while a gesture in that tab is between its check and its keys.
-        crate::gestures::bounded(ctx, async {
-            let _held = crate::gestures::hold_tab(ctx, tab_index).await?;
-            navigate_history_in(browser.as_ref(), direction).await
+        let before = crate::gestures::bounded(ctx, async {
+            let held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            navigate_history_in(browser.as_ref(), direction).await?;
+            Ok(held.done())
         })
         .await?;
-        let settle = Settle {
-            idle_ms: 300,
-            timeout_ms: 3000,
-            ..Settle::default()
-        };
-        let tab_id = match tab_index {
-            Some(index) => webview_id(ctx, index).await,
-            None => None,
-        };
-        wait_for_settle_in(ctx, settle, tab_id).await;
-        // The address the move arrived at; the TypeScript named the history entry
-        // it was heading for.
-        let url = page_url_in(browser.as_ref()).await;
-        Ok(snapshot_after_in(ctx, tab.as_ref(), &format!("went {direction} to {url}")).await)
+        let action = format!("went {direction}");
+        snapshot_after_in(ctx, tab.as_ref(), &before, Expect::Move, &action).await
     }
 );
 
@@ -1157,7 +1245,7 @@ gesture_tool!(
     BrowserClickModified,
     ToolDef::new(
         "browser_click_modified",
-        "Click a ref with a non-default button or click count: right-click to open a context menu, or double-click. browser_click always sends a single left click, and two browser_click calls are seconds apart so the page never pairs them into a double-click. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+        "Click a ref with a non-default button or click count: right-click to open a context menu, or double-click. browser_click always sends a single left click, and two browser_click calls are never paired into a double-click. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
@@ -1167,6 +1255,7 @@ gesture_tool!(
                     "enum": ["left", "right", "middle"],
                 },
                 "clickCount": opt("number", "2 for a double-click (default 1)"),
+                "human": human_arg(),
             }),
             &["ref"]
         )
@@ -1177,13 +1266,13 @@ gesture_tool!(
             button: args.opt_str("button"),
             click_count: args.opt_number("clickCount"),
         };
-        click_ref_with(ctx, r, mouse).await?;
+        let before = click_ref_with(ctx, r, mouse, args.pointer()?).await?;
         let what = if mouse.click_count == Some(2.0) {
             "double-clicked".to_owned()
         } else {
             format!("{}-clicked", mouse.button.unwrap_or("left"))
         };
-        Ok(snapshot_after(ctx, &format!("{what} {r}")).await)
+        snapshot_after(ctx, &before, Expect::STEP, &format!("{what} {r}")).await
     }
 );
 
@@ -1196,14 +1285,16 @@ gesture_tool!(
             json!({
                 "from": req("string", "Ref of the element to drag, e.g. \"r6\""),
                 "to": req("string", "Ref of the drop target, e.g. \"r9\""),
+                "human": human_arg(),
             }),
             &["from", "to"]
         )
     ),
     |ctx, args| {
         let (from, to) = (args.str("from"), args.str("to"));
-        let how = drag_ref(ctx, from, to).await?;
-        Ok(snapshot_after(ctx, &format!("dragged {from} onto {to} ({how} drag)")).await)
+        let (how, before) = drag_ref(ctx, from, to, args.pointer()?).await?;
+        let action = format!("dragged {from} onto {to} ({how} drag)");
+        snapshot_after(ctx, &before, Expect::STEP, &action).await
     }
 );
 
@@ -1257,9 +1348,16 @@ gesture_tool!(
         // Keys one at a time, Space or a paste chord would get round the
         // browser_type refusal, so no key reaches a secret field.
         refuse_secret_focus(browser.as_ref()).await?;
-        ctx.state::<HumanInput>()
+        let before = ctx
+            .state::<HumanInput>()
             .press_key_in(browser, key, &modifiers, repeat, tab_index)
             .await?;
+        // A character goes into a field, which may wait for the next one.
+        let expect = if modifiers.is_empty() && !is_named_key(key) {
+            Expect::DELAYED
+        } else {
+            Expect::STEP
+        };
         let times = match repeat {
             Some(repeat) if repeat > 1.0 => format!(" x{}", js_number(repeat)),
             _ => String::new(),
@@ -1267,7 +1365,7 @@ gesture_tool!(
         let mut combo = modifiers;
         combo.push(key);
         let action = format!("pressed {}{times}", combo.join("+"));
-        Ok(snapshot_after_in(ctx, tab.as_ref(), &action).await)
+        snapshot_after_in(ctx, tab.as_ref(), &before, expect, &action).await
     }
 );
 
@@ -1302,14 +1400,15 @@ gesture_tool!(
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
-        let _held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
+        let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
         let Some(tab) = tab else {
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
                 .await?;
-            return Ok(
-                snapshot_after(ctx, &format!("selected {} in {r}", picked.join(", "))).await,
-            );
+            let action = format!("selected {} in {r}", picked.join(", "));
+            // The next gesture does not wait for this snapshot.
+            let before = held.done();
+            return snapshot_after(ctx, &before, Expect::STEP, &action).await;
         };
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
@@ -1320,7 +1419,9 @@ gesture_tool!(
             .await
             .inspect_err(|_| gate.failed(ctx, &tab))?;
         let action = format!("selected {} in {r}", picked.join(", "));
-        let (text, called) = snapshot_after_reporting(ctx, Some(&tab), &action).await;
+        let before = held.done();
+        let after = Some((&before, Expect::STEP));
+        let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
         gate.done(ctx, &tab, &called);
         Ok(text)
     }
@@ -1334,6 +1435,7 @@ gesture_tool!(
         schema(
             json!({
                 "selector": req("string", SELECTOR),
+                "human": human_arg(),
             }),
             &["selector"]
         )
@@ -1341,8 +1443,9 @@ gesture_tool!(
     |ctx, args| {
         crate::selected_tab_only(args)?;
         let selector = args.str("selector");
-        click_selector(ctx, selector).await?;
-        Ok(snapshot_after(ctx, &format!("clicked selector {selector}")).await)
+        let before = click_selector(ctx, selector, args.pointer()?).await?;
+        let action = format!("clicked selector {selector}");
+        snapshot_after(ctx, &before, Expect::STEP, &action).await
     }
 );
 
@@ -1354,6 +1457,7 @@ gesture_tool!(
         schema(
             json!({
                 "selector": req("string", SELECTOR),
+                "human": human_arg(),
             }),
             &["selector"]
         )
@@ -1361,8 +1465,9 @@ gesture_tool!(
     |ctx, args| {
         crate::selected_tab_only(args)?;
         let selector = args.str("selector");
-        hover_selector(ctx, selector).await?;
-        Ok(snapshot_after(ctx, &format!("hovered selector {selector}")).await)
+        let before = hover_selector(ctx, selector, args.pointer()?).await?;
+        let action = format!("hovered selector {selector}");
+        snapshot_after(ctx, &before, Expect::DELAYED, &action).await
     }
 );
 
@@ -1376,6 +1481,7 @@ gesture_tool!(
                 "selector": req("string", SELECTOR),
                 "text": req("string", "Text to type into the field"),
                 "submit": opt("boolean", "If true, presses Enter after typing (default false)"),
+                "human": human_arg(),
             }),
             &["selector", "text"]
         )
@@ -1389,9 +1495,11 @@ gesture_tool!(
         {
             return Err(field.refusal().into());
         }
-        type_selector(ctx, selector, args.str("text"), submit).await?;
+        let before =
+            type_selector(ctx, selector, args.str("text"), submit, args.pointer()?).await?;
         let suffix = if submit { " + submit" } else { "" };
-        Ok(snapshot_after(ctx, &format!("typed into selector {selector}{suffix}")).await)
+        let action = format!("typed into selector {selector}{suffix}");
+        snapshot_after(ctx, &before, Expect::DELAYED, &action).await
     }
 );
 
@@ -1779,6 +1887,12 @@ mod tests {
             .unwrap_or_else(|| panic!("no snapshot in {text:?}"))
     }
 
+    /// The fake page sends nothing. A captured request from then counts as set off by the
+    /// next action.
+    fn soon() -> u64 {
+        now_ms() + 1000
+    }
+
     async fn snapshot(browser: &FakeBrowser, ctx: &ToolContext) -> String {
         let text = call(&BrowserSnapshot, ctx, json!({})).await.unwrap();
         browser.calls.lock().unwrap().clear();
@@ -2070,8 +2184,8 @@ mod tests {
             url: Some("https://a.test/api/save?x=1".to_owned()),
             method: Some("POST".to_owned()),
             resource_type: Some("XHR".to_owned()),
-            started_at: Some(now_ms()),
-            completed_at: Some(now_ms()),
+            started_at: Some(soon()),
+            completed_at: Some(soon()),
             status: Some(201),
             ..RequestPatch::default()
         };
@@ -2099,8 +2213,8 @@ mod tests {
             url: Some(url.to_owned()),
             method: Some("POST".to_owned()),
             resource_type: Some("XHR".to_owned()),
-            started_at: Some(now_ms()),
-            completed_at: Some(now_ms()),
+            started_at: Some(soon()),
+            completed_at: Some(soon()),
             status: Some(200),
             user_held: held.then_some(true),
             ..RequestPatch::default()
@@ -2147,12 +2261,14 @@ mod tests {
             "script:(\"setRefs\", {\"r1\":10})",
         );
         let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})";
-        let (down, up) = (
-            Input::MouseDown { x: 100.0, y: 50.0 },
-            Input::MouseUp { x: 100.0, y: 50.0 },
-        );
+        let press = |x| {
+            [
+                Input::MouseDown { x, y: 50.0 },
+                Input::MouseUp { x, y: 50.0 },
+            ]
+        };
         assert_eq!(click.0, [point, capture, set_refs]);
-        assert_eq!(click.1, [down.clone(), up.clone()]);
+        assert_eq!(click.1, press(100.0));
         assert_eq!(typed.0, [point, focus, capture, set_refs]);
         let keys = [
             Input::Text {
@@ -2165,7 +2281,8 @@ mod tests {
                 key: "Enter".to_owned(),
             },
         ];
-        assert_eq!(typed.1, [[down, up].as_slice(), &keys].concat());
+        // The pointer was there already: it goes right beside.
+        assert_eq!(typed.1, [press(100.5).as_slice(), &keys].concat());
     }
 
     fn button_page(url: &str, name: &str) -> Value {
@@ -2274,7 +2391,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn history_with_tab_moves_that_tab_and_reads_its_address() {
         let (browser, [one, two], ctx) = background_tabs();
-        *one.evaluations.lock().unwrap() = [Ok(json!(3)), Ok(json!("https://b.test/prev"))].into();
+        *one.evaluations.lock().unwrap() = [Ok(json!(3))].into();
+        *one.capture.lock().unwrap() = Some(button_page("https://b.test/prev", "Save"));
         let text = call(
             &BrowserHistory,
             &ctx,
@@ -2287,10 +2405,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("button \"Save\" [ref=r1]"), "{text}");
-        assert_eq!(
-            one.calls()[..3],
-            ["evaluate:history.length", "back", "evaluate:location.href"]
-        );
+        assert_eq!(one.calls()[..2], ["evaluate:history.length", "back"]);
         assert!(browser.calls().is_empty() && two.calls().is_empty());
         front_is_tab_0(&browser);
     }
@@ -2418,8 +2533,8 @@ mod tests {
                 method: Some("POST".to_owned()),
                 resource_type: Some("XHR".to_owned()),
                 tab_id: Some(tab_id),
-                started_at: Some(now_ms()),
-                completed_at: Some(now_ms()),
+                started_at: Some(soon()),
+                completed_at: Some(soon()),
                 status: Some(201),
                 ..RequestPatch::default()
             };
@@ -3114,8 +3229,8 @@ mod tests {
             method: Some("POST".to_owned()),
             resource_type: Some("XHR".to_owned()),
             tab_id: Some(8),
-            started_at: Some(now_ms()),
-            completed_at: Some(now_ms()),
+            started_at: Some(soon()),
+            completed_at: Some(soon()),
             status: Some(201),
             ..RequestPatch::default()
         };
@@ -3671,18 +3786,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn history_nav_writes_landing_url() {
-        let (browser, ctx) = context(FakeBrowser::answering([
-            Ok(json!(4)),
-            Ok(json!("https://a.test/prev")),
-        ]));
+        let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(4))]));
+        *browser.capture.lock().unwrap() = Some(button_page("https://a.test/prev", "Save"));
         let text = call(&BrowserHistory, &ctx, json!({ "direction": "back" }))
             .await
             .unwrap();
-        assert_eq!(parts(&text).0, "went back to https://a.test/prev");
-        assert_eq!(
-            browser.calls()[..3],
-            ["evaluate:history.length", "back", "evaluate:location.href"]
+        assert!(
+            text.starts_with("went back to https://a.test/prev\n\n--- snapshot"),
+            "{text}"
         );
+        assert_eq!(browser.calls()[..2], ["evaluate:history.length", "back"]);
 
         let (_, ctx) = context(FakeBrowser::answering([Ok(json!(1))]));
         assert_eq!(

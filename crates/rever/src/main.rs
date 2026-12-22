@@ -27,6 +27,7 @@ mod debug;
 mod engine;
 mod intercept;
 mod memory;
+mod page_loads;
 mod page_settings;
 mod panels;
 mod permissions;
