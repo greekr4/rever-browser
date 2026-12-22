@@ -454,12 +454,12 @@ async fn selected_site(ctx: &ToolContext) -> Result<(u32, String), String> {
 
 /// Attach the file at `path` to the file input `r` for an outside caller, after the
 /// user allowed it on the pill of the selected tab.
-pub async fn upload_for_outside(
+pub(crate) async fn upload_for_outside(
     ctx: &ToolContext,
     r: &str,
     paths: &[&str],
     guard: &Guard,
-) -> Result<usize, String> {
+) -> Result<(usize, crate::page_wait::Before), String> {
     let [path] = paths else {
         return Err("pass one file per call. Ask again for the next one".to_owned());
     };
@@ -530,6 +530,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// How many files were attached.
+    async fn upload(
+        ctx: &ToolContext,
+        r: &str,
+        paths: &[&str],
+        guard: &Guard,
+    ) -> Result<usize, String> {
+        let attached = upload_for_outside(ctx, r, paths, guard).await;
+        attached.map(|(count, _)| count)
+    }
     use crate::browser::BrowserFileUpload;
     use crate::test_support::{FakeBrowser, call, context};
     use rever_ui_kit::i18n::Lang;
@@ -873,7 +884,7 @@ mod tests {
         // The file inputs before and after the click: the picker took the file.
         *browser.evaluations.lock().unwrap() =
             [Ok(json!("[[]]")), Ok(json!("[[[\"report.pdf\",3,1]]]"))].into();
-        let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+        let result = upload(&ctx, "r1", &[&file], &home.guard()).await;
         assert_eq!(result, Ok(1));
         assert_eq!(
             approvals(&browser),
@@ -928,7 +939,7 @@ mod tests {
         *browser.evaluations.lock().unwrap() =
             [Ok(json!("[[]]")), Ok(json!("[[[\"report.pdf\",3,1]]]"))].into();
         // From outside a gesture stops after 30 s; the user answered after 90 s.
-        let result = as_external(upload_for_outside(&ctx, "r1", &[&file], &home.guard())).await;
+        let result = as_external(upload(&ctx, "r1", &[&file], &home.guard())).await;
         assert_eq!(result, Ok(1));
         assert_eq!(approvals(&browser).len(), 1);
     }
@@ -939,7 +950,7 @@ mod tests {
         let file = home.file("Downloads/report.pdf", "pdf");
         answer(&browser, Approval::Allowed);
         *browser.evaluations.lock().unwrap() = [Err("page is gone".to_owned())].into();
-        let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+        let result = upload(&ctx, "r1", &[&file], &home.guard()).await;
         assert_eq!(result, Err("page is gone".to_owned()));
         assert_eq!(arms(&browser).last().map(String::as_str), Some("arm:-:-:"));
         assert_eq!(copies(&ctx), 0);
@@ -957,7 +968,7 @@ mod tests {
             let (browser, ctx, home) = page().await;
             let file = home.file("Downloads/report.pdf", "pdf");
             answer(&browser, approval);
-            let result = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+            let result = upload(&ctx, "r1", &[&file], &home.guard()).await;
             assert_eq!(result, Err(error));
             assert_eq!(approvals(&browser).len(), 1);
             assert!(arms(&browser).is_empty());
@@ -985,7 +996,7 @@ mod tests {
             let file = home.file("Downloads/report.pdf", "pdf");
             answer(&browser, Approval::Allowed);
             *browser.on_approval.lock().unwrap() = Some(Box::new(change));
-            let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+            let error = upload(&ctx, "r1", &[&file], &home.guard())
                 .await
                 .unwrap_err();
             assert!(error.contains("the page changed"), "{error}");
@@ -1002,7 +1013,7 @@ mod tests {
         *browser.on_approval.lock().unwrap() = Some(Box::new(move |_: &FakeBrowser| {
             std::fs::write(&swapped, "something else").unwrap();
         }));
-        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+        let error = upload(&ctx, "r1", &[&file], &home.guard())
             .await
             .unwrap_err();
         assert!(
@@ -1022,7 +1033,7 @@ mod tests {
             let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap();
             std::fs::write(dir.path().join("report.pdf"), "other bytes").unwrap();
         }));
-        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+        let error = upload(&ctx, "r1", &[&file], &home.guard())
             .await
             .unwrap_err();
         assert!(
@@ -1037,14 +1048,10 @@ mod tests {
         let file = home.file("Downloads/report.pdf", "pdf");
         let other = home.file("Downloads/other.pdf", "pdf");
         assert_eq!(
-            upload_for_outside(&ctx, "r1", &[&file, &other], &home.guard()).await,
+            upload(&ctx, "r1", &[&file, &other], &home.guard()).await,
             Err("pass one file per call. Ask again for the next one".to_owned())
         );
-        assert!(
-            upload_for_outside(&ctx, "r1", &[], &home.guard())
-                .await
-                .is_err()
-        );
+        assert!(upload(&ctx, "r1", &[], &home.guard()).await.is_err());
         let big = home.file("Downloads/big.bin", "");
         std::fs::File::options()
             .write(true)
@@ -1053,7 +1060,7 @@ mod tests {
             .set_len(MAX_BYTES + 1)
             .unwrap();
         assert_eq!(
-            upload_for_outside(&ctx, "r1", &[&big], &home.guard()).await,
+            upload(&ctx, "r1", &[&big], &home.guard()).await,
             Err("the file is over the limit of 200 MB per call".to_owned())
         );
         for secret in [
@@ -1062,7 +1069,7 @@ mod tests {
             home.file("Desktop/a.txt", "-----BEGIN RSA PRIVATE KEY-----"),
         ] {
             assert_eq!(
-                upload_for_outside(&ctx, "r1", &[&secret], &home.guard()).await,
+                upload(&ctx, "r1", &[&secret], &home.guard()).await,
                 Err(refusal(&secret))
             );
         }
@@ -1082,7 +1089,7 @@ mod tests {
             let (browser, ctx, home) = page().await;
             browser.tabs.lock().unwrap()[0].url = url.clone();
             let file = home.file("Downloads/report.pdf", "pdf");
-            let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+            let error = upload(&ctx, "r1", &[&file], &home.guard())
                 .await
                 .unwrap_err();
             assert!(error.contains("address is too long"), "{url}: {error}");
@@ -1098,7 +1105,7 @@ mod tests {
         browser.tabs.lock().unwrap()[0].url = format!("https://{host}/");
         answer(&browser, Approval::Denied);
         let file = home.file("Downloads/report.pdf", "pdf");
-        let _ = upload_for_outside(&ctx, "r1", &[&file], &home.guard()).await;
+        let _ = upload(&ctx, "r1", &[&file], &home.guard()).await;
         let asked = approvals(&browser);
         assert!(
             asked[0].contains(&format!("site: \"https://{host}\"")),
@@ -1121,7 +1128,7 @@ mod tests {
         let (browser, ctx, home) = page().await;
         browser.tabs.lock().unwrap()[0].control = Some(ControlState::UserTookOver);
         let file = home.file("Downloads/report.pdf", "pdf");
-        let error = upload_for_outside(&ctx, "r1", &[&file], &home.guard())
+        let error = upload(&ctx, "r1", &[&file], &home.guard())
             .await
             .unwrap_err();
         assert!(error.contains("the user has control"), "{error}");

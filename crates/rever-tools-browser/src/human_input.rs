@@ -14,7 +14,8 @@ use std::time::Duration;
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{Browser, Input, TabInfo};
 
-use crate::cdp_eval::fire;
+use crate::cdp_eval::{fire, visualize};
+use crate::page_wait::Before;
 use crate::{js_round, lock, now_ms, sleep_ms, truthy};
 
 fn ease_in_out_cubic(t: f64) -> f64 {
@@ -29,6 +30,18 @@ fn ease_in_out_cubic(t: f64) -> f64 {
 pub struct Point {
     pub x: f64,
     pub y: f64,
+}
+
+/// How the pointer gets to its target and presses there. The events are real input
+/// either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    /// Straight there and no pause.
+    #[default]
+    Direct,
+    /// The way a person does, for a site that watches for robots: a pause to look, an
+    /// eased path, a held button. It takes one to two seconds more.
+    Human,
 }
 
 /// Which button a press uses and how many clicks it counts as.
@@ -58,7 +71,12 @@ pub struct HumanInput {
     /// The release of a button a gesture holds down and the call that pressed it,
     /// sent if that call is cut short.
     release: Mutex<Option<(Option<u64>, Input)>>,
+    /// Where and when the last press ended.
+    last_press: Mutex<Option<(tokio::time::Instant, Point)>>,
 }
+
+/// The engine makes a double click of two presses on one spot closer than this.
+const DOUBLE_CLICK: Duration = Duration::from_millis(310);
 
 /// What a gesture lock guards. `Browser::input` has no tab: keys, presses and the
 /// wheel all go to the selected tab, so everything that uses that channel or
@@ -159,8 +177,17 @@ pub(crate) struct TabHold {
     /// a key checks it is still selected. `None` only when the backend cannot list
     /// tabs.
     pub key: Option<TabKey>,
+    /// The page as it was once the locks were taken.
+    pub before: Before,
     _input: Option<Held>,
     _tab: Option<Held>,
+}
+
+impl TabHold {
+    /// Let the next gesture go, and keep what the page was before this one.
+    pub(crate) fn done(self) -> Before {
+        self.before
+    }
 }
 
 impl Default for HumanInput {
@@ -177,6 +204,7 @@ impl Default for HumanInput {
             rng: Mutex::new((now_ms() ^ nanos.rotate_left(32) ^ here) | 1),
             gestures: Mutex::default(),
             release: Mutex::default(),
+            last_press: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -228,6 +256,7 @@ impl HumanInput {
         };
         Ok(TabHold {
             key,
+            before: Before::of(browser, &tabs, index),
             _input: input,
             _tab: tab,
         })
@@ -337,16 +366,58 @@ impl HumanInput {
         Ok(())
     }
 
+    /// Put the pointer on a point with one move: what opens on hover opens. Returns where
+    /// it went. The engine ignores a move to the place the pointer is at, even when
+    /// another element is there now, so the pointer goes right beside it then.
+    pub async fn point_at(&self, browser: &Arc<dyn Browser>, to: Point) -> Result<Point, String> {
+        let beside = if self.cursor() == to { 0.5 } else { 0.0 };
+        let (x, y) = (to.x + beside, to.y);
+        visualize(browser, "showCursorAt", &[x.into(), y.into()]);
+        browser.input(Input::MouseMove { x, y }).await?;
+        *lock(&self.cursor) = Point { x, y };
+        Ok(Point { x, y })
+    }
+
+    /// The page handled the last press only now: a double click is counted from here.
+    pub fn press_handled(&self) {
+        if let Some((at, _)) = lock(&self.last_press).as_mut() {
+            *at = tokio::time::Instant::now();
+        }
+    }
+
     /// Press + release at the current cursor position (no movement). Caller
-    /// should `mouse_move` first. Includes a settle delay and realistic press
-    /// hold so the highlight has a moment to render before the click.
+    /// should `mouse_move` or `point_at` first.
     pub async fn press_release(
         &self,
         browser: &Arc<dyn Browser>,
         x: f64,
         y: f64,
         mouse: Mouse<'_>,
+        pointer: Pointer,
     ) -> Result<(), String> {
+        let last = *lock(&self.last_press);
+        if let Some((at, spot)) = last
+            && (spot.x - x).hypot(spot.y - y) <= 2.0
+        {
+            tokio::time::sleep_until(at + DOUBLE_CLICK).await;
+        }
+        let pressed = self.press_pairs(browser, x, y, mouse, pointer).await;
+        *lock(&self.last_press) = Some((tokio::time::Instant::now(), Point { x, y }));
+        pressed
+    }
+
+    /// The presses of [`Self::press_release`]. A person's one includes a settle delay
+    /// and a realistic press hold so the highlight has a moment to render before the
+    /// click.
+    async fn press_pairs(
+        &self,
+        browser: &Arc<dyn Browser>,
+        x: f64,
+        y: f64,
+        mouse: Mouse<'_>,
+        pointer: Pointer,
+    ) -> Result<(), String> {
+        let human = pointer == Pointer::Human;
         // A double click is two press/release pairs close together, not two
         // separate clicks — two browser_click calls are seconds apart and the page
         // pairs nothing. The engine counts clicks from the timing itself, where
@@ -376,27 +447,28 @@ impl HumanInput {
                     } else {
                         self.release(browser, input).await?;
                     }
-                    self.pause(low, high).await;
+                    if human {
+                        self.pause(low, high).await;
+                    }
                 }
             }
             return Ok(());
         }
         // Same reason as the cursor move: the press/release sprite is cosmetic, and
         // awaiting it queues behind the page's main thread.
-
-        self.pause(140.0, 260.0).await; // settle — also lets the highlight overlay render
-        let press = |down: bool| {
-            fire(
-                browser,
-                format!("window.__reverAi && window.__reverAi.setCursorPress({down})"),
-            );
-        };
-        press(true);
         let up = Input::MouseUp { x, y };
+        if !human {
+            visualize(browser, "tapCursor", &[]);
+            self.press(browser, Input::MouseDown { x, y }, up.clone())
+                .await?;
+            return self.release(browser, up).await;
+        }
+        self.pause(140.0, 260.0).await; // settle — also lets the highlight overlay render
+        visualize(browser, "setCursorPress", &[true.into()]);
         self.press(browser, Input::MouseDown { x, y }, up.clone())
             .await?;
         self.pause(45.0, 95.0).await;
-        press(false);
+        visualize(browser, "setCursorPress", &[false.into()]);
         self.release(browser, up).await
     }
 
@@ -410,8 +482,15 @@ impl HumanInput {
         browser: &Arc<dyn Browser>,
         from: Point,
         to: Point,
+        pointer: Pointer,
     ) -> Result<(), String> {
-        self.mouse_move(browser, from.x, from.y).await?;
+        let from = match pointer {
+            Pointer::Human => {
+                self.mouse_move(browser, from.x, from.y).await?;
+                from
+            }
+            Pointer::Direct => self.point_at(browser, from).await?,
+        };
         let down = Input::MouseDown {
             x: from.x,
             y: from.y,
@@ -485,6 +564,7 @@ impl HumanInput {
     ) -> Result<(), String> {
         self.press_key_in(browser, key, modifiers, repeat, None)
             .await
+            .map(|_| ())
     }
 
     /// [`Self::press_key`] in the tab at index `tab`, through that tab's own handle
@@ -497,7 +577,7 @@ impl HumanInput {
         modifiers: &[&str],
         repeat: Option<f64>,
         tab: Option<usize>,
-    ) -> Result<(), String> {
+    ) -> Result<Before, String> {
         // The user's clipboard stays out of an outside agent's reach both ways.
         if is_external() && clipboard_chord(key, modifiers) {
             return Err(CLIPBOARD_KEY_REFUSAL.to_owned());
@@ -545,7 +625,7 @@ impl HumanInput {
             }
             i += 1.0;
         }
-        Ok(())
+        Ok(held.done())
     }
 
     /// Type the text into the focused element as real keyboard input, one
@@ -1078,7 +1158,7 @@ mod tests {
         let human = human_at(10.0, 10.0);
         let started = tokio::time::Instant::now();
         human
-            .press_release(&ctx.browser, 30.0, 40.0, Mouse::default())
+            .press_release(&ctx.browser, 30.0, 40.0, Mouse::default(), Pointer::Human)
             .await
             .unwrap();
         assert_eq!(
@@ -1142,7 +1222,7 @@ mod tests {
         {
             browser.inputs.lock().unwrap().clear();
             human
-                .press_release(&ctx.browser, 1.0, 2.0, mouse)
+                .press_release(&ctx.browser, 1.0, 2.0, mouse, Pointer::Human)
                 .await
                 .unwrap();
             assert_eq!(browser.inputs(), expected, "{mouse:?}");
@@ -1158,7 +1238,7 @@ mod tests {
         };
         assert!(plain.is_plain());
         human
-            .press_release(&ctx.browser, 1.0, 2.0, plain)
+            .press_release(&ctx.browser, 1.0, 2.0, plain, Pointer::Direct)
             .await
             .unwrap();
         assert_eq!(browser.inputs().len(), 2);
@@ -1169,7 +1249,10 @@ mod tests {
         let (browser, ctx) = context(FakeBrowser::new());
         let human = human_at(50.0, 50.0);
         let (from, to) = (Point { x: 50.0, y: 60.0 }, Point { x: 250.0, y: 160.0 });
-        human.drag(&ctx.browser, from, to).await.unwrap();
+        human
+            .drag(&ctx.browser, from, to, Pointer::Human)
+            .await
+            .unwrap();
 
         let inputs = browser.inputs();
         let down = inputs
@@ -1184,6 +1267,36 @@ mod tests {
         // No jitter while held, and the last step is the target itself.
         assert_eq!(held[13], (250.0, 160.0));
         assert_eq!(held[6], (150.0, 110.0));
+        assert_eq!(inputs.last(), Some(&Input::MouseUp { x: 250.0, y: 160.0 }));
+        assert_eq!(human.cursor(), to);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_press_has_no_pause_and_a_direct_drag_keeps_its_held_moves() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let human = human_at(50.0, 50.0);
+        let started = tokio::time::Instant::now();
+        human
+            .press_release(&ctx.browser, 30.0, 40.0, Mouse::default(), Pointer::Direct)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        settle_overlay().await;
+        assert_eq!(
+            browser.overlay(),
+            ["window.__reverAi && window.__reverAi.tapCursor()"]
+        );
+        browser.inputs.lock().unwrap().clear();
+
+        let (from, to) = (Point { x: 50.0, y: 60.0 }, Point { x: 250.0, y: 160.0 });
+        human
+            .drag(&ctx.browser, from, to, Pointer::Direct)
+            .await
+            .unwrap();
+        let inputs = browser.inputs();
+        assert_eq!(inputs[0], Input::MouseMove { x: 50.0, y: 60.0 });
+        assert_eq!(inputs[1], Input::MouseDown { x: 50.0, y: 60.0 });
+        assert_eq!(moves(&inputs[1..]).len(), 14);
         assert_eq!(inputs.last(), Some(&Input::MouseUp { x: 250.0, y: 160.0 }));
         assert_eq!(human.cursor(), to);
     }
@@ -1449,7 +1562,7 @@ mod tests {
         assert_eq!(human.mouse_move(&ctx.browser, 1.0, 1.0).await, failed);
         assert_eq!(
             human
-                .press_release(&ctx.browser, 1.0, 1.0, Mouse::default())
+                .press_release(&ctx.browser, 1.0, 1.0, Mouse::default(), Pointer::Direct)
                 .await,
             failed
         );

@@ -1984,7 +1984,12 @@ impl Browser {
         let agent_wake = wake.clone();
         let (tool_tx, tool_commands) = futures::channel::mpsc::unbounded();
         let tool_tx_app = tool_tx.clone();
-        let tool_browser = Arc::new(bridge::AppBrowser::new(tool_tx, wake.clone()));
+        let page_loads = crate::page_loads::PageLoads::default();
+        let tool_browser = Arc::new(bridge::AppBrowser::new(
+            tool_tx,
+            wake.clone(),
+            page_loads.clone(),
+        ));
         let traffic = Arc::new(Mutex::new(TrafficStore::default()));
         let debug_endpoint = crate::debug::Endpoint::default();
         let (control, intercept, downloads, tool_context) = start_control(
@@ -2018,6 +2023,7 @@ impl Browser {
             },
             window.scale_factor(),
             data_dir().join("servo-profile"),
+            page_loads,
         );
         let held_requests = crate::intercept::Held::default();
         let note = {
@@ -3940,9 +3946,7 @@ impl Browser {
                 if !self.engine.hit_testable(tab) {
                     self.engine.input_waited_out(tab);
                 }
-                for event in events {
-                    self.engine.input(tab, event);
-                }
+                self.engine.tool_input(tab, events);
                 let _ = answer.send(Ok(()));
             } else {
                 self.waiting_inputs.push((tab, events, answer, asked));
@@ -5199,10 +5203,18 @@ impl Browser {
                         .map_err(|error| format!("invalid URL: {error}"))
                         .and_then(|url| tab_control::outside_url_refusal(&url, external))
                         .and_then(|url| {
-                            let tab = self
-                                .resolve_tab(target)
+                            let index = self
+                                .target_index(target)
                                 .ok_or_else(|| bridge::TAB_GONE.to_owned())?;
-                            self.engine.load(tab, url);
+                            if self.tabs[index].asleep {
+                                // Its page opens at the new address. A load sent right after
+                                // it opened at the old one would be dropped.
+                                self.tabs[index].url = url.to_string();
+                                self.wake_tab(index);
+                            } else {
+                                self.wake_tab(index);
+                                self.engine.load(self.tabs[index].id, url);
+                            }
                             Ok(())
                         });
                     let _ = answer.send(loaded);
@@ -5288,9 +5300,7 @@ impl Browser {
                         .detach();
                         continue;
                     }
-                    for event in events {
-                        self.engine.input(tab, event);
-                    }
+                    self.engine.tool_input(tab, events);
                     let _ = answer.send(Ok(()));
                 }
                 Command::InterfaceAsk(op, payload, answer) => {

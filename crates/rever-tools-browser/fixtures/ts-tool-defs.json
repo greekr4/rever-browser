@@ -64,7 +64,7 @@
   },
   {
     "name": "browser_click",
-    "description": "Click the element identified by ref (from the latest browser_snapshot). Scrolls into view, performs a human-like mouse move, then clicks. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+    "description": "Click the element identified by ref (from the latest browser_snapshot). Scrolls into view, then sends a real mouse press and release at its center. Pass human=true on a site that blocks robots. Returns a fresh snapshot of the page the click led to — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -72,6 +72,10 @@
         "ref": {
           "type": "string",
           "description": "Element ref from browser_snapshot, e.g. \"r12\""
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         },
         "tab": {
           "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
@@ -95,7 +99,7 @@
   },
   {
     "name": "browser_hover",
-    "description": "Hover over the element identified by ref (from the latest browser_snapshot). Scrolls into view and performs a human-like mouse move WITHOUT clicking — use it to open hover-triggered dropdown menus, tooltips and mega-navs. Returns a fresh snapshot so the hover-revealed content is visible. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+    "description": "Hover over the element identified by ref (from the latest browser_snapshot). Scrolls into view and moves the real pointer onto it WITHOUT clicking — use it to open hover-triggered dropdown menus, tooltips and mega-navs. Returns a fresh snapshot so the hover-revealed content is visible. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -103,6 +107,10 @@
         "ref": {
           "type": "string",
           "description": "Element ref from browser_snapshot, e.g. \"r12\""
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         },
         "tab": {
           "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
@@ -141,6 +149,10 @@
         },
         "submit": {
           "description": "If true, dispatches an Enter keydown after typing (default false)",
+          "type": "boolean"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
           "type": "boolean"
         },
         "tab": {
@@ -228,6 +240,10 @@
             "y"
           ],
           "description": "End point as fractions of the element box"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -413,7 +429,7 @@
   },
   {
     "name": "browser_click_modified",
-    "description": "Click a ref with a non-default button or click count: right-click to open a context menu, or double-click. browser_click always sends a single left click, and two browser_click calls are seconds apart so the page never pairs them into a double-click. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
+    "description": "Click a ref with a non-default button or click count: right-click to open a context menu, or double-click. browser_click always sends a single left click, and two browser_click calls are never paired into a double-click. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -434,6 +450,10 @@
         "clickCount": {
           "description": "2 for a double-click (default 1)",
           "type": "number"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -455,6 +475,10 @@
         "to": {
           "type": "string",
           "description": "Ref of the drop target, e.g. \"r9\""
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -564,6 +588,10 @@
         "selector": {
           "type": "string",
           "description": "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -581,6 +609,10 @@
         "selector": {
           "type": "string",
           "description": "Selector: a ref (r12), text=Save, text=\"Save\" (exact), role=button[name=\"Save\"], xpath=//button, css=#q or plain CSS such as #q"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -605,6 +637,10 @@
         },
         "submit": {
           "description": "If true, presses Enter after typing (default false)",
+          "type": "boolean"
+        },
+        "human": {
+          "description": "Move the pointer like a person: a pause, an eased path and a held button. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
           "type": "boolean"
         }
       },
@@ -790,7 +826,7 @@
   },
   {
     "name": "browser_wait_for",
-    "description": "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. After a click that navigates, give `loadState` together with a `url` of the new page: right after the click the old page is still loaded, so `loadState` alone holds at once. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
+    "description": "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. `loadState` never holds for a page that is being left: while a navigation goes on it waits for the next page. For a navigation that may start later, give the `url` of the new page too. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

@@ -1074,6 +1074,9 @@ const WHEEL_STEP_PAUSE: Duration = Duration::from_millis(40);
 pub struct SnapshotOptions {
     /// Keep hidden and off-screen nodes instead of summarising them.
     pub full: bool,
+    /// The page loaded a while ago, so what it shows is final: a snapshot without one
+    /// element in view is not taken again.
+    pub settled: bool,
 }
 
 /// Page-space centre and box of an element, in CSS pixels of the viewport.
@@ -1118,11 +1121,18 @@ struct ActionReply {
     options: Vec<String>,
     /// The selector matched no shown element or several: not an error for a wait.
     pending: bool,
+    /// Another element lies over this one. It may be on its way out.
+    covered: bool,
 }
 
 /// The most of a page's error text that reaches the caller. The page script keeps
 /// its own errors short, but a page can rewrite the built-ins it uses.
 const MAX_ERROR_CHARS: usize = 2_000;
+
+/// How often an element under another one is looked at, and the time in between: about
+/// a second in all.
+const COVERED_LOOKS: u32 = 20;
+const COVERED_PAUSE: Duration = Duration::from_millis(50);
 
 fn cut_error(error: String) -> String {
     match error.char_indices().nth(MAX_ERROR_CHARS) {
@@ -1143,8 +1153,17 @@ async fn run_action(
         argument.insert("action".to_owned(), action.into());
         argument.insert("value".to_owned(), value);
     }
-    let reply: ActionReply =
-        script_result(evaluate_in(browser, chain, &script_call("act", &target)).await?)?;
+    let call = script_call("act", &target);
+    let mut looks = 1;
+    let reply = loop {
+        let reply: ActionReply = script_result(evaluate_in(browser, chain, &call).await?)?;
+        // A dialog the step before closed fades out for a moment.
+        if !reply.covered || looks == COVERED_LOOKS {
+            break reply;
+        }
+        looks += 1;
+        sleep(COVERED_PAUSE).await;
+    };
     match reply.error {
         // On no match the available options come back in the error, so the
         // caller can retry without another snapshot.
@@ -1455,14 +1474,16 @@ impl Snapshotter {
         // A cold load of a heavy page produced exactly this - zero refs, while the
         // very next snapshot found 25. The agent's first look at a page is the one
         // that shapes the rest of the session, so an empty first look is expensive.
-        let looks_unsettled =
-            !opts.full && first.stats.refs == 0 && first.stats.hidden + first.stats.offscreen > 0;
+        let looks_unsettled = !opts.full
+            && !opts.settled
+            && first.stats.refs == 0
+            && first.stats.hidden + first.stats.offscreen > 0;
         if !looks_unsettled {
             return Ok(first);
         }
 
-        // shortcut: a flat pause, because the engine reports no network-idle signal
-        // to wait on; wait on that instead once `Browser` can say when a page is idle.
+        // shortcut: a flat pause, since the end of a load says nothing about the end of
+        // the layout after it.
         sleep(self.settle_delay).await;
         let mut second = self.capture_snapshot(browser, opts).await?;
         if second.url == first.url {
@@ -1883,7 +1904,8 @@ mod tests {
     }
 
     fn snap(snapshotter: &Snapshotter, browser: &FakeBrowser, full: bool) -> SnapshotResult {
-        block_on(snapshotter.take_snapshot(browser, SnapshotOptions { full })).unwrap()
+        let settled = false;
+        block_on(snapshotter.take_snapshot(browser, SnapshotOptions { full, settled })).unwrap()
     }
 
     /// One capture of a single page.
@@ -2768,6 +2790,22 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_loaded_a_while_ago_is_not_reread() {
+        let mut page = Page::new();
+        page.el(2, 3, "button", "Below", [0.0, 1000.0, 100.0, 40.0]);
+        let browser = FakeBrowser::with_captures([page.payload()]);
+        let opts = SnapshotOptions {
+            full: false,
+            settled: true,
+        };
+
+        let result = block_on(snapshotter().take_snapshot(&browser, opts)).unwrap();
+
+        assert_eq!(result.stats.offscreen, 1);
+        assert_eq!(browser.calls().len(), 2); // capture + setRefs
+    }
+
+    #[test]
     fn full_snapshot_does_not_reread() {
         let mut page = Page::new();
         page.el(
@@ -3064,6 +3102,20 @@ mod tests {
         );
         assert!(block_on(snapshotter.scroll_ref_by(&browser, "r1", f64::INFINITY)).is_err());
         assert!(browser.inputs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_selector_under_a_dialog_that_fades_out_is_looked_at_again() {
+        let covered = json!({ "covered": true, "error": "the element is covered by dialog" });
+        let point = json!({ "ok": { "x": 5, "y": 6 } });
+        let browser =
+            FakeBrowser::default().with_actions([covered.clone(), covered.clone(), point]);
+        assert_eq!(block_on(point_for_selector(&browser, "#a")).unwrap().x, 5.0);
+
+        let always = (0..COVERED_LOOKS).map(|_| covered.clone());
+        let browser = FakeBrowser::default().with_actions(always);
+        let error = block_on(point_for_selector(&browser, "#a")).unwrap_err();
+        assert_eq!(error, "the element is covered by dialog");
     }
 
     #[test]

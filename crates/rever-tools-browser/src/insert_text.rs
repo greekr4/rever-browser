@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::browser::{scan_tab_refusal, snapshot_after_in};
 use crate::gestures::snapshotter_for;
+use crate::page_wait::Expect;
 use crate::{Args, schema, tab_ref_schema, tab_target};
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -61,7 +62,7 @@ pub(crate) async fn commit(
     if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
         return Ok(refusal);
     }
-    let _held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
+    let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
     let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
     let insert = Insert {
         text,
@@ -87,7 +88,9 @@ pub(crate) async fn commit(
         return Err(field.refusal().into());
     }
     let done = format!("{verb} {} char(s) into {into}", text.chars().count());
-    Ok(snapshot_after_in(ctx, tab.as_ref(), &done).await)
+    // The next gesture does not wait for this snapshot.
+    let before = held.done();
+    snapshot_after_in(ctx, tab.as_ref(), &before, Expect::DELAYED, &done).await
 }
 
 gesture_tool!(
