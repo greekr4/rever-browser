@@ -94,6 +94,13 @@ impl Before {
         self.page.as_ref().map(|(_, state)| state)
     }
 
+    /// Tells the documents of the tabs apart.
+    pub(crate) fn document(&self) -> Option<(u64, u64)> {
+        self.page
+            .as_ref()
+            .map(|(id, state)| (*id, state.navigations))
+    }
+
     /// What the engine knows of the page now.
     pub(crate) fn look(&self, browser: &dyn Browser) -> Option<LoadState> {
         browser.load_state(self.page.as_ref()?.0)
@@ -638,8 +645,28 @@ mod tests {
             .await
             .unwrap();
         // The engine ignores a move to the place the pointer is at.
-        let moves = [100.0, 100.5].map(|x| Input::MouseMove { x, y: 50.0 });
-        assert_eq!(browser.inputs(), moves);
+        let to = |x| Input::MouseMove { x, y: 50.0 };
+        let corner = Input::MouseMove { x: 1.0, y: 1.0 };
+        assert_eq!(
+            browser.inputs(),
+            [corner.clone(), to(100.0), corner, to(100.5)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_hover_of_a_page_comes_in_over_the_corner() {
+        // A menu that is open must not see the pointer leave.
+        let (browser, ctx) = told(vec![(0, idle(), page("old"))]).await;
+        for _ in 0..2 {
+            call(&BrowserHover, &ctx, json!({ "ref": "r1" }))
+                .await
+                .unwrap();
+        }
+        let moves = [(1.0, 1.0), (100.0, 50.0), (100.5, 50.0)];
+        assert_eq!(
+            browser.inputs(),
+            moves.map(|(x, y)| Input::MouseMove { x, y })
+        );
     }
 
     #[tokio::test(start_paused = true)]

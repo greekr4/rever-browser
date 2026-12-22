@@ -18,7 +18,7 @@ use rever_snapshot::snapshot::{
     focus_selector_secret, point_for_selector, point_to_type_into,
 };
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{Browser, LoadState, ToolContext};
+use rever_tools_api::tool::{Browser, Input, LoadState, ToolContext};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -271,6 +271,16 @@ const DROPPED: &str = "The page dropped the press because it had not painted any
 /// What a dropped press says when its page is gone.
 const ANOTHER_PAGE: &str = "The page went on to another one before the press. Nothing was pressed. Take a snapshot, then try again.";
 
+/// Let the pointer come into the page over its corner. Servo sends `mouseenter` only when
+/// the pointer was over another element of the same page before.
+async fn come_in(ctx: &ToolContext, held: &TabHold) -> Result<(), String> {
+    let corner = Input::MouseMove { x: 1.0, y: 1.0 };
+    ctx.browser.input(corner).await?;
+    // Of two moves in one frame the page sees the last one.
+    held.before.lost_input(ctx.browser.as_ref()).await;
+    Ok(())
+}
+
 /// The shared start of every pointer gesture: the cursor goes to the point, after a
 /// thinking pause and along a path for [`Pointer::Human`], then the overlay flash.
 /// Returns where the cursor is.
@@ -287,6 +297,7 @@ async fn approach(
         x: point.x,
         y: point.y,
     };
+    let first = human.enters(held.before.document());
     let at = match pointer {
         Pointer::Human => {
             human.thinking_pause().await;
@@ -297,6 +308,9 @@ async fn approach(
             if point.scrolled {
                 let page = ctx.browser.as_ref();
                 held.before.next_frame(page, SCROLLED_FRAME).await;
+            }
+            if first && action == "hover" {
+                come_in(ctx, held).await?;
             }
             human.point_at(&ctx.browser, to).await?
         }
@@ -367,6 +381,7 @@ async fn rest(ctx: &ToolContext, held: &TabHold, at: Point) -> Result<(), String
     let lost = |state: &LoadState| state.moves_lost;
     if held.before.look(page).as_ref().map(lost) > held.before.state().map(lost) {
         held.before.next_frame(page, FIRST_FRAME).await;
+        come_in(ctx, held).await?;
         human(ctx).point_at(&ctx.browser, at).await?;
     }
     Ok(())

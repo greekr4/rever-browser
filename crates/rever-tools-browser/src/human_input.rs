@@ -73,6 +73,8 @@ pub struct HumanInput {
     release: Mutex<Option<(Option<u64>, Input)>>,
     /// Where and when the last press ended.
     last_press: Mutex<Option<(tokio::time::Instant, Point)>>,
+    /// The document the pointer was over last ([`Self::enters`]).
+    over: Mutex<Option<(u64, u64)>>,
 }
 
 /// The engine makes a double click of two presses on one spot closer than this.
@@ -205,6 +207,7 @@ impl Default for HumanInput {
             gestures: Mutex::default(),
             release: Mutex::default(),
             last_press: Mutex::default(),
+            over: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -376,6 +379,15 @@ impl HumanInput {
         browser.input(Input::MouseMove { x, y }).await?;
         *lock(&self.cursor) = Point { x, y };
         Ok(Point { x, y })
+    }
+
+    /// Note the document the pointer goes over now. Whether it is another one than last
+    /// time; `false` when the engine does not tell documents apart.
+    pub fn enters(&self, document: Option<(u64, u64)>) -> bool {
+        let Some(document) = document else {
+            return false;
+        };
+        lock(&self.over).replace(document) != Some(document)
     }
 
     /// The page handled the last press only now: a double click is counted from here.
