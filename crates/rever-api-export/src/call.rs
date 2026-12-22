@@ -22,8 +22,8 @@ use crate::bundle::{
     is_sign_in_path, walks,
 };
 
-/// How long one request may take.
-pub const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one request may take, as long as the Client shelf waits for the same call.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// The most bytes of a body a result carries.
 pub const BODY_MAX: usize = 64 * 1024;
 
