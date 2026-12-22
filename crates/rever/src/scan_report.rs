@@ -989,14 +989,10 @@ pub(crate) fn api_source(
         .retain(|c| c.value.starts_with('/') || on_site(&c.value));
     found.sockets.retain(|s| on_site(&s.url));
     // `/users/me` that a script spells out is not the `/users/{id}` next to it.
-    let spelled: HashSet<(String, String)> = found
-        .endpoints
-        .iter()
-        .map(|e| (e.method.clone(), bare_path(&e.url).to_owned()))
-        .collect();
+    let spelled: HashSet<&str> = found.endpoints.iter().map(|e| bare_path(&e.url)).collect();
     let rest: Vec<ApiEndpoint> = seen
         .iter()
-        .filter(|ep| !spelled.contains(&(ep.method.clone(), bare_path(&ep.path).to_owned())))
+        .filter(|ep| !spelled.contains(bare_path(&ep.path)))
         .cloned()
         .collect();
     for e in &mut found.endpoints {
@@ -1651,7 +1647,9 @@ api(`/api/orders/${number}/track`);
 api(`/api/export/${id}.txt`);
 api('/api/users/me');
 api(`/api/users/${id}`);
-api('/api/report', init);"
+api('/api/report', init);
+api('/api/carts/mine', init);
+api(`/api/carts/${id}`);"
                         .to_owned(),
                 ),
                 response_body_base64: Some(false),
@@ -1670,6 +1668,7 @@ api('/api/report', init);"
                 seen(origin, "GET", "/api/export/7.csv"),
                 seen(origin, "GET", "/api/users/me"),
                 seen(origin, "POST", "/api/report"),
+                seen(origin, "GET", "/api/carts/mine"),
             ],
             &calls,
         );
@@ -1688,6 +1687,8 @@ api('/api/report', init);"
                 ("GET", "/api/users/me", true),
                 ("GET", "/api/users/{id}", false),
                 ("?", "/api/report", true),
+                ("?", "/api/carts/mine", true),
+                ("GET", "/api/carts/{id}", false),
             ]
         );
     }

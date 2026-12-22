@@ -11,12 +11,12 @@
 //! function, and a URL whose start the page computes, are left out. Use a real parser
 //! (oxc, swc) if bundles need more.
 
-use std::cell::OnceCell;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 
 /// One endpoint a script calls or describes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,7 +33,8 @@ pub struct SourceEndpoint {
     pub line: usize,
     /// Every mention is inside a comment: code that was commented out.
     pub commented: bool,
-    /// The scan saw this call in traffic. Set by the caller, which holds the traffic.
+    /// The scan saw this call in traffic, or with [`UNKNOWN_METHOD`] a call of its path.
+    /// Set by the caller, which holds the traffic.
     pub seen: bool,
 }
 
@@ -103,12 +104,27 @@ pub const UNKNOWN_METHOD: &str = "?";
 /// Stands for a helper's own argument in the URL it asks for.
 const HOLE: &str = "\0";
 
-/// How much of one call, or of a helper before its request, is read.
+/// How much of one call is read.
 const SPAN: usize = 4096;
-/// The most helpers, values of one name, calls and functions that a pass reads, so that a
-/// script written to be slow costs a bounded time.
+/// A longer text is no URL: a picture in base64 also starts with `/`.
+const MAX_URL: usize = 2048;
+/// The most helpers of a pass and values of one name.
 const MAX_NAMES: usize = 200;
-const MAX_CALLS: usize = 20_000;
+/// What one pass may read, in bytes. The app gives it 16 MiB at most, and 16 MiB of real
+/// libraries take half of this. A script written to be slow is read again and again: it ends
+/// the pass, which then has what it found so far.
+const STEPS: usize = 400_000_000;
+
+thread_local! {
+    /// What is left for the pass of this thread.
+    static LEFT: Cell<usize> = const { Cell::new(STEPS) };
+}
+
+/// Takes `steps` from the pass. False when it has none left.
+fn spend(steps: usize) -> bool {
+    LEFT.set(LEFT.get().saturating_sub(steps));
+    LEFT.get() > 0
+}
 
 /// A string literal in any of the three quotes, quotes included.
 const LIT: &str = r#"'[^'\n]*'|"[^"\n]*"|`[^`]*`"#;
@@ -135,8 +151,10 @@ struct Patterns {
     /// The start of `API = {`.
     owner: Regex,
     socket: Regex,
-    /// `function api(path`, `api = async (path` or `api = path =>`.
+    /// Before the parameters of a function, its name: `function api` or `api = async`.
     function: Regex,
+    /// The first parameter of `(path, options)` or of `path =>`.
+    param: Regex,
     /// `method: 'POST'`, `method: on ? 'PUT' : 'DELETE'` or a `method` that is no literal.
     method_entry: Regex,
     /// A `method` that a function sets.
@@ -170,8 +188,9 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     owner: re(&format!(r"(?P<name>{IDENT})\s*=\s*$")),
     socket: re(r#"['"`](?P<url>wss?://[^'"`\s]+)['"`]"#),
     function: re(&format!(
-        r"(?-u)(?:\bfunction\s+(?P<declared>{IDENT})\s*|(?P<name>{IDENT})\s*=\s*(?:async\b\s*)?(?:function\b\s*)?)(?P<open>\()\s*(?P<param>{IDENT})?|(?P<short>{IDENT})\s*=\s*(?:async\s+)?(?P<only>{IDENT})\s*=>"
+        r"(?:\bfunction\s+(?P<declared>{IDENT})|(?P<name>{IDENT})\s*=\s*(?:async\b\s*)?(?:function\b)?)\s*$"
     )),
+    param: re(&format!(r"^\(?\s*(?P<param>{IDENT})")),
     method_entry: re(&format!(
         r#"(?s)^['"]?method['"]?\s*(?:$|:\s*(?:(?:[^?]*\?\s*['"`](?P<then>(?i:{VERBS}))['"`]\s*:\s*)?['"`](?P<verb>(?i:{VERBS}))['"`]$)?)"#
     )),
@@ -187,23 +206,32 @@ fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
 }
 
+/// The word that `text` ends with, white space after it left out.
+fn last_word(text: &str) -> &str {
+    let text = text.trim_end();
+    let word = text.bytes().rev().take_while(|c| is_word(*c)).count();
+    &text[text.len() - word..]
+}
+
 /// Where the string or the regex literal that opens at `at` ends. None when its line
 /// ends first, or a regex is too long to be one.
 fn literal_end(text: &[u8], at: usize) -> Option<usize> {
     let regex = text[at] == b'/';
     let (mut class, mut i) = (false, at + 1);
-    while !(regex && i > at + SPAN / 8) {
-        match *text.get(i)? {
-            b'\n' => return None,
-            b'\\' => i += 1,
-            b'[' if regex => class = true,
-            b']' => class = false,
-            c if c == text[at] && !class => return Some(i + 1),
+    let end = loop {
+        match text.get(i) {
+            None | Some(b'\n') => break None,
+            Some(_) if regex && i > at + SPAN / 8 => break None,
+            Some(b'\\') => i += 1,
+            Some(b'[') if regex => class = true,
+            Some(b']') => class = false,
+            Some(c) if *c == text[at] && !class => break Some(i + 1),
             _ => {}
         }
         i += 1;
-    }
-    None
+    };
+    spend(i - at);
+    end
 }
 
 /// Where the template literal that opens at `at` ends, the code and the templates inside
@@ -224,7 +252,22 @@ fn template_end(text: &[u8], at: usize) -> usize {
             _ => {}
         }
     }
+    spend(i - at);
     i.min(text.len())
+}
+
+/// Where the text of a template that goes on at `i` ends, and whether a `${` ends it.
+fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
+    while let Some(c) = text.get(i) {
+        i += 1;
+        match c {
+            b'\\' => i += 1,
+            b'`' => return (i, false),
+            b'$' if text.get(i) == Some(&b'{') => return (i + 1, true),
+            _ => {}
+        }
+    }
+    (text.len(), false)
 }
 
 /// Walks JavaScript token by token, white space left out: a comment, a string, a template,
@@ -249,9 +292,8 @@ impl Iterator for Tokens<'_> {
     type Item = (u8, Range<usize>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let bytes = self.text.as_bytes();
-        let rest = &bytes[self.at..];
-        let start = self.at + rest.iter().position(|c| !c.is_ascii_whitespace())?;
+        let (bytes, from) = (self.text.as_bytes(), self.at);
+        let start = bytes.len() - bytes[from..].trim_ascii_start().len();
         let comment = match bytes[start..] {
             [b'/', b'/', ..] => "\n",
             [b'/', b'*', ..] => "*/",
@@ -260,9 +302,9 @@ impl Iterator for Tokens<'_> {
         if !comment.is_empty() {
             let end = self.text[start + 2..].find(comment);
             self.at = end.map_or(bytes.len(), |end| start + 2 + end + comment.len());
-            return Some((b'#', start..self.at));
+            return spend(self.at - from).then_some((b'#', start..self.at));
         }
-        self.at = match bytes[start] {
+        self.at = match *bytes.get(start)? {
             b'`' => template_end(bytes, start),
             b'/' if self.value => start + 1,
             b'\'' | b'"' | b'/' => literal_end(bytes, start).unwrap_or(start + 1),
@@ -276,7 +318,8 @@ impl Iterator for Tokens<'_> {
             [c] => is_word(*c) || matches!(c, b')' | b']' | b'}'),
             _ => true,
         };
-        Some((bytes[start], start..self.at))
+        // A token costs more than its bytes.
+        spend(self.at - from + 8).then_some((bytes[start], start..self.at))
     }
 }
 
@@ -318,14 +361,25 @@ fn split_top(text: &str, sep: u8) -> Vec<&str> {
     }
 }
 
-/// A function with a name.
-struct Function<'a> {
-    name: &'a str,
-    /// Where the name stands.
-    at: usize,
-    /// Its first parameter.
-    param: Option<&'a str>,
-    code: Range<usize>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `{}`, with the `()` before it: `for (const a of b) {}`.
+    Code,
+    /// A function with its parameters.
+    Function,
+    /// `()` or `[]` of an expression. A name in it belongs to the block around it.
+    Group,
+    /// `{}` or `[]` that is given a value: `const { get } = api`.
+    Pattern,
+}
+
+struct Block {
+    kind: Kind,
+    range: Range<usize>,
+    /// Where the code of a function starts, after its parameters.
+    code: usize,
+    /// The block around it.
+    parent: usize,
 }
 
 /// One captured script: its URL and its text.
@@ -336,47 +390,124 @@ struct Source<'a> {
     comment: Vec<bool>,
     /// The offset of every `\n` of `body`, so a line costs a search, not a count.
     newlines: Vec<usize>,
-    /// Every `{}` of the code. The first one is the whole script.
-    blocks: Vec<Range<usize>>,
-    /// Where the innermost block changes, with the block from there on.
-    scopes: Vec<(usize, usize)>,
-    /// Read when a call is found: most scripts have none.
-    functions: OnceCell<Vec<Function<'a>>>,
+    /// In the order of their start. The first one is the whole script.
+    blocks: Vec<Block>,
 }
 
 impl<'a> Source<'a> {
     fn new(url: &'a str, body: &'a str) -> Self {
-        let mut comment = vec![false; body.len()];
-        let whole = Range {
-            start: 0,
-            end: body.len(),
+        let mut src = Self {
+            url,
+            body,
+            comment: vec![false; body.len()],
+            newlines: body.match_indices('\n').map(|(at, _)| at).collect(),
+            blocks: Vec::new(),
         };
-        let (mut blocks, mut scopes) = (vec![whole], vec![(0, 0)]);
-        let mut open = vec![0];
-        for (token, at) in Tokens::new(body) {
-            match token {
-                b'#' => comment[at].fill(true),
-                b'{' => {
-                    open.push(blocks.len());
-                    scopes.push((at.start, blocks.len()));
-                    blocks.push(at.start..body.len());
+        // The brackets that are open, each with its block. `=` is the code after a `=>`
+        // that has no `{}`, a backtick the code in a template.
+        let mut open = vec![(b'{', src.add(Kind::Code, 0, 0))];
+        let mut tokens = Tokens::new(body);
+        // The token before, and the block whose code comes next.
+        let (mut last, mut head) = (0..0, None);
+        loop {
+            let value = tokens.value;
+            let Some((token, at)) = tokens.next() else {
+                return src;
+            };
+            if token == b'#' {
+                src.comment[at].fill(true);
+                continue;
+            }
+            // A line that starts with a word is a new statement.
+            let ends = matches!(token, b',' | b';' | b')' | b']' | b'}')
+                || (value && is_word(token) && body[last.end..at.start].contains('\n'));
+            // `}` also closes what a misread token left open.
+            while let Some(&(bracket, block)) = open.last()
+                && (ends && bracket == b'=' || token == b'}' && matches!(bracket, b'(' | b'['))
+            {
+                src.blocks[block].range.end = at.start;
+                open.pop();
+            }
+            let (bracket, around) = open.last().copied().unwrap_or_default();
+            if body.as_bytes()[at.start..].starts_with(b"=>") {
+                head = head.or_else(|| Some(src.add(Kind::Function, last.start, around)));
+                tokens.at = at.end + 1;
+                continue;
+            }
+            let block = head.take();
+            let around = block.unwrap_or(around);
+            if let Some(block) = block {
+                if src.blocks[block].kind == Kind::Function {
+                    src.blocks[block].code = at.start;
                 }
-                b'}' if open.len() > 1 => {
-                    blocks[open.pop().unwrap_or_default()].end = at.end;
-                    scopes.push((at.end, open.last().copied().unwrap_or_default()));
+                if token != b'{' {
+                    open.push((b'=', block));
+                }
+            }
+            match (token, bracket) {
+                (b'{', _) => {
+                    let block = block.unwrap_or_else(|| src.add(Kind::Code, at.start, around));
+                    open.push((token, block));
+                }
+                (b'(' | b'[', _) => open.push((token, src.add(Kind::Group, at.start, around))),
+                (b'`', _) | (b'}', b'`') => {
+                    let (end, code) = template_text(body.as_bytes(), at.start + 1);
+                    (tokens.at, tokens.value) = (end, !code);
+                    match (token, code) {
+                        (b'`', true) => open.push((token, around)),
+                        (b'}', false) => drop(open.pop()),
+                        _ => {}
+                    }
+                }
+                (b')', b'(') | (b']', b'[') | (b'}', b'{') if open.len() > 1 => {
+                    open.pop();
+                    head = src.close(around, at.end);
                 }
                 _ => {}
             }
+            last = at.start..tokens.at;
         }
-        Self {
-            url,
-            body,
-            comment,
-            newlines: body.match_indices('\n').map(|(at, _)| at).collect(),
-            blocks,
-            scopes,
-            functions: OnceCell::new(),
+    }
+
+    fn add(&mut self, kind: Kind, start: usize, parent: usize) -> usize {
+        // It takes memory, too.
+        spend(64);
+        self.blocks.push(Block {
+            kind,
+            range: start..self.body.len(),
+            code: start,
+            parent,
+        });
+        self.blocks.len() - 1
+    }
+
+    /// Ends a block at its closing bracket. Gives it back when its code comes next.
+    fn close(&mut self, at: usize, end: usize) -> Option<usize> {
+        let (body, last) = (self.body, at + 1 == self.blocks.len());
+        let block = &mut self.blocks[at];
+        block.range.end = end;
+        let next = body[end..].trim_start();
+        let start = block.range.start;
+        match body.as_bytes()[start] {
+            b'(' if block.kind == Kind::Group
+                && (next.starts_with('{') || next.starts_with("=>")) =>
+            {
+                block.kind = match last_word(&body[..start]) {
+                    "if" | "for" | "while" | "switch" | "with" | "await" => Kind::Code,
+                    _ => Kind::Function,
+                };
+                return Some(at);
+            }
+            b'{' | b'[' if given(next) || next.starts_with("of ") || imported(next).is_some() => {
+                block.kind = Kind::Pattern;
+            }
+            _ => {}
         }
+        if last && block.kind == Kind::Group {
+            // Nothing asks for it.
+            self.blocks.pop();
+        }
+        None
     }
 
     fn line(&self, at: usize) -> usize {
@@ -395,57 +526,113 @@ impl<'a> Source<'a> {
             .collect()
     }
 
-    /// The innermost block around `at`, itself when `at` is its `{`.
-    fn block(&self, at: usize) -> &Range<usize> {
-        let next = self.scopes.partition_point(|&(from, _)| from <= at);
-        &self.blocks[self.scopes[next - 1].1]
+    /// The text right before `at`.
+    fn before(&self, at: usize) -> &'a str {
+        &self.body[self.body.floor_char_boundary(at.saturating_sub(SPAN / 16))..at]
     }
 
-    /// The functions around `at` whose name is at most [`SPAN`] bytes before it, the
-    /// outermost first.
-    fn functions_around(&self, at: usize) -> Vec<&Function<'a>> {
-        let all = self.functions.get_or_init(|| {
-            let headers = PATTERNS.function.captures_iter(self.body).take(MAX_CALLS);
-            headers.filter_map(|caps| self.function(&caps)).collect()
-        });
-        let near = all.partition_point(|f| f.at + SPAN < at)..all.partition_point(|f| f.at < at);
-        all[near].iter().filter(|f| f.code.contains(&at)).collect()
+    /// The blocks around `at`, the innermost first.
+    fn around(&self, at: usize) -> impl Iterator<Item = usize> {
+        let last = self.blocks.partition_point(|b| b.range.start <= at) - 1;
+        let parent = |&b: &usize| (b > 0 && spend(1)).then(|| self.blocks[b].parent);
+        std::iter::successors(Some(last), parent)
+            .filter(move |&b| self.blocks[b].range.contains(&at))
     }
 
-    fn function(&self, caps: &Captures<'a>) -> Option<Function<'a>> {
-        let name = ["declared", "name", "short"]
-            .iter()
-            .find_map(|name| caps.name(name))?;
-        let mut start = caps.get(0)?.end();
-        if let Some(open) = caps.name("open") {
-            let signature = span(&self.body[open.end()..]);
-            start = open.end() + top(signature, b"") + 1;
-            let code = self.body.get(start..)?.trim_start();
-            let block = code.starts_with('{').then_some(code);
-            start = self.body.len() - code.strip_prefix("=>").or(block)?.len();
-        }
-        start = self.body.len() - self.body[start..].trim_start().len();
-        let code = &self.body[start..];
-        let code = if code.starts_with('{') {
-            self.block(start).clone()
-        } else {
-            start..start + top(span(code), b",;")
+    /// The block that a name at `at` is declared in.
+    fn block(&self, at: usize) -> usize {
+        let scope = |&b: &usize| matches!(self.blocks[b].kind, Kind::Code | Kind::Function);
+        self.around(at).find(scope).unwrap_or(0)
+    }
+
+    /// The first parameter, when `block` is a function that has one.
+    fn param(&self, block: usize) -> Option<&'a str> {
+        let block = &self.blocks[block];
+        let caps = PATTERNS
+            .param
+            .captures(&self.body[block.range.start..block.code])?;
+        caps.name("param").map(|param| param.as_str())
+    }
+
+    /// The name of the function `block`, and where it stands.
+    fn name(&self, block: usize) -> Option<(usize, &'a str)> {
+        let start = self.blocks[block].range.start;
+        let before = self.before(start);
+        let caps = PATTERNS.function.captures(before)?;
+        let name = caps.name("declared").or(caps.name("name"))?;
+        Some((start - before.len() + name.start(), name.as_str()))
+    }
+
+    /// The blocks where `part` gives `name` a meaning of its own: a declaration, a
+    /// parameter, or an assignment, which is true. An import from the script `home` is
+    /// none.
+    fn bound(&self, name: &str, part: Range<usize>, home: &str) -> Vec<(usize, bool)> {
+        spend(part.len());
+        let meaning = |(at, _): (usize, &str)| {
+            let at = part.start + at;
+            let (before, after) = (&self.body[..at], &self.body[at + name.len()..]);
+            // A longer word, `x.name`, and `?name=` in a URL.
+            let longer = |c: &u8| is_word(*c) || matches!(c, b'?' | b'&');
+            if before.as_bytes().last().is_some_and(longer)
+                || after.as_bytes().first().is_some_and(|c| is_word(*c))
+                || (before.ends_with('.') && !before.ends_with("..."))
+                || self.commented(at)
+                || !spend(64)
+            {
+                return None;
+            }
+            let next = after.trim_start();
+            let declared = matches!(
+                last_word(before),
+                "const" | "let" | "var" | "function" | "class" | "import"
+            );
+            let set = given(next);
+            let mut list = at..at + name.len();
+            if !declared && !set && !next.starts_with("=>") {
+                // A parameter, or a name in `{ get } = api`.
+                if !next.starts_with([',', ')', '}', ']']) {
+                    return None;
+                }
+                let own =
+                    |&b: &usize| at < self.blocks[b].code || self.blocks[b].kind == Kind::Pattern;
+                list = self.blocks[self.around(at).find(own)?].range.clone();
+            }
+            if imported(&self.body[list.end..]) == Some(home) {
+                return None;
+            }
+            let block = self.block(list.start);
+            Some((block, set && !declared && at >= self.blocks[block].code))
         };
-        let param = caps.name("param").or(caps.name("only"));
-        Some(Function {
-            name: name.as_str(),
-            at: name.start(),
-            param: param.map(|param| param.as_str()),
-            code,
-        })
+        let text = &self.body[part.clone()];
+        text.match_indices(name).filter_map(meaning).collect()
     }
 }
 
+/// `text` goes on with `=`, not with `==` or `=>`.
+fn given(text: &str) -> bool {
+    text.starts_with('=') && !text.starts_with("==") && !text.starts_with("=>")
+}
+
+/// The file name in `from './client.js'` at the start of `text`.
+fn imported(text: &str) -> Option<&str> {
+    let next = text.trim_start();
+    spend(text.len() - next.len());
+    let from = next.strip_prefix("from")?.trim_start();
+    let quoted = from.starts_with(['\'', '"']);
+    let end = quoted.then(|| literal_end(from.as_bytes(), 0))??;
+    Some(file_name(unquote(&from[..end])))
+}
+
+fn file_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    &path[path.rfind('/').map_or(0, |at| at + 1)..]
+}
+
 /// Where a name is known: one block of one script.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
     script: usize,
-    block: Range<usize>,
+    block: usize,
 }
 
 impl Scope {
@@ -453,9 +640,9 @@ impl Scope {
     /// top level, but the short names of minified code mean another thing in each.
     fn covers(&self, name: &str, script: usize, at: usize, sources: &[Source]) -> bool {
         if self.script == script {
-            self.block.contains(&at)
+            sources[script].blocks[self.block].range.contains(&at)
         } else {
-            self.block == sources[self.script].blocks[0] && name.len() > 2
+            self.block == 0 && name.len() > 2
         }
     }
 }
@@ -469,15 +656,15 @@ impl Constants {
     fn new(sources: &[Source]) -> Self {
         let mut constants = Self::default();
         for (script, src) in sources.iter().enumerate() {
-            let before = |at: usize| {
-                &src.body[src.body.floor_char_boundary(at.saturating_sub(SPAN / 16))..at]
-            };
             for at in PATTERNS
                 .url_start
                 .find_iter(src.body)
-                .map(|start| start.start())
+                .map(|url| url.start())
             {
-                let Some(caps) = PATTERNS.given.captures(before(at)) else {
+                if !spend(SPAN / 8) {
+                    return constants;
+                }
+                let Some(caps) = PATTERNS.given.captures(src.before(at)) else {
                     continue;
                 };
                 let (bytes, mut block) = (src.body.as_bytes(), src.block(at));
@@ -491,24 +678,21 @@ impl Constants {
                     .to_owned();
                 if let Some(key) = caps.name("key") {
                     // `API.orders` for the key of `const API = { orders: '/api/orders' }`.
-                    let Some(owner) = PATTERNS.owner.captures(before(block.start)) else {
+                    let start = src.blocks[block].range.start;
+                    let Some(owner) = PATTERNS.owner.captures(src.before(start)) else {
                         continue;
                     };
                     name = format!("{}.{}", &owner["name"], key.as_str());
-                    block = src.block(block.start.saturating_sub(1));
+                    block = src.block(start.saturating_sub(1));
                 }
                 let start = |name: &str| constants.get(name, script, at, sources);
                 let url = url_of(&src.body[at..end], None, start);
-                let scope = Scope {
-                    script,
-                    block: block.clone(),
-                };
                 let known = constants.0.entry(name).or_default();
                 if let Some(url) = url
                     && !src.commented(at)
                     && known.len() < MAX_NAMES
                 {
-                    known.push((scope, url));
+                    known.push((Scope { script, block }, url));
                 }
             }
         }
@@ -520,9 +704,10 @@ impl Constants {
     /// constant.
     fn get(&self, name: &str, script: usize, at: usize, sources: &[Source]) -> Option<String> {
         let known = self.0.get(name)?.iter();
+        let size = |scope: &Scope| sources[scope.script].blocks[scope.block].range.len();
         known
             .filter(|(scope, _)| scope.covers(name, script, at, sources))
-            .min_by_key(|(scope, _)| (scope.script != script, scope.block.len()))
+            .min_by_key(|(scope, _)| (scope.script != script, size(scope)))
             .map(|(_, url)| url.clone())
     }
 }
@@ -578,6 +763,9 @@ fn url_of(
     let parts = pieces(expr);
     let mut url = String::new();
     for (i, part) in parts.iter().enumerate() {
+        if url.len() > MAX_URL {
+            return None;
+        }
         let code = match part {
             Piece::Text(text) => {
                 url.push_str(text);
@@ -592,7 +780,7 @@ fn url_of(
             url.push_str(HOLE);
         } else if i == 0 {
             url = constant(code)?;
-        } else if PATTERNS.path_name.is_match(code) {
+        } else if Some(code) != param && PATTERNS.path_name.is_match(code) {
             // `${BASE}/${path}`: the path is not known here.
             return None;
         } else if segment {
@@ -604,7 +792,14 @@ fn url_of(
             return None;
         }
     }
-    (!url.is_empty()).then_some(url)
+    // What the URL holds is copied, not read.
+    (!url.is_empty() && url.len() <= MAX_URL && spend(url.len())).then_some(url)
+}
+
+/// `form` with `url` in its [`HOLE`]s. None when that is too long for a URL.
+fn fill(form: &str, url: &str) -> Option<String> {
+    let len = form.len() + form.matches(HOLE).count() * url.len();
+    (len <= MAX_URL).then(|| form.replace(HOLE, url))
 }
 
 /// The methods that the options in `args` name: None when they name none, and an empty
@@ -650,15 +845,6 @@ fn named_methods(args: &[&str], inside: &str) -> (Option<Vec<String>>, bool) {
         }
     }
     (unclear.then(Vec::new), open)
-}
-
-/// Matches where a script gives `name` a meaning of its own: a declaration, a
-/// destructuring, an assignment or a parameter.
-fn binding(name: &str) -> Regex {
-    let name = regex::escape(name);
-    re(&format!(
-        r"\b(?:function|const|let|var)\s+{name}\s*[=(;,]|(?:^|[^.\w$]){name}\s*(?:=[^=>]|(?:,[^()]*)?\)\s*(?:=>|\{{)|(?:,[^(){{}}]*)?\}}\s*=[^=])"
-    ))
 }
 
 /// `fetch`, or a function of the page that hands its first parameter on to one.
@@ -741,10 +927,9 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
         methods: vec!["GET".to_owned()],
         open: true,
     }];
-    let mut calls = Vec::new();
-    let (mut next, mut read, mut changed) = (0, 0, false);
-    while let Some(helper) = helpers.get(next).cloned() {
-        next += 1;
+    let mut calls: Vec<Call> = Vec::new();
+    let (mut next, mut direct, mut changed) = (0, usize::MAX, false);
+    'pass: while let Some(helper) = helpers.get(next).cloned() {
         let name = helper.name;
         // `api(`, not `x.api(`. `fetch` is also `window.fetch(`.
         let before = if helper.scope.is_some() {
@@ -753,68 +938,93 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
             r"\b"
         };
         let call = re(&format!(r"{before}{}\(", regex::escape(name)));
-        let binds = binding(name);
         for (script, src) in sources.iter().enumerate() {
-            let mut own = None;
+            let own = helper.scope.filter(|scope| scope.script == script);
+            let known = |scope: Scope| own.is_some() || scope.covers(name, script, 0, sources);
+            if !helper.scope.is_none_or(known) {
+                continue;
+            }
+            // The pattern is made and the script is searched.
+            if !spend(SPAN + src.body.len() / 8) {
+                break 'pass;
+            }
+            let mut bound: Option<HashSet<usize>> = None;
             for at in call.find_iter(src.body).map(|call| call.end()) {
                 let start = at - 1 - name.len();
-                let around = src.functions_around(start);
-                if let Some(scope) = &helper.scope {
+                spend(SPAN / 16);
+                if let Some(scope) = helper.scope {
                     // A comment names only what main always read there: `fetch` itself.
                     if src.commented(start) || !scope.covers(name, script, start, sources) {
                         continue;
                     }
-                    // Another script can have a function of its own with this name, and a
-                    // function a parameter or a variable.
-                    let other = scope.script != script;
-                    let mut inner = around
-                        .iter()
-                        .filter(|f| other || scope.block.contains(&f.at));
-                    let from = inner.next().map_or(start, |f| f.at + f.name.len());
-                    if (other && *own.get_or_insert_with(|| binds.is_match(src.body)))
-                        || binds.is_match(&src.body[from..start])
+                    // Between the helper and the call, or in another script, the name can
+                    // have a meaning of its own.
+                    let home = file_name(sources[scope.script].url);
+                    let bound = bound.get_or_insert_with(|| {
+                        let all = src.bound(name, 0..src.body.len(), home);
+                        all.into_iter().map(|(block, _)| block).collect()
+                    });
+                    let inner = |b: &usize| own.is_none_or(|own| own.block != *b);
+                    if src
+                        .around(start)
+                        .take_while(inner)
+                        .any(|b| bound.contains(&b))
                     {
                         continue;
                     }
                 }
-                read += 1;
-                if read > MAX_CALLS {
-                    break;
-                }
                 let args = split_top(span(&src.body[at..]), b',');
                 let constant = |name: &str| constants.get(name, script, start, sources);
                 // The innermost function whose first parameter is the path wraps this call.
-                let wrapper = around.iter().rev().find_map(|f| {
-                    let form = url_of(args[0], Some(f.param?), constant)?;
-                    form.contains(HOLE).then_some((f, f.param?, form))
+                let mut plain = None;
+                let wrapper = src.around(start).find_map(|f| {
+                    let param = src.param(f)?;
+                    let form = url_of(args[0], Some(param), constant)?;
+                    if !form.contains(HOLE) {
+                        plain.get_or_insert(form);
+                        return None;
+                    }
+                    Some((f, src.name(f), param, form))
                 });
                 let inside = wrapper
                     .as_ref()
-                    .map_or("", |(f, ..)| &src.body[f.at..start]);
+                    .map_or("", |(f, ..)| &src.body[src.blocks[*f].range.start..start]);
                 let options = if helper.open { &args[1..] } else { &[] };
                 let (named, open) = named_methods(options, inside);
-                let Some((f, param, form)) = wrapper else {
-                    if let Some(url) = url_of(args[0], None, constant) {
-                        let url = helper.form.replace(HOLE, &url);
+                let end = at + top(span(&src.body[at..]), b"");
+                let sets = open
+                    && PATTERNS
+                        .method_set
+                        .is_match(&src.body[start - inside.len()..end]);
+                // What a call holds takes memory, too.
+                if !spend(inside.len() + SPAN / 8) {
+                    break 'pass;
+                }
+                let methods = match named {
+                    Some(methods) => methods,
+                    // The function can set one itself in the options it hands on.
+                    None if sets => Vec::new(),
+                    None => helper.methods.clone(),
+                };
+                let Some((f, Some((name_at, name)), param, form)) = wrapper else {
+                    // The argument of a function without a name is not known.
+                    let known = !wrapper.is_some_and(|(.., form)| form.starts_with(HOLE));
+                    let url = plain.or_else(|| url_of(args[0], None, constant));
+                    if let Some(url) = url.and_then(|url| fill(&helper.form, &url))
+                        && known
+                    {
                         calls.push(Call {
                             script,
                             at: start,
-                            methods: named.unwrap_or_else(|| helper.methods.clone()),
+                            methods,
                             url,
                         });
                     }
                     continue;
                 };
-                let call = f.at..at + top(span(&src.body[at..]), b"");
-                let methods = match named {
-                    Some(methods) => methods,
-                    // The function can set one itself in the options it hands on.
-                    None if open && PATTERNS.method_set.is_match(&src.body[call]) => Vec::new(),
-                    None => helper.methods.clone(),
-                };
-                let block = src.block(f.at).clone();
+                let block = src.block(name_at);
                 let scope = Some(Scope { script, block });
-                let same = |h: &&mut Helper| h.name == f.name && h.scope == scope;
+                let same = |h: &&mut Helper| h.name == name && h.scope == scope;
                 if let Some(known) = helpers.iter_mut().find(same) {
                     // It asks in two ways, so neither method is certain.
                     let unclear = !known.methods.is_empty() && known.methods != methods;
@@ -823,11 +1033,16 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
                     if unclear {
                         known.methods.clear();
                     }
-                } else if helpers.len() < MAX_NAMES
-                    // The path it is given is the path it asks for.
-                    && !binding(param).is_match(&src.body[f.code.start..start])
+                    continue;
+                }
+                // The path it is given is the path it asks for.
+                let code = src.blocks[f].code..start;
+                let other =
+                    |(block, set): &(usize, bool)| *set || src.around(start).any(|b| b == *block);
+                if helpers.len() < MAX_NAMES
+                    && !src.bound(param, code, "").iter().any(other)
+                    && let Some(form) = fill(&helper.form, &form)
                 {
-                    let (name, form) = (f.name, helper.form.replace(HOLE, &form));
                     helpers.push(Helper {
                         name,
                         scope,
@@ -838,10 +1053,21 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
                 }
             }
         }
+        next += 1;
+        if next == 1 {
+            direct = calls.len();
+        }
         if next == helpers.len() && std::mem::take(&mut changed) {
             // The calls of a helper that changed, and of those that ask through it, are
             // read again.
-            (next, calls) = (0, Vec::new());
+            (next, direct, calls) = (0, usize::MAX, Vec::new());
+        }
+    }
+    if !spend(0) {
+        // A helper that changed was not read again, so the methods of the calls that ask
+        // through one are not certain.
+        for call in calls.iter_mut().skip(direct) {
+            call.methods.clear();
         }
     }
     calls
@@ -850,10 +1076,17 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
 /// The static pass over `scripts`, each `(url, body)`. Secrets are left to the
 /// caller, which also sees request headers.
 pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
+    scan_within(scripts, STEPS)
+}
+
+fn scan_within(scripts: &[(&str, &str)], steps: usize) -> SourceFindings {
     let p = &*PATTERNS;
+    LEFT.set(steps);
+    // A script that the pass did not read to its end is left out.
     let sources: Vec<Source> = scripts
         .iter()
         .map(|&(url, body)| Source::new(url, body))
+        .take_while(|_| spend(0))
         .collect();
     let mut found = SourceFindings::default();
 
@@ -862,6 +1095,9 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
         for caps in p.constant.captures_iter(src.body) {
             let whole = caps.get(0).expect("group 0");
             let value = unquote(&caps["lit"]);
+            if !spend(SPAN / 8) {
+                break;
+            }
             // A script fetched twice names its constants twice.
             if src.commented(whole.start())
                 || !is_url_value(value)
@@ -882,30 +1118,22 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
     let constants = Constants::new(&sources);
     let mut calls = helper_calls(&sources, &constants);
     for (script, src) in sources.iter().enumerate() {
-        let mut add = |at: usize, verb: &str, url: Option<String>| {
-            calls.extend(url.map(|url| Call {
-                script,
-                at,
-                methods: vec![verb.to_uppercase()],
-                url,
-            }));
-        };
-        let verbs = [&p.verb_call, &p.xhr].map(|pattern| pattern.captures_iter(src.body));
-        for caps in verbs.into_iter().flatten().take(MAX_CALLS) {
-            let whole = caps.get(0).expect("group 0");
-            let args = split_top(span(&src.body[whole.end()..]), b',');
-            let constant = |name: &str| constants.get(name, script, whole.start(), &sources);
-            add(
-                whole.start(),
-                &caps["verb"],
-                url_of(args[0], None, constant),
-            );
-        }
-        for pattern in [&p.descriptor, &p.descriptor_rev] {
+        for pattern in [&p.verb_call, &p.xhr, &p.descriptor, &p.descriptor_rev] {
             for caps in pattern.captures_iter(src.body) {
-                let at = caps.get(0).expect("group 0").start();
-                let constant = |name: &str| constants.get(name, script, at, &sources);
-                add(at, &caps["verb"], url_of(&caps["lit"], None, constant));
+                let whole = caps.get(0).expect("group 0");
+                let args = || split_top(span(&src.body[whole.end()..]), b',')[0];
+                let url = caps.name("lit").map_or_else(args, |lit| lit.as_str());
+                let constant = |name: &str| constants.get(name, script, whole.start(), &sources);
+                let url = url_of(url, None, constant);
+                if !spend(SPAN / 8) {
+                    break;
+                }
+                calls.extend(url.map(|url| Call {
+                    script,
+                    at: whole.start(),
+                    methods: vec![caps["verb"].to_uppercase()],
+                    url,
+                }));
             }
         }
     }
@@ -942,10 +1170,13 @@ fn comment_params(sources: &[Source]) -> Vec<CommentParam> {
         for (start, text) in comment_spans(src) {
             for caps in p.comment_param.captures_iter(text) {
                 let name = &caps["name"];
-                if code.contains(&format!("{name}=")) || !seen.insert(name.to_owned()) {
+                let at = caps.get(0).expect("group 0").start();
+                if !seen.insert(name.to_owned())
+                    || !spend(code.len() / 8 + at)
+                    || code.contains(&format!("{name}="))
+                {
                     continue;
                 }
-                let at = caps.get(0).expect("group 0").start();
                 let path = p
                     .comment_path
                     .find_iter(&text[..at])
@@ -1161,6 +1392,27 @@ api('/api/none');
     }
 
     #[test]
+    fn a_helper_can_read_its_path_first() {
+        for code in [
+            "if (!path) { throw new Error('no path'); } return fetch(path);",
+            "if (path == null || path === '') return; log(path); return fetch(path);",
+            "const known = paths.some((path) => path.id); return known && fetch(path);",
+        ] {
+            let script = format!("function api(path) {{ {code} }} api('/users');");
+            assert_eq!(rows(&script), ["GET /users"], "{code}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_parameter_says_nothing() {
+        for name in ["path", "id", "e"] {
+            let script =
+                format!("const B = '/v1'; const go = ({name}) => fetch(`${{B}}/${{{name}}}`);");
+            assert_eq!(rows(&script), ["GET /v1/{id}"], "{name}");
+        }
+    }
+
+    #[test]
     fn a_template_path_keeps_its_place_for_what_the_script_computes() {
         let cases = [
             (
@@ -1312,8 +1564,11 @@ api('/api/live');
             "const load = (src) => { const img = new Image(); img.src = src; }; load('/img/a.png');",
             "const cls = (...names) => names.join(' '); cls('/w-1/2', 'px-2');",
             "const open = (path) => history.pushState(null, '', path); open('/account');",
-            // The path is changed before it is asked for.
+            // The path is changed before it is asked for, or it is another one.
             "const api = (path) => { path = sign(path); return fetch(path); }; api('/users');",
+            "function api(path) { if (!root(path)) { path = '/v1' + path; } return fetch(path); } api('/users');",
+            "const api = (path) => all.map((n, path) => fetch(path)); api('/users');",
+            "const api = (path) => all.map((path) => fetch(path)); api('/users');",
         ];
         for script in scripts {
             assert_eq!(rows(script), Vec::<String>::new(), "{script}");
@@ -1333,6 +1588,35 @@ api('/api/live');
              const more = () => {{ const post = router(); post('/b'); }};"
         );
         assert!(rows(&shadowed).is_empty());
+        for call in [
+            "items.map(post => post('/a'));",
+            "items.map(function (post) { post('/a'); });",
+            "items.map(({ post }) => post('/a'));",
+            "items.map(([id, post = page], n = max(1, 2)) => { if (id) post('/a'); });",
+            "for (const { post } of routers) { post('/a'); }",
+            "try { run(); } catch (post) { post('/a'); }",
+            "const nav = html`<ul>${items.map((post) => post('/a'))}</ul>`;",
+            &format!(
+                "function routes(app, post) {{ {} post('/a'); }}",
+                "go(1);".repeat(1_000)
+            ),
+        ] {
+            // Behind it, the name is the helper again.
+            let script = format!("{API}\n{call}\npost('/b');");
+            assert_eq!(rows(&script), ["POST /b"], "{call}");
+        }
+        // A name of a module is the helper only when it is imported from its script.
+        assert!(both("import { post } from './router.js'; post('/a');").is_empty());
+        for import in [
+            "import { get, post } from './api.js';",
+            "import post from \"/api.js?v=2\";",
+        ] {
+            assert_eq!(
+                both(&format!("{import} post('/a');")),
+                ["POST /a"],
+                "{import}"
+            );
+        }
         // A helper of one function, and the short names of minified scripts.
         assert!(rows("function a() { const go = (p) => fetch(p); } go('/a');").is_empty());
         let short = [("/1.js", "const a=e=>fetch(e);"), ("/2.js", "a('/x')")];
@@ -1358,9 +1642,65 @@ api('/api/live');
 
     #[test]
     fn a_script_written_to_be_slow_does_not_stop_the_pass() {
-        let unit = "a=(e)=>fetch(e),a('/x'),(/[`${";
-        let found = scan_sources(&[("/a.js", &unit.repeat(4_000))]);
-        assert!(found.endpoints.len() < 10);
+        // Each is read again from every start, up to the end of the script.
+        for unit in [
+            "'\\",
+            ",a=`/x${",
+            "a=(e)=>fetch(e),a('/x'),(/[`${",
+            "api=(p)=>fetch(p);api(",
+        ] {
+            let script = unit.repeat(400_000 / unit.len());
+            let start = std::time::Instant::now();
+            let found = scan_within(&[("/a.js", &script)], 20_000_000);
+            assert!(found.endpoints.len() < 10, "{unit}");
+            assert!(start.elapsed().as_secs() < 10, "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_url_that_helpers_multiply_is_left_out() {
+        // 500 times longer with every helper. Three of them give gigabytes.
+        let twice = |name: &str, inner: &str| {
+            format!(
+                "function {name}(p) {{ return {inner}(p{}); }}\n",
+                "+p".repeat(500)
+            )
+        };
+        let script = twice("one", "fetch") + &twice("two", "one") + "two('/a'); fetch('/b');";
+        assert_eq!(rows(&script), ["GET /b"]);
+        let long = format!(
+            "const A = '/{}'; fetch(A); fetch('/b');",
+            "a".repeat(100_000)
+        );
+        assert_eq!(rows(&long), ["GET /b"]);
+    }
+
+    #[test]
+    fn a_pass_that_ends_early_names_nothing_wrong() {
+        let script = "
+const API = '/v1'; // fetch('/old')
+const go = (p) => api(p); go('/a');
+const api = (p, b) => b ? send(`${API}${p}`) : fetch(API + p);
+const send = (p) => fetch(p, { method: 'POST' });
+function page(go) { go('/page'); }
+fetch('/b', { method: 'PUT' }); send('/c'); http.delete(`${API}/d/${id}`);
+";
+        let all = rows(script);
+        assert_eq!(all.len(), 5, "{all:?}");
+        let mut sizes = HashSet::new();
+        for steps in (0..150_000).step_by(997) {
+            let found = scan_within(&[("/app.js", script)], steps).endpoints;
+            sizes.insert(found.len());
+            for e in found {
+                // At worst it says that it does not know the method.
+                let known = |row: &String| {
+                    let (method, url) = row.split_once(' ').unwrap();
+                    url == e.url && (method == e.method || e.method == UNKNOWN_METHOD)
+                };
+                assert!(all.iter().any(known), "{} {} at {steps}", e.method, e.url);
+            }
+        }
+        assert!(sizes.len() > 3, "{sizes:?}");
     }
 
     /// The site copies of `test-fixtures/api-scan-sites` against their ground truth. Main
@@ -1381,7 +1721,7 @@ api('/api/live');
             ("map", 15, 17, 0),
             ("search", 12, 15, 0),
             ("shop", 26, 26, 0),
-            ("video", 21, 24, 0),
+            ("video", 20, 24, 0),
         ];
         let (mut hidden, mut dangerous) = ((0, 0), (0, 0));
         for (site, named, all, wrong) in expect {
@@ -1396,8 +1736,9 @@ api('/api/live');
             let truth: serde_json::Value =
                 serde_json::from_str(&read(dir.join("ground-truth.json"))).unwrap();
             let truth = truth["endpoints"].as_array().unwrap();
-            // A `{name}` of the truth is any segment, or `{id}.txt` beside its ending.
-            let same = |e: &SourceEndpoint, api: &serde_json::Value| {
+            // A `{name}` of the truth is `{id}`, or `{id}.txt` beside its ending. `exact`
+            // is false for a row that spells one out, like `captions/en`.
+            let same = |e: &SourceEndpoint, api: &serde_json::Value, exact: bool| {
                 let path = e.url.split('?').next().unwrap();
                 let parts =
                     |path: &str| -> Vec<String> { path.split('/').map(str::to_owned).collect() };
@@ -1406,16 +1747,17 @@ api('/api/live');
                     && ours.len() == theirs.len()
                     && ours.iter().zip(&theirs).all(|(our, their)| {
                         let ending = their.split_once('}').map(|(_, ending)| ending);
-                        our == their || ending.is_some_and(|ending| our.ends_with(ending))
+                        let computed = our.contains(ID) || !exact;
+                        our == their || computed && ending.is_some_and(|end| our.ends_with(end))
                     })
             };
             let hits: Vec<_> = truth
                 .iter()
-                .filter(|api| found.iter().any(|e| same(e, api)))
+                .filter(|api| found.iter().any(|e| same(e, api, true)))
                 .collect();
             let no_api = found
                 .iter()
-                .filter(|e| !truth.iter().any(|api| same(e, api)));
+                .filter(|e| !truth.iter().any(|api| same(e, api, false)));
             assert_eq!(
                 (hits.len(), truth.len(), no_api.count()),
                 (named, all, wrong),
