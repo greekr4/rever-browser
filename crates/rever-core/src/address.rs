@@ -16,6 +16,15 @@ static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| {
 static HAS_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(https?|view-source|file|about|data):").expect("built-in pattern compiles")
 });
+/// `user:password@` wherever it stands and whatever the password holds, or at the start
+/// with spaces around the marks. Words with a space on both marks (`npm error: @types/node`)
+/// are no password.
+static PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s):\S(.*\S)?@|^\S+\s*:\s*\S+\s*@").expect("built-in pattern compiles")
+});
+/// `host?key=value`: the values are for that host, and may be a password or a token.
+static QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\S+\?[^\s=]+=").expect("built-in pattern compiles"));
 
 pub fn normalize_address(input: &str) -> String {
     let target = input.trim();
@@ -42,11 +51,15 @@ pub fn address_or_search(input: &str) -> String {
     format!("https://www.google.com/search?q={query}")
 }
 
-/// Whether `target` names a host: one with a dot, a port, a password, a slash after it,
-/// or an IPv6 literal. A bare word does not. A typed scheme or loopback is always an
-/// address, even a broken one, so what was meant for a server is not sent to Google.
+/// Whether `target` names a host: one with a dot, a port, a slash after it, or an IPv6
+/// literal. A bare word does not. A typed scheme, loopback, password or query string is
+/// always an address, even a broken one, so what was meant for a server is not sent to
+/// Google.
 fn is_address(target: &str) -> bool {
-    if HAS_SCHEME.is_match(target) || LOOPBACK.is_match(target) {
+    if [&HAS_SCHEME, &LOOPBACK, &PASSWORD, &QUERY]
+        .iter()
+        .any(|address| address.is_match(target))
+    {
         return true;
     }
     // The URL parser skips leading slashes too.
@@ -55,17 +68,13 @@ fn is_address(target: &str) -> bool {
     if host.contains(char::is_whitespace) {
         return false;
     }
-    let Ok(url) = Url::parse(&normalize_address(target)) else {
+    if Url::parse(&normalize_address(target)).is_err() {
         return false;
-    };
+    }
     let has_port = host.rsplit_once(':').is_some_and(|(_, port)| {
         !port.is_empty() && port.bytes().all(|digit| digit.is_ascii_digit())
     });
-    host.contains('.')
-        || has_port
-        || host.starts_with('[')
-        || url.password().is_some()
-        || target[host.len()..].starts_with('/')
+    host.contains('.') || has_port || host.starts_with('[') || target[host.len()..].starts_with('/')
 }
 
 #[cfg(test)]
@@ -239,6 +248,41 @@ mod tests {
         for input in ["https://me:secret@ho st/", "http://", "localhost:99999"] {
             opens(input);
         }
+    }
+
+    #[test]
+    fn a_user_name_and_a_password_are_never_sent_to_google() {
+        for input in [
+            "me:secret@ho st",
+            "https://me:secret@ho st",
+            "user:pass@host/a b",
+            "me:two words@host",
+            "me:a/b?c#d@ho st",
+            "htp://me:secret@ho st",
+            "open me:secret@ho st",
+            "me:x@y z",
+            // A line break that was pasted is a space here.
+            "me:secret @host",
+            "me: secret@host",
+            "me : secret @ ho st",
+        ] {
+            opens(input);
+        }
+        searches("npm error: @types/node", "npm+error%3A+%40types%2Fnode");
+        searches("E1: cannot find @a", "E1%3A+cannot+find+%40a");
+    }
+
+    #[test]
+    fn a_query_string_is_never_sent_to_google() {
+        for input in [
+            "jenkins?user=me&password=x",
+            "192.168.0.300/login?token=x",
+            "example.com:99999/reset?token=x y",
+        ] {
+            opens(input);
+        }
+        searches("what is a?b=c", "what+is+a%3Fb%3Dc");
+        searches("why?", "why%3F");
     }
 
     #[test]
