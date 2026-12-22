@@ -698,6 +698,17 @@ fn paints(tab: &TabState, window_hidden: bool) -> bool {
     (tab.shown && !window_hidden) || tab.agent
 }
 
+/// The animations of a page on screen run slower while its window has no focus. They do
+/// not stop: the window may be on a second screen, in sight of the user. A tab an agent
+/// drives, nearly always in such a window, keeps the full rate. So does one whose input
+/// waits for a frame (`waited`) or came a moment ago ([`Engine::set_slow_frames`]).
+// shortcut: no rule for audio and video, since this build plays none (Servo's dummy media
+// backend); with a real one, keep a playing page at the full rate
+// (`notify_media_session_event`, which Web Audio does not send).
+fn slows(tab: &TabState, window_focused: bool, waited: bool) -> bool {
+    !window_focused && !tab.agent && !waited
+}
+
 /// A screenshot waiting for its tab's next frame: the tab, where the PNG goes, and when
 /// it was asked for.
 type WaitingShot = (TabId, oneshot::Sender<Result<Vec<u8>, String>>, Instant);
@@ -1698,6 +1709,8 @@ pub(crate) struct Browser {
     wheel_wake_due: bool,
     /// No part of the window is on screen (covered, minimized, on another Space).
     window_hidden: bool,
+    /// The window is the one the user types in.
+    window_focused: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
     /// Pointer and wheel input for tabs that were not painting, waiting for a frame.
@@ -2066,7 +2079,8 @@ impl Browser {
         })
         .detach();
         // The offscreen windows of a check or a capture run are never on screen.
-        if self_check.is_none() && ui_shot.is_none() {
+        let offscreen = self_check.is_some() || ui_shot.is_some();
+        if !offscreen {
             let this = cx.weak_entity();
             window
                 .observe_window_visibility(move |visibility, _, cx| {
@@ -2076,6 +2090,11 @@ impl Browser {
                     });
                 })
                 .detach();
+            cx.observe_window_activation(window, |this, window, _| {
+                this.window_focused = window.is_window_active();
+                this.update_painting();
+            })
+            .detach();
         }
         // A --self-check run is a test: it must not add its pages to the user's history.
         let stores = Stores::new(traffic.clone(), self_check.is_none(), cx);
@@ -3299,6 +3318,7 @@ impl Browser {
             waiting_inputs: Vec::new(),
             wheel_wake_due: false,
             window_hidden: false,
+            window_focused: offscreen || window.is_window_active(),
             panel_height: 320.0,
             panel_docked,
             panel_drag: None,
@@ -3730,7 +3750,7 @@ impl Browser {
     }
 
     /// Paint only the tabs someone is looking at or driving, and a tab whose input
-    /// waits for a frame.
+    /// waits for a frame; slow the animations of those nobody works in.
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
             if !state.asleep {
@@ -3740,6 +3760,8 @@ impl Browser {
                     .any(|waiting| waiting.0 == tab.id);
                 self.engine
                     .set_painting(tab.id, paints(&state, self.window_hidden) || waited);
+                self.engine
+                    .set_slow_frames(tab.id, slows(&state, self.window_focused, waited));
             }
         }
     }
@@ -6483,6 +6505,22 @@ mod tests {
         // A key reaches a hidden page, unless input before it still waits.
         assert!(!input_waits_for_frame(&key, false, false));
         assert!(input_waits_for_frame(&key, true, true));
+    }
+
+    #[test]
+    fn slows_only_tabs_no_agent_drives_in_a_window_without_focus() {
+        let shown = TabState {
+            shown: true,
+            ..idle(0)
+        };
+        let agent = TabState {
+            agent: true,
+            ..shown
+        };
+        assert!(slows(&shown, false, false));
+        assert!(!slows(&shown, true, false));
+        assert!(!slows(&agent, false, false));
+        assert!(!slows(&shown, false, true), "its input waits for a frame");
     }
 
     #[test]

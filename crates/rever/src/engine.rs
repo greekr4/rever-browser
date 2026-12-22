@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dpi::PhysicalSize;
@@ -240,7 +241,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         // Without a surface the request is dropped, which leaves the link dead.
-        let Ok(context) = page_context(self.context.size()) else {
+        let Ok((context, frames)) = page_context(self.context.size()) else {
             return;
         };
         let context = Rc::new(context);
@@ -278,6 +279,8 @@ impl WebViewDelegate for Delegate {
             scripts,
             hidden: Cell::new(false),
             framed: ShownFrames::default(),
+            frames,
+            input_at: Cell::new(None),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -428,53 +431,142 @@ impl ShownFrames {
 /// How often pages get an animation frame.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
+/// How often a page on screen in a window without focus gets one
+/// ([`Engine::set_slow_frames`]). An idle Wikipedia article then takes 4.4 times fewer
+/// instructions and 8.7 times less energy than at the full rate, but only 15% less CPU
+/// time: macOS moves work this light to its efficiency cores and to a lower clock.
+const SLOW_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long after the last input to a page its frames stay at the full rate: a hover, a
+/// wheel or a click in a window without focus still moves smoothly to its end.
+const INPUT_FULL_RATE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An animation frame a page asked for.
+struct AskedFrame {
+    start: Box<dyn Fn() + Send>,
+    /// The page's frames are slowed. Read again until the frame starts: a page back at
+    /// the full rate gets the frame it waits for at once.
+    slow: Arc<AtomicBool>,
+    at: std::time::Instant,
+}
+
+enum PacerMessage {
+    Frame(AskedFrame),
+    /// A page is back at the full rate: look at the waiting frames again.
+    FullRate,
+}
+
 /// Starts the pages' animation frames at most [`FRAME_INTERVAL`] apart. Servo's own
 /// timer starts one every 8ms, and every frame of an animated page lays out and builds
 /// the whole document again: an idle Wikipedia article (a pulsing dot in its header)
 /// kept 0.85 of a core busy with frames a 60Hz screen never showed.
-struct FramePacer(std::sync::mpsc::Sender<Box<dyn Fn() + Send>>);
+struct FramePacer(std::sync::mpsc::Sender<PacerMessage>);
 
 impl FramePacer {
-    fn start(interval: std::time::Duration) -> Self {
-        let (sender, frames) = std::sync::mpsc::channel::<Box<dyn Fn() + Send>>();
+    fn start(interval: std::time::Duration, slow_interval: std::time::Duration) -> Self {
+        let (sender, messages) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("FramePacer".to_owned())
-            .spawn(move || {
-                let mut last = std::time::Instant::now();
-                while let Ok(first) = frames.recv() {
-                    let due = last + interval;
-                    let now = std::time::Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
-                    }
-                    last = std::time::Instant::now();
-                    first();
-                    // Every page that asked for this frame starts it now.
-                    for start in frames.try_iter() {
-                        start();
-                    }
-                }
-            });
+            .spawn(move || Self::run(&messages, interval, slow_interval));
         Self(sender)
     }
-}
 
-impl servo::RefreshDriver for FramePacer {
-    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
-        // Without the thread the frame starts at once, as unpaced as Servo's own.
-        if let Err(unsent) = self.0.send(start) {
-            (unsent.0)();
+    fn run(
+        messages: &std::sync::mpsc::Receiver<PacerMessage>,
+        interval: std::time::Duration,
+        slow_interval: std::time::Duration,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut waiting: Vec<AskedFrame> = Vec::new();
+        // When the last frame at the full rate started. A slow page's frame does not
+        // count: it would push back the next frame of a page at the full rate.
+        let mut last = std::time::Instant::now();
+        loop {
+            let due = |frame: &AskedFrame| {
+                if frame.slow.load(Ordering::Relaxed) {
+                    frame.at + slow_interval
+                } else {
+                    last + interval
+                }
+            };
+            let message = match waiting.iter().map(due).min() {
+                None => messages.recv().map_err(RecvTimeoutError::from),
+                Some(first) => messages
+                    .recv_timeout(first.saturating_duration_since(std::time::Instant::now())),
+            };
+            match message {
+                Ok(PacerMessage::Frame(frame)) => waiting.push(frame),
+                Ok(PacerMessage::FullRate) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = std::time::Instant::now();
+                    // Every page whose frame is due starts it now.
+                    let (starting, later): (Vec<_>, Vec<_>) =
+                        waiting.into_iter().partition(|frame| due(frame) <= now);
+                    waiting = later;
+                    if starting
+                        .iter()
+                        .any(|frame| !frame.slow.load(Ordering::Relaxed))
+                    {
+                        last = now;
+                    }
+                    for frame in starting {
+                        (frame.start)();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// The driver of one page's frames, at the full rate until slowed.
+    fn page(&self) -> PageFrames {
+        PageFrames {
+            pacer: self.0.clone(),
+            slow: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-/// A page's surface, its animation frames paced by the one [`FramePacer`].
-fn page_context(size: PhysicalSize<u32>) -> Result<SoftwareRenderingContext, impl std::fmt::Debug> {
-    thread_local! {
-        static PACER: Rc<FramePacer> = Rc::new(FramePacer::start(FRAME_INTERVAL));
+/// One page's animation frames, started by the thread of the [`FramePacer`].
+struct PageFrames {
+    pacer: std::sync::mpsc::Sender<PacerMessage>,
+    slow: Arc<AtomicBool>,
+}
+
+impl PageFrames {
+    fn set_slow(&self, slow: bool) {
+        if self.slow.swap(slow, Ordering::Relaxed) && !slow {
+            let _ = self.pacer.send(PacerMessage::FullRate);
+        }
     }
-    let pacer: Rc<dyn servo::RefreshDriver> = PACER.with(Rc::clone);
-    SoftwareRenderingContext::new_with_refresh_driver(size, pacer)
+}
+
+impl servo::RefreshDriver for PageFrames {
+    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
+        let frame = AskedFrame {
+            start,
+            slow: self.slow.clone(),
+            at: std::time::Instant::now(),
+        };
+        // Without the thread the frame starts at once, as unpaced as Servo's own.
+        if let Err(std::sync::mpsc::SendError(PacerMessage::Frame(frame))) =
+            self.pacer.send(PacerMessage::Frame(frame))
+        {
+            (frame.start)();
+        }
+    }
+}
+
+/// A page's surface, and its animation frames paced by the one [`FramePacer`].
+fn page_context(
+    size: PhysicalSize<u32>,
+) -> Result<(SoftwareRenderingContext, Rc<PageFrames>), impl std::fmt::Debug> {
+    thread_local! {
+        static PACER: FramePacer = FramePacer::start(FRAME_INTERVAL, SLOW_FRAME_INTERVAL);
+    }
+    let frames = Rc::new(PACER.with(FramePacer::page));
+    SoftwareRenderingContext::new_with_refresh_driver(size, frames.clone())
+        .map(|context| (context, frames))
 }
 
 #[derive(Clone)]
@@ -499,6 +591,10 @@ struct Page {
     hidden: Cell<bool>,
     /// Frames painted since the page was last shown.
     framed: ShownFrames,
+    /// Starts the page's animation frames.
+    frames: Rc<PageFrames>,
+    /// When the page last got input, of the user or of an agent.
+    input_at: Cell<Option<std::time::Instant>>,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -700,10 +796,9 @@ impl Engine {
         size: PhysicalSize<u32>,
         session_of: Option<TabId>,
     ) -> Result<(), String> {
-        let context = Rc::new(
-            page_context(size)
-                .map_err(|error| format!("could not create a rendering surface: {error:?}"))?,
-        );
+        let (context, frames) = page_context(size)
+            .map_err(|error| format!("could not create a rendering surface: {error:?}"))?;
+        let context = Rc::new(context);
         let scripts = Rc::new(UserContentManager::new(&self.servo));
         // `window.__reverAi`: the tools call it to show what the agent does on the page.
         // Windows the page opens share this manager, so they get it too.
@@ -740,6 +835,8 @@ impl Engine {
             scripts,
             hidden: Cell::new(false),
             framed: ShownFrames::default(),
+            frames,
+            input_at: Cell::new(None),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -787,6 +884,19 @@ impl Engine {
             // The frames the window was given are surfaces too.
             self.forget_shown(id);
             page.context.park();
+        }
+    }
+
+    /// Start the tab's animation frames only every [`SLOW_FRAME_INTERVAL`], or at the
+    /// full rate again: then the frame it waits for starts at once. A page that got
+    /// input within [`INPUT_FULL_RATE`] is not slowed yet.
+    pub fn set_slow_frames(&self, id: TabId, slow: bool) {
+        if let Some(page) = self.page(id) {
+            let used = page
+                .input_at
+                .get()
+                .is_some_and(|at| at.elapsed() < INPUT_FULL_RATE);
+            page.frames.set_slow(slow && !used);
         }
     }
 
@@ -1330,6 +1440,8 @@ impl Engine {
 
     pub fn input(&self, id: TabId, event: InputEvent) {
         if let Some(page) = self.page(id) {
+            page.input_at.set(Some(std::time::Instant::now()));
+            page.frames.set_slow(false);
             page.webview.notify_input_event(event);
         }
     }
@@ -1407,35 +1519,73 @@ mod tests {
         assert!(frames.ready());
     }
 
+    /// Ask for a frame of the page; the channel hears when it starts.
+    fn ask_frame(page: &PageFrames) -> std::sync::mpsc::Receiver<std::time::Instant> {
+        use servo::RefreshDriver;
+        let (sender, started) = std::sync::mpsc::channel();
+        page.observe_next_frame(Box::new(move || {
+            let _ = sender.send(std::time::Instant::now());
+        }));
+        started
+    }
+
+    const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
     #[test]
     fn frame_pacer_starts_frames_an_interval_apart_and_each_one_asked() {
-        use servo::RefreshDriver;
         let interval = std::time::Duration::from_millis(40);
-        let pacer = FramePacer::start(interval);
-        let (sender, started) = std::sync::mpsc::channel();
-        for frame in 0..3 {
+        let pacer = FramePacer::start(interval, interval * 100);
+        let pages = [pacer.page(), pacer.page()];
+        let mut last: Option<std::time::Instant> = None;
+        for _ in 0..4 {
             // Two pages ask for every frame: both start with it.
-            for page in 0..2 {
-                let sender = sender.clone();
-                pacer.observe_next_frame(Box::new(move || {
-                    let _ = sender.send((frame, page, std::time::Instant::now()));
-                }));
+            let [first, second] = pages
+                .each_ref()
+                .map(ask_frame)
+                .map(|started| started.recv_timeout(FRAME_WAIT).expect("a frame"));
+            // Asked again at once, the next frame still waits out the interval.
+            if let Some(last) = last {
+                assert!(first.duration_since(last) >= interval / 2);
             }
-            let wait = std::time::Duration::from_secs(5);
-            let first = started.recv_timeout(wait).expect("a frame");
-            let second = started.recv_timeout(wait).expect("the other page");
-            assert_eq!((first.0, second.0), (frame, frame));
+            last = Some(second);
         }
-        // Asked again at once, the next frame still waits out the interval.
+    }
+
+    #[test]
+    fn a_slowed_page_waits_longer_and_holds_no_other_page_back() {
+        let interval = std::time::Duration::from_millis(10);
+        let slow_interval = std::time::Duration::from_millis(400);
+        let pacer = FramePacer::start(interval, slow_interval);
+        let (slowed, full) = (pacer.page(), pacer.page());
+        slowed.set_slow(true);
         let asked = std::time::Instant::now();
-        let sender = sender.clone();
-        pacer.observe_next_frame(Box::new(move || {
-            let _ = sender.send((3, 0, std::time::Instant::now()));
-        }));
-        let (_, _, at) = started
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("a frame");
-        assert!(at.duration_since(asked) >= interval / 2);
+        let slow_frame = ask_frame(&slowed);
+        let mut frames = 0;
+        let at = loop {
+            ask_frame(&full).recv_timeout(FRAME_WAIT).expect("a frame");
+            frames += 1;
+            if let Ok(at) = slow_frame.try_recv() {
+                break at;
+            }
+        };
+        assert!(at.duration_since(asked) >= slow_interval);
+        assert!(frames >= 4, "the other page got {frames} frames meanwhile");
+    }
+
+    #[test]
+    fn a_page_back_at_the_full_rate_gets_its_waiting_frame_at_once() {
+        let slow_interval = std::time::Duration::from_secs(60);
+        let pacer = FramePacer::start(std::time::Duration::from_millis(10), slow_interval);
+        let page = pacer.page();
+        page.set_slow(true);
+        let started = ask_frame(&page);
+        assert!(
+            started
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        page.set_slow(false);
+        started.recv_timeout(FRAME_WAIT).expect("the waiting frame");
     }
 
     /// Pages as the app runs them, but without a window: Servo is pumped and every
@@ -1934,6 +2084,8 @@ mod tests {
         a_tab_that_is_not_painted_keeps_its_page_and_paints_again(&mut page);
         cursor_none_is_reported(&mut page);
         animation_behind_a_slow_stylesheet_starts_at_its_first_keyframe(&mut page);
+        a_slowed_page_ticks_less_until_input(&mut page);
+        an_animation_shorter_than_a_frame_keeps_moving(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
@@ -2607,6 +2759,74 @@ mod tests {
             ),
             r#"Ok(String("rgb(31, 111, 58) animationstart,animationend"))"#
         );
+    }
+
+    /// The animation frames the page's script counts per second.
+    fn ticks_per_second(page: &mut Headless) -> u128 {
+        let count = |page: &mut Headless| {
+            let text = page.evaluate("String(window.ticks)");
+            text.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u128>()
+                .unwrap()
+        };
+        let started = std::time::Instant::now();
+        let before = count(page);
+        page.spin(|_| started.elapsed().as_millis() > 1000);
+        (count(page) - before) * 1000 / started.elapsed().as_millis()
+    }
+
+    fn a_slowed_page_ticks_less_until_input(page: &mut Headless) {
+        page.open(
+            "<!doctype html><style>@keyframes turn { to { transform: rotate(360deg); } }\
+            #box { width: 80px; height: 80px; background: #1f6f3a; animation: turn 3s linear infinite; }\
+            </style><div id=box></div><script>window.ticks = 0;\
+            (function tick() { window.ticks++; requestAnimationFrame(tick); })();</script>",
+        );
+        assert!(page.spin(|page| {
+            page.shown_pixel(40, 40)
+                .is_some_and(|color| color[1] == 111)
+        }));
+        // The pointer stays on the page: Servo then looks at the cursor with every frame,
+        // and each look made the script thread start a frame of its own (servo-script patch).
+        let point = servo::WebViewPoint::Device(euclid::Point2D::new(200.0, 200.0));
+        let moved = InputEvent::MouseMove(servo::MouseMoveEvent::new(point));
+        page.engine.input(page.tab, moved.clone());
+        page.engine.set_slow_frames(page.tab, true);
+        let used = ticks_per_second(page);
+        assert!(used > 15, "slowed within a moment of input: {used} ticks");
+
+        let input = std::time::Instant::now();
+        page.spin(|_| input.elapsed() > INPUT_FULL_RATE);
+        page.engine.set_slow_frames(page.tab, true);
+        let slowed = ticks_per_second(page);
+        assert!((1..=15).contains(&slowed), "{slowed} ticks while slowed");
+
+        page.engine.input(page.tab, moved);
+        let used = ticks_per_second(page);
+        assert!(used > 15, "{used} ticks after input");
+
+        page.engine.close(page.tab);
+    }
+
+    fn an_animation_shorter_than_a_frame_keeps_moving(page: &mut Headless) {
+        page.open(
+            "<!doctype html><style>@keyframes grow { from { width: 0; } to { width: 100px; } }\
+            #box { height: 80px; background: #1f6f3a; animation: grow 5ms linear infinite; }\
+            </style><div id=box></div>",
+        );
+        // One iteration a frame, it fell behind for good and stood at its full width, as
+        // one under 100ms would in a slowed page (stylo patch).
+        let mut widths = std::collections::BTreeSet::new();
+        let moves = (0..500).any(|_| {
+            let width = page.evaluate("getComputedStyle(document.getElementById('box')).width");
+            // An answer before the box is there is an error.
+            if width.contains("px") {
+                widths.insert(width);
+            }
+            widths.len() > 3
+        });
+        assert!(moves, "the box stood still: {widths:?}");
+        page.engine.close(page.tab);
     }
 
     fn a_tab_that_is_not_painted_keeps_its_page_and_paints_again(page: &mut Headless) {
