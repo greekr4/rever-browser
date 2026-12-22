@@ -325,6 +325,11 @@ impl TrafficStore {
             let old = entry.response_body.as_ref().map_or(0, String::len);
             self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + body.len();
             entry.response_body = Some(body);
+            // A body that comes after a release is the body: the release mark goes.
+            if entry.response_body_error.as_deref() == Some(RELEASED_BODY) {
+                entry.response_body_error = None;
+                entry.response_body_truncated = None;
+            }
         }
         // Request bodies count in the same budget.
         if let Some(body) = patch.request_post_data {
@@ -1200,6 +1205,17 @@ mod tests {
         );
         // Under the budget there is nothing more to release.
         assert_eq!(store.release_bodies(), 0);
+        // A body that arrives after the release is shown, not the release note.
+        store.upsert(body("row-0", "late".to_owned()), 2);
+        let row = store.get("row-0").unwrap();
+        assert_eq!(row.response_body.as_deref(), Some("late"));
+        assert_eq!(
+            (
+                row.response_body_error.as_deref(),
+                row.response_body_truncated
+            ),
+            (None, None)
+        );
     }
 
     #[test]

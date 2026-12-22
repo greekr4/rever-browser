@@ -8,7 +8,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::traffic::{CallFrame, Headers, StoredRequest};
+use crate::traffic::{CallFrame, Headers, RELEASED_BODY, StoredRequest};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Skipped {
@@ -271,6 +271,7 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         .and_then(|initiator| initiator.get("stack")?.get("callFrames")?.as_array())
         .filter(|frames| !frames.is_empty());
     let body = text(content, "text");
+    let released = body.is_none() && text(content, "comment") == Some(RELEASED_BODY);
 
     Some(StoredRequest {
         request_id,
@@ -315,6 +316,9 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
                 })
                 .collect()
         }),
+        // A body Rever let go of under memory pressure comes back marked, not empty.
+        response_body_truncated: released.then_some(true),
+        response_body_error: released.then(|| RELEASED_BODY.to_owned()),
         ..StoredRequest::default()
     })
 }

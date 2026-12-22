@@ -149,11 +149,16 @@ pub(crate) struct Tab {
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
 /// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
-/// another tab when the list shrinks; its index now keys the snapshot refs.
+/// another tab when the list shrinks; its index now keys the snapshot refs. An index
+/// is pinned the same way to the number its tab has now, when the backend lists one.
 pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
     let (index, number) = match TabRef::parse(args.0.get("tab"))? {
         None => return Ok(None),
-        Some(TabRef::Index(index)) => (index, None),
+        Some(TabRef::Index(index)) => {
+            let tabs = ctx.browser.tabs().await.unwrap_or_default();
+            let number = tabs.get(index).map(|info| info.number).filter(|n| *n != 0);
+            (index, number)
+        }
         Some(TabRef::Number(number)) => {
             let tabs = ctx.browser.tabs().await?;
             (TabRef::Number(number).index_in(&tabs)?, Some(number))
@@ -185,20 +190,6 @@ pub(crate) async fn drive_target(ctx: &ToolContext, args: &Args) -> Result<Optio
         }
     }
     Ok(tab)
-}
-
-/// `tab` addressed by its stable number when the backend lists one, so keys sent one
-/// at a time never fall onto another tab when a tab before it closes.
-pub(crate) async fn pinned_tab(ctx: &ToolContext, tab: Tab) -> Tab {
-    let tabs = ctx.browser.tabs().await.unwrap_or_default();
-    let number = tabs.get(tab.index).map(|info| info.number);
-    match number
-        .filter(|n| *n != 0)
-        .and_then(|n| ctx.browser.for_tab_number(n))
-    {
-        Some(browser) => Tab { browser, ..tab },
-        None => tab,
-    }
 }
 
 /// The browser handle a tool should drive: the tab the `tab` arg names, or the

@@ -1247,10 +1247,6 @@ gesture_tool!(
         {
             return Ok(refusal);
         }
-        let tab = match tab {
-            Some(tab) => Some(crate::pinned_tab(ctx, tab).await),
-            None => None,
-        };
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let tab_index = tab.as_ref().map(|tab| tab.index);
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {

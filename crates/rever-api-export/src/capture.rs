@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
-use rever_core::traffic::StoredRequest;
+use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
 
 use crate::bundle::LoadError;
@@ -25,6 +25,9 @@ pub struct Capture {
     path: PathBuf,
     sites: Vec<ShelfSite>,
     calls: Vec<CapturedCall>,
+    /// The URLs of answered API calls whose body Rever released under memory pressure:
+    /// their answers are missing from what was compiled.
+    released: Vec<String>,
 }
 
 impl Capture {
@@ -45,6 +48,13 @@ impl Capture {
                 .filter(|row| is_api_call(row) && row.status.is_some())
                 .map(captured_call)
                 .collect();
+            let released = imported
+                .entries
+                .iter()
+                .filter(|row| is_api_call(row) && row.status.is_some())
+                .filter(|row| row.response_body_error.as_deref() == Some(RELEASED_BODY))
+                .map(|row| row.url.clone())
+                .collect();
             let now = imported
                 .entries
                 .iter()
@@ -57,6 +67,7 @@ impl Capture {
                 path: path.to_owned(),
                 sites: shelf.sites().to_vec(),
                 calls,
+                released,
             });
         }
         let site = serde_json::from_value::<ShelfSite>(value)
@@ -65,7 +76,19 @@ impl Capture {
             path: path.to_owned(),
             sites: vec![versioned(site, path)?],
             calls: Vec::new(),
+            released: Vec::new(),
         })
+    }
+
+    /// How many answered calls to `base_url` lost their body to memory pressure.
+    pub fn released_bodies(&self, base_url: &str) -> usize {
+        self.released
+            .iter()
+            .filter(|url| {
+                url.strip_prefix(base_url)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+            })
+            .count()
     }
 
     /// The site of `origin` or, when `origin` is `None`, the first one with the most

@@ -705,6 +705,27 @@ type WaitingShot = (TabId, oneshot::Sender<Result<Vec<u8>, String>>, Instant);
 /// How long a screenshot of a tab that was not painting waits for its first frame.
 const SHOT_WAIT: Duration = Duration::from_secs(2);
 
+/// Input for a tab that was not painting, held until it paints a frame: the tab, the
+/// events, the answer, and when it was asked for.
+type WaitingInput = (
+    TabId,
+    Vec<servo::InputEvent>,
+    oneshot::Sender<Result<(), String>>,
+    Instant,
+);
+
+/// Whether `events` must wait for the tab to paint a frame first. Servo hit tests only
+/// the webviews in its last scene, so a pointer or wheel event sent to a hidden one, or
+/// to one shown again that has not painted since, is dropped without an error. A key goes to the focused element and needs no frame, unless
+/// earlier input of the same tab still waits: then it waits too, to keep the order.
+fn input_waits_for_frame(events: &[servo::InputEvent], hit_testable: bool, queued: bool) -> bool {
+    queued
+        || (!hit_testable
+            && events
+                .iter()
+                .any(|event| !matches!(event, servo::InputEvent::Keyboard(_))))
+}
+
 /// A screenshot of a tab that just started painting is answered with the frame it
 /// paints next: its last one predates the agent, or is blank when it never painted.
 fn shot_ready(new_frame: bool, waited: Duration) -> bool {
@@ -1679,6 +1700,8 @@ pub(crate) struct Browser {
     window_hidden: bool,
     /// Screenshots of tabs that were not painting, waiting for a fresh frame.
     waiting_shots: Vec<WaitingShot>,
+    /// Pointer and wheel input for tabs that were not painting, waiting for a frame.
+    waiting_inputs: Vec<WaitingInput>,
     /// Height of the open bottom chip panel; the user drags its top edge.
     pub panel_height: f32,
     /// Docked (takes height from the page, the old split) or, by default, floating over
@@ -3273,6 +3296,7 @@ impl Browser {
             tool_external: false,
             agent_marks_watched: false,
             waiting_shots: Vec::new(),
+            waiting_inputs: Vec::new(),
             wheel_wake_due: false,
             window_hidden: false,
             panel_height: 320.0,
@@ -3705,12 +3729,17 @@ impl Browser {
         .detach();
     }
 
-    /// Paint only the tabs someone is looking at or driving.
+    /// Paint only the tabs someone is looking at or driving, and a tab whose input
+    /// waits for a frame.
     fn update_painting(&self) {
         for (tab, state) in self.tabs.iter().zip(self.tab_states()) {
             if !state.asleep {
+                let waited = self
+                    .waiting_inputs
+                    .iter()
+                    .any(|waiting| waiting.0 == tab.id);
                 self.engine
-                    .set_painting(tab.id, paints(&state, self.window_hidden));
+                    .set_painting(tab.id, paints(&state, self.window_hidden) || waited);
             }
         }
     }
@@ -3903,6 +3932,19 @@ impl Browser {
                 self.waiting_shots.push((tab, answer, asked));
             }
         }
+        // Input that waited for its tab to paint, in the order it came.
+        for (tab, events, answer, asked) in std::mem::take(&mut self.waiting_inputs) {
+            if !self.tabs.iter().any(|open| open.id == tab) {
+                let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
+            } else if shot_ready(self.engine.hit_testable(tab), asked.elapsed()) {
+                for event in events {
+                    self.engine.input(tab, event);
+                }
+                let _ = answer.send(Ok(()));
+            } else {
+                self.waiting_inputs.push((tab, events, answer, asked));
+            }
+        }
         let painted = frame_ready || !behind.is_empty();
         // The rail's pictures follow the agents' pages, twice a second at most. Only
         // while the Scan tab is shown: on leaving it they are let go.
@@ -4043,6 +4085,7 @@ impl Browser {
             || self.agent_busy
             || self.scan.is_some()
             || !self.waiting_shots.is_empty()
+            || !self.waiting_inputs.is_empty()
             || thumbs_taken
         {
             cx.notify();
@@ -5227,7 +5270,22 @@ impl Browser {
                         let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
                         continue;
                     };
-                    for event in bridge::input_events(&input, scale) {
+                    let events = bridge::input_events(&input, scale);
+                    let queued = self.waiting_inputs.iter().any(|waiting| waiting.0 == tab);
+                    if input_waits_for_frame(&events, self.engine.hit_testable(tab), queued) {
+                        // A covered window paints no tab an agent left alone: paint it
+                        // and send the events with its next frame.
+                        self.engine.set_painting(tab, true);
+                        self.waiting_inputs
+                            .push((tab, events, answer, Instant::now()));
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SHOT_WAIT).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                        continue;
+                    }
+                    for event in events {
                         self.engine.input(tab, event);
                     }
                     let _ = answer.send(Ok(()));
@@ -6396,6 +6454,32 @@ mod tests {
         ];
         assert_eq!(over_budget_victim(&tabs, 3_000 * MB, 1_536 * MB), Some(3));
         assert_eq!(over_budget_victim(&tabs[..3], 3_000 * MB, 1_536 * MB), None);
+    }
+
+    #[test]
+    fn pointer_input_waits_for_a_frame_of_a_tab_that_does_not_paint() {
+        use rever_tools_api::tool::Input;
+        let wheel = bridge::input_events(
+            &Input::Wheel {
+                x: 10.0,
+                y: 10.0,
+                dx: 0.0,
+                dy: 100.0,
+            },
+            1.0,
+        );
+        let key = bridge::input_events(
+            &Input::Key {
+                key: "Enter".to_owned(),
+            },
+            1.0,
+        );
+        // Servo would drop the wheel: the hidden webview is not hit tested.
+        assert!(input_waits_for_frame(&wheel, false, false));
+        assert!(!input_waits_for_frame(&wheel, true, false));
+        // A key reaches a hidden page, unless input before it still waits.
+        assert!(!input_waits_for_frame(&key, false, false));
+        assert!(input_waits_for_frame(&key, true, true));
     }
 
     #[test]

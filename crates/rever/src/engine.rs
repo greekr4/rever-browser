@@ -277,6 +277,7 @@ impl WebViewDelegate for Delegate {
             context,
             scripts,
             hidden: Cell::new(false),
+            framed: Cell::new(0),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -393,6 +394,12 @@ fn free_port() -> u16 {
         .map_or(0, |address| address.port())
 }
 
+/// Frames a page shown again paints before a wheel or a click reaches it. Measured on
+/// a covered window: the first wheel sent with the first frame was lost, one sent a
+/// tenth of a second later was not. The first frame only puts the page back in the
+/// scene; the second follows its own new display list.
+const HIT_TEST_FRAMES: u8 = 2;
+
 /// How often pages get an animation frame.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
@@ -465,6 +472,8 @@ struct Page {
     scripts: Rc<UserContentManager>,
     /// Hidden from painting: Servo stops its animations and throttles its timers.
     hidden: Cell<bool>,
+    /// Frames painted since the page was last shown, up to [`HIT_TEST_FRAMES`].
+    framed: Cell<u8>,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -705,6 +714,7 @@ impl Engine {
             context,
             scripts,
             hidden: Cell::new(false),
+            framed: Cell::new(0),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -714,6 +724,13 @@ impl Engine {
     /// Whether the tab is being painted ([`Engine::set_painting`]).
     pub fn painting(&self, id: TabId) -> bool {
         self.page(id).is_some_and(|page| !page.hidden.get())
+    }
+
+    /// Pointer and wheel events reach the page: it paints, and painted
+    /// [`HIT_TEST_FRAMES`] frames since it was last shown.
+    pub fn hit_testable(&self, id: TabId) -> bool {
+        self.page(id)
+            .is_some_and(|page| !page.hidden.get() && page.framed.get() >= HIT_TEST_FRAMES)
     }
 
     /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
@@ -729,6 +746,7 @@ impl Engine {
         }
         page.hidden.set(!paint);
         if paint {
+            page.framed.set(0);
             page.context.unpark();
             page.webview.show();
         } else {
@@ -787,6 +805,13 @@ impl Engine {
         }
         self.pages.append(&mut self.opened.borrow_mut());
         let mut events = std::mem::take(&mut *self.events.borrow_mut());
+        for event in &events {
+            if let EngineEvent::FrameReady(id) = event
+                && let Some(page) = self.page(*id)
+            {
+                page.framed.set(page.framed.get().saturating_add(1));
+            }
+        }
         if let Some(report) = self.memory.lock().ok().and_then(|mut slot| slot.take()) {
             events.push(EngineEvent::Memory(report));
         }
