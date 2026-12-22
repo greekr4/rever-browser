@@ -7762,10 +7762,20 @@ mod api_scan_tests {
             let rule = prompt.lines().find(|line| line.contains(notice)).unwrap();
             // The rule waits for the words the snapshot writes, so they must stay the same.
             assert!(include_str!("../../../rever-snapshot/src/snapshot.rs").contains(notice));
-            assert!(rule.contains("화면마다 한 번만"), "{rule}");
-            assert!(rule.contains(full), "{rule}");
-            assert!(rule.contains("보이지 않는 요소는 누르지 않는다"), "{rule}");
-            assert!(rule.contains("tool_result_more 는 부르지 않는다"), "{rule}");
+            // Every click answers with a snapshot that can carry the notice again, so the
+            // rule says what one screen is.
+            for part in [
+                full,
+                "화면마다 한 번만",
+                "페이지 주소가 같으면 같은 화면이다",
+                "같은 보기가 같은 화면이다",
+                "이 줄이 다시 나와도 전체를 다시 읽지 않는다",
+                "새 화면으로 갔을 때만",
+                "보이지 않는 요소는 누르지 않는다",
+                "tool_result_more 는 부르지 않는다",
+            ] {
+                assert!(rule.contains(part), "{part} is missing in {rule}");
+            }
             // One rule for a second snapshot, not two that disagree.
             assert_eq!(prompt.matches(full).count(), 1, "{prompt}");
             assert!(!prompt.contains("browser_snapshot 을 다시 부르지 않는다"));
