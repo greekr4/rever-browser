@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::panic::{UnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -974,7 +975,7 @@ pub(crate) fn api_source(
         .iter()
         .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
         .collect();
-    let mut found = scan_sources(&bodies);
+    let mut found = guarded(|| scan_sources(&bodies));
     // The API map's static rule (#217) holds here too: a font, a bundle or a Next.js
     // build path named in a script is no API call.
     found.endpoints.retain(|e| {
@@ -1027,6 +1028,12 @@ pub(crate) fn api_source(
         }
     }
     found
+}
+
+/// What `pass` finds, or nothing when it panics: it reads scripts nobody trusts, and it
+/// runs on the UI thread. That can cost the table of the report, not the app.
+fn guarded(pass: impl FnOnce() -> SourceFindings + UnwindSafe) -> SourceFindings {
+    catch_unwind(pass).unwrap_or_default()
 }
 
 /// The shared mask (`rever_core::secret_scan::mask`) made stricter for a report that
@@ -1625,6 +1632,12 @@ pub(crate) mod tests {
         for secret in &found.secrets {
             assert!(!secret.masked.contains("9f8e7d6c5b4a"), "{secret:?}");
         }
+    }
+
+    #[test]
+    fn a_panic_in_the_source_pass_costs_only_its_table() {
+        let found = guarded(|| panic!("a script the pass cannot read"));
+        assert!(found.is_empty());
     }
 
     #[test]

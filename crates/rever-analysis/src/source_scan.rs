@@ -11,10 +11,11 @@
 //! function, and a URL whose start the page computes, are left out. Use a real parser
 //! (oxc, swc) if bundles need more.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -111,19 +112,29 @@ const MAX_URL: usize = 2048;
 /// The most helpers of a pass and values of one name.
 const MAX_NAMES: usize = 200;
 /// What one pass may read, in bytes. The app gives it 16 MiB at most, and 16 MiB of real
-/// libraries take up to two thirds of this. A script written to be slow is read again and
+/// libraries take up to half of this. A script written to be slow is read again and
 /// again: it ends the pass, which then has what it found so far.
 const STEPS: usize = 400_000_000;
+/// How long one pass may take, for the work that the steps do not count. Real pages need
+/// about a tenth of it.
+const TIME: Duration = Duration::from_secs(2);
 
 thread_local! {
-    /// What is left for the pass of this thread.
+    /// What is left for the pass of this thread, and when it ends at the latest.
     static LEFT: Cell<usize> = const { Cell::new(STEPS) };
+    static END: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Takes `steps` from the pass. False when it has none left.
 fn spend(steps: usize) -> bool {
-    LEFT.set(LEFT.get().saturating_sub(steps));
-    LEFT.get() > 0
+    let had = LEFT.get();
+    let mut left = had.saturating_sub(steps);
+    // The clock is read once in a million steps.
+    if left >> 20 != had >> 20 && END.get().is_some_and(|end| Instant::now() >= end) {
+        left = 0;
+    }
+    LEFT.set(left);
+    left > 0
 }
 
 /// A string literal in any of the three quotes, quotes included.
@@ -153,8 +164,6 @@ struct Patterns {
     socket: Regex,
     /// Before the parameters of a function, its name: `function api` or `api = async`.
     function: Regex,
-    /// The first parameter of `(path, options)` or of `path =>`.
-    param: Regex,
     /// `method: 'POST'`, `method: on ? 'PUT' : 'DELETE'` or a `method` that is no literal.
     method_entry: Regex,
     /// A `method` that a function sets.
@@ -181,7 +190,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     constant: re(&format!(
         r"\b(?:const|let|var)\s+(?P<name>{IDENT})\s*=\s*(?P<lit>{LIT})"
     )),
-    url_start: re(r#"['"`](?:/[^/'"`\s]|https?:|\$\{[\w$.]+\}/)"#),
+    url_start: re(r#"['"`](?:/[^/\s]|https?:|\$\{[\w$.]+\}/)"#),
     given: re(&format!(
         r"(?:(?:\b(?:const|let|var)\s|,)\s*(?P<name>{IDENT})\s*=|(?P<key>{IDENT})\s*:)\s*$"
     )),
@@ -190,14 +199,13 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     function: re(&format!(
         r"(?:\bfunction\s+(?P<declared>{IDENT})|(?P<name>{IDENT})\s*=\s*(?:async\b\s*)?(?:function\b)?)\s*$"
     )),
-    param: re(&format!(r"^\(?\s*(?P<param>{IDENT})")),
     method_entry: re(&format!(
         r#"(?s)^['"]?method['"]?\s*(?:$|:\s*(?:(?:[^?]*\?\s*['"`](?P<then>(?i:{VERBS}))['"`]\s*:\s*)?['"`](?P<verb>(?i:{VERBS}))['"`]$)?)"#
     )),
     method_set: re(r"\.method\s*=[^=]|(?:^|[^.\w$])method\s*(?:[:,}]|=[^=])"),
     query: re(r"\?|\)$|(?i:query|params|search|qs)$"),
     path_name: re(r"(?i:path|url|uri|endpoint|route)$"),
-    named_path: re(r"^(?:https?://[^/?#{]+)?/(?:\{id\}|[/.@~$-])*\w"),
+    named_path: re(r"^(?:https?://[^/?#{]+(?::\{id\})?)?/(?:\{id\}|[/.@~$-])*\w"),
     comment_param: re(r"[?&](?P<name>[A-Za-z_][\w-]*)=(?P<value>[\w.-]*)"),
     comment_path: re(r"/[A-Za-z0-9_][\w./-]*"),
 });
@@ -373,9 +381,11 @@ enum Kind {
     Pattern,
 }
 
-struct Block {
+struct Block<'a> {
     kind: Kind,
     range: Range<usize>,
+    /// The first word in the brackets: the first parameter of a function.
+    param: Option<&'a str>,
     /// Where the code of a function starts, after its parameters.
     code: usize,
     /// The block around it.
@@ -391,8 +401,14 @@ struct Source<'a> {
     /// The offset of every `\n` of `body`, so a line costs a search, not a count.
     newlines: Vec<usize>,
     /// In the order of their start. The first one is the whole script.
-    blocks: Vec<Block>,
+    blocks: Vec<Block<'a>>,
+    /// What [`Self::bound`] found, for [`Scope::means`].
+    names: RefCell<Names<'a>>,
 }
+
+/// For a block and a name in it, the blocks that give the name a meaning of its own, each
+/// with the file of an import.
+type Names<'a> = HashMap<(usize, String), HashMap<usize, Option<&'a str>>>;
 
 impl<'a> Source<'a> {
     fn new(url: &'a str, body: &'a str) -> Self {
@@ -402,6 +418,7 @@ impl<'a> Source<'a> {
             comment: vec![false; body.len()],
             newlines: body.match_indices('\n').map(|(at, _)| at).collect(),
             blocks: Vec::new(),
+            names: RefCell::default(),
         };
         // The brackets that are open, each with its block. `=` is the code after a `=>`
         // that has no `{}`, a backtick the code in a template.
@@ -430,9 +447,16 @@ impl<'a> Source<'a> {
             }
             let (bracket, around) = open.last().copied().unwrap_or_default();
             if body.as_bytes()[at.start..].starts_with(b"=>") {
-                head = head.or_else(|| Some(src.add(Kind::Function, last.start, around)));
+                head = head.or_else(|| {
+                    let block = src.add(Kind::Function, last.start, around);
+                    src.blocks[block].param = Some(&body[last.clone()]);
+                    Some(block)
+                });
                 tokens.at = at.end + 1;
                 continue;
+            }
+            if is_word(token) && body.as_bytes()[last.start] == b'(' {
+                src.blocks[around].param = Some(&body[at.clone()]);
             }
             let block = head.take();
             let around = block.unwrap_or(around);
@@ -470,11 +494,12 @@ impl<'a> Source<'a> {
     }
 
     fn add(&mut self, kind: Kind, start: usize, parent: usize) -> usize {
-        // It takes memory, too: 40 bytes and what a growing list leaves behind.
+        // It takes memory, too: 56 bytes and what a growing list leaves behind.
         spend(160);
         self.blocks.push(Block {
             kind,
             range: start..self.body.len(),
+            param: None,
             code: start,
             parent,
         });
@@ -498,6 +523,10 @@ impl<'a> Source<'a> {
                 };
                 return Some(at);
             }
+            // `x[path] = value` sets one entry of `x`.
+            b'[' if given(next)
+                && (body[..start].ends_with([')', ']'])
+                    || !matches!(last_word(&body[..start]), "" | "const" | "let" | "var")) => {}
             b'{' | b'[' if given(next) || next.starts_with("of ") || imported(next).is_some() => {
                 block.kind = Kind::Pattern;
             }
@@ -548,10 +577,7 @@ impl<'a> Source<'a> {
     /// The first parameter, when `block` is a function that has one.
     fn param(&self, block: usize) -> Option<&'a str> {
         let block = &self.blocks[block];
-        let caps = PATTERNS
-            .param
-            .captures(&self.body[block.range.start..block.code])?;
-        caps.name("param").map(|param| param.as_str())
+        block.param.filter(|_| block.kind == Kind::Function)
     }
 
     /// The name of the function `block`, and where it stands.
@@ -564,9 +590,8 @@ impl<'a> Source<'a> {
     }
 
     /// The blocks where `part` gives `name` a meaning of its own: a declaration, a
-    /// parameter, or an assignment, which is true. An import from the script `home` is
-    /// none.
-    fn bound(&self, name: &str, part: Range<usize>, home: &str) -> Vec<(usize, bool)> {
+    /// parameter, or an assignment, which is true. An import comes with its file name.
+    fn bound(&self, name: &str, part: Range<usize>) -> Vec<(usize, bool, Option<&'a str>)> {
         spend(part.len());
         let meaning = |(at, _): (usize, &str)| {
             let at = part.start + at;
@@ -597,11 +622,9 @@ impl<'a> Source<'a> {
                     |&b: &usize| at < self.blocks[b].code || self.blocks[b].kind == Kind::Pattern;
                 list = self.blocks[self.around(at).find(own)?].range.clone();
             }
-            if imported(&self.body[list.end..]) == Some(home) {
-                return None;
-            }
             let block = self.block(list.start);
-            Some((block, set && !declared && at >= self.blocks[block].code))
+            let set = set && !declared && at >= self.blocks[block].code;
+            Some((block, set, imported(&self.body[list.end..])))
         };
         let text = &self.body[part.clone()];
         text.match_indices(name).filter_map(meaning).collect()
@@ -636,14 +659,44 @@ struct Scope {
 }
 
 impl Scope {
-    /// Whether `name` of this scope is the one meant at `at` of `script`. Scripts share the
-    /// top level, but the short names of minified code mean another thing in each.
-    fn covers(&self, name: &str, script: usize, at: usize, sources: &[Source]) -> bool {
-        if self.script == script {
-            sources[script].blocks[self.block].range.contains(&at)
-        } else {
-            self.block == 0 && name.len() > 2
+    /// Whether `script` can mean `name` of this scope. Scripts share the top level, but the
+    /// short names of minified code mean another thing in each.
+    fn reaches(&self, name: &str, script: usize) -> bool {
+        self.script == script || self.block == 0 && name.len() > 2
+    }
+
+    /// Whether `name` of this scope is the one meant at `at` of `script`: no block between
+    /// gives it a meaning of its own, and in another script no block at all does. `same` is
+    /// whether an import from that file means it, too.
+    fn means(
+        &self,
+        name: &str,
+        (script, at): (usize, usize),
+        sources: &[Source],
+        same: impl Fn(&str) -> bool,
+    ) -> bool {
+        let src = &sources[script];
+        let own = (self.script == script).then_some(self.block);
+        if !self.reaches(name, script)
+            || own.is_some_and(|own| !src.blocks[own].range.contains(&at))
+        {
+            return false;
         }
+        spend(SPAN / 64);
+        let inner = || src.around(at).take_while(|b| Some(*b) != own);
+        let Some(outer) = inner().last() else {
+            return true;
+        };
+        // `API.orders` is known where `API` is.
+        let name = name.split('.').next().unwrap_or(name);
+        let mut names = src.names.borrow_mut();
+        let bound = names.entry((outer, name.to_owned())).or_insert_with(|| {
+            spend(SPAN / 16);
+            let all = src.bound(name, src.blocks[outer].range.clone());
+            all.into_iter().map(|(b, _, file)| (b, file)).collect()
+        });
+        let other = |file: &Option<&str>| !file.is_some_and(&same);
+        !inner().any(|b| bound.get(&b).is_some_and(other))
     }
 }
 
@@ -706,7 +759,7 @@ impl Constants {
         let known = self.0.get(name)?.iter();
         let size = |scope: &Scope| sources[scope.script].blocks[scope.block].range.len();
         known
-            .filter(|(scope, _)| scope.covers(name, script, at, sources))
+            .filter(|(scope, _)| scope.means(name, (script, at), sources, |_| true))
             .min_by_key(|(scope, _)| (scope.script != script, size(scope)))
             .map(|(_, url)| url.clone())
     }
@@ -732,74 +785,89 @@ fn piece(code: &str) -> Piece<'_> {
     }
 }
 
-/// The parts of `'/a/' + b` and of `` `/a/${b}` ``, in order.
+/// The parts of `'/a/' + b`, `'/a/'.concat(b)` and `` `/a/${b}` ``, in order. Other code
+/// behind a literal, like `.replace(`, is an empty part.
 fn pieces(expr: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     for term in split_top(expr, b'+') {
-        if !term.starts_with('`') || template_end(term.as_bytes(), 0) != term.len() {
-            out.push(piece(term));
+        let end = match term.as_bytes().first() {
+            Some(b'`') => Some(template_end(term.as_bytes(), 0)),
+            Some(b'\'' | b'"') => literal_end(term.as_bytes(), 0),
+            _ => None,
+        };
+        let Some((literal, mut after)) = end.map(|end| term.split_at(end)) else {
+            out.push(Piece::Code(term));
             continue;
-        }
-        let mut rest = unquote(term);
-        while let Some((text, code)) = rest.split_once("${") {
+        };
+        let mut rest = unquote(literal);
+        while literal.starts_with('`')
+            && let Some((text, code)) = rest.split_once("${")
+        {
             let end = top(code, b"");
             out.extend([Piece::Text(text), piece(code[..end].trim())]);
             rest = code.get(end + 1..).unwrap_or_default();
         }
         out.push(Piece::Text(rest));
+        while let Some(args) = after.trim_start().strip_prefix(".concat(") {
+            out.extend(split_top(args, b',').into_iter().map(piece));
+            after = args.get(top(args, b"") + 1..).unwrap_or_default();
+        }
+        if !after.is_empty() {
+            out.push(Piece::Code(""));
+        }
     }
     out.retain(|piece| *piece != Piece::Text(""));
     out
 }
 
 /// The URL that `expr` builds, or None when its start is not known. The code that is
-/// `param` reads [`HOLE`], other code in the path [`ID`]. A computed query is left out.
-/// `constant` gives the URL a name stands for.
+/// `param` reads [`HOLE`], other code in the path [`ID`]. A computed query is left out, and
+/// a path that the script spells out ends where its code cannot be read. `constant` gives
+/// the URL a name stands for.
 fn url_of(
     expr: &str,
     param: Option<&str>,
     constant: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let parts = pieces(expr);
-    let mut url = String::new();
-    for (i, part) in parts.iter().enumerate() {
+    let (mut url, mut spelled) = (String::new(), false);
+    for (i, part) in pieces(expr).into_iter().enumerate() {
         if url.len() > MAX_URL {
             return None;
         }
         let code = match part {
             Piece::Text(text) => {
                 url.push_str(text);
+                spelled |= text.contains(char::is_alphanumeric);
                 continue;
             }
-            Piece::Code(code) => *code,
+            Piece::Code(code) => code,
         };
         let segment = url.ends_with(|c: char| !c.is_alphanumeric() && !matches!(c, '}' | '\0'));
+        // `${BASE}/${path}`: the path is not known here.
+        let path = Some(code) != param && PATTERNS.path_name.is_match(code);
         if url.contains('?') {
             continue;
         } else if Some(code) == param && !segment {
             url.push_str(HOLE);
         } else if i == 0 {
             url = constant(code)?;
-        } else if Some(code) != param && PATTERNS.path_name.is_match(code) {
-            // `${BASE}/${path}`: the path is not known here.
-            return None;
-        } else if segment {
+        } else if segment && !path && !code.is_empty() {
             url.push_str(ID);
-        } else if PATTERNS.query.is_match(code) {
+        } else if spelled || !path && PATTERNS.query.is_match(code) {
             // `/api/users${query({ page })}`: the path ends here.
             break;
         } else {
             return None;
         }
     }
-    // What the URL holds is copied, not read.
-    (!url.is_empty() && url.len() <= MAX_URL && spend(url.len())).then_some(url)
+    // A call holds the URL and a row does, too.
+    (!url.is_empty() && url.len() <= MAX_URL && spend(4 * url.len())).then_some(url)
 }
 
 /// `form` with `url` in its [`HOLE`]s. None when that is too long for a URL.
 fn fill(form: &str, url: &str) -> Option<String> {
     let len = form.len() + form.matches(HOLE).count() * url.len();
-    (len <= MAX_URL).then(|| form.replace(HOLE, url))
+    (len <= MAX_URL && spend(4 * len)).then(|| form.replace(HOLE, url))
 }
 
 /// The methods that the options in `args` name: None when they name none, and an empty
@@ -918,8 +986,9 @@ fn is_url_value(value: &str) -> bool {
     is_endpoint(value) || value.starts_with("ws://") || value.starts_with("wss://")
 }
 
-/// Every call of `fetch` and of the functions that wrap it.
-fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
+/// Every call of `fetch` and of the functions that wrap it. Apart from them, what those
+/// functions spell out themselves: `/api` for `fetch('/api' + path)`.
+fn helper_calls(sources: &[Source], constants: &Constants) -> (Vec<Call>, Vec<Call>) {
     let mut helpers = vec![Helper {
         name: "fetch",
         scope: None,
@@ -927,7 +996,7 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
         methods: vec!["GET".to_owned()],
         open: true,
     }];
-    let mut calls: Vec<Call> = Vec::new();
+    let (mut calls, mut spelled): (Vec<Call>, Vec<Call>) = Default::default();
     let (mut next, mut direct, mut changed) = (0, usize::MAX, false);
     'pass: while let Some(helper) = helpers.get(next).cloned() {
         let name = helper.name;
@@ -939,45 +1008,35 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
         };
         let call = re(&format!(r"{before}{}\(", regex::escape(name)));
         for (script, src) in sources.iter().enumerate() {
-            let own = helper.scope.filter(|scope| scope.script == script);
-            let known = |scope: Scope| own.is_some() || scope.covers(name, script, 0, sources);
-            if !helper.scope.is_none_or(known) {
+            if helper
+                .scope
+                .is_some_and(|scope| !scope.reaches(name, script))
+            {
                 continue;
             }
             // The pattern is made and the script is searched.
             if !spend(SPAN + src.body.len() / 8) {
                 break 'pass;
             }
-            let mut bound: Option<HashSet<usize>> = None;
             for at in call.find_iter(src.body).map(|call| call.end()) {
                 let start = at - 1 - name.len();
                 spend(SPAN / 16);
-                if let Some(scope) = helper.scope {
-                    // A comment names only what main always read there: `fetch` itself.
-                    if src.commented(start) || !scope.covers(name, script, start, sources) {
-                        continue;
-                    }
-                    // Between the helper and the call, or in another script, the name can
-                    // have a meaning of its own.
+                // A comment names only what main always read there: `fetch` itself.
+                let commented = src.commented(start);
+                let other = |scope: Scope| {
                     let home = file_name(sources[scope.script].url);
-                    let bound = bound.get_or_insert_with(|| {
-                        let all = src.bound(name, 0..src.body.len(), home);
-                        all.into_iter().map(|(block, _)| block).collect()
-                    });
-                    let inner = |b: &usize| own.is_none_or(|own| own.block != *b);
-                    if src
-                        .around(start)
-                        .take_while(inner)
-                        .any(|b| bound.contains(&b))
-                    {
-                        continue;
-                    }
+                    commented || !scope.means(name, (script, start), sources, |file| file == home)
+                };
+                if helper.scope.is_some_and(other) || last_word(src.before(start)) == "function" {
+                    continue;
                 }
                 let args = split_top(span(&src.body[at..]), b',');
                 let constant = |name: &str| constants.get(name, script, start, sources);
-                // The innermost function whose first parameter is the path wraps this call.
+                // The innermost function whose first parameter is the path wraps this call,
+                // when the call is live code and stands behind the parameters.
                 let mut plain = None;
-                let wrapper = src.around(start).find_map(|f| {
+                let live = |f: &usize| !commented && src.blocks[*f].code <= start;
+                let wrapper = src.around(start).filter(live).find_map(|f| {
                     let param = src.param(f)?;
                     let form = url_of(args[0], Some(param), constant)?;
                     if !form.contains(HOLE) {
@@ -1022,6 +1081,17 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
                     }
                     continue;
                 };
+                if helper.scope.is_none()
+                    && let Some(url) = url_of(args[0], None, constant)
+                {
+                    let methods = methods.clone();
+                    spelled.push(Call {
+                        script,
+                        at: start,
+                        methods,
+                        url,
+                    });
+                }
                 let block = src.block(name_at);
                 let scope = Some(Scope { script, block });
                 let same = |h: &&mut Helper| h.name == name && h.scope == scope;
@@ -1037,10 +1107,11 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
                 }
                 // The path it is given is the path it asks for.
                 let code = src.blocks[f].code..start;
-                let other =
-                    |(block, set): &(usize, bool)| *set || src.around(start).any(|b| b == *block);
+                let other = |(block, set, _): (usize, bool, Option<&str>)| {
+                    set || src.around(start).any(|b| b == block)
+                };
                 if helpers.len() < MAX_NAMES
-                    && !src.bound(param, code, "").iter().any(other)
+                    && !src.bound(param, code).into_iter().any(other)
                     && let Some(form) = fill(&helper.form, &form)
                 {
                     helpers.push(Helper {
@@ -1060,7 +1131,8 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
         if next == helpers.len() && std::mem::take(&mut changed) {
             // The calls of a helper that changed, and of those that ask through it, are
             // read again.
-            (next, direct, calls) = (0, usize::MAX, Vec::new());
+            (next, direct) = (0, usize::MAX);
+            (calls, spelled) = Default::default();
         }
     }
     if !spend(0) {
@@ -1070,18 +1142,19 @@ fn helper_calls(sources: &[Source], constants: &Constants) -> Vec<Call> {
             call.methods.clear();
         }
     }
-    calls
+    (calls, spelled)
 }
 
 /// The static pass over `scripts`, each `(url, body)`. Secrets are left to the
 /// caller, which also sees request headers.
 pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
-    scan_within(scripts, STEPS)
+    scan_within(scripts, STEPS, TIME)
 }
 
-fn scan_within(scripts: &[(&str, &str)], steps: usize) -> SourceFindings {
+fn scan_within(scripts: &[(&str, &str)], steps: usize, time: Duration) -> SourceFindings {
     let p = &*PATTERNS;
     LEFT.set(steps);
+    END.set(Some(Instant::now() + time));
     // A script that the pass did not read to its end is left out.
     let sources: Vec<Source> = scripts
         .iter()
@@ -1116,7 +1189,7 @@ fn scan_within(scripts: &[(&str, &str)], steps: usize) -> SourceFindings {
 
     // Constants first: a call in one script can use a constant of another.
     let constants = Constants::new(&sources);
-    let mut calls = helper_calls(&sources, &constants);
+    let (mut calls, spelled) = helper_calls(&sources, &constants);
     for (script, src) in sources.iter().enumerate() {
         for pattern in [&p.verb_call, &p.xhr, &p.descriptor, &p.descriptor_rev] {
             for caps in pattern.captures_iter(src.body) {
@@ -1135,6 +1208,12 @@ fn scan_within(scripts: &[(&str, &str)], steps: usize) -> SourceFindings {
                     url,
                 }));
             }
+        }
+    }
+    // A function none of whose calls could be read still names the start of its URL.
+    for call in spelled {
+        if spend(calls.len()) && !calls.iter().any(|c| c.url.starts_with(&call.url)) {
+            calls.push(call);
         }
     }
     found.endpoints = endpoints(&sources, calls);
@@ -1471,6 +1550,61 @@ api('/api/none');
     }
 
     #[test]
+    fn a_path_that_is_spelled_out_ends_where_its_code_cannot_be_read() {
+        let cases: [(&str, &[&str]); 15] = [
+            ("fetch('/api/orders' + n)", &["GET /api/orders"]),
+            ("fetch(`/api/orders${n}`)", &["GET /api/orders"]),
+            (
+                "http.put('/api/orders/' + id + n)",
+                &["PUT /api/orders/{id}"],
+            ),
+            ("xhr.open('GET', '/api/' + path)", &["GET /api/"]),
+            (
+                "const B = '/api'; fetch(B + '/orders' + n)",
+                &["GET /api/orders"],
+            ),
+            (
+                "const B = '/'; fetch(B + 'api/orders')",
+                &["GET /api/orders"],
+            ),
+            (
+                "fetch('/api/users/:id'.replace(':id', id))",
+                &["GET /api/users/:id"],
+            ),
+            ("fetch('/api/users/'.concat(id))", &["GET /api/users/{id}"]),
+            ("fetch(`http://h:${port}/api`)", &["GET http://h:{id}/api"]),
+            (
+                "axios.get(\"/api/users/\".concat(id, \"/posts/\").concat(post, \".json\"))",
+                &["GET /api/users/{id}/posts/{id}.json"],
+            ),
+            (
+                "const B = '/v1'; const go = (p) => fetch(\"\".concat(B, \"/a\").concat(p)); go('/b')",
+                &["GET /v1/a/b"],
+            ),
+            (
+                "async function h(e, t) { const n = t ? '?' + t : ''; return (await fetch('/a' + n)).json() }",
+                &["GET /a"],
+            ),
+            // A function says it when none of its calls can be read.
+            (
+                "function users(query) { return fetch('/api/users' + query) } users(build(f))",
+                &["GET /api/users"],
+            ),
+            (
+                "const go = (path) => fetch('/api' + path); go('/users'); go(list[0])",
+                &["GET /api/users"],
+            ),
+            (
+                "const go = (path) => { path = sign(path); return fetch('/api' + path) }; go('/users')",
+                &["GET /api"],
+            ),
+        ];
+        for (script, expect) in cases {
+            assert_eq!(rows(script), expect, "{script}");
+        }
+    }
+
+    #[test]
     fn a_method_that_is_not_certain_is_never_get() {
         const API: &str = "const api = (path, options = {}) => fetch(path, { ...options });\n";
         let cases: [(&str, &[&str]); 9] = [
@@ -1551,6 +1685,11 @@ const api = (path) => fetch(path);
 /* api(`/api/older/${id}`) */
 const quote = /['\"`]/g; // it's not a string
 api('/api/live');
+function open(path) {
+  // fetch(path).then(render);
+  location.href = path;
+}
+open('/account');
 ";
         assert_eq!(rows(script), ["GET /api/live"]);
     }
@@ -1569,6 +1708,8 @@ api('/api/live');
             "function api(path) { if (!root(path)) { path = '/v1' + path; } return fetch(path); } api('/users');",
             "const api = (path) => all.map((n, path) => fetch(path)); api('/users');",
             "const api = (path) => all.map((path) => fetch(path)); api('/users');",
+            // `function o(e)` is no call of `o`.
+            "function page(e) { function o(e) { return fetch(e) } show(e); o(url) } page('/account');",
         ];
         for script in scripts {
             assert_eq!(rows(script), Vec::<String>::new(), "{script}");
@@ -1624,6 +1765,43 @@ api('/api/live');
     }
 
     #[test]
+    fn a_constant_is_known_only_where_its_name_means_it() {
+        for call in [
+            "function w(t) { const n = t.href; return fetch(n) }",
+            "function w(t, n) { return fetch(n + '/users') }",
+            "list.map(({ n }) => fetch(`${n}/users`))",
+            "function w(API) { return fetch(API.orders) }",
+        ] {
+            let script = format!(
+                "(() => {{ const i = 1, n = '/api', API = {{ orders: '/api/orders' }}; {call} }})()"
+            );
+            assert_eq!(rows(&script), Vec::<String>::new(), "{call}");
+        }
+        let inner = "const n = '/api'; function w(t) { const n = '/v1'; if (t) fetch(n + '/a') } fetch(n + '/b')";
+        assert_eq!(rows(inner), ["GET /v1/a", "GET /api/b"]);
+        // Another script's constant, imported or global, and one of its own.
+        let both = |app: &str| rows_of(&[("/api.js", "const API = '/api';"), ("/app.js", app)]);
+        assert_eq!(both("fetch(API + '/a')"), ["GET /api/a"]);
+        assert_eq!(
+            both("import { API } from './index.js'; fetch(API + '/a')"),
+            ["GET /api/a"]
+        );
+        assert!(both("const API = config.api; fetch(API + '/a')").is_empty());
+    }
+
+    #[test]
+    fn a_helper_can_keep_its_answers_by_path() {
+        let script = "const cache = {}; function api(path) {
+            if (cache[path]) return cache[path];
+            return cache[path] = fetch('/v1' + path);
+        } api('/users');";
+        assert_eq!(rows(script), ["GET /v1/users"]);
+        // A pattern still gives its names a meaning, also without a space.
+        let script = "const o=(e)=>fetch(e);function w(t){const[o,n]=t;o('/a')}o('/b')";
+        assert_eq!(rows(script), ["GET /b"]);
+    }
+
+    #[test]
     fn reads_a_minified_script() {
         // As esbuild 0.27 writes it: one line, one letter names, `,` between constants.
         let script = r#"(()=>{const i=/["'`]/g,n="/api",h={list:"/api/orders"};async function o(t,e={}){const a={...e.headers||{}},s=await fetch(t,{...e,headers:a});return s.json()}const d=(t,e)=>o(t,{method:"POST",body:JSON.stringify(e)}),T=t=>o(t,{method:"DELETE"});function u(t){const e=c();return e("/not/a/call"),o(`/api/users/${t}${f({q:t})}`)}d("/api/pay",{method:"card"}),T(`${n}/items/${x.id}`),o(h.list),o(`${n}/like/${x}`,{method:x?"DELETE":"PUT"})})();"#;
@@ -1643,18 +1821,61 @@ api('/api/live');
     #[test]
     fn a_script_written_to_be_slow_does_not_stop_the_pass() {
         // Each is read again from every start, up to the end of the script.
-        for unit in [
+        let mut scripts = [
             "'\\",
             ",a=`/x${",
             "a=(e)=>fetch(e),a('/x'),(/[`${",
             "api=(p)=>fetch(p);api(",
-        ] {
-            let script = unit.repeat(400_000 / unit.len());
-            let start = std::time::Instant::now();
-            let found = scan_within(&[("/a.js", &script)], 20_000_000);
-            assert!(found.endpoints.len() < 10, "{unit}");
-            assert!(start.elapsed().as_secs() < 10, "{unit}");
+        ]
+        .map(|unit| unit.repeat(400_000 / unit.len()))
+        .to_vec();
+        // Every call asks for the parameters around it: a long one, and very many.
+        let long = "a".repeat(400_000);
+        scripts.push(format!("({long})=>{{{}}}", "fetch();".repeat(50_000)));
+        let many = "()=>".repeat(20_000);
+        scripts.push(format!("{many}{}0;", "fetch()+".repeat(2_000)));
+        for script in scripts {
+            let start = Instant::now();
+            let found = scan_within(&[("/a.js", &script)], 20_000_000, TIME);
+            let name = &script[..20];
+            assert!(found.endpoints.len() < 10, "{name}");
+            assert!(start.elapsed().as_secs() < 10, "{name}");
         }
+    }
+
+    #[test]
+    fn a_pass_ends_when_its_time_is_over() {
+        let script = "fetch('/a');".repeat(100_000);
+        let found = |time| {
+            scan_within(&[("/a.js", &script)], STEPS, time)
+                .endpoints
+                .len()
+        };
+        assert_eq!((found(Duration::ZERO), found(TIME * 60)), (0, 1));
+    }
+
+    #[test]
+    fn the_urls_a_pass_holds_take_from_its_budget() {
+        let calls: String = (0..20_000).map(|i| format!("www('{i}');")).collect();
+        let base = "x".repeat(2_000);
+        let script = format!("const abc = '/{base}'; function www(p) {{ fetch(abc + p) }}{calls}");
+        let found = scan_within(&[("/a.js", &script)], 20_000_000, TIME * 60).endpoints;
+        assert!((100..2_500).contains(&found.len()), "{}", found.len());
+    }
+
+    #[test]
+    fn a_call_in_the_parameters_of_its_function_makes_no_helper() {
+        for script in [
+            "function w(p = fetch(p)) {} w('/a');",
+            "const w = (p, r = fetch(p)) => r; w('/a');",
+            "const w = (p, r = (q) => fetch(p)) => r; w('/a');",
+        ] {
+            assert_eq!(rows(script), Vec::<String>::new(), "{script}");
+        }
+        assert_eq!(
+            rows("function w(p, q = fetch('/b')) {} w('/a');"),
+            ["GET /b"]
+        );
     }
 
     #[test]
@@ -1689,7 +1910,7 @@ fetch('/b', { method: 'PUT' }); send('/c'); http.delete(`${API}/d/${id}`);
         assert_eq!(all.len(), 5, "{all:?}");
         let mut sizes = HashSet::new();
         for steps in (0..150_000).step_by(997) {
-            let found = scan_within(&[("/app.js", script)], steps).endpoints;
+            let found = scan_within(&[("/app.js", script)], steps, TIME).endpoints;
             sizes.insert(found.len());
             for e in found {
                 // At worst it says that it does not know the method.
