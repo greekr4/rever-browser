@@ -644,12 +644,37 @@ impl HumanInput {
             self.pause(14.0, 26.0).await;
         }
 
-        let after = browser.evaluate("({ scrollY: window.scrollY })").await?;
-        after
-            .get("scrollY")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "the page did not report its scroll position".to_owned())
+        let mut y = scroll_y(browser.as_ref()).await?;
+        // The last wheel moves the page with a later frame (once the page answered it,
+        // or 33 ms on), so a read right after it can be a chunk short. Read again
+        // until two reads agree.
+        if delta != 0.0 && delta.is_finite() {
+            for _ in 0..SETTLE_READS {
+                sleep_ms(SETTLE_GAP_MS).await;
+                match scroll_y(browser.as_ref()).await {
+                    Ok(next) if next != y => y = next,
+                    _ => break,
+                }
+            }
+        }
+        Ok(y)
     }
+}
+
+/// Reads of the scroll position after a scroll, at most, while it still moves.
+const SETTLE_READS: usize = 6;
+/// Time between two of those reads: past the 33 ms a page has to answer a wheel, plus
+/// a frame.
+const SETTLE_GAP_MS: f64 = 50.0;
+
+/// The page's `scrollY`.
+async fn scroll_y(browser: &dyn Browser) -> Result<f64, String> {
+    browser
+        .evaluate("({ scrollY: window.scrollY })")
+        .await?
+        .get("scrollY")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| "the page did not report its scroll position".to_owned())
 }
 
 /// What one character is as a key event.
@@ -1347,7 +1372,27 @@ mod tests {
         assert!((9..=12).contains(&inputs.len()), "{}", inputs.len());
         let total = wheel_total(&inputs, Point { x: 40.0, y: 70.0 });
         assert!((total - 950.0).abs() < 1e-6);
-        assert_eq!(browser.calls(), ["evaluate:({ scrollY: window.scrollY })"]);
+        // Read once more to see the page settled; the fake has no second answer.
+        assert_eq!(
+            browser.calls(),
+            ["evaluate:({ scrollY: window.scrollY })"; 2]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_returns_the_position_once_the_page_stops_moving() {
+        // The last chunk lands after the first read: the second read sees it.
+        let (browser, ctx) = context(FakeBrowser::answering([
+            Ok(json!({ "scrollY": 880 })),
+            Ok(json!({ "scrollY": 950 })),
+            Ok(json!({ "scrollY": 950 })),
+        ]));
+        let human = human_at(40.0, 70.0);
+        assert_eq!(human.scroll(&ctx.browser, 950.0, None).await, Ok(950.0));
+        assert_eq!(
+            browser.calls(),
+            ["evaluate:({ scrollY: window.scrollY })"; 3]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1368,6 +1413,7 @@ mod tests {
             browser.calls(),
             [
                 "evaluate:window.scrollY",
+                "evaluate:({ scrollY: window.scrollY })",
                 "evaluate:({ scrollY: window.scrollY })"
             ]
         );

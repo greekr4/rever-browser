@@ -1627,14 +1627,20 @@ impl Browser {
         let downloads =
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
         let (mut lines, mut dirs, mut shown) = (Vec::new(), Vec::new(), None);
+        let rows = self.stores.traffic.lock().unwrap().live_snapshot();
         for (bundle, sign_in) in bundles {
-            let export = rever_api_export::folder::Export::of_bundle(
+            let released = rever_api_export::capture::released_count(
+                rows.iter().map(|row| &**row),
+                &bundle.base_url,
+            );
+            let mut export = rever_api_export::folder::Export::of_bundle(
                 bundle,
                 now_ms(),
                 &downloads,
                 &rever,
                 sign_in,
             );
+            export.note_released(released);
             if let Err(error) = export.write() {
                 self.scan_export_notice = Some(
                     SCAN_TAB_LANG

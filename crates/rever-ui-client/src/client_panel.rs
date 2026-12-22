@@ -10,6 +10,7 @@ use gpui::{
     ClickEvent, ClipboardItem, Context, Div, DragMoveEvent, ElementId, Entity, FontWeight, Rgba,
     SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
 };
+use rever_api_export::capture::released_count;
 use rever_api_export::folder::Export;
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
@@ -346,7 +347,14 @@ impl ClientPanel {
             return;
         };
         let rever = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"));
-        let export = Export::of_site(&site, now_ms(), &self.host.exports_dir(), &rever);
+        let mut export = Export::of_site(&site, now_ms(), &self.host.exports_dir(), &rever);
+        if let Ok(traffic) = self.traffic.lock() {
+            let rows = traffic.live_snapshot();
+            export.note_released(released_count(
+                rows.iter().map(|row| &**row),
+                &site.base_url,
+            ));
+        }
         let bundle = export.api_json();
         self.notice = Some(match export.write() {
             Ok(()) => {

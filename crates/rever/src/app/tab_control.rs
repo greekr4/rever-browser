@@ -484,9 +484,9 @@ pub(crate) fn close_check(
     Ok(index)
 }
 
-/// Where the tab a command names is in `tabs` now. An index out of range is the
-/// active tab, as before; a number whose tab closed is none, so a command that named
-/// it fails instead of landing on another tab.
+/// Where the tab a command names is in `tabs` now. An index past the end and a number
+/// whose tab closed are none, so a command that named one fails instead of landing on
+/// another tab.
 pub(crate) fn target_position(
     tabs: &[Tab],
     active: usize,
@@ -494,7 +494,7 @@ pub(crate) fn target_position(
 ) -> Option<usize> {
     match target {
         None => Some(active),
-        Some(Target::Index(index)) => Some(if index < tabs.len() { index } else { active }),
+        Some(Target::Index(index)) => (index < tabs.len()).then_some(index),
         Some(Target::Number(number)) => tabs.iter().position(|tab| tab.id.0 == number),
     }
 }
@@ -1191,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn a_numbered_target_never_falls_onto_another_tab() {
+    fn a_named_target_never_falls_onto_another_tab() {
         let mut tabs = vec![tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CLAUDE)];
         assert_eq!(target_position(&tabs, 0, Some(Target::Number(3))), Some(2));
         tabs.remove(1);
@@ -1199,8 +1199,9 @@ mod tests {
         tabs.remove(1);
         // t3 is gone: no tab, not the one in front.
         assert_eq!(target_position(&tabs, 0, Some(Target::Number(3))), None);
-        // Indexes keep their old meaning.
-        assert_eq!(target_position(&tabs, 0, Some(Target::Index(5))), Some(0));
+        // An index past the end is no tab either.
+        assert_eq!(target_position(&tabs, 0, Some(Target::Index(0))), Some(0));
+        assert_eq!(target_position(&tabs, 0, Some(Target::Index(1))), None);
         assert_eq!(target_position(&tabs, 0, None), Some(0));
     }
 

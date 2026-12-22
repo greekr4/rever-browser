@@ -11,7 +11,7 @@ use rever_cli_spec::cli_spec::{Record, describe_cli};
 use crate::bundle::{ApiBundle, LoadError};
 use crate::call::{Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
-use crate::folder::{Export, SIGN_IN_JSON, default_root};
+use crate::folder::{Export, SIGN_IN_JSON, default_root, released_note};
 use crate::send::Verified;
 
 const USAGE: &str = "usage:
@@ -212,14 +212,8 @@ pub fn export(
         let mut bundle = ApiBundle::from_capture(site, calls);
         bundle.generator = format!("rever {version}");
         let mut export = Export::of_bundle(bundle, now, out, rever, None);
-        let note = released_note(released);
-        if !note.is_empty() {
-            export
-                .files
-                .readme
-                .push_str(&format!("\n## Missing answers\n\n{note}\n"));
-        }
-        Ok::<_, LoadError>((export, note))
+        export.note_released(released);
+        Ok::<_, LoadError>((export, released_note(released)))
     });
     let (export, note) = match export {
         Ok(export) => export,
@@ -243,17 +237,6 @@ pub fn export(
         ),
         ..Output::default()
     }
-}
-
-/// What an export says of calls whose body Rever released under memory pressure:
-/// nothing when there were none.
-fn released_note(released: usize) -> String {
-    if released == 0 {
-        return String::new();
-    }
-    format!(
-        "{released} captured call(s) of this site had their response body released when the system ran low on memory, so the answer shape of those calls is not in api.json. Capture them again to add it."
-    )
 }
 
 /// The time now, in epoch milliseconds.

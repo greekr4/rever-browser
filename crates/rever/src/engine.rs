@@ -277,7 +277,7 @@ impl WebViewDelegate for Delegate {
             context,
             scripts,
             hidden: Cell::new(false),
-            framed: Cell::new(0),
+            framed: ShownFrames::default(),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -400,6 +400,31 @@ fn free_port() -> u16 {
 /// scene; the second follows its own new display list.
 const HIT_TEST_FRAMES: u8 = 2;
 
+/// Frames a page painted since it was last shown, as far as hit testing cares.
+#[derive(Default)]
+struct ShownFrames(Cell<u8>);
+
+impl ShownFrames {
+    /// Shown again: the page is not in the hit test yet.
+    fn shown(&self) {
+        self.0.set(0);
+    }
+
+    fn painted(&self) {
+        self.0.set(self.0.get().saturating_add(1));
+    }
+
+    /// Input waited the whole limit for the frames: count them as painted, so a page
+    /// that paints no second frame does not hold every later event that long too.
+    fn waited_out(&self) {
+        self.0.set(self.0.get().max(HIT_TEST_FRAMES));
+    }
+
+    fn ready(&self) -> bool {
+        self.0.get() >= HIT_TEST_FRAMES
+    }
+}
+
 /// How often pages get an animation frame.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_667);
 
@@ -472,8 +497,8 @@ struct Page {
     scripts: Rc<UserContentManager>,
     /// Hidden from painting: Servo stops its animations and throttles its timers.
     hidden: Cell<bool>,
-    /// Frames painted since the page was last shown, up to [`HIT_TEST_FRAMES`].
-    framed: Cell<u8>,
+    /// Frames painted since the page was last shown.
+    framed: ShownFrames,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -714,7 +739,7 @@ impl Engine {
             context,
             scripts,
             hidden: Cell::new(false),
-            framed: Cell::new(0),
+            framed: ShownFrames::default(),
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -730,7 +755,15 @@ impl Engine {
     /// [`HIT_TEST_FRAMES`] frames since it was last shown.
     pub fn hit_testable(&self, id: TabId) -> bool {
         self.page(id)
-            .is_some_and(|page| !page.hidden.get() && page.framed.get() >= HIT_TEST_FRAMES)
+            .is_some_and(|page| !page.hidden.get() && page.framed.ready())
+    }
+
+    /// Input for the tab waited the whole limit for its frames: from now on it counts as
+    /// hit testable until it is shown again.
+    pub fn input_waited_out(&self, id: TabId) {
+        if let Some(page) = self.page(id) {
+            page.framed.waited_out();
+        }
     }
 
     /// Paint the tab, or stop: a page nobody looks at keeps no animations running,
@@ -746,7 +779,7 @@ impl Engine {
         }
         page.hidden.set(!paint);
         if paint {
-            page.framed.set(0);
+            page.framed.shown();
             page.context.unpark();
             page.webview.show();
         } else {
@@ -809,7 +842,7 @@ impl Engine {
             if let EngineEvent::FrameReady(id) = event
                 && let Some(page) = self.page(*id)
             {
-                page.framed.set(page.framed.get().saturating_add(1));
+                page.framed.painted();
             }
         }
         if let Some(report) = self.memory.lock().ok().and_then(|mut slot| slot.take()) {
@@ -1353,6 +1386,25 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_page_shown_again_is_hit_testable_after_two_frames_or_the_wait() {
+        let frames = ShownFrames::default();
+        assert!(!frames.ready());
+        frames.painted();
+        assert!(!frames.ready());
+        // The limit passed with one frame: later input goes at once.
+        frames.waited_out();
+        assert!(frames.ready());
+        frames.painted();
+        assert!(frames.ready());
+        // Shown again, it waits for its own frames again.
+        frames.shown();
+        assert!(!frames.ready());
+        frames.painted();
+        frames.painted();
+        assert!(frames.ready());
     }
 
     #[test]

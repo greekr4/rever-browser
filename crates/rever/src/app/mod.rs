@@ -3937,6 +3937,9 @@ impl Browser {
             if !self.tabs.iter().any(|open| open.id == tab) {
                 let _ = answer.send(Err(bridge::TAB_GONE.to_owned()));
             } else if shot_ready(self.engine.hit_testable(tab), asked.elapsed()) {
+                if !self.engine.hit_testable(tab) {
+                    self.engine.input_waited_out(tab);
+                }
                 for event in events {
                     self.engine.input(tab, event);
                 }
