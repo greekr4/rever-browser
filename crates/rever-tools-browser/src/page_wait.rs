@@ -257,7 +257,13 @@ impl<'a> Watch<'a> {
                 return Ok(());
             };
             let now = Instant::now();
-            let navigated = self.before.pending || state.navigations > self.before.navigations;
+            // The page that was loading before a step in the history is not that step.
+            let other = self.before.pending && matches!(self.expect, Expect::Move);
+            let navigated =
+                state.navigations > self.before.navigations || (self.before.pending && !other);
+            if other && !navigated && now - start >= START_LIMIT {
+                return Err(Missing::NoEntry);
+            }
             // A navigation still pending here leads nowhere, so it has no load to wait for.
             let loading = navigated && state.loading && !state.pending;
             let (calls, parts) = if state.pending || loading {
@@ -290,7 +296,7 @@ impl<'a> Watch<'a> {
             } else if !state.input_waits || now - start >= INPUT_LIMIT {
                 let (since, frames) = *there.get_or_insert((now, state.frames));
                 let waited = now - since;
-                let moved = navigated || state.shown > self.before.shown;
+                let moved = navigated || (!other && state.shown > self.before.shown);
                 let reacts = matches!(self.expect, Expect::React(_)) && !navigated;
                 let react = match self.expect {
                     Expect::React(time) if reacts => time,
@@ -777,6 +783,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_page_that_was_loading_is_not_a_step_in_the_history() {
+        for shown in [60, 5_000] {
+            let mut story = to_a_new_page(0, shown, shown + 60);
+            story.remove(0);
+            let args = json!({ "direction": "back" });
+            let (text, took) = run(&BrowserHistory, args, story).await;
+            assert_eq!(text, Err("There is nothing to go back to.".to_owned()));
+            assert!((1000..1100).contains(&took), "{took}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_navigation_that_does_not_start_is_an_error() {
         let story = vec![(0, idle(), page("old"))];
         let args = json!({ "url": "https://a.test/new" });
@@ -822,7 +840,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_address_does_not_wait_for_the_load_it_replaces() {
-        // The old page waits for a server that never answers. The address replaces that load.
+        // The old page waits for a server that never answers.
         let mut story = to_a_new_page(0, 60, 120);
         story.remove(0);
         let (browser, ctx) = told(story).await;
@@ -835,6 +853,9 @@ mod tests {
         let text = call(&BrowserNavigate, &ctx, args).await.unwrap();
         assert!(text.contains("url: https://a.test/new\n"), "{text}");
         assert!(start.elapsed() < Duration::from_millis(600));
+        // The snapshot comes after it.
+        let asked = "navigate:https://a.test/new".to_owned();
+        assert!(browser.calls().contains(&asked));
     }
 
     #[tokio::test(start_paused = true)]
