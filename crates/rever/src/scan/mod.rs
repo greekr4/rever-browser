@@ -7755,6 +7755,23 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn the_explore_prompt_reads_a_screen_in_full_once_when_controls_were_left_out() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            let notice = "more actionable element(s) below the fold";
+            let full = r#"browser_snapshot({"tab":1,"full":true})"#;
+            let rule = prompt.lines().find(|line| line.contains(notice)).unwrap();
+            // The rule waits for the words the snapshot writes, so they must stay the same.
+            assert!(include_str!("../../../rever-snapshot/src/snapshot.rs").contains(notice));
+            assert!(rule.contains("화면마다 한 번만"), "{rule}");
+            assert!(rule.contains(full), "{rule}");
+            assert!(rule.contains("보이지 않는 요소는 누르지 않는다"), "{rule}");
+            assert!(rule.contains("tool_result_more 는 부르지 않는다"), "{rule}");
+            // One rule for a second snapshot, not two that disagree.
+            assert_eq!(prompt.matches(full).count(), 1, "{prompt}");
+            assert!(!prompt.contains("browser_snapshot 을 다시 부르지 않는다"));
+        }
+
+        #[test]
         fn the_explore_prompt_lets_a_worker_press_what_was_pressed_on_another_page() {
             let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             let line = prompt
