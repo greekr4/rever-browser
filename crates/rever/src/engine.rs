@@ -2147,6 +2147,7 @@ mod tests {
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
         the_page_that_came_back_keeps_its_title(&mut page);
+        a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(&mut page);
         a_page_that_cannot_wait_is_loaded_again_on_the_way_back(&mut page);
         a_page_left_for_good_is_closed(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
@@ -2325,6 +2326,17 @@ mod tests {
                     "/frame" => ("", "<iframe srcdoc=inner></iframe>"),
                     "/worker" => ("", "<script>new Worker('/worker.js')</script>"),
                     "/loading" => ("", "<img src=/never>"),
+                    // Without the timer below: a page that animates is ticked at up to
+                    // 33 FPS by any message to its script thread, whatever its frames do.
+                    "/moving" => (
+                        "",
+                        "<style>@keyframes turn { to { transform: rotate(360deg); } }\
+                        #box { width: 80px; height: 80px; background: #1f6f3a;\
+                        animation: turn 3s linear infinite; }</style><div id=box></div>\
+                        <script>window.setInterval = () => 0; window.ticks = 0;\
+                        (function tick() { window.ticks++; requestAnimationFrame(tick); })();\
+                        </script>",
+                    ),
                     "/stream" => ("", "<script>new EventSource('/events')</script>"),
                     "/database" => ("", "<script>indexedDB.open('waits', 1)</script>"),
                     "/request" => ("", "<script>onload = () => fetch('/never')</script>"),
@@ -2503,6 +2515,39 @@ mod tests {
         wait(page, 400);
         let title = page.engine.page(page.tab).unwrap().webview.page_title();
         assert_eq!(title.as_deref(), Some("/a"));
+        page.engine.close(page.tab);
+    }
+
+    /// In a window without focus a page that comes back is painted and stays slowed, the
+    /// kept one and the one loaded again after memory pressure. An agent that takes the
+    /// tab gets the full rate.
+    fn a_page_that_came_back_gets_frames_at_the_rate_of_its_tab(page: &mut Headless) {
+        let site = open_site(page);
+        visit(page, &site, "/moving");
+        visit(page, &site, "/b");
+        page.engine.set_slow_frames(page.tab, true);
+        for mark in ["kept", "undefined"] {
+            // The middle of the box in the page to go back to.
+            let boxed = |page: &Headless| page.shown_pixel(48, 70).map(|color| color[1] == 111);
+            assert!(page.spin(|page| boxed(page) == Some(false)));
+            let left = std::time::Instant::now();
+            page.engine.back(page.tab);
+            assert!(
+                page.spin(|page| boxed(page) == Some(true)),
+                "the {mark} page was not painted"
+            );
+            eprintln!("back while slowed ({mark}): {:?}", left.elapsed());
+            answers(page, WHERE, &format!("/moving {mark}")).unwrap();
+            let slowed = ticks_per_second(page);
+            assert!((1..=15).contains(&slowed), "{mark}: {slowed} ticks slowed");
+            page.engine.set_slow_frames(page.tab, false);
+            let driven = ticks_per_second(page);
+            assert!(driven > 15, "{mark}: {driven} ticks at the full rate");
+
+            visit(page, &site, "/b");
+            page.engine.set_slow_frames(page.tab, true);
+            page.engine.release_caches();
+        }
         page.engine.close(page.tab);
     }
 
