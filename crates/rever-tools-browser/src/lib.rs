@@ -758,6 +758,7 @@ pub(crate) mod test_support {
     impl Browser for FakeBrowser {
         fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
             Box::pin(async {
+                self.record("page".to_owned());
                 Ok(PageInfo {
                     url: self.url.lock().unwrap().clone(),
                     title: String::new(),

@@ -10,6 +10,8 @@ use tokio::time::Instant;
 
 use crate::{Tab, lock, now_ms};
 
+/// How often a wait tells the app that an agent still works in the tab.
+const RENEW: Duration = Duration::from_secs(2);
 /// Time between two looks.
 const POLL: Duration = Duration::from_millis(20);
 /// The page is quiet when nothing happened for this long.
@@ -253,7 +255,12 @@ impl<'a> Watch<'a> {
         let mut changed = start;
         let mut there = None;
         let mut answered = None;
+        let mut renewed = start;
         loop {
+            if renewed.elapsed() >= RENEW {
+                renewed = Instant::now();
+                self.keep_running().await;
+            }
             // A tab that closed has nothing to wait for.
             let Some(state) = self.ctx.browser.load_state(self.page) else {
                 return Ok(());
@@ -307,6 +314,17 @@ impl<'a> Watch<'a> {
                 }
             }
             tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Ask for the tab's address: without a command for 5 seconds a tab counts as left,
+    /// and its frames come slower or not at all.
+    async fn keep_running(&self) {
+        let browser = &self.ctx.browser;
+        let tabs = browser.tabs().await.unwrap_or_default();
+        let tab = tabs.iter().find(|tab| tab.id == self.page);
+        if let Some(page) = tab.and_then(|tab| browser.for_tab_number(tab.number)) {
+            let _ = page.page().await;
         }
     }
 
@@ -483,6 +501,7 @@ mod tests {
     async fn told(story: Vec<Chapter>) -> (std::sync::Arc<FakeBrowser>, ToolContext) {
         let browser = FakeBrowser {
             story: std::sync::Mutex::new(story),
+            tab_pages: vec![std::sync::Arc::default()],
             ..FakeBrowser::new()
         };
         let (browser, ctx) = context(browser);
@@ -523,6 +542,15 @@ mod tests {
         let text = text.unwrap();
         assert!(text.contains("url: https://a.test/new\n"), "{text}");
         assert!((6100..6400).contains(&took), "{took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_wait_keeps_its_tab_running() {
+        let (browser, ctx) = told(to_a_new_page(20, 5000, 5100)).await;
+        call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
+            .await
+            .unwrap();
+        assert_eq!(browser.tab_pages[0].calls(), ["page", "page"]);
     }
 
     #[tokio::test(start_paused = true)]

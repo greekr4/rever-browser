@@ -2291,6 +2291,7 @@ mod tests {
             let link = ref_of(&first, "link");
             call("click", "browser_click", json!({ "ref": link })).await;
             let first = call("back", "browser_history", json!({ "direction": "back" })).await;
+            let kept = browser.evaluate("log.length").await;
             let link = ref_of(&first, "link");
             let enter = json!({ "key": "Enter", "ref": link });
             call("key", "browser_press_key", enter).await;
@@ -2307,10 +2308,10 @@ mod tests {
             call("inside", "browser_history", json!({ "direction": "back" })).await;
             browser.evaluate("history.pushState(1, '')").await.unwrap();
             call("step", "browser_history", json!({ "direction": "back" })).await;
-            (steps, log, rested)
+            (steps, log, rested, kept)
         });
         page.engine.close(page.tab);
-        let (steps, log, rested) = steps;
+        let (steps, log, rested, kept) = steps;
         for (step, text, took) in &steps {
             eprintln!(
                 "{step}: {took} ms, {}",
@@ -2333,6 +2334,9 @@ mod tests {
             assert!((600..2500).contains(&took), "{step}: {took}");
         }
         assert!(of("back").0.contains("title: first"), "{}", of("back").0);
+        // The page that was left comes back without a load to wait for.
+        assert_eq!(kept, Ok(4.into()), "loaded again");
+        assert!(of("back").1 < 1000, "back: {}", of("back").1);
         for (step, title) in [
             ("empty", "first"),
             ("same", "first"),
