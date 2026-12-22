@@ -5517,6 +5517,10 @@ impl Browser {
                         .ok_or_else(|| format!("no paused request {request_id}"));
                     let _ = answer.send(decided);
                 }
+                Command::DropKeptPages(answer) => {
+                    self.engine.drop_kept_documents();
+                    let _ = answer.send(Ok(()));
+                }
                 Command::SetViewport(mobile, answer) => {
                     self.set_viewport(mobile, window, cx);
                     let _ = answer.send(Ok(()));

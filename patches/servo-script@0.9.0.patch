@@ -241,6 +241,42 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              navigation_timing: Default::default(),
              resource_fetch_timing: RefCell::new(None),
              completely_loaded: Cell::new(false),
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/document/document_event_handler.rs b/dom/document/document_event_handler.rs
+--- a/dom/document/document_event_handler.rs	2026-12-22 19:00:00
++++ b/dom/document/document_event_handler.rs	2026-12-22 19:00:00
+@@ -633,17 +633,27 @@
+         let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+ 
+         let common_ancestor = match related_target.as_ref() {
+-            Some(related_target) => event_target
+-                .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
+-                .unwrap_or_else(|| DomRoot::from_ref(event_target)),
+-            None => DomRoot::from_ref(event_target),
++            Some(related_target) => Some(
++                event_target
++                    .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
++                    .unwrap_or_else(|| DomRoot::from_ref(event_target)),
++            ),
++            // rever: a pointer that was over nothing of this document yet enters the element
++            // under it and all of its ancestors. Leaving stays without events: the pointer
++            // may only have gone into an iframe inside of them.
++            None if event_type == FireMouseEventType::Enter => None,
++            None => Some(DomRoot::from_ref(event_target)),
+         };
+ 
+         // We need to create a target chain in case the event target shares
+         // its boundaries with its ancestors.
+         let mut targets: Vec<_> = event_target
+             .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+-            .take_while(|node| *node != *common_ancestor)
++            .take_while(|node| {
++                common_ancestor
++                    .as_ref()
++                    .is_none_or(|ancestor| *node != **ancestor)
++            })
+             .map(|node| node.as_rooted())
+             .collect();
+ 
 diff -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/dom/globalscope/globalscope.rs b/dom/globalscope/globalscope.rs
 --- a/dom/globalscope/globalscope.rs	2006-07-24 10:21:28
 +++ b/dom/globalscope/globalscope.rs	2026-12-22 16:07:32

@@ -58,7 +58,7 @@ impl HistoryStore {
     }
 
     /// [`push`](Self::push) with the clock passed in. A visit without a title takes the
-    /// last one known for its address: going back to a page that was kept does not
+    /// last one its tab had for the address: going back to a page that was kept does not
     /// report a title when it is the same as that of the page left.
     pub fn push_at(&mut self, entry: NewHistoryEntry, now_ms: u64) {
         let repeat = self
@@ -67,8 +67,11 @@ impl HistoryStore {
             .is_some_and(|last| last.tab_id == entry.tab_id && last.url == entry.url);
         if !repeat {
             let title = if entry.title.is_empty() {
-                let known = self.entries.iter().rev().find(|old| old.url == entry.url);
-                known.map(|old| old.title.clone()).unwrap_or_default()
+                let mut visits = self.entries.iter().rev();
+                visits
+                    .find(|old| old.tab_id == entry.tab_id && old.url == entry.url)
+                    .map(|old| old.title.clone())
+                    .unwrap_or_default()
             } else {
                 entry.title
             };
@@ -228,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn visit_without_title_takes_last_title_of_its_address() {
+    fn visit_without_title_takes_last_title_its_tab_had_for_the_address() {
         let mut store = empty_store();
         store.push_at(visit("t1", "https://a.test/", "Shop"), 1);
         store.push_at(visit("t1", "https://a.test/item", ""), 2);
@@ -237,6 +240,8 @@ mod tests {
         assert_eq!(titles, ["Shop", "", "Shop"]);
         store.update_title("t1", "https://a.test/", "New");
         assert_eq!(store.entries()[2].title, "New");
+        store.push_at(visit("t2", "https://a.test/", ""), 4);
+        assert_eq!(store.entries()[3].title, "");
     }
 
     #[test]

@@ -378,10 +378,10 @@ impl AppIntercept {
 }
 
 impl InterceptEngine for AppIntercept {
-    /// The hooks read the rule list on every request and response, so there is
-    /// nothing to switch on.
+    /// The hooks read the rule list on every request and response, so there is nothing to
+    /// switch on. Only the pages kept for going back were loaded under the old list.
     fn apply_rules<'a>(&'a self, _: &'a [InterceptRule]) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        self.browser.ask(Command::DropKeptPages)
     }
 
     fn continue_request<'a>(
@@ -495,6 +495,42 @@ pub(crate) mod tests {
         Some(Some(net_traits::request::BodyChunkResponse::Chunk(
             servo_base::generic_channel::GenericSharedMemory::from_vec(bytes),
         )))
+    }
+
+    #[tokio::test]
+    async fn every_change_of_the_rules_drops_the_kept_pages() {
+        use futures::StreamExt;
+        let (commands, mut queue) = futures::channel::mpsc::unbounded();
+        let (wake, _wakes) = futures::channel::mpsc::unbounded();
+        let main_thread = tokio::spawn(async move {
+            let mut dropped = 0;
+            while let Some(command) = queue.next().await {
+                let Command::DropKeptPages(answer) = command else {
+                    panic!("another command");
+                };
+                dropped += 1;
+                let _ = answer.send(Ok(()));
+            }
+            dropped
+        });
+        let state = Arc::new(InterceptState::default());
+        state.set_engine(Arc::new(AppIntercept {
+            browser: Arc::new(AppBrowser::new(commands, wake, Default::default())),
+            edits: Arc::default(),
+            state: Arc::downgrade(&state),
+        }));
+        let rule = InterceptRule {
+            id: "r1".to_owned(),
+            url_pattern: "*".to_owned(),
+            mode: Mode::Log,
+            stage: Stage::Request,
+            modify_headers: None,
+            replace_body: None,
+        };
+        state.add_rule(rule).await.unwrap();
+        state.remove_rule("r1").await;
+        drop(state);
+        assert_eq!(main_thread.await.unwrap(), 2);
     }
 
     const WAIT: std::time::Duration = std::time::Duration::from_millis(300);

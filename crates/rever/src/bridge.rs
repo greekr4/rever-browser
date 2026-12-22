@@ -57,6 +57,9 @@ pub enum Command {
     RemoveInitScript(String, Answer<()>),
     /// The agent's decision for a request a modify rule holds.
     Decide(String, crate::intercept::Decision, Answer<()>),
+    /// The rules for what pages get changed: close the pages kept for going back, which
+    /// were loaded under the old ones.
+    DropKeptPages(Answer<()>),
     WriteClipboard(String, Answer<()>),
     /// Mobile mode on or off.
     SetViewport(bool, Answer<()>),
@@ -173,6 +176,7 @@ impl Command {
             | Command::ArmFiles(_, _, answer)
             | Command::RemoveInitScript(_, answer)
             | Command::Decide(_, _, answer)
+            | Command::DropKeptPages(answer)
             | Command::WriteClipboard(_, answer)
             | Command::ClearDialogs(answer)
             | Command::SetDialogAutoDismiss(_, answer)

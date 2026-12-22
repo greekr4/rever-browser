@@ -18,7 +18,7 @@ use rever_snapshot::snapshot::{
     focus_selector_secret, point_for_selector, point_to_type_into,
 };
 use rever_tools_api::caller::is_external;
-use rever_tools_api::tool::{Browser, Input, LoadState, ToolContext};
+use rever_tools_api::tool::{Browser, LoadState, ToolContext};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -268,18 +268,12 @@ const FIRST_FRAME: Duration = Duration::from_millis(500);
 /// What a press the engine dropped twice says.
 const DROPPED: &str = "The page dropped the press because it had not painted anything there yet. Nothing was pressed. Take a snapshot, then try again.";
 
+/// What a double click says when the engine dropped one of its presses. The other one may
+/// have done anything, so the gesture is not done again.
+const HALF_PRESSED: &str = "Part of the gesture reached the page: it took one press of the double click and dropped the other. Take a snapshot to see what that did, then decide.";
+
 /// What a dropped press says when its page is gone.
 const ANOTHER_PAGE: &str = "The page went on to another one before the press. Nothing was pressed. Take a snapshot, then try again.";
-
-/// Let the pointer come into the page over its corner. Servo sends `mouseenter` only when
-/// the pointer was over another element of the same page before.
-async fn come_in(ctx: &ToolContext, held: &TabHold) -> Result<(), String> {
-    let corner = Input::MouseMove { x: 1.0, y: 1.0 };
-    ctx.browser.input(corner).await?;
-    // Of two moves in one frame the page sees the last one.
-    held.before.lost_input(ctx.browser.as_ref()).await;
-    Ok(())
-}
 
 /// The shared start of every pointer gesture: the cursor goes to the point, after a
 /// thinking pause and along a path for [`Pointer::Human`], then the overlay flash.
@@ -297,7 +291,6 @@ async fn approach(
         x: point.x,
         y: point.y,
     };
-    let first = human.enters(held.before.document());
     let at = match pointer {
         Pointer::Human => {
             human.thinking_pause().await;
@@ -308,9 +301,6 @@ async fn approach(
             if point.scrolled {
                 let page = ctx.browser.as_ref();
                 held.before.next_frame(page, SCROLLED_FRAME).await;
-            }
-            if first && action == "hover" {
-                come_in(ctx, held).await?;
             }
             human.point_at(&ctx.browser, to).await?
         }
@@ -333,13 +323,24 @@ enum Pressing<'a> {
     Drag(Point, Point),
 }
 
+impl Pressing<'_> {
+    /// How many times the button goes down.
+    fn presses(&self) -> u64 {
+        match self {
+            Self::Click(_, mouse) => mouse.presses(),
+            Self::Drag(..) => 1,
+        }
+    }
+}
+
 /// Do a gesture with a button and wait until the page handled it. A page that was just
 /// opened may have painted nothing there yet and the engine drops the press then: the
-/// gesture is done once more with the next frame, if that is still the same page's.
+/// gesture is done once more with the next frame, if that is still the same page's and
+/// nothing of the gesture landed.
 async fn press(
     ctx: &ToolContext,
     held: &TabHold,
-    gesture: Pressing<'_>,
+    mut gesture: Pressing<'_>,
     pointer: Pointer,
 ) -> Result<(), String> {
     let human = human(ctx);
@@ -360,6 +361,9 @@ async fn press(
         if now <= lost {
             return Ok(());
         }
+        if now - lost < gesture.presses() {
+            return Err(HALF_PRESSED.to_owned());
+        }
         lost = now;
         held.before.next_frame(page, FIRST_FRAME).await;
         let another = held
@@ -368,6 +372,10 @@ async fn press(
             .is_some_and(|now| now.pending || first.is_some_and(|first| now.shown != first.shown));
         if another {
             return Err(ANOTHER_PAGE.to_owned());
+        }
+        // The page dropped the move to the point as well.
+        if let (Pressing::Click(at, _), Pointer::Direct) = (&mut gesture, pointer) {
+            *at = human.point_at(&ctx.browser, *at).await?;
         }
     }
     Err(DROPPED.to_owned())
@@ -381,7 +389,6 @@ async fn rest(ctx: &ToolContext, held: &TabHold, at: Point) -> Result<(), String
     let lost = |state: &LoadState| state.moves_lost;
     if held.before.look(page).as_ref().map(lost) > held.before.state().map(lost) {
         held.before.next_frame(page, FIRST_FRAME).await;
-        come_in(ctx, held).await?;
         human(ctx).point_at(&ctx.browser, at).await?;
     }
     Ok(())

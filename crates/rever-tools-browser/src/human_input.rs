@@ -54,7 +54,16 @@ pub struct Mouse<'a> {
 impl Mouse<'_> {
     /// A single left click, the only press `Input` can express.
     pub fn is_plain(&self) -> bool {
-        self.button.unwrap_or("left") == "left" && !self.click_count.is_some_and(|n| n > 1.0)
+        self.button.unwrap_or("left") == "left" && self.presses() == 1
+    }
+
+    /// How many times the button goes down.
+    pub fn presses(&self) -> u64 {
+        if self.click_count.is_some_and(|n| n > 1.0) {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -73,8 +82,6 @@ pub struct HumanInput {
     release: Mutex<Option<(Option<u64>, Input)>>,
     /// Where and when the last press ended.
     last_press: Mutex<Option<(tokio::time::Instant, Point)>>,
-    /// The document the pointer was over last ([`Self::enters`]).
-    over: Mutex<Option<(u64, u64)>>,
 }
 
 /// The engine makes a double click of two presses on one spot closer than this.
@@ -207,7 +214,6 @@ impl Default for HumanInput {
             gestures: Mutex::default(),
             release: Mutex::default(),
             last_press: Mutex::default(),
-            over: Mutex::default(),
         };
         let start = Point {
             x: 60.0 + human.random() * 200.0,
@@ -381,15 +387,6 @@ impl HumanInput {
         Ok(Point { x, y })
     }
 
-    /// Note the document the pointer goes over now. Whether it is another one than last
-    /// time; `false` when the engine does not tell documents apart.
-    pub fn enters(&self, document: Option<(u64, u64)>) -> bool {
-        let Some(document) = document else {
-            return false;
-        };
-        lock(&self.over).replace(document) != Some(document)
-    }
-
     /// The page handled the last press only now: a double click is counted from here.
     pub fn press_handled(&self) {
         if let Some((at, _)) = lock(&self.last_press).as_mut() {
@@ -440,12 +437,7 @@ impl HumanInput {
                 "right" => 2,
                 _ => 0,
             };
-            let pairs = if mouse.click_count.is_some_and(|n| n > 1.0) {
-                2
-            } else {
-                1
-            };
-            for _ in 0..pairs {
+            for _ in 0..mouse.presses() {
                 for (down, low, high) in [(true, 30.0, 70.0), (false, 30.0, 60.0)] {
                     let input = Input::MouseButton { x, y, down, button };
                     if down {

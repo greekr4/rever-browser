@@ -96,13 +96,6 @@ impl Before {
         self.page.as_ref().map(|(_, state)| state)
     }
 
-    /// Tells the documents of the tabs apart.
-    pub(crate) fn document(&self) -> Option<(u64, u64)> {
-        self.page
-            .as_ref()
-            .map(|(id, state)| (*id, state.navigations))
-    }
-
     /// What the engine knows of the page now.
     pub(crate) fn look(&self, browser: &dyn Browser) -> Option<LoadState> {
         browser.load_state(self.page.as_ref()?.0)
@@ -412,8 +405,8 @@ mod tests {
 
     use super::*;
     use crate::browser::{
-        BrowserClick, BrowserHistory, BrowserHover, BrowserNavigate, BrowserPressKey,
-        BrowserScroll, BrowserSnapshot,
+        BrowserClick, BrowserClickModified, BrowserHistory, BrowserHover, BrowserNavigate,
+        BrowserPressKey, BrowserScroll, BrowserSnapshot,
     };
     use crate::test_support::{FakeBrowser, call, context};
 
@@ -674,33 +667,13 @@ mod tests {
             .unwrap();
         // The engine ignores a move to the place the pointer is at.
         let to = |x| Input::MouseMove { x, y: 50.0 };
-        let corner = Input::MouseMove { x: 1.0, y: 1.0 };
-        assert_eq!(
-            browser.inputs(),
-            [corner.clone(), to(100.0), corner, to(100.5)]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_the_first_hover_of_a_page_comes_in_over_the_corner() {
-        // A menu that is open must not see the pointer leave.
-        let (browser, ctx) = told(vec![(0, idle(), page("old"))]).await;
-        for _ in 0..2 {
-            call(&BrowserHover, &ctx, json!({ "ref": "r1" }))
-                .await
-                .unwrap();
-        }
-        let moves = [(1.0, 1.0), (100.0, 50.0), (100.5, 50.0)];
-        assert_eq!(
-            browser.inputs(),
-            moves.map(|(x, y)| Input::MouseMove { x, y })
-        );
+        assert_eq!(browser.inputs(), [to(100.0), to(100.5)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_dropped_press_does_not_go_out_again_in_another_page() {
         let lost = LoadState {
-            input_lost: 2,
+            input_lost: 1,
             ..idle()
         };
         let another = LoadState {
@@ -873,7 +846,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_dropped_press_goes_out_again_with_the_next_frame() {
         let lost = LoadState {
-            input_lost: 2,
+            input_lost: 1,
             ..idle()
         };
         let story = dropped(lost.clone(), lost);
@@ -881,15 +854,52 @@ mod tests {
         call(&BrowserClick, &ctx, json!({ "ref": "r1" }))
             .await
             .unwrap();
-        let (x, y) = (100.0, 50.0);
-        let wanted = [
-            Input::MouseMove { x, y },
-            Input::MouseDown { x, y },
-            Input::MouseUp { x, y },
-            Input::MouseDown { x, y },
-            Input::MouseUp { x, y },
-        ];
-        assert_eq!(browser.inputs(), wanted);
+        // The page did not see the first move either, and the engine ignores a move to
+        // the place the pointer is at.
+        let click = |x| {
+            [
+                Input::MouseMove { x, y: 50.0 },
+                Input::MouseDown { x, y: 50.0 },
+                Input::MouseUp { x, y: 50.0 },
+            ]
+        };
+        assert_eq!(browser.inputs(), [click(100.0), click(100.5)].concat());
+    }
+
+    /// Double-click a page that dropped `lost` presses and showed the document `shown`
+    /// after that: what the tool said, and how many presses it sent.
+    async fn double_click(lost: u64, shown: u64) -> (Result<String, String>, usize) {
+        let lost = LoadState {
+            input_lost: lost,
+            ..idle()
+        };
+        let then = LoadState {
+            shown,
+            ..lost.clone()
+        };
+        let (browser, ctx) = told(dropped(lost, then)).await;
+        let args = json!({ "ref": "r1", "clickCount": 2 });
+        let said = call(&BrowserClickModified, &ctx, args).await;
+        let down = |input: &&Input| matches!(input, Input::MouseButton { down: true, .. });
+        (said, browser.inputs().iter().filter(down).count())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_double_click_the_page_dropped_goes_out_again() {
+        let (said, presses) = double_click(2, 1).await;
+        assert!(said.is_ok(), "{said:?}");
+        assert_eq!(presses, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_a_double_click_does_not_go_out_again() {
+        // The click that landed changed nothing, or it opened another page.
+        for shown in [1, 2] {
+            let (said, presses) = double_click(1, shown).await;
+            let error = said.unwrap_err();
+            assert!(error.contains("Part of the gesture reached"), "{error}");
+            assert_eq!(presses, 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]
