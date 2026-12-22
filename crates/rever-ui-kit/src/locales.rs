@@ -1049,7 +1049,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("toast.listAnd", " and ", " 및 "),
     ("toast.showInFolder", "Show in folder", "폴더에서 보기"),
-    ("toolbar.addressPlaceholder", "https://...", "https://..."),
+    (
+        "toolbar.addressPlaceholder",
+        "Google search or address",
+        "주소 입력 또는 구글 검색",
+    ),
     ("toolbar.back", "Back", "뒤로"),
     ("toolbar.collapseChat", "Collapse chat", "채팅 접기"),
     ("toolbar.embedded", "Embedded", "내장"),

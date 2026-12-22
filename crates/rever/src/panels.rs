@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{App, Context, Entity, Task, prelude::*};
+use rever_core::address::address_or_search;
 use rever_core::traffic::TrafficStore;
 use rever_formats::console_format::EvalReply;
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
@@ -182,7 +183,12 @@ impl Views {
     ) -> Self {
         let address = cx.new(|cx| TextInput::new(lang.t("toolbar.addressPlaceholder"), cx));
         cx.subscribe(&address, |this, _, event: &Submitted, cx| {
-            this.navigate(&event.0, cx)
+            // The page's own address was not typed: an odd one (`blob:`) is no search either.
+            if event.0 == this.tabs[this.active].url {
+                this.navigate(&event.0, cx)
+            } else {
+                this.navigate(&address_or_search(&event.0), cx)
+            }
         })
         .detach();
         // Several lines: Enter sends, Shift+Enter breaks the line.
