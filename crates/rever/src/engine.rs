@@ -2211,7 +2211,8 @@ mod tests {
         use std::io::{Read, Write};
         const FIRST: &str = "<!doctype html><title>first</title>\
             <a href=/second>Second</a><button id=b>Act</button>\
-            <script>window.log = [];\
+            <script>window.log = []; window.entered = 0;\
+            document.getElementById('b').onmouseenter = () => entered++;\
             for (const type of ['mouseover', 'mousedown', 'mouseup', 'click'])\
             document.getElementById('b').addEventListener(type, (e) => log.push(type + e.isTrusted));\
             </script>";
@@ -2278,8 +2279,10 @@ mod tests {
             };
             let first = call("look", "browser_snapshot", json!({})).await;
             let button = ref_of(&first, "button");
+            let first = call("hover", "browser_hover", json!({ "ref": button })).await;
+            let button = ref_of(&first, "button");
             call("act", "browser_click", json!({ "ref": button })).await;
-            let log = browser.evaluate("log.join()").await;
+            let log = browser.evaluate("entered + log.join()").await;
             // The cursor a click shows hides after 1.5 s and fades out: the page rests then.
             tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
             let id = browser.tabs().await.unwrap()[0].id;
@@ -2324,7 +2327,7 @@ mod tests {
         };
         assert_eq!(
             log,
-            Ok("mouseovertrue,mousedowntrue,mouseuptrue,clicktrue".into())
+            Ok("1mouseovertrue,mousedowntrue,mouseuptrue,clicktrue".into())
         );
         assert!(rested.0.is_some_and(|frames| frames > 0), "{rested:?}");
         assert_eq!(rested.0, rested.1, "the hidden cursor still animates");
