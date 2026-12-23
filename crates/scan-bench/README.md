@@ -12,6 +12,9 @@ a known answer and scores what the scan found.
 | `scan-bench export-score <run folder>` | Records what the export check proved |
 | `scan-bench rescore <run folder>` | Scores a finished run again from what its folder holds |
 
+`run --no-explore` leaves out the explorers that use the pages before the page agents.
+A run with them takes longer: give it a longer `--timeout` than the 1,800 seconds it has.
+
 Build it in the checkout it reads, or name that checkout with `REVER_BENCH_ROOT`
 when the binary was built in another one.
 

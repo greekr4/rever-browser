@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use rever_analysis::endpoint_template::is_id;
+use rever_analysis::endpoint_template::{is_id, template_path};
 use rever_core::traffic::only_missing;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
@@ -149,8 +149,9 @@ fn without_cache_busters(url: &str) -> String {
 }
 
 /// What makes two requests the same thing to probe: the method, the host and
-/// path, and the names of the query parameters. The host keeps a front end's
-/// `/api/x` on :8080 apart from its API's `/api/x` on :3000.
+/// path with its ids folded, and the names of the query parameters. The host keeps a
+/// front end's `/api/x` on :8080 apart from its API's `/api/x` on :3000. Folded, forty
+/// items of a list are one endpoint and do not use up the limits of the probes.
 fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
     let url = without_cache_busters(url);
     let query = url
@@ -173,9 +174,15 @@ fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
         .unwrap_or_default();
     (
         method.to_ascii_uppercase(),
-        format!("{host}{}", path_of(&url)),
+        format!("{host}{}", folded_path(&url)),
         names,
     )
+}
+
+/// The endpoint a `METHOD URL` is, for telling whether it was probed already.
+pub(super) fn endpoint_id(endpoint: &str) -> (String, String, Vec<String>) {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    endpoint_key(method, url)
 }
 
 /// Whether a probe has something to work on in a `METHOD URL`: a query, an id, a write
@@ -355,6 +362,11 @@ pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
             (format!("{at}:{mask}"), at)
         })
         .collect()
+}
+
+/// The path of `url` with its ids folded: `/orders/:id` for `/orders/7`.
+pub(super) fn folded_path(url: &str) -> String {
+    template_path(&path_of(url))
 }
 
 pub(super) fn path_of(url: &str) -> String {
@@ -552,6 +564,39 @@ pub fn connected_hosts(captured: &[CapturedRequest], site: &str) -> Vec<String> 
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The capture a probe of `endpoint` (`METHOD URL`) works from.
+fn capture_for<'a>(endpoint: &str, captured: &'a [CapturedRequest]) -> Option<&'a CapturedRequest> {
+    let (method, url) = endpoint.split_once(' ')?;
+    captures_of(method, url, captured).into_iter().next()
+}
+
+/// How good the capture is that a probe of `endpoint` works from ([`capture_rank`]).
+pub(super) fn best_rank(endpoint: &str, captured: &[CapturedRequest]) -> u8 {
+    capture_for(endpoint, captured).map_or(u8::MAX, capture_rank)
+}
+
+/// The ids of the captures the traffic store has to keep until the probes ran, at most
+/// `cap`: those of the `waiting` endpoints, whose probe is planned already, and the best
+/// one of each endpoint of `site`.
+pub(super) fn captures_to_keep<'a>(
+    waiting: impl Iterator<Item = &'a String>,
+    captured: &[CapturedRequest],
+    site: &str,
+    cap: usize,
+) -> std::collections::BTreeSet<String> {
+    let mut keep = std::collections::BTreeSet::new();
+    let mut add = |endpoint: &String| {
+        if keep.len() < cap {
+            keep.extend(capture_for(endpoint, captured).map(|request| request.request_id.clone()));
+        }
+    };
+    waiting.for_each(&mut add);
+    api_endpoints(captured, site, usize::MAX)
+        .iter()
+        .for_each(&mut add);
+    keep
 }
 
 /// The captured requests that are an endpoint: the same URL, or else the same path

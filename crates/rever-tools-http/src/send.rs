@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use rever_scope::fence::{
-    fence_reason, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
+    fence_reason, held_before, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
 };
 use rever_scope::ip_guard;
 use rever_scope::scope::scope_block_for_url;
@@ -150,6 +150,12 @@ async fn send_gated(
             )),
             ..SendOutcome::default()
         };
+    }
+    // No 204 here: a probe would read it as an answer of the server.
+    if held_before(&spec.method, &spec.url) {
+        return SendOutcome::refused(
+            "not sent: the scan held this call back while it used the pages, and no tool sends it until the scan ends".to_owned(),
+        );
     }
     // IP-level backstop, mirroring the page-load path in rever's intercept:
     // a scoped host that resolves only to forbidden addresses (DNS rebinding
@@ -331,6 +337,24 @@ mod tests {
                 .iter()
                 .any(|b| b.url == "https://api.example.com/x")
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_call_the_strict_fence_held_is_refused_after_its_release() {
+        use rever_scope::fence::{FenceReason, forget_held, record_fence_block};
+        let _serial = serial();
+        let order = "https://api.example.com/orders/7";
+        rever_scope::fence::acquire_strict_fence();
+        record_fence_block("POST", order, FenceReason::Mutation);
+        rever_scope::fence::release_strict_fence();
+        let out = send(&spec(order, "POST"), Duration::from_secs(1)).await;
+        forget_held();
+        assert_eq!(out.status, 0);
+        assert!(out.error.as_deref().unwrap_or("").starts_with("not sent"));
     }
 
     #[tokio::test]

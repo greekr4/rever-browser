@@ -85,12 +85,6 @@ impl ScanTarget {
         is_web_url(&front.url).then_some(front.id)
     }
 
-    pub(super) fn visible_ask(&self, purpose: ScanPurpose) -> Option<&str> {
-        self.ask
-            .as_deref()
-            .filter(|_| purpose == ScanPurpose::ApiScan)
-    }
-
     pub(super) fn edited(&mut self, text: &str) {
         self.pending_page = None;
         self.source.edited(text);
@@ -180,7 +174,7 @@ fn red_team_input(
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
-/// What an API scan holds while it runs and gives back when it ends.
+/// What an API scan holds while it runs, and a Red Team scan while it explores.
 pub struct ScanHold {
     /// The scope the scan replaced.
     scope: Vec<String>,
@@ -394,7 +388,7 @@ impl Browser {
     }
 
     pub(crate) fn visible_scan_ask(&self) -> Option<&str> {
-        self.scan_target.visible_ask(self.redteam_purpose)
+        self.scan_target.ask.as_deref()
     }
 
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
@@ -422,11 +416,15 @@ impl Browser {
             .update(cx, |input, cx| input.set_text("", cx));
     }
 
-    /// The setup page's Start: an API scan that would explore a public or lab target off
+    /// The setup page's Start: a scan that would explore a public or lab target off
     /// loopback asks first, once for this scan. Every other scan starts.
     pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
-        if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
+        // A Red Team scan explores at its full level only.
+        let explore = self.scan_explore
+            && (self.redteam_purpose == ScanPurpose::ApiScan
+                || crate::scan::orchestrator_intensity(self.redteam_intensity) == "full");
+        if !self.redteam_running && asks_first(explore, &target) {
             self.scan_target.ask = Some(target);
             self.pending_focus = Some(self.scan_ask_focus.clone());
             cx.notify();
@@ -436,7 +434,7 @@ impl Browser {
     }
 
     /// The user's answer to the setup page's question: yes explores this scan's public
-    /// target, no keeps the watch only scan. A target edited since the question
+    /// target, no starts the scan without it. A target edited since the question
     /// starts nothing.
     pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
@@ -455,6 +453,8 @@ impl Browser {
     /// that kind of scan starts with.
     pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
         self.redteam_purpose = purpose;
+        // The question was about the other kind of scan.
+        self.scan_target.ask = None;
         self.refresh_pages_placeholder(cx);
     }
 
@@ -471,7 +471,7 @@ impl Browser {
         if target.is_empty() || self.agent_busy || self.redteam_running {
             return;
         }
-        let pages = self
+        let typed = self
             .views
             .redteam_pages
             .read(cx)
@@ -479,28 +479,29 @@ impl Browser {
             .trim()
             .parse::<u32>()
             .ok()
-            .map(|pages| pages.clamp(1, 200))
-            .or_else(|| match self.redteam_purpose {
-                ScanPurpose::RedTeam => crate::scan::redteam_default_pages(&target),
-                ScanPurpose::ApiScan => crate::scan::default_pages(self.redteam_purpose),
-            });
+            .map(|pages| pages.clamp(1, 200));
+        let pages = typed.or_else(|| match self.redteam_purpose {
+            ScanPurpose::RedTeam => crate::scan::redteam_default_pages(&target),
+            ScanPurpose::ApiScan => crate::scan::default_pages(self.redteam_purpose),
+        });
         self.redteam_pages = pages;
         self.redteam_notice = None;
         self.redteam_cli_env = Vec::new();
+        // Explore is always on. An agent's `explore: false` skips it for this scan only.
+        // A public target explores only on this scan's yes, which is never kept.
+        let explore = self.scan_explore && crate::scan::may_explore(&target, confirmed);
         if self.redteam_purpose == ScanPurpose::ApiScan {
-            // Explore is always on. An agent's `explore: false` skips it for this scan only.
-            // A public target explores only on this scan's yes, which is never kept.
-            let explore = std::mem::replace(&mut self.scan_explore, true)
-                && crate::scan::may_explore(&target, confirmed);
             if explore && !self.set_scan_cli_env(cx) {
                 return;
             }
+            self.scan_explore = true;
             self.start_api_scan(&target, pages, explore, confirmed, cx);
             return;
         }
         if !self.set_scan_cli_env(cx) {
             return;
         }
+        self.scan_explore = true;
         // Fresh-scan guarantee: findings persist per site, which cannot tell two
         // apps on the same origin apart — drop this site's old findings first.
         // (The TS also cleared the target host's cookies; the Rust auth bootstrap
@@ -511,8 +512,6 @@ impl Browser {
             eprintln!("[scan] dropped {cleared} old finding(s) for this site");
         }
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
-        // A Red Team scan signs in with an account of its own.
-        self.scan_start_tab = None;
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
@@ -523,14 +522,50 @@ impl Browser {
             // "redteam" is the setup page's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
+        // The explorers go as far as the site does unless the user typed a number.
+        scan.plan_explore(explore, confirmed, typed);
+        // The explorers use the pages as the user does, also on a site that keeps its sign
+        // in in the session storage. The page agents have the account the scan signs in with.
+        self.scan_start_tab = scan
+            .plans_explore()
+            .then(|| self.scan_target.session_tab(&self.tabs, self.active))
+            .flatten();
         // Every session calls the tools through `revb`, so it gets their signatures
-        // up front instead of spending turns on looking them up. GLM sessions go
-        // without: the cards cost every request input tokens on a metered plan.
-        if self.redteam_agent != AcpAgentId::Glm {
-            scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
-        }
+        // up front instead of spending turns on looking them up.
+        self.set_scan_cards(&mut scan);
         self.scan = Some(scan);
         self.run_scan(cx);
+    }
+
+    /// Give the next sessions of `scan` the signatures of the tools they have: an
+    /// explorer's own few, or the scan's. GLM sessions go without: the cards cost every
+    /// request input tokens on a metered plan.
+    fn set_scan_cards(&self, scan: &mut crate::scan::ScanRun) {
+        if self.redteam_agent == AcpAgentId::Glm {
+            return;
+        }
+        let defs = tool_registry().defs();
+        scan.set_tool_cards(if scan.explores() {
+            crate::scan::explore_tool_cards(scan.explore_tools(), &defs)
+        } else {
+            crate::scan::tool_cards(&defs)
+        });
+    }
+
+    /// Take what the explorers of `scan` need before the first of them starts: the
+    /// fences and the tool list ([`ScanHold::take`]), the ledger they share and their
+    /// tool signatures. A scan whose fences are not in place does not explore.
+    fn hold_for_explore(&mut self, scan: &mut crate::scan::ScanRun) {
+        let share = self
+            .tool_context
+            .state::<rever_tools_browser::explore_share::ExploreShare>();
+        ScanHold::take(&mut self.scan_fence, scan, &crate::agent::SCAN_TOOL_ALLOW);
+        if scan.explores() {
+            // The workers' tools share what each pressed until the exploring ends.
+            share.start();
+            self.set_scan_cards(scan);
+        }
+        scan.set_share(share);
     }
 
     /// The scan sessions' environment for the picked agent. False when GLM is
@@ -571,10 +606,6 @@ impl Browser {
         self.views
             .redteam_pages
             .update(cx, |input, cx| input.set_placeholder(taken, cx));
-        scan.set_share(
-            self.tool_context
-                .state::<rever_tools_browser::explore_share::ExploreShare>(),
-        );
         // The shelf takes in what the capture holds before the scan starts, so a call
         // from before it (a Red Team sweep's) is not dated inside it.
         let ingested = now_ms();
@@ -584,24 +615,7 @@ impl Browser {
             .update(cx, |store, _| store.ingest(&traffic, ingested));
         scan.since_ms = ingested + 1;
         // The fences come before the first pump: no page is queued while they are open.
-        ScanHold::take(
-            &mut self.scan_fence,
-            &mut scan,
-            &crate::agent::SCAN_TOOL_ALLOW,
-        );
-        if scan.explores() {
-            // The workers' tools share what each pressed until the scan ends.
-            self.tool_context
-                .state::<rever_tools_browser::explore_share::ExploreShare>()
-                .start();
-            // Each worker gets its tools up front. GLM goes without as in Red Team.
-            if self.redteam_agent != AcpAgentId::Glm {
-                scan.set_tool_cards(crate::scan::explore_tool_cards(
-                    scan.explore_tools(),
-                    &tool_registry().defs(),
-                ));
-            }
-        }
+        self.hold_for_explore(&mut scan);
         self.scan_tabs.clear();
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
@@ -832,6 +846,7 @@ impl Browser {
             category: "vuln".to_owned(),
             severity: severity.to_owned(),
             check: format!("ui-shot-{severity}"),
+            endpoint: None,
             tags: Vec::new(),
             confirmed,
         };
@@ -1183,7 +1198,19 @@ impl Browser {
                 }
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
-                crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
+                crate::scan::ScanAction::CloseScanTabs => {
+                    self.close_scan_tabs = true;
+                    let _ = self.wake.unbounded_send(());
+                }
+                crate::scan::ScanAction::HoldForExplore => self.hold_for_explore(&mut scan),
+                crate::scan::ScanAction::ReleaseExploreHold => {
+                    self.release_scan_fence();
+                    self.scan_start_tab = None;
+                    self.set_scan_cards(&mut scan);
+                }
+                crate::scan::ScanAction::KeepCaptures(ids) => {
+                    self.stores.traffic.lock().unwrap().keep(ids);
+                }
                 crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
                 crate::scan::ScanAction::LoadInTab(tab, url) => self.load_scan_tab(tab, url, cx),
             }
@@ -1216,7 +1243,11 @@ impl Browser {
                 self.discoveries
                     .prune(u64::MAX, |image| cx.drop_image(image, None));
             }
-            self.stores.traffic.lock().unwrap().observe_evictions(None);
+            {
+                let mut traffic = self.stores.traffic.lock().unwrap();
+                traffic.observe_evictions(None);
+                traffic.keep([]);
+            }
             scan.capture.lock().unwrap().finish();
             scan.api_tables = None;
             self.scan_start_tab = None;
@@ -1228,7 +1259,11 @@ impl Browser {
         let finished_with_html = finished && scan.html_input.is_some();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
-            self.release_scan_fence();
+            // A tab still open could send what was held back: the wake loop closes the
+            // scan's tabs first.
+            if !self.close_scan_tabs {
+                self.end_scan_hold();
+            }
         }
         self.scan = Some(scan);
         if finished_with_html {
@@ -1244,7 +1279,14 @@ impl Browser {
         cx.notify();
     }
 
-    /// Let go of what an API scan held and put the scope back as it was.
+    /// The scan is over and its tabs are closed: give back what it held, and nothing it
+    /// held back counts any more.
+    pub(super) fn end_scan_hold(&mut self) {
+        self.release_scan_fence();
+        rever_scope::fence::forget_held();
+    }
+
+    /// Let go of what the scan held ([`ScanHold`]) and put the scope back as it was.
     fn release_scan_fence(&mut self) {
         // No mark outlives its scan.
         self.scan_marks.clear();
@@ -1723,11 +1765,9 @@ impl Browser {
         let opened = opened_tab(&ids, opened);
         if let Ok((tab, id)) = opened {
             self.scan_slot_ids.insert(tab, id);
-            if self
-                .scan
-                .as_ref()
-                .is_some_and(|scan| scan.running() && scan.purpose() == ScanPurpose::RedTeam)
-            {
+            if self.scan.as_ref().is_some_and(|scan| {
+                scan.running() && scan.purpose() == ScanPurpose::RedTeam && !scan.explores()
+            }) {
                 rever_tools_browser::action_marks::watch_tab(&self.tool_context, tab);
             } else {
                 self.tool_context
@@ -1870,11 +1910,11 @@ pub(super) fn answered(asked: &mut Option<String>, yes: bool, target: &str) -> O
     (asked == target).then_some(yes)
 }
 
-/// Whether Start asks before the scan: an API scan that explores (`explore`) a public
-/// or lab target off loopback ([`crate::scan::explore_asks`]), whose answer only the
-/// user can give.
-pub(super) fn asks_first(purpose: ScanPurpose, explore: bool, target: &str) -> bool {
-    purpose == ScanPurpose::ApiScan && explore && crate::scan::explore_asks(target)
+/// Whether Start asks before the scan: one that explores (`explore`) a public or lab
+/// target off loopback ([`crate::scan::explore_asks`]), whose answer only the user can
+/// give.
+pub(super) fn asks_first(explore: bool, target: &str) -> bool {
+    explore && crate::scan::explore_asks(target)
 }
 
 /// How long agents' page commands keep to scan tabs after an exploration gave back
@@ -2155,7 +2195,7 @@ mod slot_tests {
         assert_eq!(session_source(true, Some(TabId(3))), Some(TabId(3)));
         // A tab a tool, a menu or the owner opens while the scan runs.
         assert_eq!(session_source(false, Some(TabId(3))), None);
-        // A Red Team scan has no start tab.
+        // The tab the scan was started from is gone.
         assert_eq!(session_source(true, None), None);
     }
 
@@ -2246,48 +2286,34 @@ mod slot_tests {
     }
 
     #[test]
-    fn an_api_scan_of_a_public_target_asks_first() {
-        assert!(asks_first(
-            ScanPurpose::ApiScan,
-            true,
-            "https://shop.example.com/"
-        ));
+    fn a_scan_of_a_public_target_asks_first() {
+        assert!(asks_first(true, "https://shop.example.com/"));
     }
 
     #[test]
-    fn an_api_scan_of_a_lab_host_off_loopback_asks_first() {
+    fn a_scan_of_a_lab_host_off_loopback_asks_first() {
         let _lab = crate::scan::lab_hosts_for_test(&[crate::scan::LAB_OFF_LOOPBACK]);
-        assert!(asks_first(
-            ScanPurpose::ApiScan,
-            true,
-            crate::scan::LAB_OFF_LOOPBACK
-        ));
+        assert!(asks_first(true, crate::scan::LAB_OFF_LOOPBACK));
     }
 
     #[test]
-    fn an_api_scan_of_a_loopback_lab_host_explores_without_asking() {
+    fn a_scan_of_a_loopback_lab_host_explores_without_asking() {
         let target = "http://127.0.0.1:8099/";
         let _lab = crate::scan::lab_hosts_for_test(&[target]);
+        assert!(!asks_first(true, target) && crate::scan::may_explore(target, false));
+    }
+
+    #[test]
+    fn a_scan_of_a_loopback_or_private_target_starts_without_asking() {
         assert!(
-            !asks_first(ScanPurpose::ApiScan, true, target)
-                && crate::scan::may_explore(target, false)
+            !asks_first(true, "http://127.0.0.1:8099/")
+                && !asks_first(true, "http://192.168.0.10/")
         );
     }
 
     #[test]
-    fn an_api_scan_of_a_loopback_or_private_target_starts_without_asking() {
-        assert!(
-            !asks_first(ScanPurpose::ApiScan, true, "http://127.0.0.1:8099/")
-                && !asks_first(ScanPurpose::ApiScan, true, "http://192.168.0.10/")
-        );
-    }
-
-    #[test]
-    fn a_red_team_scan_or_an_api_scan_without_explore_does_not_ask() {
-        assert!(
-            !asks_first(ScanPurpose::RedTeam, true, "https://shop.example.com/")
-                && !asks_first(ScanPurpose::ApiScan, false, "https://shop.example.com/")
-        );
+    fn a_scan_without_explore_does_not_ask() {
+        assert!(!asks_first(false, "https://shop.example.com/"));
     }
 
     #[test]
@@ -2458,6 +2484,51 @@ mod hold_tests {
             after,
             (false, false, None, vec!["before.example".to_owned()])
         );
+    }
+
+    #[test]
+    fn the_explorers_of_a_public_red_team_scan_hold_what_an_api_scan_holds_and_give_it_back() {
+        let _serial = serial();
+        rever_scope::scope::set_scope(&["before.example"]);
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = ScanRun::red_team_exploring("https://shop.example.test/");
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let held = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+            rever_scope::scope::get_scope().domains,
+        );
+        slot.take().unwrap().release(&allow);
+        let after = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+            rever_scope::scope::get_scope().domains,
+        );
+        rever_scope::scope::clear_scope();
+        assert_eq!(
+            held,
+            (
+                true,
+                true,
+                Some(EXPLORE_TOOLS_PUBLIC),
+                vec!["example.test".to_owned()]
+            )
+        );
+        assert_eq!(
+            after,
+            (false, false, None, vec!["before.example".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_red_team_scan_that_does_not_explore_holds_nothing() {
+        let _serial = serial();
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = ScanRun::new("https://shop.example.test/", 8, "full");
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        assert!(slot.is_none() && !is_fence_active() && !is_strict_fence_active());
     }
 
     #[test]

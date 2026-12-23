@@ -2673,6 +2673,20 @@ impl Browser {
                         settle(500).await;
                         report_shot(&dir, &format!("scan-target-{name}-{suffix}.png"));
                     }
+                    // The question before a scan explores a public host.
+                    for (name, purpose) in [
+                        ("api", crate::scan::ScanPurpose::ApiScan),
+                        ("redteam", crate::scan::ScanPurpose::RedTeam),
+                    ] {
+                        let _ = this.update(cx, |this, cx| {
+                            this.set_scan_purpose(purpose, cx);
+                            this.scan_target.ask = Some("https://shop.test/".to_owned());
+                            cx.notify();
+                        });
+                        settle(500).await;
+                        report_shot(&dir, &format!("scan-ask-{name}-{suffix}.png"));
+                    }
+                    let _ = this.update(cx, |this, _| this.scan_target.ask = None);
                 }
                 if let Some(size) = size {
                     let _ = cx.update_window(shot_window, |_, window, _| window.resize(size));
@@ -4129,6 +4143,13 @@ impl Browser {
             self.scan_tabs.clear();
             let ids = scan_end_ids(&self.tabs, std::mem::take(&mut self.scan_tab_ids));
             self.drop_scan_tabs(&ids, window, cx);
+            // The explorers of a Red Team scan are done and the scan goes on.
+            if let Some(scan) = self.scan.as_mut().filter(|scan| scan.running()) {
+                self.scan_slot_ids.clear();
+                scan.tabs_closed();
+            } else {
+                self.end_scan_hold();
+            }
         }
         let commanded = self.run_tool_commands(window, cx);
         self.update_painting();
@@ -6166,28 +6187,21 @@ mod tests {
 
     #[gpui::test]
     fn scan_setup_reselecting_the_tab_focuses_only_a_visible_ask(cx: &mut gpui::TestAppContext) {
-        use crate::scan::ScanPurpose;
         cx.add_empty_window().update(|window, cx| {
             let root = cx.focus_handle();
             let ask = cx.focus_handle();
             let mut target = redteam::ScanTarget::new(&web_tab(1, "https://shop.test/"));
             target.ask = Some("https://shop.test/".to_owned());
             for kind in [TabKind::Client, TabKind::ScanSetup, TabKind::ScanSetup] {
-                focus_internal_tab(
-                    kind,
-                    &root,
-                    &ask,
-                    target.visible_ask(ScanPurpose::ApiScan),
-                    window,
-                    cx,
-                );
+                focus_internal_tab(kind, &root, &ask, target.ask.as_deref(), window, cx);
                 assert_eq!(ask.is_focused(window), kind == TabKind::ScanSetup);
             }
+            target.ask = None;
             focus_internal_tab(
                 TabKind::ScanSetup,
                 &root,
                 &ask,
-                target.visible_ask(ScanPurpose::RedTeam),
+                target.ask.as_deref(),
                 window,
                 cx,
             );

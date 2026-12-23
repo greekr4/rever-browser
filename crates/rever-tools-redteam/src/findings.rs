@@ -376,9 +376,13 @@ pub struct MachineFinding {
     /// The finding category (`vuln` for the machine vulnerability probes).
     pub category: String,
     pub severity: String,
-    /// The machine check id that fired. With the origin and category it is the
-    /// idempotency key, so the same firing is never stored twice.
+    /// The machine check id that fired. With the origin, the category and the endpoint
+    /// it is the idempotency key, so the same firing is never stored twice.
     pub check: String,
+    /// The endpoint it fired on, `METHOD /path` with ids folded, so the same check on a
+    /// second endpoint is a finding of its own. `None` for a check whose finding is
+    /// about the whole site.
+    pub endpoint: Option<String>,
     pub tags: Vec<String>,
     /// The probe actively proved impact (not just an offline signal), so the
     /// finding is persisted `confirmed` and shows in the report's Confirmed
@@ -389,9 +393,10 @@ pub struct MachineFinding {
 /// Persist machine-probe findings idempotently (status `confirmed` when the probe
 /// actively proved impact, else `candidate`), reusing the
 /// same atomic-rename store as `finding_add`. Identity is (canonical origin,
-/// category, check): the same check firing again on the same origin (whatever the
-/// loopback spelling) stores nothing, so re-running a scan or persisting twice in
-/// one run never duplicates. A model `finding_add` is left free to record its own.
+/// category, check, endpoint): the same check firing again on the same endpoint
+/// (whatever the loopback spelling) stores nothing, so re-running a scan or persisting
+/// twice in one run never duplicates. A model `finding_add` is left free to record its
+/// own.
 /// Returns how many were newly saved.
 pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -> usize {
     if items.is_empty() {
@@ -402,8 +407,11 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
         for item in items {
             let origin = canonical_origin_key(origin_of(Some(&item.url)).as_deref());
             let url = mask_pii(&item.url);
+            let endpoint = item.endpoint.as_deref().map(mask_pii);
             let exists = findings.iter().any(|f| {
                 f.0.get("machineCheck").and_then(Value::as_str) == Some(item.check.as_str())
+                    && f.0.get("machineEndpoint").and_then(Value::as_str)
+                        == endpoint.as_deref()
                     && f.0.get("category").and_then(Value::as_str) == Some(item.category.as_str())
                     && canonical_origin_key(f.0.get("origin").and_then(Value::as_str)) == origin
                     // Two rows with no origin are not one site: a legacy origin-less
@@ -431,6 +439,9 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
                 }),
             );
             f.insert("machineCheck".into(), json!(item.check));
+            if let Some(endpoint) = &endpoint {
+                f.insert("machineEndpoint".into(), json!(endpoint));
+            }
             f.insert("tags".into(), json!(item.tags));
             if let Some(origin) = &origin {
                 f.insert("origin".into(), json!(origin));
@@ -1680,6 +1691,7 @@ mod tests {
             category: "vuln".to_owned(),
             severity: "medium".to_owned(),
             check: "websocket".to_owned(),
+            endpoint: Some("GET /_next/webpack-hmr".to_owned()),
             tags: vec!["machine-probe".to_owned(), "websocket".to_owned()],
             confirmed: false,
         };
@@ -1700,6 +1712,7 @@ mod tests {
             category: "vuln".to_owned(),
             severity: "critical".to_owned(),
             check: "sqli".to_owned(),
+            endpoint: Some("GET /api".to_owned()),
             tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
             confirmed: false,
         };
@@ -1722,8 +1735,19 @@ mod tests {
         assert_eq!(persist_machine_findings(&later, vec![xss]), 1);
         assert_eq!(list_findings(&later).len(), 2);
 
+        // The same check on a second endpoint is a finding of its own, stored once.
+        let mut second = sqli();
+        second.url = "http://127.0.0.1:8099/orders/7?sort=1".to_owned();
+        second.endpoint = Some("GET /orders/:id/kim@example.com".to_owned());
+        assert_eq!(
+            persist_machine_findings(&later, vec![second.clone(), second]),
+            1
+        );
+        assert_eq!(list_findings(&later).len(), 3);
+
         // Persisted to disk and readable in the scan's scoped report.
         assert!(disk(&dir).contains("\"machineCheck\": \"sqli\""));
+        assert!(!disk(&dir).contains("kim@example.com"));
         let report = export_findings(&later, Some("http://127.0.0.1:8099/"), None, false).unwrap();
         assert!(
             report.contains("sqli") && report.contains("xss"),
@@ -1742,6 +1766,7 @@ mod tests {
             category: "vuln".to_owned(),
             severity: "high".to_owned(),
             check: "csrf".to_owned(),
+            endpoint: Some("POST /account/update".to_owned()),
             tags: vec!["machine-probe".to_owned(), "csrf".to_owned()],
             confirmed: true,
         };

@@ -6,13 +6,16 @@
 //! "now" is passed in. Body sizes are counted in UTF-16 code units, as
 //! JavaScript's `string.length` does, so the limits cut where the TypeScript cuts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
 
 pub const MAX_ENTRIES: usize = 500;
+/// Entries [`TrafficStore::keep`] may hold back from leaving the ring. The rest stays
+/// free for what is captured next.
+pub const MAX_KEPT: usize = 200;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
 /// JS bundles survive intact; longer bodies are truncated and flagged.
 pub const MAX_BODY_CHARS: usize = 8 * 1024 * 1024;
@@ -229,6 +232,8 @@ pub type EvictionObserver = Box<dyn Fn(Arc<StoredRequest>, bool) + Send + Sync>;
 pub struct TrafficStore {
     before_eviction: Option<EvictionObserver>,
     order: VecDeque<String>,
+    /// See [`TrafficStore::keep`].
+    kept: HashSet<String>,
     entries: HashMap<String, Arc<StoredRequest>>,
     // In UTF-16 code units, like the per-body cap.
     total_body_bytes: usize,
@@ -250,6 +255,13 @@ pub struct TrafficStore {
 impl TrafficStore {
     pub fn observe_evictions(&mut self, observer: Option<EvictionObserver>) {
         self.before_eviction = observer;
+    }
+
+    /// Keep the live entries `ids` ([`MAX_KEPT`] of them) while newer ones push the
+    /// others out, until the next call names others. A running scan keeps the requests
+    /// it will probe.
+    pub fn keep(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.kept = ids.into_iter().take(MAX_KEPT).collect();
     }
 
     /// Take references under the traffic lock. Copy and inspect bodies after
@@ -366,7 +378,9 @@ impl TrafficStore {
 
     fn evict(&mut self) {
         while self.order.len() > MAX_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+            // Never more than MAX_KEPT are kept, so an older one is always found.
+            let at = self.order.iter().position(|id| !self.kept.contains(id));
+            let Some(oldest) = self.order.remove(at.unwrap_or(0)) else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
@@ -1871,6 +1885,35 @@ mod tests {
         let r = store.get("ok").unwrap();
         assert_eq!(r.response_body.as_deref(), Some("hello"));
         assert_eq!(r.response_body_truncated, None);
+    }
+
+    #[test]
+    fn a_kept_entry_outlives_the_ring_until_another_is_kept() {
+        let mut store = TrafficStore::default();
+        store.upsert(patch("first", "https://x/api", "x"), NOW);
+        store.upsert(patch("second", "https://x/other", "x"), NOW);
+        store.keep(["first".to_owned()]);
+        for at in 0..MAX_ENTRIES {
+            store.upsert(patch(&format!("n{at}"), "https://x/image", "x"), NOW);
+        }
+        assert!(store.get("first").is_some());
+        assert!(store.get("second").is_none());
+        assert_eq!(store.len(), MAX_ENTRIES);
+
+        store.keep([]);
+        store.upsert(patch("last", "https://x/image", "x"), NOW);
+        assert!(store.get("first").is_none());
+    }
+
+    #[test]
+    fn keeping_too_many_entries_never_stops_the_ring() {
+        let mut store = TrafficStore::default();
+        store.keep((0..MAX_ENTRIES).map(|at| format!("n{at}")));
+        for at in 0..MAX_ENTRIES * 2 {
+            store.upsert(patch(&format!("n{at}"), "https://x/api", "x"), NOW);
+        }
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(store.get(&format!("n{}", MAX_ENTRIES * 2 - 1)).is_some());
     }
 
     #[test]

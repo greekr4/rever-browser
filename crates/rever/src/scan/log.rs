@@ -2,7 +2,7 @@ use rever_tools_redteam::findings::MachineFinding;
 use serde_json::Value;
 
 use super::checks::severity_of_check;
-use super::endpoints::path_of;
+use super::endpoints::{folded_path, path_of};
 
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
@@ -83,6 +83,11 @@ pub(super) fn finding_saved(result: &str) -> bool {
     result.contains("\"id\"") && !result.contains("not saved")
 }
 
+/// Machine checks whose finding is about the site and not about one endpoint: the token
+/// every call carries, and the proxy in front of every address. They are stored once
+/// per site.
+const SITE_CHECKS: [&str; 2] = ["jwt", "http_smuggling"];
+
 /// A finding for a machine check built straight from the probe result so the
 /// scan records it without a model session. It is a hit (`vulnerable=true`) or a
 /// candidate the probe reported without one.
@@ -130,6 +135,8 @@ pub(super) fn machine_finding(
         category: "vuln".to_owned(),
         severity: severity.to_owned(),
         check: check.to_owned(),
+        endpoint: (!SITE_CHECKS.contains(&check))
+            .then(|| format!("{} {}", method.to_ascii_uppercase(), folded_path(url))),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
         confirmed,
     }

@@ -13,7 +13,7 @@
 //! is ref-counted so parallel per-tab crawls can each take it; it lifts only
 //! when the last releases.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,6 +60,9 @@ struct State {
     /// its rules of [`strict_hold_reason`] apply to them and not to the owner's tabs.
     scan_tabs: Vec<u64>,
     blocks: VecDeque<FenceBlock>,
+    /// What was held while the strict fence was: each endpoint ([`endpoint_shape`]) and
+    /// whether a read was among it. [`held_before`] asks it after the release.
+    held: BTreeMap<String, bool>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
     // marked safe to mutate (e.g. an authorized staging domain), via the
     // lab_target tool. Stored as scope_key()s so loopback-style entries are
@@ -78,6 +81,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     strict: 0,
     scan_tabs: Vec::new(),
     blocks: VecDeque::new(),
+    held: BTreeMap::new(),
     lab_hosts: Vec::new(),
     owned_hosts: Vec::new(),
 });
@@ -248,6 +252,9 @@ pub fn acquire_strict_fence() {
     if state.holders == 0 && state.strict == 0 {
         state.blocks.clear();
     }
+    if state.strict == 0 {
+        state.held.clear();
+    }
     state.strict += 1;
 }
 
@@ -290,10 +297,55 @@ pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
         return None;
     }
     fence_reason(method, url).or_else(|| {
-        let read = READ_METHODS.contains(&method.to_ascii_uppercase().as_str());
-        (strict && !read && !is_loopback_host(url) && !is_lab_host(url))
+        (strict && !is_read(method) && !is_loopback_host(url) && !is_lab_host(url))
             .then_some(FenceReason::Mutation)
     })
+}
+
+fn is_read(method: &str) -> bool {
+    READ_METHODS.contains(&method.to_ascii_uppercase().as_str())
+}
+
+/// Whether sending `method` to `url` would repeat a call the strict fence held. The
+/// explorers of a scan press buttons on a foreign site and what they set off is
+/// recorded, not sent. The fence is given back before the tests of the scan, and none
+/// of them may send that call then. Counts from the last [`acquire_strict_fence`] to
+/// [`forget_held`]. A write to the same endpoint counts whatever its method.
+pub fn held_before(method: &str, url: &str) -> bool {
+    lock(&STATE)
+        .held
+        .get(&endpoint_shape(url))
+        .is_some_and(|read_too| *read_too || !is_read(method))
+}
+
+/// The scan ended: nothing counts as held before.
+pub fn forget_held() {
+    lock(&STATE).held.clear();
+}
+
+/// The host and the path of `url` with every segment that holds a digit as `*`, so that
+/// a test with another id is the same endpoint. `/orders/7/cancel` is `/orders/*/cancel`.
+fn endpoint_shape(url: &str) -> String {
+    let Ok(url) = Url::parse(url) else {
+        return url.to_owned();
+    };
+    let path = percent_encoding::percent_decode_str(url.path())
+        .decode_utf8_lossy()
+        .to_lowercase();
+    let mut shape = format!(
+        "{}:{}",
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    );
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        shape.push('/');
+        shape.push_str(if part.contains(|c: char| c.is_ascii_digit()) {
+            "*"
+        } else {
+            part
+        });
+    }
+    shape
 }
 
 /// Who sent a request, for the strict fence's rules of [`strict_hold_reason`].
@@ -380,6 +432,9 @@ pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut state = lock(&STATE);
+    if state.strict > 0 {
+        *state.held.entry(endpoint_shape(url)).or_default() |= is_read(method);
+    }
     state.blocks.push_back(FenceBlock {
         method: method.to_string(),
         url: url.to_string(),
@@ -408,9 +463,56 @@ mod tests {
         while is_strict_fence_active() {
             release_strict_fence();
         }
+        forget_held();
         clear_lab_hosts();
         clear_owned_hosts();
         crate::scope::clear_scope();
+    }
+
+    #[test]
+    fn what_the_strict_fence_held_counts_as_held_until_it_is_forgotten() {
+        let _clean = isolated(reset);
+        let order = "https://x.test/api/orders/7/cancel";
+        acquire_strict_fence();
+        record_fence_block("POST", order, FenceReason::Mutation);
+        record_fence_block(
+            "GET",
+            "https://x.test/items/delete?id=1",
+            FenceReason::DestructivePath,
+        );
+        release_strict_fence();
+        for (method, url, held) in [
+            ("POST", order, true),
+            // Another id, another write, another spelling.
+            ("DELETE", "https://x.test/api/orders/8/cancel/?a=1", true),
+            ("POST", "https://X.test:443/api//Orders/9/c%61ncel", true),
+            // A read of the same address, another host, another path.
+            ("GET", order, false),
+            ("POST", "https://y.test/api/orders/7/cancel", false),
+            ("POST", "https://x.test/api/orders/7", false),
+            // A read that was held itself stays held.
+            ("GET", "https://x.test/items/delete?id=2", true),
+        ] {
+            assert_eq!(held_before(method, url), held, "{method} {url}");
+        }
+        forget_held();
+        assert!(!held_before("POST", order));
+    }
+
+    #[test]
+    fn the_plain_fence_and_a_new_strict_one_leave_nothing_held_before() {
+        let _clean = isolated(reset);
+        let order = "https://x.test/api/orders";
+        acquire_fence();
+        record_fence_block("POST", order, FenceReason::Mutation);
+        release_fence();
+        assert!(!held_before("POST", order));
+        acquire_strict_fence();
+        record_fence_block("POST", order, FenceReason::Mutation);
+        release_strict_fence();
+        acquire_strict_fence();
+        release_strict_fence();
+        assert!(!held_before("POST", order));
     }
 
     #[test]

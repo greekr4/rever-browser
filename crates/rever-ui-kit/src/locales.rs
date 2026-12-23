@@ -769,6 +769,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Explore it with the model? Page content goes to the model and writes are held. It runs until every page is done or you press Stop.",
     ),
     (
+        "scan.ask.exploreFirst",
+        "Let the model use its pages before the tests? Page content goes to the model and writes are held meanwhile. The tests start after it.",
+        "Let the model use its pages before the tests? Page content goes to the model and writes are held meanwhile. The tests start after it.",
+    ),
+    (
+        "scan.ask.exploreFirstLab",
+        "Let the model use its pages before the tests? Page content goes to the model and writes go through. The tests start after it.",
+        "Let the model use its pages before the tests? Page content goes to the model and writes go through. The tests start after it.",
+    ),
+    (
         "scan.ask.exploreLab",
         "Explore it with the model? Page content goes to the model and writes go through. It runs until every page is done or you press Stop.",
         "Explore it with the model? Page content goes to the model and writes go through. It runs until every page is done or you press Stop.",
@@ -784,6 +794,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{host} is a public site.",
         "{host} is a public site.",
     ),
+    ("scan.ask.skip", "skip", "skip"),
     ("scan.ask.yes", "explore", "explore"),
     ("scan.bar.label", "Scan", "스캔"),
     ("scan.bar.pages", "pages", "pages"),

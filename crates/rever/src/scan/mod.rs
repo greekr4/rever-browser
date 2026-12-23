@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_chat_core::provider_notice::Refusal;
-use rever_core::traffic::StoredRequest;
-use rever_scope::fence::is_loopback_host;
+use rever_core::traffic::{MAX_KEPT, StoredRequest};
+use rever_scope::fence::{held_before, is_loopback_host};
 use rever_scope::scope::scope_key;
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
@@ -32,6 +32,8 @@ use crate::agent::{AgentEvent, AgentSession};
 mod activity;
 mod checks;
 mod endpoints;
+#[cfg(test)]
+mod explore_first_tests;
 /// Measures the machine probes against the loopback vuln lab.
 #[cfg(test)]
 mod lab;
@@ -39,6 +41,7 @@ mod log;
 mod novelty;
 mod probes;
 mod prompts;
+mod roles;
 mod run_log;
 
 pub(crate) use activity::endpoint as activity_endpoint;
@@ -50,8 +53,8 @@ pub(crate) use run_log::Scratch;
 
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
-    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, page_templates,
-    parse_links, path_of, template_masks,
+    api_endpoints, best_rank, capture_note, captures_to_keep, connected_hosts, endpoint_id,
+    merge_query_endpoints, page_key, page_templates, parse_links, path_of, template_masks,
 };
 use log::{
     finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
@@ -64,6 +67,7 @@ use prompts::{
     PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
     explore_prompt, level_line, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
 };
+use roles::Role;
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
 /// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
@@ -122,6 +126,9 @@ const QUIET_MIN: Duration = Duration::from_secs(3);
 const QUIET_STILL: Duration = Duration::from_secs(2);
 /// The longest an API scan watches its tabs after the last one opened.
 const QUIET_CAP: Duration = Duration::from_secs(30);
+/// How long a Red Team scan keeps its explorers' fences after their tabs closed: a page
+/// may send its last calls as it closes.
+const EXPLORE_CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// Links read from one explored page at most, before the ledger and the Pages
 /// value thin them.
@@ -914,9 +921,19 @@ enum Phase {
     /// The attacker tenant for BOLA cross-checks (redteam only, authed).
     AltTenant,
     Discovery,
+    /// The app is taking the explorers' fences and tool list before a Red Team scan
+    /// explores ([`ScanAction::HoldForExplore`]).
+    ExploreOpening,
+    /// The page workers, or the explorers while `explore` is set.
     Workers,
+    /// A Red Team scan's explorers are done and the app is closing their tabs. The
+    /// fences still hold.
+    ExploreClosing,
     /// The app is running the probes; the scan waits for their outcomes.
     Probing,
+    /// The calls the explorers reached were probed. The next pump starts the page
+    /// workers.
+    PagesDue,
     ProbeWorkers,
     /// Prove impact by chaining confirmed vulns (redteam, disposable targets).
     Escalate,
@@ -942,8 +959,18 @@ pub enum ScanAction {
     /// (the app holds the store), so a model worker cut off at its deadline cannot
     /// lose a firing. Idempotent in the store, so re-emitting is safe.
     PersistFindings(Vec<MachineFinding>),
-    /// The scan finished; close the tabs it opened for its pages.
+    /// Close the tabs the scan opened for its pages: it finished, or its explorers did
+    /// ([`ScanRun::tabs_closed`]).
     CloseScanTabs,
+    /// Take the explorers' fences and tool list for the phase that starts now. The scan
+    /// stops exploring when they are not in place ([`ScanRun::set_explore`]).
+    HoldForExplore,
+    /// Give back what [`Self::HoldForExplore`] took: the agents that come next work with
+    /// the scan's own tools.
+    ReleaseExploreHold,
+    /// Keep these captured requests in the traffic store until the scan ends: the
+    /// probes repeat them.
+    KeepCaptures(std::collections::BTreeSet<String>),
     /// Read the links of the page in this tab (its index in `browser_tabs`) and hand
     /// them back with [`ScanRun::links_collected`]. An API scan finds its pages this way.
     CollectLinks(usize),
@@ -1087,8 +1114,26 @@ pub struct ScanRun {
     start_together: Option<Instant>,
     /// When the API scan's tabs count as done.
     quiet: Option<Quiet>,
-    /// The API scan explores its first pages with model workers ([`can_explore`]).
+    /// The scan explores its pages with model workers now ([`can_explore`]): an API scan
+    /// from its start on, a Red Team scan in a phase of its own.
     explore: bool,
+    /// A Red Team scan explores before its page workers start ([`Self::plan_explore`]).
+    explore_first: bool,
+    /// The most pages that phase takes. `None` is no limit.
+    explore_pages: Option<u32>,
+    /// The page workers of a Red Team scan that explored first have not started yet.
+    pages_due: bool,
+    /// When the app closed the explorers' tabs.
+    tabs_closed: Option<Instant>,
+    /// The captures the app was last told to keep.
+    kept: std::collections::BTreeSet<String>,
+    /// The endpoints the machine probed ([`endpoint_id`]) and how good the capture was
+    /// ([`best_rank`]), so that the round after the page workers takes only what is new
+    /// or has a better capture now.
+    probed: std::collections::HashMap<(String, String, Vec<String>), u8>,
+    /// Endpoints of the first round that get a model probe, and whether no probe said
+    /// anything there. They wait until the page workers are done.
+    held_sessions: Vec<(bool, String)>,
     /// Tokens all explore workers spent so far.
     explore_tokens: u64,
     /// Pages queued under each parent path ([`parent_shape`]).
@@ -1183,6 +1228,17 @@ pub fn orchestrator_intensity(level: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+impl ScanRun {
+    /// A Red Team scan of `target` in its exploring phase, the user's yes given.
+    pub(crate) fn red_team_exploring(target: &str) -> Self {
+        let mut scan = Self::new(target, RED_TEAM_PAGES, "full");
+        scan.plan_explore(true, true, None);
+        scan.explore = scan.explore_first;
+        scan
+    }
+}
+
 impl ScanRun {
     pub fn new(target: &str, pages: u32, intensity: &str) -> Self {
         let aggressive = is_loopback_host(target);
@@ -1238,6 +1294,13 @@ impl ScanRun {
             start_together: None,
             quiet: None,
             explore: false,
+            explore_first: false,
+            explore_pages: None,
+            pages_due: false,
+            tabs_closed: None,
+            kept: Default::default(),
+            probed: Default::default(),
+            held_sessions: Vec::new(),
             explore_tokens: 0,
             parents: Default::default(),
             left_out: Default::default(),
@@ -1320,6 +1383,31 @@ impl ScanRun {
         }
     }
 
+    /// Explore the site before the page workers of a Red Team scan start, `pages` pages
+    /// at most, so that they and the probes work on what the pages call when they are
+    /// used. Only at full intensity and where an API scan may explore ([`may_explore`]).
+    /// Anything else keeps the order without it.
+    pub fn plan_explore(&mut self, on: bool, confirmed: bool, pages: Option<u32>) {
+        self.explore_first = on
+            && self.purpose == ScanPurpose::RedTeam
+            && self.intensity == "full"
+            && may_explore(&self.target, confirmed);
+        self.explore_pages = pages;
+    }
+
+    /// Whether the scan explores before its page workers ([`Self::plan_explore`]).
+    pub fn plans_explore(&self) -> bool {
+        self.explore_first
+    }
+
+    /// The most pages the explorers take. `None` is no limit.
+    fn explore_limit(&self) -> Option<u32> {
+        match self.purpose {
+            ScanPurpose::ApiScan => self.pages,
+            ScanPurpose::RedTeam => self.explore_pages,
+        }
+    }
+
     /// How many links one read of the target's links may give: the page limit, or
     /// [`FRONTIER_LINKS`] without one.
     fn link_cap(&self) -> usize {
@@ -1329,11 +1417,7 @@ impl ScanRun {
     /// The tools an explore worker of this scan may call: six on a public target,
     /// whose capture may hold the user's other sites, seven on a local one.
     pub fn explore_tools(&self) -> &'static [&'static str] {
-        if self.holds_fence() {
-            EXPLORE_TOOLS_PUBLIC
-        } else {
-            EXPLORE_TOOLS
-        }
+        Role::Explorer.tools(self.holds_fence())
     }
 
     /// Whether the scan explores its pages with model workers.
@@ -1341,9 +1425,10 @@ impl ScanRun {
         self.explore
     }
 
-    /// Whether this scan holds writes back while it runs: an API scan of a public host.
+    /// Whether this scan holds writes back now: an API scan of a public host, and a Red
+    /// Team scan of one while it explores.
     pub fn holds_fence(&self) -> bool {
-        self.purpose == ScanPurpose::ApiScan && holds_write_fence(&self.target)
+        (self.purpose == ScanPurpose::ApiScan || self.explore) && holds_write_fence(&self.target)
     }
 
     /// What an API scan reports of its map: what the pages called
@@ -1509,6 +1594,14 @@ impl ScanRun {
     /// The target's tab while the scan waits for its page to load, so the app can
     /// tell it when the page did ([`ScanRun::start_page_loaded`]).
     pub fn start_tab_unloaded(&self) -> Option<usize> {
+        // The explorers of a Red Team scan start without a read of the links, but the
+        // host their target lands on counts for them too.
+        if self.purpose == ScanPurpose::RedTeam {
+            let waits = self.explore && self.landed.is_none();
+            return waits
+                .then(|| self.tab_of.get(&self.target).copied())
+                .flatten();
+        }
         if self.phase != Phase::ApiDiscover || self.links_set {
             return None;
         }
@@ -1639,7 +1732,7 @@ impl ScanRun {
         let mut found = 0;
         for link in parse_links(text, &site, FRONTIER_LINKS) {
             if self
-                .pages
+                .explore_limit()
                 .is_some_and(|max| self.explore_queued >= max as usize)
             {
                 break;
@@ -2335,7 +2428,7 @@ impl ScanRun {
                 {
                     self.slots.push(tab);
                 }
-                if self.purpose == ScanPurpose::ApiScan {
+                if self.purpose == ScanPurpose::ApiScan || self.explore {
                     self.mark_tile(url, TabStatus::Inspecting, 0);
                     if let Some(quiet) = self.quiet.as_mut() {
                         quiet.restart(Instant::now());
@@ -2411,12 +2504,18 @@ impl ScanRun {
         if self.phase != Phase::Probing {
             return;
         }
-        self.phase = Phase::ProbeWorkers;
-        self.trace("phase probe");
+        // After the explorers the page workers come first, and one probe phase for both.
+        let hold = self.pages_due;
+        if hold {
+            self.phase = Phase::PagesDue;
+        } else {
+            self.phase = Phase::ProbeWorkers;
+            self.trace("phase probe");
+        }
         let mut fired = 0;
         let mut candidates = 0;
         let mut told = 0;
-        let mut sessions: Vec<(bool, String)> = Vec::new();
+        let mut sessions = std::mem::take(&mut self.held_sessions);
         let mut refused = 0;
         let mut first_refusal: Option<String> = None;
         for ProbePlan {
@@ -2475,14 +2574,28 @@ impl ScanRun {
                     ),
                 );
             }
-            sessions.push((notes.is_empty(), endpoint));
+            // An endpoint both rounds probed gets one session, and one where a probe said
+            // something stands.
+            let id = endpoint_id(&endpoint);
+            match sessions
+                .iter_mut()
+                .find(|(_, waiting)| endpoint_id(waiting) == id)
+            {
+                Some(waiting) if waiting.0 => *waiting = (notes.is_empty(), endpoint),
+                Some(_) => {}
+                None => sessions.push((notes.is_empty(), endpoint)),
+            }
         }
-        // An endpoint where a probe said something comes before one that is only judged.
-        sessions.sort_by_key(|(quiet, _)| *quiet);
-        self.cut("scan.cut.sessions", sessions.len(), PROBE_CAP);
-        sessions.truncate(PROBE_CAP);
-        self.queue
-            .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
+        if hold {
+            self.held_sessions = sessions;
+        } else {
+            // An endpoint where a probe said something comes before one that is only judged.
+            sessions.sort_by_key(|(quiet, _)| *quiet);
+            self.cut("scan.cut.sessions", sessions.len(), PROBE_CAP);
+            sessions.truncate(PROBE_CAP);
+            self.queue
+                .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
+        }
         let first = first_refusal
             .map(|refusal| format!("; first: {refusal}"))
             .unwrap_or_default();
@@ -2967,6 +3080,22 @@ impl ScanRun {
             self.turn = Some(turn);
         }
 
+        // The probes repeat captured requests, and exploring captures more than the store
+        // holds.
+        if self.explore_first && self.phase != Phase::Report {
+            let site = scope_key(&self.target).unwrap_or_default();
+            let probing = self.phase == Phase::ProbeWorkers;
+            let waiting = self.held_sessions.iter().map(|(_, endpoint)| endpoint);
+            let jobs = self.pool.iter().filter_map(|turn| turn.job.as_ref());
+            let jobs = jobs.chain(&self.queue).filter(|_| probing);
+            let waiting = waiting.chain(jobs.map(|job| &job.url));
+            let keep = captures_to_keep(waiting, captured, &site, MAX_KEPT);
+            if keep != self.kept {
+                actions.push(ScanAction::KeepCaptures(keep.clone()));
+                self.kept = keep;
+            }
+        }
+
         // Deterministic machine-probe hits go to the store straight away (the app
         // persists them), so a model worker cut off at its deadline cannot lose
         // them. Done before the stop jump so a stop keeps them too.
@@ -3049,8 +3178,7 @@ impl ScanRun {
             self.start_turn(
                 spawn,
                 &auth_prompt(&self.target, &throwaway_user(), &throwaway_pass()),
-                Some(AUTH_DEADLINE),
-                "auth",
+                Role::SignIn,
             );
             return actions;
         }
@@ -3090,8 +3218,7 @@ impl ScanRun {
                     self.start_turn(
                         spawn,
                         &alt_tenant_prompt(&self.origin(), &throwaway_user(), &throwaway_pass()),
-                        Some(ALT_TENANT_DEADLINE),
-                        "alt_tenant",
+                        Role::SecondAccount,
                     );
                     self.phase = Phase::AltTenant;
                 } else {
@@ -3152,9 +3279,30 @@ impl ScanRun {
                     // No session for a call whose arguments are already known.
                     actions.push(ScanAction::AddScopeHosts(hosts));
                 }
-                self.enter_workers(spawn, captured, &mut actions);
+                if self.explore_first {
+                    self.explore = true;
+                    self.parallel = PARALLEL_SET.unwrap_or(EXPLORE_PARALLEL);
+                    self.phase = Phase::ExploreOpening;
+                    actions.push(ScanAction::HoldForExplore);
+                } else {
+                    self.enter_workers(spawn, captured, &mut actions);
+                }
             }
-            Phase::Workers if self.purpose == ScanPurpose::ApiScan => {
+            // The app took the fences, or it could not and the scan does not explore.
+            Phase::ExploreOpening if self.explore => self.enter_explore(&mut actions),
+            Phase::ExploreOpening => {
+                self.unanswered("explore", Some("the fences were not in place".to_owned()));
+                self.leave_explore(spawn, captured, &mut actions);
+            }
+            Phase::ExploreClosing
+                if self
+                    .tabs_closed
+                    .is_some_and(|at| at.elapsed() >= EXPLORE_CLOSE_WAIT) =>
+            {
+                self.leave_explore(spawn, captured, &mut actions);
+            }
+            Phase::PagesDue => self.enter_workers(spawn, captured, &mut actions),
+            Phase::Workers if self.purpose == ScanPurpose::ApiScan || self.explore => {
                 self.pump_pool(spawn, captured);
                 if self.explore {
                     self.fill_slots(captured);
@@ -3175,9 +3323,13 @@ impl ScanRun {
                     && self.collecting.is_empty()
                     && self.api_settled(Instant::now(), calls)
                 {
-                    self.end_why =
-                        Some("every page was done and the traffic went quiet".to_owned());
-                    self.start_report();
+                    if self.purpose == ScanPurpose::RedTeam {
+                        self.close_explore(&mut actions);
+                    } else {
+                        self.end_why =
+                            Some("every page was done and the traffic went quiet".to_owned());
+                        self.start_report();
+                    }
                 }
             }
             Phase::Workers => {
@@ -3202,13 +3354,8 @@ impl ScanRun {
                     if self.intensity == "full" && self.aggressive {
                         self.log(LineKind::Phase, "Escalation: proving impact", None);
                         self.trace("phase escalate");
-                        self.start_turn(
-                            spawn,
-                            &escalate_prompt(),
-                            Some(ESCALATE_DEADLINE),
-                            "escalate",
-                        );
                         self.phase = Phase::Escalate;
+                        self.start_turn(spawn, &escalate_prompt(), Role::Escalation);
                     } else {
                         self.start_report();
                     }
@@ -3310,9 +3457,13 @@ impl ScanRun {
                     );
                 }
                 if self.failed_in_a_row >= FAILED_IN_A_ROW {
-                    self.stop_for(format!(
-                        "{FAILED_IN_A_ROW} pages in a row failed. The scan stopped"
-                    ));
+                    if self.purpose == ScanPurpose::RedTeam {
+                        self.give_up_exploring();
+                    } else {
+                        self.stop_for(format!(
+                            "{FAILED_IN_A_ROW} pages in a row failed. The scan stopped"
+                        ));
+                    }
                 }
             }
             self.record(
@@ -3413,6 +3564,13 @@ impl ScanRun {
             self.start_together = None;
         }
         let parallel = self.agent_slots();
+        let role = if self.phase == Phase::ProbeWorkers {
+            Role::Probe
+        } else if self.explore {
+            Role::Explorer
+        } else {
+            Role::PageAgent
+        };
         while self.pool.len() < parallel {
             // A page worker starts once the app opened its tab, so it can be told the index.
             let ready =
@@ -3441,14 +3599,7 @@ impl ScanRun {
                 self.mark_tile(url, TabStatus::Done, 0);
                 continue;
             }
-            let limit = Some(if self.phase == Phase::ProbeWorkers {
-                PROBE_DEADLINE
-            } else if self.explore {
-                EXPLORE_IDLE
-            } else {
-                WORKER_DEADLINE
-            });
-            let (prompt, label) = if self.phase == Phase::ProbeWorkers {
+            let (prompt, label) = if role == Role::Probe {
                 let (method, rest) = url.split_once(' ').unwrap_or(("GET", url.as_str()));
                 // After the machine ran its probes, the model is asked for what is left.
                 let checklist = if self.intensity == "full" {
@@ -3477,7 +3628,7 @@ impl ScanRun {
                     ),
                     Some(method.to_owned()),
                 )
-            } else if self.explore {
+            } else if role == Role::Explorer {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
                     explore_prompt(
@@ -3495,21 +3646,10 @@ impl ScanRun {
                     Some(short_tag(url)),
                 )
             };
-            let owned_tab = if self.phase == Phase::ProbeWorkers {
-                None
-            } else {
-                Some(url.clone())
-            };
+            let owned_tab = role.owns_tab().then(|| url.clone());
             let prompt = self.with_cards(prompt);
-            let mission = if self.phase == Phase::ProbeWorkers {
-                "probe"
-            } else if self.explore {
-                "explore"
-            } else {
-                "page"
-            };
             let page = job.url.clone();
-            let id = self.begin_worker(mission, &page, label.as_deref());
+            let id = self.begin_worker(role, &page, label.as_deref());
             match Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -3517,7 +3657,7 @@ impl ScanRun {
                 label.clone(),
                 owned_tab.clone(),
                 Some(job),
-                limit,
+                Some(role.limit()),
                 id,
             ) {
                 Ok(()) => {
@@ -3618,10 +3758,19 @@ impl ScanRun {
         self.phase = Phase::Workers;
     }
 
-    /// [`ScanRun::enter_api_workers`] for an exploring scan.
+    /// The start of the explorers' phase: queue the pages known so far, the target first,
+    /// and open the tabs of the first explorers.
     fn enter_explore(&mut self, actions: &mut Vec<ScanAction>) {
         let mut pages: Vec<String> = Vec::new();
-        for url in self.links.clone() {
+        let mut start = self.links.clone();
+        if self.purpose == ScanPurpose::RedTeam {
+            // The discovery may have left the target out, or named it in another spelling.
+            let target = page_key(&self.target);
+            start.retain(|link| page_key(link) != target);
+            start.insert(0, self.target.clone());
+            start.truncate(self.explore_limit().map_or(usize::MAX, |max| max as usize));
+        }
+        for url in start {
             // A page shape the ledger knows already is explored once.
             if let Some(shape) = shape_of(&url)
                 && self.share.with(|ledger| ledger.add_page(&shape)) == Some(false)
@@ -3631,13 +3780,12 @@ impl ScanRun {
             self.queue_page(url.clone());
             pages.push(url);
         }
-        // The target has its tab. The next pages get one each up to the pool's size:
-        // a page of a template nobody started on before the sibling of one that has.
-        let target = self.target.clone();
-        for _ in 1..self.agent_slots() {
-            let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
-            let other = |job: &Job| job.url != target && !awaiting.contains(&job.url);
-            let Some(at) = self.next_page(other) else {
+        // The target of an API scan has its tab. The other pages get one each up to the
+        // pool's size: a page of a template nobody started on before the sibling of one
+        // that has.
+        let open = usize::from(self.tab_of.contains_key(&self.target));
+        for _ in open..self.agent_slots() {
+            let Some(at) = self.next_page(self.without_a_tab()) else {
                 break;
             };
             let url = self.queue[at].url.clone();
@@ -3657,9 +3805,81 @@ impl ScanRun {
             ),
             None,
         );
-        self.trace("phase workers");
+        self.trace(match self.purpose {
+            ScanPurpose::ApiScan => "phase workers",
+            ScanPurpose::RedTeam => "phase explore",
+        });
         self.quiet = Some(Quiet::new(Instant::now()));
         self.phase = Phase::Workers;
+    }
+
+    /// The explorers cannot go on (the model's usage limit, or a lost sign in): what
+    /// they reached so far is probed and the page workers start.
+    fn give_up_exploring(&mut self) {
+        if self.explore_pages == Some(0) {
+            return;
+        }
+        // No page found from here on is queued.
+        self.explore_pages = Some(0);
+        self.queue.clear();
+        self.passed.clear();
+        self.unanswered(
+            "explore",
+            Some(format!("{FAILED_IN_A_ROW} pages in a row failed")),
+        );
+        self.log(
+            LineKind::Phase,
+            format!("{FAILED_IN_A_ROW} pages in a row failed. Exploring ends here"),
+            None,
+        );
+    }
+
+    /// The last explorer of a Red Team scan ended. Its tabs close while the fences still
+    /// hold: a page left open could send later what was held back.
+    fn close_explore(&mut self, actions: &mut Vec<ScanAction>) {
+        self.log_explored();
+        self.phase = Phase::ExploreClosing;
+        self.tabs_closed = None;
+        actions.push(ScanAction::CloseScanTabs);
+    }
+
+    /// The app closed the scan's tabs ([`ScanAction::CloseScanTabs`]).
+    pub fn tabs_closed(&mut self) {
+        self.tabs_closed = Some(Instant::now());
+    }
+
+    /// The end of a Red Team scan's exploring phase: the fences go back, the machine
+    /// probes what the explorers reached, and the page workers start after it.
+    fn leave_explore(
+        &mut self,
+        spawn: &mut Spawner,
+        captured: &[CapturedRequest],
+        actions: &mut Vec<ScanAction>,
+    ) {
+        self.explore = false;
+        // A pool the model's service made narrower stays narrow.
+        self.parallel = self.parallel.min(*MAX_PARALLEL);
+        self.quiet = None;
+        self.start_together = None;
+        self.failed_in_a_row = 0;
+        // The explorers' tabs are closed: their indexes may be other tabs now.
+        self.tab_of.clear();
+        self.on_tab.clear();
+        self.slots.clear();
+        self.agent_tabs.clear();
+        actions.push(ScanAction::ReleaseExploreHold);
+        // Giving back the hold puts the scope back, without the hosts found meanwhile.
+        let site = scope_key(&self.target).unwrap_or_default();
+        let hosts = connected_hosts(captured, &site);
+        if !hosts.is_empty() {
+            actions.push(ScanAction::AddScopeHosts(hosts));
+        }
+        if self.aggressive {
+            self.pages_due = true;
+            self.enter_probes(spawn, captured, actions);
+        } else {
+            self.enter_workers(spawn, captured, actions);
+        }
     }
 
     /// Whether the API scan's tabs are done at `now`, with `calls` API calls counted.
@@ -3703,8 +3923,7 @@ impl ScanRun {
         self.start_turn(
             spawn,
             &discovery_prompt(&self.target, &scope_host, self.link_cap() as u32),
-            Some(DISCOVERY_DEADLINE),
-            "discovery",
+            Role::Discovery,
         );
         self.phase = Phase::Discovery;
     }
@@ -3722,8 +3941,14 @@ impl ScanRun {
         captured: &[CapturedRequest],
         actions: &mut Vec<ScanAction>,
     ) {
+        self.pages_due = false;
         for url in self.links.clone() {
             actions.push(ScanAction::OpenTab(url.clone()));
+            // A page an explorer was on has its tile.
+            if self.opened.contains(&url) {
+                self.mark_tile(&url, TabStatus::Opening, 0);
+                continue;
+            }
             self.opened.push(url.clone());
             self.tabs.push(ScanTab {
                 url,
@@ -3756,6 +3981,30 @@ impl ScanRun {
         let site = scope_key(&self.target).unwrap_or_default();
         let mut endpoints = api_endpoints(captured, &site, usize::MAX);
         endpoints = merge_query_endpoints(endpoints, &self.links, usize::MAX);
+        // The round after the page workers takes what the one before them did not, or had
+        // only a worse capture of.
+        endpoints.retain(|endpoint| {
+            self.probed
+                .get(&endpoint_id(endpoint))
+                .is_none_or(|rank| best_rank(endpoint, captured) < *rank)
+        });
+        // What the explorers pressed on a foreign site was recorded and not sent. No probe
+        // sends it later.
+        let found = endpoints.len();
+        endpoints.retain(|endpoint| {
+            let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+            !held_before(method, url)
+        });
+        if endpoints.len() < found {
+            self.log(
+                LineKind::Phase,
+                format!(
+                    "{} call(s) held back while exploring are not probed",
+                    found - endpoints.len()
+                ),
+                None,
+            );
+        }
         // Where a probe is really sent (a disposable target), the machine runs the
         // probes that are only a tool call.
         let machine = self.aggressive && self.intensity == "full";
@@ -3764,9 +4013,12 @@ impl ScanRun {
         } else {
             PROBE_CAP
         };
-        self.cut("scan.cut.endpoints", endpoints.len(), cap);
+        // The second round counts what both leave out.
+        self.cuts.retain(|cut| cut.0 != "scan.cut.endpoints");
+        let before = self.probed.len();
+        self.cut("scan.cut.endpoints", before + endpoints.len(), before + cap);
         endpoints.truncate(cap);
-        if endpoints.is_empty() {
+        if endpoints.is_empty() && !self.pages_due && self.probed.is_empty() {
             self.unanswered(
                 "collect",
                 Some("no API call of the site was captured".to_owned()),
@@ -3800,6 +4052,11 @@ impl ScanRun {
                     }
                 })
                 .collect();
+            self.probed.extend(
+                endpoints
+                    .iter()
+                    .map(|endpoint| (endpoint_id(endpoint), best_rank(endpoint, captured))),
+            );
             self.probe_checks = all.iter().map(|probe| probe.check).collect();
             self.phase = Phase::Probing;
             self.sweep_pending = true;
@@ -3864,7 +4121,7 @@ impl ScanRun {
                 .unwrap_or_else(|_| self.target.clone());
             let site = scope_key(&self.target).unwrap_or_default();
             let prompt = self.with_cards(path_probe_prompt(&origin, &site));
-            let id = self.begin_worker("path_sweep", &origin, Some("scan"));
+            let id = self.begin_worker(Role::PathSweep, &origin, Some("scan"));
             if let Err(error) = Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -3872,7 +4129,7 @@ impl ScanRun {
                 Some("scan".into()),
                 None,
                 None,
-                Some(PROBE_DEADLINE),
+                Some(Role::PathSweep.limit()),
                 id,
             ) {
                 self.spawn_failed(id, &error);
@@ -3881,12 +4138,12 @@ impl ScanRun {
         }
     }
 
-    fn start_report(&mut self) {
+    /// What the explorers spent and what they left out, for the owner to see.
+    fn log_explored(&mut self) {
         if self.explore {
             let used = format!("Explore used {} tokens", grouped(self.explore_tokens));
             self.log(LineKind::Phase, used, None);
         }
-        // What the scan skipped, for the owner to see.
         let mut skipped: Vec<String> = self
             .cut_parents
             .iter()
@@ -3912,6 +4169,13 @@ impl ScanRun {
         }
         for line in skipped {
             self.log(LineKind::Phase, line, None);
+        }
+    }
+
+    fn start_report(&mut self) {
+        // A Red Team scan said it when its explorers ended.
+        if self.purpose == ScanPurpose::ApiScan || self.explore {
+            self.log_explored();
         }
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
@@ -3969,18 +4233,11 @@ impl ScanRun {
         vec![ScanAction::CloseScanTabs]
     }
 
-    /// `limit` is how long the turn may run before the scan stops it, as it stops
-    /// a worker; `None` for the phases that cannot be skipped.
-    fn start_turn(
-        &mut self,
-        spawn: &mut Spawner,
-        prompt: &str,
-        limit: Option<Duration>,
-        mission: &'static str,
-    ) {
+    /// Start the one session of a phase that has a single agent, a `role`.
+    fn start_turn(&mut self, spawn: &mut Spawner, prompt: &str, role: Role) {
         let prompt = self.with_cards(prompt);
         let target = self.target.clone();
-        let id = self.begin_worker(mission, &target, None);
+        let id = self.begin_worker(role, &target, None);
         match spawn(&prompt) {
             Ok(session) => {
                 let mut turn = Turn {
@@ -3991,7 +4248,7 @@ impl ScanRun {
                     failed: None,
                     done: false,
                     started: Instant::now(),
-                    limit,
+                    limit: Some(role.limit()),
                     job: None,
                     stopped: false,
                     actions: 0,
@@ -4085,7 +4342,8 @@ impl ScanRun {
                 "target": self.target,
                 "pages": self.pages,
                 "intensity": self.intensity,
-                "explore": self.explore,
+                "explore": self.explore || self.explore_first,
+                "explore_pages": self.explore_first.then_some(self.explore_pages),
                 "model": model,
                 "parallel": parallel,
                 "budget": budget,
@@ -4314,14 +4572,19 @@ impl ScanRun {
         lines
     }
 
-    /// Number the next session and log its `worker_start`: its `mission` (explore,
-    /// page, probe, path_sweep or a phase) and the `page` it works on.
-    fn begin_worker(&mut self, mission: &'static str, page: &str, label: Option<&str>) -> u32 {
-        self.missions.push(mission);
+    /// Number the next session and log its `worker_start`: its `role` as the `mission`
+    /// and the `page` it works on.
+    fn begin_worker(&mut self, role: Role, page: &str, label: Option<&str>) -> u32 {
+        self.missions.push(role.name());
         let id = self.missions.len() as u32;
         self.record(
             "worker_start",
-            json!({ "worker": worker_name(id), "mission": mission, "page": page, "label": label }),
+            json!({
+                "worker": worker_name(id),
+                "mission": role.name(),
+                "page": page,
+                "label": label,
+            }),
         );
         id
     }
@@ -6876,7 +7139,7 @@ mod tests {
         let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
         let mut session = Some(session);
         let mut spawn = move |_: &str| session.take().ok_or_else(|| "one session".to_owned());
-        scan.start_turn(&mut spawn, "go", Some(ESCALATE_DEADLINE), "escalate");
+        scan.start_turn(&mut spawn, "go", Role::Escalation);
         scan.phase = Phase::Escalate;
         scan.turn.as_mut().unwrap().started -= elapsed;
         let until = Instant::now() + Duration::from_secs(20);

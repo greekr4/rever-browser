@@ -5,7 +5,7 @@
 //!
 //!   cargo run -p scan-bench -- list
 //!   cargo run -p scan-bench -- run <target> [--intensity redteam|probe|readonly] [--pages N]
-//!                                       [--label NAME] [--fake] [--app PATH]
+//!                                       [--no-explore] [--label NAME] [--fake] [--app PATH]
 //!   cargo run -p scan-bench -- api <site> [--pages N] [--no-explore] [--app PATH]
 //!
 //! The model is whatever the `claude` CLI resolves where the bench is started; the
@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
-                     [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
+                     [--pages N] [--no-explore] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
                      | api <site> [flags] | export <run folder> [...] | \
                      export-score <run folder> [--cli OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
@@ -54,6 +54,8 @@ struct Options {
     target: String,
     intensity: String,
     pages: u32,
+    /// Off: the scan skips the explorers that use the pages before its page agents.
+    explore: bool,
     label: String,
     fake: bool,
     app: PathBuf,
@@ -124,6 +126,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         target,
         intensity: "redteam".to_owned(),
         pages: 8,
+        explore: true,
         label: String::new(),
         fake: false,
         app: PathBuf::from("target/debug/rever"),
@@ -147,6 +150,7 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--label" => options.label = value()?.clone(),
             "--app" => options.app = PathBuf::from(value()?),
             "--timeout" => options.timeout = Duration::from_secs(number(flag, value()?)?),
+            "--no-explore" => options.explore = false,
             "--fake" => options.fake = true,
             other => return Err(format!("{USAGE}: unknown argument {other}")),
         }
@@ -233,6 +237,7 @@ fn scan(options: &Options, url: &str, user_data: &Path, app: &mut App) -> Result
             "url": url,
             "pages": options.pages,
             "intensity": options.intensity,
+            "explore": options.explore,
             "start": true,
         }),
     )?;
@@ -331,6 +336,7 @@ fn report(
         "target": options.target,
         "intensity": options.intensity,
         "pages": options.pages,
+        "explore": options.explore,
         "model": model,
         "app": options.app,
         "git_head": git_head(),
@@ -1111,8 +1117,13 @@ mod tests {
     fn defaults_are_redteam_with_eight_pages_and_a_label_naming_the_target() {
         let parsed = options(&args(["shop-demo"])).expect("options");
         assert_eq!(
-            (parsed.intensity.as_str(), parsed.pages, parsed.fake),
-            ("redteam", 8, false)
+            (
+                parsed.intensity.as_str(),
+                parsed.pages,
+                parsed.explore,
+                parsed.fake
+            ),
+            ("redteam", 8, true, false)
         );
         assert!(
             parsed.label.starts_with("shop-demo-"),
@@ -1131,6 +1142,7 @@ mod tests {
             "12",
             "--label",
             "before",
+            "--no-explore",
             "--fake",
             "--timeout",
             "90",
@@ -1142,9 +1154,10 @@ mod tests {
                 parsed.pages,
                 parsed.timeout,
                 parsed.label.as_str(),
+                parsed.explore,
                 parsed.fake
             ),
-            ("probe", 12, Duration::from_secs(90), "before", true)
+            ("probe", 12, Duration::from_secs(90), "before", false, true)
         );
     }
 

@@ -156,13 +156,20 @@ fn api_scan_intensity(target: &str, yes: bool) -> &'static str {
     }
 }
 
-/// The locale keys of the two lines that ask before exploring `target`: what the host
-/// is, and what a yes does to it.
-fn ask_keys(target: &str) -> (&'static str, &'static str) {
-    if crate::scan::holds_write_fence(target) {
-        ("scan.ask.public", "scan.ask.explore")
+/// The locale keys of the question before a `purpose` scan explores `target`: what the
+/// host is, what a yes does to it, and what the no is called.
+fn ask_keys(purpose: ScanPurpose, target: &str) -> [&'static str; 3] {
+    let held = crate::scan::holds_write_fence(target);
+    let host = if held {
+        "scan.ask.public"
     } else {
-        ("scan.ask.lab", "scan.ask.exploreLab")
+        "scan.ask.lab"
+    };
+    match (purpose, held) {
+        (ScanPurpose::ApiScan, true) => [host, "scan.ask.explore", "scan.ask.no"],
+        (ScanPurpose::ApiScan, false) => [host, "scan.ask.exploreLab", "scan.ask.no"],
+        (ScanPurpose::RedTeam, true) => [host, "scan.ask.exploreFirst", "scan.ask.skip"],
+        (ScanPurpose::RedTeam, false) => [host, "scan.ask.exploreFirstLab", "scan.ask.skip"],
     }
 }
 
@@ -778,14 +785,14 @@ impl Browser {
                 .when_some(log_body, |section, body| section.h(px(220.0)).child(body))
         });
 
-        // A public or lab target off loopback asks once before its API scan, as prompt
-        // lines in the log box: y explores, n or Enter keeps the watch only scan.
+        // A public or lab target off loopback asks once before a scan explores it, as
+        // prompt lines in the log box: y explores, n or Enter starts the scan without.
         let ask_section: Option<AnyElement> = ask.map(|asked| {
             let host = url::Url::parse(&rever_core::address::normalize_address(asked))
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .unwrap_or_else(|| asked.to_owned());
-            let (host_key, explore_key) = ask_keys(asked);
+            let [host_key, explore_key, no_key] = ask_keys(self.redteam_purpose, asked);
             let line = |glyph: &'static str| {
                 div()
                     .flex()
@@ -853,7 +860,7 @@ impl Browser {
                         .child(key("scan-ask-yes", "y", true))
                         .child(lang.t("scan.ask.yes"))
                         .child(key("scan-ask-no", "n", false))
-                        .child(lang.t("scan.ask.no"))
+                        .child(lang.t(no_key))
                         .child(caret),
                 )
                 .into_any_element()
@@ -1220,16 +1227,34 @@ mod tests {
     }
 
     #[test]
-    fn the_question_about_a_lab_host_does_not_say_public_or_held() {
+    fn the_question_says_what_the_host_is_and_what_a_yes_does_to_it() {
         let lab = crate::scan::LAB_OFF_LOOPBACK;
         let _lab = crate::scan::lab_hosts_for_test(&[lab]);
-        assert_eq!(
-            (ask_keys(lab), ask_keys("https://shop.example.com/")),
+        let public = "https://shop.example.com/";
+        for (purpose, target, keys) in [
             (
-                ("scan.ask.lab", "scan.ask.exploreLab"),
-                ("scan.ask.public", "scan.ask.explore")
-            )
-        );
+                ScanPurpose::ApiScan,
+                lab,
+                ["scan.ask.lab", "scan.ask.exploreLab", "scan.ask.no"],
+            ),
+            (
+                ScanPurpose::ApiScan,
+                public,
+                ["scan.ask.public", "scan.ask.explore", "scan.ask.no"],
+            ),
+            (
+                ScanPurpose::RedTeam,
+                lab,
+                ["scan.ask.lab", "scan.ask.exploreFirstLab", "scan.ask.skip"],
+            ),
+            (
+                ScanPurpose::RedTeam,
+                public,
+                ["scan.ask.public", "scan.ask.exploreFirst", "scan.ask.skip"],
+            ),
+        ] {
+            assert_eq!(ask_keys(purpose, target), keys);
+        }
     }
 
     #[test]
