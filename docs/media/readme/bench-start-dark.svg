@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 187" width="560" height="187" role="img" aria-label="Time until a new browser has opened a page" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<text x="0" y="17" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Time until a new browser has opened a page</text>
+<text x="0" y="40" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Median of 10 starts, local page</text>
+<text x="172" y="76" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever</text>
+<path d="M182 63h113.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-113.5z" fill="#338ced"/>
+<text x="307.5108538350217" y="77" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">0.29 s</text>
+<text x="172" y="106" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome</text>
+<path d="M182 93h162.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-162.9z" fill="#59606a"/>
+<text x="356.9464544138929" y="107" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.41 s</text>
+<text x="172" y="136" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Playwright MCP</text>
+<path d="M182 123h225.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-225.8z" fill="#59606a"/>
+<text x="419.75397973950794" y="137" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.57 s</text>
+<text x="172" y="166" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome DevTools MCP</text>
+<path d="M182 153h276.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-276.0z" fill="#59606a"/>
+<text x="470.0" y="167" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.69 s</text>
+<path d="M181.5 59V177" stroke="#474747" stroke-width="1"/>
+</svg>

@@ -89,6 +89,54 @@ Each pause in typing calls `GET /w/rest.php/v1/search/title?q=<text>&limit=10`, 
 
 Almost everything goes through `POST https://gql.twitch.tv/gql`, as JSON arrays that batch several named operations. Each operation sends a persisted query hash instead of GraphQL text, and the channel list comes from `DirectoryPage_Game`.
 
+## Benchmarks
+
+Rever 0.3.6 next to headless Chrome and two MCP servers that drive headless Chrome, on a Mac mini with an M2 Pro and 16 GB of memory.
+
+### How much memory do many browsers need?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-memory-dark.svg" />
+  <img src="./docs/media/readme/bench-memory-light.svg" alt="Bar chart of memory in use. With 5 browsers Rever 3.8 GB, Chrome 5.7, Playwright MCP 6.6, Chrome DevTools MCP 7.8. With 10 browsers 7.6, 9.0, 11.8 and 11.5. With 20 browsers 11.8, 11.6, 14.9 and 15.1, and both MCP servers were stopped before the end." width="560" />
+</picture>
+
+Ten Rever browsers used 7.6 GB while ten Chromes used 9.0 GB and ten Playwright MCP browsers 11.8 GB. A Rever browser is a single process, a Chrome was about eight. With twenty, Rever and Chrome need the same. Both MCP servers had to be stopped at that size because the Mac was swapping too much.
+
+### How long does a new browser take to start?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-start-dark.svg" />
+  <img src="./docs/media/readme/bench-start-light.svg" alt="Bar chart of the time until a new browser has opened a local page. Rever 0.29 s, Chrome 0.41 s, Playwright MCP 0.57 s, Chrome DevTools MCP 0.69 s." width="560" />
+</picture>
+
+A local page is open 0.29 seconds after Rever starts.
+
+### How much does an agent have to read?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-text-dark.svg" />
+  <img src="./docs/media/readme/bench-text-light.svg" alt="Bar chart of the text an agent gets to read per task. Rever 93 KB, Playwright MCP 1,257 KB, Chrome DevTools MCP 1,232 KB." width="560" />
+</picture>
+
+`revb` returns what is on the screen, so the whole task gives the agent 93 KB of text. The MCP servers return the whole page by default and end up above 1,200 KB.
+
+Chrome is still faster at each step. In four minutes ten Chromes finished 333 of these tasks and ten Rever browsers 205. With twenty browsers both finished about 240.
+
+<details>
+<summary>How we measured</summary>
+
+- Measured on December 23, 2026 with Rever 0.3.6, Chrome for Testing 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0.
+- Every browser had its own script and repeated one task on English Wikipedia for four minutes: search, open the first result, scroll, read the page, list its requests, follow a link and go back. No AI model took part.
+- Memory is what the whole Mac used on top of the state before the start, with compressed pages counted at full size. It is the median from minute two to four and the mean of two runs, and it can be off by about 0.5 GB. The task counts for ten and twenty browsers come from one run.
+- macOS compresses more of Chrome's memory than of Rever's. Counted as physical memory, Rever needs the least with five browsers (4.0 GB against 5.7 GB for Chrome) and the most with ten (7.7 GB against 6.7 GB).
+- We stopped a run when swap had grown by 2 GB. That happened to both MCP servers with twenty browsers, in both rounds. For Chrome DevTools MCP the memory with twenty browsers comes from one run.
+- Chrome ran headless. Rever ran with its normal windows, which a helper library kept invisible.
+- Rever used 2.4 times the CPU of Chrome per task with five browsers, 2.6 times with ten and 1.3 times with twenty.
+- `revb` can also return the whole page. At the top of the Wikipedia article on Rust that is 246 KB, against 500 KB from Playwright MCP.
+- Rever 0.3.6 can crash when twenty browsers run for a long time. No browser crashed in these runs, but earlier tests saw one to three crashes an hour.
+
+</details>
+
 ## How it works
 
 1. In your terminal or in Rever's chat, ask your coding agent which API a site's search calls.

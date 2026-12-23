@@ -89,6 +89,54 @@ rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 
 거의 모든 데이터가 `POST https://gql.twitch.tv/gql` 한 곳으로 오가고 본문은 이름 붙은 작업 여러 개를 묶은 JSON 배열입니다. 작업마다 GraphQL 문장 대신 저장된 쿼리 해시를 보내고 채널 목록은 `DirectoryPage_Game`에서 옵니다.
 
+## Benchmarks
+
+M2 Pro와 메모리 16GB가 들어간 맥 미니에서 Rever 0.3.6을 헤드리스 Chrome과 헤드리스 Chrome을 움직이는 MCP 서버 두 개와 함께 쟀습니다.
+
+### 브라우저를 여러 개 띄우면 메모리를 얼마나 쓸까?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-memory-dark.svg" />
+  <img src="./docs/media/readme/bench-memory-light.svg" alt="사용 중인 메모리 막대그래프입니다. 브라우저 5개에서 Rever는 3.8GB이고 Chrome은 5.7GB이고 Playwright MCP는 6.6GB이고 Chrome DevTools MCP는 7.8GB입니다. 10개에서는 차례로 7.6GB와 9.0GB와 11.8GB와 11.5GB입니다. 20개에서는 11.8GB와 11.6GB와 14.9GB와 15.1GB이고 두 MCP 서버는 끝나기 전에 멈췄습니다." width="560" />
+</picture>
+
+Rever 10개는 7.6GB를 썼고 Chrome 10개는 9.0GB를 썼고 Playwright MCP 브라우저 10개는 11.8GB를 썼습니다. Rever 브라우저 하나는 프로세스 하나이고 Chrome은 여덟 개쯤입니다. 20개에서는 Rever와 Chrome이 똑같이 씁니다. 두 MCP 서버는 20개에서 맥이 스왑을 너무 많이 써서 도중에 멈춰야 했습니다.
+
+### 새 브라우저가 뜨는 데 얼마나 걸릴까?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-start-dark.svg" />
+  <img src="./docs/media/readme/bench-start-light.svg" alt="새 브라우저가 로컬 페이지를 열 때까지 걸린 시간의 막대그래프입니다. Rever는 0.29초이고 Chrome은 0.41초이고 Playwright MCP는 0.57초이고 Chrome DevTools MCP는 0.69초입니다." width="560" />
+</picture>
+
+Rever를 켜고 0.29초 뒤면 로컬 페이지가 열려 있습니다.
+
+### 에이전트는 글을 얼마나 읽어야 할까?
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/bench-text-dark.svg" />
+  <img src="./docs/media/readme/bench-text-light.svg" alt="작업 하나에 에이전트가 읽는 글의 양을 그린 막대그래프입니다. Rever는 93KB이고 Playwright MCP는 1,257KB이고 Chrome DevTools MCP는 1,232KB입니다." width="560" />
+</picture>
+
+`revb`는 화면에 보이는 것만 돌려주어서 작업 하나를 끝낼 때까지 에이전트가 읽는 글이 93KB입니다. MCP 서버들은 기본값으로 페이지 전체를 돌려주어서 1,200KB를 넘습니다.
+
+한 단계씩 놓고 보면 아직 Chrome이 빠릅니다. 4분 동안 Chrome 10개는 이 작업을 333번 끝냈고 Rever 10개는 205번 끝냈습니다. 20개에서는 둘 다 240번쯤 끝냈습니다.
+
+<details>
+<summary>어떻게 쟀을까?</summary>
+
+- 2026년 12월 23일에 Rever 0.3.6과 Chrome for Testing 159와 Playwright MCP 0.0.88과 Chrome DevTools MCP 1.17.0으로 쟀습니다.
+- 브라우저마다 스크립트가 하나씩 붙어 영어 위키백과에서 같은 작업을 4분 동안 되풀이했습니다. 검색하고 첫 결과를 열고 스크롤하고 페이지를 읽고 요청 목록을 보고 링크를 따라갔다가 돌아옵니다. AI 모델은 쓰지 않았습니다.
+- 메모리는 시작하기 전보다 맥 전체가 더 쓴 양이고 압축된 메모리는 원래 크기로 셉니다. 2분에서 4분 사이의 중앙값을 두 번 재서 평균을 냈고 0.5GB쯤 틀릴 수 있습니다. 10개와 20개의 작업 횟수는 한 번 잰 값입니다.
+- macOS는 Rever보다 Chrome의 메모리를 더 많이 압축합니다. 실제로 차지한 메모리로 세면 5개에서는 Rever가 가장 적고(4.0GB이고 Chrome은 5.7GB) 10개에서는 가장 많습니다(7.7GB이고 Chrome은 6.7GB).
+- 스왑이 2GB 늘어나면 멈췄습니다. 20개를 띄운 두 MCP 서버가 두 번 다 여기에 걸렸습니다. Chrome DevTools MCP의 20개 메모리는 한 번 잰 값입니다.
+- Chrome은 헤드리스로 돌렸습니다. Rever는 평소처럼 창을 띄우고 보조 라이브러리로 보이지 않게 했습니다.
+- 작업 하나에 쓴 CPU는 Rever가 Chrome의 2.4배(5개)와 2.6배(10개)와 1.3배(20개)였습니다.
+- `revb`도 페이지 전체를 돌려줄 수 있습니다. 위키백과 Rust 문서를 열고 바로 읽으면 246KB이고 Playwright MCP는 500KB입니다.
+- Rever 0.3.6은 브라우저 20개를 오래 돌리면 꺼질 수 있습니다. 이번에는 한 번도 꺼지지 않았지만 앞선 시험에서는 한 시간에 한 번에서 세 번 꺼졌습니다.
+
+</details>
+
 ## How it works
 
 1. 터미널이나 Rever 채팅에서 코딩 에이전트에게 이 사이트의 검색이 어떤 API를 부르는지 묻습니다.
