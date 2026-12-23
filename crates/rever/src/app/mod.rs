@@ -744,7 +744,7 @@ fn shot_ready(new_frame: bool, waited: Duration) -> bool {
 /// instead of after [`TAB_SLEEP_AFTER`].
 /// shortcut: one figure for every machine; read the system's memory pressure instead
 /// when a small Mac still swaps under it.
-const DEFAULT_MEMORY_BUDGET: u64 = 1_536 * 1024 * 1024;
+const DEFAULT_MEMORY_BUDGET: u64 = 2_200 * 1024 * 1024;
 
 /// `REVER_MEMORY_BUDGET_MB` overrides the budget.
 fn memory_budget(asked: Option<&str>) -> u64 {
