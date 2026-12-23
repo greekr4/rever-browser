@@ -515,6 +515,11 @@ impl AgentSession {
         })
     }
 
+    /// The process id of the CLI.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn send(&mut self, text: &str) -> std::io::Result<()> {
         self.stdin.write_all(user_message(text).as_bytes())?;
         self.stdin.flush()

@@ -245,8 +245,8 @@ pub struct TabInfo {
     pub control: Option<ControlState>,
     /// Which outside agent an agent tab belongs to; none for a user tab.
     pub agent: Option<TabAgent>,
-    /// The tab the calling outside agent works in: the one it drove last. A scan's
-    /// worker holds a tab the app opened for it, so `agent` does not name it.
+    /// The tab the calling scan worker works in. The app opened it, so `agent` does not
+    /// name the worker. Never set for any other caller.
     pub held: bool,
 }
 

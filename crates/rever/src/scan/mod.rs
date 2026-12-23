@@ -2300,6 +2300,17 @@ impl ScanRun {
         self.log(LineKind::Phase, text, None);
     }
 
+    /// Whether the process `pid` is the CLI of one of the scan's sessions, or one that CLI
+    /// started (a launcher starts the real one).
+    pub fn is_worker(&self, pid: u32) -> bool {
+        let parent = rever_control::agent::process(pid).map(|process| process.parent);
+        self.turn
+            .iter()
+            .chain(&self.pool)
+            .filter_map(|turn| turn.session.as_ref())
+            .any(|session| session.pid() == pid || Some(session.pid()) == parent)
+    }
+
     /// Whether a page worker that has not finished owns the tab at `url`.
     pub fn worker_on(&self, url: &str) -> bool {
         self.pool
@@ -6869,6 +6880,34 @@ done
         );
         let scan = escalate_with(session, ESCALATE_DEADLINE - SAVE_TIME);
         assert_eq!((scan.findings, scan.warnings), (1, 0));
+    }
+
+    #[test]
+    fn a_scan_knows_its_workers_by_their_process() {
+        let (bin, session) = stand_in(
+            "worker-pid",
+            "sleep 20 &\necho $! > child\ncat > /dev/null\n",
+        );
+        let cli = session.pid();
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        let mut turn = turn_with(None, Instant::now());
+        turn.session = Some(session);
+        scan.pool.push(turn);
+        let until = Instant::now() + Duration::from_secs(20);
+        let child: u32 = loop {
+            let text = std::fs::read_to_string(bin.path().join("child")).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+            assert!(Instant::now() < until, "the stand-in did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(scan.is_worker(cli));
+        assert!(scan.is_worker(child), "a CLI behind its launcher");
+        // The app itself, as an agent outside every scan would be.
+        assert!(!scan.is_worker(std::process::id()));
+        scan.pool.clear();
+        assert!(!scan.is_worker(cli));
     }
 
     #[test]

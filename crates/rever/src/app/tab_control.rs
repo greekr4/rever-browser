@@ -19,6 +19,7 @@ use url::Url;
 use super::space::SCAN_SPACE;
 use super::{Browser, Tab, TabKind};
 use crate::bridge::{Command, Target};
+use crate::engine::TabId;
 
 /// How many tabs one outside agent may have open at a time. Each costs about 77MB.
 pub(crate) const AGENT_TAB_BUDGET: usize = 6;
@@ -204,6 +205,12 @@ impl Agents {
     /// Whether the agent in `slot` is gone.
     pub(crate) fn gone(&self, slot: Option<Slot>) -> bool {
         self.get(slot).is_some_and(|agent| agent.gone)
+    }
+
+    /// The process of the agent in `slot`, when its id names one.
+    pub(crate) fn pid(&self, slot: Slot) -> Option<u32> {
+        let (pid, _) = self.get(Some(slot))?.process?;
+        Some(pid)
     }
 
     pub(crate) fn label(&self, slot: Option<Slot>) -> &str {
@@ -520,9 +527,12 @@ pub(crate) fn target_position(
     }
 }
 
-/// Where the tab the outside agent in `slot` works in is: the one it drove last, or one
-/// it opened and did not drive yet.
-pub(crate) fn held_tab(tabs: &[Tab], slot: Slot) -> Option<usize> {
+/// Where the tab the agent in `slot` works in is, when it is a worker of the scan whose
+/// tabs are `scan_tabs`: the one it drove last, else one it opened, else a page of its
+/// scan (a probe worker has no tab). `None` for every other agent: what it calls the
+/// current page is the tab in front, as in the page tools.
+pub(crate) fn held_tab(tabs: &[Tab], slot: Slot, scan_tabs: Option<&[TabId]>) -> Option<usize> {
+    let scan_tabs = scan_tabs?;
     let at = |tab: &Tab| {
         let control = &tab.control;
         if control.acted_by == Some(slot) {
@@ -535,6 +545,7 @@ pub(crate) fn held_tab(tabs: &[Tab], slot: Slot) -> Option<usize> {
         .filter_map(|index| Some((at(&tabs[index])?, index)))
         .max()
         .map(|(_, index)| index)
+        .or_else(|| tabs.iter().position(|tab| scan_tabs.contains(&tab.id)))
 }
 
 /// `url` unless an outside caller asked for an address other than http, https or
@@ -632,7 +643,6 @@ fn take_popup_receipts(tabs: &mut [Tab], agent: Option<Slot>) -> Vec<PopupReceip
 mod tests {
     use super::*;
     use crate::app::space::SpaceId;
-    use crate::engine::TabId;
 
     /// Claude in slot 0 and Codex in slot 1: two agents that share the app.
     const CLAUDE: Slot = 0;
@@ -1265,6 +1275,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_scan_worker_holds_a_tab() {
+        let mut driven = tab(2, TabOwner::User);
+        driven.control.acted_by = Some(CLAUDE);
+        driven.control.outside_acted = ago(3_600);
+        let tabs = [
+            tab(1, TabOwner::User),
+            driven,
+            owned(3, CODEX),
+            tab(4, TabOwner::User),
+        ];
+        // The chat and an outside agent mean the tab in front, as the page tools do.
+        assert_eq!(held_tab(&tabs, CLAUDE, None), None);
+        assert_eq!(held_tab(&tabs, CODEX, None), None);
+        let scan = [TabId(2), TabId(4)];
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&scan)), Some(1));
+        // A probe worker has no tab. The pages of its scan are the site it works on.
+        assert_eq!(held_tab(&tabs, 7, Some(&scan)), Some(1));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), None);
+    }
+
+    #[test]
     fn a_worker_holds_the_tab_it_drove_last_and_not_the_one_in_front() {
         // The scan's pages are the app's tabs: only who drove them tells them apart.
         let driven = |number, slot, seconds| {
@@ -1279,14 +1310,14 @@ mod tests {
             driven(3, CLAUDE, 5),
             driven(4, CODEX, 1),
         ];
-        assert_eq!(held_tab(&tabs, CLAUDE), Some(2));
-        assert_eq!(held_tab(&tabs, CODEX), Some(3));
-        assert_eq!(held_tab(&tabs, 7), None);
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&[])), Some(2));
+        assert_eq!(held_tab(&tabs, CODEX, Some(&[])), Some(3));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), None);
         // One it only opened is its own, but the one it drove comes first.
         tabs.push(owned(5, CLAUDE));
-        assert_eq!(held_tab(&tabs, CLAUDE), Some(2));
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&[])), Some(2));
         tabs.push(owned(6, 7));
-        assert_eq!(held_tab(&tabs, 7), Some(5));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), Some(5));
     }
 
     #[test]
