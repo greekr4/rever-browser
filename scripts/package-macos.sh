@@ -19,8 +19,8 @@ else
   cargo build -p rever -p revb --release
 fi
 
-# No feature is named above, so none of the test hooks is in the binary. Checked, since the
-# one of REVER_TEST_HARNESS lets another process drive the whole app.
+# No feature is named above, so a release build acts on none of the test variables.
+# REVER_TEST_HARNESS is checked, since it lets another process drive the whole app.
 if LC_ALL=C grep -q REVER_TEST_HARNESS "target/$profile/rever"; then
   echo "package-macos: this build holds the test harness hook, it is not packaged" >&2
   exit 1

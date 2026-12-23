@@ -33,8 +33,8 @@ pub struct Truth {
 pub struct ExpectedEndpoint {
     pub id: String,
     pub method: String,
-    /// The path as the copy serves it. An id-like segment may be written as any id:
-    /// `/users/{id}`, `/users/:id` and `/users/7` are one endpoint.
+    /// The path as the copy serves it, with each id as `{name}`: `/users/{id}` is found
+    /// as `/users/7` and as `/users/:id`.
     pub path: String,
     /// Where the call goes when that is another origin than the key's `url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +322,17 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
         if endpoint.method.is_empty() || !endpoint.path.starts_with('/') {
             return Err(format!(
                 "{}: the method or the path is not well formed",
+                endpoint.id
+            ));
+        }
+        // An id in any other form would match that one value, or nothing.
+        if endpoint
+            .path
+            .split('/')
+            .any(|segment| !segment.starts_with('{') && canonical_path(segment) == "{id}")
+        {
+            return Err(format!(
+                "{}: write an id in the path as {{name}}",
                 endpoint.id
             ));
         }
@@ -651,11 +662,23 @@ mod tests {
         };
         assert!(api_check(&with(vec![row("A1", "GET", "/a")])).is_ok());
         assert!(api_check(&with(vec![row("A1", "GET", "a")])).is_err());
-        assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A2", "GET", "/7")])).is_ok());
+        assert!(
+            api_check(&with(vec![
+                row("A1", "GET", "/a"),
+                row("A2", "GET", "/{id}")
+            ]))
+            .is_ok()
+        );
+        for path in ["/users/7", "/users/:id"] {
+            assert!(
+                api_check(&with(vec![row("A1", "GET", path)])).is_err(),
+                "{path}"
+            );
+        }
         assert!(
             api_check(&with(vec![
                 row("A1", "GET", "/users/{id}"),
-                row("A2", "GET", "/users/7")
+                row("A2", "GET", "/users/{user}")
             ]))
             .is_err()
         );

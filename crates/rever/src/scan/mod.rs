@@ -395,19 +395,12 @@ pub fn test_scan_model_named(
 }
 
 /// Whether this build reads test hooks: a debug build, or one built with
-/// `--features test-hooks` for a harness. A release build a user runs reads none.
+/// `--features test-hooks` for a harness. A release build a user runs acts on none.
 pub(crate) const TEST_HOOKS: bool = cfg!(any(debug_assertions, feature = "test-hooks"));
 
-/// [`test_scan_model_named`] when the build reads test hooks (`hooks`), else `None`.
-fn test_scan_model_gated(
-    hooks: bool,
-    value: Option<&str>,
-) -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
-    if hooks {
-        test_scan_model_named(value)
-    } else {
-        None
-    }
+/// What `read` finds when the build reads test hooks (`hooks`). Else it is not called.
+fn test_value(hooks: bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    hooks.then(read).flatten()
 }
 
 /// The test hook [`test_scan_model_named`] for this process's environment
@@ -415,15 +408,10 @@ fn test_scan_model_gated(
 /// It names the default agent and model of the scan dialog and nothing else: no
 /// fence and no cap reads it.
 pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgentId, String)> {
-    let selected = test_scan_model_gated(
-        TEST_HOOKS,
-        std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
-    );
+    let asked = test_value(TEST_HOOKS, || std::env::var("REVER_TEST_SCAN_MODEL").ok());
+    let selected = test_scan_model_named(asked.as_deref());
     if std::env::var_os("REVER_CLAUDE_CLI").is_some()
-        && let Some(line) = test_hook_line(
-            selected.as_ref(),
-            std::env::var("REVER_TEST_SCAN_MODEL").ok().as_deref(),
-        )
+        && let Some(line) = test_hook_line(selected.as_ref(), asked.as_deref())
     {
         eprintln!("{line}");
     }
@@ -4219,12 +4207,8 @@ mod tests {
 
     #[test]
     fn the_hook_line_names_the_agent_with_the_model_asked_for() {
-        let line = |value: &str| {
-            test_hook_line(
-                test_scan_model_gated(true, Some(value)).as_ref(),
-                Some(value),
-            )
-        };
+        let line =
+            |value: &str| test_hook_line(test_scan_model_named(Some(value)).as_ref(), Some(value));
         assert_eq!(line(" glm ").as_deref(), Some("[scan-bench] Glm glm"));
         assert_eq!(
             line("glm-5.4[1m]").as_deref(),
@@ -4235,27 +4219,19 @@ mod tests {
             line("claude-opus-5-6").as_deref(),
             Some("[scan-bench] Claude claude-opus-5-6")
         );
-        // A name the CLI would resolve on its own and a build without hooks confirm
-        // nothing.
+        // A name the CLI would resolve on its own and no name confirm nothing.
         for alias in ["opus", "default", "sonnet"] {
             assert_eq!(line(alias), None, "{alias}");
         }
-        assert_eq!(
-            test_hook_line(
-                test_scan_model_gated(false, Some("glm")).as_ref(),
-                Some("glm")
-            ),
-            None
-        );
+        assert_eq!(test_hook_line(None, None), None);
     }
 
     #[test]
     fn a_build_without_test_hooks_never_reads_the_scan_model() {
-        use rever_ui_state::constants::AcpAgentId;
-        assert_eq!(test_scan_model_gated(false, Some("glm")), None);
+        assert_eq!(test_value(false, || panic!("it was read")), None);
         assert_eq!(
-            test_scan_model_gated(true, Some("glm")),
-            Some((AcpAgentId::Glm, "default".to_owned()))
+            test_value(true, || Some("glm".to_owned())).as_deref(),
+            Some("glm")
         );
     }
 

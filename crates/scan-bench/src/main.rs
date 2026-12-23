@@ -37,7 +37,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,25 +84,42 @@ struct Scan {
 
 /// Set by the first signal that asks the bench to end. What waits for a scan looks at
 /// it, so that the app, its model sessions and the folders of the run go as after any
-/// other run. The next signal ends the bench at once.
+/// other run. The next signal ends the app and then the bench at once.
 static TOLD_TO_STOP: AtomicBool = AtomicBool::new(false);
+
+/// The process group of the app that runs, 0 without one. No signal of a terminal gets
+/// to it, and its model sessions cost tokens.
+static APP_GROUP: AtomicI32 = AtomicI32::new(0);
 
 fn told_to_stop() -> bool {
     TOLD_TO_STOP.load(Ordering::Relaxed)
 }
 
 extern "C" fn stop_at_signal(signal: libc::c_int) {
-    TOLD_TO_STOP.store(true, Ordering::Relaxed);
-    // SAFETY: `signal` may be called in a signal handler.
-    unsafe { libc::signal(signal, libc::SIG_DFL) };
+    if !TOLD_TO_STOP.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let group = APP_GROUP.load(Ordering::Relaxed);
+    // SAFETY: a signal handler may call `kill`, `signal` and `raise`.
+    unsafe {
+        if group > 0 {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+fn watch_signals() {
+    let handler = stop_at_signal as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler calls nothing that a signal handler may not call.
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
 }
 
 fn main() {
-    let handler = stop_at_signal as extern "C" fn(libc::c_int);
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler stores a flag and calls `signal`, no more.
-        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
-    }
+    watch_signals();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
     let result = match args.first().map(String::as_str) {
@@ -663,12 +680,22 @@ fn server_command(command: &str, hits: Option<&Path>) -> String {
     }
 }
 
-/// Stop the process group `child` leads, and wait for `child`.
+/// Stop the process group `child` leads and wait until all of it is gone. What does not
+/// end by itself in 3 seconds is killed.
 fn stop_group(child: &mut Child) {
-    let _ = Command::new("kill")
-        .args(["-TERM", &format!("-{}", child.id())])
-        .stderr(Stdio::null())
-        .status();
+    let group = -(child.id() as libc::pid_t);
+    // SAFETY: `kill` takes two numbers. Signal 0 only asks whether the group is there.
+    let send = |signal| unsafe { libc::kill(group, signal) } == 0;
+    send(libc::SIGTERM);
+    let told = Instant::now();
+    // An ended child stays in its group until it is waited for.
+    while child.try_wait().is_ok() && send(0) && told.elapsed() < Duration::from_secs(6) {
+        if told.elapsed() > Duration::from_secs(3) {
+            send(libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // One that leads no group got none of these.
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -936,6 +963,7 @@ impl App {
             .process_group(0)
             .spawn()
             .map_err(|error| format!("{app}: {error} (build it with: cargo build -p rever)",))?;
+        APP_GROUP.store(child.id() as i32, Ordering::Relaxed);
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let lines = stderr.clone();
         let pipe = child
@@ -1007,6 +1035,7 @@ impl Drop for App {
         // The group, also when the app is gone by itself: a model session outlives it
         // until its turn ends, and costs tokens.
         stop_group(&mut self.child);
+        APP_GROUP.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1325,7 +1354,11 @@ mod tests {
         fs::create_dir_all(&dir).expect("a folder");
         let pid_file = dir.join("grandchild");
         let mut child = Command::new("sh")
-            .args(["-c", "sleep 60 & echo $! > grandchild; wait"])
+            // It does not end when it is told to.
+            .args([
+                "-c",
+                "(trap '' TERM; sleep 60) & echo $! > grandchild; wait",
+            ])
             .current_dir(&dir)
             .process_group(0)
             .spawn()
@@ -1343,21 +1376,68 @@ mod tests {
         let grandchild = grandchild.expect("the command started a process");
         stop_group(&mut child);
         let _ = fs::remove_dir_all(&dir);
-        let gone = (0..50).any(|_| {
-            let alive = Command::new("ps")
-                .args(["-p", &grandchild.to_string(), "-o", "stat="])
-                .output()
-                .is_ok_and(|out| {
-                    let stat = String::from_utf8_lossy(&out.stdout);
-                    // A zombie waits for its parent and runs no more.
-                    out.status.success() && !stat.trim().starts_with('Z')
-                });
-            if alive {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            !alive
+        let alive = Command::new("ps")
+            .args(["-p", &grandchild.to_string(), "-o", "stat="])
+            .output()
+            .is_ok_and(|out| {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                // A zombie waits for its parent and runs no more.
+                out.status.success() && !stat.trim().starts_with('Z')
+            });
+        assert!(!alive, "process {grandchild} still runs");
+    }
+
+    /// The bench of the test below, with an app that goes on when it is told to stop.
+    #[test]
+    #[ignore = "the test below starts it"]
+    fn bench_that_waits_for_its_app() {
+        let Some(file) = std::env::var_os("SCAN_BENCH_TEST_APP") else {
+            return;
+        };
+        watch_signals();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "trap '' TERM; sleep 60 & wait"])
+            .stderr(Stdio::piped());
+        let app = App::spawn(command).expect("sh starts");
+        fs::write(file, app.id().to_string()).expect("writes the id");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_second_signal_ends_the_app_with_the_bench() {
+        use std::os::unix::process::ExitStatusExt;
+        let file = std::env::temp_dir().join(format!("scan-bench-signal-{}", std::process::id()));
+        let _ = fs::remove_file(&file);
+        let mut bench = Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "tests::bench_that_waits_for_its_app",
+                "--ignored",
+            ])
+            .env("SCAN_BENCH_TEST_APP", &file)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("starts");
+        let app = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            fs::read_to_string(&file).ok()?.parse::<i32>().ok()
         });
-        assert!(gone, "process {grandchild} still runs");
+        let app = app.expect("the app started");
+        let _ = fs::remove_file(&file);
+        // SAFETY: `kill` takes two numbers.
+        let send = |to: i32, signal| unsafe { libc::kill(to, signal) } == 0;
+        assert!(send(bench.id() as i32, libc::SIGTERM));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bench.try_wait().expect("asks").is_none() && send(-app, 0));
+        assert!(send(bench.id() as i32, libc::SIGTERM));
+        let status = bench.wait().expect("ends");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !send(-app, 0)
+        });
+        assert!(gone, "group {app} still runs");
     }
 
     #[test]
