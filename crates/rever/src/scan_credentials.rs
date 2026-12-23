@@ -1439,7 +1439,7 @@ mod tests {
         ))
         .expect("a bundle");
         let mut scan = crate::scan::ScanRun::api_scan(TARGET, 1);
-        scan.set_report(Ok(markdown));
+        scan.set_report(Ok(markdown), Lang::En);
         let log: String = scan.log.iter().map(|line| line.text.clone()).collect();
         let mut digests: Vec<String> = DIGESTS.iter().map(|d| (*d).to_owned()).collect();
         for value in [TOKEN.to_owned(), format!("Bearer {TOKEN}")] {

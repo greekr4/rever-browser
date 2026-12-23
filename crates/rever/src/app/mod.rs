@@ -3576,6 +3576,13 @@ impl Browser {
         redteam::public_guard(exploring, self.public_grace_until, Instant::now())
     }
 
+    /// Whether the agent in `slot` is a worker of the running scan.
+    fn is_scan_worker(&self, slot: tab_control::Slot) -> bool {
+        let scan = self.scan.as_ref().filter(|scan| scan.running());
+        scan.zip(self.agents.pid(slot))
+            .is_some_and(|(scan, pid)| scan.is_worker(pid))
+    }
+
     /// Why an agent's command may not run now: while a scan explores it must act
     /// on one of the scan's tabs ([`redteam::public_refusal`]).
     fn public_refusal(&self, command: &bridge::Command) -> Option<String> {
@@ -5213,6 +5220,9 @@ impl Browser {
                         .held_refusal(&command)
                         .filter(|_| external)
                         .or_else(|| self.agent_refusal(caller, &command, acting))
+                        .or_else(|| {
+                            tab_control::no_page_refusal(self.tabs[self.active].kind, &command)
+                        })
                     {
                         command.refuse(error);
                         continue;
@@ -5367,6 +5377,10 @@ impl Browser {
                     // A public exploration's agents see the owner's tabs as blanks: the
                     // indexes stay, and a tool given one finds nothing captured in it.
                     let blank = by_agent && self.public_exploring();
+                    let held = caller.and_then(|slot| {
+                        let pages = self.is_scan_worker(slot).then_some(&*self.scan_tab_ids);
+                        tab_control::held_tab(&self.tabs, slot, pages)
+                    });
                     let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
                         if blank && !self.scan_tab_ids.contains(&tab.id) {
                             return TabInfo {
@@ -5384,6 +5398,7 @@ impl Browser {
                             popup_at: tab.control.popup_at,
                             control: tab.control.state.clone(),
                             agent: self.agents.tag(&tab.control, caller),
+                            held: held == Some(index),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));

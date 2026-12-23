@@ -217,7 +217,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
     let page_url = if every_site {
         None
     } else {
-        ctx.browser.page().await.ok().map(|page| page.url)
+        ctx.page_url().await
     };
 
     let store = store(ctx);

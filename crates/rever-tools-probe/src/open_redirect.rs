@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::args::{text, validate};
-use crate::common::{apply_payload, is_form_urlencoded, mark_param};
+use crate::common::{apply_payload, is_form_urlencoded, mark_param, param_value};
 use crate::{pretty, schema};
 
 const RAW_TIMEOUT: Duration = Duration::from_secs(8);
@@ -181,21 +181,6 @@ fn verdict(
         return Verdict::Candidate;
     }
     Verdict::NotVulnerable
-}
-
-/// The value of `param` in the URL query or the form body, if present.
-fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String> {
-    if let Ok(parsed) = Url::parse(url)
-        && let Some((_, value)) = parsed.query_pairs().find(|(k, _)| k == param)
-    {
-        return Some(value.into_owned());
-    }
-    body.and_then(|body| {
-        body.split('&').find_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            (name == param).then(|| value.to_owned())
-        })
-    })
 }
 
 /// Redirect-like parameter names carried by the request (query first, then body).
@@ -659,6 +644,11 @@ mod tests {
             Some("%2Fa")
         );
         assert_eq!(param_value("https://x/l?a=1", None, "next"), None);
+        let json = r#"{"nav":{"next":"/home"}}"#;
+        assert_eq!(
+            param_value("https://x/l", Some(json), "/nav/next").as_deref(),
+            Some("/home")
+        );
     }
 
     #[test]

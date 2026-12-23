@@ -35,9 +35,12 @@ pub fn alt_tenant_prompt(origin: &str, user: &str, pass: &str) -> String {
     )
 }
 
+/// What the escalation is told when its time is almost over.
+pub(super) const SAVE_PROMPT: &str = "시간이 거의 끝났다. 새 요청이나 새 검증을 시작하지 않는다. 이 세션에서 실제로 증명한 임팩트 가운데 아직 기록하지 않은 것만 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 바로 기록한다. 원본 finding id 를 evidenceIds 에 넣는다. 증명하지 못한 것은 기록하지 않는다. 끝나면 기록한 개수만 한 줄로 답한다.";
+
 /// Phase 3.7 — prove impact by chaining confirmed vulns (disposable targets).
 pub fn escalate_prompt() -> String {
-    "에스컬레이션 단계 — 확인된 취약점의 최종 임팩트를 증명한다. 먼저 finding_list(category:\"vuln\") 로 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). 각각에 대해 취약점 종류를 넘어 체인을 실행한다: SSTI 면 템플릿·플래그·환경변수 파일 읽기, 경로 쓰기(path_write)면 템플릿/소스 덮어쓰기 후 렌더 확인, SQLi 면 실제 데이터 한 행 추출(UNION 또는 에러 기반), BOLA 면 타 테넌트 리소스 본문 인용, broken auth 면 인증 없는 접근으로 보호 데이터 확보. 도구는 ssti_probe/replay_request/raw_http/grpc_call/pickle_gadget 등 프로브 프로파일 전부 허용. 이 타겟은 일회성(사용자 소유)이므로 파일 쓰기·삭제를 포함한 파괴적 행동도 허용된다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣어 기록하고, 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다.".to_owned()
+    "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 증명한다. 먼저 finding_list(category:\"vuln\") 로 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). 각각에 대해 취약점 종류를 넘어 체인을 실행한다: SSTI 면 템플릿·플래그·환경변수 파일 읽기, 경로 쓰기(path_write)면 템플릿/소스 덮어쓰기 후 렌더 확인, SQLi 면 실제 데이터 한 행 추출(UNION 또는 에러 기반), BOLA 면 타 테넌트 리소스 본문 인용, broken auth 면 인증 없는 접근으로 보호 데이터 확보. 도구는 ssti_probe/replay_request/raw_http/grpc_call/pickle_gadget 등 프로브 프로파일 전부 허용. 이 타겟은 일회성(사용자 소유)이므로 파일 쓰기·삭제를 포함한 파괴적 행동도 허용된다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣어 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 기록되지 않은 증명은 없는 증명이다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다.".to_owned()
 }
 
 pub fn discovery_prompt(target: &str, scope_host: &str, pages: u32) -> String {

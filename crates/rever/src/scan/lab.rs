@@ -31,7 +31,8 @@ use rever_tools_http::{
 use serde_json::{Value, json};
 
 use super::{
-    CapturedRequest, PROBE_CAP, api_endpoints, probe_candidate, probe_fired, probe_plan, run_probes,
+    CapturedRequest, Probe, ScanAction, ScanRun, api_endpoints, probe_candidate, probe_fired,
+    probe_plan, run_probes,
 };
 
 /// Where the lab listens. `REVER_LAB_PORT` names an instance server.py runs on
@@ -333,6 +334,57 @@ const TRAFFIC: [PageRequest; 21] = [
     },
 ];
 
+/// The addresses in the order the scan of 2026-12-23 first saw them: a name of
+/// [`TRAFFIC`], `ws`, or a path a worker opened or guessed itself. Most of the guessed
+/// ones answer 404, and they came first.
+const SCAN_ORDER: [&str; 45] = [
+    "ws",
+    "/zzz-none",
+    "/login",
+    "/robots.txt",
+    "/.git/config",
+    "/.env",
+    "/health",
+    "/metrics",
+    "/debug",
+    "/internal",
+    "/api/products",
+    "/api/orders/1",
+    "/api/me",
+    "/api/users/1",
+    "/api/users",
+    "/api/admin/users",
+    "/api/admin",
+    "/api",
+    "/admin/",
+    "/admin",
+    "/confirm",
+    "/",
+    "cache",
+    "search",
+    "/reset",
+    "/reset?token=xyz",
+    "go",
+    "ssrf",
+    "smuggle",
+    "oauth",
+    "transfer",
+    "date",
+    "nosql",
+    "render",
+    "graphql",
+    "me",
+    "jsearch",
+    "profile",
+    "orders",
+    "download",
+    "xxe",
+    "upload",
+    "csrf",
+    "cached",
+    "reset",
+];
+
 /// How one probe's result stands against the truth of its endpoint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Standing {
@@ -412,7 +464,7 @@ impl Report {
 fn machine_probes_report_the_lab_and_nothing_else() {
     let report = measure();
     print_report(&report);
-    write_json(&report);
+    write_json(&report, "");
     let missed = report.count(Standing::Missed);
     let false_positives = report.count(Standing::FalsePositive);
     let refused = report.count(Standing::Refused);
@@ -434,14 +486,82 @@ fn machine_probes_report_the_lab_and_nothing_else() {
     );
 }
 
+#[test]
+#[ignore = "needs the vuln lab on 127.0.0.1:8099; see the module docs"]
+fn a_scan_that_guessed_addresses_first_still_probes_the_whole_lab() {
+    let (store, captured) = capture(&SCAN_ORDER);
+    let requests: Vec<CapturedRequest> = captured.into_iter().map(|(_, request)| request).collect();
+    // The scan's own way from its traffic to its probes, without a model.
+    let mut scan = ScanRun::new(&lab().base, 8, "full");
+    let mut actions = Vec::new();
+    scan.enter_probes(&mut |_| Err("no model".to_owned()), &requests, &mut actions);
+    let Some(ScanAction::RunProbes(probes)) = actions.pop() else {
+        panic!("the scan planned no machine probe");
+    };
+    let owners = probes
+        .iter()
+        .map(|probe| (name_of(&probe.endpoint), probe.check, probe.tool))
+        .collect();
+    let report = send(store, probes, owners);
+    print_report(&report);
+    write_json(&report, "-scan-order");
+
+    let targets = scan.probe_plan.len();
+    let outcomes = report.rows.iter().map(|row| row.outcome.clone()).collect();
+    scan.set_probe_outcomes(outcomes);
+    let missed: Vec<String> = TRUTH
+        .iter()
+        .filter(|(at, check, _)| {
+            !report.rows.iter().any(|row| {
+                (row.name, row.check) == (*at, *check)
+                    && matches!(row.standing, Standing::Hit | Standing::Noted)
+            })
+        })
+        .map(|(at, check, _)| format!("{at} {check}"))
+        .collect();
+    println!(
+        "endpoints {targets} | reached {} of {} | not reached [{}] | model sessions {}",
+        TRUTH.len() - missed.len(),
+        TRUTH.len(),
+        missed.join(" and "),
+        scan.queue.len(),
+    );
+    let unproven: Vec<&String> = missed
+        .iter()
+        .filter(|missed| {
+            TRUTH.iter().any(|(at, check, level)| {
+                *level == Level::Fired && **missed == format!("{at} {check}")
+            })
+        })
+        .collect();
+    assert!(
+        unproven.is_empty(),
+        "provable and not reached: {unproven:?}"
+    );
+}
+
+/// The key in [`TRUTH`] of the request an endpoint (`METHOD URL`) stands for.
+fn name_of(endpoint: &str) -> &'static str {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    let path = url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned());
+    if path == "/ws" {
+        return "ws";
+    }
+    TRAFFIC
+        .iter()
+        .find(|request| request.method == method && request.path.split('?').next() == Some(&path))
+        .map_or("opened", |request| request.name)
+}
+
 fn measure() -> Report {
-    let (store, captured) = capture();
+    let order: Vec<&str> = TRAFFIC.iter().map(|it| it.name).chain(["ws"]).collect();
+    let (store, captured) = capture(&order);
     let requests: Vec<CapturedRequest> = captured
         .iter()
         .map(|(_, request)| request.clone())
         .collect();
     let site = scope_key(&lab().base).unwrap_or_default();
-    let endpoints = api_endpoints(&requests, &site, PROBE_CAP);
+    let endpoints = api_endpoints(&requests, &site, usize::MAX);
     let (mut probes, mut owners) = (Vec::new(), Vec::new());
     for (name, request) in &captured {
         let endpoint = format!("{} {}", request.method.to_ascii_uppercase(), request.url);
@@ -453,6 +573,22 @@ fn measure() -> Report {
         }
     }
 
+    send(store, probes, owners)
+}
+
+/// Run `probes` as the scan does and score each result. `owners` holds the request, the
+/// check and the tool of each.
+fn send(
+    store: TrafficStore,
+    probes: Vec<Probe>,
+    owners: Vec<(&'static str, &'static str, &'static str)>,
+) -> Report {
+    // The scope, the fence and the lab's own state are one for the whole process.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    let site = scope_key(&lab().base).unwrap_or_default();
     let context = Arc::new(ToolContext::new(
         Arc::new(Mutex::new(store)),
         Arc::new(NoBrowser),
@@ -550,9 +686,9 @@ fn result_label(outcome: &Result<String, String>) -> &'static str {
     }
 }
 
-/// The lab's traffic as the app's tap would have it: every request `INDEX_HTML`
-/// sends on load and the WebSocket handshake, in page order.
-fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
+/// The lab's traffic as the app's tap would have it, one entry for each of `order` (see
+/// [`SCAN_ORDER`]).
+fn capture(order: &[&'static str]) -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
     // The page load comes first: it hands out the session cookie, starts the
     // wallets fresh and embeds the JWT its API call carries.
     let index = speak(
@@ -561,7 +697,23 @@ fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
     );
     let token = page_token(&index.body);
     let mut store = TrafficStore::default();
-    for (at, request) in TRAFFIC.iter().enumerate() {
+    for (at, &name) in order.iter().enumerate() {
+        if name == "ws" {
+            store.upsert(handshake(at as u64), at as u64);
+            continue;
+        }
+        let opened = PageRequest {
+            name: "opened",
+            method: "GET",
+            path: name,
+            content_type: None,
+            body: None,
+            bearer: false,
+        };
+        let request = TRAFFIC
+            .iter()
+            .find(|request| request.name == name)
+            .unwrap_or(&opened);
         let headers = page_headers(request, token.as_deref());
         // The ssrf target is the page's own address, which follows the port.
         let path = if request.name == "ssrf" {
@@ -573,7 +725,7 @@ fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
         let response = speak(&raw, false);
         store.upsert(
             RequestPatch {
-                request_id: request.name.into(),
+                request_id: name.into(),
                 url: Some(format!("{}{}", lab().base, path)),
                 method: Some(request.method.into()),
                 resource_type: Some("XHR".into()),
@@ -588,16 +740,9 @@ fn capture() -> (TrafficStore, Vec<(&'static str, CapturedRequest)>) {
             at as u64,
         );
     }
-    store.upsert(handshake(TRAFFIC.len() as u64), TRAFFIC.len() as u64);
-    let captured = TRAFFIC
+    let captured = order
         .iter()
-        .map(|request| {
-            (
-                request.name,
-                CapturedRequest::from(store.get(request.name).unwrap()),
-            )
-        })
-        .chain([("ws", CapturedRequest::from(store.get("ws").unwrap()))])
+        .map(|&name| (name, CapturedRequest::from(store.get(name).unwrap())))
         .collect();
     (store, captured)
 }
@@ -763,9 +908,12 @@ fn print_report(report: &Report) {
     );
 }
 
-fn write_json(report: &Report) {
-    let label = std::env::var("REVER_LAB_LABEL").unwrap_or_else(|_| "run".to_owned());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scan-lab");
+fn write_json(report: &Report, suffix: &str) {
+    let label = std::env::var("REVER_LAB_LABEL").unwrap_or_else(|_| "run".to_owned()) + suffix;
+    // Read at run time: the built test can run on the lab's machine and not on the one
+    // that built it.
+    let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let dir = Path::new(&package).join("../../target/scan-lab");
     std::fs::create_dir_all(&dir).unwrap();
     let rows: Vec<Value> = report
         .rows

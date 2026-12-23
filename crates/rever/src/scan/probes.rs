@@ -32,12 +32,33 @@ pub struct Probe {
     pub severity: &'static str,
 }
 
-/// The names of the parameters in a request body: the keys of a JSON object, or
-/// the fields of a form. A multipart body has no field a probe can mark (they
-/// rewrite `name=value` pairs), and a body of any other kind has no fields.
+/// Fields of one request body the machine probes at most: six tools and about 28
+/// requests go to each, and a saved document can hold thousands of them.
+pub(super) const BODY_FIELD_CAP: usize = 20;
+
+/// How many fields the body of `endpoint` has for the probes, before the cap.
+pub(super) fn body_fields(endpoint: &str, captured: &[CapturedRequest]) -> usize {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    let captures = captures_of(method, url, captured);
+    let body = captures.first().and_then(|request| request.body.as_deref());
+    body.filter(|_| probes_body(method))
+        .map_or(0, |body| body_params(body).len())
+}
+
+/// Whether the parameter probes go into the body of a `method` request.
+fn probes_body(method: &str) -> bool {
+    ["POST", "PUT", "PATCH"]
+        .iter()
+        .any(|write| method.eq_ignore_ascii_case(write))
+}
+
+/// The names of the parameters in a request body: the fields of a JSON object
+/// ([`rever_tools_probe::json_fields`]), or the fields of a form. A multipart body has
+/// no field a probe can mark (they rewrite `name=value` pairs), and a body of any
+/// other kind has no fields.
 pub(super) fn body_params(body: &str) -> Vec<String> {
-    if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(body) {
-        return fields.into_iter().map(|(key, _)| key).collect();
+    if let Some(fields) = rever_tools_probe::json_fields(body) {
+        return fields.into_iter().map(|(name, _)| name).collect();
     }
     if body.starts_with("--") && body.contains("Content-Disposition: form-data") {
         return Vec::new();
@@ -187,20 +208,16 @@ pub fn probes_for(
     // in-band ssrf_probe. A relative value (open-redirect territory) is excluded
     // by the value check inside ssrf_url_params.
     let ssrf_names = rever_tools_probe::ssrf_url_params(url, body);
-    let query = query_pairs(url)
+    let query: Vec<String> = query_pairs(url)
         .into_iter()
         .map(|(name, _)| name)
-        .filter(|name| !CACHE_BUSTERS.contains(&name.as_str()));
+        .filter(|name| !CACHE_BUSTERS.contains(&name.as_str()))
+        .collect();
     let form = body
-        .filter(|_| {
-            matches!(
-                method.to_ascii_uppercase().as_str(),
-                "POST" | "PUT" | "PATCH"
-            )
-        })
+        .filter(|_| probes_body(method))
         .map(body_params)
         .unwrap_or_default();
-    for param in query {
+    for param in &query {
         for (tool, check) in [
             ("payload_probe", "xss"),
             ("crlf_test", "crlf"),
@@ -208,16 +225,25 @@ pub fn probes_for(
             ("nosqli_probe", "nosqli"),
             ("cmd_probe", "cmdi"),
         ] {
-            add(tool, with(Some(&param)), check);
+            add(tool, with(Some(param)), check);
         }
-        if is_redirect_param(&param) {
-            add("open_redirect_probe", with(Some(&param)), "open_redirect");
+        if is_redirect_param(param) {
+            add("open_redirect_probe", with(Some(param)), "open_redirect");
         }
-        if ssrf_names.contains(&param) {
-            add("ssrf_probe", with(Some(&param)), "ssrf");
+        if ssrf_names.contains(param) {
+            add("ssrf_probe", with(Some(param)), "ssrf");
         }
     }
-    for param in form {
+    for name in form.into_iter().take(BODY_FIELD_CAP) {
+        // The tools read a name as the query parameter first. The field of a JSON body
+        // that has the same name goes by its pointer; a form field has no other name.
+        let param = if !query.contains(&name) {
+            name.clone()
+        } else if body.is_some_and(|body| rever_tools_probe::json_fields(body).is_some()) {
+            rever_tools_probe::json_pointer(&name)
+        } else {
+            continue;
+        };
         for (tool, check) in [
             ("payload_probe", "xss"),
             ("crlf_test", "crlf"),
@@ -228,10 +254,10 @@ pub fn probes_for(
         ] {
             add(tool, with(Some(&param)), check);
         }
-        if is_redirect_param(&param) {
+        if is_redirect_param(rever_tools_probe::field_name(&name)) {
             add("open_redirect_probe", with(Some(&param)), "open_redirect");
         }
-        if ssrf_names.contains(&param) {
+        if ssrf_names.contains(&name) {
             add("ssrf_probe", with(Some(&param)), "ssrf");
         }
     }

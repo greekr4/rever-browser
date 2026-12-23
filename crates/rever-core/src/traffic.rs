@@ -859,6 +859,12 @@ pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
     hidden_report_endpoint(method, url) || lower_path(url).ends_with(".json")
 }
 
+/// Whether every answer an address gave was 404: a guess at something that is not
+/// there. A 401, 403, 405 or 5xx comes from something, and no answer proves nothing.
+pub fn only_missing(statuses: &[u16]) -> bool {
+    !statuses.is_empty() && statuses.iter().all(|status| *status == 404)
+}
+
 /// Whether the lower case `path` ([`lower_path`]) is a `.json` in one of
 /// [`NOISE_JSON_FOLDERS`]. The file name never counts (`/languages.json`). A segment
 /// `api`, or a version (`v1`) before the folder, says that it may be an API after all.

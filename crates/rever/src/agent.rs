@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
     TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_scan_args,
-    claude_cli_text_args, error_response, permission_denied, permission_response,
+    claude_cli_text_args, control_request, error_response, permission_denied, permission_response,
     to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
+use rever_chat_core::provider_notice::{Refusal, refusal_of};
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
     is_own_cli, own_cli_calls, own_cli_parts, part_revb_command, revb_words,
@@ -198,6 +199,8 @@ pub enum AgentEvent {
     Permission(PermissionAsk),
     /// Tokens one model call spent. Only the Claude Code CLI reports them.
     Usage(Usage),
+    /// Claude refused a message. The turn goes on, or ends with its own event.
+    Refusal(Refusal),
 }
 
 /// The tool events one ACP update carries: `tool_call` names the call,
@@ -274,6 +277,8 @@ pub struct AgentSession {
     /// A scan's worker. Nobody is there to ask: what it may not run by itself is refused
     /// with [`SCAN_DENIAL`].
     scan_worker: bool,
+    /// What to say once the interrupted answer has ended ([`AgentSession::interrupt_with`]).
+    last_message: Option<String>,
 }
 
 /// Shell agents learn the app tools through the revb guide.
@@ -506,11 +511,27 @@ impl AgentSession {
             outbox,
             no_tools,
             scan_worker: false,
+            last_message: None,
         })
+    }
+
+    /// The process id of the CLI.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn send(&mut self, text: &str) -> std::io::Result<()> {
         self.stdin.write_all(user_message(text).as_bytes())?;
+        self.stdin.flush()
+    }
+
+    /// End what the session is doing and have it answer `text` instead. The turn ends
+    /// with that answer: the end of the interrupted one is not reported.
+    pub fn interrupt_with(&mut self, text: &str) -> std::io::Result<()> {
+        // Sent once the interrupted answer has ended, so the interrupt cannot take it along.
+        self.last_message = Some(text.to_owned());
+        let stop = control_request("rever-interrupt", &json!({ "subtype": "interrupt" }));
+        self.stdin.write_all(stop.as_bytes())?;
         self.stdin.flush()
     }
 
@@ -530,6 +551,7 @@ impl AgentSession {
         let messages = std::mem::take(&mut *self.inbox.lock().unwrap());
         let mut events = Vec::new();
         for message in messages {
+            events.extend(refusal_of(&message).map(AgentEvent::Refusal));
             match message["type"].as_str() {
                 Some("control_request") => {
                     let id = message["request_id"].as_str().unwrap_or_default();
@@ -565,6 +587,13 @@ impl AgentSession {
                         .stdin
                         .write_all(reply.as_bytes())
                         .and_then(|_| self.stdin.flush());
+                }
+                // The answer that was interrupted ended: its session gets the last message.
+                Some("result") if self.last_message.is_some() => {
+                    let text = self.last_message.take().unwrap_or_default();
+                    if let Err(error) = self.send(&text) {
+                        events.push(AgentEvent::Failed(error.to_string()));
+                    }
                 }
                 Some("result") => events.push(match turn_outcome(&message, false) {
                     TurnOutcome::StopReason(_) => AgentEvent::Done,
@@ -696,6 +725,7 @@ mod tests {
             outbox: Outbox::new(Arc::new(|| ())),
             no_tools,
             scan_worker: false,
+            last_message: None,
         };
         (session, BufReader::new(stdout))
     }

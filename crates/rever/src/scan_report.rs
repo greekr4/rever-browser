@@ -21,10 +21,10 @@ use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::StoredRequest;
 pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 #[cfg(test)]
 use rever_core::traffic::{ListFilter, TrafficStore};
+use rever_core::traffic::{StoredRequest, only_missing};
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -88,19 +88,32 @@ fn target_host(target: &str) -> String {
 /// The report's input. Only endpoints of the target's site are kept (a scanned page
 /// can call third parties). When the scan saw none, which happens when the capture
 /// was cleared while it ran, the shelf's entry for the target's origin stands in.
+/// An address that only answered 404 is left out, unless `captured`, the calls of every
+/// tab, has another answer: the scan guessed `/orders/1` and `/orders/7` is there.
 pub(crate) fn report_input(
     meta: ReportMeta,
     target: &str,
     seen: &[ApiEndpoint],
+    captured: &[ApiEndpoint],
     shelf: &[ShelfSite],
     findings: Vec<Finding>,
     findings_markdown: String,
 ) -> ReportInput {
     let target = normalize_address(target);
     let site = site_of(&target).filter(|site| !site.is_empty());
-    let mut endpoints: Vec<EndpointRow> = seen
+    let of_site: Vec<&ApiEndpoint> = seen
         .iter()
         .filter(|ep| site.is_some() && site_of(&ep.origin) == site)
+        .collect();
+    let there = |ep: &ApiEndpoint| {
+        !only_missing(&ep.statuses)
+            || captured
+                .iter()
+                .any(|known| known.key == ep.key && !only_missing(&known.statuses))
+    };
+    let mut endpoints: Vec<EndpointRow> = of_site
+        .iter()
+        .filter(|ep| there(ep))
         .map(|ep| EndpointRow {
             host: host_of(ep),
             method: ep.method.clone(),
@@ -114,7 +127,7 @@ pub(crate) fn report_input(
             params: Vec::new(),
         })
         .collect();
-    if endpoints.is_empty() {
+    if of_site.is_empty() {
         endpoints = shelf_rows(shelf, &target);
     }
     endpoints.retain(|ep| !hidden_endpoint(&ep.method, &ep.path));
@@ -2045,10 +2058,44 @@ api(`/api/carts/${id}`);"
             ReportMeta::default(),
             "127.0.0.1:8780",
             seen,
+            &[],
             shelf,
             Vec::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn a_red_team_report_leaves_out_an_address_that_only_answered_404() {
+        let answered = |path: &str, statuses: &[u16]| ApiEndpoint {
+            statuses: statuses.to_vec(),
+            ..seen(ORIGIN, "GET", path)
+        };
+        let seen = [
+            answered("/api/guess", &[404]),
+            answered("/api/admin", &[403]),
+            answered("/api/item", &[200, 404]),
+        ];
+        let paths = |captured: &[ApiEndpoint]| -> Vec<String> {
+            let meta = ReportMeta::default();
+            report_input(
+                meta,
+                ORIGIN,
+                &seen,
+                captured,
+                &[],
+                Vec::new(),
+                String::new(),
+            )
+            .endpoints
+            .into_iter()
+            .map(|row| row.path)
+            .collect()
+        };
+        assert_eq!(paths(&seen), ["/api/admin", "/api/item"]);
+        // Another tab got an answer from it.
+        let elsewhere = [answered("/api/guess", &[404, 200])];
+        assert_eq!(paths(&elsewhere), ["/api/guess", "/api/admin", "/api/item"]);
     }
 
     #[test]

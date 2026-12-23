@@ -151,6 +151,32 @@ impl ScanTarget {
     }
 }
 
+/// What the HTML report of a finished Red Team scan shows. The scan's notes
+/// ([`crate::scan::ScanRun::notes`]) are in its Markdown report, which the HTML includes.
+fn red_team_input(
+    scan: &crate::scan::ScanRun,
+    captured: &[rever_ui_apimap::api_map_panel::ApiEndpoint],
+    shelf: &[rever_cli_spec::shelf::ShelfSite],
+    findings: Vec<rever_tools_redteam::findings::Finding>,
+) -> rever_scan_report::ReportInput {
+    crate::scan_report::report_input(
+        crate::scan_report::report_meta(
+            scan.target(),
+            scan.intensity(),
+            scan.pages_seen(),
+            scan.elapsed_secs(),
+            scan.fenced(),
+            now_ms(),
+        ),
+        scan.target(),
+        &scan.capture.lock().unwrap().map.sorted(),
+        captured,
+        shelf,
+        findings,
+        scan.report.clone(),
+    )
+}
+
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
@@ -721,6 +747,18 @@ impl Browser {
         .detach();
     }
 
+    /// What the scan's reports list and its end screen counts.
+    fn scan_findings(
+        &self,
+        scan: &crate::scan::ScanRun,
+    ) -> Vec<rever_tools_redteam::findings::Finding> {
+        rever_tools_redteam::findings::scan_findings(
+            &self.tool_context,
+            scan.target(),
+            scan.since_ms,
+        )
+    }
+
     /// The HTML report shares the API tables already built for Markdown.
     fn scan_report_input(
         &self,
@@ -728,7 +766,6 @@ impl Browser {
         built: Option<crate::scan::ApiTables>,
         cx: &Context<Self>,
     ) -> rever_scan_report::ReportInput {
-        use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
         let target = scan.target();
         if let Some((hosts, tables, credentials, input)) = built {
             let mut meta = crate::scan_report::report_meta(
@@ -750,6 +787,7 @@ impl Browser {
                 ..scan.pages_left_out()
             };
             input.notes = crate::scan_report::report_notes(&hosts, &left_out, self.lang, false);
+            input.notes.extend(scan.notes(self.lang));
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
             // traffic lock while the pass scans.
@@ -772,27 +810,13 @@ impl Browser {
             input.framework_label = self.lang.t("apiScan.report.frameworkFiles").to_owned();
             return input;
         }
-        let scope = resolve_export_scope(Some(target), None, false).scope;
-        let findings = filter_by_origin(
-            rever_tools_redteam::findings::list_findings(&self.tool_context),
-            scope.as_deref(),
-            false,
-        );
-        let meta = crate::scan_report::report_meta(
-            target,
-            scan.intensity(),
-            scan.pages_seen(),
-            scan.elapsed_secs(),
-            scan.fenced(),
-            now_ms(),
-        );
-        crate::scan_report::report_input(
-            meta,
-            target,
-            &scan.capture.lock().unwrap().map.sorted(),
+        let mut captured = rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
+        captured.apply(&self.stores.traffic.lock().unwrap());
+        red_team_input(
+            scan,
+            captured.entries(),
             self.stores.client.read(cx).shelf().sites(),
-            findings,
-            scan.report.clone(),
+            self.scan_findings(scan),
         )
     }
 
@@ -835,6 +859,7 @@ impl Browser {
         let mut scan = crate::scan::ScanRun::new(target, 8, "full");
         // Machine findings are persisted without the scan counting them.
         scan.findings = 2;
+        scan.ui_shot_notes();
         // A running scan told to stop: two pumps take it through the report to its end,
         // the path a real scan ends on. No worker starts before the stop.
         scan.stop();
@@ -1058,12 +1083,15 @@ impl Browser {
             // An API scan's sections and tables, read once for both reports.
             let api = scan.api_tables.take();
             let report = match &api {
-                None => rever_tools_redteam::findings::export_findings(
-                    &self.tool_context,
-                    Some(scan.target()),
-                    None,
-                    false,
-                ),
+                None => {
+                    let findings = self.scan_findings(&scan);
+                    scan.findings_stored(findings.len());
+                    Ok(rever_tools_redteam::findings::export_scan_findings(
+                        &self.tool_context,
+                        scan.target(),
+                        findings,
+                    ))
+                }
                 // An API scan's Markdown report is its map.
                 Some((hosts, tables, credentials, input)) => {
                     let map = crate::scan_report::api_map_markdown(
@@ -1085,7 +1113,7 @@ impl Browser {
                     ))
                 }
             };
-            actions.extend(scan.set_report(report));
+            actions.extend(scan.set_report(report, self.lang));
             // Built at every scan end, findings or not: the owner reads this one.
             let input = self.scan_report_input(&scan, api, cx);
             let summaries = input
@@ -2102,6 +2130,25 @@ impl Browser {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+    use rever_ui_kit::i18n::Lang;
+
+    #[test]
+    fn a_red_team_report_says_each_note_once_and_in_the_language_of_the_app() {
+        for (lang, other) in [(Lang::Ko, Lang::En), (Lang::En, Lang::Ko)] {
+            let mut scan = crate::scan::ScanRun::new("http://localhost:8099/", 1, "full");
+            scan.ui_shot_notes();
+            scan.set_report(Ok("# Findings".to_owned()), lang);
+            let html = rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new()));
+            let notes = scan.notes(lang);
+            assert_eq!(notes.len(), 2);
+            for note in notes {
+                assert_eq!(html.matches(&note).count(), 1, "{note}");
+            }
+            for note in scan.notes(other) {
+                assert!(!html.contains(&note), "{note}");
+            }
+        }
+    }
 
     #[test]
     fn only_a_scan_tab_starts_with_the_start_tabs_session_storage() {
