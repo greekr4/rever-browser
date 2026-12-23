@@ -332,6 +332,16 @@ impl<R: RiskyTools> PermissionStore<R> {
         self.decide(|risky, request| risky.find_reject_option(request));
     }
 
+    /// The chat is over: refuses what still waits and forgets the session grants. A new
+    /// chat can have the same session id (the Claude chat always has), so the grants of
+    /// the old one would count for it.
+    pub fn end_session(&mut self) {
+        while self.current_permission().is_some() {
+            self.reject_current_permission();
+        }
+        self.grants.clear_session_grants();
+    }
+
     pub fn has_pending_permission(&self, session_id: &str) -> bool {
         self.queue
             .iter()
@@ -709,6 +719,21 @@ mod tests {
         f.store.session_grants_mut().clear_session_grants();
         let (id, _) = f.request(risky_req("s1"));
         assert!(id.is_some());
+    }
+
+    #[test]
+    fn a_new_chat_with_the_same_session_id_starts_without_grants() {
+        let mut f = Fixture::new();
+        f.request(risky_req("rever"));
+        f.store.approve_current_permission(ApproveOptions {
+            grant_session: true,
+        });
+        assert_eq!(f.request(risky_req("rever")).0, None);
+        let (_, waiting) = f.request(tool_req("rever", "intruder_run", json!({})));
+
+        f.store.end_session();
+        assert_eq!(read(&waiting), selected_json("reject"));
+        assert!(f.request(risky_req("rever")).0.is_some(), "allowed unasked");
     }
 
     #[test]

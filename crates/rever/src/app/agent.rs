@@ -208,13 +208,11 @@ impl Browser {
         cx.notify();
     }
 
-    /// End the agent's session; what it still waited to be allowed is refused.
+    /// End the agent's session: what it still waited to be allowed is refused, and what
+    /// the user allowed for the session ends with it.
     pub(super) fn forget_agent(&mut self) {
         self.agent = None;
-        let mut store = self.permissions.borrow_mut();
-        while store.current_permission().is_some() {
-            store.reject_current_permission();
-        }
+        self.permissions.borrow_mut().end_session();
     }
 
     pub(super) fn pump_agent(&mut self, cx: &mut Context<Self>) {
