@@ -58,7 +58,7 @@ use log::{
 };
 use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
 use prompts::{
-    PROBE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
+    PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
     explore_prompt, level_line, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
 };
 
@@ -99,6 +99,8 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(4 * 60);
 /// How long the escalation phase may take to prove an impact. It used to have no
 /// cap, and on 2026-11-30 it was still running when the measurement gave up.
 const ESCALATE_DEADLINE: Duration = Duration::from_secs(4 * 60);
+/// The end of [`ESCALATE_DEADLINE`] that is kept for storing what it proved.
+const SAVE_TIME: Duration = Duration::from_secs(60);
 /// Endpoints that get a model session of their own at most: each takes up to
 /// [`PROBE_DEADLINE`].
 const PROBE_CAP: usize = 30;
@@ -1035,6 +1037,8 @@ pub struct ScanRun {
     cuts: Vec<(&'static str, usize, usize)>,
     /// The messages Claude refused, in order.
     refusals: Vec<Refused>,
+    /// The escalation was told that its time is almost over ([`Self::ask_to_save`]).
+    told_to_save: bool,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
     /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
@@ -1204,6 +1208,7 @@ impl ScanRun {
             probe_fired: Default::default(),
             cuts: Vec::new(),
             refusals: Vec::new(),
+            told_to_save: false,
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
@@ -2771,6 +2776,29 @@ impl ScanRun {
         }
     }
 
+    /// Shortly before its limit ends the escalation, have it store what it proved: a
+    /// proof that is only in its session is lost with the session.
+    fn ask_to_save(&mut self, turn: &mut Turn) {
+        if self.phase != Phase::Escalate
+            || self.told_to_save
+            || turn.done
+            || turn.started.elapsed() < ESCALATE_DEADLINE.saturating_sub(SAVE_TIME)
+        {
+            return;
+        }
+        self.told_to_save = true;
+        let Some(session) = turn.session.as_mut() else {
+            return;
+        };
+        // A CLI that is gone says so by itself at the next drain.
+        let _ = session.interrupt_with(SAVE_PROMPT);
+        self.log(
+            LineKind::Phase,
+            "Escalation is almost out of time. It stores what it proved",
+            None,
+        );
+    }
+
     /// Claude refused a message of `turn`. The scan writes it down and goes on as it is:
     /// no second try and no other words to get past it.
     fn refused(&mut self, turn: &Turn, refusal: Refusal) {
@@ -2908,6 +2936,7 @@ impl ScanRun {
         }
         if let Some(mut turn) = self.turn.take() {
             self.drain_turn(&mut turn);
+            self.ask_to_save(&mut turn);
             if let Some(secs) = turn.enforce_deadline() {
                 eprintln!("[scan] turn stopped at its {secs}s cap");
                 self.record(
@@ -6805,6 +6834,28 @@ cat > /dev/null
                 "Claude refused 1 message(s). The report says in which step."
             ]
         );
+    }
+
+    #[test]
+    fn an_escalation_that_runs_out_of_time_stores_what_it_proved() {
+        // Works on without an end. Interrupted, it ends that answer, and it stores its
+        // proof when the next message asks for it.
+        let (_bin, session) = stand_in(
+            "save-turn",
+            r#"while read -r line; do
+  case "$line" in
+    *'"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution"}' ;;
+    *finding_add*) cat <<'END' ;;
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"revb call finding_add '{\"title\":\"SSTI reads a file\"}'"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"{\"id\":\"f1\"}"}]}}
+{"type":"result","subtype":"success"}
+END
+  esac
+done
+"#,
+        );
+        let scan = escalate_with(session, ESCALATE_DEADLINE - SAVE_TIME);
+        assert_eq!((scan.findings, scan.warnings), (1, 0));
     }
 
     #[test]
