@@ -93,8 +93,8 @@ revb md https://example.org        # navigate the selected tab and print Markdow
 revb call browser_evaluate '{"expression":"document.title"}'  # run JavaScript in it
 ```
 
-Write an apostrophe inside the quoted JSON as `'\''`. Rever asks the user before
-`revb eval` and `revb run`, since they read a file, and before a `revb call`
+Write an apostrophe inside the quoted JSON as `'\''`. Rever may ask the user
+before `revb eval` and `revb run`, since they read a file, and before a `revb call`
 whose argument is neither flags nor one valid JSON object. For several steps put
 the calls on one line with `&&` between them. If one fails, the earlier ones
 stay in effect: check the page before retrying and do not repeat completed
@@ -336,9 +336,18 @@ revb call grep_scripts --pattern 'x-signature'  # find the code that signs a req
 feature in the page first (or ask the user to) so the calls are captured.
 
 To catch the call a click makes, note the time first and wait for it instead of
-polling: `t=$(date +%s000)`, click, then
-`revb call wait_for_request --path /api/orders --method POST --since $t`. It
-returns the `list_requests` row of the first match. Its `status` is missing
+polling:
+<!-- outside -->
+`t=$(date +%s000)`, click, then
+`revb call wait_for_request --path /api/orders --method POST --since $t`.
+<!-- /outside -->
+<!-- inside -->
+`revb call list_requests --limit 1` shows the `startedAt` of the newest request.
+Click, then pass a number greater than that one:
+`revb call wait_for_request --path /api/orders --method POST --since 1766400000001`.
+Write the number itself: Rever may ask the user about a line with a shell variable.
+<!-- /inside -->
+It returns the `list_requests` row of the first match. Its `status` is missing
 while the response is still on its way. For the next call pass a `--since`
 greater than the `startedAt` you got. Without `--tab` it matches requests of
 the tab selected when the wait starts and of your own tabs. It does not match
@@ -388,8 +397,12 @@ revb install | uninstall           # PATH link and this skill (--dry-run to prev
 ```
 
 Flags follow the tool's schema: `--markdown=false`, repeat a flag for an array,
-values starting with `{` or `[` are JSON. A step file stops at the first failed
-step, prints the results so far and exits 1 (3 for a refused call). Long
+values starting with `{` or `[` are JSON.
+<!-- outside -->
+A step file stops at the first failed
+step, prints the results so far and exits 1 (3 for a refused call).
+<!-- /outside -->
+Long
 results are joined for up to 200 pages; if a footer remains, pass its resultId
 and offset to `tool_result_more`. Screenshots are saved to `REVER_SHOT_DIR` or
 the temp folder and the path goes to stderr. Notes after the result (a

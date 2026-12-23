@@ -8250,6 +8250,33 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn a_call_that_cannot_be_read_is_logged_without_its_argument() {
+            let dir = Scratch::new("unread");
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.open_run_log(dir.path(), "ClaudeCode test-model");
+            let mut turn = live_turn(LAB);
+            // `\!` is no escape of JSON.
+            let command = r#"cd /a && revb call  browser_type '{"tab":0,"text":"hunter22\!"}'"#;
+            scan.apply_events(
+                &mut turn,
+                vec![AgentEvent::ToolCall(
+                    "Bash".to_owned(),
+                    json!({ "command": command }),
+                )],
+            );
+            scan.flush_calls(&mut turn, None);
+            assert!(scan.log.iter().all(|line| !line.text.contains("hunter22")));
+            let path = scan.close_run_log(0, 0).expect("the scan had a log");
+            let call = events(&path)
+                .into_iter()
+                .find(|line| line["event"] == "tool_call")
+                .expect("a tool call");
+            assert_eq!(call["command"], "revb call browser_type");
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(!written.contains("hunter22"), "{written}");
+        }
+
+        #[test]
         fn claim_decisions_are_written_as_claim_events() {
             use rever_tools_browser::explore_share::ClaimEvent;
             let dir = Scratch::new("claims");

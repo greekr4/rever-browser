@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -94,14 +94,24 @@ pub fn tool_haystack(req: &Value) -> String {
     format!("{} {}", field("toolCallId"), field("title")).to_lowercase()
 }
 
+/// A character of a JSON string written by its number.
+static JSON_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\\u([0-9a-f]{4})"));
+
 /// What the lists of risky tools are looked up in: the [`tool_haystack`] and, when the
-/// request is for a shell command, its words as the program receives them.
+/// request is for a shell command, its words as the program receives them. A tool may
+/// also be named inside a JSON argument (`run_steps`), so the escapes of JSON are undone.
 fn risky_haystack(req: &Value) -> String {
     let title = template_text(tool_call_of(req).and_then(|tc| tc.get("title")));
     let command = raw_input_of(req)
         .and_then(shell_command_of)
         .unwrap_or(&title);
     let words = shell_words(command).join(" ").to_lowercase();
+    let words = JSON_ESCAPE_RE.replace_all(&words, |escape: &Captures| {
+        u32::from_str_radix(&escape[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(String::new, String::from)
+    });
     format!("{} {words}", tool_haystack(req))
 }
 
@@ -1384,7 +1394,8 @@ mod tests {
             "revb list | head -1; rm -rf ~",
             "revb list | grep $(whoami)",
             "revb list > /tmp/x",
-            "revb run - <<'EOF'",
+            "revb describe - <<'EOF'",
+            "revb list < /tmp/x",
             "cd $(pwd) && revb list",
             "cd /tmp; revb list; ls",
             "cd /tmp && revb list && curl http://x",
@@ -1445,7 +1456,7 @@ mod tests {
             "revb describe a; ls",
             "echo $(whoami); revb list",
             "echo a > /tmp/x; revb list",
-            "revb run - <<'EOF'; revb list",
+            "revb describe - <<'EOF'; revb list",
         ] {
             assert!(!is_own_cli(command), "{command}");
         }
@@ -1762,7 +1773,7 @@ mod tests {
             "revb call x \\\n  '{}' \\\n  | head -3",
             "\n cd ~/repo && revb\tlist 2>/dev/null\n",
             "cd ~; revb list",
-            "revb call x --text 가나다",
+            "revb call x --text \u{ac00}\u{b098}",
         ] {
             assert!(is_own_cli(command), "{command:?}");
         }
@@ -1789,6 +1800,7 @@ mod tests {
             "revb call browser_tabs --action close --tab t3",
             "revb call browser_snapshot --tab 0 --markdown=false",
             "revb call browser_wait_for --url /order/ --text Paid",
+            "revb call wait_for_request --path /api/orders --method POST --since 1766400000001",
             "revb call browser_hand_off --tab t3 --reason \"Sign in to your bank\"",
             "revb call browser_click_selector --selector 'role=button[name=\"Save\"]'",
             "revb --help",
@@ -1859,6 +1871,20 @@ mod tests {
             assert_eq!(gated_tool_name(&r), Some("payload_probe"), "{name}");
             assert_eq!(choose_allow_option(&r), "allow", "{name}");
         }
+    }
+
+    #[test]
+    fn a_risky_tool_is_matched_inside_the_steps_of_a_call() {
+        for argument in [
+            r#"'{"steps":[{"tool":"repeater_send","input":{"method":"GET"}}]}'"#,
+            r#"'{"steps":[{"tool":"repeater\u005Fsend","input":{"method":"GET"}}]}'"#,
+            r#"--steps='[{"tool":"\u0072epeater_send"}]'"#,
+        ] {
+            let r = bash(&format!("revb call run_steps {argument}"));
+            assert_eq!(matched_risky_tool(&r), Some("repeater_send"), "{argument}");
+        }
+        let r = bash(r#"revb call run_steps '{"steps":[{"tool":"browser_snapshot"}]}'"#);
+        assert_eq!(matched_risky_tool(&r), None);
     }
 
     #[test]

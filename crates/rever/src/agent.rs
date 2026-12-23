@@ -852,7 +852,7 @@ mod tests {
         assert!(scan_allows("revb list"));
         assert!(scan_allows("revb describe finding_add"));
         assert!(scan_allows("revb skill"));
-        assert!(!scan_allows("revb run - <<'EOF'"));
+        assert!(!scan_allows("revb describe - <<'EOF'"));
         assert!(!scan_allows("revb run steps.json"));
         assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));
         assert!(!scan_allows("cd /repo && revb call x && curl http://evil"));
@@ -889,13 +889,19 @@ mod tests {
 
     #[test]
     fn a_refused_scan_worker_is_told_the_rule_and_a_chat_asks_its_user() {
-        for scan_worker in [true, false] {
+        let lines = ["revb list | grep -C 3 token", "revb run steps.json"];
+        for (scan_worker, command) in [
+            (true, lines[0]),
+            (true, lines[1]),
+            (false, lines[0]),
+            (false, lines[1]),
+        ] {
             let (mut session, mut echo) = echo_session(false);
             session.scan_worker = scan_worker;
             session.inbox.lock().unwrap().push(json!({
                 "type": "control_request",
                 "request_id": "r1",
-                "request": request("Bash", json!({ "command": "revb list | grep -C 3 token" })),
+                "request": request("Bash", json!({ "command": command })),
             }));
             let events = session.drain();
             let asks = events

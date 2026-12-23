@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn every_command_the_inside_guide_shows_runs_without_asking() {
+    fn every_command_in_a_code_block_of_the_inside_guide_runs_without_asking() {
         let inside = guide(true);
         let mut commands = 0;
         for block in inside.split("```").skip(1).step_by(2) {

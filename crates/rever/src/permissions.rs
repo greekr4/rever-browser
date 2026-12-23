@@ -155,14 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn a_revb_command_that_reads_a_file_is_the_shells_work() {
-        for command in ["revb run steps.json", "revb eval -", "revb install"] {
-            let request = cli_request("Bash", json!({ "command": command }));
-            assert_eq!(outside_tool(&request).as_deref(), Some("Bash"), "{command}");
-        }
-    }
-
-    #[test]
     fn does_not_ask_for_toolsearch_reading_tool_descriptions() {
         let (waits, _) = ask(cli_request("ToolSearch", json!({ "query": "macro" })));
         assert!(!waits);
