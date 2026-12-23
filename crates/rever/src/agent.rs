@@ -15,9 +15,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_text_args, error_response,
-    permission_denied, permission_response, to_permission_request, translate, turn_outcome,
-    usage_of, user_message,
+    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_scan_args,
+    claude_cli_text_args, error_response, permission_denied, permission_response,
+    to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
@@ -418,14 +418,16 @@ impl AgentSession {
     }
 
     /// A scan worker's session: [`AgentSession::spawn`] without the CLI's auto memory and
-    /// with extra env (another backend, as [`crate::chat_agents::glm_cli_env`] gives).
+    /// without a way to write files, and with extra env (another backend, as
+    /// [`crate::chat_agents::glm_cli_env`] gives).
     pub fn spawn_scan_worker(
         cwd: &Path,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start(cwd, &cli_args(model), &scan_env(env), wake, false)
+        let args = claude_cli_scan_args(model);
+        Self::start(cwd, &args, &scan_env(env), wake, false)
     }
 
     /// A scan's session that only writes text (its report's summaries): no auto memory, no
@@ -611,13 +613,15 @@ mod tests {
     const AUTO_MEMORY_SWITCH: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
     #[test]
-    fn a_scan_worker_and_the_summary_session_start_without_auto_memory() {
+    fn a_scan_session_starts_without_auto_memory_and_a_worker_without_write_tools() {
         use std::os::unix::fs::PermissionsExt;
-        // A stand-in CLI, found on the session's PATH, that prints the env it got.
+        // A stand-in CLI, found on the session's PATH, that prints what it was given.
         let bin = crate::scan::Scratch::new("auto-memory");
         let cli = bin.path().join("claude");
         let script = format!(
-            "#!/bin/sh\necho '{{\"memory_off\":\"'${AUTO_MEMORY_SWITCH}'\",\"url\":\"'$ANTHROPIC_BASE_URL'\"}}'\n"
+            "#!/bin/sh
+            until [ \"$1\" = --disallowed-tools ]; do shift; done
+            echo '{{\"memory_off\":\"'${AUTO_MEMORY_SWITCH}'\",\"url\":\"'$ANTHROPIC_BASE_URL'\",\"denied\":\"'\"$2\"'\"}}'\n"
         );
         std::fs::write(&cli, script).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -645,14 +649,20 @@ mod tests {
                 if let Some(url) = url {
                     assert_eq!(got["url"], url, "the backend's env stays");
                 }
+                // The summary session has no built-in tool to refuse.
+                if !text_only {
+                    let denied = "Task,Agent,Workflow,Write,Edit,NotebookEdit,Edit(//**)";
+                    assert_eq!(got["denied"], denied);
+                }
             }
         }
     }
 
     #[test]
-    fn a_chat_session_keeps_the_auto_memory_of_the_cli() {
+    fn a_chat_session_keeps_the_auto_memory_and_the_write_tools_of_the_cli() {
         let cmd = cli_command("claude", Path::new("/made/up"), &cli_args(None), &[]);
         assert!(!cmd.get_envs().any(|(key, _)| key == AUTO_MEMORY_SWITCH));
+        assert!(cmd.get_args().any(|arg| arg == "Task,Agent,Workflow"));
     }
 
     /// A session whose CLI is `cat`: what the session writes comes back as a line.

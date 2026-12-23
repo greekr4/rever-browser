@@ -113,6 +113,17 @@ pub fn claude_cli_args(model: Option<&str>) -> Vec<String> {
     args
 }
 
+/// The arguments of a scan worker: [`claude_cli_args`] without a way to write files, so
+/// that a scan leaves nothing behind for the user's chat.
+pub fn claude_cli_scan_args(model: Option<&str>) -> Vec<String> {
+    let mut args = claude_cli_args(model);
+    if let Some(at) = args.iter().position(|a| a == "--disallowed-tools") {
+        // The names take the tools away. The path rule is for the redirects of a shell.
+        args[at + 1].push_str(",Write,Edit,NotebookEdit,Edit(//**)");
+    }
+    args
+}
+
 /// The arguments of a session that only writes text: [`claude_cli_args`] without the
 /// tool guide and with no built-in tool.
 pub fn claude_cli_text_args(model: Option<&str>) -> Vec<String> {
@@ -701,6 +712,18 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--model"));
         let with_model = claude_cli_args(Some("opus"));
         assert_eq!(with_model[with_model.len() - 2..], ["--model", "opus"]);
+    }
+
+    #[test]
+    fn a_scan_worker_loses_only_the_ways_to_write_files() {
+        let mut args = claude_cli_scan_args(Some("opus"));
+        let at = args
+            .iter()
+            .position(|a| a == "Task,Agent,Workflow,Write,Edit,NotebookEdit,Edit(//**)")
+            .unwrap();
+        assert_eq!(args[at - 1], "--disallowed-tools");
+        args[at] = "Task,Agent,Workflow".to_owned();
+        assert_eq!(args, claude_cli_args(Some("opus")));
     }
 
     #[test]
