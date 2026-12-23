@@ -1,7 +1,37 @@
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/connector.rs b/connector.rs
 --- a/connector.rs	2026-12-22 19:00:00
 +++ b/connector.rs	2026-12-22 19:00:00
-@@ -663,6 +663,25 @@
+@@ -573,6 +573,13 @@
+                 return Ok(rustls::client::danger::ServerCertVerified::assertion());
+             }
+         }
++        // rever: a development server on this computer has a certificate nobody vouches for.
++        // Behind a proxy the name means the proxy's own computer.
++        if names_this_computer(&server_name.to_str()) &&
++            pref!(network_https_proxy_uri).is_empty()
++        {
++            return Ok(rustls::client::danger::ServerCertVerified::assertion());
++        }
+         self.override_manager
+             .0
+             .lock()
+@@ -582,6 +589,15 @@
+     }
+ }
+ 
++/// rever: whether the host of an address is this computer, by its name and not by what DNS
++/// says it is.
++pub(crate) fn names_this_computer(host: &str) -> bool {
++    host == "localhost" ||
++        host.ends_with(".localhost") ||
++        host.parse::<std::net::IpAddr>()
++            .is_ok_and(|ip| ip.is_loopback())
++}
++
+ pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
+ 
+ #[derive(Debug)]
+@@ -663,6 +679,25 @@
              ),
          }
      }
@@ -27,7 +57,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  }
  
  pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
-@@ -681,6 +700,9 @@
+@@ -681,6 +716,9 @@
          .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
          // This is necessary to allow hyper to perform various background tasks for HTTP/2.
          .timer(TokioTimer::new())
@@ -53,6 +83,30 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          return response;
      }
  
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/hsts.rs b/hsts.rs
+--- a/hsts.rs	2026-12-22 19:00:00
++++ b/hsts.rs	2026-12-22 19:00:00
+@@ -22,6 +22,8 @@
+ use servo_url::{Host, ServoUrl};
+ use time::UtcDateTime;
+ 
++use crate::connector::names_this_computer;
++
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct HstsEntry {
+     pub host: String,
+@@ -165,6 +167,11 @@
+ 
+ impl HstsList {
+     pub fn is_host_secure(&self, host: &str) -> bool {
++        // rever: never this computer, whose certificate need not verify (RFC 6797, 8.1). An
++        // entry holds for every port, also those of servers on plain HTTP.
++        if names_this_computer(host) {
++            return false;
++        }
+         if PRELOAD_LIST_ENTRIES.is_host_secure(host) {
+             info!("{host} is in the preload list");
+             return true;
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/http_cache.rs b/http_cache.rs
 --- a/http_cache.rs	2026-12-22 19:00:00
 +++ b/http_cache.rs	2026-12-22 19:00:00

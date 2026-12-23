@@ -729,7 +729,7 @@ mod view_tests {
         assert_eq!(
             host.calls(),
             [
-                "add_tab t1 https://www.google.com partition=Some(\"persist:rever-profile-work\") profile=Some(\"work\") proxy=false",
+                "add_tab t1 about:blank partition=Some(\"persist:rever-profile-work\") profile=Some(\"work\") proxy=false",
                 "register_tab_partition t1 persist:rever-profile-work",
                 "set_active_tab t1",
             ]
@@ -761,7 +761,7 @@ mod view_tests {
             host.calls(),
             [
                 "create_profile \"Research\" Persistent None",
-                "add_tab t1 https://www.google.com partition=Some(\"persist:rever-profile-Research\") profile=Some(\"p-Research\") proxy=false",
+                "add_tab t1 about:blank partition=Some(\"persist:rever-profile-Research\") profile=Some(\"p-Research\") proxy=false",
                 "register_tab_partition t1 persist:rever-profile-Research",
                 "set_active_tab t1",
             ]

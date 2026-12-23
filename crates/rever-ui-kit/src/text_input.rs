@@ -782,6 +782,31 @@ mod tests {
         assert!(field.read_with(cx, |input, _| input.text() == "new"));
     }
 
+    /// The address bar takes a page's address only while the user has changed nothing.
+    #[gpui::test]
+    fn only_a_change_by_the_user_counts_as_an_edit(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (field, cx) = cx.add_window_view(|_, cx| TextInput::new("", cx));
+        let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = edits.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&field, move |_, _: &Edited, _| seen.set(seen.get() + 1))
+                .detach();
+        });
+        field.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+            input.set_text("https://a.test/", cx);
+        });
+        cx.simulate_keystrokes("cmd-a cmd-c left enter");
+        assert_eq!(edits.get(), 0);
+        cx.simulate_input("x");
+        assert_eq!(edits.get(), 1);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(edits.get(), 2);
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(edits.get(), 3);
+    }
+
     #[test]
     fn deleting_composing_hangul_keeps_selection_within_text() {
         // "ㅎ"(3바이트)을 조합하다 지우면 IME가 빈 문자열과 선택 0..0을 보낸다.

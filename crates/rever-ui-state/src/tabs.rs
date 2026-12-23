@@ -90,10 +90,20 @@ pub struct TabPatch {
     pub profile_id: Option<Option<String>>,
 }
 
-const INITIAL_URL: &str = "https://github.com/greekr4/rever-browser";
+/// What a new tab and a first run open: a local page, so neither connects anywhere.
+pub const NEW_TAB_URL: &str = "about:blank";
+
+/// What the address bar shows for a tab on `url`: nothing on a new tab.
+pub fn address_text(url: &str) -> String {
+    if url == NEW_TAB_URL {
+        String::new()
+    } else {
+        url.to_owned()
+    }
+}
 
 // Session restore: remember the open tabs across restarts so the app reopens
-// where the user left off instead of always jumping to the home page. Proxy
+// where the user left off instead of always starting on a blank tab. Proxy
 // tabs are left out — their proxy config lives only in memory, so restoring the
 // URL without it would load the page directly (wrong). Isolated-session
 // partitions for named profiles are stable across restarts and kept.
@@ -190,16 +200,16 @@ impl Default for TabsStore {
 }
 
 impl TabsStore {
-    /// One tab on the home page: the state without a saved session.
+    /// One blank tab: the state without a saved session.
     pub fn new() -> Self {
         let mut store = Self::empty();
         let id = store.new_id();
         store.tabs.push(Tab {
             id: id.clone(),
-            url: INITIAL_URL.to_owned(),
+            url: NEW_TAB_URL.to_owned(),
             title: "New Tab".to_owned(),
             web_contents_id: None,
-            initial_url: INITIAL_URL.to_owned(),
+            initial_url: NEW_TAB_URL.to_owned(),
             proxy: None,
             partition: None,
             profile_id: None,
@@ -526,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_one_home_page_tab_without_saved_tabs() {
+    fn starts_with_one_blank_tab_without_saved_tabs() {
         let store = TabsStore::load(&MemoryStorage::new());
         assert_eq!(store, TabsStore::new());
         assert_eq!(store.active_id(), "t1");
@@ -534,9 +544,15 @@ mod tests {
             store.tabs(),
             [Tab {
                 title: "New Tab".to_owned(),
-                ..tab("t1", "https://github.com/greekr4/rever-browser")
+                ..tab("t1", "about:blank")
             }]
         );
+    }
+
+    #[test]
+    fn address_bar_is_empty_on_a_new_tab_only() {
+        assert_eq!(address_text("about:blank"), "");
+        assert_eq!(address_text("https://a.test/x"), "https://a.test/x");
     }
 
     #[test]
@@ -742,7 +758,7 @@ mod tests {
         assert_eq!(t.url, "https://a.test");
         assert_eq!(t.title, "New Tab");
         assert_eq!(t.web_contents_id, Some(3));
-        assert_eq!(t.initial_url, "https://github.com/greekr4/rever-browser");
+        assert_eq!(t.initial_url, "about:blank");
         assert_eq!(t.proxy, Some(proxy()));
 
         // An explicit clear is different from leaving the field out.
