@@ -43,7 +43,7 @@ use rever_ui_chat::permission_prompt::{
 };
 use rever_ui_history::history::NewHistoryEntry;
 use rever_ui_kit::i18n::Lang;
-use rever_ui_kit::text_input::{Submitted, TextInput};
+use rever_ui_kit::text_input::{SelectAll, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
 use rever_ui_menus::ui::{Look, LookFn, fill};
@@ -61,7 +61,8 @@ use rever_ui_state::constants::AcpAgentId;
 use crate::permissions::ChatRules;
 use rever_ui_state::spaces::{self as space_rules, SavedSpaces};
 use rever_ui_state::tabs::{
-    STORE_KEY as TABS_KEY, Tab as SessionTab, parse_saved_tabs, serialize_tabs,
+    NEW_TAB_URL, STORE_KEY as TABS_KEY, Tab as SessionTab, address_text, parse_saved_tabs,
+    serialize_tabs,
 };
 use servo::{
     ColorPicker, ContextMenu, ContextMenuAction, EmbedderControl, JSValue, RgbColor, SelectElement,
@@ -96,10 +97,6 @@ mod space;
 mod tab_control;
 mod tools;
 mod upload_arm;
-
-pub(crate) const DEFAULT_URL: &str = "https://github.com/greekr4/rever-browser";
-/// What the "+" button opens, as in TabBar.tsx.
-const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The terminal uses English even when other panels and reports are localized.
 pub(crate) const SCAN_TAB_LANG: Lang = Lang::En;
@@ -1245,10 +1242,10 @@ fn agent_pick_refusal(tab: &Tab) -> Option<String> {
 
 /// The pages to open at start, with the titles their tabs show until they load, and
 /// which of them is shown: the URL of the command line, else the tabs the last run
-/// left open (as Chrome continues where you left off), else the home page.
+/// left open (as Chrome continues where you left off), else a blank tab.
 fn start_pages(asked: Option<Url>, saved: Option<&str>) -> (Vec<(Url, String)>, usize) {
     let home = |url: Option<Url>| {
-        let url = url.unwrap_or_else(|| Url::parse(DEFAULT_URL).expect("the home page is a URL"));
+        let url = url.unwrap_or_else(|| Url::parse(NEW_TAB_URL).expect("the new tab is a URL"));
         (vec![(url, String::new())], 0)
     };
     let Some(saved) = parse_saved_tabs(saved).filter(|_| asked.is_none()) else {
@@ -1682,6 +1679,9 @@ pub(crate) struct Browser {
     /// Focused as a fallback when nothing else is, so the window shortcuts (which hang
     /// off the root) still reach their handlers when no page or input holds focus.
     pub root_focus: FocusHandle,
+    /// The user changed the text of the address bar and has not sent it: a page that
+    /// reports its address must not replace it.
+    pub address_edited: bool,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
     pub layout: Layout,
@@ -2986,7 +2986,7 @@ impl Browser {
         );
         views
             .address
-            .update(cx, |input, cx| input.set_text(url, cx));
+            .update(cx, |input, cx| input.set_text(address_text(&url), cx));
 
         let this = cx.weak_entity();
         // The menus read language and theme on every render, so a switch shows at once.
@@ -3308,6 +3308,7 @@ impl Browser {
             tool_context,
             page_focus,
             root_focus: cx.focus_handle(),
+            address_edited: false,
             lang,
             theme_mode,
             layout,
@@ -3916,8 +3917,17 @@ impl Browser {
                     }
                     // Do not overwrite what the user is typing.
                     let address = &self.views.address;
-                    if tab == active && !address.focus_handle(cx).is_focused(window) {
-                        address.update(cx, |input, cx| input.set_text(url.clone(), cx));
+                    let focused = address.focus_handle(cx).is_focused(window);
+                    if tab == active && !(focused && self.address_edited) {
+                        self.address_edited = false;
+                        let text = address_text(&url);
+                        if address.read(cx).text() != text {
+                            address.update(cx, |input, cx| input.set_text(text, cx));
+                            if focused {
+                                // What is typed next replaces the address, as after Cmd+L.
+                                window.dispatch_action(Box::new(SelectAll), cx);
+                            }
+                        }
                     }
                     let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
                         continue;
@@ -4243,30 +4253,35 @@ impl Browser {
     /// A panel or a menu asked for this page: show it in the address bar and load it in
     /// the active tab, as the navigation request effect in App.tsx does.
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.address_edited = false;
         self.views
             .address
-            .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
+            .update(cx, |input, cx| input.set_text(address_text(url), cx));
         self.navigate(url, cx);
     }
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(url) = Url::parse(NEW_TAB_URL) {
-            self.open_tab(url, window, cx);
+        if let Ok(url) = Url::parse(NEW_TAB_URL)
+            && self.open_tab(url, window, cx)
+        {
+            // A blank page takes no text, so typing starts in the address bar.
+            window.focus(&self.views.address.focus_handle(cx), cx);
         }
     }
 
-    /// Open `url` in a new tab and show it.
-    pub fn open_tab(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open `url` in a new tab and show it. False when the engine opened none.
+    pub fn open_tab(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let size = self
             .engine
             .size(self.active_id())
             .unwrap_or(PhysicalSize::new(800, 600));
         let address = url.to_string();
         let Ok(id) = self.engine.open(url, size) else {
-            return;
+            return false;
         };
         self.tabs.push(Tab::new(id, self.space, address, "".into()));
         self.select_tab(self.tabs.len() - 1, window, cx);
+        true
     }
 
     /// Open `url` in a new tab behind the shown one, as a wheel-button click on a link does.
@@ -4341,9 +4356,10 @@ impl Browser {
             cx,
         );
         let url = self.tabs[index].url.clone();
+        self.address_edited = false;
         self.views
             .address
-            .update(cx, |input, cx| input.set_text(url, cx));
+            .update(cx, |input, cx| input.set_text(address_text(&url), cx));
         self.fit_page(window, cx);
         // The tab paints again now, not at the next network event.
         self.update_painting();
@@ -6607,10 +6623,10 @@ mod tests {
             (urls(&pages), active),
             (vec!["https://asked.test/".to_owned()], 0)
         );
-        // 저장된 것이 없거나 쓸 수 없으면 홈 페이지다.
+        // 저장된 것이 없거나 쓸 수 없으면 빈 탭이다.
         for nothing in [None, Some("{}"), Some(r#"{"tabs":[{"url":"??"}]}"#)] {
             let (pages, active) = start_pages(None, nothing);
-            assert_eq!((urls(&pages), active), (vec![DEFAULT_URL.to_owned()], 0));
+            assert_eq!((urls(&pages), active), (vec!["about:blank".to_owned()], 0));
         }
         // 보던 탭 번호가 범위를 넘으면 마지막 탭이다.
         let far =
