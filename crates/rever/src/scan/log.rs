@@ -59,9 +59,13 @@ pub(super) fn tool_action(tool: &str, args: Option<&Value>) -> String {
 }
 
 /// A bare shell command the worker ran itself, trimmed to one short line so the
-/// log shows `$ <command>` instead of a blank "Bash".
+/// log shows `$ <command>` instead of a blank "Bash". A `revb call` that could not be
+/// read ends at its tool: what follows may be a password the worker types.
 pub(super) fn shell_summary(command: &str) -> String {
-    let one = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut one = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((_, call)) = one.split_once("revb call ") {
+        one = format!("revb call {}", call.split(' ').next().unwrap_or_default());
+    }
     if one.chars().count() > 60 {
         format!("{}...", one.chars().take(57).collect::<String>())
     } else {
