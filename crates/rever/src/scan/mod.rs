@@ -2613,6 +2613,11 @@ impl ScanRun {
     /// so the finding tally can be exercised without a live CLI session.
     fn apply_events(&mut self, turn: &mut Turn, events: Vec<AgentEvent>) {
         for event in events {
+            if matches!(event, AgentEvent::Text(_) | AgentEvent::ToolCall(..)) {
+                for refused in &mut self.refusals {
+                    refused.over |= refused.worker == turn.id;
+                }
+            }
             match event {
                 AgentEvent::Text(text) => turn.outcome.final_text.push_str(&text),
                 AgentEvent::ToolCall(name, input) => {
@@ -2822,7 +2827,7 @@ impl ScanRun {
         let known = self
             .refusals
             .iter_mut()
-            .rfind(|known| known.worker == turn.id);
+            .rfind(|known| known.worker == turn.id && !known.over);
         let (step, line) = match known {
             Some(_) if refusal == bare => return,
             Some(known) if known.refusal == bare => {
@@ -2836,6 +2841,7 @@ impl ScanRun {
                     worker: turn.id,
                     step,
                     refusal: refusal.clone(),
+                    over: false,
                 });
                 (step, refusal_line(Lang::En, step, &refusal, 1))
             }
@@ -4361,6 +4367,8 @@ struct Refused {
     worker: u32,
     step: &'static str,
     refusal: Refusal,
+    /// The worker went on after it, so what the CLI says next is about another message.
+    over: bool,
 }
 
 /// What a refusal was about and which model went on, as far as the CLI said it.
@@ -6880,6 +6888,37 @@ done
         );
         let scan = escalate_with(session, ESCALATE_DEADLINE - SAVE_TIME);
         assert_eq!((scan.findings, scan.warnings), (1, 0));
+    }
+
+    #[test]
+    fn a_refusal_after_the_worker_went_on_is_a_new_one() {
+        let named = Refusal {
+            category: Some("cyber".to_owned()),
+            model: Some("claude-opus-4-8".to_owned()),
+        };
+        let call = json!({ "command": "revb call list_requests '{}'" });
+        for went_on in [
+            AgentEvent::ToolCall("Bash".to_owned(), call),
+            AgentEvent::Text("The next check".to_owned()),
+        ] {
+            let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+            scan.missions = vec!["probe"];
+            let mut turn = turn_with(None, Instant::now());
+            turn.id = 1;
+            // One refusal in the three lines of the CLI.
+            let first = [Refusal::default(), named.clone(), Refusal::default()];
+            scan.apply_events(&mut turn, first.map(AgentEvent::Refusal).into());
+            assert_eq!((scan.refusals.len(), scan.warnings), (1, 1));
+            // The next one names nothing at all.
+            scan.apply_events(&mut turn, vec![went_on]);
+            let second = [Refusal::default(), Refusal::default()];
+            scan.apply_events(&mut turn, second.map(AgentEvent::Refusal).into());
+            assert_eq!((scan.refusals.len(), scan.warnings), (2, 2));
+            assert_eq!(
+                scan.notes(Lang::En)[1],
+                "Claude refused 1 message(s) in the endpoint step."
+            );
+        }
     }
 
     #[test]
