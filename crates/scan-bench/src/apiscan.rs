@@ -394,11 +394,11 @@ pub fn read_hits(text: &str) -> Vec<Hit> {
                     .take(2)
                     .find_map(|(field, value)| (field == name).then_some(value))
             };
-            // Behind the status, an account is an address. A path that the copy does not have
-            // has no caller there and the shape of the body in its place.
-            let caller = words.get(method + 3).copied().unwrap_or_default();
+            // Behind the status. It is empty for a path that the copy does not have, so two
+            // spaces are not one here.
+            let caller = line.split(' ').nth(method + 3).unwrap_or_default();
             Some(Hit {
-                signed_in: caller.contains('@') && !caller.starts_with(['"', '{', '[']),
+                signed_in: !matches!(caller, "" | "anonymous"),
                 origin: last("origin").map(str::to_owned),
                 operations: last("operation")
                     .into_iter()
@@ -2778,7 +2778,8 @@ mod tests {
         let hits = read_hits(concat!(
             "2026-12-11T09:30:00.000Z GET /v1/time 200 anonymous \"null\" origin=http://127.0.0.1:8220\n",
             "2026-12-11T09:30:01.000Z POST /graphql 200 a@b.test [\"object\"] origin=http://127.0.0.1:8221 operation=Board,Issue\n",
-            "2026-12-11T09:30:02.000Z POST /graphql 200 a@b.test {} operation=Board\n",
+            // A name of an account can be anything.
+            "2026-12-11T09:30:02.000Z POST /graphql 200 gaon {} operation=Board\n",
             // A path a caller chose names nothing.
             "2026-12-11T09:30:03.000Z GET /x?origin=http://127.0.0.1:8220 404  \"null\"\n",
         ));
