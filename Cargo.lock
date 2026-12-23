@@ -6726,6 +6726,7 @@ dependencies = [
 name = "rever"
 version = "0.3.5"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "cookie 0.18.2",
  "core-graphics 0.24.0",

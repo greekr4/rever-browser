@@ -2415,6 +2415,257 @@ mod tests {
         }
     }
 
+    /// A TLS server's setup with a certificate for `name` that only its own key signed, valid
+    /// until `until` (`YYMMDDHHMMSSZ`). Certificate and key are made at each run.
+    fn self_signed(name: &str, until: &str) -> Arc<rustls::ServerConfig> {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        /// One DER value: its tag, its length and its content.
+        fn der(tag: u8, content: &[&[u8]]) -> Vec<u8> {
+            let content = content.concat();
+            let length = match content.len() {
+                short @ ..128 => vec![short as u8],
+                middle @ ..256 => vec![0x81, middle as u8],
+                long => vec![0x82, (long >> 8) as u8, long as u8],
+            };
+            [vec![tag], length, content].concat()
+        }
+        const ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2];
+        const EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 2, 1];
+        const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7];
+        const COMMON_NAME: &[u8] = &[0x55, 4, 3];
+        const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let algorithm = der(0x30, &[&der(6, &[ECDSA_WITH_SHA256])]);
+        let common_name = [der(6, &[COMMON_NAME]), der(0x0C, &[name.as_bytes()])].concat();
+        let issuer = der(0x30, &[&der(0x31, &[&der(0x30, &[&common_name])])]);
+        let validity = [
+            der(0x17, &[b"200101000000Z"]),
+            der(0x17, &[until.as_bytes()]),
+        ]
+        .concat();
+        let key_type = der(0x30, &[&der(6, &[EC_PUBLIC_KEY]), &der(6, &[P256])]);
+        let point = der(3, &[&[0], key.public_key().as_ref()]);
+        let names = der(4, &[&der(0x30, &[&der(0x82, &[name.as_bytes()])])]);
+        let extension = der(0x30, &[&der(6, &[SUBJECT_ALT_NAME]), &names]);
+        let version_and_serial = [der(0xA0, &[&[2, 1, 2]]), der(2, &[&[1]])].concat();
+        let content = der(
+            0x30,
+            &[
+                &version_and_serial,
+                &algorithm,
+                &issuer,
+                &der(0x30, &[&validity]),
+                &issuer,
+                &der(0x30, &[&key_type, &point]),
+                &der(0xA3, &[&der(0x30, &[&extension])]),
+            ],
+        );
+        let signature = key
+            .sign(&aws_lc_rs::rand::SystemRandom::new(), &content)
+            .unwrap();
+        let signature = der(3, &[&[0], signature.as_ref()]);
+        let certificate = der(0x30, &[&content, &algorithm, &signature]);
+        let key = key.to_pkcs8v1().unwrap().as_ref().to_vec();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.into()], key.try_into().unwrap())
+        .unwrap();
+        Arc::new(config)
+    }
+
+    /// An HTTPS site on one port of 127.0.0.1 and ::1. Its page asks for a script, for data
+    /// and for a WebSocket, at the address in its query or else at its own, and says in
+    /// `window.first` what came. Every answer asks for HTTPS only from then on (HSTS).
+    fn https_site(config: Arc<rustls::ServerConfig>) -> u16 {
+        use std::io::{Read, Write};
+        const PAGE: &str = "<!doctype html><title>page</title><body><script>\
+            const at = location.search.slice(1) || location.host;\
+            const data = 'https://' + at + '/data';\
+            const asks = {\
+            script: new Promise((came, refused) => {\
+            const script = document.createElement('script');\
+            script.src = 'https://' + at + '/script.js'; script.onerror = refused;\
+            script.onload = () => came(window.script); document.body.append(script); }),\
+            fetch: fetch(data).then((answer) => answer.text()),\
+            xhr: new Promise((came, refused) => { const ask = new XMLHttpRequest();\
+            ask.open('GET', data); ask.onload = () => came(ask.responseText);\
+            ask.onerror = refused; ask.send(); }),\
+            wss: new Promise((came, refused) => {\
+            const socket = new WebSocket('wss://' + at + '/socket');\
+            socket.onmessage = (event) => came(event.data); socket.onerror = refused; }),\
+            worker: new Promise((came) => {\
+            new Worker('/worker.js?' + at).onmessage = (event) => came(event.data); }) };\
+            Promise.all(Object.entries(asks).map(([kind, ask]) =>\
+            ask.catch(() => 'refused').then((answer) => kind + ' ' + answer)))\
+            .then((all) => { window.first = all.join(' '); });</script>";
+        const WORKER: &str = "fetch('https://' + location.search.slice(1) + '/data')\
+            .then((answer) => answer.text()).catch(() => 'refused').then(postMessage);";
+        fn answer(mut stream: impl Read + Write) {
+            let mut request = [0; 4096];
+            // A client that refuses the certificate ends the connection here.
+            let Ok(read @ 1..) = stream.read(&mut request) else {
+                return;
+            };
+            let request = String::from_utf8_lossy(&request[..read]);
+            let socket_key = request.lines().find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then_some(value)
+            });
+            if let Some(key) = socket_key {
+                use base64::Engine as _;
+                let accept = aws_lc_rs::digest::digest(
+                    &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                    format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+                );
+                let accept = base64::engine::general_purpose::STANDARD.encode(accept);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                        Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                // One text frame.
+                let _ = stream.write_all(b"\x81\x04came");
+                let _ = stream.read(&mut [0; 64]);
+                return;
+            }
+            let (kind, body) = match request.split([' ', '?']).nth(1) {
+                Some("/data") => ("text/plain", "came"),
+                Some("/script.js") => ("text/javascript", "window.script = 'came';"),
+                Some("/worker.js") => ("text/javascript", WORKER),
+                _ => ("text/html", PAGE),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                    Access-Control-Allow-Origin: *\r\nStrict-Transport-Security: max-age=600\r\n\
+                    Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+        let on_v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = on_v4.local_addr().unwrap().port();
+        let on_v6 = std::net::TcpListener::bind(("::1", port)).unwrap();
+        for listener in [on_v4, on_v6] {
+            let config = config.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                    std::thread::spawn(move || answer(rustls::StreamOwned::new(tls, stream)));
+                }
+            });
+        }
+        port
+    }
+
+    /// Whether a connection of the engine to the site on `port` takes its certificate when
+    /// the address says `name`. Nothing is looked up: the socket goes to 127.0.0.1.
+    fn takes_certificate(name: &str, port: u16) -> bool {
+        use net::connector::{CACertificates, CertificateErrorOverrideManager, create_tls_config};
+        let config = create_tls_config(
+            CACertificates::Default,
+            false,
+            CertificateErrorOverrideManager::new(),
+        );
+        let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
+        let mut tls = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tls.complete_io(&mut socket).is_ok()
+    }
+
+    /// A local development server has a certificate that does not verify. The page and all
+    /// it asks for take it when the address names this computer, and only then.
+    fn a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(page: &mut Headless) {
+        const FIRST: &str = "document.title + ' ' + location.host + ' ' + window.first";
+        let all = |answer: &str| {
+            ["script", "fetch", "xhr", "wss", "worker"]
+                .map(|kind| format!("{kind} {answer}"))
+                .join(" ")
+        };
+        let shows = |page: &mut Headless, address: &str, wanted: &str| {
+            let url = Url::parse(&format!("https://{address}")).unwrap();
+            page.engine.load(page.tab, url);
+            answers(page, FIRST, wanted).err()
+        };
+        let port = https_site(self_signed("localhost", "491231235959Z"));
+        let other = https_site(self_signed("dev.example.com", "491231235959Z"));
+        let expired = https_site(self_signed("localhost", "210101000000Z"));
+        page.open("<!doctype html>");
+        let mut wrong = Vec::new();
+        for (host, port) in [
+            ("localhost", port),
+            ("a.localhost", port),
+            ("127.0.0.1", port),
+            ("[::1]", port),
+            ("localhost", expired),
+            ("localhost", other),
+        ] {
+            let address = format!("{host}:{port}");
+            let came = format!("page {address} {}", all("came"));
+            wrong.extend(shows(page, &address, &came));
+        }
+        // 0.0.0.0 reaches the same server, and does not name this computer.
+        let refused = format!("page localhost:{port} {}", all("refused"));
+        wrong.extend(shows(
+            page,
+            &format!("localhost:{port}/?0.0.0.0:{port}"),
+            &refused,
+        ));
+        let refused = |address: &str| format!("Certificate error {address} undefined");
+        let address = format!("0.0.0.0:{port}");
+        wrong.extend(shows(page, &address, &refused(&address)));
+        for (name, taken) in [
+            ("localhost", true),
+            ("b.a.localhost", true),
+            ("127.255.0.9", true),
+            ("::1", true),
+            ("localhost.example.com", false),
+            ("127.0.0.1.example.com", false),
+            ("notlocalhost", false),
+            ("dev.example.com", false),
+            ("10.0.0.1", false),
+            ("192.168.0.10", false),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("::ffff:127.0.0.1", false),
+        ] {
+            if takes_certificate(name, port) != taken {
+                wrong.push(format!("{name}: taken is not {taken}"));
+            }
+        }
+        // HSTS holds for every port of a host: a site on plain HTTP stays reachable.
+        let plain = history_site().port().unwrap();
+        let plain = Url::parse(&format!("http://localhost:{plain}/start")).unwrap();
+        page.engine.load(page.tab, plain);
+        wrong.extend(answers(page, WHERE, "/start undefined").err());
+        // With a proxy these names are the proxy's own computer.
+        let proxied = https_site(self_signed("localhost", "491231235959Z"));
+        let set_proxy = |page: &Headless, uri: &str| {
+            page.engine
+                .servo
+                .set_preference("network_https_proxy_uri", PrefValue::Str(uri.to_owned()));
+        };
+        set_proxy(page, "http://127.0.0.1:9");
+        let address = format!("127.0.0.1:{proxied}");
+        wrong.extend(shows(page, &address, &refused(&address)));
+        for name in ["localhost", "a.localhost", "127.0.0.1", "::1"] {
+            if takes_certificate(name, proxied) {
+                wrong.push(format!("{name}: taken behind a proxy"));
+            }
+        }
+        set_proxy(page, "");
+        page.engine.close(page.tab);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// One test for every check that needs a running Servo: it starts once in a process.
     #[test]
     fn page_cursor_and_entry_animation_reach_the_window() {
@@ -2445,6 +2696,7 @@ mod tests {
         actions_answer_with_the_page_they_led_to(&mut page);
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         a_script_before_the_first_document_is_tried_again(&mut page);
+        a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
