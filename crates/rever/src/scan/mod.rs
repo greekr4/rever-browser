@@ -98,8 +98,12 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(4 * 60);
 /// How long the escalation phase may take to prove an impact. It used to have no
 /// cap, and on 2026-11-30 it was still running when the measurement gave up.
 const ESCALATE_DEADLINE: Duration = Duration::from_secs(4 * 60);
-/// Endpoints one scan probes at most.
+/// Endpoints that get a model session of their own at most: each takes up to
+/// [`PROBE_DEADLINE`].
 const PROBE_CAP: usize = 30;
+/// Endpoints the machine probes at most. A probe is a few requests and no model: 30
+/// endpoints of the lab took 5 seconds on 2026-12-23.
+const MACHINE_PROBE_CAP: usize = 100;
 /// How long the phases before the workers may take. They run one after another and
 /// hold everything up: on 2026-11-30 the alternate tenant took 6.6 minutes and the
 /// discovery 9.7 minutes on one fixture, before a single page was looked at.
@@ -1026,6 +1030,8 @@ pub struct ScanRun {
     /// Per endpoint the machine probed: the checks that fired in it (empty when none
     /// did). A model probe of that endpoint is asked for the rest.
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
+    /// What a cap kept from being probed: its text key, how many and the cap.
+    cuts: Vec<(&'static str, usize, usize)>,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
     /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
@@ -1193,6 +1199,7 @@ impl ScanRun {
             probe_notes: Default::default(),
             probe_checks: Vec::new(),
             probe_fired: Default::default(),
+            cuts: Vec::new(),
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
@@ -1371,6 +1378,7 @@ impl ScanRun {
                     && match self.purpose {
                         ScanPurpose::RedTeam => {
                             !crate::scan_report::hidden_endpoint(&ep.method, &ep.path)
+                                && !rever_core::traffic::only_missing(&ep.statuses)
                         }
                         ScanPurpose::ApiScan => {
                             crate::scan_report::api_endpoint(ep, self.since_ms)
@@ -2385,6 +2393,7 @@ impl ScanRun {
         let mut fired = 0;
         let mut candidates = 0;
         let mut told = 0;
+        let mut sessions: Vec<(bool, String)> = Vec::new();
         let mut refused = 0;
         let mut first_refusal: Option<String> = None;
         for ProbePlan {
@@ -2443,8 +2452,14 @@ impl ScanRun {
                     ),
                 );
             }
-            self.queue.push_back(Job::new(endpoint));
+            sessions.push((notes.is_empty(), endpoint));
         }
+        // An endpoint where a probe said something comes before one that is only judged.
+        sessions.sort_by_key(|(quiet, _)| *quiet);
+        self.cut("scan.cut.sessions", sessions.len(), PROBE_CAP);
+        sessions.truncate(PROBE_CAP);
+        self.queue
+            .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
         let first = first_refusal
             .map(|refusal| format!("; first: {refusal}"))
             .unwrap_or_default();
@@ -3638,8 +3653,18 @@ impl ScanRun {
         actions: &mut Vec<ScanAction>,
     ) {
         let site = scope_key(&self.target).unwrap_or_default();
-        let mut endpoints = api_endpoints(captured, &site, PROBE_CAP);
-        endpoints = merge_query_endpoints(endpoints, &self.links, PROBE_CAP);
+        let mut endpoints = api_endpoints(captured, &site, usize::MAX);
+        endpoints = merge_query_endpoints(endpoints, &self.links, usize::MAX);
+        // Where a probe is really sent (a disposable target), the machine runs the
+        // probes that are only a tool call.
+        let machine = self.aggressive && self.intensity == "full";
+        let cap = if machine {
+            MACHINE_PROBE_CAP
+        } else {
+            PROBE_CAP
+        };
+        self.cut("scan.cut.endpoints", endpoints.len(), cap);
+        endpoints.truncate(cap);
         if endpoints.is_empty() {
             self.unanswered(
                 "collect",
@@ -3652,11 +3677,10 @@ impl ScanRun {
             None,
         );
         self.trace("phase collect");
-        // Where a probe is really sent (a disposable target), the machine runs the
-        // probes that are only a tool call. A model session then goes to an endpoint
-        // where one fired: on 2026-11-30 sixteen sessions of four minutes each
-        // added two findings, and the scan did not end inside thirty minutes.
-        if self.aggressive && self.intensity == "full" {
+        // A model session then goes to an endpoint where a machine probe fired: on
+        // 2026-11-30 sixteen sessions of four minutes each added two findings, and the
+        // scan did not end inside thirty minutes.
+        if machine {
             let mut all = Vec::new();
             self.probe_plan = endpoints
                 .iter()
@@ -3680,6 +3704,28 @@ impl ScanRun {
         }
         self.queue = endpoints.into_iter().map(Job::new).collect();
         self.start_probe_workers(spawn);
+    }
+
+    /// Say what `cap` leaves out of `total`, here and in the report ([`Self::notes`]).
+    fn cut(&mut self, key: &'static str, total: usize, cap: usize) {
+        let left = total.saturating_sub(cap);
+        if left == 0 {
+            return;
+        }
+        self.log(LineKind::Phase, cut_line(Lang::En, key, left, cap), None);
+        match self.cuts.iter_mut().find(|cut| cut.0 == key) {
+            Some(cut) => cut.1 += left,
+            None => self.cuts.push((key, left, cap)),
+        }
+    }
+
+    /// What the reports of the scan say above its findings, a few sentences each: what a
+    /// cap left out.
+    pub fn notes(&self, lang: Lang) -> Vec<String> {
+        self.cuts
+            .iter()
+            .map(|&(key, left, cap)| cut_line(lang, key, left, cap))
+            .collect()
     }
 
     /// Start the endpoint probes that are queued, and the hidden-path sweep.
@@ -3758,14 +3804,16 @@ impl ScanRun {
         self.capture.lock().unwrap().finish();
         match report {
             Ok(report) => {
-                self.report = if self.tools_unavailable {
-                    format!(
-                        "> {}\n\n{report}",
-                        Lang::detect().t("scan.report.toolsUnavailable")
-                    )
-                } else {
-                    report
-                };
+                let lang = Lang::detect();
+                let blind = self
+                    .tools_unavailable
+                    .then(|| lang.t("scan.report.toolsUnavailable").to_owned());
+                self.report = blind
+                    .into_iter()
+                    .chain(self.notes(lang))
+                    .map(|note| format!("> {note}\n\n"))
+                    .chain([report])
+                    .collect();
                 let warnings = if self.warnings > 0 {
                     format!(" ({} warning(s))", self.warnings)
                 } else {
@@ -3993,6 +4041,15 @@ impl ScanRun {
         scan
     }
 
+    /// `--ui-shot`: a cut for the log and the report of a finished scan.
+    pub(crate) fn ui_shot_notes(&mut self) {
+        self.cut(
+            "scan.cut.endpoints",
+            MACHINE_PROBE_CAP + 12,
+            MACHINE_PROBE_CAP,
+        );
+    }
+
     /// Keep the first card live across pumps without running a scan or starting a session.
     pub(crate) fn ui_shot_cursor(&mut self, now: Instant, action: Option<&str>) {
         let agent = &mut self.agent_tabs[0];
@@ -4165,6 +4222,13 @@ impl ScanRun {
         );
         turn.cut();
     }
+}
+
+/// A [`ScanRun::cut`] as the log and the reports say it.
+fn cut_line(lang: Lang, key: &'static str, left: usize, cap: usize) -> String {
+    lang.t(key)
+        .replace("{n}", &left.to_string())
+        .replace("{cap}", &cap.to_string())
 }
 
 #[cfg(test)]
@@ -4441,16 +4505,54 @@ mod tests {
             ),
         ];
         // Three of one path are three endpoints; the successful capture stands for them.
+        // The plain read comes last: it has nothing to put a value in.
         assert_eq!(
             api_endpoints(&store, &site, 30),
             [
                 "GET https://shop.example.test/api/orders?id=2",
-                "GET https://shop.example.test/api/orders",
                 "POST https://shop.example.test/api/orders",
                 "GET https://shop.example.test/api/orders?page=2",
+                "GET https://shop.example.test/api/orders",
             ]
         );
         assert_eq!(api_endpoints(&store, &site, 2).len(), 2);
+    }
+
+    // The lab scan of 2026-12-23: 19 of its 30 probe slots went to addresses a worker
+    // had guessed, and `POST /search` waited behind them unprobed.
+    #[test]
+    fn an_address_that_only_answered_404_takes_no_probe_slot() {
+        let site = scope_key("http://127.0.0.1:8099/").unwrap();
+        let url = |path: &str| format!("http://127.0.0.1:8099{path}");
+        let mut store: Vec<CapturedRequest> = (0..30)
+            .map(|n| api_call("g", "GET", &url(&format!("/guess/{n}")), Some(404)))
+            .collect();
+        store.push(api_call("s", "POST", &url("/search"), Some(200)));
+        // Every other answer says the address is there, and so may one with no answer.
+        for (path, status) in [
+            ("/admin", Some(401)),
+            ("/admin/users", Some(403)),
+            ("/api/login", Some(405)),
+            ("/api/report", Some(500)),
+            ("/api/slow", None),
+        ] {
+            store.push(api_call("r", "GET", &url(path), status));
+        }
+        // It answered once, so the 404 before it was about something else.
+        store.push(api_call("t", "GET", &url("/api/item"), Some(404)));
+        store.push(api_call("t", "GET", &url("/api/item"), Some(200)));
+        assert_eq!(
+            api_endpoints(&store, &site, 30),
+            [
+                "POST http://127.0.0.1:8099/search",
+                "GET http://127.0.0.1:8099/admin",
+                "GET http://127.0.0.1:8099/admin/users",
+                "GET http://127.0.0.1:8099/api/login",
+                "GET http://127.0.0.1:8099/api/report",
+                "GET http://127.0.0.1:8099/api/slow",
+                "GET http://127.0.0.1:8099/api/item",
+            ]
+        );
     }
 
     #[test]
@@ -4506,8 +4608,8 @@ mod tests {
         assert_eq!(
             api_endpoints(&store, &site, 30),
             [
-                "GET https://shop.example.test/api/poll",
                 "GET https://shop.example.test/api/items?page=2#top",
+                "GET https://shop.example.test/api/poll",
             ]
         );
     }
@@ -5614,6 +5716,29 @@ mod tests {
     }
 
     #[test]
+    fn a_fired_endpoint_keeps_its_model_session_when_the_judged_ones_fill_the_cap() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        scan.probe_plan = (0..=PROBE_CAP)
+            .map(|at| ProbePlan {
+                endpoint: format!("GET http://a.test/{at}"),
+                indices: vec![at],
+                judged: true,
+            })
+            .collect();
+        let mut outcomes = vec![Ok(r#"{"sqli": false}"#.to_owned()); PROBE_CAP];
+        outcomes.push(Ok(r#"{"sqli": true}"#.to_owned()));
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(outcomes);
+        let queue = queued(&scan);
+        assert_eq!(queue.len(), PROBE_CAP);
+        assert_eq!(queue[0].0, format!("GET http://a.test/{PROBE_CAP}"));
+        assert_eq!(
+            scan.notes(Lang::En),
+            ["Endpoints only the machine probed: 1. A model checks at most 30."]
+        );
+    }
+
+    #[test]
     fn an_endpoint_with_a_judged_check_gets_a_model_probe_even_when_nothing_fired() {
         assert!(!needs_model_probe("GET", "http://a.test/api/orders?id=1"));
         // A file path and a stored write (any request with a body) are judged. A
@@ -6078,8 +6203,8 @@ mod tests {
         assert_eq!(
             api_endpoints(&store, &site, 30),
             vec![
-                "GET http://localhost:3000/v1/users/me".to_owned(),
                 "GET http://127.0.0.1:3000/v1/jobs?page=1".to_owned(),
+                "GET http://localhost:3000/v1/users/me".to_owned(),
                 "GET http://localhost:8080/v1/users/me".to_owned(),
             ]
         );

@@ -286,11 +286,7 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "Static files and preflights ({n})",
         "정적 파일과 사전 요청 ({n}개)",
     ),
-    (
-        "apimap.hiddenStatic",
-        "{n} static hidden",
-        "정적 {n}개 숨김",
-    ),
+    ("apimap.hiddenStatic", "{n} hidden", "{n}개 숨김"),
     ("apimap.hideStatic", "Hide static", "정적 숨기기"),
     ("chat.tools.ran", "Ran {n} tools", "도구 {n}개 실행함"),
     (

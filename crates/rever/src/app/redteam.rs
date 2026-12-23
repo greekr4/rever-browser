@@ -792,14 +792,19 @@ impl Browser {
             scan.fenced(),
             now_ms(),
         );
-        crate::scan_report::report_input(
+        let mut captured = rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
+        captured.apply(&self.stores.traffic.lock().unwrap());
+        let mut input = crate::scan_report::report_input(
             meta,
             target,
             &scan.capture.lock().unwrap().map.sorted(),
+            captured.entries(),
             self.stores.client.read(cx).shelf().sites(),
             findings,
             scan.report.clone(),
-        )
+        );
+        input.notes = scan.notes(self.lang);
+        input
     }
 
     /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
@@ -841,6 +846,7 @@ impl Browser {
         let mut scan = crate::scan::ScanRun::new(target, 8, "full");
         // Machine findings are persisted without the scan counting them.
         scan.findings = 2;
+        scan.ui_shot_notes();
         // A running scan told to stop: two pumps take it through the report to its end,
         // the path a real scan ends on. No worker starts before the stop.
         scan.stop();

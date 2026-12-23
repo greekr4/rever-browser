@@ -203,12 +203,15 @@ impl Folded {
         self.keys.get(key).map_or(key, String::as_str)
     }
 
-    /// Whether "hide static" hides the row ([`rever_core::traffic::hidden_map_endpoint`]).
+    /// Whether "hide static" hides the row ([`rever_core::traffic::hidden_map_endpoint`]):
+    /// that, or an address that is not there.
     pub fn is_noise(&self, row: &ApiEndpoint) -> bool {
-        self.noise
-            .get(&row.key)
-            .copied()
-            .unwrap_or_else(|| rever_core::traffic::hidden_map_endpoint(&row.method, &row.path))
+        rever_core::traffic::only_missing(&row.statuses)
+            || self
+                .noise
+                .get(&row.key)
+                .copied()
+                .unwrap_or_else(|| rever_core::traffic::hidden_map_endpoint(&row.method, &row.path))
     }
 }
 
@@ -2597,6 +2600,15 @@ mod tests {
             );
         }
         assert!(!folded.is_noise(&endpoint("GET", "https://a.test", "/api/cart?file=a.js", 1)));
+        // A guess that only ever answered 404 is no endpoint. One other answer makes it one.
+        let answered = |statuses: &[u16]| ApiEndpoint {
+            statuses: statuses.to_vec(),
+            ..endpoint("GET", "https://a.test", "/api/admin", 1)
+        };
+        assert!(folded.is_noise(&answered(&[404])));
+        for statuses in [&[404, 200][..], &[401], &[405], &[500], &[]] {
+            assert!(!folded.is_noise(&answered(statuses)), "{statuses:?}");
+        }
     }
 
     #[test]

@@ -793,6 +793,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "스캔할 사이트 URL",
     ),
     ("scan.bar.start", "Start", "시작"),
+    (
+        "scan.cut.endpoints",
+        "Endpoints not probed: {n}. One scan probes at most {cap}.",
+        "점검하지 못한 엔드포인트가 {n}개 있습니다. 한 번에 최대 {cap}개까지 점검합니다.",
+    ),
+    (
+        "scan.cut.sessions",
+        "Endpoints only the machine probed: {n}. A model checks at most {cap}.",
+        "자동 점검만 한 엔드포인트가 {n}개 있습니다. 모델은 최대 {cap}개까지 점검합니다.",
+    ),
     ("scan.log.altResult", "{state}", "{state}"),
     (
         "scan.log.altTenant",
