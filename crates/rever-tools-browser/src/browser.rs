@@ -30,9 +30,10 @@ use crate::cdp_eval::{eval_in_page, visualize};
 use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
-    Settle, click_ref, click_ref_in, click_ref_with, click_selector, drag_ref, draw_on_ref,
-    hover_ref, hover_selector, navigate_history_in, refuse_secret_focus, scroll_in, snapshotter,
-    snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref, wait_for_settle_in,
+    Settle, click_ref, click_ref_in, click_ref_with, click_selector, described, drag_ref,
+    draw_on_ref, hover_ref, hover_selector, navigate_history_in, refuse_secret_focus, scroll_in,
+    snapshotter, snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref,
+    wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Mouse, Point, is_named_key, named_keys};
 use crate::markdown;
@@ -1414,11 +1415,14 @@ gesture_tool!(
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let picked = snapshotter_for(ctx, Some(tab.index))
+        let snapshotter = snapshotter_for(ctx, Some(tab.index));
+        let what = snapshotter.ref_entry(r).as_ref().map(described);
+        let picked = snapshotter
             .select_ref(tab.browser.as_ref(), r, &values)
             .await
             .inspect_err(|_| gate.failed(ctx, &tab))?;
-        let action = format!("selected {} in {r}", picked.join(", "));
+        let what = what.map_or_else(String::new, |what| format!(" ({what})"));
+        let action = format!("selected {} in {r}{what}", picked.join(", "));
         let before = held.done();
         let after = Some((&before, Expect::STEP));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
@@ -3434,7 +3438,7 @@ mod tests {
         let text = select_in(&ctx, 2).await;
         assert_eq!(
             (
-                text.starts_with("selected M in r1\n"),
+                text.starts_with("selected M in r1 ("),
                 tabs.each_ref().map(|tab| selects(tab))
             ),
             (true, [0, 1])

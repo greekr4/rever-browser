@@ -141,7 +141,7 @@ fn entry_of(snapshotter: &Snapshotter, r: &str) -> Result<RefEntry, String> {
 }
 
 /// `button "Save"`: what a ref is, for the result line of a background tab action.
-fn described(entry: &RefEntry) -> String {
+pub(crate) fn described(entry: &RefEntry) -> String {
     if entry.name.is_empty() {
         entry.role.clone()
     } else {
