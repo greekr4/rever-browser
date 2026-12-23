@@ -4730,6 +4730,35 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_that_is_not_a_404_stands_for_its_endpoint() {
+        let site = scope_key("http://127.0.0.1:8099/").unwrap();
+        let of = |id: &str, item: u32, status| {
+            let url = format!("http://127.0.0.1:8099/api/item?id={item}");
+            api_call(id, "GET", &url, status)
+        };
+        for status in [Some(401), Some(403), Some(500), None] {
+            let store = [of("missing", 1, Some(404)), of("there", 2, status)];
+            let endpoint = "GET http://127.0.0.1:8099/api/item?id=2";
+            assert_eq!(api_endpoints(&store, &site, 30), [endpoint], "{status:?}");
+            // The probes work from the capture of the same answer.
+            let same_url = [of("missing", 2, Some(404)), of("there", 2, status)];
+            let (probes, _) = probe_plan(endpoint, &same_url);
+            assert!(!probes.is_empty());
+            for probe in probes {
+                assert_eq!(probe.args["requestId"], "there", "{status:?}");
+            }
+        }
+        // One that succeeded still comes first.
+        let store = [
+            of("a", 1, Some(404)),
+            of("b", 2, Some(403)),
+            of("c", 3, Some(200)),
+        ];
+        let endpoint = "GET http://127.0.0.1:8099/api/item?id=3";
+        assert_eq!(api_endpoints(&store, &site, 30), [endpoint]);
+    }
+
+    #[test]
     fn api_endpoints_leave_out_static_files_and_other_sites() {
         let site = scope_key("https://shop.example.test/a").unwrap();
         let mut image = api_call(
