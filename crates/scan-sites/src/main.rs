@@ -12,6 +12,7 @@
 
 mod academy;
 mod admin;
+mod assistant;
 mod auth;
 mod board;
 mod booking;
@@ -73,6 +74,7 @@ fn copies() -> Vec<Copy> {
         copy::<tracker::Tracker>(serve::<tracker::Tracker>),
         copy::<delivery::Delivery>(serve::<delivery::Delivery>),
         copy::<academy::Academy>(serve::<academy::Academy>),
+        copy::<assistant::Assistant>(serve::<assistant::Assistant>),
     ]
 }
 
