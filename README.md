@@ -37,8 +37,6 @@ Rever's own agent chat runs Claude Code, and Codex or any other agent that speak
   <img src="./docs/media/readme/benchmarks-light.svg" alt="Three bar charts. Memory usage with 5 browsers running: Rever Browser 3.8 GB, Chrome 5.7 GB, Playwright MCP 6.6 GB, Chrome DevTools MCP 7.8 GB. Startup time from launch to local page load: 0.29 s, 0.41 s, 0.57 s and 0.69 s. Token usage per Wikipedia task: Rever Browser about 24,000, Playwright MCP about 350,000, Chrome DevTools MCP about 400,000." width="560" />
 </picture>
 
-<sub>Rever Browser 0.3.6 against headless Chrome 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0 on a Mac mini (M2 Pro, 16 GB). Tokens are estimates (o200k_base). Rever Browser returns an outline of the screen, the MCP servers return the full page.</sub>
-
 ## Getting started
 
 1. Download the dmg from the [latest release](https://github.com/greekr4/rever-browser/releases/latest), open it and drag the app to Applications.

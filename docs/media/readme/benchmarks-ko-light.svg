@@ -30,7 +30,7 @@
 <text x="470.0" y="376" fill="#191919" font-size="15" font-weight="400" text-anchor="start">0.69초</text>
 <path d="M181.5 268V386" stroke="#c2c2c2" stroke-width="1"/>
 <text x="0" y="435" fill="#191919" font-size="18" font-weight="600" text-anchor="start">토큰 사용량</text>
-<text x="0" y="458" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">위키백과 작업 1건당 도구 응답</text>
+<text x="0" y="458" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">위키백과 작업 1건당 도구 응답 (추정)</text>
 <text x="172" y="494" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
 <path d="M182 481h12.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-12.8z" fill="#257de0"/>
 <text x="206.8" y="495" fill="#191919" font-size="15" font-weight="600" text-anchor="start">~24,000</text>

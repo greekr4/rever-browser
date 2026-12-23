@@ -30,7 +30,7 @@
 <text x="470.0" y="376" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.69 s</text>
 <path d="M181.5 268V386" stroke="#474747" stroke-width="1"/>
 <text x="0" y="435" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Token usage</text>
-<text x="0" y="458" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Tool output per Wikipedia task</text>
+<text x="0" y="458" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Tool output per Wikipedia task (estimate)</text>
 <text x="172" y="494" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
 <path d="M182 481h12.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-12.8z" fill="#338ced"/>
 <text x="206.8" y="495" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">~24,000</text>
