@@ -5213,6 +5213,9 @@ impl Browser {
                         .held_refusal(&command)
                         .filter(|_| external)
                         .or_else(|| self.agent_refusal(caller, &command, acting))
+                        .or_else(|| {
+                            tab_control::no_page_refusal(self.tabs[self.active].kind, &command)
+                        })
                     {
                         command.refuse(error);
                         continue;

@@ -335,6 +335,26 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
     }
 }
 
+/// Why a page command that names no tab cannot run: the tab in front is drawn by the app
+/// (the view of a running scan) and has no page.
+pub(crate) fn no_page_refusal(front: TabKind, command: &Command) -> Option<String> {
+    let front_page = matches!(
+        command,
+        Command::Navigate(None, ..)
+            | Command::Back(None, _)
+            | Command::Forward(None, _)
+            | Command::Input(None, ..)
+            | Command::EvaluateIn(None, ..)
+            | Command::FrameOf(None, ..)
+            | Command::Screenshot(None, ..)
+    );
+    (front_page && front != TabKind::Web).then(|| {
+        "The tab in front is not a web page. Pass \"tab\" with the number of a page tab \
+         (browser_tabs lists them) or open one with browser_tabs."
+            .to_owned()
+    })
+}
+
 /// The slots of the agent tabs, those of gone agents too.
 fn agent_tabs(tabs: &[Tab]) -> impl Iterator<Item = Option<Slot>> + '_ {
     tabs.iter()
@@ -873,6 +893,27 @@ mod tests {
         );
         let (answer, _) = futures::channel::oneshot::channel();
         assert_eq!(command_reach(&Command::Tabs(answer)), (None, false));
+    }
+
+    #[test]
+    fn a_page_command_without_a_tab_is_told_to_name_one_while_the_scan_view_is_in_front() {
+        let read = |target| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::EvaluateIn(target, None, "document.title".into(), answer)
+        };
+        let refusal = no_page_refusal(TabKind::Scan, &read(None)).unwrap();
+        assert!(refusal.contains("Pass \"tab\""), "{refusal}");
+        assert_eq!(
+            no_page_refusal(TabKind::Scan, &read(Some(Target::Number(3)))),
+            None
+        );
+        assert_eq!(no_page_refusal(TabKind::Web, &read(None)), None);
+        // What the tab in front is can be asked of any tab.
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(
+            no_page_refusal(TabKind::Scan, &Command::Page(None, answer)),
+            None
+        );
     }
 
     #[test]
