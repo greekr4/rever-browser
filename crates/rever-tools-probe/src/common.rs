@@ -192,6 +192,15 @@ fn json_slot_to_marker(body: &str, param: &str) -> Option<String> {
     serde_json::to_string(&parsed).ok()
 }
 
+/// The name of the field `param` ([`json_fields`]): the last step of a pointer that is no
+/// place in a list. `/redirect/0` is an item of `redirect`.
+pub fn field_name(param: &str) -> &str {
+    param
+        .rsplit('/')
+        .find(|step| !step.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or(param)
+}
+
 /// Whether `pairs` (`a=1&b=2`) has a field named `param`, as written or as encoded.
 fn has_pair(pairs: &str, param: &str) -> bool {
     let encoded = encode_uri_component(param);
@@ -200,6 +209,14 @@ fn has_pair(pairs: &str, param: &str) -> bool {
         .filter(|pair| !pair.is_empty())
         .filter_map(|pair| pair.split('=').next())
         .any(|name| name == param || name == encoded)
+}
+
+/// Whether `pair` (`a=1`) of a form body is the field `param`, named as written or decoded.
+fn is_form_field(pair: &str, param: &str) -> bool {
+    let name = pair.split('=').next().unwrap_or(pair);
+    !name.is_empty()
+        && (name == param
+            || url::form_urlencoded::parse(name.as_bytes()).any(|(decoded, _)| decoded == param))
 }
 
 /// Whether the query of `url` has the parameter `param`. A search of the address for
@@ -221,8 +238,11 @@ pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> b
     }
     // JSON first: a value like "a&q=1" in it reads as a form field too.
     let marked = body.as_deref().and_then(|body| {
-        json_slot_to_marker(body, param)
-            .or_else(|| has_pair(body, param).then(|| form_slot_to_marker(body, param)))
+        json_slot_to_marker(body, param).or_else(|| {
+            let mut pairs = body.split('&');
+            let found = pairs.any(|pair| is_form_field(pair, param));
+            found.then(|| form_slot_to_marker(body, param))
+        })
     });
     let found = marked.is_some();
     if found {
@@ -245,8 +265,8 @@ pub fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String>
             .find_map(|(name, value)| (name == param).then_some(value));
     }
     body.split('&').find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == param).then(|| value.to_owned())
+        let (_, value) = pair.split_once('=')?;
+        is_form_field(pair, param).then(|| value.to_owned())
     })
 }
 
@@ -280,19 +300,17 @@ pub fn form_slot_to_marker(body: &str, param: &str) -> String {
     if let Some(json) = json_slot_to_marker(body, param) {
         return json;
     }
-    let encoded = encode_uri_component(param);
-    let re = Regex::new(&format!(r"(^|&){}=[^&]*", regex::escape(param))).expect("valid");
-    let marked = if re.is_match(body) {
-        re.replace(body, |caps: &regex::Captures| {
-            format!("{}{}=§", &caps[1], encoded)
-        })
-        .into_owned()
-    } else if body.is_empty() {
-        format!("{encoded}=§")
-    } else {
-        format!("{body}&{encoded}=§")
-    };
-    fill_empty_fields(&marked)
+    let mut pairs: Vec<String> = body
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match pairs.iter_mut().find(|pair| is_form_field(pair, param)) {
+        // Its name stays as written: encoding it again makes another field of it.
+        Some(pair) => *pair = format!("{}=§", pair.split('=').next().unwrap_or_default()),
+        None => pairs.push(format!("{}=§", encode_uri_component(param))),
+    }
+    fill_empty_fields(&pairs.join("&"))
 }
 
 /// Replace each `name=` segment with an empty value by `name=reverprobe`, where
@@ -317,8 +335,9 @@ fn fill_empty_fields(body: &str) -> String {
 /// sibling (`user` vs `username`) is left alone.
 pub fn inject_kv(s: &str, param: &str, replacement: &str) -> String {
     let re = Regex::new(&format!(
-        r"(^|&){}(\[[^\]]*\])?=[^&]*",
-        regex::escape(param)
+        r"(^|&)(?:{}|{})(\[[^\]]*\])?=[^&]*",
+        regex::escape(param),
+        regex::escape(&encode_uri_component(param))
     ))
     .expect("valid");
     if re.is_match(s) {
@@ -412,6 +431,36 @@ mod tests {
             &mut None,
             "q"
         ));
+    }
+
+    #[test]
+    fn a_form_field_is_replaced_by_its_decoded_and_by_its_written_name() {
+        const BODY: &str = "a=1&user%5Bname%5D=lab&first+name=x";
+        let rows = [
+            ("user[name]", "a=1&user%5Bname%5D=§&first+name=x"),
+            ("user%5Bname%5D", "a=1&user%5Bname%5D=§&first+name=x"),
+            ("first name", "a=1&user%5Bname%5D=lab&first+name=§"),
+        ];
+        for (param, want) in rows {
+            assert_eq!(form_slot_to_marker(BODY, param), want, "{param}");
+            let (mut url, mut body) = ("https://x.test/a".to_owned(), Some(BODY.to_owned()));
+            assert!(mark_param(&mut url, &mut body, param), "{param}");
+            assert_eq!(body.as_deref(), Some(want), "{param}");
+        }
+        assert_eq!(
+            param_value("https://x.test/a", Some(BODY), "user[name]").as_deref(),
+            Some("lab")
+        );
+        // nosqli puts its own pair in place of the field.
+        assert_eq!(
+            inject_kv("a=1&user%5Bname%5D=lab", "user[name]", "user[name][$ne]=z"),
+            "a=1&user[name][$ne]=z"
+        );
+        // A field that only starts like it stays as it is.
+        assert_eq!(
+            form_slot_to_marker("user%5Bname%5Dx=1", "user[name]"),
+            "user%5Bname%5Dx=1&user%5Bname%5D=§"
+        );
     }
 
     #[test]

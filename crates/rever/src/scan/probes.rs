@@ -254,8 +254,7 @@ pub fn probes_for(
         ] {
             add(tool, with(Some(&param)), check);
         }
-        let field = name.rsplit('/').next().unwrap_or(&name);
-        if is_redirect_param(field) {
+        if is_redirect_param(rever_tools_probe::field_name(&name)) {
             add("open_redirect_probe", with(Some(&param)), "open_redirect");
         }
         if ssrf_names.contains(&name) {

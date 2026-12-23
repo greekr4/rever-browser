@@ -37,7 +37,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::args::{text, validate};
-use crate::common::{apply_payload, is_form_urlencoded, json_fields, mark_param, param_value};
+use crate::common::{
+    apply_payload, field_name, is_form_urlencoded, json_fields, mark_param, param_value,
+};
 use crate::{pretty, schema};
 
 const RAW_TIMEOUT: Duration = Duration::from_secs(8);
@@ -160,9 +162,8 @@ fn host_like(hostport: &str) -> bool {
 pub fn ssrf_url_params(url: &str, body: Option<&str>) -> Vec<String> {
     let mut names = Vec::new();
     let mut consider = |name: String, value: &str| {
-        // The last step of a JSON pointer is the field's own name.
-        let field = name.rsplit('/').next().unwrap_or(&name);
-        if is_ssrf_param(field) && looks_like_url_value(value) && !names.contains(&name) {
+        if is_ssrf_param(field_name(&name)) && looks_like_url_value(value) && !names.contains(&name)
+        {
             names.push(name);
         }
     };
@@ -624,6 +625,12 @@ mod tests {
         assert_eq!(
             ssrf_url_params("https://x/p", Some(json)),
             vec!["/hook/webhook".to_owned()]
+        );
+        // The items of a list have the name of their list.
+        let list = r#"{"hook":{"webhook":["https://10.0.0.1/h"]},"0":"https://10.0.0.1/n"}"#;
+        assert_eq!(
+            ssrf_url_params("https://x/p", Some(list)),
+            vec!["/hook/webhook/0".to_owned()]
         );
     }
 

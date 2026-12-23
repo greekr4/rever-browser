@@ -5238,6 +5238,29 @@ mod tests {
         );
         assert!(form.iter().any(|probe| probe.tool == "open_redirect_probe"
             && probe.args == json!({ "requestId": "r2", "param": "return" })));
+        // The items of a list have the name of their list.
+        let list = probes_for(
+            "POST http://a.test/login",
+            "POST",
+            "http://a.test/login",
+            "r4",
+            Some(r#"{"redirect":["/home"],"next":{"0":["/a"]},"ids":[1]}"#),
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        let fields: Vec<&Value> = list
+            .iter()
+            .filter(|probe| probe.tool == "open_redirect_probe")
+            .map(|probe| &probe.args["param"])
+            .collect();
+        assert_eq!(fields.len(), 2, "{fields:?}");
+        assert!(fields.contains(&&json!("/redirect/0")), "{fields:?}");
+        assert!(fields.contains(&&json!("/next/0/0")), "{fields:?}");
         // No redirect-like parameter: the probe is never attached.
         let none = probes_for(
             "GET http://a.test/items?q=1&id=2",

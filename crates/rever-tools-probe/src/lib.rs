@@ -9,7 +9,7 @@ use rever_tools_api::tool::ToolRegistry;
 use serde_json::{Value, json};
 
 /// The fields of a JSON body the parameter probes can fill, by the name they take.
-pub use common::{json_fields, json_pointer};
+pub use common::{field_name, json_fields, json_pointer};
 
 /// The narrow GraphQL-endpoint matcher, so the scan attaches `graphql_probe`
 /// only to real GraphQL endpoints.
