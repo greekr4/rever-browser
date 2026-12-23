@@ -1,0 +1,30 @@
+${steps}
+		<p class="lead">신청할 민원은 <b>${name}</b>입니다.</p>
+		<form name="applyForm" method="post" onsubmit="fn_check(); return false;">
+			<input type="hidden" name="minwonId" value="${minwonId}">
+			<input type="hidden" name="agreeYn" value="Y">
+			<div id="stepInput">
+				<p class="note must"><span class="req">*</span> 표시는 필수 입력 항목입니다.</p>
+				<table class="write">
+					<caption class="blind">신청서</caption>
+					<tbody>
+						<tr><th scope="row"><label for="applcntNm">신청인</label> <span class="req">*</span></th><td><input type="text" id="applcntNm" name="applcntNm" value="${applcntNm}" maxlength="20"><p class="err" id="err_applcntNm"></p></td></tr>
+						<tr><th scope="row"><label for="mbtlnum">휴대전화</label> <span class="req">*</span></th><td><input type="text" id="mbtlnum" name="mbtlnum" value="${mbtlnum}" maxlength="13" inputmode="tel" placeholder="010-0000-0000"><p class="err" id="err_mbtlnum"></p></td></tr>
+						<tr><th scope="row"><label for="emailAdres">전자우편</label></th><td><input type="text" id="emailAdres" name="emailAdres" value="${emailAdres}" maxlength="40" class="w300"><p class="err" id="err_emailAdres"></p></td></tr>
+						<tr><th scope="row"><label for="zip">주소</label> <span class="req">*</span></th><td>
+							<p><input type="text" id="zip" name="zip" value="${zip}" class="w80" readonly title="우편번호"> <button type="button" class="btn sm" onclick="fn_zipPopup();">우편번호 찾기</button></p>
+							<p><input type="text" id="adres" name="adres" value="${adres}" class="w300" readonly aria-label="기본 주소"> <input type="text" id="detailAdres" name="detailAdres" value="${detailAdres}" maxlength="40" class="w200" aria-label="상세 주소" placeholder="상세 주소"></p>
+							<p class="err" id="err_zip"></p></td></tr>
+						<tr><th scope="row">결과 수령 방법 <span class="req">*</span></th><td class="radios"><input type="radio" id="way1" name="rceptMthd" value="온라인" checked> <label for="way1">온라인</label> <input type="radio" id="way2" name="rceptMthd" value="우편"> <label for="way2">우편</label> <input type="radio" id="way3" name="rceptMthd" value="방문"> <label for="way3">방문</label></td></tr>
+						<tr><th scope="row"><label for="cn">신청 내용</label> <span class="req">*</span></th><td><textarea id="cn" name="cn" rows="6" maxlength="500" oninput="fn_count(this);"></textarea><p class="count"><b id="cnLen">0</b> / 500자</p><p class="err" id="err_cn"></p></td></tr>
+					</tbody>
+				</table>
+				<div class="btns"><button type="submit" class="btn blue">입력 내용 확인</button> <a href="/minwon/minwonView.do?minwonId=${minwonId}" class="btn">취소</a></div>
+			</div>
+			<div id="stepConfirm" hidden>
+				<table class="view rows"><caption class="blind">신청 내용 확인</caption><tbody id="confirmBody"></tbody></table>
+				<p class="note">접수한 뒤에는 내용을 수정할 수 없습니다. 수정할 내용이 있으면 신청을 취소하고 다시 신청해 주십시오.</p>
+				<div class="btns"><button type="button" class="btn blue" onclick="fn_apply();">신청하기</button> <button type="button" class="btn" onclick="fn_edit();">수정하기</button></div>
+			</div>
+		</form>
+		<script src="/js/minwon/apply.js?v=190625"></script>

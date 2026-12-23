@@ -1,0 +1,12 @@
+<div class="pop">
+	<h1>우편번호 찾기</h1>
+	<form name="zipForm" class="zipSearch" onsubmit="fn_searchZip(1); return false;">
+		<label for="keyword">도로명 또는 건물명</label>
+		<p><input type="text" id="keyword" name="keyword" maxlength="30" autofocus> <button type="submit" class="btn navy">찾기</button></p>
+		<p class="ex">예) 가온로 12 또는 나래아파트</p>
+	</form>
+	<div id="zipResult"><p class="guide">도로명과 건물 번호를 함께 입력하면 빨리 찾을 수 있습니다.</p></div>
+	<div class="paging" id="zipPaging"></div>
+	<div class="btns"><button type="button" class="btn" onclick="window.close();">창 닫기</button></div>
+</div>
+<script src="/js/cmm/zipPopup.js?v=140827"></script>

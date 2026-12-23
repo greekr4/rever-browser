@@ -1,0 +1,118 @@
+# files 77580e46bc31539e
+# load /
+2026-12-23T05:31:47.616Z GET / 200 anonymous "null"
+# act looks at the other two tabs of the news
+2026-12-23T05:31:48.790Z POST /main/selectNewsTab.do 200 anonymous {"tabSe":"string"}
+2026-12-23T05:31:49.137Z POST /main/selectNewsTab.do 200 anonymous {"tabSe":"string"}
+# act opens the menu and picks the notices
+2026-12-23T05:31:50.121Z GET /bbs/noticeList.do 200 anonymous "null"
+# load /bbs/noticeList.do
+2026-12-23T05:31:51.056Z GET /bbs/noticeList.do 200 anonymous "null"
+# act goes to page 2 and searches
+2026-12-23T05:31:52.140Z POST /bbs/noticeList.do 200 anonymous {"pageIndex":"string","searchCnd":"string","searchWrd":"string"}
+2026-12-23T05:31:52.205Z POST /bbs/noticeList.do 200 anonymous {"pageIndex":"string","searchCnd":"string","searchWrd":"string"}
+# load /bbs/noticeView.do?nttId=1037
+2026-12-23T05:31:53.159Z GET /bbs/noticeView.do?nttId=1037 200 anonymous "null"
+# act saves an attachment
+2026-12-23T05:31:54.213Z GET /cmm/fileDown.do?atchFileId=FILE_000000000001037&fileSn=0 200 anonymous "null"
+# load /bbs/gosiList.do
+2026-12-23T05:31:55.147Z GET /bbs/gosiList.do 200 anonymous "null"
+2026-12-23T05:31:55.160Z POST /bbs/gosiListAjax.do 200 anonymous {"pageIndex":"string","gosiSe":"string","searchWrd":"string"}
+# act picks a kind and goes back to all of them and on to page 2
+2026-12-23T05:31:56.149Z POST /bbs/gosiListAjax.do 200 anonymous {"pageIndex":"string","gosiSe":"string","searchWrd":"string"}
+2026-12-23T05:31:56.455Z POST /bbs/gosiListAjax.do 200 anonymous {"pageIndex":"string","gosiSe":"string","searchWrd":"string"}
+2026-12-23T05:31:56.770Z POST /bbs/gosiListAjax.do 200 anonymous {"pageIndex":"string","gosiSe":"string","searchWrd":"string"}
+# load /bbs/gosiView.do?gosiNo=525
+2026-12-23T05:31:57.695Z GET /bbs/gosiView.do?gosiNo=525 200 anonymous "null"
+# load /org/orgChart.do
+2026-12-23T05:31:58.641Z GET /org/orgChart.do 200 anonymous "null"
+2026-12-23T05:31:58.653Z GET /org/orgTreeFrame.do 200 anonymous "null"
+2026-12-23T05:31:58.663Z POST /org/selectDeptList.do 200 anonymous {"upperDeptCd":"string"}
+# act opens a bureau and a department
+2026-12-23T05:31:59.638Z POST /org/selectDeptList.do 200 anonymous {"upperDeptCd":"string"}
+2026-12-23T05:31:59.718Z POST /org/selectEmpList.do 200 anonymous {"deptCd":"string"}
+# load /org/orgTreeFrame.do
+2026-12-23T05:32:00.751Z GET /org/orgTreeFrame.do 200 anonymous "null"
+2026-12-23T05:32:00.763Z POST /org/selectDeptList.do 200 anonymous {"upperDeptCd":"string"}
+# load /info/faq.do
+2026-12-23T05:32:01.705Z GET /info/faq.do 200 anonymous "null"
+# load /minwon/minwonList.do
+2026-12-23T05:32:02.671Z GET /minwon/minwonList.do 200 anonymous "null"
+2026-12-23T05:32:02.696Z POST /minwon/selectMinwonList.do 200 anonymous {"pageIndex":"string","searchCate":"string","searchWrd":"string"}
+# act picks a subject and saves the list for a spreadsheet
+2026-12-23T05:32:03.989Z POST /minwon/selectMinwonList.do 200 anonymous {"pageIndex":"string","searchCate":"string","searchWrd":"string"}
+2026-12-23T05:32:04.324Z POST /minwon/excelDown.do 200 anonymous {"searchCate":"string","searchWrd":"string"}
+# load /minwon/minwonView.do?minwonId=M036
+2026-12-23T05:32:05.291Z GET /minwon/minwonView.do?minwonId=M036 200 anonymous "null"
+# load /minwon/applyAgree.do?minwonId=M036
+2026-12-23T05:32:06.279Z GET /minwon/applyAgree.do?minwonId=M036 200 anonymous "null"
+# act agrees to the terms
+2026-12-23T05:32:07.356Z POST /minwon/applyForm.do 200 anonymous {"minwonId":"string","agreeYn1":"string","agreeYn2":"string"}
+# act fills in the form and forgets a digit of the phone number
+2026-12-23T05:32:08.471Z GET /cmm/zip/zipPopup.do 200 anonymous "null"
+2026-12-23T05:32:08.496Z POST /cmm/zip/selectZipList.do 200 anonymous {"keyword":"string","currentPage":"string","countPerPage":"string"}
+2026-12-23T05:32:08.675Z POST /minwon/checkApply.do 200 anonymous {"minwonId":"string","agreeYn":"string","applcntNm":"string","mbtlnum":"string","emailAdres":"string","zip":"string","adres":"string","detailAdres":"string","rceptMthd":"string","cn":"string"}
+# act corrects it and submits
+2026-12-23T05:32:09.775Z POST /minwon/checkApply.do 200 anonymous {"minwonId":"string","agreeYn":"string","applcntNm":"string","mbtlnum":"string","emailAdres":"string","zip":"string","adres":"string","detailAdres":"string","rceptMthd":"string","cn":"string"}
+# act sends the application
+2026-12-23T05:32:10.841Z POST /minwon/insertApply.do 303 anonymous {"minwonId":"string","agreeYn":"string","applcntNm":"string","mbtlnum":"string","emailAdres":"string","zip":"string","adres":"string","detailAdres":"string","rceptMthd":"string","cn":"string"}
+2026-12-23T05:32:10.844Z GET /minwon/applyResult.do?rceptNo=20261201-000512 200 anonymous "null"
+# load /minwon/applyResult.do?rceptNo=20261201-000512
+2026-12-23T05:32:11.819Z GET /minwon/applyResult.do?rceptNo=20261201-000512 200 anonymous "null"
+# load /cmm/zip/zipPopup.do
+2026-12-23T05:32:12.845Z GET /cmm/zip/zipPopup.do 200 anonymous "null"
+# load /login/login.do
+2026-12-23T05:32:13.858Z GET /login/login.do 200 anonymous "null"
+# act mistypes the password
+2026-12-23T05:32:14.932Z POST /login/loginProc.do 401 anonymous {"returnUrl":"string","userId":"string","userPw":"string"}
+2026-12-23T05:32:14.992Z GET /login/login.do?errorCode=1&returnUrl=%2Fmain.do 200 anonymous "null"
+# act logs in
+2026-12-23T05:32:16.158Z POST /login/loginProc.do 303 anonymous {"returnUrl":"string","userId":"string","userPw":"string"}
+2026-12-23T05:32:16.165Z GET /main.do 200 gaondemo "null"
+# load /mypage/myMinwonList.do
+2026-12-23T05:32:17.148Z GET /mypage/myMinwonList.do 200 gaondemo "null"
+2026-12-23T05:32:17.181Z POST /mypage/selectMyMinwonList.do 200 gaondemo {"pageIndex":"string","searchBgnDe":"string","searchEndDe":"string","searchSttus":"string"}
+# act looks at page 2 and at the open ones
+2026-12-23T05:32:18.295Z POST /mypage/selectMyMinwonList.do 200 gaondemo {"pageIndex":"string","searchBgnDe":"string","searchEndDe":"string","searchSttus":"string"}
+2026-12-23T05:32:18.904Z POST /mypage/selectMyMinwonList.do 200 gaondemo {"pageIndex":"string","searchBgnDe":"string","searchEndDe":"string","searchSttus":"string"}
+# act cancels an application
+2026-12-23T05:32:20.030Z POST /mypage/cancelMinwon.do 200 gaondemo {"rceptNo":"string"}
+2026-12-23T05:32:20.048Z POST /mypage/selectMyMinwonList.do 200 gaondemo {"pageIndex":"string","searchBgnDe":"string","searchEndDe":"string","searchSttus":"string"}
+# act leaves the page open for a while
+2026-12-23T05:32:57.333Z POST /login/extendSession.do 200 gaondemo {"autoYn":"string"}
+# act presses the button beside the clock
+2026-12-23T05:33:04.094Z POST /login/extendSession.do 200 gaondemo {"autoYn":"string"}
+# load /cert/certIssue.do
+2026-12-23T05:33:05.445Z GET /cert/certIssue.do 200 gaondemo "null"
+# act asks for a certificate without a fee
+2026-12-23T05:33:07.341Z POST /cmm/keypad/selectKeypad.do 200 gaondemo {"padSe":"string"}
+2026-12-23T05:33:08.239Z POST /cert/issueCert.do 200 gaondemo {"certSe":"string","useSe":"string","sbmsnNm":"string","copyCnt":"string","keypadId":"string","encPin":"string"}
+2026-12-23T05:33:08.260Z GET /cert/certIssue.do 200 gaondemo "null"
+# act pays the fee of another one
+2026-12-23T05:33:09.451Z POST /cert/payFee.do 200 gaondemo {"issueNo":"string","payMthdSe":"string"}
+2026-12-23T05:33:09.487Z GET /cert/certIssue.do 200 gaondemo "null"
+# act prints it
+2026-12-23T05:33:10.551Z GET /cert/certView.do?issueNo=C20261201-0018 200 gaondemo "null"
+# load /cert/certView.do?issueNo=C20261201-0018
+2026-12-23T05:33:11.742Z GET /cert/certView.do?issueNo=C20261201-0018 200 gaondemo "null"
+# load /mypage/myInfo.do
+2026-12-23T05:33:12.859Z GET /mypage/myInfo.do 200 gaondemo "null"
+# act moves to another address
+2026-12-23T05:33:14.051Z GET /cmm/zip/zipPopup.do 200 gaondemo "null"
+2026-12-23T05:33:14.110Z POST /cmm/zip/selectZipList.do 200 gaondemo {"keyword":"string","currentPage":"string","countPerPage":"string"}
+2026-12-23T05:33:14.340Z POST /mypage/updateMyInfo.do 200 gaondemo {"mbtlnum":"string","emailAdres":"string","zip":"string","adres":"string","detailAdres":"string","smsRecptnYn":"string"}
+# load /main.do
+2026-12-23T05:33:15.272Z GET /main.do 200 gaondemo "null"
+# act logs out
+2026-12-23T05:33:16.338Z POST /login/logout.do 303 gaondemo {"reason":"string"}
+2026-12-23T05:33:16.344Z GET /main.do 200 anonymous "null"
+# load /login/login.do?returnUrl=/mypage/withdrawForm.do
+2026-12-23T05:33:17.301Z GET /login/login.do?returnUrl=/mypage/withdrawForm.do 200 anonymous "null"
+# act logs in again
+2026-12-23T05:33:18.353Z POST /login/loginProc.do 303 anonymous {"returnUrl":"string","userId":"string","userPw":"string"}
+2026-12-23T05:33:18.358Z GET /mypage/withdrawForm.do 200 gaondemo "null"
+# load /mypage/withdrawForm.do
+2026-12-23T05:33:19.400Z GET /mypage/withdrawForm.do 200 gaondemo "null"
+# act ends the membership
+2026-12-23T05:33:20.612Z POST /mypage/deleteMember.do 200 gaondemo {"reasonSe":"string","userPw":"string","agreeYn":"string"}
+2026-12-23T05:33:20.630Z GET /main.do 200 anonymous "null"

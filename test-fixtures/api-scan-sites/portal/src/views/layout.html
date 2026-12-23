@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>가온시 민원 포털 &gt; ${title}</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/css/common.css?v=190625">
+<link rel="stylesheet" href="/css/content.css?v=190625">
+<script src="/js/lib/qlite-1.3.2.js"></script>
+<script src="/js/common.js?v=190625"></script>
+</head>
+<body class="${kind}">
+<a href="#content" class="skip">본문 바로가기</a>
+<div id="util">
+	<div class="wrap">
+		<p class="today">2026년 12월 1일 화요일</p>
+		<div class="member">${member}</div>
+	</div>
+</div>
+<header id="header">
+	<div class="wrap">
+		<h1 class="logo"><a href="/main.do"><img src="/img/logo.svg" alt="" width="42" height="42"><span>가온시 <b>민원 포털</b></span></a></h1>
+		<form class="total" action="/minwon/minwonList.do" method="get" role="search" onsubmit="return fn_searchTotal(this);">
+			<label for="totalWrd" class="blind">민원 검색어</label>
+			<input type="text" id="totalWrd" name="searchWrd" maxlength="30" placeholder="어떤 민원을 찾으십니까?">
+			<button type="submit">민원 검색</button>
+		</form>
+		<button type="button" id="btnMenu" aria-expanded="false" aria-controls="gnb" onclick="fn_toggleMenu();">전체 메뉴</button>
+	</div>
+</header>
+<nav id="gnb" aria-label="주 메뉴">
+	<div class="wrap">
+		<ul class="depth1">
+${gnb}
+		</ul>
+	</div>
+</nav>
+${body}
+<footer id="footer">
+	<div class="links">
+		<div class="wrap">
+			<a href="/info/privacy.do"><strong>개인정보 처리방침</strong></a>
+			<a href="/info/terms.do">이용약관</a>
+			<a href="/info/location.do">찾아오는 길</a>
+			<a href="/org/orgChart.do">부서 안내</a>
+			<a href="/info/sitemap.do">누리집 지도</a>
+		</div>
+	</div>
+	<div class="wrap addr">
+		<p class="mark">가온시</p>
+		<address>
+			(99101) 가온시 달빛동 가온로 1 가온시청<br>
+			<span>대표 전화 000-0000-1000</span> <span>당직실 000-0000-1119</span> <span>팩스 000-0000-1001</span><br>
+			<span class="copy">Copyright 가온시청. All rights reserved.</span>
+		</address>
+		<p class="time">평일 09:00 ~ 18:00<br>민원실은 점심시간에도 운영합니다.</p>
+	</div>
+</footer>
+${session}
+</body>
+</html>

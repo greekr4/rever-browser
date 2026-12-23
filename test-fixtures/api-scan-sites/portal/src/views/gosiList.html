@@ -1,0 +1,10 @@
+		<form name="gosiForm" class="search" onsubmit="fn_gosiList(1); return false;">
+			<input type="hidden" name="pageIndex" value="1">
+			<label for="gosiSe" class="blind">구분</label>
+			<select id="gosiSe" name="gosiSe" onchange="fn_gosiList(1);"><option value="">전체 구분</option><option>고시</option><option>공고</option><option>입법예고</option><option>채용</option></select>
+			<label for="gosiWrd" class="blind">검색어</label>
+			<input type="text" id="gosiWrd" name="searchWrd" maxlength="30">
+			<button type="submit" class="btn navy">검색</button>
+		</form>
+		<div id="gosiArea"><p class="loading">목록을 불러오고 있습니다.</p></div>
+		<script src="/js/bbs/gosi.js?v=151019"></script>
