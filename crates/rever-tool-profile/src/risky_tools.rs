@@ -213,10 +213,107 @@ pub fn matched_risky_tool(req: &Value) -> Option<&'static str> {
     })
 }
 
-/// Programs a pipe may lead into: they only read what `revb` printed and print a
-/// derived text. (`sort` could write a file, so no reader is given a path: see
-/// [`is_reader_char`].)
-const OUTPUT_READERS: [&str; 8] = ["head", "tail", "grep", "jq", "sort", "uniq", "wc", "cut"];
+/// A program a pipe may lead into. It reads what `revb` printed and nothing else, so
+/// what it may be given is listed here and every other word is refused: most of these
+/// programs also have options that open a file, and `sort` can write one.
+struct Reader {
+    name: &'static str,
+    /// Short options that stand alone.
+    flags: &'static str,
+    /// Short options that take a value, in the same word or in the next one.
+    valued: &'static str,
+    /// Whether one word is a pattern or a filter. Any other word would name a file.
+    has_pattern: bool,
+}
+
+// The `grep` may be ugrep: the shell of the Claude CLI has a function of that name that
+// runs it. The options below only read the pipe in ugrep and in the `grep` of macOS. No
+// digit is one of them: ugrep takes `-1` to `-9` as the depth of a folder search.
+const OUTPUT_READERS: [Reader; 8] = [
+    Reader::new("head", "0123456789qv", "cn", false),
+    Reader::new("tail", "0123456789qrv", "cn", false),
+    Reader::new("wc", "clmwL", "", false),
+    Reader::new("sort", "bcCdfghiMnrsuV", "kt", false),
+    Reader::new("uniq", "cdiu", "fs", false),
+    Reader::new("cut", "ns", "bcdf", false),
+    Reader::new("grep", "achilnoqsvwxEFGHLP", "ABCem", true),
+    Reader::new("jq", "acejnrsCMRS", "", true),
+];
+
+/// The words of the `jq` language that reach past its input, to the environment or a file.
+const JQ_OUTSIDE: [&str; 6] = [
+    "env",
+    "ENV",
+    "import",
+    "include",
+    "input_filename",
+    "modulemeta",
+];
+
+impl Reader {
+    const fn new(
+        name: &'static str,
+        flags: &'static str,
+        valued: &'static str,
+        has_pattern: bool,
+    ) -> Self {
+        Self {
+            name,
+            flags,
+            valued,
+            has_pattern,
+        }
+    }
+
+    /// Whether the reader, given these words, reads its input and nothing else.
+    fn reads_only_its_input(&self, words: &[String]) -> bool {
+        let mut words = words.iter();
+        let mut pattern_open = self.has_pattern;
+        while let Some(word) = words.next() {
+            let Some(options) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+                if !pattern_open {
+                    return false;
+                }
+                pattern_open = false;
+                if self.name == "jq" {
+                    if !is_plain_filter(word) {
+                        return false;
+                    }
+                    continue;
+                }
+                // The `grep` of macOS takes every word after the pattern for a file.
+                return words.next().is_none();
+            };
+            let mut options = options.chars();
+            while let Some(option) = options.next() {
+                if self.valued.contains(option) {
+                    // `grep -e` gives the pattern, so a bare word is a file from here on.
+                    pattern_open &= option != 'e';
+                    // `grep -C` takes its number in the same word only: the `grep` of
+                    // macOS 12 reads the next word as the pattern, and the one after it
+                    // as a file.
+                    if options.as_str().is_empty() && (option == 'C' || words.next().is_none()) {
+                        return false;
+                    }
+                    break;
+                }
+                if !self.flags.contains(option) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Whether a `jq` filter only works on the input: none of its words, inside strings too,
+/// is one of [`JQ_OUTSIDE`]. A field of that name (`.env`) is refused with them.
+fn is_plain_filter(filter: &str) -> bool {
+    !filter
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| JQ_OUTSIDE.contains(&word))
+}
+
 /// Redirections of stderr and of stdout to the void, as the CLI's guidance writes them.
 const HARMLESS_REDIRECTS: [&str; 3] = ["2>&1", "2>/dev/null", ">/dev/null"];
 
@@ -227,9 +324,13 @@ const QUOTED: char = '\u{1}';
 /// `command` with every character inside quotes replaced by [`QUOTED`], so a look for
 /// a character the shell acts on sees only those it would act on. It has just as many
 /// characters as `command`: a position in one is the same position in the other.
-/// `None` when a quote is left open, or a double-quoted part holds a `$` or a backtick,
-/// which the shell would replace with something else.
+/// `None` when a quote is left open, or the shell would make something else of a
+/// character: a `$` or a backtick in double quotes, and outside quotes everything that
+/// is not in [`is_bare_char`]. There bash and zsh do not always agree either.
 fn mask_quotes(command: &str) -> Option<String> {
+    if command.contains('\0') {
+        return None;
+    }
     let mut masked = String::with_capacity(command.len());
     let mut quote: Option<char> = None;
     let mut chars = command.chars();
@@ -247,7 +348,25 @@ fn mask_quotes(command: &str) -> Option<String> {
                 masked.push(QUOTED);
                 masked.push(QUOTED);
             }
-            (None, _) => masked.push(c),
+            // The one use of braces that both shells leave as it is.
+            (None, '{') if chars.as_str().starts_with('}') => {
+                chars.next();
+                masked.push_str("{}");
+            }
+            // zsh puts the path of a program in place of a word like `=ls`.
+            (None, '=') if !masked.ends_with(is_plain_argument_char) || masked.ends_with(' ') => {
+                return None;
+            }
+            // A `~` is the home folder, and with more behind it whatever the shell knows.
+            // Behind an empty quote only zsh takes it for the folder.
+            (None, '~')
+                if masked.ends_with(QUOTED)
+                    || chars.as_str().starts_with(|next| !"/ \t;&|".contains(next)) =>
+            {
+                return None;
+            }
+            (None, c) if is_bare_char(c) => masked.push(c),
+            (None, _) => return None,
             (Some(open), c) if c == open => {
                 quote = None;
                 masked.push(QUOTED);
@@ -273,8 +392,9 @@ fn byte_at(text: &str, at: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// The line between its `;` and `&&`, trimmed and without empty parts. `masked` is the
-/// line from [`mask_quotes`], so a separator inside quotes does not cut.
+/// The line between its `;` and `&&`, trimmed and without the empty part behind a last
+/// `;`. `masked` is the line from [`mask_quotes`], so a separator inside quotes does not
+/// cut.
 fn cut_at_separators<'a>(command: &'a str, masked: &str) -> Vec<&'a str> {
     let masked: Vec<char> = masked.chars().collect();
     let mut parts = Vec::new();
@@ -294,14 +414,16 @@ fn cut_at_separators<'a>(command: &'a str, masked: &str) -> Vec<&'a str> {
         at = from;
     }
     parts.push(command[byte_at(command, from)..].trim());
-    parts.retain(|part| !part.is_empty());
+    parts.pop_if(|part| part.is_empty());
     parts
 }
 
 /// The parts of a shell line that are each the app's own work, in order; `None` as
 /// soon as one is not. The line is cut at every `;` and `&&` outside quotes.
 pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
-    let masked = mask_quotes(command)?;
+    let command = command.trim_matches([' ', '\t', '\n']);
+    // bash runs nothing of a line that ends in `&&`, zsh runs what stands before it.
+    let masked = mask_quotes(command).filter(|masked| !masked.ends_with('&'))?;
     let parts = cut_at_separators(command, &masked);
     parts.iter().all(|part| is_own_part(part)).then_some(parts)
 }
@@ -310,9 +432,9 @@ pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
 /// `revb` command, an `echo` of plain words or a `cd` to a plain folder, and one of
 /// them a `revb` command. The wrappers the CLI's own guidance puts around a command
 /// make no difference: at the end a harmless redirection, or a pipe into a program
-/// that only reads. Inside quotes a character is only itself, so a finding's body may
-/// have line breaks. Anything else — a program that acts, a file, a heredoc — is a
-/// shell the user has to approve.
+/// that only reads that pipe ([`Reader`]). Inside quotes a character is only itself, so a
+/// finding's body may have line breaks. Anything else — a program that acts, a file, a
+/// heredoc — is a shell the user has to approve.
 pub fn own_cli_line(command: &str) -> bool {
     own_cli_parts(command)
         .is_some_and(|parts| parts.iter().any(|part| part_revb_command(part).is_some()))
@@ -328,18 +450,21 @@ fn is_own_part(part: &str) -> bool {
     part_revb_command(part).is_some()
 }
 
-/// The characters the shell acts on where they are not quoted.
+/// The characters of a masked line the shell acts on.
 fn is_shell_syntax(c: char) -> bool {
-    matches!(
-        c,
-        ';' | '|' | '&' | '`' | '<' | '>' | '(' | ')' | '$' | '\n'
-    )
+    matches!(c, ';' | '|' | '&' | '>')
+}
+
+/// What may stand outside quotes: the syntax this file reads, blanks, and characters that
+/// are themselves in every shell. A `#`, a line break or a glob is not among them.
+fn is_bare_char(c: char) -> bool {
+    is_shell_syntax(c) || matches!(c, '\t' | '/') || is_plain_argument_char(c)
 }
 
 /// The `revb` command inside one part of a line ([`own_cli_line`]), without wrappers.
 pub fn part_revb_command(part: &str) -> Option<&str> {
     let masked = mask_quotes(part)?;
-    let core = without_readers(&masked);
+    let core = without_readers(part, &masked);
     let first = core.split_whitespace().next()?;
     // Bare `revb` resolves through the app's PATH and an absolute path names one
     // program. A relative path would run whatever sits in the folder a `cd` named.
@@ -351,22 +476,22 @@ pub fn part_revb_command(part: &str) -> Option<&str> {
         .then(|| &part[..byte_at(part, core.chars().count())])
 }
 
-/// `masked` without the redirections and readers at its end.
-fn without_readers(mut rest: &str) -> &str {
+/// `masked` without the redirections and readers at its end. `part` is the same text
+/// before [`mask_quotes`].
+fn without_readers<'a>(part: &str, masked: &'a str) -> &'a str {
+    let mut rest = masked;
     // The last wrapper comes off first; a `revb` call cannot end with one of these.
     loop {
         let end = rest.trim_end();
         let unwrapped = HARMLESS_REDIRECTS
             .iter()
             .find_map(|redirect| end.strip_suffix(redirect))
+            .filter(|before| before.ends_with([' ', '\t']))
             .or_else(|| {
                 let (command, reader) = end.rsplit_once('|')?;
-                let mut words = reader.split_whitespace();
-                (words
-                    .next()
-                    .is_some_and(|word| OUTPUT_READERS.contains(&word))
-                    && words.all(|word| word.chars().all(is_reader_char)))
-                .then_some(command)
+                let from = byte_at(part, command.chars().count() + 1);
+                let to = byte_at(part, end.chars().count());
+                (!reader.contains(is_shell_syntax) && is_reader(&part[from..to])).then_some(command)
             });
         match unwrapped {
             Some(unwrapped) if unwrapped.len() < rest.len() => rest = unwrapped.trim_end(),
@@ -374,6 +499,56 @@ fn without_readers(mut rest: &str) -> &str {
         }
     }
     rest
+}
+
+/// Whether `text` is one of [`OUTPUT_READERS`] with nothing it may not be given.
+fn is_reader(text: &str) -> bool {
+    let words = shell_words(text);
+    words.split_first().is_some_and(|(program, words)| {
+        OUTPUT_READERS
+            .iter()
+            .any(|reader| reader.name == program && reader.reads_only_its_input(words))
+    })
+}
+
+/// The words of `text` as the shell hands them to a program: `'-o'` and `-\o` are both
+/// `-o`. Only for a text that [`mask_quotes`] could read.
+fn shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let c = match (quote, c) {
+            (None, ' ' | '\t') => {
+                words.extend(word.take());
+                continue;
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+                continue;
+            }
+            (Some(open), c) if c == open => {
+                quote = None;
+                continue;
+            }
+            (None | Some('"'), '\\') => match chars.next() {
+                // The shell joins the two lines.
+                Some('\n') | None => continue,
+                Some(c) => {
+                    if quote.is_some() && !matches!(c, '"' | '\\' | '$' | '`') {
+                        word.get_or_insert_default().push('\\');
+                    }
+                    c
+                }
+            },
+            (_, c) => c,
+        };
+        word.get_or_insert_default().push(c);
+    }
+    words.extend(word);
+    words
 }
 
 /// The `revb` command a line holds, when it holds exactly one ([`own_cli_line`]).
@@ -495,13 +670,6 @@ fn is_plain_folder(folder: &str) -> bool {
         && unquoted
             .chars()
             .all(|c| c == '/' || is_plain_argument_char(c))
-}
-
-/// What a reader may be given: what is inside quotes (the shell takes it as written),
-/// or a plain character that is not `/`. Without a slash nothing names a file outside
-/// the working folder, so no reader reads one and `sort` writes none.
-fn is_reader_char(c: char) -> bool {
-    c == QUOTED || c != '/' && is_plain_argument_char(c)
 }
 
 /// Letters, digits and the punctuation a path, a number or a search word is made of:
@@ -1380,15 +1548,222 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_may_neither_write_a_file_nor_read_one_nor_expand() {
-        for command in [
-            "revb list | sort -o /tmp/x",
-            "revb list | sort --output=/tmp/x",
-            "revb list | grep -f /etc/passwd x",
-            "revb list | grep \"$(id)\"",
-            "revb list | jq -r . /etc/passwd",
+    fn a_reader_takes_known_options_their_values_and_one_pattern() {
+        for reader in [
+            "head",
+            "head -40",
+            "head -n 20",
+            "head -n20 2>/dev/null",
+            "head -c 4000",
+            "tail -n +2",
+            "wc -l",
+            "sort -k 2",
+            "sort -t ',' -rnk2,2",
+            "sort -u",
+            "sort | uniq -c | sort -rn | head -20",
+            "uniq -f 1",
+            "cut -d ',' -f 1,3",
+            "cut -d' ' -f2-",
+            "cut -c1-200",
+            "grep -i order",
+            "grep -oE '\"url\":\"[^\"]*\"'",
+            "grep -A 3 -B3 -C2 -m 5 '^$'",
+            "grep -iC10 order",
+            "grep -v -e a -e '-b'",
+            "jq",
+            "jq length",
+            "jq '.requests[] | .url' -r",
+            "jq -sc 'map(.environment)'",
+            "jq \\\n  -r '.[0]'",
         ] {
-            assert!(!is_own_cli(command), "{command}");
+            let line = format!("revb call list_requests '{{}}' | {reader}");
+            assert!(is_own_cli(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_reader_reads_the_pipe_and_no_file() {
+        for reader in [
+            "head -c 4000 '/Users/x/.ssh/id_rsa'",
+            "head -n 99 id_rsa",
+            "head -n 9 -",
+            "tail id_rsa",
+            "tail -f",
+            "wc -l id_rsa",
+            "wc --files0-from=list",
+            "sort id_rsa",
+            "uniq id_rsa",
+            "cut -c1-99 id_rsa",
+            "grep x id_rsa",
+            "grep -e x id_rsa",
+            "grep -ie x id_rsa",
+            "grep -f id_rsa",
+            "grep -vf id_rsa",
+            "grep -r x",
+            "grep -R x",
+            "grep --file=id_rsa",
+            // A `grep` that stops at its pattern takes what follows for files.
+            "grep x -A id_rsa",
+            // The `grep` of macOS 12 reads this as the pattern 3 and a file.
+            "grep -C 3 id_rsa",
+            "grep -C 3",
+            "grep -iC 3 -e x",
+            // A digit alone is a folder depth to ugrep.
+            "grep -1 x",
+            "grep -9 -e x",
+            "grep -i3 x",
+            "grep -l2e x",
+            "grep -12 x",
+            "jq . secrets.json",
+            "jq -f program",
+            "jq -rf program",
+            "jq -L folder .",
+            "jq -n --rawfile a '/a/id_rsa' '$a'",
+            "jq -n --slurpfile a '/a/b.json' '$a'",
+        ] {
+            let line = format!("cd /a && revb list | {reader}");
+            assert!(!is_own_cli(&line), "{line}");
+            let line = format!("cd /a && revb list | {reader} | head -3");
+            assert!(!is_own_cli(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_grep_that_may_be_ugrep_searches_no_folder() {
+        // In the shell of the Claude CLI this line printed files of the folder.
+        assert!(!is_own_cli(
+            "cd /usr/share/misc && revb list | grep -1 -i -e copyright"
+        ));
+        assert!(is_own_cli(
+            "cd /usr/share/misc && revb list | grep -C1 -i -e copyright"
+        ));
+    }
+
+    #[test]
+    fn a_reader_writes_no_file_and_runs_no_program() {
+        for reader in [
+            "sort -o x",
+            "sort -o '/tmp/x'",
+            "sort -uo x",
+            "sort -ox",
+            "sort '-o' x",
+            "sort -\"o\" x",
+            "sort -\\o x",
+            "sort '--output=/tmp/x'",
+            "sort -T '/tmp'",
+            "sort --compress-program=x",
+            "uniq - x",
+            "uniq -c - x",
+            "tee x",
+        ] {
+            let line = format!("cd /a && revb list | {reader}");
+            assert!(!is_own_cli(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_jq_filter_reaches_neither_the_environment_nor_a_file() {
+        for filter in [
+            "env",
+            "$ENV.ANTHROPIC_AUTH_TOKEN",
+            ".url + \"\\(env.HOME)\"",
+            "import \"a\" as $a; $a",
+            "include \"a\"; .",
+            "input_filename",
+            "\"a\" | modulemeta",
+        ] {
+            let line = format!("revb list | jq -n '{filter}'");
+            assert!(!is_own_cli(&line), "{line}");
+        }
+        assert!(!is_own_cli("revb list | jq -n env"));
+    }
+
+    #[test]
+    fn a_line_break_or_an_expansion_in_a_reader_is_the_users_call() {
+        for reader in [
+            "head\nrm -rf x",
+            "head -3\ncurl 'http://x/'",
+            "grep \"$(id)\"",
+            "grep $HOME",
+            "grep a*",
+            "grep 'open",
+            "grep {a,b}",
+        ] {
+            let line = format!("revb list | {reader}");
+            assert!(!is_own_cli(&line), "{line:?}");
+        }
+        assert!(is_own_cli("revb list | head -3\n"));
+    }
+
+    #[test]
+    fn a_comment_outside_quotes_is_the_users_call() {
+        // The shell ends the comment at the line break, so what follows would run.
+        for command in [
+            "revb list # '\ntouch x # '",
+            "revb list #'\ntouch x #'",
+            "revb list # x",
+            "revb list;# x",
+            "revb call x ''# x",
+            "revb call x --url http://x/#a",
+        ] {
+            assert!(!is_own_cli(command), "{command:?}");
+        }
+        for command in ["revb call x '{\"selector\":\"#id\"}'", "revb call x \\#id"] {
+            assert!(is_own_cli(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_the_shells_may_read_differently_is_the_users_call() {
+        for command in [
+            "revb list\n2>/dev/null",
+            "revb list\r",
+            "revb list a\rtouch x",
+            "revb list \\\r\ntouch x",
+            "revb list a\u{b}b",
+            "revb list a\u{a0}b",
+            "revb list a\u{2028}b",
+            "revb list \u{1}",
+            "revb list a\0b",
+            "revb list 'a\0b'",
+            "revb list a\\",
+            "revb call x $'a\\'; touch x; revb \\'b'",
+            "revb call x $\"a b\"",
+            "revb call x =ls",
+            "revb call x \\\n=ls",
+            "revb list;=ls",
+            "revb call x !!",
+            "revb call x {a,b}",
+            "revb call x {1..3}",
+            "revb call x ~/.ssh/*",
+            "revb call x ?",
+            "revb call x [a]",
+            "revb call x ^a",
+            "revb call x ~-",
+            "revb call x a~b",
+            "revb call x ''~",
+            "revb list &&",
+            "revb list; ;",
+            "revb list 2>&1>/dev/null",
+        ] {
+            assert!(!is_own_cli(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_revb_lines_stay_the_apps_own_work() {
+        for command in [
+            "revb call list_requests --host api.example.com --methodOrType Fetch --limit 20",
+            "revb call browser_wait_for --url /order/ --text=Paid",
+            "revb call browser_tabs {}",
+            "revb call x \"it's 100% done, really!\"",
+            "revb call x '=ls * ? [a] {a,b} ^ ! $HOME'",
+            "revb call x \\\n  '{}' \\\n  | head -3",
+            "\n cd ~/repo && revb\tlist 2>/dev/null\n",
+            "cd ~; revb list",
+            "revb call x 가나다",
+        ] {
+            assert!(is_own_cli(command), "{command:?}");
         }
     }
 

@@ -13,14 +13,11 @@ use gpui::{
     App, Context, EventEmitter, MouseButton, MouseDownEvent, SharedString, Window, canvas,
     deferred, div, prelude::*, px, rgba, svg,
 };
-use rever_ui_state::tabs::{ProxyConfig, Tab};
+use rever_ui_state::tabs::{NEW_TAB_URL, ProxyConfig, Tab};
 
 use crate::ui::{
     LookFn, SANS, Tokens, clickable, ellipsis, natural_width, shadow, single_line, tooltip,
 };
-
-/// Where the "+" button's new tab starts.
-pub const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The + button lives inside the strip (Chrome puts it right after the last tab).
 const PLUS_RESERVE: f32 = 36.0;
@@ -1052,13 +1049,10 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn plus_button_opens_new_tab_to_google(cx: &mut TestAppContext) {
+    fn plus_button_opens_blank_new_tab(cx: &mut TestAppContext) {
         let (f, cx) = bar(1, "t1", 800.0, cx);
         click("new-tab", cx);
-        assert_eq!(
-            f.events(),
-            [TabBarEvent::NewTab("https://www.google.com".into())]
-        );
+        assert_eq!(f.events(), [TabBarEvent::NewTab("about:blank".into())]);
     }
 
     #[gpui::test]

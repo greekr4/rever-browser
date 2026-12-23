@@ -1353,7 +1353,7 @@ mod view_tests {
         let now = now_ms();
         for (age, url) in [
             (3, "https://a.test/"),
-            (2, "about:blank"),
+            (2, "data:,x"),
             (1, "https://b.test/"),
         ] {
             let entry = NewHistoryEntry {
@@ -1366,7 +1366,7 @@ mod view_tests {
         let store = cx.new(|_| store);
         let (_, cx) = cx
             .add_window_view(move |_, cx| HistoryPanel::new(store, Lang::En, ThemeMode::Light, cx));
-        // Newest first: b.test (hostname as title), about:blank (no title line), a.test.
+        // Newest first: b.test (hostname as title), data:,x (no title line), a.test.
         let first = cx.debug_bounds("history-row-1").unwrap();
         let blank = cx.debug_bounds("history-row-2").unwrap();
         let last = cx.debug_bounds("history-row-3").unwrap();
