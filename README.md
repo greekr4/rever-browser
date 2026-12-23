@@ -30,6 +30,15 @@ The API Map shows every endpoint a site calls. In the Repeater you edit and send
 
 Rever's own agent chat runs Claude Code, and Codex or any other agent that speaks ACP (Agent Client Protocol). Coding agents outside Rever drive it through `revb`, a CLI that ships inside the app.
 
+## Benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-dark.svg" />
+  <img src="./docs/media/readme/benchmarks-light.svg" alt="Three bar charts. Memory with 5 browsers at work: Rever 3.8 GB, Chrome 5.7 GB, Playwright MCP 6.6 GB, Chrome DevTools MCP 7.8 GB. Time from launch to an open page: 0.29 s, 0.41 s, 0.57 s and 0.69 s. Text an agent reads per Wikipedia task: Rever 93 KB, Playwright MCP 1,257 KB, Chrome DevTools MCP 1,232 KB." width="560" />
+</picture>
+
+<sub>Rever 0.3.6 against headless Chrome 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0 on a Mac mini (M2 Pro, 16 GB).</sub>
+
 ## Getting started
 
 1. Download the dmg from the [latest release](https://github.com/greekr4/rever-browser/releases/latest), open it and drag the app to Applications.
