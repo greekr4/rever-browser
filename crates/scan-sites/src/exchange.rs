@@ -264,7 +264,7 @@ impl Site for Exchange {
         let stamp = request.header("x-timestamp")?;
         let body = String::from_utf8_lossy(&request.body);
         let signed = format!("{stamp}{}{}{body}", request.method, request.target);
-        let fresh = (stamp.parse::<i64>().ok()? - now()).abs() <= WINDOW_MS;
+        let fresh = stamp.parse::<i64>().ok()?.abs_diff(now()) <= WINDOW_MS.unsigned_abs();
         (fresh
             && request.header("x-access-key")? == ACCESS_KEY
             && request.header("x-signature")? == sign(&signed))
@@ -912,13 +912,14 @@ mod tests {
         let host = format!("Host: 127.0.0.1:{API}\r\n{other}");
         let moved = testkit::call::<Exchange>(&state, "GET", target, None, &host, "");
         assert_eq!(moved.status, 401);
-        let stamp = now() - WINDOW_MS - 1_000;
-        let old = format!(
-            "Host: 127.0.0.1:{API}\r\nX-Access-Key: {ACCESS_KEY}\r\nX-Timestamp: {stamp}\r\nX-Signature: {}\r\n",
-            sign(&format!("{stamp}GET{target}"))
-        );
-        let old = testkit::call::<Exchange>(&state, "GET", target, None, &old, "");
-        assert_eq!(old.status, 401);
+        for stamp in [now() - WINDOW_MS - 1_000, i64::MIN, i64::MAX] {
+            let old = format!(
+                "Host: 127.0.0.1:{API}\r\nX-Access-Key: {ACCESS_KEY}\r\nX-Timestamp: {stamp}\r\nX-Signature: {}\r\n",
+                sign(&format!("{stamp}GET{target}"))
+            );
+            let old = testkit::call::<Exchange>(&state, "GET", target, None, &old, "");
+            assert_eq!(old.status, 401, "{stamp}");
+        }
     }
 
     #[test]

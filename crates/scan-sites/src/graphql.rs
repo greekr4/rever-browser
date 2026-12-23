@@ -11,7 +11,8 @@ use crate::{
     site::{Route, Site, ask, origin_of},
 };
 
-/// Answers a request and names its operations with a comma between them.
+/// Answers a request and names its operations with a comma between them. The names go into
+/// the hit log, so one that could break a line or a list reads as `?`.
 pub fn respond<S: Site>(
     request: &Request,
     user: Option<Value>,
@@ -27,7 +28,14 @@ pub fn respond<S: Site>(
     };
     let names = calls
         .iter()
-        .map(|call| name(call).unwrap_or("?"))
+        .map(|call| {
+            name(call)
+                .filter(|name| {
+                    name.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                })
+                .unwrap_or("?")
+        })
         .collect::<Vec<_>>()
         .join(",");
     let mut answers = Vec::new();
@@ -122,4 +130,37 @@ fn refusal(code: &str, about: &str) -> Value {
         }],
         "data": null,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        http,
+        site::{Hits, handle},
+        tracker::Tracker,
+    };
+
+    #[test]
+    fn a_name_that_could_break_the_hit_log_is_written_as_a_question_mark() {
+        let path =
+            std::env::temp_dir().join(format!("scan-sites-operations-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let hits = Hits::open(Some(path.clone())).expect("a hit log");
+        let state = Mutex::new(Default::default());
+        let made_up = "x\n2026-12-23T00:00:00.000Z GET /made-up 200 anonymous null";
+        let calls = ["Viewer", made_up, "a b", "a,Viewer", "", "Not_1"]
+            .map(|name| json!({ "operationName": name }));
+        let body = json!(calls).to_string();
+        let raw = format!(
+            "POST /graphql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let request = http::parse(raw.as_bytes()).expect("a complete request");
+        handle::<Tracker>(request, &state, &hits);
+        let log = std::fs::read_to_string(&path).expect("the hit log");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.ends_with(" operation=Viewer,?,?,?,?,Not_1\n"), "{log}");
+    }
 }

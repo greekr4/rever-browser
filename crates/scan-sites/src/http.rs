@@ -77,7 +77,8 @@ pub fn parse(buffer: &[u8]) -> Option<Request> {
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse::<usize>().ok())
         .unwrap_or(0);
-    let body = buffer.get(end + 4..end + 4 + length)?;
+    let start = end + 4;
+    let body = buffer.get(start..start.checked_add(length)?)?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let port = headers
         .iter()
@@ -317,6 +318,8 @@ mod tests {
         assert!(request(&format!("{head}{{\"a\":1")).is_none());
         let req = request(&format!("{head}{{\"a\":1}}")).expect("the complete request");
         assert_eq!(req.body, b"{\"a\":1}");
+        let endless = head.replace('7', &usize::MAX.to_string());
+        assert!(request(&endless).is_none());
     }
 
     #[test]

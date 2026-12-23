@@ -99,7 +99,7 @@ origins of the newer copies. Ports 8099 and 8120 are taken by other local fixtur
 | `hits` | The hit log of a copy that was already running. A path in the folder of the key. A run empties it first |
 | `id` | A short name for the scoreboard. Unique in the key |
 | `method` and `path` | The endpoint. `{name}` marks a path parameter |
-| `how` | `load` when a page calls it as it opens. `action` when a click or typing or a route change does. `source` when no page calls it |
+| `how` | `load` when a page calls it as it opens. `action` when a click or typing or a route change does. A call that only time triggers after the page is open is an `action` too: `session-extend` of `portal` and `refresh` of `feed` and `admin`. A call that goes out as the page opens and again on a timer stays `load`. `source` when no page calls it |
 | `note` | What calls the endpoint. One sentence |
 
 The rest of each entry tells a scan what a call needs and which patterns it shows:
@@ -152,8 +152,9 @@ node walk.mjs <copy> --shots /tmp/shots
 `build.mjs` bundles `<copy>/src` into the files the copy serves and writes the table
 `files.rs` that the crate includes. The bundles are checked in and nothing builds at run
 time. No copy serves its `src` folder. `walk.mjs` drives a headless Chromium through the
-steps of `<copy>/src/walk.mjs`. The licence of the one bundled library is in
-`THIRD-PARTY.md`.
+steps of `<copy>/src/walk.mjs`. preact is the one library in the bundles. The bundles of
+`academy` and `delivery` also hold the runtime of webpack. `THIRD-PARTY.md` has the
+licences of both and of esbuild.
 
 ## The agreement test
 
