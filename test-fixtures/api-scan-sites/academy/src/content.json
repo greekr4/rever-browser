@@ -1,0 +1,861 @@
+{
+  "topics": [
+    { "slug": "craft", "name": "Craft" },
+    { "slug": "nature", "name": "Nature" },
+    { "slug": "history", "name": "History" },
+    { "slug": "music", "name": "Music" },
+    { "slug": "language", "name": "Language" },
+    { "slug": "science", "name": "Science" }
+  ],
+  "teachers": [
+    {
+      "slug": "ines-marrow", "name": "Ines Marrow", "craft": "Bookbinder",
+      "bio": [
+        "Ines has bound books for twenty two years. She learned at a small repair shop where nothing was thrown away and she still works that way.",
+        "Her lessons are slow on purpose. She shows each fold twice and tells you what a bad one looks like."
+      ]
+    },
+    {
+      "slug": "maren-ashby", "name": "Maren Ashby", "craft": "Tailor and baker",
+      "bio": [
+        "Maren ran a tailoring shop above a bakery until the bakery won. She now teaches both trades.",
+        "She likes students who make mistakes early. Most of her best methods began as one."
+      ]
+    },
+    {
+      "slug": "teodor-quist", "name": "Teodor Quist", "craft": "Field naturalist",
+      "bio": [
+        "Teodor leads night walks and day walks on the same coast in every season. He carries a pencil and a cheap pair of binoculars.",
+        "He believes that you can learn a sky or a shore the way you learn a street. You walk it often and you look up."
+      ]
+    },
+    {
+      "slug": "oda-brandvold", "name": "Oda Brandvold", "craft": "Botanical illustrator",
+      "bio": [
+        "Oda draws plants for field guides. A single leaf can take her two days and she says the first day is only looking.",
+        "Her students leave with fewer drawings than they expected and with better eyes."
+      ]
+    },
+    {
+      "slug": "yusuf-calder", "name": "Yusuf Calder", "craft": "Historian",
+      "bio": [
+        "Yusuf writes about streets and borders and the people who drew them. He taught in evening schools for most of his life.",
+        "He brings one old document to every lesson and asks what it leaves out."
+      ]
+    },
+    {
+      "slug": "lena-orsolo", "name": "Lena Orsolo", "craft": "Violist",
+      "bio": [
+        "Lena played the viola in a quartet for fifteen years. She teaches adults who were once told that they cannot sing.",
+        "You need no instrument for her lessons. You need a table to tap on."
+      ]
+    },
+    {
+      "slug": "kofi-dunmore", "name": "Kofi Dunmore", "craft": "Chemist and statistician",
+      "bio": [
+        "Kofi spent ten years in a food laboratory and learned that people remember a number when it comes with a smell.",
+        "He explains odds with weather and dice and soup."
+      ]
+    }
+  ],
+  "reviews": [
+    { "name": "Priya N.", "stars": 5, "text": "I took it in the evenings after work. Twenty minutes was enough each time and I never lost the thread." },
+    { "name": "Walter G.", "stars": 5, "text": "Clear and unhurried. I went back to the second lesson three times and found something new each time." },
+    { "name": "Hanne S.", "stars": 4, "text": "Very good teaching. I would have liked one more lesson at the end." },
+    { "name": "Idris K.", "stars": 5, "text": "I read one lesson a day on the train and tried it out at home." },
+    { "name": "Beatriz L.", "stars": 5, "text": "My daughter and I took this together. We still argue about the third lesson." },
+    { "name": "Colm R.", "stars": 3, "text": "The start was slow for me. It gets much better from the middle on." },
+    { "name": "Aiko M.", "stars": 5, "text": "No tricks and no hurry. This is how I wish school had been." },
+    { "name": "Jonas P.", "stars": 4, "text": "The quizzes are short and honest. They showed me what I had only half understood." },
+    { "name": "Salma E.", "stars": 5, "text": "I had tried two other courses on this. This is the first one I finished." },
+    { "name": "Rowan T.", "stars": 4, "text": "Good examples and a calm voice. The first lesson alone was worth my time." },
+    { "name": "Mireille D.", "stars": 5, "text": "I now see the subject everywhere I walk. I did not expect that." },
+    { "name": "Oskar V.", "stars": 5, "text": "The teacher answered my question within a day and with real care." },
+    { "name": "Tamsin B.", "stars": 2, "text": "Not for me. I wanted more exercises and fewer stories." },
+    { "name": "Emeka O.", "stars": 5, "text": "Short lessons that respect your day. I took notes for the first time in years." },
+    { "name": "Freya W.", "stars": 4, "text": "I knew some of this already and still learned a better way to do it." },
+    { "name": "Nils H.", "stars": 5, "text": "I came for the first lesson and stayed for the last one." },
+    { "name": "Carmen A.", "stars": 5, "text": "Everything is explained in plain words. I sent the link to half my family." },
+    { "name": "Dov F.", "stars": 4, "text": "A steady pace with room to practise. I repeated two lessons and it paid off." }
+  ],
+  "courses": [
+    {
+      "slug": "bookbinding-by-hand", "title": "Bookbinding by hand", "line": "Fold and sew and cover one blank book that will outlast you.",
+      "topic": "craft", "level": "Beginner", "price": 68, "teacher": "ines-marrow", "learners": 12480, "reviews": 18, "released": "2026-03-02",
+      "own": [
+        { "name": "Petra H.", "stars": 5, "text": "My first book has a crooked spine and I love it. The second one opens flat." },
+        { "name": "Samir J.", "stars": 5, "text": "The part about the grain explained why all my notebooks fell apart." },
+        { "name": "Elodie F.", "stars": 4, "text": "You need more table than you think. Everything else was easy to follow." }
+      ],
+      "about": [
+        "You will make one book in five sittings. It has sewn pages and a cloth cover and it opens flat on a table.",
+        "The tools are a needle and a bone folder and a sharp knife. Everything else is patience and paper."
+      ],
+      "learn": ["Tell the grain of a sheet with your hands", "Sew signatures on three tapes", "Round a spine without a press", "Cover boards in cloth"],
+      "lessons": [
+        {
+          "slug": "paper-and-grain", "title": "Paper and grain", "line": "Every sheet has a direction. Find it before you fold.", "minutes": 14,
+          "parts": [
+            "Take a sheet of paper and bend it gently without a crease. Now turn it and bend it the other way. One of the two feels softer. That is the grain.",
+            "Paper is made of fibres that settle in one direction as the sheet dries. A fold along them lies flat. A fold across them cracks and springs back.",
+            "In a book the grain runs from head to tail. If it does not then the pages fight the spine and the book never opens well.",
+            "Before you cut anything mark the grain with a small arrow in pencil. You will forget it otherwise. Everybody does."
+          ],
+          "quiz": [
+            { "ask": "How should the grain run in a finished book?", "options": ["From head to tail", "From spine to edge", "It makes no difference"], "answer": 0, "why": "The pages then bend with the spine and the book opens flat." },
+            { "ask": "What happens when you fold across the grain?", "options": ["The fold lies flatter", "The fold cracks and springs back", "The sheet stretches"], "answer": 1, "why": "The fibres have to break to make the turn." }
+          ]
+        },
+        {
+          "slug": "folding-signatures", "title": "Folding signatures", "line": "Four sheets make a gathering and eight gatherings make a book.", "minutes": 18,
+          "parts": [
+            "Lay four sheets on top of each other and knock them square on the table. Fold them together and not one by one.",
+            "Press the fold with your thumb first. Then run the bone folder once from the middle to each end. Do not go back and forth because that polishes the paper.",
+            "This small bundle is a signature. Make eight and stack them with the folds on the same side.",
+            "Put a heavy book on the stack and leave it overnight. The paper needs time to accept what you did to it."
+          ]
+        },
+        {
+          "slug": "sewing-on-tapes", "title": "Sewing on tapes", "line": "One thread holds the whole book. Learn the path it takes.", "minutes": 26,
+          "parts": [
+            "Open the first signature and find the middle. Your thread goes in at the end and comes out beside the first tape.",
+            "Pass around the outside of the tape and go in again. The tape is held and not pierced. It has to be able to slide a little.",
+            "When you reach the far end add the next signature and sew back the way you came. Pull along the fold and never straight up.",
+            "At each end you hook the thread under the row below. This is the kettle stitch and it is what makes a pile of paper into a block."
+          ],
+          "quiz": [
+            { "ask": "Why does the thread go around the tape?", "options": ["So that the tape can slide a little", "To save thread", "To hide the stitch"], "answer": 0, "why": "A pierced tape tears when the book opens." },
+            { "ask": "What does the kettle stitch do?", "options": ["It closes the cover", "It links one signature to the one below", "It marks the middle"], "answer": 1, "why": "Without it the rows would drift apart at the ends." }
+          ]
+        },
+        {
+          "slug": "rounding-the-spine", "title": "Rounding the spine", "line": "A thin coat of glue and a light hammer give the spine its curve.", "minutes": 21,
+          "parts": [
+            "Brush a thin coat of paste over the folds. You want it between the signatures and not on top of them.",
+            "Wait until it is dry to the touch and still soft below. That is about twenty minutes in a warm room.",
+            "Lay the block flat and pull the upper half towards you with your fingers. Tap along the spine with a light hammer. Turn it over and do the same.",
+            "Look at the front edge. When it shows a gentle hollow the spine is round enough."
+          ]
+        },
+        {
+          "slug": "covering-the-boards", "title": "Covering the boards", "line": "Cloth and board and a corner that you can be proud of.", "minutes": 24,
+          "parts": [
+            "Cut two boards a little larger than the pages. Three millimetres on three sides is a good rule.",
+            "Paste the cloth and not the board. Lay the boards on it and leave a gap for the spine that is as wide as two boards are thick.",
+            "Cut the corners at an angle and leave a sliver of cloth beyond the board. Tuck it in with your nail and then fold the sides over.",
+            "Hang the pages in the cover and press everything under weight for a day. Then open it slowly from the middle. It is a book now."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "mending-clothes", "title": "Mending clothes", "line": "Four repairs that keep a good coat out of the bin.",
+      "topic": "craft", "level": "Beginner", "price": 0, "teacher": "maren-ashby", "learners": 20915, "reviews": 16, "released": "2025-09-15",
+      "own": [
+        { "name": "Gwen A.", "stars": 5, "text": "I saved a wool coat that was already in the bag for the bin." },
+        { "name": "Matteo R.", "stars": 5, "text": "The matchstick is a small miracle. Not one button has come off since." },
+        { "name": "Ingrid P.", "stars": 4, "text": "My first darn looks like a spider did it. The fourth one looks like a darn." }
+      ],
+      "about": [
+        "Most clothes die of one small hole. This course teaches the four repairs that cover nearly all of them.",
+        "You need a needle and thread and something that is already broken. That way you cannot make it worse."
+      ],
+      "learn": ["Sew on a button that stays", "Close a seam from the inside", "Darn a sock over a cup", "Patch a knee so that it shows or does not"],
+      "lessons": [
+        {
+          "slug": "a-button-that-stays", "title": "A button that stays", "line": "The secret is the little stem under the button.", "minutes": 9,
+          "parts": [
+            "A button needs room for the cloth that will sit under it. If you sew it tight it pulls and then it falls off.",
+            "Lay a matchstick across the button and sew over it six times. Then pull the match out.",
+            "Now you have loose threads between button and cloth. Wind your thread around them four times. This is the stem.",
+            "Finish on the wrong side with two tiny stitches in the same place. No knot is needed."
+          ],
+          "quiz": [
+            { "ask": "What is the match for?", "options": ["To heat the thread", "To leave room for the stem", "To mark the place"], "answer": 1, "why": "The space it leaves becomes the stem and the cloth sits under the button." },
+            { "ask": "How do you finish the thread?", "options": ["With a large knot", "With glue", "With two tiny stitches in one place"], "answer": 2, "why": "A knot can slip through the weave. Two stitches cannot." }
+          ]
+        },
+        {
+          "slug": "closing-a-seam", "title": "Closing a seam", "line": "A ladder stitch that nobody will ever see.", "minutes": 12,
+          "parts": [
+            "Fold both edges in and bring them side by side. They should look the way they did before the seam gave up.",
+            "Take a small bite of the left fold and then a small bite of the right one. The stitches look like the rungs of a ladder.",
+            "Every ten stitches pull the thread gently. The ladder closes and disappears.",
+            "Start and end one finger wide outside the hole. The next weak spot is always right beside the last one."
+          ]
+        },
+        {
+          "slug": "darning-a-sock", "title": "Darning a sock", "line": "You weave a small piece of new cloth over the hole.", "minutes": 17,
+          "parts": [
+            "Pull the sock over a cup so that the hole lies flat. Do not stretch it.",
+            "Run threads up and down across the hole and well into the good wool on each side. Keep them close together.",
+            "Now go across and weave over one thread and under the next. On the way back do the opposite.",
+            "Leave a tiny loop at each turn. Wool shrinks in the wash and a tight darn becomes a hard lump."
+          ],
+          "quiz": [
+            { "ask": "Why leave a loop at each turn?", "options": ["For decoration", "Because wool shrinks in the wash", "To find the end again"], "answer": 1, "why": "The loops give the wool room to shrink." }
+          ]
+        },
+        {
+          "slug": "a-patch-on-the-knee", "title": "A patch on the knee", "line": "Hide it or show it. Both are honest.", "minutes": 15,
+          "parts": [
+            "Choose cloth that is a little thinner than the trousers. A thick patch tears the old cloth around it.",
+            "Round the corners before you sew. A square corner lifts and catches on things.",
+            "For a hidden patch sew it on the inside and stitch along the threads of the weave. For a bright one put it outside and use a colour you like.",
+            "Wash it once and look again. Then wear it. A repair that sits in a drawer teaches you nothing."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "bread-and-time", "title": "Bread and time", "line": "Flour and water and salt. The clock does the rest.",
+      "topic": "craft", "level": "Beginner", "price": 45, "teacher": "maren-ashby", "learners": 9340, "reviews": 14, "released": "2026-07-20",
+      "own": [
+        { "name": "Hamid S.", "stars": 5, "text": "I stopped weighing the water in week three. The dough tells me." },
+        { "name": "Clara M.", "stars": 4, "text": "The starter took me eight days and not five. Then it took off." },
+        { "name": "Owen B.", "stars": 5, "text": "The best crust I ever made came out of a dented pot." }
+      ],
+      "about": [
+        "Good bread is mostly waiting. You will bake the same loaf five times and change one thing each time.",
+        "By the end you can read a dough by touch and you will not need a recipe."
+      ],
+      "learn": ["Keep a starter alive for years", "Feel when a dough is ready", "Shape a round loaf", "Judge a crust by its sound"],
+      "lessons": [
+        {
+          "slug": "a-living-starter", "title": "A living starter", "line": "Flour and water and five days on the kitchen shelf.", "minutes": 13,
+          "parts": [
+            "Mix two spoons of flour with two spoons of water in a jar. Cover it loosely and leave it on the shelf.",
+            "Every day throw half away and add the same amount again. On the second day it smells of nothing. On the third it may smell bad. Go on.",
+            "Around the fifth day it doubles within hours and smells of apples. Now it can lift a loaf.",
+            "In the fridge it sleeps. Feed it once a week and it will outlive your oven."
+          ],
+          "quiz": [
+            { "ask": "How do you know that a starter is ready?", "options": ["It doubles within hours", "It turns grey", "It stops smelling"], "answer": 0, "why": "Doubling shows that there is enough life in it to lift a loaf." },
+            { "ask": "What do you do when it smells bad on day three?", "options": ["Throw it out", "Add sugar", "Go on feeding it"], "answer": 2, "why": "Other microbes come first. The right ones win after a few days." }
+          ]
+        },
+        {
+          "slug": "mixing-and-resting", "title": "Mixing and resting", "line": "Let the flour drink before you do any work.", "minutes": 15,
+          "parts": [
+            "Put flour and water together until no dry spot is left. Then walk away for forty minutes.",
+            "When you come back the dough is smoother and you did nothing. The flour drank and built its own net.",
+            "Now add the salt and the starter with wet hands. Pinch the dough until both are gone.",
+            "From here on you fold and you do not knead. Four folds and then a rest. Three rounds are plenty."
+          ]
+        },
+        {
+          "slug": "shaping-a-round-loaf", "title": "Shaping a round loaf", "line": "Pull a skin over the dough and it will stand up.", "minutes": 16,
+          "parts": [
+            "Turn the dough out on a table with very little flour. It needs something to hold on to.",
+            "Fold the edges to the middle like an envelope and turn it over. The smooth side is now on top.",
+            "Cup your hands behind it and drag it towards you. The table holds the bottom and the skin gets tight.",
+            "Stop when small bubbles show under the skin. One more pull would tear it."
+          ]
+        },
+        {
+          "slug": "the-first-ten-minutes", "title": "The first ten minutes", "line": "Steam and heat decide how high a loaf goes.", "minutes": 14,
+          "parts": [
+            "Heat a heavy pot in the oven for half an hour. The dough goes from cold cloth into hot iron.",
+            "Cut the top once and cut it deep. A loaf will open somewhere and you want to choose where.",
+            "Put the lid on. The dough makes its own steam and the crust stays soft long enough to rise.",
+            "After twenty minutes take the lid off. When the crust is dark and the bottom sounds hollow it is done. Wait an hour before you cut it."
+          ],
+          "quiz": [
+            { "ask": "Why does the lid stay on at first?", "options": ["To keep the crust soft while the loaf rises", "To save heat", "To stop it from burning"], "answer": 0, "why": "Steam keeps the crust soft and a soft crust lets the loaf grow." }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "reading-the-night-sky", "title": "Reading the night sky", "line": "Find your way with six stars and no telescope.",
+      "topic": "nature", "level": "Beginner", "price": 0, "teacher": "teodor-quist", "learners": 31270, "reviews": 18, "released": "2025-11-03",
+      "own": [
+        { "name": "Lucia N.", "stars": 5, "text": "My son found north before I did. He is seven." },
+        { "name": "Viggo T.", "stars": 5, "text": "I live in a town with too much light. Four of the six anchors still work." },
+        { "name": "Agnes K.", "stars": 4, "text": "Wait for a clear week before you start. I began in the rain." }
+      ],
+      "about": [
+        "You need a dark corner and ten minutes for your eyes. This course gives you six anchors in the sky and the paths between them.",
+        "After four lessons you can step outside in any month and know where you are looking."
+      ],
+      "learn": ["Get your eyes used to the dark", "Find north without a compass", "Tell a planet from a star", "Follow the sky through a year"],
+      "lessons": [
+        {
+          "slug": "ten-minutes-of-dark", "title": "Ten minutes of dark", "line": "Your eyes need more time than you think.", "minutes": 11,
+          "parts": [
+            "Go outside and look up. You see maybe thirty stars. Now wait ten minutes and do not look at your phone.",
+            "Your eyes open slowly and then they change how they see. After twenty minutes you see ten times as many stars.",
+            "One bright screen undoes all of it. If you need light use a red one.",
+            "Look a little beside a faint star and not straight at it. The edge of your eye is better in the dark than the middle."
+          ],
+          "quiz": [
+            { "ask": "What is the best light to read a star map by?", "options": ["White", "Blue", "Red"], "answer": 2, "why": "Red light disturbs night vision the least." },
+            { "ask": "How do you see a faint star better?", "options": ["Look a little beside it", "Squint", "Look longer at the centre"], "answer": 0, "why": "The edge of the eye is more sensitive in the dark." }
+          ]
+        },
+        {
+          "slug": "north-without-a-compass", "title": "North without a compass", "line": "Two stars of the Plough point the way.", "minutes": 13,
+          "parts": [
+            "Find the Plough. It is seven bright stars in the shape of a pan and in the north it never sets.",
+            "Take the two stars at the front of the pan. Draw the line on and go five times as far. There is one lonely star. That is the Pole Star.",
+            "Drop your arm straight down from it. You point at north.",
+            "Many people think it is the brightest star. It is not. It is only the one that stays."
+          ]
+        },
+        {
+          "slug": "a-planet-or-a-star", "title": "A planet or a star", "line": "One twinkles and the other does not.", "minutes": 12,
+          "parts": [
+            "A star is so far away that it is a point. The air bends the point and it flickers.",
+            "A planet is a tiny disc. The air bends each part of it differently and the flicker cancels out. It shines and stays calm.",
+            "Planets also keep to one road. It is the same path that the sun takes by day.",
+            "So if you see a steady light on that road and it is not on your map then you have found a wanderer."
+          ],
+          "quiz": [
+            { "ask": "Why does a planet hardly twinkle?", "options": ["It is brighter", "It is a small disc and not a point", "It is hotter"], "answer": 1, "why": "The flicker of its parts cancels out." }
+          ]
+        },
+        {
+          "slug": "a-year-overhead", "title": "A year overhead", "line": "The same hour shows a new sky each month.", "minutes": 16,
+          "parts": [
+            "Every night the stars rise four minutes earlier. You do not notice it until a month has passed.",
+            "In winter the Hunter stands in the south. By spring he sinks into the west and the Lion takes his place.",
+            "Pick one evening in each month and go out at the same time. Write down what stands highest.",
+            "After a year you own a calendar that needs no battery."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "drawing-plants", "title": "Drawing plants", "line": "Look for an hour and draw for ten minutes.",
+      "topic": "nature", "level": "Intermediate", "price": 52, "teacher": "oda-brandvold", "learners": 7825, "reviews": 12, "released": "2026-05-11",
+      "own": [
+        { "name": "Miriam C.", "stars": 5, "text": "I drew the same twig for a month. I still do not know it." },
+        { "name": "Tobias E.", "stars": 5, "text": "The dots along the stem changed everything for me." },
+        { "name": "Renske D.", "stars": 4, "text": "The third lesson is a big jump. Do the second one twice." }
+      ],
+      "about": [
+        "Plants hold still. That makes them the best teachers of drawing. You will draw one twig through four lessons and each time you will see more of it.",
+        "This course is for people who already hold a pencil now and then. You do not have to be good at it."
+      ],
+      "learn": ["Measure with a pencil at arm's length", "Draw the angle before the leaf", "Shade with one kind of line", "Know when to stop"],
+      "lessons": [
+        {
+          "slug": "looking-first", "title": "Looking first", "line": "Ten questions to ask a twig.", "minutes": 15,
+          "parts": [
+            "Put a twig in a glass and leave your pencil on the table. We are going to ask it questions.",
+            "Do the leaves sit across from each other or do they take turns? Is the stem round or does it have corners? Turn it between your fingers.",
+            "Find the newest leaf and the oldest one. They tell you which way the plant is going.",
+            "Now close your eyes and describe it aloud. Whatever you cannot say you have not seen yet."
+          ],
+          "quiz": [
+            { "ask": "What do you do before you pick up the pencil?", "options": ["Draw a frame", "Ask the plant questions", "Choose a colour"], "answer": 1, "why": "A drawing can only hold what you noticed." }
+          ]
+        },
+        {
+          "slug": "the-gesture-of-a-stem", "title": "The gesture of a stem", "line": "One line carries the whole plant.", "minutes": 17,
+          "parts": [
+            "Draw the stem in a single slow line. It is never straight. Find where it leans and where it recovers.",
+            "Mark each place where a leaf begins with a small dot. Check the distance between the dots with your pencil.",
+            "Add one short line for the direction of every leaf. No outlines yet.",
+            "Step back. If this handful of lines already looks like your twig then the rest is easy."
+          ]
+        },
+        {
+          "slug": "leaves-that-turn", "title": "Leaves that turn", "line": "A leaf is a flat thing that refuses to lie flat.", "minutes": 22,
+          "parts": [
+            "Start with the middle vein and let it curve. The edge follows the vein and not the other way round.",
+            "When a leaf turns away from you one half gets narrow. Draw it as narrow as it is. Your hand will want to be fair to both halves.",
+            "Where an edge passes behind the leaf let the line stop. Begin it again on the other side.",
+            "Look at the gaps between two leaves and draw those. The leaves will be right by themselves."
+          ],
+          "quiz": [
+            { "ask": "What do you draw first in a leaf?", "options": ["The outline", "The shadow", "The middle vein"], "answer": 2, "why": "The edge follows the vein." }
+          ]
+        },
+        {
+          "slug": "one-kind-of-line", "title": "One kind of line", "line": "Shade with patience and without smudging.", "minutes": 19,
+          "parts": [
+            "Choose one direction for your shading and keep it over the whole page. It will look calm.",
+            "Darker means closer and not harder. Keep the pressure and bring the lines together.",
+            "Leave the light parts alone. The paper is brighter than anything you own.",
+            "Stop before you think you are done. Pin it to the wall and look again tomorrow."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "mosses-and-lichens", "title": "Mosses and lichens up close", "line": "A forest that fits under a hand lens.",
+      "topic": "nature", "level": "Beginner", "price": 36, "teacher": "teodor-quist", "learners": 0, "reviews": 0, "released": "2027-01-12", "opens": "12 January 2027",
+      "about": [
+        "On one old wall there are more kinds of life than in most gardens. You will learn to tell a moss from a lichen and then to name the twelve that live almost everywhere.",
+        "Bring a cheap hand lens and clothes that may get wet."
+      ],
+      "learn": ["Use a hand lens properly", "Tell the three shapes of lichen", "Read the air from a tree trunk"],
+      "lessons": [
+        { "slug": "one-old-wall", "title": "One old wall", "line": "Start where nobody looks.", "minutes": 14, "parts": [] },
+        { "slug": "how-a-moss-drinks", "title": "How a moss drinks", "line": "No roots and no hurry.", "minutes": 16, "parts": [] },
+        { "slug": "two-lives-in-one", "title": "Two lives in one", "line": "A lichen is a household.", "minutes": 18, "parts": [] }
+      ]
+    },
+    {
+      "slug": "how-cities-grew", "title": "How cities grew", "line": "Read a street plan like a diary.",
+      "topic": "history", "level": "Beginner", "price": 58, "teacher": "yusuf-calder", "learners": 11060, "reviews": 17, "released": "2026-01-26",
+      "own": [
+        { "name": "Anton W.", "stars": 5, "text": "I found our old town wall behind a car park." },
+        { "name": "Sunita B.", "stars": 5, "text": "Now I am always late because I stop to look at corners." },
+        { "name": "Paolo G.", "stars": 3, "text": "I hoped for more big plans and fewer small streets. It grew on me." }
+      ],
+      "about": [
+        "Every city keeps a record of its own mistakes. It is written in the width of its streets and in the corners that make no sense.",
+        "You will learn to read that record with a map and a good pair of shoes."
+      ],
+      "learn": ["Spot an old wall in a new map", "Explain why a street bends", "Tell a planned town from a grown one", "Read a block by its back yards"],
+      "lessons": [
+        {
+          "slug": "water-first", "title": "Water first", "line": "A town begins where you can cross.", "minutes": 16,
+          "parts": [
+            "Look at any old town and ask where the river gets shallow. There was a ford before there was a bridge and there was a bridge before there was a town.",
+            "People had to wait at the crossing. Where people wait somebody sells soup. That is the first building.",
+            "The oldest street leads straight to the water. It is usually narrow and it still carries too much traffic.",
+            "Find that street on your own map today. It often has a name that says what it was for."
+          ],
+          "quiz": [
+            { "ask": "What came first in many towns?", "options": ["A church", "A place to cross the water", "A market hall"], "answer": 1, "why": "Travellers had to stop there and trade followed." },
+            { "ask": "Where does the oldest street often lead?", "options": ["To the station", "To the hill", "To the water"], "answer": 2, "why": "It served the crossing." }
+          ]
+        },
+        {
+          "slug": "walls-and-gates", "title": "Walls and gates", "line": "A ring road is often a wall that fell down.", "minutes": 19,
+          "parts": [
+            "A wall costs money and so a town makes it short. Inside it people build higher and closer.",
+            "Outside each gate a second town grows. It has the inns and the smiths and everything that burns.",
+            "When the wall comes down it leaves a broad empty ring. That is why so many old centres sit inside a circle of wide streets.",
+            "Look for short streets that all end at the same curve. They used to end at stone."
+          ]
+        },
+        {
+          "slug": "the-grid", "title": "The grid", "line": "Straight streets are an opinion.", "minutes": 18,
+          "parts": [
+            "A grid is quick to draw and quick to sell. Every plot has the same size and nobody has to have seen the place.",
+            "It ignores hills. You notice that when a street turns into a staircase and keeps its name.",
+            "Corners matter in a grid. A corner shop has two fronts and pays for both.",
+            "Where the grid breaks there is a story. Look for a farm that would not sell."
+          ],
+          "quiz": [
+            { "ask": "Why did planners like the grid?", "options": ["It follows the hills", "It is quick to draw and to sell", "It keeps out the wind"], "answer": 1, "why": "Equal plots can be sold from a drawing." }
+          ]
+        },
+        {
+          "slug": "rails-and-suburbs", "title": "Rails and suburbs", "line": "A city is as wide as an hour of travel.", "minutes": 17,
+          "parts": [
+            "People have always been willing to travel for about half an hour to their work. On foot that makes a small town.",
+            "With the tram the same half hour reaches much further. Houses follow the rails like beads on a string.",
+            "The car fills in the space between the strings. That is the point where the city loses its edge.",
+            "Take a map and mark where you can be in thirty minutes. You have drawn your real city."
+          ]
+        },
+        {
+          "slug": "reading-one-block", "title": "Reading one block", "line": "Everything you learned on four sides.", "minutes": 23,
+          "parts": [
+            "Choose one block and walk around it twice. The first time look at the doors. The second time look at the roofs.",
+            "Count the doors that nobody uses. Each one was a shop or a stable or a second family.",
+            "Find the oldest wall. It is hardly ever at the front.",
+            "Now write ten sentences about the block and leave out everything you only guessed. You have written history."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "a-short-history-of-maps", "title": "A short history of maps", "line": "Every map is right about something.",
+      "topic": "history", "level": "Beginner", "price": 0, "teacher": "yusuf-calder", "learners": 18450, "reviews": 15, "released": "2025-06-09",
+      "own": [
+        { "name": "Hedda L.", "stars": 5, "text": "I pressed an orange flat with my class. Nobody will forget it." },
+        { "name": "Felix O.", "stars": 4, "text": "Short and sharp. I wanted a fifth map." },
+        { "name": "Nadia Z.", "stars": 5, "text": "A friend walked to my door with the map I drew. She only got lost once." }
+      ],
+      "about": [
+        "A map is an argument about what matters. You will look at four of them and ask who paid.",
+        "No drawing skill is needed. You will draw one map all the same."
+      ],
+      "learn": ["Ask a map who it was made for", "Understand why flat maps lie", "Read contour lines", "Draw the way to your own door"],
+      "lessons": [
+        {
+          "slug": "maps-of-the-way", "title": "Maps of the way", "line": "The first maps showed a road and nothing else.", "minutes": 12,
+          "parts": [
+            "The oldest useful maps are lists. This inn and then that river and then two days without water.",
+            "Some were drawn as a strip. North could be anywhere because you only had to go on.",
+            "Nobody thought that this was wrong. The map answered the question that people had.",
+            "Your phone does the same when it says turn left. It is a very old kind of map."
+          ],
+          "quiz": [
+            { "ask": "What did the oldest route maps show?", "options": ["The whole country", "The stops along one road", "The height of the hills"], "answer": 1, "why": "A traveller only needed to know what came next." }
+          ]
+        },
+        {
+          "slug": "the-orange-problem", "title": "The orange problem", "line": "You cannot flatten a globe without tearing it.", "minutes": 14,
+          "parts": [
+            "Peel an orange in one piece and press the peel flat. It tears or it stretches. The world does the same.",
+            "A map maker has to choose. You can keep the shapes or you can keep the sizes. You cannot keep both.",
+            "Sailors wanted straight lines for a constant course. So they took a map that makes the north far too large.",
+            "That map hung in classrooms for a century. Many people still think that the north is that big."
+          ],
+          "quiz": [
+            { "ask": "What must every flat map give up?", "options": ["Colour", "Either true shapes or true sizes", "The equator"], "answer": 1, "why": "A sphere cannot be pressed flat without a loss." }
+          ]
+        },
+        {
+          "slug": "lines-of-height", "title": "Lines of height", "line": "How to put a mountain on paper.", "minutes": 13,
+          "parts": [
+            "Imagine that the sea rises by ten metres and leaves a mark on the land. Then ten more and another mark.",
+            "Those marks are contour lines. Where they crowd together you will be out of breath.",
+            "A closed ring is a hill. A line that bends upstream is a valley.",
+            "Before this idea hills were drawn as little molehills. They were pretty and useless."
+          ]
+        },
+        {
+          "slug": "your-own-door", "title": "Your own door", "line": "Draw the way home for a stranger.", "minutes": 15,
+          "parts": [
+            "Take half a sheet and draw the way from the nearest stop to your door. You have five minutes.",
+            "Now look at what you left out. Those are the things that you no longer see.",
+            "Give the map to somebody who has never been there and say nothing.",
+            "Whatever they ask on the way belongs on the next version."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "reading-old-handwriting", "title": "Reading old handwriting", "line": "Letters and ledgers from two hundred years ago.",
+      "topic": "history", "level": "Advanced", "price": 64, "teacher": "yusuf-calder", "learners": 0, "reviews": 0, "released": "2027-02-02", "opens": "2 February 2027",
+      "about": [
+        "The words are plain once you know the hand. You will work through eight real pages from kitchens and harbours and courts.",
+        "Every page comes with a clean copy so that you can check yourself."
+      ],
+      "learn": ["Tell apart the long s and the f", "Build an alphabet for one writer", "Read numbers and old measures"],
+      "lessons": [
+        { "slug": "one-writer-one-alphabet", "title": "One writer one alphabet", "line": "Collect letters like stamps.", "minutes": 20, "parts": [] },
+        { "slug": "a-kitchen-ledger", "title": "A kitchen ledger", "line": "Butter and candles and debts.", "minutes": 22, "parts": [] },
+        { "slug": "a-letter-from-a-harbour", "title": "A letter from a harbour", "line": "Written in a hurry and read slowly.", "minutes": 24, "parts": [] }
+      ]
+    },
+    {
+      "slug": "reading-music", "title": "Reading music from scratch", "line": "From one line to a whole tune in four lessons.",
+      "topic": "music", "level": "Beginner", "price": 0, "teacher": "lena-orsolo", "learners": 27640, "reviews": 18, "released": "2025-10-06",
+      "own": [
+        { "name": "Bruno C.", "stars": 5, "text": "I am sixty eight and I can read a tune." },
+        { "name": "Kerstin V.", "stars": 5, "text": "Clapping first made all the difference. The names came by themselves." },
+        { "name": "Dalia R.", "stars": 4, "text": "Do not skip the tapping. I did and I had to go back." }
+      ],
+      "about": [
+        "Written music looks like a secret and is really a picture of time. High is high and right is later.",
+        "You will clap before you sing and you will sing before you read a single name."
+      ],
+      "learn": ["Clap a rhythm from the page", "Name the notes on five lines", "Hear the size of a step", "Sing a short tune at sight"],
+      "lessons": [
+        {
+          "slug": "time-runs-right", "title": "Time runs to the right", "line": "Clap first. The names can wait.", "minutes": 10,
+          "parts": [
+            "Tap the table four times and keep it even. That is a bar of four beats. You are already playing.",
+            "A black note with a stem lasts one tap. A hollow one with a stem lasts two. A hollow one without a stem lasts four.",
+            "Two black notes with a beam share a single tap. Say the word apple on one beat and you have it.",
+            "Read from left to right and never stop to correct yourself. Time does not wait for you either."
+          ],
+          "quiz": [
+            { "ask": "How long is a hollow note without a stem?", "options": ["One beat", "Two beats", "Four beats"], "answer": 2, "why": "It fills a whole bar of four." },
+            { "ask": "What do two notes with a beam share?", "options": ["One beat", "One bar", "One name"], "answer": 0, "why": "Each of them takes half a beat." }
+          ]
+        },
+        {
+          "slug": "five-lines", "title": "Five lines", "line": "Height on the page is height in the ear.", "minutes": 13,
+          "parts": [
+            "Five lines and the four spaces between them. A note sits on a line or in a space and nowhere else.",
+            "Every place up is one step up in sound. Follow the dots with your finger and hum.",
+            "The curl at the start marks one line as G. From there you count.",
+            "Do not learn all names today. Learn G and find the others by walking from it."
+          ]
+        },
+        {
+          "slug": "steps-and-leaps", "title": "Steps and leaps", "line": "Tunes mostly walk. Sometimes they jump.", "minutes": 14,
+          "parts": [
+            "From a line to the next space is a step. From a line to the next line is a skip.",
+            "Sing the first two notes of a cuckoo. That fall is a skip and you have known it since you were small.",
+            "Good tunes walk most of the time and leap at the moment that matters. Look for the leap on the page before you sing.",
+            "After a leap the tune often turns back and fills the gap. Your ear expects it."
+          ],
+          "quiz": [
+            { "ask": "What is a skip on the page?", "options": ["From a line to the next line", "From a line to the next space", "Two notes at once"], "answer": 0, "why": "It passes over one place." }
+          ]
+        },
+        {
+          "slug": "a-tune-at-sight", "title": "A tune at sight", "line": "Eight bars that you have never heard.", "minutes": 16,
+          "parts": [
+            "Look at the page for one full minute and sing nothing. Find the highest note and the longest one.",
+            "Clap the rhythm once. Then hum the first note and go.",
+            "If you fall out keep tapping and climb back in at the next bar. Nobody will mind.",
+            "Then try the tune on any keyboard you can find. You will be closer than you think."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "how-to-listen-to-a-quartet", "title": "How to listen to a quartet", "line": "Four people and one conversation.",
+      "topic": "music", "level": "Intermediate", "price": 49, "teacher": "lena-orsolo", "learners": 4310, "reviews": 11, "released": "2026-08-17",
+      "own": [
+        { "name": "Gustav N.", "stars": 5, "text": "I went to a concert after the third lesson and watched the viola all evening." },
+        { "name": "Amara I.", "stars": 4, "text": "You have to find the recordings yourself. It was worth the search." },
+        { "name": "Judith E.", "stars": 5, "text": "I counted the theme fifteen times. I will find the others." }
+      ],
+      "about": [
+        "A string quartet has no conductor and nowhere to hide. You will learn who is talking and who is listening and why the viola matters.",
+        "Each lesson follows one movement and one player."
+      ],
+      "learn": ["Follow one voice through a crowd", "Hear a theme come back in disguise", "Notice who breathes first", "Sit through a slow movement with joy"],
+      "lessons": [
+        {
+          "slug": "four-chairs", "title": "Four chairs", "line": "Who sits where and what they want.", "minutes": 17,
+          "parts": [
+            "Two violins and a viola and a cello. They sit in a half circle so that they can see each other breathe.",
+            "The first violin often has the tune. The cello has the ground. People forget the two in the middle and the two in the middle decide the colour.",
+            "Listen once and follow only the cello. It moves less and every move changes the room.",
+            "Then listen again and follow the viola. This is the lesson that I would give you if I had only one."
+          ],
+          "quiz": [
+            { "ask": "Who gives a quartet its colour?", "options": ["The first violin", "The two in the middle", "The cello"], "answer": 1, "why": "The inner voices fill the harmony." }
+          ]
+        },
+        {
+          "slug": "a-theme-in-disguise", "title": "A theme in disguise", "line": "You have met this tune before.", "minutes": 21,
+          "parts": [
+            "In the first minute somebody plays a short figure. Four notes are enough. Remember it.",
+            "Later it comes back upside down and then very slowly and then as a joke in the cello.",
+            "The players know and they look at each other when it happens. On a stage you can see it.",
+            "Count how often you find it. I stop at nineteen and I am sure that I miss some."
+          ]
+        },
+        {
+          "slug": "the-slow-movement", "title": "The slow movement", "line": "Nothing happens and everything changes.", "minutes": 24,
+          "parts": [
+            "Do not wait for a tune. Listen to one chord until it becomes the next.",
+            "One player moves by the smallest step and the other three stay. The whole colour turns.",
+            "If your thoughts wander let them go. They come back when the first violin does.",
+            "At the end there is a silence that belongs to the piece. Please do not clap into it."
+          ],
+          "quiz": [
+            { "ask": "What changes the colour of a chord?", "options": ["One player moves a small step", "Everybody plays louder", "The tempo rises"], "answer": 0, "why": "A single moving voice is enough." }
+          ]
+        },
+        {
+          "slug": "a-race-to-the-end", "title": "A race to the end", "line": "How four people stop together.", "minutes": 18,
+          "parts": [
+            "The finale is a chase. Somebody starts to run and the others have to follow.",
+            "Listen for the moment when all four play the same notes. After so much talk it sounds like a door that opens.",
+            "The last bars are written faster than anybody can count. They do it by breathing.",
+            "Go and hear one in a room with bad chairs. It is the best seat you will ever have."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "singing-in-parts", "title": "Singing in parts", "line": "Hold your own line while others sing theirs.",
+      "topic": "music", "level": "Intermediate", "price": 42, "teacher": "lena-orsolo", "learners": 0, "reviews": 0, "released": "2027-01-19", "opens": "19 January 2027",
+      "about": [
+        "Anybody can sing a tune. It takes a little nerve to sing the line below it. You will learn three rounds and two songs in three parts.",
+        "Each part comes as a recording of its own so that you can practise alone."
+      ],
+      "learn": ["Keep your pitch in a round", "Find your first note from a chord", "Blend with a louder neighbour"],
+      "lessons": [
+        { "slug": "rounds", "title": "Rounds", "line": "Two people and one tune.", "minutes": 15, "parts": [] },
+        { "slug": "the-line-below", "title": "The line below", "line": "Three notes that hold up a song.", "minutes": 18, "parts": [] },
+        { "slug": "listening-while-singing", "title": "Listening while singing", "line": "The hardest easy thing there is.", "minutes": 20, "parts": [] }
+      ]
+    },
+    {
+      "slug": "letters-worth-keeping", "title": "Letters worth keeping", "line": "Write to one person and mean it.",
+      "topic": "language", "level": "Beginner", "price": 38, "teacher": "yusuf-calder", "learners": 6180, "reviews": 13, "released": "2026-06-22",
+      "own": [
+        { "name": "Ronan F.", "stars": 5, "text": "I wrote to my brother after nine years. He wrote back." },
+        { "name": "Selma Q.", "stars": 5, "text": "I threw four first lines away and kept the fifth. It works." },
+        { "name": "Ivo K.", "stars": 3, "text": "Kind and wise. I would have liked more examples." }
+      ],
+      "about": [
+        "A letter is the smallest piece of literature and almost everybody can write a good one. You will write four and post at least one.",
+        "The rules are simple. Say one true thing early and leave out the weather."
+      ],
+      "learn": ["Begin without an excuse", "Describe a day in five lines", "Write a hard letter kindly", "End before you run out"],
+      "lessons": [
+        {
+          "slug": "the-first-line", "title": "The first line", "line": "Never begin with sorry.", "minutes": 11,
+          "parts": [
+            "Most letters begin with an apology for being late. The reader is happy to hear from you. Do not make them comfort you.",
+            "Begin in the middle. I am writing this on the stairs because the kitchen is full of bees.",
+            "One place and one odd detail are enough. The reader is now sitting beside you.",
+            "Write five first lines and throw four away. That is the whole exercise."
+          ],
+          "quiz": [
+            { "ask": "How should a letter begin?", "options": ["With an apology", "With one place and one odd detail", "With the weather"], "answer": 1, "why": "It puts the reader beside you at once." }
+          ]
+        },
+        {
+          "slug": "a-day-in-five-lines", "title": "A day in five lines", "line": "What to leave out when you tell your news.", "minutes": 13,
+          "parts": [
+            "A list of events is a report. Choose the one thing that you would tell at a table.",
+            "Give it a beginning. Say who was there and what the light was like.",
+            "Then say what you thought and not only what happened. This is the part that people keep.",
+            "Five lines. If it needs more it wants to be a letter of its own."
+          ]
+        },
+        {
+          "slug": "the-hard-letter", "title": "The hard letter", "line": "Condolence and apology and goodbye.", "minutes": 19,
+          "parts": [
+            "The most common mistake is not to write at all. A clumsy letter is far better than none.",
+            "Name the person who died. Tell one thing that you remember of them. Offer something small that you can really do.",
+            "In an apology say what you did in plain words. Do not explain it and do not ask for anything back.",
+            "Read it aloud before you send it. If you would not say it across a table then change it."
+          ],
+          "quiz": [
+            { "ask": "What belongs in an apology?", "options": ["What you did in plain words", "A long explanation", "A request for an answer"], "answer": 0, "why": "An explanation sounds like a defence." }
+          ]
+        },
+        {
+          "slug": "how-to-stop", "title": "How to stop", "line": "Leave while the kettle is still warm.", "minutes": 10,
+          "parts": [
+            "A letter that ends well leaves something open. Ask one question that you want an answer to.",
+            "Do not sum up. The reader was there.",
+            "Sign with the name that this person calls you.",
+            "Then put it in an envelope and walk to the box. The walk is part of it."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "kitchen-chemistry", "title": "Kitchen chemistry", "line": "Why onions sweeten and eggs set.",
+      "topic": "science", "level": "Beginner", "price": 45, "teacher": "kofi-dunmore", "learners": 14720, "reviews": 16, "released": "2026-02-16",
+      "own": [
+        { "name": "Yara M.", "stars": 5, "text": "I dried the mushrooms and for once they were brown." },
+        { "name": "Leif S.", "stars": 5, "text": "The egg at sixty four degrees is now a Sunday habit." },
+        { "name": "Carol J.", "stars": 4, "text": "My sauce broke twice. Then I read the last part and saved it." }
+      ],
+      "about": [
+        "You already run a laboratory. It has a stove and a fridge and a drawer full of tools. This course gives you the theory for it.",
+        "Each lesson ends with something to eat."
+      ],
+      "learn": ["Brown food without burning it", "Set an egg at the right heat", "Hold oil and water together", "Season in the right order"],
+      "lessons": [
+        {
+          "slug": "brown-is-a-flavour", "title": "Brown is a flavour", "line": "What happens above one hundred and forty degrees.", "minutes": 14,
+          "parts": [
+            "Water boils at one hundred degrees. As long as food is wet it cannot get hotter than that and it stays pale.",
+            "Dry it and the surface climbs. Around one hundred and forty degrees sugars and proteins meet and make hundreds of new smells.",
+            "So pat the meat dry and do not crowd the pan. Steam is the enemy of brown.",
+            "Fry one slice of bread in a dry pan and one in a wet one. You will never forget it."
+          ],
+          "quiz": [
+            { "ask": "Why does wet food stay pale?", "options": ["It cannot get hotter than boiling water", "Water washes the colour away", "It cooks too fast"], "answer": 0, "why": "Browning needs much more than one hundred degrees." },
+            { "ask": "What helps a steak to brown?", "options": ["A crowded pan", "A lid", "A dry surface"], "answer": 2, "why": "Steam keeps the surface cool." }
+          ]
+        },
+        {
+          "slug": "the-patience-of-eggs", "title": "The patience of eggs", "line": "Two proteins and two temperatures.", "minutes": 15,
+          "parts": [
+            "The white of an egg begins to set at sixty two degrees. The yolk waits until sixty eight.",
+            "Between these two numbers lies the perfect egg. White and tender outside and soft in the middle.",
+            "Boiling water is far too hot for both. It is quick and so we use it and then we count minutes.",
+            "Try an egg in water that only trembles. Give it twelve minutes and compare."
+          ]
+        },
+        {
+          "slug": "oil-and-water", "title": "Oil and water", "line": "A yolk can talk to both of them.", "minutes": 16,
+          "parts": [
+            "Shake oil and vinegar and they part again. They have nothing to say to each other.",
+            "An egg yolk holds a molecule with two ends. One likes water and the other likes fat. It stands between them and keeps the peace.",
+            "Add the oil drop by drop at first. Each drop has to be wrapped before the next one comes.",
+            "If it breaks begin with a new yolk and beat the broken sauce into it. Nothing is lost."
+          ],
+          "quiz": [
+            { "ask": "What does the yolk do in a mayonnaise?", "options": ["It adds water", "It links oil and water", "It cooks the oil"], "answer": 1, "why": "Its molecules have one end for each." }
+          ]
+        },
+        {
+          "slug": "salt-and-sour", "title": "Salt and sour", "line": "Season early and brighten late.", "minutes": 12,
+          "parts": [
+            "Salt travels slowly. In a stew it needs hours to reach the middle and so it goes in at the start.",
+            "Acid is a surface thing. A squeeze of lemon at the end wakes everything up and is gone an hour later.",
+            "If a soup tastes flat try acid before you try more salt. You will be right more often than not.",
+            "Taste and change one thing and taste again. That is the scientific method with a spoon."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "thinking-in-odds", "title": "Thinking in odds", "line": "How to be wrong less often.",
+      "topic": "science", "level": "Intermediate", "price": 55, "teacher": "kofi-dunmore", "learners": 8890, "reviews": 14, "released": "2026-09-07",
+      "own": [
+        { "name": "Noor A.", "stars": 5, "text": "The part about the test should be taught in every school." },
+        { "name": "Edgar P.", "stars": 4, "text": "I wrote down twenty guesses. My seventies are really fifties." },
+        { "name": "Livia T.", "stars": 5, "text": "I argue less and I bet more." }
+      ],
+      "about": [
+        "You will never know enough and you have to decide all the same. Odds are a way to do that without fooling yourself.",
+        "There is very little arithmetic here. There is a lot of dice."
+      ],
+      "learn": ["Turn a hunch into a number", "Change your mind by the right amount", "Read a medical test", "Tell luck from skill"],
+      "lessons": [
+        {
+          "slug": "a-number-for-a-hunch", "title": "A number for a hunch", "line": "Seventy percent means something. Probably does not.", "minutes": 15,
+          "parts": [
+            "Ask ten people what probably means and you get numbers from fifty one to ninety five. So the word tells you nothing.",
+            "Say a number instead. Seventy percent means that you expect to be wrong three times in ten.",
+            "Write down twenty such guesses this week. How long will the queue take? Will it rain by noon?",
+            "Then count. If your seventies come true seven times in ten you are a good instrument."
+          ],
+          "quiz": [
+            { "ask": "You say seventy percent ten times. How often should you be wrong?", "options": ["Never", "About three times", "About seven times"], "answer": 1, "why": "Being wrong three times in ten is what the number promises." }
+          ]
+        },
+        {
+          "slug": "changing-your-mind", "title": "Changing your mind", "line": "New facts should move you and not flip you.", "minutes": 18,
+          "parts": [
+            "You think that your keys are in the coat. You look in the first pocket and find nothing. How sure are you now?",
+            "You are a little less sure and not back to zero. There is a second pocket. Good thinking moves in steps like this.",
+            "Ask two questions of every new fact. How likely is it if I am right? How likely is it if I am wrong?",
+            "If both answers are the same then the fact is worth nothing. Many facts are."
+          ]
+        },
+        {
+          "slug": "the-honest-test", "title": "The honest test", "line": "Why a good test can still be wrong about you.", "minutes": 20,
+          "parts": [
+            "A test finds a rare illness in ninety nine of one hundred people who have it. It also alarms one healthy person in a hundred.",
+            "Now test ten thousand people. Ten of them are ill and the test finds them. It also alarms one hundred who are well.",
+            "So if it rings for you the odds are still ten to one that you are fine. The test is good. The illness is rare.",
+            "Whenever you hear a percentage ask of how many. This question alone is worth the course."
+          ],
+          "quiz": [
+            { "ask": "Why can a good test be wrong about you?", "options": ["Because tests are badly made", "Because the illness is rare", "Because people lie"], "answer": 1, "why": "When few people are ill most alarms come from the healthy." }
+          ]
+        },
+        {
+          "slug": "luck-and-skill", "title": "Luck and skill", "line": "Can you lose on purpose?", "minutes": 16,
+          "parts": [
+            "Here is a quick way to tell luck from skill. Ask whether you could lose on purpose.",
+            "In chess you can. With a lottery ticket you cannot. Most of life is somewhere between the two.",
+            "The more luck there is the longer you have to watch. One good year tells you nothing about a fund manager.",
+            "Judge a decision by what you knew at the time and not by how it ended. Then sleep well."
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "the-mathematics-of-tuning", "title": "The mathematics of tuning", "line": "Why no piano is ever quite in tune.",
+      "topic": "science", "level": "Advanced", "price": 59, "teacher": "kofi-dunmore", "learners": 0, "reviews": 0, "released": "2027-02-16", "opens": "16 February 2027",
+      "about": [
+        "Twelve perfect fifths do not make seven octaves. They miss by a hair and for two thousand years people have argued about where to hide it.",
+        "You will build four tunings by ear and then by number."
+      ],
+      "learn": ["Hear a pure fifth", "Compute the comma", "Compare four historic tunings"],
+      "lessons": [
+        { "slug": "the-pure-fifth", "title": "The pure fifth", "line": "Three to two and no beating.", "minutes": 19, "parts": [] },
+        { "slug": "where-the-circle-breaks", "title": "Where the circle breaks", "line": "Twelve steps and a small remainder.", "minutes": 23, "parts": [] },
+        { "slug": "hiding-the-comma", "title": "Hiding the comma", "line": "Four answers to one problem.", "minutes": 26, "parts": [] }
+      ]
+    }
+  ]
+}

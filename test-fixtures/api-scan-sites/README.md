@@ -78,6 +78,7 @@ in its own way and the login page shows the practice account:
 | Copy | Port | Start | What it shows |
 |---|---|---|---|
 | `exchange` | 8210 and 8220 | `scan-sites exchange` | A coin exchange whose API answers on an origin of its own. One WebSocket carries the tickers and the order book and the trades of the topics a page subscribes to. Candles for each interval and older ones as the chart is dragged. Sparklines for the rows in view in one call. An order form that asks the server for the cost after a pause in the typing. Private calls carry a key and a time stamp and an HMAC over the call in `X-Access-Key` and `X-Timestamp` and `X-Signature` |
+| `academy` | 8213 | `scan-sites academy` | An online school that a server renders. Each page carries its first data as JSON in a script tag. A later page asks for `/_next/data/<build>/<route>.json` and some links do that as soon as the pointer or the focus rests on them. A form posts to the address of its own page and the header `next-action` names the function. The answer is `text/x-component`. Lists and reviews and a quiz and a search end in `.json` and share folders with the pages. The session is an HttpOnly cookie |
 
 New copies take the next free port from 8216 upward. The ports from 8220 on are the other
 origins of the newer copies. Ports 8099 and 8120 are taken by other local fixtures.
