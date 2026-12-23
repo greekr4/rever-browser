@@ -78,7 +78,7 @@ impl ShelfEndpoint {
         let path = path
             .split('/')
             .map(|part| match part.strip_prefix(":id") {
-                Some(ending) if ending.is_empty() || ending.starts_with('.') => {
+                Some(ending) if ending.is_empty() || ending.starts_with(['.', ':']) => {
                     let slot = format!("{{id{index}}}{ending}");
                     index += 1;
                     slot

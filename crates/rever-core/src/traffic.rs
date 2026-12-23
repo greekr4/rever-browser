@@ -859,6 +859,29 @@ pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
     hidden_report_endpoint(method, url) || lower_path(url).ends_with(".json")
 }
 
+/// The ending of a path segment that names a file (`.json` of `<uuid>.json`), or an empty
+/// text: a dot and a word of letters and digits that starts with a letter.
+pub fn file_ending(segment: &str) -> &str {
+    let ending = segment.rfind('.').map_or("", |at| &segment[at..]);
+    let word = ending.strip_prefix('.').unwrap_or_default();
+    let is_type = word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word.bytes().all(|b| b.is_ascii_alphanumeric());
+    if is_type { ending } else { "" }
+}
+
+/// What stands after the id a path segment starts with: all of it behind a whole UUID
+/// (`:state`, `.v1.json`), else its [`file_ending`].
+pub fn after_id(segment: &str) -> &str {
+    let named = |rest: &str| {
+        let word = rest.strip_prefix(['.', ':']).unwrap_or_default();
+        word.starts_with(|c: char| c.is_ascii_alphabetic())
+    };
+    segment
+        .split_at_checked(36)
+        .filter(|(id, rest)| id.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && named(rest))
+        .map_or_else(|| file_ending(segment), |(_, rest)| rest)
+}
+
 /// Whether every answer an address gave was 404: a guess at something that is not
 /// there. A 401, 403, 405 or 5xx comes from something, and no answer proves nothing.
 pub fn only_missing(statuses: &[u16]) -> bool {

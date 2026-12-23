@@ -1007,10 +1007,25 @@ pub fn answer_shape(method: &str, status: Option<u16>, body: Option<&str>) -> Op
     Some(format!("{hash:016x}"))
 }
 
-/// Whether a path segment reads as a value and not a resource name: it holds a digit,
-/// joins two or more words with `-` or `_`, or is [`LONG_VALUE`] bytes or more. A
-/// version (`v1`) is none.
+/// The file types a data address ends in: no part of the value before them.
+const FILE_TYPES: [&str; 14] = [
+    ".json", ".jsonl", ".ndjson", ".geojson", ".xml", ".rss", ".atom", ".csv", ".tsv", ".txt",
+    ".yaml", ".yml", ".html", ".php",
+];
+
+/// The [file type](FILE_TYPES) at the end of a path segment, or an empty text.
+fn file_type(seg: &str) -> &str {
+    seg.rfind('.')
+        .map(|at| &seg[at..])
+        .filter(|end| FILE_TYPES.iter().any(|kind| end.eq_ignore_ascii_case(kind)))
+        .unwrap_or_default()
+}
+
+/// Whether a path segment, without its [`file_type`], reads as a value and not a resource
+/// name: it holds a digit, joins two or more words with `-` or `_`, or is [`LONG_VALUE`]
+/// bytes or more. A version (`v1`) is none.
 pub fn looks_like_value(seg: &str) -> bool {
+    let seg = &seg[..seg.len() - file_type(seg).len()];
     let version = seg
         .strip_prefix(['v', 'V'])
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
@@ -1040,10 +1055,10 @@ fn slot_ending(seg: &str) -> Option<&str> {
 /// origin). Rows of one group with as many segments, equal but in one segment past the
 /// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
 /// there [looks like a value](looks_like_value) fold, and a row whose value [joins
-/// alone](joins_alone) folds beside a slot already there. A value with the ending of such
-/// a slot keeps it (`bob2.json` beside `{id0}.json` is `{}.json`). A row without a shape
-/// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
-/// not on their order.
+/// alone](joins_alone) folds beside a slot already there. What stands after the value stays
+/// (`{}.json`): the ending of such a slot, the one all siblings share, or a
+/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) never folds. The result
+/// depends on the set of rows only, not on their order.
 pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and the ending of the slot the row holds there already.
@@ -1064,13 +1079,29 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
             })
             .collect()
     }
+    // The ending all siblings share, from a `.` or a `:` and a letter on (`-one:state`,
+    // `-two:state`). The end of a version or of a time is part of the value.
+    fn shared<'a>(values: &[&'a str]) -> Option<&'a str> {
+        let first = values.first().filter(|_| values.len() >= VALUE_SIBLINGS)?;
+        let mut ends = first.match_indices(['.', ':']).map(|(at, _)| &first[at..]);
+        ends.find(|end| {
+            end[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+                && values.iter().all(|value| value_before(value, end))
+        })
+    }
+    fn value_before(seg: &str, end: &str) -> bool {
+        seg.strip_suffix(end).is_some_and(looks_like_value)
+    }
     // (values, the endings of the slots there) of each family.
-    let mut counts: BTreeMap<Key, (usize, Vec<&str>)> = BTreeMap::new();
+    let mut counts: BTreeMap<Key, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     for row in rows {
         for (key, slot) in families(row) {
-            let count = counts.entry(key).or_default();
-            count.0 += usize::from(slot.is_none());
-            count.1.extend(slot);
+            let value = row.1.split('/').nth(key.2);
+            let (values, slots) = counts.entry(key).or_default();
+            match slot {
+                Some(ending) => slots.push(ending),
+                None => values.extend(value),
+            }
         }
     }
     rows.iter()
@@ -1078,17 +1109,20 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
             let mut segs: Vec<&str> = row.1.split('/').collect();
             let qualifies = |key: &Key| {
                 let (values, slots) = &counts[key];
-                *values >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
+                values.len() >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
             };
             // The largest family wins; of two as large, the one whose segment comes first.
             let (key, _) = families(row)
                 .into_iter()
                 .filter(|(key, slot)| slot.is_none() && qualifies(key))
-                .max_by_key(|(key, _)| (counts[key].0, std::cmp::Reverse(key.2)))?;
+                .max_by_key(|(key, _)| (counts[key].0.len(), std::cmp::Reverse(key.2)))?;
             let value = segs[key.2];
-            let fits = |end: &&&str| value.strip_suffix(**end).is_some_and(looks_like_value);
-            let endings = counts[&key].1.iter().filter(fits);
-            let ending = endings.max_by_key(|end| end.len()).copied();
+            let (values, slots) = &counts[&key];
+            let slots = slots.iter().copied().filter(|end| value_before(value, end));
+            let ending = slots
+                .chain(shared(values))
+                .chain([file_type(value)])
+                .max_by_key(|end| end.len());
             let slot = format!("{{}}{}", ending.unwrap_or_default());
             segs[key.2] = &slot;
             Some(segs.join("/"))
@@ -1741,10 +1775,12 @@ pub struct CapturedFlagSource {
     pub request_headers: Option<Record<String>>,
 }
 
-/// The name and fixed extension in a `{name}` or `{name}.ext` path segment.
+/// The name and what stands after it in a `{name}`, `{name}.ext` or `{name}:method` path
+/// segment.
 fn placeholder_name(seg: &str) -> Option<(&str, &str)> {
     let (name, suffix) = seg.strip_prefix('{')?.split_once('}')?;
-    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((name, suffix))
+    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with(['.', ':'])))
+        .then_some((name, suffix))
 }
 
 /// Flag values still visible on the captured call. Used to fill the call example
@@ -1919,8 +1955,9 @@ fn shell_variable(name: &str) -> String {
 
 /// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
 /// the shell variable of its name (see [`shell_variable`]), in braces when a letter,
-/// a digit or `_` follows, and the rest as text. The variable is made from the name
-/// before anything is escaped, so no text of a capture becomes an expansion.
+/// a digit, `_` or `:` follows (zsh reads `$name:s` as a change to the value), and the
+/// rest as text. The variable is made from the name before anything is escaped, so no
+/// text of a capture becomes an expansion.
 fn curl_path(path: &str) -> String {
     let path = encode_controls(path);
     let mut quoted = String::with_capacity(path.len());
@@ -1931,8 +1968,8 @@ fn curl_path(path: &str) -> String {
         };
         quoted.push_str(&double_quote_safe(&path[rest..whole.start()]));
         let variable = shell_variable(name.as_str());
-        let joined =
-            path[whole.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let joined = path[whole.end()..]
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
         match joined {
             true => quoted.push_str(&format!("${{{variable}}}")),
             false => quoted.push_str(&format!("${variable}")),
@@ -4032,12 +4069,72 @@ mod tests {
         ];
         assert_eq!(compiled_paths(&urls), ["/users/{id0}", "/users/{id0}.json"]);
         assert_eq!(compiled_paths(&urls[..2]), ["/users/{id0}.json"]);
-        // `v2` is a version and no value, so it does not fit the slot `{id0}.json`.
+        // `v2` is a version and no value, so `v2.json` is no value either.
         let urls = ["1.json", "v2.json"].map(|name| format!("https://t.test/schema/{name}"));
         assert_eq!(
             compiled_paths(&[(&urls[0], item), (&urls[1], item)]),
-            ["/schema/{id0}", "/schema/{id0}.json"]
+            ["/schema/v2.json", "/schema/{id0}.json"]
         );
+    }
+
+    #[test]
+    fn folded_siblings_keep_what_stands_after_the_value() {
+        let item = r#"{"name":"n","size":1}"#;
+        let folded = |names: &[&str]| {
+            let urls: Vec<String> = names
+                .iter()
+                .map(|name| format!("https://t.test/files/{name}"))
+                .collect();
+            let calls: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), item)).collect();
+            compiled_paths(&calls)
+        };
+        assert_eq!(
+            folded(&["red-one.json", "blue-two.json", "green-three.json"]),
+            ["/files/{id0}.json"]
+        );
+        // An ending no list knows, shared by all of them.
+        assert_eq!(
+            folded(&["red-one.v1.list", "blue-two.v1.list", "green-three.v1.list"]),
+            ["/files/{id0}.v1.list"]
+        );
+        assert_eq!(
+            folded(&["red-one:state", "blue-two:state", "green-three:state"]),
+            ["/files/{id0}:state"]
+        );
+        // One file among plain values is another address.
+        assert_eq!(
+            folded(&["red-one", "blue-two", "green-three.json"]),
+            ["/files/{id0}", "/files/{id0}.json"]
+        );
+        // A dot inside the value is no ending.
+        assert_eq!(
+            folded(&["my-shop.com", "your-shop.net", "their-shop.org"]),
+            ["/files/{id0}"]
+        );
+        // The end of a version or of a time is part of the value.
+        assert_eq!(folded(&["1.2.0", "1.3.0", "1.4.0"]), ["/files/{id0}"]);
+        assert_eq!(
+            folded(&["12-21T00:00:00Z", "12-22T00:00:00Z", "12-23T00:00:00Z"]),
+            ["/files/{id0}"]
+        );
+        // The file type alone does not make a word a value.
+        assert_eq!(folded(&["red.json", "blue.json", "green.json"]).len(), 3);
+    }
+
+    #[test]
+    fn a_slot_with_a_word_behind_it_is_filled_and_exported() {
+        let calls = ["red-one", "blue-two", "green-three"]
+            .map(|name| tool_call(name, &format!("https://t.test/files/{name}:state"), RUN));
+        let data = compile(&calls);
+        let command = &data.commands[0];
+        assert_eq!(command.path, "/files/{id0}:state");
+        let source = CapturedFlagSource {
+            url: "https://t.test/files/red-one:state".to_owned(),
+            ..CapturedFlagSource::default()
+        };
+        assert_eq!(captured_flag_values(command, &[source])["id0"], "red-one");
+        let curl = export_curl(&data);
+        assert!(curl.contains("/files/${flag_id0}:state\""), "{curl}");
     }
 
     #[test]

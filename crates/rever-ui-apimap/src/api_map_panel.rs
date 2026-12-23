@@ -5,6 +5,7 @@
 //! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
 //! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -488,17 +489,24 @@ impl EndpointMap {
     /// counted keys ([`EndpointMap::apply`], [`EndpointMap::sorted`]) do not change.
     /// It reads no answer: shapes come from [`EndpointMap::read_shapes`].
     pub fn folded(&mut self) -> Folded {
-        // The shared rule writes a slot `{...}`; this map writes it `:id`.
-        let slots = |path: &str, from: &[&str], to: &str| {
+        // The shared rule writes a slot `{...}`; this map writes it `:id`. Both keep what
+        // stands after it (`:id.json`).
+        let rewrite = |path: &str, slot: fn(&str) -> Option<String>| {
             let segs = path
                 .split('/')
-                .map(|seg| if from.contains(&seg) { to } else { seg });
+                .map(|seg| slot(seg).map_or(Cow::Borrowed(seg), Cow::Owned));
             segs.collect::<Vec<_>>().join("/")
         };
         let paths: Vec<String> = self
             .buckets
             .iter()
-            .map(|ep| slots(&ep.path, &[":id"], "{id}"))
+            .map(|ep| {
+                rewrite(&ep.path, |seg| {
+                    let ending = seg.strip_prefix(":id")?;
+                    (ending.is_empty() || ending.starts_with(['.', ':']))
+                        .then(|| format!("{{id}}{ending}"))
+                })
+            })
             .collect();
         let groups: Vec<String> = self
             .buckets
@@ -521,7 +529,10 @@ impl EndpointMap {
         let fresh = fold_values(&rows);
         for (ep, fold) in self.buckets.iter().zip(fresh) {
             if let Some(path) = fold {
-                let path = slots(&path, &["{}", "{id}"], ":id");
+                let path = rewrite(&path, |seg| {
+                    let (_, ending) = seg.strip_prefix('{')?.split_once('}')?;
+                    Some(format!(":id{ending}"))
+                });
                 self.folds.entry(ep.key.clone()).or_insert(path);
             }
         }
@@ -565,8 +576,8 @@ impl EndpointMap {
                 }
             }
         }
-        // A row with a folded endpoint is noise when all of its endpoints are: the fold
-        // writes `:id` over a file's extension.
+        // A row with a folded endpoint is noise when all of its endpoints are: a folded
+        // path need not end as its files do.
         let rows_folded: HashSet<&String> = folded.keys.values().collect();
         for ep in &self.buckets {
             let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
@@ -3136,7 +3147,10 @@ mod tests {
         map.apply(&store);
         map.read_shapes(&store);
         let folded = map.folded();
-        assert_eq!(keys(&folded.endpoints), ["GET https://a.test/locales/:id"]);
+        assert_eq!(
+            keys(&folded.endpoints),
+            ["GET https://a.test/locales/:id.json"]
+        );
         assert!(folded.is_noise(&folded.endpoints[0]));
         assert_eq!(
             hidden_count(&folded.endpoints, "a.test", |ep| folded.is_noise(ep)),
@@ -3811,7 +3825,7 @@ mod view_tests {
             assert_eq!(
                 keys,
                 [
-                    "GET https://solo.test/locales/:id",
+                    "GET https://solo.test/locales/:id.json",
                     "GET https://solo.test/v1/me"
                 ]
             );

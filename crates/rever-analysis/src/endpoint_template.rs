@@ -1,6 +1,10 @@
 //! Port of `src/shared/endpoint-template.ts` — folds id-like path segments so
 //! requests to the same endpoint group together.
 
+use std::borrow::Cow;
+
+use rever_core::traffic::after_id;
+
 fn is_hex(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_hexdigit)
 }
@@ -22,14 +26,15 @@ pub fn is_id(seg: &str) -> bool {
             && b.get(13) == Some(&b'-'))
 }
 
-/// /users/12/orders/9f8a-... → /users/:id/orders/:id
+/// /users/12/orders/9f8a-... → /users/:id/orders/:id. What stands after a UUID stays:
+/// `/files/9f8a-....json` → `/files/:id.json`.
 pub fn template_path(path: &str) -> String {
     path.split('/')
         .map(|seg| {
             if !seg.is_empty() && is_id(seg) {
-                ":id"
+                Cow::Owned(format!(":id{}", after_id(seg)))
             } else {
-                seg
+                Cow::Borrowed(seg)
             }
         })
         .collect::<Vec<_>>()
@@ -64,6 +69,19 @@ mod tests {
         // Only the `8 hex - 4 hex -` prefix is checked.
         assert_eq!(template_path("/o/9f8a1b2c-3d4e-anything"), "/o/:id");
         assert_eq!(template_path("/o/9f8a1b2c-3d4e"), "/o/9f8a1b2c-3d4e");
+    }
+
+    #[test]
+    fn a_file_named_by_an_id_keeps_its_ending() {
+        assert_eq!(
+            template_path("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json"),
+            "/o/:id.json"
+        );
+        assert_eq!(template_path("/o/9f8a1b2c-3d4e-a.1"), "/o/:id");
+        for ending in [":state", ".v1.json"] {
+            let path = format!("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{ending}");
+            assert_eq!(template_path(&path), format!("/o/:id{ending}"));
+        }
     }
 
     #[test]

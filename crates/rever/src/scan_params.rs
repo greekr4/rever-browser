@@ -20,7 +20,7 @@ use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::secret_scan::is_sensitive_field;
-use rever_core::traffic::{StoredRequest, TrafficStore};
+use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
@@ -144,31 +144,37 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
-/// The ending of a path segment `<id>.json`, for the ids the shelf makes `{id0}.json` of.
-/// A name that only starts like a UUID (`20261223-1200-daily.json`) is none.
-fn json_of_id(segment: &str) -> Option<&str> {
-    let (id, ending) = segment.split_at_checked(segment.len().checked_sub(".json".len())?)?;
+/// The ending of a path segment `<id>.json` or `<id>.csv`, for the ids the shelf makes
+/// `{id0}.json` of. A name that only starts like a UUID (`20261223-1200-daily.json`) is
+/// none.
+fn file_of_id(segment: &str) -> Option<&str> {
+    let ending = file_ending(segment);
+    let id = segment.strip_suffix(ending)?;
     let uuid = id.len() == 36 && id.split('-').count() == 5;
-    (ending.eq_ignore_ascii_case(".json")
-        && !id.is_empty()
-        && is_id(id)
-        && (uuid || !id.contains('-')))
-    .then_some(ending)
+    (!ending.is_empty() && !id.is_empty() && is_id(id) && (uuid || !id.contains('-')))
+        .then_some(ending)
 }
 
-/// `row` for the map of a scan, with `<id>.json` written `:id.json`. The map itself reads
-/// only the start of a UUID, so `<uuid>.json` and `<uuid>` would be one endpoint, and it
-/// would keep a row for each `<number>.json`. A copy has only the fields the map reads.
+/// `row` for the map of a scan, with `<id>.json` in its path written `:id.json`. The map
+/// itself would keep a row for each `<number>.json`. A copy has only the fields the map
+/// reads.
 pub(crate) fn map_row(row: &StoredRequest) -> Cow<'_, StoredRequest> {
-    let path = row.url.split(['?', '#']).next().unwrap_or_default();
-    if !path.split('/').any(|segment| json_of_id(segment).is_some()) {
+    let url = row.url.split(['?', '#']).next().unwrap_or_default();
+    // The host stands behind `scheme://` and is no segment of the path: `1688.com`.
+    let ending = |(at, segment)| file_of_id(segment).filter(|_| at > 2);
+    if !url
+        .split('/')
+        .enumerate()
+        .any(|part| ending(part).is_some())
+    {
         return Cow::Borrowed(row);
     }
-    let segments: Vec<Cow<str>> = path
+    let segments: Vec<Cow<str>> = url
         .split('/')
-        .map(|segment| match json_of_id(segment) {
+        .enumerate()
+        .map(|part| match ending(part) {
             Some(ending) => format!(":id{ending}").into(),
-            None => segment.into(),
+            None => part.1.into(),
         })
         .collect();
     Cow::Owned(StoredRequest {
@@ -1946,6 +1952,12 @@ mod tests {
         ] {
             assert_eq!(mapped(path), path);
         }
+        // A host that reads like an id with an ending.
+        let row = StoredRequest {
+            url: "https://1688.com/a/12.json".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(map_row(&row).url, "https://1688.com/a/:id.json");
     }
 
     /// `/posts/<id>` and `/posts/<id>.json` are two endpoints, and the numbers of one
