@@ -226,6 +226,9 @@ struct Reader {
     has_pattern: bool,
 }
 
+// The `grep` may be ugrep: the shell of the Claude CLI has a function of that name that
+// runs it. The options below only read the pipe in ugrep and in the `grep` of macOS. No
+// digit is one of them: ugrep takes `-1` to `-9` as the depth of a folder search.
 const OUTPUT_READERS: [Reader; 8] = [
     Reader::new("head", "0123456789qv", "cn", false),
     Reader::new("tail", "0123456789qrv", "cn", false),
@@ -233,9 +236,7 @@ const OUTPUT_READERS: [Reader; 8] = [
     Reader::new("sort", "bcCdfghiMnrsuV", "kt", false),
     Reader::new("uniq", "cdiu", "fs", false),
     Reader::new("cut", "ns", "bcdf", false),
-    // `-C` takes its number in the same word only: the `grep` of macOS 12 reads the
-    // next word as the pattern, and the one after it as a file.
-    Reader::new("grep", "0123456789achilnoqsvwxCEFGHLP", "ABem", true),
+    Reader::new("grep", "achilnoqsvwxEFGHLP", "ABCem", true),
     Reader::new("jq", "acejnrsCMRS", "", true),
 ];
 
@@ -288,7 +289,10 @@ impl Reader {
                 if self.valued.contains(option) {
                     // `grep -e` gives the pattern, so a bare word is a file from here on.
                     pattern_open &= option != 'e';
-                    if options.as_str().is_empty() && words.next().is_none() {
+                    // `grep -C` takes its number in the same word only: the `grep` of
+                    // macOS 12 reads the next word as the pattern, and the one after it
+                    // as a file.
+                    if options.as_str().is_empty() && (option == 'C' || words.next().is_none()) {
                         return false;
                     }
                     break;
@@ -1564,6 +1568,7 @@ mod tests {
             "grep -i order",
             "grep -oE '\"url\":\"[^\"]*\"'",
             "grep -A 3 -B3 -C2 -m 5 '^$'",
+            "grep -iC10 order",
             "grep -v -e a -e '-b'",
             "jq",
             "jq length",
@@ -1601,6 +1606,14 @@ mod tests {
             "grep x -A id_rsa",
             // The `grep` of macOS 12 reads this as the pattern 3 and a file.
             "grep -C 3 id_rsa",
+            "grep -C 3",
+            "grep -iC 3 -e x",
+            // A digit alone is a folder depth to ugrep.
+            "grep -1 x",
+            "grep -9 -e x",
+            "grep -i3 x",
+            "grep -l2e x",
+            "grep -12 x",
             "jq . secrets.json",
             "jq -f program",
             "jq -rf program",
@@ -1613,6 +1626,17 @@ mod tests {
             let line = format!("cd /a && revb list | {reader} | head -3");
             assert!(!is_own_cli(&line), "{line}");
         }
+    }
+
+    #[test]
+    fn a_grep_that_may_be_ugrep_searches_no_folder() {
+        // In the shell of the Claude CLI this line printed files of the folder.
+        assert!(!is_own_cli(
+            "cd /usr/share/misc && revb list | grep -1 -i -e copyright"
+        ));
+        assert!(is_own_cli(
+            "cd /usr/share/misc && revb list | grep -C1 -i -e copyright"
+        ));
     }
 
     #[test]
