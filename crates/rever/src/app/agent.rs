@@ -240,7 +240,8 @@ impl Browser {
                 AgentEvent::Text(_)
                 | AgentEvent::ToolCall(..)
                 | AgentEvent::ToolResult(..)
-                | AgentEvent::Usage(_) => {}
+                | AgentEvent::Usage(_)
+                | AgentEvent::Refusal(_) => {}
                 AgentEvent::Permission(ask) => {
                     let waiting = self.permissions.borrow_mut().request_permission_from_user(
                         ask.request,

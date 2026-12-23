@@ -627,7 +627,7 @@ where
                     AgentEvent::Permission(_) => {
                         return Err("the model asked to run a tool".to_owned());
                     }
-                    AgentEvent::ToolResult(..) => {}
+                    AgentEvent::ToolResult(..) | AgentEvent::Refusal(_) => {}
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());

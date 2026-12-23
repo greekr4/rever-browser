@@ -20,6 +20,7 @@ use rever_agent::claude_cli_protocol::{
     to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
+use rever_chat_core::provider_notice::{Refusal, refusal_of};
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
     is_own_cli, own_cli_calls, own_cli_parts, part_revb_command, revb_words,
@@ -198,6 +199,8 @@ pub enum AgentEvent {
     Permission(PermissionAsk),
     /// Tokens one model call spent. Only the Claude Code CLI reports them.
     Usage(Usage),
+    /// Claude refused a message. The turn goes on, or ends with its own event.
+    Refusal(Refusal),
 }
 
 /// The tool events one ACP update carries: `tool_call` names the call,
@@ -530,6 +533,7 @@ impl AgentSession {
         let messages = std::mem::take(&mut *self.inbox.lock().unwrap());
         let mut events = Vec::new();
         for message in messages {
+            events.extend(refusal_of(&message).map(AgentEvent::Refusal));
             match message["type"].as_str() {
                 Some("control_request") => {
                     let id = message["request_id"].as_str().unwrap_or_default();

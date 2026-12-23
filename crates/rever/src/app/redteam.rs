@@ -761,6 +761,7 @@ impl Browser {
                 ..scan.pages_left_out()
             };
             input.notes = crate::scan_report::report_notes(&hosts, &left_out, self.lang, false);
+            input.notes.extend(scan.notes(self.lang));
             // The static pass runs at every API scan end, Explore or not. No model.
             // The rows are copied out first, so the network tap does not wait on the
             // traffic lock while the pass scans.

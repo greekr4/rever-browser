@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
+use rever_chat_core::provider_notice::Refusal;
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
@@ -1032,6 +1033,8 @@ pub struct ScanRun {
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
     /// What a cap kept from being probed: its text key, how many and the cap.
     cuts: Vec<(&'static str, usize, usize)>,
+    /// The messages Claude refused, in order.
+    refusals: Vec<Refused>,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
     /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
@@ -1120,8 +1123,8 @@ pub struct ScanRun {
     stop_why: Option<String>,
     /// The scan's JSONL log under `scan-logs/`, once the app opened it.
     run_log: Option<run_log::RunLog>,
-    /// Workers and phase turns started so far: the last one's number in the log.
-    workers_started: u32,
+    /// What each worker and phase turn was started for, by its number in the log.
+    missions: Vec<&'static str>,
     /// Tokens every session of the scan spent, for the log.
     tokens_total: u64,
     /// Why the scan went to its report, for the log's `scan_end`.
@@ -1200,6 +1203,7 @@ impl ScanRun {
             probe_checks: Vec::new(),
             probe_fired: Default::default(),
             cuts: Vec::new(),
+            refusals: Vec::new(),
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
@@ -1246,7 +1250,7 @@ impl ScanRun {
             failed_in_a_row: 0,
             stop_why: None,
             run_log: None,
-            workers_started: 0,
+            missions: Vec::new(),
             tokens_total: 0,
             end_why: None,
             share: Arc::default(),
@@ -2749,6 +2753,7 @@ impl ScanRun {
                         self.spend(turn, usage);
                     }
                 }
+                AgentEvent::Refusal(refusal) => self.refused(turn, refusal),
                 AgentEvent::Done => {
                     self.flush_text(turn);
                     turn.done = true;
@@ -2764,6 +2769,53 @@ impl ScanRun {
                 }
             }
         }
+    }
+
+    /// Claude refused a message of `turn`. The scan writes it down and goes on as it is:
+    /// no second try and no other words to get past it.
+    fn refused(&mut self, turn: &Turn, refusal: Refusal) {
+        let bare = Refusal::default();
+        // The CLI tells one refusal in up to three lines, and not every line names what it
+        // was about.
+        let known = self
+            .refusals
+            .iter_mut()
+            .rfind(|known| known.worker == turn.id);
+        let (step, line) = match known {
+            Some(_) if refusal == bare => return,
+            Some(known) if known.refusal == bare => {
+                known.refusal = refusal.clone();
+                (known.step, refusal_why(Lang::En, &refusal))
+            }
+            _ => {
+                let step = self.step_of(turn);
+                self.warnings += 1;
+                self.refusals.push(Refused {
+                    worker: turn.id,
+                    step,
+                    refusal: refusal.clone(),
+                });
+                (step, refusal_line(Lang::En, step, &refusal, 1))
+            }
+        };
+        self.record(
+            "refusal",
+            json!({
+                "worker": worker_name(turn.id),
+                "step": step,
+                "category": refusal.category,
+                "model": refusal.model,
+            }),
+        );
+        self.turn_log(turn, LineKind::Error, line);
+    }
+
+    /// What `turn` was started for ([`Self::begin_worker`]).
+    fn step_of(&self, turn: &Turn) -> &'static str {
+        let at = (turn.id as usize).checked_sub(1);
+        at.and_then(|at| self.missions.get(at))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Add an explore worker's usage to its page and its scan. No count stops a
@@ -3719,13 +3771,28 @@ impl ScanRun {
         }
     }
 
-    /// What the reports of the scan say above its findings, a few sentences each: what a
-    /// cap left out.
+    /// What the reports of the scan say above its findings, a few sentences each: what
+    /// Claude refused, and what a cap left out.
     pub fn notes(&self, lang: Lang) -> Vec<String> {
-        self.cuts
+        // Workers of one step that met the same refusal share a line.
+        let mut refused: Vec<(&Refused, usize)> = Vec::new();
+        for one in &self.refusals {
+            let same = refused
+                .iter_mut()
+                .find(|(known, _)| (known.step, &known.refusal) == (one.step, &one.refusal));
+            match same {
+                Some((_, times)) => *times += 1,
+                None => refused.push((one, 1)),
+            }
+        }
+        let refused = refused
             .iter()
-            .map(|&(key, left, cap)| cut_line(lang, key, left, cap))
-            .collect()
+            .map(|(one, times)| refusal_line(lang, one.step, &one.refusal, *times));
+        let cuts = self
+            .cuts
+            .iter()
+            .map(|&(key, left, cap)| cut_line(lang, key, left, cap));
+        refused.chain(cuts).collect()
     }
 
     /// Start the endpoint probes that are queued, and the hidden-path sweep.
@@ -3829,6 +3896,11 @@ impl ScanRun {
                     }
                 };
                 self.log(LineKind::Phase, done, None);
+                if !self.refusals.is_empty() {
+                    let refused = self.refusals.len().to_string();
+                    let line = Lang::En.t("scan.end.refused").replace("{n}", &refused);
+                    self.log(LineKind::Phase, line, None);
+                }
                 self.trace(format!(
                     "done findings={} warnings={}",
                     self.findings, self.warnings
@@ -3851,7 +3923,7 @@ impl ScanRun {
         spawn: &mut Spawner,
         prompt: &str,
         limit: Option<Duration>,
-        mission: &str,
+        mission: &'static str,
     ) {
         let prompt = self.with_cards(prompt);
         let target = self.target.clone();
@@ -4041,8 +4113,14 @@ impl ScanRun {
         scan
     }
 
-    /// `--ui-shot`: a cut for the log and the report of a finished scan.
+    /// `--ui-shot`: a refusal and a cut for the log and the report of a finished scan.
     pub(crate) fn ui_shot_notes(&mut self) {
+        self.missions = vec!["escalate"];
+        let refusal = Refusal {
+            category: Some("cyber".to_owned()),
+            model: Some("claude-opus-4-8".to_owned()),
+        };
+        self.refused(&live_turn(&self.target), refusal);
         self.cut(
             "scan.cut.endpoints",
             MACHINE_PROBE_CAP + 12,
@@ -4185,9 +4263,9 @@ impl ScanRun {
 
     /// Number the next session and log its `worker_start`: its `mission` (explore,
     /// page, probe, path_sweep or a phase) and the `page` it works on.
-    fn begin_worker(&mut self, mission: &str, page: &str, label: Option<&str>) -> u32 {
-        self.workers_started += 1;
-        let id = self.workers_started;
+    fn begin_worker(&mut self, mission: &'static str, page: &str, label: Option<&str>) -> u32 {
+        self.missions.push(mission);
+        let id = self.missions.len() as u32;
         self.record(
             "worker_start",
             json!({ "worker": worker_name(id), "mission": mission, "page": page, "label": label }),
@@ -4229,6 +4307,47 @@ fn cut_line(lang: Lang, key: &'static str, left: usize, cap: usize) -> String {
     lang.t(key)
         .replace("{n}", &left.to_string())
         .replace("{cap}", &cap.to_string())
+}
+
+/// A message Claude refused, and the step whose worker sent it.
+struct Refused {
+    worker: u32,
+    step: &'static str,
+    refusal: Refusal,
+}
+
+/// What a refusal was about and which model went on, as far as the CLI said it.
+fn refusal_why(lang: Lang, refusal: &Refusal) -> String {
+    let category = refusal
+        .category
+        .iter()
+        .map(|it| lang.t("scan.refusal.category").replace("{category}", it));
+    let model = refusal
+        .model
+        .iter()
+        .map(|it| lang.t("scan.refusal.model").replace("{model}", it));
+    category.chain(model).collect::<Vec<_>>().join(" ")
+}
+
+/// `times` refusals of one step, as the log and the reports say it.
+fn refusal_line(lang: Lang, step: &str, refusal: &Refusal, times: usize) -> String {
+    let step = lang.t(match step {
+        "auth" => "scan.step.auth",
+        "alt_tenant" => "scan.step.altTenant",
+        "discovery" => "scan.step.discovery",
+        "explore" => "scan.step.explore",
+        "probe" => "scan.step.probe",
+        "path_sweep" => "scan.step.pathSweep",
+        "escalate" => "scan.step.escalate",
+        _ => "scan.step.page",
+    });
+    let said = lang
+        .t("scan.refusal.step")
+        .replace("{step}", step)
+        .replace("{n}", &times.to_string());
+    format!("{said} {}", refusal_why(lang, refusal))
+        .trim_end()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -6620,6 +6739,104 @@ mod tests {
             ("# report", false, Phase::Done)
         );
         assert_eq!(actions, [ScanAction::CloseScanTabs]);
+    }
+
+    /// A worker's session whose CLI is the shell script `body`. The folder that holds the
+    /// script goes with the first half.
+    fn stand_in(name: &str, body: &str) -> (Scratch, AgentSession) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = Scratch::new(name);
+        let cli = bin.path().join("claude");
+        std::fs::write(&cli, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.path().display());
+        let session =
+            AgentSession::spawn_scan_worker(bin.path(), None, &[("PATH", path)], || ()).unwrap();
+        (bin, session)
+    }
+
+    /// Run the escalation of a scan with `session` until the scan writes its report.
+    fn escalate_with(session: AgentSession, elapsed: Duration) -> ScanRun {
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        let mut session = Some(session);
+        let mut spawn = move |_: &str| session.take().ok_or_else(|| "one session".to_owned());
+        scan.start_turn(&mut spawn, "go", Some(ESCALATE_DEADLINE), "escalate");
+        scan.phase = Phase::Escalate;
+        scan.turn.as_mut().unwrap().started -= elapsed;
+        let until = Instant::now() + Duration::from_secs(20);
+        while scan.phase != Phase::Report {
+            assert!(Instant::now() < until, "the escalation did not end");
+            scan.pump(&mut spawn, &[]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        scan
+    }
+
+    #[test]
+    fn a_refusal_and_the_model_that_went_on_are_in_the_log_the_report_and_the_end_line() {
+        // What the CLI of the lab scan of 2026-12-23 said, without its session.
+        let (_bin, session) = stand_in(
+            "refusal",
+            r#"read -r prompt
+cat <<'END'
+{"type":"system","subtype":"informational","content":"Opus 5.6's safeguards stopped the response above"}
+{"type":"system","subtype":"model_refusal_fallback","trigger":"refusal","original_model":"claude-opus-5-6","fallback_model":"claude-opus-4-8","api_refusal_category":"cyber"}
+{"type":"result","subtype":"success"}
+END
+cat > /dev/null
+"#,
+        );
+        let mut scan = escalate_with(session, Duration::ZERO);
+        scan.set_report(Ok("# report".to_owned()));
+
+        let log: Vec<&str> = scan.log.iter().map(|line| line.text.as_str()).collect();
+        let named = |text: &str| text.contains("cyber") && text.contains("claude-opus-4-8");
+        assert!(
+            log.iter().any(|line| line.contains("escalation step")),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|line| named(line)), "{log:?}");
+        assert!(named(&scan.report), "{}", scan.report);
+        assert_eq!(scan.warnings, 1, "one refusal is one warning");
+        assert_eq!(
+            log[log.len() - 2..],
+            [
+                "Done: 0 finding(s) (1 warning(s))",
+                "Claude refused 1 message(s). The report says in which step."
+            ]
+        );
+    }
+
+    #[test]
+    fn the_notes_of_a_report_count_what_one_step_was_refused_and_what_a_cap_left_out() {
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        scan.missions = vec!["probe", "probe", "escalate"];
+        let cyber = Refusal {
+            category: Some("cyber".to_owned()),
+            model: None,
+        };
+        for id in 1..=3 {
+            let mut turn = turn_with(None, Instant::now());
+            turn.id = id;
+            // The end of the refused turn repeats the refusal without a name.
+            for refusal in [cyber.clone(), Refusal::default()] {
+                scan.apply_events(&mut turn, vec![AgentEvent::Refusal(refusal)]);
+            }
+        }
+        scan.cut("scan.cut.endpoints", 104, 100);
+        scan.cut("scan.cut.endpoints", 100, 100);
+        assert_eq!(
+            scan.notes(Lang::En),
+            [
+                "Claude refused 2 message(s) in the endpoint step. The reason was cyber.",
+                "Claude refused 1 message(s) in the escalation step. The reason was cyber.",
+                "Endpoints not probed: 4. One scan probes at most 100.",
+            ]
+        );
+        assert_eq!(
+            scan.notes(Lang::Ko)[2],
+            "점검하지 못한 엔드포인트가 4개 있습니다. 한 번에 최대 100개까지 점검합니다."
+        );
     }
 
     #[test]
