@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 157" width="560" height="157" role="img" aria-label="Text an agent gets to read per task" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <text x="0" y="17" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Text an agent gets to read per task</text>
-<text x="0" y="40" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">One Wikipedia search in nine steps, default settings</text>
+<text x="0" y="40" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">One Wikipedia task: a search and four articles</text>
 <text x="172" y="76" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever</text>
 <path d="M182 63h16.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-16.7z" fill="#338ced"/>
 <text x="210.74102126318905" y="77" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">93 KB</text>

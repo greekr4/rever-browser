@@ -43,5 +43,5 @@
 <path d="M182 473h261.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-261.0z" fill="#b3b9c0"/>
 <text x="455.0" y="487" fill="#191919" font-size="15" font-weight="400" text-anchor="start">15.1 GB*</text>
 <path d="M181.5 385V496" stroke="#c2c2c2" stroke-width="1"/>
-<text x="0" y="521" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">* Stopped before the end, the Mac was swapping too much</text>
+<text x="0" y="521" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">* We stopped these runs early, swap had grown by 2 GB</text>
 </svg>

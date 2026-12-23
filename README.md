@@ -100,7 +100,7 @@ Rever 0.3.6 next to headless Chrome and two MCP servers that drive headless Chro
   <img src="./docs/media/readme/bench-memory-light.svg" alt="Bar chart of memory in use. With 5 browsers Rever 3.8 GB, Chrome 5.7, Playwright MCP 6.6, Chrome DevTools MCP 7.8. With 10 browsers 7.6, 9.0, 11.8 and 11.5. With 20 browsers 11.8, 11.6, 14.9 and 15.1, and both MCP servers were stopped before the end." width="560" />
 </picture>
 
-Ten Rever browsers used 7.6 GB while ten Chromes used 9.0 GB and ten Playwright MCP browsers 11.8 GB. A Rever browser is a single process, a Chrome was about eight. With twenty, Rever and Chrome need the same. Both MCP servers had to be stopped at that size because the Mac was swapping too much.
+Five Rever browsers used 3.8 GB, five Chromes 5.7 GB and five Playwright MCP browsers 6.6 GB. A Rever browser is a single process, a Chrome was six to eight. The gap to Chrome shrinks with ten and is gone with twenty. Chrome's memory also compresses better, so in RAM and swap Rever is only ahead of Chrome with five. We stopped both MCP servers at twenty because swap had grown by 2 GB.
 
 ### How long does a new browser take to start?
 
@@ -118,21 +118,22 @@ A local page is open 0.29 seconds after Rever starts.
   <img src="./docs/media/readme/bench-text-light.svg" alt="Bar chart of the text an agent gets to read per task. Rever 93 KB, Playwright MCP 1,257 KB, Chrome DevTools MCP 1,232 KB." width="560" />
 </picture>
 
-`revb` returns what is on the screen, so the whole task gives the agent 93 KB of text. The MCP servers return the whole page by default and end up above 1,200 KB.
+By default `revb` returns an outline of what is on the screen and cuts long texts at about 80 characters. One task gives the agent 93 KB that way. The MCP servers return whole pages with the full text and end up above 1,200 KB.
 
-Chrome is still faster at each step. In four minutes ten Chromes finished 333 of these tasks and ten Rever browsers 205. With twenty browsers both finished about 240.
+With five or ten browsers Chrome is still faster at almost every step. In four minutes ten Chromes finished 333 of these tasks and ten Rever browsers 205. With twenty browsers both finished about 240.
 
 <details>
 <summary>How we measured</summary>
 
 - Measured on December 23, 2026 with Rever 0.3.6, Chrome for Testing 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0.
-- Every browser had its own script and repeated one task on English Wikipedia for four minutes: search, open the first result, scroll, read the page, list its requests, follow a link and go back. No AI model took part.
+- Every browser had its own script and repeated one task on English Wikipedia for four minutes: open the main page, search, open the first result, scroll five times, read the page, list its requests, open and read three more articles and go back twice. No AI model took part.
 - Memory is what the whole Mac used on top of the state before the start, with compressed pages counted at full size. It is the median from minute two to four and the mean of two runs, and it can be off by about 0.5 GB. The task counts for ten and twenty browsers come from one run.
-- macOS compresses more of Chrome's memory than of Rever's. Counted as physical memory, Rever needs the least with five browsers (4.0 GB against 5.7 GB for Chrome) and the most with ten (7.7 GB against 6.7 GB).
-- We stopped a run when swap had grown by 2 GB. That happened to both MCP servers with twenty browsers, in both rounds. For Chrome DevTools MCP the memory with twenty browsers comes from one run.
+- Counted as the space taken in RAM and swap, Rever needs the least with five browsers (4.0 GB, Chrome 5.7 GB), the most with ten (7.7 GB, Chrome 6.7 GB) and more than Chrome with twenty (8.0 GB, Chrome 7.3 GB).
+- We stopped a run when swap had grown by 2 GB. That happened to both MCP servers with twenty browsers, in both rounds, and their numbers cover the time until the stop. For Chrome DevTools MCP the memory with twenty browsers comes from one run. The Mac was not idle, about 3 GB of swap was in use before the first run.
+- Start times are warm starts with a new profile and the program files already in the disk cache. For the MCP servers they include starting the server.
 - Chrome ran headless. Rever ran with its normal windows, which a helper library kept invisible.
 - Rever used 2.4 times the CPU of Chrome per task with five browsers, 2.6 times with ten and 1.3 times with twenty.
-- `revb` can also return the whole page. At the top of the Wikipedia article on Rust that is 246 KB, against 500 KB from Playwright MCP.
+- After the five scrolls the reply of `revb` was almost empty (460 bytes). With the whole page at that point one task would come to about 338 KB. `revb` cuts long texts there too: the Wikipedia article on Rust is 246 KB, against 500 KB from Playwright MCP. The click of Chrome DevTools MCP also returned a snapshot, which is not its default.
 - Rever 0.3.6 can crash when twenty browsers run for a long time. No browser crashed in these runs, but earlier tests saw one to three crashes an hour.
 
 </details>
