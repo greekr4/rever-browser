@@ -57,7 +57,7 @@ pub struct EndpointRow {
     pub summary: Option<Summary>,
     /// Last seen before the scan started: a call of an earlier session.
     pub earlier_session: bool,
-    /// A framework file (a `/_next/` path and the like): a plain row the report keeps
+    /// A framework or static file or a preflight: a plain row the report keeps
     /// out of its counts, map and exports and shows only when its switch is on.
     pub framework: bool,
     /// What the captured calls show of its input and its answer, as tables the card
@@ -113,7 +113,7 @@ pub struct ReportInput {
     /// sentence each in the report's language, shown under the overview.
     pub notes: Vec<String>,
     /// The label of the switch that shows the framework rows, in the report's
-    /// language, with `{n}` for their count. Empty means "Framework files and preflights ({n})".
+    /// language, with `{n}` for their count. Empty means "Static files and preflights ({n})".
     pub framework_label: String,
     /// An API scan's Credentials part, after the endpoints. A Red Team report ignores it.
     pub credentials: Option<CredentialsPart>,
@@ -313,7 +313,7 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
         return;
     }
     let label = match input.framework_label.as_str() {
-        "" => "Framework files and preflights ({n})",
+        "" => "Static files and preflights ({n})",
         label => label,
     };
     out.push_str(&format!(

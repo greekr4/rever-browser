@@ -3544,7 +3544,7 @@ api(`/api/carts/${id}`);"
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) and preflight (OPTIONS) call(s) are left out of this map.",
+                    "4 static file(s) and preflight (OPTIONS) call(s) are left out of this map.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
                 ]
@@ -3671,7 +3671,7 @@ api(`/api/carts/${id}`);"
             input.framework_label = Lang::En.t("apiScan.report.frameworkFiles").to_owned();
             let html = rever_scan_report::render(&input);
             assert!(
-                html.contains("Framework files and preflights (2)</label>"),
+                html.contains("Static files and preflights (2)</label>"),
                 "{html}"
             );
             // With the switch off one endpoint is counted, and it alone can be summarized.
@@ -3684,7 +3684,7 @@ api(`/api/carts/${id}`);"
             let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
             assert!(!map.contains("OPTIONS /"), "{map}");
             assert!(
-                map.contains("2 framework file(s) and preflight (OPTIONS) call(s)"),
+                map.contains("2 static file(s) and preflight (OPTIONS) call(s)"),
                 "{map}"
             );
             let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
@@ -3737,7 +3737,7 @@ api(`/api/carts/${id}`);"
             let html = rever_scan_report::render(&input);
             let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
                           autocomplete=\"off\" aria-controls=\"fw-rows\"><label for=\"show-fw\" class=\"fwlabel\">\
-                          프레임워크 파일과 사전 요청 (2개)</label>";
+                          정적 파일과 사전 요청 (2개)</label>";
             assert!(html.contains(switch), "{html}");
             assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
             let block = &html[html
@@ -3757,7 +3757,7 @@ api(`/api/carts/${id}`);"
             assert!(!map.contains("/_next/"), "{map}");
             assert!(
                 map.contains(
-                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                    "2 static file(s) and preflight (OPTIONS) call(s) are left out of this map."
                 ),
                 "{map}"
             );
@@ -3778,11 +3778,11 @@ api(`/api/carts/${id}`);"
             );
             assert!(
                 map.starts_with(
-                    "# API map\n\nThe scan saw only framework files and preflights. They are hidden.\n"
+                    "# API map\n\nThe scan saw only static files and preflights. They are hidden.\n"
                 ),
                 "{map}"
             );
-            assert!(map.contains("2 framework file(s)"), "{map}");
+            assert!(map.contains("2 static file(s)"), "{map}");
         }
 
         #[test]
@@ -3875,7 +3875,7 @@ api(`/api/carts/${id}`);"
             );
             assert!(
                 map.contains(
-                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                    "2 static file(s) and preflight (OPTIONS) call(s) are left out of this map."
                 ),
                 "{map}"
             );
@@ -3913,7 +3913,7 @@ api(`/api/carts/${id}`);"
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "프레임워크 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
+                "정적 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");

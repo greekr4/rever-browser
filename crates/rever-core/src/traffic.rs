@@ -804,6 +804,20 @@ pub const NOISE_PATHS: &[&str] = &[
     "/_next/webpack-hmr",
 ];
 
+/// The folders of the translations and animations a page loads. A `.json` in one is no API.
+pub const NOISE_JSON_FOLDERS: &[&str] = &[
+    "locales",
+    "locale",
+    "i18n",
+    "l10n",
+    "translations",
+    "lang",
+    "langs",
+    "lottie",
+    "lotties",
+    "animations",
+];
+
 /// The lower case path of a URL or bare path: query and fragment dropped, since they
 /// can hold anything.
 fn lower_path(url: &str) -> String {
@@ -845,11 +859,36 @@ pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
     hidden_report_endpoint(method, url) || lower_path(url).ends_with(".json")
 }
 
+/// Whether the lower case `path` ([`lower_path`]) is a `.json` in one of
+/// [`NOISE_JSON_FOLDERS`]. The file name never counts (`/languages.json`). A segment
+/// `api`, or a version (`v1`) before the folder, says that it may be an API after all.
+fn is_translation_or_animation(path: &str) -> bool {
+    // The host is no folder.
+    let path = match path.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains('/') => {
+            rest.split_once('/').map_or("", |(_, path)| path)
+        }
+        _ => path,
+    };
+    let mut folders: Vec<&str> = path.split('/').collect();
+    let version = |segment: &&str| {
+        let number = segment.strip_prefix('v');
+        number.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    folders.pop().is_some_and(|file| file.ends_with(".json"))
+        && !folders.contains(&"api")
+        && folders
+            .iter()
+            .position(|folder| NOISE_JSON_FOLDERS.contains(folder))
+            .is_some_and(|at| !folders[..at].iter().any(version))
+}
+
 /// What both scan reports, their exports and the scan's activity leave out: browser
-/// preflights, framework files and static files. A path that ends in `.json` is not one
-/// of them, whatever its name: only calls the pages made with fetch or XHR get this far
-/// (`rever_api_export::capture::is_api_call`), so the page asked for it as data. A
-/// `.json` the page loaded as a script, an image or its manifest never does.
+/// preflights, framework files and static files. A path that ends in `.json` is one only
+/// in a folder of translations or animations ([`NOISE_JSON_FOLDERS`]): just calls the
+/// pages made with fetch or XHR get this far (`rever_api_export::capture::is_api_call`),
+/// so the page asked for it as data. A `.json` the page loaded as a script, an image or
+/// its manifest never does.
 pub fn hidden_report_endpoint(method: &str, url: &str) -> bool {
     if method.eq_ignore_ascii_case("OPTIONS") {
         return true;
@@ -860,6 +899,7 @@ pub fn hidden_report_endpoint(method: &str, url: &str) -> bool {
         || NOISE_ASSET_EXTENSIONS
             .iter()
             .any(|ext| *ext != ".json" && path.ends_with(ext))
+        || (method.eq_ignore_ascii_case("GET") && is_translation_or_animation(&path))
 }
 
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
@@ -942,7 +982,11 @@ mod tests {
             "/products.json",
             "https://x.com/api/items.JSON?page=2",
             "/users/{id0}.json",
-            "/locales/ko.json",
+            "/ko.json",
+            "/languages.json",
+            "/locales.json",
+            "/messages/12.json",
+            "/countries/kr.json",
         ] {
             assert!(hidden_map_endpoint("GET", url), "{url} on the map");
             assert!(!hidden_report_endpoint("GET", url), "{url} in a report");
@@ -964,6 +1008,53 @@ mod tests {
         }
         assert!(!hidden_map_endpoint("GET", "/api/items"));
         assert!(!hidden_report_endpoint("GET", "/api/items"));
+    }
+
+    #[test]
+    fn a_json_file_in_a_folder_of_translations_or_animations_is_hidden() {
+        for folder in [
+            "locales",
+            "locale",
+            "i18n",
+            "l10n",
+            "translations",
+            "lang",
+            "langs",
+            "lottie",
+            "lotties",
+            "animations",
+        ] {
+            let path = format!("/assets/{folder}/a.json");
+            assert!(hidden_report_endpoint("GET", &path), "{path}");
+        }
+        for url in [
+            "/locales/ko.json",
+            "/Locales/en/common.JSON?v=3",
+            "/locales/{id0}.json",
+            "https://x.com/assets/i18n/en-US.json",
+            "https://api.x.com/static/lottie/loader.json",
+            // The version is of the file and not of an API.
+            "/locales/v2/ko.json",
+        ] {
+            assert!(hidden_report_endpoint("get", url), "{url}");
+        }
+        for (method, url) in [
+            ("GET", "/api/translations/42.json"),
+            ("GET", "/translations/api/42.json"),
+            ("GET", "https://x.com/v1/locales/ko.json"),
+            ("GET", "/app/V2/lang/list.json"),
+            ("POST", "/locales/ko.json"),
+            ("GET", "/locales/ko"),
+            ("GET", "/my-locales/ko.json"),
+            // The host is no folder.
+            ("GET", "http://lang/ko.json"),
+            ("GET", "http://lang:8080/products/12.json"),
+        ] {
+            assert!(!hidden_report_endpoint(method, url), "{method} {url}");
+        }
+        // The host `api` is no segment of the path either.
+        assert!(hidden_report_endpoint("GET", "http://api/locales/ko.json"));
+        assert!(hidden_report_endpoint("GET", "http://v1/locales/ko.json"));
     }
 
     #[test]

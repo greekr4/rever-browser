@@ -1774,7 +1774,11 @@ mod tests {
             ("GET", "Script", "/feed.json"),
             ("GET", "Fetch", "/feed.json"),
             // Not certain: a file or an answer.
+            ("GET", "Fetch", "/languages.json"),
+            ("GET", "Fetch", "/api/translations/42.json"),
+            // A folder says that they are translations and animations.
             ("GET", "Fetch", "/locales/ko.json"),
+            ("GET", "Fetch", "/static/lottie/loader.json"),
             ("GET", "Manifest", "/manifest.json"),
             ("GET", "Script", "/bundle.json"),
             ("GET", "Stylesheet", "/theme.json"),
@@ -1794,7 +1798,9 @@ mod tests {
             row.resource_type = Some(kind.into());
             if path == "/app.js" {
                 row.response_body = Some(
-                    "fetch('/products.json');fetch('/api/unseen.json');fetch('/a.woff2')".into(),
+                    "fetch('/products.json');fetch('/api/unseen.json');fetch('/a.woff2');\
+                     fetch('/locales/en.json')"
+                        .into(),
                 );
             }
             live.upsert(row, 100);
@@ -1818,8 +1824,9 @@ mod tests {
             names
         };
         let shown = [
+            "GET /api/translations/{id0}.json",
             "GET /feed.json",
-            "GET /locales/ko.json",
+            "GET /languages.json",
             "GET /posts/{id0}.json",
             "GET /products.json",
             "POST /api/search.json",
@@ -1870,7 +1877,12 @@ mod tests {
             crate::scan_report::framework_rows(shelf, &scan.api_seen_all(), &hosts, BASE, 100);
         assert_eq!(
             of_rows(&held),
-            ["GET /_next/data/build/home.json", "OPTIONS /products.json"],
+            [
+                "GET /_next/data/build/home.json",
+                "GET /locales/ko.json",
+                "GET /static/lottie/loader.json",
+                "OPTIONS /products.json",
+            ],
             "the files behind the switch"
         );
 
@@ -1879,7 +1891,11 @@ mod tests {
         let named = named.endpoints.iter().map(|e| (e.url.as_str(), e.seen));
         assert_eq!(
             named.collect::<Vec<_>>(),
-            [("/products.json", true), ("/api/unseen.json", false)],
+            [
+                ("/products.json", true),
+                ("/api/unseen.json", false),
+                ("/locales/en.json", false),
+            ],
             "found in source"
         );
 
@@ -1894,8 +1910,9 @@ mod tests {
         assert_eq!(
             of_rows(&red_team.endpoints),
             [
+                "GET /api/translations/:id.json",
                 "GET /feed.json",
-                "GET /locales/ko.json",
+                "GET /languages.json",
                 "GET /posts/:id.json",
                 "GET /products.json",
                 "POST /api/search.json",
