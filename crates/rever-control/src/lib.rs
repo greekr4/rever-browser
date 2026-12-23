@@ -12,6 +12,8 @@ use std::path::Path;
 pub mod agent;
 #[cfg(unix)]
 pub mod client;
+#[cfg(all(unix, feature = "test-hooks"))]
+mod harness;
 pub mod paging;
 #[cfg(unix)]
 pub mod socket;

@@ -7,7 +7,7 @@ description = "rever: an AI-agent browser for reverse-engineering web APIs (Rust
 
 [features]
 # Lets a harness build read test hooks such as REVER_TEST_SCAN_MODEL. Never on in a release.
-test-hooks = []
+test-hooks = ["rever-control-server/test-hooks"]
 
 [dependencies]
 rever-core = { path = "../rever-core" }

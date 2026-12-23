@@ -156,7 +156,8 @@ impl Drop for ControlServer {
 /// The file is created with mode 0600, so only the user can connect at all;
 /// the token catches a client that somehow got past the file. A client whose
 /// process descends from `trusted_root` (the app's own pid) gets
-/// [`Access::Full`]; `None` trusts nobody.
+/// [`Access::Full`]; `None` trusts nobody. A build with the feature `test-hooks`
+/// also lets in the test harness that started the app, see `harness.rs`.
 pub fn serve(
     path: &Path,
     token: &str,
@@ -185,6 +186,10 @@ pub fn serve(
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("failed to lock down {path:?}: {e}"))?;
 
+    #[cfg(feature = "test-hooks")]
+    let harness = trusted_root
+        .and(path.parent())
+        .and_then(crate::harness::from_environment);
     let stop = Arc::new(AtomicBool::new(false));
     let token: Arc<str> = token.into();
     let owned_path = path.to_path_buf();
@@ -207,6 +212,10 @@ pub fn serve(
                         // the pid of the process that called connect().
                         let access = match (trusted_root, peer_pid(&stream)) {
                             (Some(root), Some(pid)) if descends_from(pid, root) => Access::Full,
+                            #[cfg(feature = "test-hooks")]
+                            (_, Some(pid)) if harness.as_ref().is_some_and(|h| h.trusts(pid)) => {
+                                Access::Full
+                            }
                             _ => Access::ReadOnly,
                         };
                         // One thread per client: a scan's workers may all be

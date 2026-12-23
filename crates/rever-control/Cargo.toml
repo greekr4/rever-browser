@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "The tool catalog and control plane: validation, paging and tool profiles, with no transport"
 
+[features]
+# Lets the test harness that started the app drive all of it. Never on in a release.
+test-hooks = []
+
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 # Profile rules and catalog header modes.
@@ -17,3 +21,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [dev-dependencies]
 # The paging and profile tests drive tools on a current-thread runtime.
 tokio = { version = "1", features = ["rt", "macros"] }
+
+# Without the feature there is no hook to test.
+[[test]]
+name = "harness"
+required-features = ["test-hooks"]

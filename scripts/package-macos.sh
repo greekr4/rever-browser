@@ -19,6 +19,13 @@ else
   cargo build -p rever -p revb --release
 fi
 
+# No feature is named above, so none of the test hooks is in the binary. Checked, since the
+# one of REVER_TEST_HARNESS lets another process drive the whole app.
+if LC_ALL=C grep -q REVER_TEST_HARNESS "target/$profile/rever"; then
+  echo "package-macos: this build holds the test harness hook, it is not packaged" >&2
+  exit 1
+fi
+
 name="Rever Browser"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app="dist/$name.app"

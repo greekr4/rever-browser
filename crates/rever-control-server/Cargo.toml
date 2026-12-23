@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 description = "The control server: serves the tool registry over a Unix socket and publishes it"
 
+[features]
+test-hooks = ["rever-control/test-hooks"]
+
 [dependencies]
 rever-core = { path = "../rever-core" }
 rever-tools-api = { path = "../rever-tools-api" }
