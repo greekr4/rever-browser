@@ -410,15 +410,22 @@ impl TrafficStore {
 
     /// Empty the oldest response bodies first, and the oldest request bodies only when
     /// that was not enough, until the bodies held fit `budget`. The entry itself stays
-    /// so its metadata (URL, status, ...) is still reachable. Under `pressure` only
-    /// response bodies of rows the user does not hold go, and say why.
+    /// so its metadata (URL, status, ...) is still reachable. A row a probe waits for
+    /// ([`Self::keep`]) is among the oldest and gives its bodies last. Under `pressure`
+    /// only response bodies of rows the user does not hold go, and say why.
     fn empty_bodies(&mut self, budget: usize, pressure: bool) -> usize {
         let mut emptied = 0;
         let kinds: &[bool] = if pressure { &[false] } else { &[false, true] };
-        for &requests in kinds {
+        let passes = [false, true]
+            .into_iter()
+            .flat_map(|kept| kinds.iter().map(move |requests| (kept, *requests)));
+        for (kept, requests) in passes {
             for id in &self.order {
                 if self.total_body_bytes <= budget {
                     return emptied;
+                }
+                if self.kept.contains(id) != kept {
+                    continue;
                 }
                 let Some(entry) = self.entries.get_mut(id) else {
                     continue;
@@ -2005,6 +2012,31 @@ mod tests {
         store.keep([]);
         store.upsert(patch("last", "https://x/image", "x"), NOW);
         assert!(store.get("first").is_none());
+    }
+
+    #[test]
+    fn a_kept_entry_gives_its_bodies_last() {
+        let mut store = TrafficStore::default();
+        let with_bodies = |id: &str| RequestPatch {
+            request_post_data: Some("sent".to_owned()),
+            response_body: Some("x".repeat(MAX_BODY_CHARS)),
+            ..patch(id, "https://x/api", "x")
+        };
+        store.upsert(with_bodies("first"), NOW);
+        store.keep(["first".to_owned()]);
+        for at in 0..MAX_TOTAL_BODY_BYTES / MAX_BODY_CHARS + 2 {
+            store.upsert(with_bodies(&format!("n{at}")), NOW);
+        }
+        let first = store.get("first").unwrap();
+        assert_eq!(
+            (
+                first.request_post_data.as_deref(),
+                first.response_body.as_ref().map(String::len),
+                store.get("n0").unwrap().response_body.as_deref(),
+            ),
+            (Some("sent"), Some(MAX_BODY_CHARS), None)
+        );
+        assert!(store.total_body_bytes <= MAX_TOTAL_BODY_BYTES);
     }
 
     #[test]

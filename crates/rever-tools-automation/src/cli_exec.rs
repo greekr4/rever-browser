@@ -17,7 +17,9 @@ use rever_cli_spec::cli_spec::{
 };
 use rever_core::call_kind::call_kind;
 use rever_core::traffic::ListFilter;
-use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
+use rever_scope::fence::{
+    HELD_BACK, fence_reason, held_before, is_fence_active, record_fence_block,
+};
 use rever_scope::scope::{get_scope, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, ToolContext, unsupported};
 use serde::Serialize;
@@ -314,6 +316,9 @@ impl RequestSender for ReqwestSender {
                     ..SendResponse::default()
                 });
             }
+            if held_before(&request.method, &request.url) {
+                return Err(HELD_BACK.to_owned());
+            }
             let limit = Duration::from_millis(FETCH_TIMEOUT_MS);
             let sent = tokio::time::timeout(limit, fetch(request)).await;
             Ok(match sent {
@@ -333,12 +338,31 @@ impl RequestSender for ReqwestSender {
     }
 }
 
+/// reqwest's own limit, and a 307 or 308 that would repeat a write the scan held back
+/// is not followed. The client is shared, so the method is not known here.
+fn no_redirect_to_a_held_call() -> reqwest::redirect::Policy {
+    let policy = reqwest::redirect::Policy::default();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let repeats = matches!(attempt.status().as_u16(), 307 | 308);
+        if repeats && held_before("POST", attempt.url().as_str()) {
+            attempt.stop()
+        } else {
+            policy.redirect(attempt)
+        }
+    })
+}
+
 async fn fetch(request: &SendRequest) -> Result<SendResponse, String> {
     // Not `Client::new()`, which panics when the TLS backend cannot start.
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let message = |e: reqwest::Error| e.to_string();
     let client = CLIENT
-        .get_or_init(|| reqwest::Client::builder().build().map_err(message))
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(no_redirect_to_a_held_call())
+                .build()
+                .map_err(message)
+        })
         .as_ref()
         .map_err(String::clone)?;
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
@@ -540,7 +564,10 @@ async fn execute_extract(ctx: &ToolContext, effect: CliEffect, spec: &ExtractSpe
 #[cfg(test)]
 mod tests {
     use rever_cli_spec::cli_spec::{CliExtractField, WRITES_DISABLED};
-    use rever_scope::fence::{acquire_fence, get_fence_blocks, release_fence};
+    use rever_scope::fence::{
+        FenceReason, acquire_fence, acquire_strict_fence, forget_held, get_fence_blocks,
+        release_fence, release_strict_fence,
+    };
     use rever_scope::scope::{clear_scope, set_scope};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1238,6 +1265,15 @@ mod tests {
                 .error
                 .is_some_and(|error| error.starts_with("Out of scope: evil.example"))
         );
+
+        // A call the scan held back is not sent after its fence is gone.
+        request.url = "https://shop.test/api/orders/7/cancel".to_owned();
+        acquire_strict_fence();
+        record_fence_block("POST", &request.url, FenceReason::Mutation);
+        release_strict_fence();
+        let held = ReqwestSender.send(&ctx, &request).await;
+        forget_held();
+        assert_eq!(held.unwrap_err(), HELD_BACK);
 
         // Under the fence an in-scope write is answered without reaching the network.
         acquire_fence();

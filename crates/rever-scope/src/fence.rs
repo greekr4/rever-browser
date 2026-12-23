@@ -60,7 +60,7 @@ struct State {
     /// its rules of [`strict_hold_reason`] apply to them and not to the owner's tabs.
     scan_tabs: Vec<u64>,
     blocks: VecDeque<FenceBlock>,
-    /// What was held while the strict fence was: each endpoint ([`endpoint_shape`]) and
+    /// What was held while the strict fence was: each endpoint ([`held_key`]) and
     /// whether a read was among it. [`held_before`] asks it after the release.
     held: BTreeMap<String, bool>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
@@ -312,15 +312,70 @@ fn is_read(method: &str) -> bool {
 /// of them may send that call then. Counts from the last [`acquire_strict_fence`] to
 /// [`forget_held`]. A write to the same endpoint counts whatever its method.
 pub fn held_before(method: &str, url: &str) -> bool {
-    lock(&STATE)
-        .held
-        .get(&endpoint_shape(url))
-        .is_some_and(|read_too| *read_too || !is_read(method))
+    let state = lock(&STATE);
+    if state.held.is_empty() {
+        return false;
+    }
+    let held = |key: &str| {
+        let read_too = state.held.get(key);
+        read_too.is_some_and(|read_too| *read_too || !is_read(method))
+    };
+    let shape = endpoint_shape(url);
+    held(&shape)
+        || parameters(url)
+            .iter()
+            .any(|parameter| held(&format!("{shape}{parameter}")))
 }
+
+/// Why a tool did not send a call that [`held_before`] knows.
+pub const HELD_BACK: &str = "not sent: the scan held this call back while it used the pages, and no tool sends it until the scan ends";
 
 /// The scan ended: nothing counts as held before.
 pub fn forget_held() {
     lock(&STATE).held.clear();
+}
+
+/// What the held list calls `url`, held for `reason`: its [`endpoint_shape`]. When only a
+/// parameter reads like a delete or a sign out, that parameter is part of the name:
+/// `/index.php?action=delete` says nothing about the other pages of that script.
+fn held_key(url: &str, reason: FenceReason) -> String {
+    let shape = endpoint_shape(url);
+    let words = match reason {
+        FenceReason::DestructivePath => &DESTRUCTIVE_PATH,
+        FenceReason::AuthInvalidation => &AUTH_INVALIDATION,
+        _ => return shape,
+    };
+    let whole = path_and_query(url);
+    let path = whole.split('?').next().unwrap_or_default();
+    if words.is_match(path) {
+        return shape;
+    }
+    match parameters(url).iter().find(|one| words.is_match(one)) {
+        Some(parameter) => format!("{shape}{parameter}"),
+        None => shape,
+    }
+}
+
+/// The parameters in the query of `url`, each as `?name=value` in lower case, a value
+/// with a digit as `*`.
+fn parameters(url: &str) -> Vec<String> {
+    let Ok(url) = Url::parse(url) else {
+        return Vec::new();
+    };
+    url.query_pairs()
+        .map(|(name, value)| format!("?{}={}", name.to_lowercase(), folded(&value.to_lowercase())))
+        .collect()
+}
+
+/// `part`, or `*` when it holds a digit: most likely an id.
+/// shortcut: an id without a digit (`/members/alice`) stays, so the same call for
+/// `/members/bob` is another endpoint; fold by the paths of the capture if that matters.
+fn folded(part: &str) -> &str {
+    if part.contains(|c: char| c.is_ascii_digit()) {
+        "*"
+    } else {
+        part
+    }
 }
 
 /// The host and the path of `url` with every segment that holds a digit as `*`, so that
@@ -339,11 +394,7 @@ fn endpoint_shape(url: &str) -> String {
     );
     for part in path.split('/').filter(|part| !part.is_empty()) {
         shape.push('/');
-        shape.push_str(if part.contains(|c: char| c.is_ascii_digit()) {
-            "*"
-        } else {
-            part
-        });
+        shape.push_str(folded(part));
     }
     shape
 }
@@ -433,7 +484,7 @@ pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut state = lock(&STATE);
     if state.strict > 0 {
-        *state.held.entry(endpoint_shape(url)).or_default() |= is_read(method);
+        *state.held.entry(held_key(url, reason)).or_default() |= is_read(method);
     }
     state.blocks.push_back(FenceBlock {
         method: method.to_string(),
@@ -497,6 +548,37 @@ mod tests {
         }
         forget_held();
         assert!(!held_before("POST", order));
+    }
+
+    #[test]
+    fn a_parameter_that_was_held_leaves_the_rest_of_its_path_free() {
+        let _clean = isolated(reset);
+        acquire_strict_fence();
+        for (url, reason) in [
+            (
+                "https://x.test/index.php?page=list&action=delete&id=3",
+                FenceReason::DestructivePath,
+            ),
+            (
+                "https://x.test/admin.php?do=logout",
+                FenceReason::AuthInvalidation,
+            ),
+        ] {
+            record_fence_block("GET", url, reason);
+        }
+        release_strict_fence();
+        for (method, url, held) in [
+            ("GET", "https://x.test/index.php?action=delete&id=9", true),
+            ("POST", "https://x.test/index.php?ACTION=Delete", true),
+            ("GET", "https://x.test/index.php?page=list", false),
+            ("POST", "https://x.test/index.php?action=save&id=3", false),
+            ("GET", "https://x.test/index.php", false),
+            ("GET", "https://x.test/admin.php?do=logout", true),
+            ("GET", "https://x.test/admin.php?do=users", false),
+        ] {
+            assert_eq!(held_before(method, url), held, "{method} {url}");
+        }
+        forget_held();
     }
 
     #[test]

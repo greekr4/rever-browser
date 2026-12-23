@@ -7,7 +7,8 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use rever_scope::fence::{
-    fence_reason, held_before, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
+    HELD_BACK, fence_reason, held_before, is_fence_active, is_lab_host, is_loopback_host,
+    record_fence_block,
 };
 use rever_scope::ip_guard;
 use rever_scope::scope::scope_block_for_url;
@@ -113,7 +114,20 @@ enum Redirects {
 }
 
 impl Redirects {
-    fn policy(self) -> reqwest::redirect::Policy {
+    /// A redirect to a call the scan held back is not followed: a 307 or 308 repeats the
+    /// method and the body there ([`held_before`]).
+    fn policy(self, method: &str) -> reqwest::redirect::Policy {
+        let (policy, method) = (self.reach(), method.to_owned());
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if held_before(&method, attempt.url().as_str()) {
+                attempt.stop()
+            } else {
+                policy.redirect(attempt)
+            }
+        })
+    }
+
+    fn reach(self) -> reqwest::redirect::Policy {
         match self {
             Self::Any => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
             Self::SameOrigin => reqwest::redirect::Policy::custom(|attempt| {
@@ -153,9 +167,7 @@ async fn send_gated(
     }
     // No 204 here: a probe would read it as an answer of the server.
     if held_before(&spec.method, &spec.url) {
-        return SendOutcome::refused(
-            "not sent: the scan held this call back while it used the pages, and no tool sends it until the scan ends".to_owned(),
-        );
+        return SendOutcome::refused(HELD_BACK.to_owned());
     }
     // IP-level backstop, mirroring the page-load path in rever's intercept:
     // a scoped host that resolves only to forbidden addresses (DNS rebinding
@@ -212,7 +224,7 @@ async fn send_unfenced(
     // AcceptAnyCert. A hand-sent request goes to any site, so it verifies.
     let client = match reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_tls)
-        .redirect(redirects.policy())
+        .redirect(redirects.policy(&spec.method))
         .timeout(timeout)
         .build()
     {
@@ -355,6 +367,41 @@ mod tests {
         forget_held();
         assert_eq!(out.status, 0);
         assert!(out.error.as_deref().unwrap_or("").starts_with("not sent"));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_redirect_to_a_held_call_is_not_followed() {
+        use rever_scope::fence::{FenceReason, forget_held, record_fence_block};
+        let _serial = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let held = format!("{site}/api/orders/7/cancel");
+        let location = held.clone();
+        // One connection only: a second one would hang and fail the send.
+        let answered = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = std::io::Read::read(&mut socket, &mut request).unwrap();
+            let answer = format!(
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            std::io::Write::write_all(&mut socket, answer.as_bytes()).unwrap();
+        });
+        rever_scope::fence::acquire_strict_fence();
+        record_fence_block("POST", &held, FenceReason::Mutation);
+        rever_scope::fence::release_strict_fence();
+        let out = send(
+            &spec(&format!("{site}/old/cancel"), "POST"),
+            Duration::from_secs(5),
+        )
+        .await;
+        forget_held();
+        answered.join().unwrap();
+        assert_eq!((out.status, out.error), (308, None));
     }
 
     #[tokio::test]

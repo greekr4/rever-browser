@@ -261,7 +261,7 @@ fn a_scan_whose_fences_are_not_in_place_goes_on_without_explorers() {
 fn the_answer_of_the_start_decides_what_the_explorers_hold() {
     // A name no other test marks.
     let target = "https://shop.lab-while-exploring.test/";
-    let mut scan = ScanRun::red_team_exploring(target);
+    let scan = ScanRun::red_team_exploring(target);
     let _lab = lab_hosts_for_test(&[target]);
     assert_eq!(
         (
