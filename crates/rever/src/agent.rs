@@ -174,7 +174,9 @@ fn public_denial(request: &Value) -> Option<&'static str> {
 pub const SCAN_DENIAL: &str = "Not allowed in an unattended scan. Run a tool as one \
     `revb call` command: no other program, no file, no heredoc, no `revb run`. A leading \
     `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, grep or jq are \
-    fine. Example: revb call list_requests '{}'";
+    fine. Behind the pipe use short options only (`-C3` or `-r`) with the pattern last \
+    and in quotes and no file name. Put URLs in quotes. \
+    Example: revb call list_requests '{}'";
 
 /// Why a text session refused a tool call.
 const NO_TOOLS: &str = "No tool is available in this session. Answer with text only.";
@@ -268,6 +270,9 @@ pub struct AgentSession {
     outbox: Outbox,
     /// A session that only writes text: every tool request is refused.
     no_tools: bool,
+    /// A scan's worker. Nobody is there to ask: what it may not run by itself is refused
+    /// with [`SCAN_DENIAL`].
+    scan_worker: bool,
 }
 
 /// Shell agents learn the app tools through the revb guide.
@@ -427,7 +432,9 @@ impl AgentSession {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let args = claude_cli_scan_args(model);
-        Self::start(cwd, &args, &scan_env(env), wake, false)
+        let mut session = Self::start(cwd, &args, &scan_env(env), wake, false)?;
+        session.scan_worker = true;
+        Ok(session)
     }
 
     /// A scan's session that only writes text (its report's summaries): no auto memory, no
@@ -497,6 +504,7 @@ impl AgentSession {
             usage_counted: Usage::default(),
             outbox,
             no_tools,
+            scan_worker: false,
         })
     }
 
@@ -535,7 +543,9 @@ impl AgentSession {
                         permission_response(id, &allow, request.get("input"))
                     } else if let Some(reason) = public_denial(request) {
                         permission_denied(id, reason)
-                    } else if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                    } else if self.scan_worker
+                        || REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         permission_denied(id, SCAN_DENIAL)
                     } else {
                         // Someone has to say yes: the answer comes through the outbox.
@@ -646,6 +656,7 @@ mod tests {
                 rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
                 let got = session.inbox.lock().unwrap()[0].clone();
                 assert_eq!(got["memory_off"], "1", "text only {text_only}: {got}");
+                assert_eq!(session.scan_worker, !text_only);
                 if let Some(url) = url {
                     assert_eq!(got["url"], url, "the backend's env stays");
                 }
@@ -683,6 +694,7 @@ mod tests {
             usage_counted: Usage::default(),
             outbox: Outbox::new(Arc::new(|| ())),
             no_tools,
+            scan_worker: false,
         };
         (session, BufReader::new(stdout))
     }
@@ -857,6 +869,44 @@ mod tests {
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["response"]["response"]["behavior"], "deny");
         assert!(SCAN_DENIAL.contains("revb call list_requests"));
+        // What the denial tells the model to write passes and what it corrects does not.
+        let call = r#"revb call raw_http '{"url":"https://a.test/x?y=1"}'"#;
+        for (reader, passes) in [
+            ("grep -C3 'token'", true),
+            ("jq -r '.[0].url'", true),
+            ("grep -C 3 token", false),
+            ("jq --raw-output '.[0].url'", false),
+            ("grep 'token' notes.txt", false),
+        ] {
+            assert_eq!(
+                scan_allows(&format!("{call} | {reader}")),
+                passes,
+                "{reader}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_scan_worker_is_told_the_rule_and_a_chat_asks_its_user() {
+        for scan_worker in [true, false] {
+            let (mut session, mut echo) = echo_session(false);
+            session.scan_worker = scan_worker;
+            session.inbox.lock().unwrap().push(json!({
+                "type": "control_request",
+                "request_id": "r1",
+                "request": request("Bash", json!({ "command": "revb list | grep -C 3 token" })),
+            }));
+            let events = session.drain();
+            let asks = events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Permission(_)));
+            assert_eq!(asks, !scan_worker, "{events:?}");
+            if scan_worker {
+                let mut line = String::new();
+                echo.read_line(&mut line).unwrap();
+                assert_eq!(line, permission_denied("r1", SCAN_DENIAL));
+            }
+        }
     }
 
     #[test]
