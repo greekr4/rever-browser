@@ -351,6 +351,26 @@ fn prepend_to_path(cmd: &mut Command, dir: &Path) {
     }
 }
 
+/// `env` for a scan's CLI session, with the CLI's auto memory off. Every session of the
+/// app runs in one folder, so the CLI would hand a note on one site to the next scan.
+fn scan_env<'a>(env: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
+    let mut env = env.to_vec();
+    env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_owned()));
+    env
+}
+
+fn cli_command(program: &str, cwd: &Path, args: &[String], env: &[(&str, String)]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepend_revb_path(&mut cmd);
+    cmd
+}
+
 /// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
 /// folders (an app started from the Finder has a minimal PATH).
 fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Child, String> {
@@ -366,15 +386,7 @@ fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Chil
     };
     let mut last_error = String::new();
     for candidate in candidates {
-        let mut cmd = Command::new(&candidate);
-        cmd.args(args)
-            .current_dir(cwd)
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepend_revb_path(&mut cmd);
-        match cmd.spawn() {
+        match cli_command(&candidate, cwd, args, env).spawn() {
             Ok(child) => return Ok(child),
             Err(error) => last_error = format!("{candidate}: {error}"),
         }
@@ -402,29 +414,30 @@ impl AgentSession {
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::spawn_with_env(cwd, model, &[], wake)
+        Self::start(cwd, &cli_args(model), &[], wake, false)
     }
 
-    /// [`AgentSession::spawn`] with extra env for the CLI (another backend, as
-    /// [`crate::chat_agents::glm_cli_env`] gives).
-    pub fn spawn_with_env(
+    /// A scan worker's session: [`AgentSession::spawn`] without the CLI's auto memory and
+    /// with extra env (another backend, as [`crate::chat_agents::glm_cli_env`] gives).
+    pub fn spawn_scan_worker(
         cwd: &Path,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start(cwd, &cli_args(model), env, wake, false)
+        Self::start(cwd, &cli_args(model), &scan_env(env), wake, false)
     }
 
-    /// A session that only writes text, such as a scan report's summaries: no built-in
-    /// tool, no tool guide, and every tool request it still makes is refused.
+    /// A scan's session that only writes text (its report's summaries): no auto memory, no
+    /// built-in tool, no tool guide, and every tool request it still makes is refused.
     pub fn spawn_text(
         cwd: &Path,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start(cwd, &claude_cli_text_args(model), env, wake, true)
+        let args = claude_cli_text_args(model);
+        Self::start(cwd, &args, &scan_env(env), wake, true)
     }
 
     fn start(
@@ -593,6 +606,53 @@ mod tests {
             .unwrap();
         assert_eq!(args[at + 1], "");
         assert_eq!(args[at + 2], "--disallowed-tools");
+    }
+
+    const AUTO_MEMORY_SWITCH: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+    #[test]
+    fn a_scan_worker_and_the_summary_session_start_without_auto_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        // A stand-in CLI, found on the session's PATH, that prints the env it got.
+        let bin = crate::scan::Scratch::new("auto-memory");
+        let cli = bin.path().join("claude");
+        let script = format!(
+            "#!/bin/sh\necho '{{\"memory_off\":\"'${AUTO_MEMORY_SWITCH}'\",\"url\":\"'$ANTHROPIC_BASE_URL'\"}}'\n"
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = ("PATH", bin.path().display().to_string());
+
+        let claude = vec![path.clone()];
+        let mut glm = crate::chat_agents::glm_cli_env("k", None);
+        glm.push(path);
+        let zai = Some("https://api.z.ai/api/anthropic");
+        for (env, url) in [(claude, None), (glm, zai)] {
+            for text_only in [false, true] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = move || {
+                    let _ = tx.send(());
+                };
+                let session = if text_only {
+                    AgentSession::spawn_text(bin.path(), None, &env, wake)
+                } else {
+                    AgentSession::spawn_scan_worker(bin.path(), None, &env, wake)
+                }
+                .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+                let got = session.inbox.lock().unwrap()[0].clone();
+                assert_eq!(got["memory_off"], "1", "text only {text_only}: {got}");
+                if let Some(url) = url {
+                    assert_eq!(got["url"], url, "the backend's env stays");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_session_keeps_the_auto_memory_of_the_cli() {
+        let cmd = cli_command("claude", Path::new("/made/up"), &cli_args(None), &[]);
+        assert!(!cmd.get_envs().any(|(key, _)| key == AUTO_MEMORY_SWITCH));
     }
 
     /// A session whose CLI is `cat`: what the session writes comes back as a line.
