@@ -453,11 +453,13 @@ pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
 
 /// Whether the app may run this shell line by itself. Every part of it has to be a
 /// `revb` command that runs without asking ([`OPEN_SUBCOMMANDS`]), an `echo` of plain
-/// words or a `cd` to a plain folder, and one of them a `revb` command. The wrappers the CLI's own guidance puts around a command
-/// make no difference: at the end a harmless redirection, or a pipe into a program
-/// that only reads that pipe ([`Reader`]). Inside quotes a character is only itself, so a
-/// finding's body may have line breaks. Anything else — a program that acts, a file, a
-/// heredoc — is a shell the user has to approve.
+/// words or a `cd` to a plain folder, and one of them a `revb` command. The wrappers the
+/// CLI's own guidance puts around a command make no difference: at the end a harmless
+/// redirection, or a pipe into a program that only reads that pipe ([`Reader`]). Inside
+/// quotes a character is only itself, so the JSON of a call may stand on several lines.
+/// A line break inside one of its strings has to be written `\n`: a raw one is not JSON,
+/// and a call that cannot be read is the user's to approve. So is anything else: a
+/// program that acts, a file, a heredoc.
 pub fn own_cli_line(command: &str) -> bool {
     own_cli_parts(command)
         .is_some_and(|parts| parts.iter().any(|part| part_revb_command(part).is_some()))
@@ -555,7 +557,7 @@ fn is_reader(text: &str) -> bool {
 }
 
 /// The words of `text` as the shell hands them to a program: `'-o'` and `-\o` are both
-/// `-o`. Only for a text that [`mask_quotes`] could read.
+/// `-o`. Exact for a text that [`mask_quotes`] could read, a guess for any other.
 fn shell_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
@@ -649,6 +651,16 @@ fn call_of(command: &str) -> Option<(String, Option<Value>)> {
         _ => return None,
     };
     Some((tool.clone(), args))
+}
+
+/// The tool of the first `revb call` among the words of a line, also of a line the user
+/// has to approve, whose words are then a guess ([`shell_words`]). A `revb call` inside
+/// one word, as in a search pattern, is none.
+pub fn called_tool(line: &str) -> Option<String> {
+    revb_words(line).windows(3).find_map(|words| match words {
+        [program, call, tool] if program.ends_with("revb") && call == "call" => Some(tool.clone()),
+        _ => None,
+    })
 }
 
 /// `text` without one pair of matching quotes around it.
