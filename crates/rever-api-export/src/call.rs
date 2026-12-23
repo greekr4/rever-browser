@@ -933,7 +933,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rever_cli_spec::cli_spec::{CliBody, CliParam, CliParamKind};
+    use rever_cli_spec::cli_spec::{CapturedCall, CliBody, CliParam, CliParamKind};
+    use rever_cli_spec::shelf::Shelf;
     use rever_core::call_kind::CallKind;
     use rstest::rstest;
     use serde_json::json;
@@ -1958,6 +1959,36 @@ mod tests {
             assert_eq!(refused(&bundle), None);
             bundle.endpoints[0].command.multipart = true;
             assert!(refused(&bundle).is_some_and(|why| why.contains("multipart")));
+        }
+
+        #[test]
+        fn an_endpoint_that_took_json_and_a_multipart_form_sends_the_json() {
+            let mut shelf = Shelf::default();
+            let mut post = |content_type: &str, body: &str, now: u64| {
+                let call = CapturedCall {
+                    request_id: now.to_string(),
+                    method: "POST".to_owned(),
+                    url: "https://a.test/items".to_owned(),
+                    resource_type: Some("XHR".to_owned()),
+                    status: Some(200),
+                    request_headers: Some(values(&[("Content-Type", content_type)])),
+                    request_post_data: Some(body.to_owned()),
+                    ..CapturedCall::default()
+                };
+                shelf.ingest(&[call], now);
+            };
+            post("application/json", r#"{"title":"Hat"}"#, 1_000);
+            let part = "--x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHat\r\n--x--";
+            post("multipart/form-data; boundary=x", part, 2_000);
+            let mut bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+            bundle.writes = true;
+            assert_eq!(bundle.endpoints.len(), 1);
+            assert!(bundle.endpoints[0].command.multipart);
+            let (runner, _) = runner(&bundle, Credentials::None, ok(""));
+            let request = runner
+                .plan(&runner.bundle().endpoints[0], &values(&[("title", "Cap")]))
+                .expect("plans");
+            assert_eq!(request.body.as_deref(), Some(r#"{"title":"Cap"}"#));
         }
 
         #[test]

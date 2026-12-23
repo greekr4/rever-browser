@@ -179,6 +179,13 @@ impl CliCommand {
     pub fn answers(&self) -> bool {
         !self.kind.is_open_ended() || self.also_called
     }
+
+    /// Whether a multipart form is the only body it was seen to take: no field of a JSON
+    /// body or of a plain form is known.
+    pub fn multipart_only(&self) -> bool {
+        let fields = [json_fields(self), form_fields(self)];
+        self.multipart && fields.into_iter().flatten().all(Record::is_empty)
+    }
 }
 
 /// The header a browser library adds to an XHR, and the one value kept for it.
@@ -2171,8 +2178,13 @@ pub fn export_curl(data: &CliData) -> String {
             )));
             lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
         }
-        if command.multipart {
+        if command.multipart_only() {
             lines.push("# It sends a multipart form. Add each field with -F.".to_owned());
+        } else if command.multipart {
+            lines.push(
+                "# It takes a multipart form too: each field with -F in place of --data."
+                    .to_owned(),
+            );
         }
         if command.kind == CallKind::WebSocket && !command.answers() {
             lines.push("# A WebSocket. curl does not open it, a WebSocket client does.".to_owned());
@@ -3056,6 +3068,21 @@ mod tests {
         );
         assert!(parts);
         assert!(script.contains("Add each field with -F"), "{script}");
+    }
+
+    #[test]
+    fn a_curl_line_with_a_body_does_not_ask_for_the_fields_of_a_form_too() {
+        let sent = |id: &str, content_type: &str, body: &str| CapturedCall {
+            request_headers: Some(strings([("Content-Type", content_type)])),
+            ..post(id, "https://shop.example/api/items", body)
+        };
+        let script = export_curl(&compile(&[
+            sent("1", "application/json", r#"{"title":"Hat"}"#),
+            sent("2", "multipart/form-data; boundary=x", "--x--"),
+        ]));
+        assert!(script.contains("--data"), "{script}");
+        assert!(!script.contains("Add each field with -F"), "{script}");
+        assert!(script.contains("-F in place of --data"), "{script}");
     }
 
     #[test]

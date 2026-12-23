@@ -115,10 +115,11 @@ pub struct ApiEndpoint {
 
 impl ApiEndpoint {
     /// Why this crate cannot call it: it is a socket or a stream the capture never saw
-    /// end, or it takes a multipart form. `None` for every other endpoint.
+    /// end, or it takes a multipart form and no other body. `None` for every other
+    /// endpoint.
     pub fn not_callable(&self) -> Option<&'static str> {
         match self.command.kind {
-            _ if self.command.multipart => {
+            _ if self.command.multipart_only() => {
                 Some("it takes a multipart form, which this tool cannot send.")
             }
             _ if self.command.also_called => None,
