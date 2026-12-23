@@ -2461,6 +2461,7 @@ impl ScanRun {
         self.phase = Phase::ProbeWorkers;
         self.trace("phase probe");
         let mut fired = 0;
+        let mut hits = 0;
         let mut candidates = 0;
         let mut told = 0;
         let mut sessions: Vec<(bool, String)> = Vec::new();
@@ -2509,8 +2510,17 @@ impl ScanRun {
                         .split_once(' ')
                         .unwrap_or(("GET", endpoint.as_str()));
                     let confirmed = hit && probe_confirmed(result);
-                    self.pending_machine_findings
-                        .push(machine_finding(check, method, url, result, hit, confirmed));
+                    // The store keeps the first of a check and a site, so hits go first.
+                    let at = if hit {
+                        hits
+                    } else {
+                        self.pending_machine_findings.len()
+                    };
+                    hits += usize::from(hit);
+                    self.pending_machine_findings.insert(
+                        at,
+                        machine_finding(check, method, url, result, hit, confirmed),
+                    );
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -2524,7 +2534,7 @@ impl ScanRun {
                 self.probe_notes.insert(
                     endpoint.clone(),
                     format!(
-                        "아래 프로브는 이미 실행했고 각각 격발했거나 후보를 냈다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다. 후보(vulnerable=false)는 추가로 재현해야 validated 로 올리고 아니면 candidate 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                        "아래는 기계 프로브의 결과이고 앱이 따로 기록한다. 다시 실행하지 않는다. 이 세션이 직접 재현해 증명한 것만 finding_add(status:\"validated\") 로 기록한다. 증명하지 못하면 candidate 로도 기록하지 않는다.\n{}",
                         notes.join("\n")
                     ),
                 );
@@ -6143,6 +6153,27 @@ mod tests {
         // The record keeps the start of the evidence, and the issues are named there.
         let record = machine_finding("jwt", "GET", "http://a.test/me", proven, true, false);
         assert!(record.body.contains("secret recovered") && record.body.contains("no exp"));
+    }
+
+    #[test]
+    fn a_follow_up_session_proves_a_result_or_records_nothing() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        let endpoint = "GET http://a.test/a?q=1";
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["sqli"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(r#"{"sqli": true}"#.to_owned())]);
+        let note = &scan.probe_notes[endpoint];
+        assert!(note.contains("앱이 따로 기록한다") && note.contains("증명하지 못하면"));
+        assert!(!note.contains("바로 finding_add"), "{note}");
+        // What the machine found is recorded without the session.
+        assert_eq!(scan.pending_machine_findings.len(), 1);
+        // A guess is not recorded by a session that runs the probes itself either.
+        assert!(!PROBE_PROMPT.contains("미확인 명시"));
     }
 
     #[test]

@@ -167,7 +167,7 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
         return (
             false,
             format!(
-                "no-auth replay returned the same resource ({}): it is readable with NO session at all — that's a public-exposure / broken-auth leak, not object-level auth. Record as info-disclosure.",
+                "no-auth replay returned the same resource ({}): it is readable with NO session at all — that's a public-exposure / broken-auth leak, not object-level auth. Find out whether it is meant to be public.",
                 noauth.status
             ),
         );
@@ -216,7 +216,7 @@ fn noauth_decision(baseline: &RawReply, noauth: &RawReply, bogus: &RawReply) -> 
         (true, true) => (
             false,
             format!(
-                "served identically with NO credential AND a garbage one (HTTP {}/{}) — the endpoint ignores identity, consistent with PUBLIC-BY-DESIGN, not proven broken auth. Record as candidate (category:endpoint/info) and confirm whether it is meant to be public.",
+                "served identically with NO credential AND a garbage one (HTTP {}/{}) — the endpoint ignores identity, consistent with PUBLIC-BY-DESIGN, not proven broken auth. Find out whether it is meant to be public.",
                 noauth.status, bogus.status
             ),
         ),
