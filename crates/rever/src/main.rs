@@ -18,6 +18,8 @@
 mod agent;
 mod agent_acp;
 mod agent_api;
+#[cfg(target_os = "macos")]
+mod allocator;
 mod api_keys;
 mod app;
 mod bridge;
@@ -57,50 +59,15 @@ use rever_core::address::normalize_address;
 use rever_ui_kit::text_input;
 use url::Url;
 
-/// macOS's allocator keeps what a thread freed in that thread's own pool, and a browser
-/// frees most of a page on other threads than it was made on: after six news sites 200MB
-/// sat free but not given back. Its space-efficient mode shares one pool, which held that
-/// back to 45MB with page loads no slower. rever is for low memory and many instances, so
-/// this mode is the default; it is read when a process starts, so the app starts itself
-/// again with it set.
-///
-/// The one place it costs is a hot per-call allocation loop: the mode returns a freed small
-/// block to the kernel instead of caching it, so each free pays a syscall. CanvasKit (Skia
-/// on WebGL2 -- the careernote editor) is exactly that: every WebGL uniform upload allocates
-/// and frees a small `Vec`, thousands of times a frame, and a steady CanvasKit text animation
-/// ran at ~16 FPS with the mode on versus ~44 FPS without (release build; profile pointed at
-/// `mach_vm_deallocate` under the uniform `Vec` frees). Such a session can opt into the fast
-/// allocator with `REVER_FAST_ALLOCATOR=1`.
-#[cfg(target_os = "macos")]
-fn start_with_compact_allocator() {
-    use std::os::unix::process::CommandExt as _;
-    const MODE: &str = "MallocSpaceEfficient";
-    // A canvas/WebGL-heavy session can keep the fast allocator at the cost of memory.
-    if std::env::var("REVER_FAST_ALLOCATOR").as_deref() == Ok("1") {
-        return;
-    }
-    if std::env::var_os(MODE).is_some() {
-        return;
-    }
-    let Ok(app) = std::env::current_exe() else {
-        return;
-    };
-    // Comes back only when the start failed: the app then runs as it is.
-    let _ = std::process::Command::new(app)
-        .args(std::env::args_os().skip(1))
-        .env(MODE, "1")
-        .exec();
-}
-
 fn main() {
     #[cfg(target_os = "macos")]
-    start_with_compact_allocator();
+    allocator::drop_inherited_mode();
     // API commands answer and exit before any window opens.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(code) = rever_api_export::cli::run(&args, env!("CARGO_PKG_VERSION")) {
         std::process::exit(code);
     }
-    // Taken after the allocator re-exec, which would close the lock's descriptor.
+    // Taken after the start above, which would close the lock's descriptor.
     let data_dir = app::data_dir();
     let _instance = match lock_data_dir(&data_dir) {
         Ok(Some(lock)) => Some(lock),
