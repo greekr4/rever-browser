@@ -8209,8 +8209,6 @@ dependencies = [
 [[package]]
 name = "servo-canvas-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "034b1bfe857ea7caed20e9f2e37e45e5617128842884019a298c11c5536ff4eb"
 dependencies = [
  "crossbeam-channel",
  "euclid",

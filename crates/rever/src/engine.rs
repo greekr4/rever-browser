@@ -4010,7 +4010,7 @@ mod tests {
         page.open(
             r"<!doctype html><script>
             const g = document.createElement('canvas').getContext('webgl2'), wrong = [];
-            const heap = new Uint8Array(200).map((_, i) => i + 1), heap16 = new Uint16Array(heap.buffer);
+            const heap = new Uint8Array(200).map((_, i) => i + 1), heap16 = new Uint16Array(100).map((_, i) => i % 31);
             const settings = ['UNPACK_ALIGNMENT', 'UNPACK_ROW_LENGTH', 'UNPACK_SKIP_ROWS', 'UNPACK_SKIP_PIXELS'];
             const texture = (inner, w, h) => {
                 g.bindTexture(g.TEXTURE_2D, g.createTexture());
@@ -4057,16 +4057,51 @@ mod tests {
                 const got = [0, 1, 2, 3].map(i => out[i * 4 + 2] >> 3), want = [0, 1, 2, 3].map(i => fits ? heap16[offset + i] & 31 : 0);
                 if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push(['16 bit ' + offset, error, got, want].join(' / '));
             }
-            const large = new Uint8Array(64 << 20), time = offset => {
+            // RGB9_E5 packs three components and their exponent into four bytes. It cannot be read
+            // back, so a shader draws it. The red of element i is i / 256, which the shader scales.
+            const packed = new Uint32Array(40).map((_, i) => 16 * 2 ** 27 + i), program = g.createProgram();
+            for (const [type, source] of [
+                [g.VERTEX_SHADER, 'void main() { gl_Position = vec4(ivec2(gl_VertexID & 1, gl_VertexID >> 1) * 4 - 1, 0, 1); }'],
+                [g.FRAGMENT_SHADER, 'precision highp float; uniform highp sampler2D t; out vec4 c; void main() { c = texelFetch(t, ivec2(gl_FragCoord), 0) * 256. / 255.; }'],
+            ]) {
+                const shader = g.createShader(type);
+                g.shaderSource(shader, '#version 300 es\n' + source);
+                g.compileShader(shader);
+                g.attachShader(program, shader);
+            }
+            g.linkProgram(program);
+            for (const [offset, fits, flip] of [[0, true, false], [24, true, false], [24, true, true], [25, false, false]]) {
+                texture(g.RGB9_E5, 4, 4);
+                const source = g.getParameter(g.TEXTURE_BINDING_2D);
+                g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, flip);
+                g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 4, 4, g.RGB, g.UNSIGNED_INT_5_9_9_9_REV, packed, offset);
+                const error = g.getError();
+                texture(g.RGBA8, 4, 4);
+                read(4, 4);
+                g.bindTexture(g.TEXTURE_2D, source);
+                g.viewport(0, 0, 4, 4);
+                g.useProgram(program);
+                g.drawArrays(g.TRIANGLES, 0, 3);
+                const out = new Uint8Array(64);
+                g.readPixels(0, 0, 4, 4, g.RGBA, g.UNSIGNED_BYTE, out);
+                const got = [...packed.slice(0, 16)].map((_, i) => out[i * 4]);
+                const want = got.map((_, i) => fits ? offset + (flip ? i ^ 12 : i) : 0);
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push(['RGB9_E5 ' + offset, flip, error, got, want].join(' / '));
+            }
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+            texture(g.RGBA8, 1, 1);
+            g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new DataView(new ArrayBuffer(4)), 0);
+            if (g.getError() !== g.INVALID_OPERATION) wrong.push('a DataView is taken');
+            // The lowest of five runs counts, so that a busy machine does not fail it.
+            const large = new Uint8Array(64 << 20), time = offset => Math.min(...[1, 2, 3, 4, 5].map(() => {
                 const start = performance.now();
                 for (let i = 0; i < 40; i++) {
                     g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 4, 4, g.RED, g.UNSIGNED_BYTE, large, offset);
                     g.finish();
                 }
                 return performance.now() - start;
-            };
+            }));
             texture(g.R8, 4, 4);
-            time(0);
             const [before, all] = [time(large.length - 16), time(0)];
             if (all > 10 * before + 20) wrong.push(`64 MB behind the offset: ${all} ms, none: ${before} ms`);
             window.first = wrong.join('; ') || 'right';

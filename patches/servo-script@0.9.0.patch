@@ -565,7 +565,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/webgl/webgl2renderingcontext.rs b/dom/webgl/webgl2renderingcontext.rs
 --- a/dom/webgl/webgl2renderingcontext.rs	2006-07-24 10:21:28
 +++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-11 10:34:36
-@@ -3839,6 +3839,117 @@
+@@ -3839,6 +3839,121 @@
          )
      }
  
@@ -614,7 +614,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +
 +        let unpacking_alignment = self.base.texture_unpacking_alignment();
 +
-+        let src_elem_size = src_data.get_array_type().byte_size().unwrap();
++        // A `DataView` has no element size.
++        let Some(src_elem_size) = src_data.get_array_type().byte_size() else {
++            self.base.webgl_error(InvalidOperation);
++            return Ok(());
++        };
 +        let src_byte_offset = src_offset as usize * src_elem_size;
 +        if src_data.len() <= src_byte_offset {
 +            self.base.webgl_error(InvalidOperation);
