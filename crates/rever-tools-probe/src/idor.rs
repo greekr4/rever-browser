@@ -151,6 +151,12 @@ fn ok_2xx(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// Whether a control got no answer to its question: the connection failed, or the server
+/// answers nobody right now. That is no denial.
+fn unanswered(reply: &RawReply) -> bool {
+    matches!(reply.status, 0 | 429 | 502..=504)
+}
+
 /// BOLA decision: confirmed when the cross-tenant session reads the same
 /// resource anonymous could not.
 fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (bool, String) {
@@ -173,6 +179,9 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
         );
     }
     if ok_2xx(cross.status) && same_resource(&baseline.body, &cross.body) {
+        if unanswered(noauth) {
+            return (false, unanswered_note(noauth));
+        }
         return (
             true,
             format!(
@@ -195,6 +204,37 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
     )
 }
 
+fn unanswered_note(control: &RawReply) -> String {
+    format!(
+        "the {} request that has to be denied got no answer (HTTP {}), so nothing is proven: inconclusive, try again later.",
+        control.label, control.status
+    )
+}
+
+/// Asks the three requests of a check and decides. A denial that is only another body with
+/// a 2xx is also what a public page looks like that changes by itself, so then all three
+/// are asked once more and have to say the same.
+fn decide(
+    ask: impl Fn() -> [RawReply; 3],
+    decision: fn(&RawReply, &RawReply, &RawReply) -> (bool, String),
+) -> (bool, String, Vec<RawReply>) {
+    let first = ask();
+    let (confirmed, note) = decision(&first[0], &first[1], &first[2]);
+    if !confirmed || !first.iter().all(|reply| ok_2xx(reply.status)) {
+        return (confirmed, note, first.into());
+    }
+    let second = ask();
+    let same =
+        |asked: &[RawReply; 3]| [1, 2].map(|at| same_resource(&asked[0].body, &asked[at].body));
+    let again = decision(&second[0], &second[1], &second[2]).0 && same(&first) == same(&second);
+    let note = if again {
+        note
+    } else {
+        "the answers did not differ the same way when asked again: the page changes by itself, so nothing is proven.".to_owned()
+    };
+    (again, note, first.into_iter().chain(second).collect())
+}
+
 /// Broken-auth decision. Confirmed when the request without a credential returns
 /// the same protected resource and a garbage credential is denied, or when a garbage
 /// credential returns it and no credential is denied: the server does not check what
@@ -213,6 +253,8 @@ fn noauth_decision(baseline: &RawReply, noauth: &RawReply, bogus: &RawReply) -> 
     let none_ok = ok_2xx(noauth.status) && same_resource(&baseline.body, &noauth.body);
     let garbage_ok = ok_2xx(bogus.status) && same_resource(&baseline.body, &bogus.body);
     match (none_ok, garbage_ok) {
+        (true, false) if unanswered(bogus) => (false, unanswered_note(bogus)),
+        (false, true) if unanswered(noauth) => (false, unanswered_note(noauth)),
         (true, true) => (
             false,
             format!(
@@ -348,7 +390,7 @@ async fn partition_cookie_header(ctx: &ToolContext, url: &str) -> Option<String>
     )
 }
 
-fn results_json(replies: &[&RawReply]) -> Value {
+fn results_json(replies: &[RawReply]) -> Value {
     json!(
         replies
             .iter()
@@ -363,7 +405,7 @@ impl Tool for NoauthProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "noauth_probe",
-            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. Gated to loopback / lab hosts.",
+            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. When the denial is only another body, all three are asked once more. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a protected resource" },
@@ -390,14 +432,18 @@ impl Tool for NoauthProbe {
                     "no owner credential available (the capture has neither a Cookie nor an Authorization header, and the partition has no cookie for this origin) — pass ownerCookie.",
                 );
             }
-            let baseline = raw_replay(&base, &u, &owner, "baseline");
-            let noauth = raw_replay(&base, &u, &Credentials::default(), "noauth");
-            let bogus = raw_replay(&base, &u, &owner.garbage(), "bogus");
-            let (broken_auth, note) = noauth_decision(&baseline, &noauth, &bogus);
+            let ask = || {
+                [
+                    raw_replay(&base, &u, &owner, "baseline"),
+                    raw_replay(&base, &u, &Credentials::default(), "noauth"),
+                    raw_replay(&base, &u, &owner.garbage(), "bogus"),
+                ]
+            };
+            let (broken_auth, note, replies) = decide(ask, noauth_decision);
             ok(pretty(&json!({
                 "brokenAuth": broken_auth,
                 "note": note,
-                "results": results_json(&[&baseline, &noauth, &bogus]),
+                "results": results_json(&replies),
             })))
         })
     }
@@ -439,7 +485,7 @@ impl Tool for IdorProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "idor_probe",
-            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
+            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not; when anonymous got only another body, all three are asked once more. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a UUID/id-keyed resource (the owner baseline)" },
@@ -478,22 +524,22 @@ impl Tool for IdorProbe {
                     "no owner credential for the baseline (the capture has neither a Cookie nor an Authorization header, and the partition has none for this origin) — pass ownerCookie.",
                 );
             }
-            let baseline = raw_replay(&base, &u, &owner, "baseline");
-            let noauth = raw_replay(&base, &u, &Credentials::default(), "noauth");
-            let cross = raw_replay(
-                &base,
-                &u,
-                &Credentials {
-                    cookie: Some(alt),
-                    authorization: None,
-                },
-                "cross",
-            );
-            let (bola, note) = idor_decision(&baseline, &noauth, &cross);
+            let other = Credentials {
+                cookie: Some(alt),
+                authorization: None,
+            };
+            let ask = || {
+                [
+                    raw_replay(&base, &u, &owner, "baseline"),
+                    raw_replay(&base, &u, &Credentials::default(), "noauth"),
+                    raw_replay(&base, &u, &other, "cross"),
+                ]
+            };
+            let (bola, note, replies) = decide(ask, idor_decision);
             ok(pretty(&json!({
                 "bola": bola,
                 "note": note,
-                "results": results_json(&[&baseline, &noauth, &cross]),
+                "results": results_json(&replies),
             })))
         })
     }
@@ -780,5 +826,53 @@ mod tests {
         );
         assert!(!broken);
         assert!(note.to_lowercase().contains("baseline"));
+    }
+
+    const RESOURCE: &str = r#"{"id":7,"owner":"ann","email":"ann@example.test"}"#;
+
+    #[test]
+    fn a_control_that_got_no_answer_is_no_denial() {
+        let owner = reply("baseline", 200, RESOURCE);
+        let served = |label| reply(label, 200, RESOURCE);
+        for status in [0, 429, 503] {
+            let (broken, note) =
+                noauth_decision(&owner, &served("noauth"), &reply("bogus", status, ""));
+            assert!(!broken && note.contains("inconclusive"), "{status}: {note}");
+            let (broken, _) =
+                noauth_decision(&owner, &reply("noauth", status, ""), &served("bogus"));
+            assert!(!broken, "{status}");
+            let (bola, _) = idor_decision(&owner, &reply("noauth", status, ""), &served("cross"));
+            assert!(!bola, "{status}");
+        }
+        // A server that trips over a garbage credential did not serve the resource.
+        assert!(noauth_decision(&owner, &served("noauth"), &reply("bogus", 500, "")).0);
+    }
+
+    /// Decides over a page that answers the call number `call` with `body(call)`.
+    fn decided(body: impl Fn(usize) -> String) -> (bool, usize) {
+        let calls = std::cell::Cell::new(0);
+        let ask = || {
+            ["baseline", "noauth", "bogus"].map(|label| {
+                let call = calls.replace(calls.get() + 1);
+                reply(label, 200, &body(call))
+            })
+        };
+        let (broken, _, replies) = decide(ask, noauth_decision);
+        (broken, replies.len())
+    }
+
+    #[test]
+    fn a_public_page_that_changes_by_itself_is_no_broken_authentication() {
+        // The clock of the page moves on between the second and the third call.
+        let page =
+            |call: usize| format!(r#"{{"time":"08:00:0{}","news":["a","b","c"]}}"#, call / 2);
+        assert_eq!(decided(page), (false, 6));
+        // A garbage credential that is answered with an empty account is a denial.
+        let account = |call: usize| match call % 3 {
+            2 => r#"{"id":null,"owner":null,"email":null}"#.to_owned(),
+            _ => RESOURCE.to_owned(),
+        };
+        assert_eq!(decided(account), (true, 6));
+        assert_eq!(decided(|_| RESOURCE.to_owned()), (false, 3));
     }
 }

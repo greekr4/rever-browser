@@ -52,13 +52,13 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "sqli",
         owasp: "WSTG-INPV:SQL Injection",
         severity: "critical",
-        check: "sqli_probe({ requestId, param }) 를 1회 실행한다 — quote 에러 시그니처와 boolean 산술 차등을 한 번에 시험한다. SQL 에러 문자열 또는 true/false 응답 차등이면 SQL 인젝션 확정: critical.",
+        check: "sqli_probe({ requestId, param }) 를 1회 실행한다 — quote 에러 시그니처와 boolean 산술 차등을 한 번에 시험한다. sqli:true 이면 SQL 인젝션 확정: critical. DB 이름이나 DB 고유 형식의 에러가 따옴표를 넣었을 때만 나오거나 응답 차이가 반복해도 조건을 따라갈 때만 true 다.",
     },
     VulnCheck {
         id: "nosqli",
         owasp: "WSTG-INPV:NoSQL / Cypher Injection",
         severity: "critical",
-        check: "nosqli_probe({ requestId, param }) 를 1회 실행한다 — 백엔드가 Mongo/Neo4j 로 보이면 sqli_probe 대신 이것을 쓴다. param[$ne] vs param[$eq] 차등과 파서 에러 시그니처로 판정한다.",
+        check: "nosqli_probe({ requestId, param }) 를 1회 실행한다 — 백엔드가 Mongo/Neo4j 로 보이면 sqli_probe 대신 이것을 쓴다. param[$ne] 와 param[$eq] 의 차이가 반복해도 조건을 따라가는지와 드라이버 에러 시그니처로 판정한다.",
     },
     VulnCheck {
         id: "pathwrite",
