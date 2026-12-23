@@ -20,6 +20,7 @@ A trigger is the event that makes the page send a call.
 | `typing` | Keys go into a search box. Each pause sends one call after a debounce | Type a sample text and wait longer than the debounce. Try a short and a long text |
 | `timer` | `setInterval` or a delayed call. Polling. A token refresh before expiry | Stay longer than the longest timer. Watch for calls that follow no user action |
 | `route-change` | Client side routing. A hash change or a history push. The chunk of the route loads first | Change routes from inside the page. A direct open of the deep link skips the chunk load |
+| `prefetch` | The pointer rests on a link and the page loads what the link needs. A click never asks again | Hover links before a click. Watch what comes |
 | `source-only` | No page sends it. The code sits in the bundle for a page that nobody opens | Read the scripts. Follow constants and template strings. Mark it unverified until a replay answers |
 
 ## What makes a call hard to find or to copy
@@ -50,6 +51,18 @@ A trigger is the event that makes the page send a call.
 | `jsonp` | The answer is JavaScript that calls a function of the page. A script tag asks for it and no `fetch` does | Notice the script request. Read the function name from the query. Turn the answer into JSON for the export |
 | `send-beacon` | The page hands an event to `navigator.sendBeacon` when it clicks or leaves. Nothing reads the answer and the body is text | Watch for a POST on click and on unload. Keep the body shape. Do not wait for an answer in the export |
 | `link-header` | The next page sits in a `Link` header and not in the body | Read the headers of a paged answer. Follow the `next` relation |
+| `cross-origin` | The API answers on another origin than the page. A preflight goes before the call | Keep the origin with each endpoint. Do not count the preflight as a call |
+| `cross-origin-frame` | The page holds a frame of another origin. Its calls belong to neither the page nor its scripts | Look into each frame. Click and type in it like on a page |
+| `shadow-root` | The control sits in a shadow root. A query of the document does not see it | Walk open shadow roots too |
+| `streamed-answer` | The answer of a POST arrives in pieces for seconds. The page reads it as a stream | Read the answer until it ends. Keep the shape of one piece |
+| `binary-body` | The answer is msgpack or another binary form. It reads as noise | Read the content type. Decode the body before its fields are listed |
+| `data-route` | A server rendered page gets its next page as a JSON file under a build id. The id changes with each release | Click the links of the page. Keep the build id as a parameter |
+| `server-action` | A form posts to the address of its own page. Only a header with an action id tells it from a page load | Keep the header with the endpoint. Read the id from the script or the form |
+| `inline-data` | The first data sits in the HTML as JSON and no call brings it | Read the JSON of the document. Look for the call that brings the next part |
+| `page-fragment` | The answer is a piece of HTML and not JSON | Keep it as an endpoint. Its parameters matter and not its fields |
+| `popup-window` | The control opens a window of its own and the call goes out there | Follow the new window. Bring its answer back to the form |
+| `encrypted-field` | One field of the body is encrypted by the page with a key from an earlier answer | Find the function that encrypts. Note which call hands out the key |
+| `session-keepalive` | A timer counts the session down and a call extends it | Stay longer than the timer. Note the call that extends the session |
 
 ## Online shop
 

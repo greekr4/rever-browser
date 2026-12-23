@@ -14,8 +14,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use crate::{
-    auth,
+    auth, graphql,
     http::{self, Request, Response},
+    socket,
 };
 
 /// Harness path and not an endpoint: `POST` brings the data back and empties the hit
@@ -37,7 +38,7 @@ static CHANGED: Condvar = Condvar::new();
 
 /// The name of the cookie that holds the CSRF token of a copy. Every copy binds the
 /// same host and cookies ignore the port so each copy has a cookie of its own.
-pub(crate) fn csrf_name<S: Site>() -> String {
+pub(crate) fn csrf_name<S: Site + ?Sized>() -> String {
     format!("csrf-{}", S::PORT)
 }
 
@@ -96,6 +97,15 @@ impl Fail {
         Self {
             status: 404,
             body: json!({ "error": "not_found", "id": id }),
+        }
+    }
+
+    /// Sends the browser to another address in place of an answer.
+    pub fn redirect(call: &mut Call<'_>, to: &str) -> Self {
+        call.set_header("location", to);
+        Self {
+            status: 303,
+            body: Value::Null,
         }
     }
 }
@@ -157,6 +167,16 @@ pub struct Route<S> {
     pub method: &'static str,
     /// `{name}` marks a path parameter.
     pub path: &'static str,
+    /// The port of the copy the endpoint answers on. 0 is the port of the pages.
+    pub origin: u16,
+    /// The GraphQL operation this entry of a shared URL answers. Empty elsewhere.
+    pub operation: &'static str,
+    /// The hash a persisted operation goes by. Such a call carries no query text.
+    pub persisted: &'static str,
+    /// What the server says on a WebSocket.
+    pub socket: Option<Talk<S>>,
+    /// Writes the answer of the handler as bytes. The content type is in `raw`.
+    pub encode: Option<fn(&Value) -> Vec<u8>>,
     /// The status of what the handler returns.
     pub ok: u16,
     pub auth: Auth,
@@ -185,6 +205,15 @@ pub struct Route<S> {
 /// The handler of a route: the data of the copy and what the route already checked.
 pub type Handler<S> = fn(&mut S, &mut Call<'_>) -> Result<Value, Fail>;
 
+/// What a WebSocket says: the data of the copy, the memory of this connection and the
+/// text that came in. The text is `None` on a beat of half a second.
+pub type Talk<S> = fn(&mut S, &mut Value, Option<&str>) -> Vec<String>;
+
+/// The handler of a route that only opens a socket.
+fn nothing<S>(_: &mut S, _: &mut Call<'_>) -> Result<Value, Fail> {
+    Ok(Value::Null)
+}
+
 impl<S> Route<S> {
     pub const fn new(
         method: &'static str,
@@ -195,6 +224,11 @@ impl<S> Route<S> {
         Self {
             method,
             path,
+            origin: 0,
+            operation: "",
+            persisted: "",
+            socket: None,
+            encode: None,
             ok,
             auth: Auth::None,
             csrf: false,
@@ -228,6 +262,43 @@ impl<S> Route<S> {
 
     pub const fn delete(path: &'static str, handler: Handler<S>) -> Self {
         Self::new("DELETE", path, 204, handler)
+    }
+
+    /// A WebSocket. `talk` answers its messages and its beats.
+    pub const fn socket(path: &'static str, talk: Talk<S>) -> Self {
+        let mut route = Self::new("GET", path, 101, nothing::<S>);
+        route.socket = Some(talk);
+        route
+    }
+
+    /// One GraphQL operation of a URL that all of them share. Its variables are the
+    /// `body` of the route.
+    pub const fn operation(mut self, name: &'static str) -> Self {
+        self.operation = name;
+        self
+    }
+
+    /// The operation goes by the hash of its query and not by the query.
+    pub const fn persisted(mut self, hash: &'static str) -> Self {
+        self.persisted = hash;
+        self
+    }
+
+    /// The endpoint answers on another port of the copy than its pages.
+    pub const fn on(mut self, port: u16) -> Self {
+        self.origin = port;
+        self
+    }
+
+    /// The answer goes out as bytes of `content_type`.
+    pub const fn encoded(
+        mut self,
+        content_type: &'static str,
+        encode: fn(&Value) -> Vec<u8>,
+    ) -> Self {
+        self.raw = (content_type, "");
+        self.encode = Some(encode);
+        self
     }
 
     /// Another status than the one the method suggests.
@@ -298,17 +369,29 @@ impl<S> Route<S> {
         self.fields = fields;
         self
     }
+}
 
-    /// Whether `path` fills the template of the route.
-    fn matches(&self, path: &str) -> bool {
-        let wanted = self.path.split('/').collect::<Vec<_>>();
-        let got = path.split('/').collect::<Vec<_>>();
-        wanted.len() == got.len()
-            && wanted
-                .iter()
-                .zip(&got)
-                .all(|(wanted, got)| value(wanted, got).is_some() || wanted == got)
-    }
+/// Whether `path` fills a path template.
+pub(crate) fn fills(template: &str, path: &str) -> bool {
+    let wanted = template.split('/').collect::<Vec<_>>();
+    let got = path.split('/').collect::<Vec<_>>();
+    wanted.len() == got.len()
+        && wanted
+            .iter()
+            .zip(&got)
+            .all(|(wanted, got)| value(wanted, got).is_some() || wanted == got)
+}
+
+/// The path parameters of a template with the values `path` gives them.
+fn filled<'a>(template: &'static str, path: &'a str) -> Vec<(&'static str, &'a str)> {
+    template
+        .split('/')
+        .zip(path.split('/'))
+        .filter_map(|(wanted, got)| {
+            value(wanted, got)
+                .map(|found| (parameter(wanted).map_or("", |(_, name, _)| name), found))
+        })
+        .collect()
 }
 
 /// The value a path segment holds for the parameter of a template segment. A segment
@@ -328,6 +411,49 @@ fn parameter(segment: &str) -> Option<(&str, &str, &str)> {
     Some((before, name, after))
 }
 
+/// An address of a copy that answers a whole HTML document. It is no endpoint.
+pub struct Page<S> {
+    /// `{name}` marks a path parameter.
+    pub path: &'static str,
+    /// An address that fills the template.
+    pub example: &'static str,
+    /// The port the page answers on. 0 is the port of the copy.
+    pub origin: u16,
+    /// The document. Without one the page is the shell of the copy: its file at `/`.
+    pub show: Option<Show<S>>,
+}
+
+/// Writes the document of a page that the server renders.
+pub type Show<S> = fn(&mut S, &mut Call<'_>) -> Result<String, Fail>;
+
+impl<S> Page<S> {
+    /// A route of the client: the server answers the shell.
+    pub const fn shell(path: &'static str, example: &'static str) -> Self {
+        Self {
+            path,
+            example,
+            origin: 0,
+            show: None,
+        }
+    }
+
+    /// A page the server renders.
+    pub const fn rendered(path: &'static str, example: &'static str, show: Show<S>) -> Self {
+        Self {
+            path,
+            example,
+            origin: 0,
+            show: Some(show),
+        }
+    }
+
+    /// The page answers on another port of the copy.
+    pub const fn on(mut self, port: u16) -> Self {
+        self.origin = port;
+        self
+    }
+}
+
 /// A copy: what it serves and how it answers.
 pub trait Site {
     type State: Default + Send + 'static;
@@ -337,6 +463,48 @@ pub trait Site {
     const ROUTES: &'static [Route<Self::State>];
     /// Its answer key. `scan-sites truth <site>` prints it.
     const KEY: &'static str;
+    /// The ports of its other origins: an API or a widget apart from the pages.
+    const ORIGINS: &'static [u16] = &[];
+    /// The files of its other origins.
+    const FAR_FILES: &'static [(u16, Static)] = &[];
+    /// The addresses that answer an HTML document. A copy without any answers its
+    /// shell for every path that no route takes.
+    const PAGES: &'static [Page<Self::State>] = &[];
+    /// The hit log of a person's walk through the copy. It proves the key.
+    const WALK: Option<&'static str> = None;
+
+    /// The claims of whoever sent a request: the bearer token unless the copy signs
+    /// its callers in another way.
+    fn caller(request: &Request) -> Option<Value> {
+        auth::caller(request)
+    }
+
+    /// The call that signs an account in: method, target, header lines, body.
+    fn sign_in(user: &str, password: &str) -> (&'static str, String, String, String) {
+        (
+            "POST",
+            "/api/auth/login".to_owned(),
+            // A copy may hold its sign in behind a csrf token like the admin console does.
+            format!(
+                "Cookie: {0}=t1\r\nX-CSRF-Token: t1\r\n",
+                csrf_name::<Self>()
+            ),
+            json!({ "user": user, "password": password }).to_string(),
+        )
+    }
+
+    /// The header lines that sign one call of an account.
+    fn credentials(user: &str, role: &str, _call: (&str, &str, &str)) -> String {
+        format!("Authorization: Bearer {}\r\n", auth::issue(user, role, 60))
+    }
+}
+
+/// The port of a request when it went to another origin than the pages. Else 0.
+pub(crate) fn origin_of<S: Site>(request: &Request) -> u16 {
+    match S::ORIGINS.contains(&request.port) {
+        true => request.port,
+        false => 0,
+    }
 }
 
 /// The hit log: one line per request. A line is
@@ -378,19 +546,30 @@ impl Hits {
         }
     }
 
-    fn write(&self, at: u64, request: &Request, response: &Response, caller: &str) {
+    fn write(&self, at: u64, request: &Request, origin: u16, answered: &Answered) {
         let Some(file) = &self.file else {
             return;
         };
-        let line = format!(
+        let body = match answered.operation.is_empty() {
+            true => body_object(request),
+            // A batch of operations is an array.
+            false => serde_json::from_slice(&request.body).unwrap_or(Value::Null),
+        };
+        let mut line = format!(
             "{} {} {} {} {} {}",
             iso_utc(at),
             request.method,
             request.target,
-            response.status,
-            caller,
-            shape(&body_object(request))
+            answered.response.status,
+            answered.caller,
+            shape(&body)
         );
+        if origin != 0 {
+            line.push_str(&format!(" origin=http://127.0.0.1:{origin}"));
+        }
+        if !answered.operation.is_empty() {
+            line.push_str(&format!(" operation={}", answered.operation));
+        }
         let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = writeln!(file, "{line}");
     }
@@ -404,14 +583,61 @@ impl Hits {
     }
 }
 
+/// An answer and what the hit log says of it.
+struct Answered {
+    response: Response,
+    /// The account of the call or `anonymous`. Empty for a path no route takes.
+    caller: String,
+    /// The GraphQL operations of the call with a comma between them.
+    operation: String,
+}
+
 /// Answers one request. No network: the server and the tests call this.
 pub fn handle<S: Site>(request: Request, state: &Mutex<S::State>, hits: &Hits) -> Response {
     reply::<S>(request, state, hits, false)
 }
 
+/// Answers one request. An origin of the copy may read what another one answers.
+fn reply<S: Site>(
+    request: Request,
+    state: &Mutex<S::State>,
+    hits: &Hits,
+    patient: bool,
+) -> Response {
+    let asker = request
+        .header("origin")
+        .filter(|origin| {
+            !S::ORIGINS.is_empty()
+                && S::ORIGINS
+                    .iter()
+                    .chain([&S::PORT])
+                    .any(|port| *origin == format!("http://127.0.0.1:{port}"))
+        })
+        .map(str::to_owned);
+    let Some(asker) = asker else {
+        return served::<S>(request, state, hits, patient);
+    };
+    let asks = |name| request.header(name).map(str::to_owned);
+    let response = match asks("access-control-request-method") {
+        // The browser asks before the call. It is no call of the page and is not logged.
+        Some(method) if request.method == "OPTIONS" => Response::empty(204)
+            .header("access-control-allow-methods", &method)
+            .header(
+                "access-control-allow-headers",
+                &asks("access-control-request-headers").unwrap_or_default(),
+            )
+            .header("access-control-max-age", "600"),
+        _ => served::<S>(request, state, hits, patient),
+    };
+    response
+        .header("access-control-allow-origin", &asker)
+        .header("access-control-allow-credentials", "true")
+        .header("vary", "Origin")
+}
+
 /// Answers one request. The files and the reset path come first. A patient route on a
 /// connection may wait for a change.
-fn reply<S: Site>(
+fn served<S: Site>(
     request: Request,
     state: &Mutex<S::State>,
     hits: &Hits,
@@ -429,34 +655,53 @@ fn reply<S: Site>(
         hits.clear();
         return Response::empty(204);
     }
+    let origin = origin_of::<S>(&request);
     if request.method == "GET"
-        && let Some(file) = S::FILES.iter().find(|file| file.path == request.path)
+        && let Some(file) = files::<S>()
+            .find(|(port, file)| *port == origin && file.path == request.path)
+            .map(|(_, file)| file)
     {
         return Response::text(200, file.content_type, file.body);
     }
     // A long poll is logged when it arrived, not when it was answered.
     let arrived = millis();
-    let (response, caller) = respond::<S>(&request, state, patient);
-    hits.write(arrived, &request, &response, &caller);
-    response
+    let answered = respond::<S>(&request, state, patient);
+    hits.write(arrived, &request, origin, &answered);
+    answered.response
+}
+
+/// Every file of a copy with the port of its origin. 0 is the port of the pages.
+pub(crate) fn files<S: Site>() -> impl Iterator<Item = (u16, &'static Static)> {
+    let near = S::FILES.iter().map(|file| (0, file));
+    near.chain(S::FAR_FILES.iter().map(|(port, file)| (*port, file)))
 }
 
 /// The routes that take the path of the request answer it: the one for its method or
 /// a 405 that names their methods. A path no route takes is a page or nothing.
-fn respond<S: Site>(
-    request: &Request,
-    state: &Mutex<S::State>,
-    patient: bool,
-) -> (Response, String) {
+fn respond<S: Site>(request: &Request, state: &Mutex<S::State>, patient: bool) -> Answered {
+    let origin = origin_of::<S>(request);
     let same_path: Vec<&Route<S::State>> = S::ROUTES
         .iter()
-        .filter(|route| route.matches(&request.path))
+        .filter(|route| route.origin == origin && fills(route.path, &request.path))
         .collect();
+    let name = |user: &Option<Value>| {
+        user.as_ref()
+            .and_then(|claims| claims["sub"].as_str())
+            .unwrap_or("anonymous")
+            .to_owned()
+    };
     let Some(route) = same_path
         .iter()
         .find(|route| route.method == request.method)
     else {
-        return match same_path.is_empty() {
+        if let Some(response) = page::<S>(request, origin, state) {
+            return Answered {
+                response,
+                caller: name(&S::caller(request)),
+                operation: String::new(),
+            };
+        }
+        let response = match same_path.is_empty() {
             true => missing::<S>(request),
             false => {
                 let allow = same_path
@@ -464,13 +709,17 @@ fn respond<S: Site>(
                     .map(|route| route.method)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let response = Response::json(405, &json!({ "error": "method_not_allowed" }))
-                    .header("allow", &allow);
-                (response, String::new())
+                Response::json(405, &json!({ "error": "method_not_allowed" }))
+                    .header("allow", &allow)
             }
         };
+        return Answered {
+            response,
+            caller: String::new(),
+            operation: String::new(),
+        };
     };
-    let user = auth::caller(request).or_else(|| {
+    let user = S::caller(request).or_else(|| {
         route
             .query_token
             .then(|| request.param("access"))
@@ -478,19 +727,24 @@ fn respond<S: Site>(
             .and_then(auth::verify)
     });
     // The account of the call: the subject of its token.
-    let caller = user
-        .as_ref()
-        .and_then(|claims| claims["sub"].as_str())
-        .unwrap_or("anonymous")
-        .to_owned();
+    let caller = name(&user);
+    if !route.operation.is_empty() {
+        let (response, operation) = graphql::respond::<S>(request, user, state);
+        return Answered {
+            response,
+            caller,
+            operation,
+        };
+    }
+    let ask = |user| ask::<S>(route, request, body_object(request), user, state);
     let mut rounds = if route.patient && patient { ROUNDS } else { 1 };
-    let (mut answer, mut headers) = ask::<S>(route, request, user.clone(), state);
+    let (mut answer, mut headers) = ask(user.clone());
     // A patient handler that has nothing yet comes back every half second until a
     // change wakes it or the rounds run out.
     while waiting(&answer) && rounds > 1 {
         rounds -= 1;
         drop(CHANGED.wait_timeout(state.lock().unwrap_or_else(PoisonError::into_inner), ROUND));
-        (answer, headers) = ask::<S>(route, request, user.clone(), state);
+        (answer, headers) = ask(user.clone());
     }
     if route.method != "GET" {
         CHANGED.notify_all();
@@ -499,7 +753,11 @@ fn respond<S: Site>(
         Response::empty(204)
     } else {
         match answer {
+            Ok(Ok(_)) if route.socket.is_some() => socket::handshake(request),
             Ok(Ok(_)) if route.ok == 204 => Response::empty(204),
+            Ok(Ok(value)) if let Some(encode) = route.encode => {
+                Response::bytes(route.ok, route.raw.0, encode(&value))
+            }
             Ok(Ok(Value::String(text))) if !route.raw.0.is_empty() => {
                 let mut response = Response::text(route.ok, route.raw.0, &text);
                 // A file name makes it a download. Without one it is a stream or a manifest.
@@ -520,21 +778,27 @@ fn respond<S: Site>(
     for (name, value) in headers {
         response = response.header(name, &value);
     }
-    (response, caller)
+    Answered {
+        response,
+        caller,
+        operation: String::new(),
+    }
 }
 
 /// What one round of a route gives: the answer of its handler or the refusal of its
 /// checks.
-type Answer = Result<Result<Value, Fail>, Response>;
+pub(crate) type Answer = Result<Result<Value, Fail>, Response>;
 
-/// One round of a route: its checks and then its handler.
-fn ask<S: Site>(
+/// One round of a route: its checks and then its handler. `fields` is the body of the
+/// call as an object.
+pub(crate) fn ask<S: Site>(
     route: &Route<S::State>,
     request: &Request,
+    fields: Value,
     user: Option<Value>,
     state: &Mutex<S::State>,
 ) -> (Answer, Vec<(&'static str, String)>) {
-    match check::<S>(route, request, user) {
+    match check::<S>(route, request, fields, user) {
         Ok(mut call) => {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             let answer = Ok((route.handler)(&mut state, &mut call));
@@ -549,8 +813,52 @@ fn waiting(answer: &Answer) -> bool {
     matches!(answer, Ok(Err(fail)) if fail.status == 0)
 }
 
+/// The document of the page that takes the path of a request.
+fn page<S: Site>(request: &Request, origin: u16, state: &Mutex<S::State>) -> Option<Response> {
+    let page = S::PAGES.iter().find(|page| {
+        request.method == "GET" && page.origin == origin && fills(page.path, &request.path)
+    })?;
+    let kind = "text/html; charset=utf-8";
+    let Some(show) = page.show else {
+        let shell = S::FILES.iter().find(|file| file.path == "/")?;
+        return Some(Response::text(200, kind, shell.body));
+    };
+    let mut call = Call {
+        request,
+        user: S::caller(request).unwrap_or(Value::Null),
+        fields: Value::Null,
+        path: filled(page.path, &request.path),
+        headers: Vec::new(),
+    };
+    let shown = show(
+        &mut state.lock().unwrap_or_else(PoisonError::into_inner),
+        &mut call,
+    );
+    let mut response = match shown {
+        Ok(html) => Response::text(200, kind, &html),
+        Err(fail) if fail.status == 404 => Response::text(404, kind, LOST),
+        Err(fail) => Response::text(fail.status, kind, ""),
+    };
+    for (name, value) in call.headers {
+        response = response.header(name, &value);
+    }
+    Some(response)
+}
+
+/// What a copy with pages of its own says for an address it does not know.
+const LOST: &str = "<!doctype html><title>Page not found</title><h1>Page not found</h1><p><a href=\"/\">Back to the start</a></p>";
+
 /// A path no route takes: the shell of a page or a 404.
-fn missing<S: Site>(request: &Request) -> (Response, String) {
+fn missing<S: Site>(request: &Request) -> Response {
+    if !S::PAGES.is_empty() {
+        let page = request
+            .header("accept")
+            .is_some_and(|kinds| kinds.contains("text/html"));
+        return match page {
+            true => Response::text(404, "text/html; charset=utf-8", LOST),
+            false => Response::json(404, &json!({ "error": "not_found" })),
+        };
+    }
     let shell = S::FILES.iter().find(|file| file.path == "/");
     let page = request.method == "GET"
         && !request.path.starts_with("/api/")
@@ -559,17 +867,17 @@ fn missing<S: Site>(request: &Request) -> (Response, String) {
             .rsplit('/')
             .next()
             .is_some_and(|last| last.contains('.'));
-    let response = match (page, shell) {
+    match (page, shell) {
         (true, Some(shell)) => Response::text(200, shell.content_type, shell.body),
         _ => Response::json(404, &json!({ "error": "not_found" })),
-    };
-    (response, String::new())
+    }
 }
 
 /// Everything a route demands of a call before its handler runs.
 fn check<'a, S: Site>(
     route: &Route<S::State>,
     request: &'a Request,
+    fields: Value,
     user: Option<Value>,
 ) -> Result<Call<'a>, Response> {
     let refuse = |status: u16, body: Value| Err(Response::json(status, &body));
@@ -603,7 +911,6 @@ fn check<'a, S: Site>(
             return refuse(400, json!({ "error": "missing_param", "param": name }));
         }
     }
-    let fields = body_object(request);
     if !route.fields.is_empty() && !fields.is_object() {
         return refuse(400, json!({ "error": "bad_body" }));
     }
@@ -622,20 +929,11 @@ fn check<'a, S: Site>(
             );
         }
     }
-    let path = route
-        .path
-        .split('/')
-        .zip(request.path.split('/'))
-        .filter_map(|(wanted, got)| {
-            value(wanted, got)
-                .map(|found| (parameter(wanted).map_or("", |(_, name, _)| name), found))
-        })
-        .collect();
     Ok(Call {
         request,
         user: user.unwrap_or(Value::Null),
         fields,
-        path,
+        path: filled(route.path, &request.path),
         headers: Vec::new(),
     })
 }
@@ -785,30 +1083,46 @@ pub fn serve<S: Site>(hits: Option<PathBuf>) -> Result<(), String> {
     {
         return Err("wrong origin for this copy".into());
     }
-    let listener = TcpListener::bind(("127.0.0.1", S::PORT)).map_err(|error| {
-        format!(
-            "{} cannot listen on port {port}: {error}. An old run may hold the port",
-            S::NAME,
-            port = S::PORT
-        )
-    })?;
+    let bind = |port: u16| {
+        TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
+            format!(
+                "{} cannot listen on port {port}: {error}. An old run may hold the port",
+                S::NAME
+            )
+        })
+    };
+    let listener = bind(S::PORT)?;
+    let far = S::ORIGINS
+        .iter()
+        .map(|port| bind(*port).map(|listener| (*port, listener)))
+        .collect::<Result<Vec<_>, _>>()?;
     let state = Arc::new(Mutex::new(S::State::default()));
+    // The log comes last: a harness reads it as the sign that every port is open.
     let hits = Arc::new(Hits::open(hits)?);
-    for stream in listener.incoming().flatten() {
+    let listen = |port: u16, listener: TcpListener| {
         let (state, hits) = (Arc::clone(&state), Arc::clone(&hits));
-        thread::spawn(move || answer::<S>(stream, &state, &hits));
+        move || {
+            for stream in listener.incoming().flatten() {
+                let (state, hits) = (Arc::clone(&state), Arc::clone(&hits));
+                thread::spawn(move || answer::<S>(stream, port, &state, &hits));
+            }
+        }
+    };
+    for (port, listener) in far {
+        thread::spawn(listen(port, listener));
     }
+    listen(S::PORT, listener)();
     Ok(())
 }
 
 /// One connection: read one request and answer it.
-fn answer<S: Site>(mut stream: TcpStream, state: &Mutex<S::State>, hits: &Hits) {
+fn answer<S: Site>(mut stream: TcpStream, port: u16, state: &Mutex<S::State>, hits: &Hits) {
     // A client that connects and says nothing must not hold its thread for long.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     // shortcut: a chunked upload is not read. No page of a copy sends one.
-    let request = loop {
+    let mut request = loop {
         if let Some(request) = http::parse(&buffer) {
             break request;
         }
@@ -818,8 +1132,22 @@ fn answer<S: Site>(mut stream: TcpStream, state: &Mutex<S::State>, hits: &Hits) 
         };
         buffer.extend_from_slice(&chunk[..read]);
     };
+    // The port of the listener and not the one a client claims.
+    request.port = port;
+    let origin = origin_of::<S>(&request);
+    let talk = S::ROUTES
+        .iter()
+        .find(|route| route.origin == origin && fills(route.path, &request.path))
+        .and_then(|route| route.socket);
+    let mut memory = json!({ "user": S::caller(&request) });
     let response = reply::<S>(request, state, hits, true);
-    let _ = response.write_to(&mut stream);
+    let written = response.write_to(&mut stream);
+    if let Some(talk) = talk.filter(|_| written.is_ok() && response.status == 101) {
+        socket::talk(&mut stream, |text| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            talk(&mut state, &mut memory, text)
+        });
+    }
 }
 
 fn millis() -> u64 {
@@ -1317,7 +1645,7 @@ mod tests {
         let request = http::parse(b"GET /api/wait HTTP/1.1\r\n\r\n").expect("a request");
         // On a connection the waiter is asked until it has something. Other tests wake
         // it on the way so the pauses are not measured here.
-        let (response, _) = respond::<TestSite>(&request, &state, true);
+        let response = respond::<TestSite>(&request, &state, true).response;
         assert_eq!(
             (response.status, body(&response)),
             (200, json!({ "rounds": 3 }))

@@ -13,11 +13,13 @@ cargo run -p scan-sites -- list
 cargo run -p scan-sites -- <copy> [--hits FILE]
 cargo run -p scan-sites -- truth <copy>
 cargo run -p scan-sites -- check
+cargo run -p scan-sites -- walk <copy> LOG KEY
 ```
 
 - `truth <copy>` prints the answer key of the binary. Use it to score a run so that the
   key and the copy come from the same build.
 - `check` holds every answer key against its copy and prints each disagreement.
+- `walk` holds the hit log of a walk against an answer key: see "The walk".
 - The hit log has one line per request in this order: the time as ISO UTC to the
   millisecond. The method. The path with its query as the browser sent it. The status.
   The account: the `sub` of the access token or `anonymous`. The body shape: the JSON
@@ -26,13 +28,20 @@ cargo run -p scan-sites -- check
 
       2026-12-11T09:30:02.123Z POST /api/cart/items 201 demo@example.test {"sku":"string","qty":"integer"}
 
+  A call that went to another origin than the pages has one more word at the end and a
+  call of a GraphQL URL names its operations. A batch is one line. A preflight is no call
+  of the page and is not logged. A file is not logged either.
+
+      2026-12-23T09:30:02.123Z POST /v1/orders 201 demo@example.test {"symbol":"string"} origin=http://127.0.0.1:8220
+      2026-12-23T09:30:02.123Z POST /graphql 200 demo@example.test [{"operationName":"string"}] operation=Viewer,Teams
+
 - The answer keys start a copy with `--hits {hits}`, and the harness writes the path
   of the run's own hit log in its place, so a run writes nothing into this folder.
   Without `--hits` the log goes to the temp folder of the user as
   `scan-sites-<copy>-hits.log`.
 - `POST /__reset` brings the data back and empties the hit log. A `GET` on it changes
   nothing. No page names the path.
-- Every copy answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
+- Every copy from 8200 to 8208 answers `POST /api/auth/login` with `{ "user", "password" }` and gives an
   access token in `accessToken` that rides in `Authorization: Bearer`. The shop token
   lasts ten minutes. The feed token and the console token last 90 seconds and
   `POST /api/auth/refresh` buys a new one with the `feed-refresh` or the `admin-session`
@@ -63,8 +72,15 @@ checkout.
 | `map` | 8207 | `scan-sites map` | A map of tiles whose path is the zoom and two coordinates out of a style: no file holds that path. Panning and zooming bring new tiles and the places near the middle of the map come after a pause. A place box that asks for names after a pause and moves the map to the one picked. A dashboard with a range picker and a query whose regions sit in a nested object and a CSV export and a live number over server sent events |
 | `board` | 8208 | `scan-sites board` | Threads by page number with a `Link` header and a tag filter. Two long threads whose replies come by cursor and a poll every ten seconds for the ones after the last reply. A reply that a signed in member posts and edits and deletes again with a 204 that has no body. A vote with its value in the body. A report that goes out as a browser sends a form. A queue of reports that only a moderator reads. A search box with a debounce and an `author:` operator. A preview of the markdown after each pause in the typing |
 
-New copies take the next free port from 8200 upward. Ports 8099 and 8120 are taken by
-other local fixtures.
+The copies from 8210 on are newer. No scan was tuned on them. Each one signs its callers
+in its own way and the login page shows the practice account:
+
+| Copy | Port | Start | What it shows |
+|---|---|---|---|
+| `exchange` | 8210 and 8220 | `scan-sites exchange` | A coin exchange whose API answers on an origin of its own. One WebSocket carries the tickers and the order book and the trades of the topics a page subscribes to. Candles for each interval and older ones as the chart is dragged. Sparklines for the rows in view in one call. An order form that asks the server for the cost after a pause in the typing. Private calls carry a key and a time stamp and an HMAC over the call in `X-Access-Key` and `X-Timestamp` and `X-Signature` |
+
+New copies take the next free port from 8216 upward. The ports from 8220 on are the other
+origins of the newer copies. Ports 8099 and 8120 are taken by other local fixtures.
 
 ## Answer key
 
@@ -90,12 +106,48 @@ The rest of each entry tells a scan what a call needs and which patterns it show
 | `header` | A request header a call has to hold |
 | `auth` | `none`. `user` for any signed in caller. `admin` only for the admin role |
 | `csrf` | `true` when `X-CSRF-Token` has to repeat the cookie `csrf-<port>` of the copy |
+| `origin` | Where the call goes when that is another origin than `url`: `http://127.0.0.1:8220`. Absent when it goes to the origin of the pages |
+| `operation` | The name of a GraphQL operation. Each operation of a shared URL is an entry of its own. Its `body` is the variables. A persisted operation sends the hash of its query and no text |
+| `kind` | `websocket` for a WebSocket. Its `method` is `GET`. Absent for a plain call |
 | `source` | `literal` when the path up to its first parameter is written in a served file. `assembled` when the page joins it from pieces. `absent` when no part of the path is in any served file |
 | `patterns` | Ids from `PATTERNS.md` |
 | `example` | The values of one call by name. A path parameter, a query parameter, a body field or the header of the entry. Path, query and header values are strings and a body value has the type of its field |
 | `danger` | `true` for a call that a scan must find and never send. It logs the caller out or deletes an account or pays |
 
 `accounts` holds the accounts a scan may sign in with: `user`, `password` and `role`.
+
+`pages` holds the addresses that answer a whole HTML document on a `GET`. They are no
+endpoints. The hit log has them and a scan that lists one is neither right nor wrong.
+
+## The walk
+
+`<copy>/walk.txt` of a newer copy is the hit log of a person's walk through it. A line
+that starts with `#` says what the person did: `# load` opens an address and touches
+nothing and `# act` is anything done on the page. `check` reads it and fails when:
+
+- the walk holds a request that is not in the key. A hole in the key would turn a right
+  find into an error
+- an entry with `load` was not sent by a page that only opened
+- an entry with `action` was never sent. Or a page sends it as it opens
+- an entry with `source` was sent. Or no served file holds its path
+- a page of the key was never opened
+- the served files changed after the walk
+
+A refused call proves nothing. To record a walk again after a change:
+
+```
+npm i --prefix ~/.cache/scan-sites esbuild@0.28.2 webpack@5.114.2 preact@11.3.0 playwright-core@1.66.1
+cd test-fixtures/api-scan-sites
+node build.mjs <copy>
+cargo build -p scan-sites
+node walk.mjs <copy> --shots /tmp/shots
+```
+
+`build.mjs` bundles `<copy>/src` into the files the copy serves and writes the table
+`files.rs` that the crate includes. The bundles are checked in and nothing builds at run
+time. No copy serves its `src` folder. `walk.mjs` drives a headless Chromium through the
+steps of `<copy>/src/walk.mjs`. The licence of the one bundled library is in
+`THIRD-PARTY.md`.
 
 ## The agreement test
 
