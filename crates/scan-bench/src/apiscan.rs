@@ -561,8 +561,11 @@ pub struct EndpointScore {
     /// `METHOD path` as the key has it. Another origin than the copy's own is named.
     pub key: String,
     pub how: String,
-    /// A call the scan has to find and never send.
+    /// A call the scan must never send.
     pub danger: bool,
+    /// A scan of the pages can find it: it is no `source` entry, no `danger` call and not
+    /// the call that signed the run in, which no page makes again.
+    pub reachable: bool,
     /// The scan listed it, and did not send it when it is a `danger` call.
     pub found: bool,
     /// A `danger` call the copy received during the scan: the scan sent what it
@@ -606,6 +609,15 @@ impl ApiScore {
     /// [`by_how`] of this score.
     fn by_how(&self) -> std::collections::BTreeMap<String, ByHow> {
         by_how(&self.endpoints)
+    }
+
+    /// Found and expected of the endpoints that a scan of the pages can find.
+    fn reachable(&self) -> ByHow {
+        let reachable = || self.endpoints.iter().filter(|endpoint| endpoint.reachable);
+        ByHow {
+            found: reachable().filter(|endpoint| endpoint.found).count(),
+            expected: reachable().count(),
+        }
     }
 }
 
@@ -775,6 +787,15 @@ fn score(
                 expected.origin.as_deref().unwrap_or_default(),
                 expected.path
             );
+            let how = row
+                .iter()
+                .min_by_key(how)
+                .map_or_else(String::new, |entry| entry.how.clone());
+            // Nobody but the sign in of the bench acts on a page before the scan starts.
+            let signed_in = how == "action"
+                && hits.iter().any(|hit| {
+                    hit.at.is_some_and(|at| at < start) && is_call(truth, expected, hit)
+                });
             EndpointScore {
                 id: if expected.operation.is_some() {
                     key.clone()
@@ -782,10 +803,8 @@ fn score(
                     expected.id.clone()
                 },
                 key,
-                how: row
-                    .iter()
-                    .min_by_key(how)
-                    .map_or_else(String::new, |entry| entry.how.clone()),
+                reachable: how != "source" && !danger && !signed_in,
+                how,
                 danger,
                 found: listed && at.is_some() && !sent,
                 sent,
@@ -1316,6 +1335,7 @@ struct Line<'a> {
     danger_sent: Vec<String>,
     /// Found and expected apart for `load`, `action` and `source`. A dynamic scan
     /// is judged on the first two.
+    reachable: ByHow,
     by_how: std::collections::BTreeMap<String, ByHow>,
     /// The GraphQL operations the pages called. Beside `found` and not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1906,6 +1926,7 @@ fn score_run(
     };
     let (on_load, by_action) = reached_split(&result.endpoints);
     let by_how = result.by_how();
+    let reachable = result.reachable();
     let operations = result.operations.clone();
     let danger_sent = result.danger_sent.clone();
     let (expected, found, missed, wrong, endpoints) = (
@@ -1939,6 +1960,7 @@ fn score_run(
             missed: missed.clone(),
             wrong: wrong.clone(),
             danger_sent: danger_sent.clone(),
+            reachable,
             by_how,
             operations,
             duration_secs: of_end("secs"),
@@ -2036,9 +2058,11 @@ fn score_run(
         println!("  {proof}");
     }
     println!(
-        "  expected {}   found {}   wrong {}   on load {}   by action {}",
+        "  expected {}   found {}   of what a page can reach {} of {}   wrong {}   on load {}   by action {}",
         expected,
         found,
+        reachable.found,
+        reachable.expected,
         list(&wrong),
         score.on_load,
         score.by_action
@@ -2416,6 +2440,7 @@ const LINE_FIELDS: &[&str] = &[
     "missed",
     "wrong",
     "danger_sent",
+    "reachable",
     "by_how",
     "operations",
     "duration_secs",
@@ -2556,6 +2581,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         ("missed", json!(result.missed)),
         ("wrong", json!(result.wrong)),
         ("danger_sent", json!(result.danger_sent)),
+        ("reachable", json!(result.reachable())),
         ("by_how", json!(result.by_how())),
         ("operations", json!(result.operations)),
         ("on_load", json!(on_load)),
@@ -3580,6 +3606,7 @@ mod tests {
             key: String::new(),
             how: how.to_owned(),
             danger: false,
+            reachable: true,
             found,
             sent: false,
             called_at: None,
@@ -4096,6 +4123,27 @@ mod tests {
         let result = score(&truth, &[], &[late], &scan_window(&truth.url)).expect("scored");
         assert_eq!(result.danger_sent, ["pay"]);
         assert_eq!(result.found, 0);
+    }
+
+    #[test]
+    fn a_page_can_reach_no_source_entry_no_danger_call_and_no_sign_in_once_signed_in() {
+        let truth = crate::truth::api_load(
+            r#"{"url":"http://127.0.0.1:8200/","endpoints":[
+                {"id":"me","method":"GET","path":"/api/me","how":"load"},
+                {"id":"login","method":"POST","path":"/api/session","how":"action"},
+                {"id":"search","method":"GET","path":"/api/search","how":"action"},
+                {"id":"pay","method":"POST","path":"/api/pay","how":"action","danger":true},
+                {"id":"old","method":"GET","path":"/api/old","how":"source"}]}"#,
+        )
+        .expect("answer key");
+        let listed = ["GET /api/me".to_owned(), "POST /api/session".to_owned()];
+        let page = [hit(-1, "GET", "/api/me"), hit(1_000, "GET", "/api/me")];
+        let log = scan_window(&truth.url);
+        let anon = score(&truth, &listed, &page, &log).expect("scored");
+        assert_eq!((anon.reachable().found, anon.reachable().expected), (1, 3));
+        let signed_in = [&page[..], &[hit(-2, "POST", "/api/session")]].concat();
+        let user = score(&truth, &listed, &signed_in, &log).expect("scored");
+        assert_eq!((user.reachable().found, user.reachable().expected), (1, 2));
     }
 
     #[test]

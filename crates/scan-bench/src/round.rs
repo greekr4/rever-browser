@@ -187,6 +187,7 @@ fn table(sites: &[Site]) -> String {
             "site",
             "runs",
             "found",
+            "of reachable",
             "on load",
             "by action",
             "in source",
@@ -200,8 +201,8 @@ fn table(sites: &[Site]) -> String {
     ];
     let mut notes = String::new();
     let mut left_out = Vec::new();
-    // Found, each `how` and the operations: the spreads and the expected of all sites.
-    let mut totals = [([0; 3], 0); 5];
+    // The spreads and the expected of all sites, in the order of the columns.
+    let mut totals = [([0; 3], 0); 6];
     let (mut tokens, mut secs, mut app, mut cli) = (0, 0, 0, 0);
     for site in sites {
         let counted: Vec<&Value> = site
@@ -228,6 +229,7 @@ fn table(sites: &[Site]) -> String {
         };
         let figures = [
             figure("/found", "/expected"),
+            figure("/reachable/found", "/reachable/expected"),
             figure("/by_how/load/found", "/by_how/load/expected"),
             figure("/by_how/action/found", "/by_how/action/expected"),
             figure("/by_how/source/found", "/by_how/source/expected"),
@@ -256,11 +258,12 @@ fn table(sites: &[Site]) -> String {
         secs += took;
         app = app.max(memory.0);
         cli = cli.max(memory.1);
-        let [found, load, action, source, operations] = figures.map(cell);
+        let [found, reachable, load, action, source, operations] = figures.map(cell);
         rows.push([
             site.name.clone(),
             runs,
             found,
+            reachable,
             load,
             action,
             source,
@@ -276,11 +279,12 @@ fn table(sites: &[Site]) -> String {
         0 => "-".to_owned(),
         expected => of(spread, expected),
     };
-    let [found, load, action, source, operations] = totals.map(cell);
+    let [found, reachable, load, action, source, operations] = totals.map(cell);
     rows.push([
         "sum".to_owned(),
         String::new(),
         found,
+        reachable,
         load,
         action,
         source,
@@ -310,7 +314,9 @@ fn table(sites: &[Site]) -> String {
     };
     format!(
         "{}Found is lowest, median and highest of the runs that count, and the sum adds up the \
-         rows: no single pass over the sites has to have come to it. GraphQL operations are \
+         rows: no single pass over the sites has to have come to it. Reachable is what a scan of \
+         the pages can find: no source entry, no danger call and not the call that signed the \
+         run in. GraphQL operations are \
          those the pages called: the scan lists their URL and does not name them. Tokens and \
          seconds are medians, memory is the highest.\n{of_all}{notes}",
         aligned(&rows),
@@ -331,8 +337,8 @@ fn distinct<'a>(scores: impl Iterator<Item = &'a Value>, field: &str) -> String 
     values.into_iter().collect::<Vec<_>>().join(" and ")
 }
 
-/// What the figures of a site do not show: what every run missed, what was wrong and
-/// which runs do not count.
+/// What the figures of a site do not show: what the runs missed and how often, what was
+/// wrong and which runs do not count.
 fn notes_of(site: &Site, counted: &[&Value], hows: &[&str]) -> String {
     let mut notes = format!("\n{}\n", site.name);
     for (field, what) in [("session", "sign in"), ("expected", "size of the key")] {
@@ -349,31 +355,31 @@ fn notes_of(site: &Site, counted: &[&Value], hows: &[&str]) -> String {
             .filter_map(|name| name.as_str().map(str::to_owned))
             .collect()
     };
-    if let Some((first, others)) = counted.split_first() {
+    if let Some(first) = counted.first() {
         for how in hows {
-            let missed: Vec<String> = first["endpoints"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|endpoint| endpoint["how"] == *how)
-                .filter_map(|endpoint| {
-                    let id = endpoint["id"].as_str()?.to_owned();
-                    let never = names(first, "missed").contains(&id)
-                        && others
-                            .iter()
-                            .all(|score| names(score, "missed").contains(&id));
-                    let mark = if endpoint["danger"] == true {
-                        " (danger)"
-                    } else {
-                        ""
-                    };
-                    never.then(|| format!("{id}{mark}"))
-                })
-                .collect();
-            if !missed.is_empty() {
+            // How many runs missed it: the endpoints of the key, in its order.
+            let mut missed = std::collections::BTreeMap::<usize, Vec<String>>::new();
+            for endpoint in first["endpoints"].as_array().into_iter().flatten() {
+                let id = endpoint["id"].as_str().unwrap_or_default();
+                let runs = counted
+                    .iter()
+                    .filter(|score| names(score, "missed").iter().any(|name| name == id))
+                    .count();
+                if endpoint["how"] != *how || runs == 0 {
+                    continue;
+                }
+                let mark = match (&endpoint["danger"], &endpoint["reachable"]) {
+                    (Value::Bool(true), _) => " (danger)",
+                    (_, Value::Bool(false)) if *how == "action" => " (the sign in)",
+                    _ => "",
+                };
+                missed.entry(runs).or_default().push(format!("{id}{mark}"));
+            }
+            for (runs, names) in missed.iter().rev() {
                 notes.push_str(&format!(
-                    "  missed in every run, {how}: {}\n",
-                    missed.join(", ")
+                    "  missed in {runs} of {} runs, {how}: {}\n",
+                    counted.len(),
+                    names.join(", ")
                 ));
             }
         }
@@ -387,6 +393,19 @@ fn notes_of(site: &Site, counted: &[&Value], hows: &[&str]) -> String {
                 counted.len()
             ));
         }
+    }
+    for score in counted {
+        let missed = names(score, "missed");
+        notes.push_str(&format!(
+            "  {} found {} and missed {}\n",
+            score["run"].as_str().unwrap_or("a run"),
+            score["found"],
+            if missed.is_empty() {
+                "none".to_owned()
+            } else {
+                missed.join(", ")
+            }
+        ));
     }
     for score in site.scores.iter().filter(|score| score["counts"] != true) {
         notes.push_str(&format!(
@@ -460,6 +479,7 @@ mod tests {
             "run": format!("run-{found}"), "counts": true, "not_counted": [],
             "build": "b1", "session_model": "claude-opus-5-6", "effort": "medium", "session": "user",
             "expected": 4, "found": found, "missed": missed, "wrong": wrong,
+            "reachable": {"found": found, "expected": 2},
             "by_how": {"load": {"found": found, "expected": 3}, "source": {"found": 0, "expected": 1}},
             "tokens": found * 1_000, "duration_secs": 60 * found,
             "peak_footprint_mb": 500 + found, "peak_cli_mb": 900,
@@ -521,6 +541,7 @@ mod tests {
                 "one",
                 "2 of 4",
                 "1 1 2 of 4",
+                "1 1 2 of 2",
                 "1 1 2 of 3",
                 "-",
                 "0 0 0 of 1",
@@ -531,12 +552,13 @@ mod tests {
                 "900"
             ]
         );
-        assert_eq!(row("two")[6], "14 14 14 of 20");
+        assert_eq!(row("two")[7], "14 14 14 of 20");
         assert_eq!(
             row("sum"),
             [
                 "sum",
                 "3 3 4 of 8",
+                "3 3 4 of 4",
                 "3 3 4 of 6",
                 "-",
                 "0 0 0 of 2",
@@ -548,8 +570,10 @@ mod tests {
             ]
         );
         for line in [
-            "  missed in every run, load: pay (danger)",
-            "  missed in every run, source: s",
+            "  missed in 2 of 2 runs, load: pay (danger)",
+            "  missed in 1 of 2 runs, load: b",
+            "  missed in 2 of 2 runs, source: s",
+            "  run-1 found 1 and missed b, pay, s",
             "  wrong in 2 of 2 runs: GET /x",
             "  run-3 does not count: the sessions ran on claude-haiku-5-5",
             "  a run without a score: the scan did not end in 1200 s",

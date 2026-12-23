@@ -93,11 +93,11 @@ count is made again.
 
     scan-bench round --model claude-opus-5-6 --runs 3 --sign-in ~/.rever-e2e/runs/<run> exchange tracker
 
-The table at the end has the lowest, median and highest found per site, the same for
-`load`, `action` and `source`, the GraphQL operations, tokens and seconds (medians) and
+The table at the end has the lowest, median and highest found per site, the same of what a
+page can reach (`reachable`, below) and for `load`, `action` and `source`, the GraphQL operations, tokens and seconds (medians) and
 memory (the highest), and a last row that adds the sites up. Below it stand the build, the
-model and the effort of the runs, what every run missed, what was wrong and which runs do
-not count. Only runs that count are in the figures.
+model and the effort of the runs, what was missed and in how many of the runs, what was
+wrong and which runs do not count. Only runs that count are in the figures.
 
 An answer key:
 
@@ -177,7 +177,7 @@ then, or that the page called it as it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","session":"anon","role":null,"model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"peak_cli_mb":640,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"not_counted":[],"export":{"cli":"3/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","session":"anon","role":null,"model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"reachable":{"found":8,"expected":8},"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"peak_cli_mb":640,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"not_counted":[],"export":{"cli":"3/4"}}
 ```
 
 - `session`, `role`: `user` and the role of the account when the test instance signed in
@@ -188,6 +188,9 @@ then, or that the page called it as it opened.
   nor missed.
 - `tokens`: what the sessions spent (input, cache writes, cache reads and output, from
   the CLI's logs). `score.json` has the four apart, and what the scan itself counted.
+- `reachable`: found and expected of what a scan of the pages can find. Left out are every
+  `source` entry, every `danger` call and, in a run that signs in, the call of the sign in:
+  an `action` entry that the copy received before the scan started.
 - `by_how`: found and expected apart for `load`, `action` and `source`. A dynamic
   scan is judged on the first two; only reading the code finds `source`.
 - `actions`: the page actions of the explore workers. `workers`: how many explore
