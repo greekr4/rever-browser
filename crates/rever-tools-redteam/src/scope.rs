@@ -12,7 +12,7 @@ use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Map, Value, json};
 
 use crate::args::{strings, validate};
-use crate::{active_url, no_args, pretty, schema};
+use crate::{no_args, pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(ScopeStatus);
@@ -23,7 +23,7 @@ pub fn register(registry: &mut ToolRegistry) {
 }
 
 async fn current_target_host(ctx: &ToolContext) -> Option<String> {
-    hostname_of(&active_url(ctx).await?)
+    hostname_of(&ctx.page_url().await?)
 }
 
 /// The tool result every scope tool ends with. `labHosts` and `note` are left

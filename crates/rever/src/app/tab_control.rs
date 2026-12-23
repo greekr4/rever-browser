@@ -500,6 +500,23 @@ pub(crate) fn target_position(
     }
 }
 
+/// Where the tab the outside agent in `slot` works in is: the one it drove last, or one
+/// it opened and did not drive yet.
+pub(crate) fn held_tab(tabs: &[Tab], slot: Slot) -> Option<usize> {
+    let at = |tab: &Tab| {
+        let control = &tab.control;
+        if control.acted_by == Some(slot) {
+            Some(control.outside_acted)
+        } else {
+            (control.agent == Some(slot)).then_some(None)
+        }
+    };
+    (0..tabs.len())
+        .filter_map(|index| Some((at(&tabs[index])?, index)))
+        .max()
+        .map(|(_, index)| index)
+}
+
 /// `url` unless an outside caller asked for an address other than http, https or
 /// `about:blank`: a `file:` page would let it read local files through a snapshot.
 pub(crate) fn outside_url_refusal(url: &Url, external: bool) -> Result<Url, String> {
@@ -1204,6 +1221,31 @@ mod tests {
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(0))), Some(0));
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(1))), None);
         assert_eq!(target_position(&tabs, 0, None), Some(0));
+    }
+
+    #[test]
+    fn a_worker_holds_the_tab_it_drove_last_and_not_the_one_in_front() {
+        // The scan's pages are the app's tabs: only who drove them tells them apart.
+        let driven = |number, slot, seconds| {
+            let mut tab = tab(number, TabOwner::User);
+            tab.control.acted_by = Some(slot);
+            tab.control.outside_acted = ago(seconds);
+            tab
+        };
+        let mut tabs = vec![
+            tab(1, TabOwner::User),
+            driven(2, CLAUDE, 60),
+            driven(3, CLAUDE, 5),
+            driven(4, CODEX, 1),
+        ];
+        assert_eq!(held_tab(&tabs, CLAUDE), Some(2));
+        assert_eq!(held_tab(&tabs, CODEX), Some(3));
+        assert_eq!(held_tab(&tabs, 7), None);
+        // One it only opened is its own, but the one it drove comes first.
+        tabs.push(owned(5, CLAUDE));
+        assert_eq!(held_tab(&tabs, CLAUDE), Some(2));
+        tabs.push(owned(6, 7));
+        assert_eq!(held_tab(&tabs, 7), Some(5));
     }
 
     #[test]

@@ -721,6 +721,18 @@ impl Browser {
         .detach();
     }
 
+    /// What the scan's reports list and its end screen counts.
+    fn scan_findings(
+        &self,
+        scan: &crate::scan::ScanRun,
+    ) -> Vec<rever_tools_redteam::findings::Finding> {
+        rever_tools_redteam::findings::scan_findings(
+            &self.tool_context,
+            scan.target(),
+            scan.since_ms,
+        )
+    }
+
     /// The HTML report shares the API tables already built for Markdown.
     fn scan_report_input(
         &self,
@@ -728,7 +740,6 @@ impl Browser {
         built: Option<crate::scan::ApiTables>,
         cx: &Context<Self>,
     ) -> rever_scan_report::ReportInput {
-        use rever_scope::findings_scope::{filter_by_origin, resolve_export_scope};
         let target = scan.target();
         if let Some((hosts, tables, credentials, input)) = built {
             let mut meta = crate::scan_report::report_meta(
@@ -772,12 +783,7 @@ impl Browser {
             input.framework_label = self.lang.t("apiScan.report.frameworkFiles").to_owned();
             return input;
         }
-        let scope = resolve_export_scope(Some(target), None, false).scope;
-        let findings = filter_by_origin(
-            rever_tools_redteam::findings::list_findings(&self.tool_context),
-            scope.as_deref(),
-            false,
-        );
+        let findings = self.scan_findings(scan);
         let meta = crate::scan_report::report_meta(
             target,
             scan.intensity(),
@@ -1058,12 +1064,15 @@ impl Browser {
             // An API scan's sections and tables, read once for both reports.
             let api = scan.api_tables.take();
             let report = match &api {
-                None => rever_tools_redteam::findings::export_findings(
-                    &self.tool_context,
-                    Some(scan.target()),
-                    None,
-                    false,
-                ),
+                None => {
+                    let findings = self.scan_findings(&scan);
+                    scan.findings_stored(findings.len());
+                    Ok(rever_tools_redteam::findings::export_scan_findings(
+                        &self.tool_context,
+                        scan.target(),
+                        findings,
+                    ))
+                }
                 // An API scan's Markdown report is its map.
                 Some((hosts, tables, credentials, input)) => {
                     let map = crate::scan_report::api_map_markdown(

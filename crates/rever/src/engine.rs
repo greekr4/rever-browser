@@ -2179,7 +2179,9 @@ mod tests {
     fn an_evaluation_that_never_ends_answers_at_the_timeout(page: &mut Headless) {
         page.open("<!doctype html><p>wait</p>");
         // A script sent before the page replaced its first document would go with it.
-        answers(page, "document.body.textContent", "wait").unwrap();
+        let loaded =
+            (0..200).any(|_| page.evaluate("document.body.textContent") == r#"Ok(String("wait"))"#);
+        assert!(loaded, "the page did not load");
         let (sender, answered) = std::sync::mpsc::channel();
         page.engine.evaluate_in_within(
             page.tab,
@@ -2946,20 +2948,9 @@ mod tests {
     const WHERE: &str = "document.readyState === 'complete' && window.first === 'loaded' \
         ? location.pathname + ' ' + window.mark : 'loading'";
 
-    /// Load another address in the open tab and wait until the engine shows it. A script
-    /// that is sent earlier runs in the page that is left.
-    fn load(page: &mut Headless, url: &Url) {
-        page.engine.load(page.tab, url.clone());
-        let shown = |page: &Headless| page.engine.page(page.tab)?.webview.url();
-        assert!(
-            page.spin(|page| shown(page).as_ref() == Some(url)),
-            "{url} was not shown"
-        );
-    }
-
     /// Load `path` in the open tab and leave a mark, which a page loaded again has not.
     fn visit(page: &mut Headless, site: &Url, path: &str) {
-        load(page, &site.join(path).unwrap());
+        page.engine.load(page.tab, site.join(path).unwrap());
         answers(page, WHERE, &format!("{path} undefined")).unwrap();
         page.evaluate("window.mark = 'kept'");
     }
@@ -3064,8 +3055,7 @@ mod tests {
         visit(page, &site, "/a");
         page.engine.load(page.tab, site.join("/loading").unwrap());
         answers(page, "location.pathname", "/loading").unwrap();
-        // The page may answer a script before the engine hears that it is there.
-        assert!(page.spin(|page| !page.engine.loaded(page.tab)));
+        assert!(!page.engine.loaded(page.tab));
         page.engine.back(page.tab);
         answers(page, WHERE, "/a kept").unwrap();
         assert!(
@@ -3183,6 +3173,9 @@ mod tests {
             if behind {
                 let mut other = site.clone();
                 other.set_host(Some("localhost")).unwrap();
+                // The page that hangs would not say that it is still there.
+                page.engine.load(page.tab, other.join("/b").unwrap());
+                wait(page, 500);
                 visit(page, &other, "/b");
             }
             page.engine.load(page.tab, site.join("/c").unwrap());
@@ -3306,11 +3299,12 @@ mod tests {
         for path in ["/slow", "/broken"] {
             let url = site.join(path).unwrap();
             hold(true);
-            load(page, &url);
+            page.engine.load(page.tab, url.clone());
             answers(page, TEXT, "START").unwrap_or_else(|seen| panic!("{path}: {seen}"));
-            load(page, &start);
+            page.engine.load(page.tab, start.clone());
+            answers(page, "location.pathname", "/start").unwrap();
             hold(false);
-            load(page, &url);
+            page.engine.load(page.tab, url);
             answers(page, TEXT, "STARTEND").unwrap_or_else(|seen| panic!("{path}: {seen}"));
         }
         // The second request finds the first one still coming in. That one then ends, is
@@ -3403,7 +3397,18 @@ mod tests {
             "/slow-to-leave",
         ] {
             visit(page, &site, path);
-            load(page, &site.join("/next").unwrap());
+            let next = site.join("/next").unwrap();
+            page.engine.load(page.tab, next.clone());
+            assert!(
+                page.spin(|page| {
+                    let shown = page
+                        .engine
+                        .page(page.tab)
+                        .and_then(|page| page.webview.url());
+                    shown.is_some_and(|url| url.as_str() == next.as_str())
+                }),
+                "{path} was not left"
+            );
             // At once: the page may still be unloading, and must not be closed while it
             // is the one shown.
             page.engine.back(page.tab);
@@ -3479,8 +3484,7 @@ mod tests {
     /// What the page's first script left in `window.first`.
     fn first_read(page: &mut Headless) -> String {
         let mut read = String::new();
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_secs(10) {
+        for _ in 0..200 {
             read = page.evaluate("window.first");
             if read.starts_with("Ok(String(") {
                 break;
@@ -3650,7 +3654,8 @@ mod tests {
         let other = session_site();
         let other_url = |path: &str| Url::parse(&format!("{other}{path}")).unwrap();
         page.engine.load(start, other_url("/set-other"));
-        answers(page, "window.first", "set other").unwrap();
+        let moved = (0..200).any(|_| page.evaluate("window.first") == r#"Ok(String("set other"))"#);
+        assert!(moved, "the start tab did not reach the other origin");
         let alone = session_storage_bytes(page);
         assert!(alone >= BLOB, "the start tab holds {alone} bytes");
 
@@ -4063,7 +4068,7 @@ mod tests {
 
     fn a_tab_that_is_not_painted_keeps_its_page_and_paints_again(page: &mut Headless) {
         const PURPLE: [u8; 4] = [61, 47, 92, 255];
-        const VIEWPORT: &str = "innerWidth + 'x' + innerHeight";
+        let viewport = |page: &mut Headless| page.evaluate("innerWidth + 'x' + innerHeight");
         page.open(
             "<!doctype html><body style='margin:0'>\
             <div style='width:100vw;height:100vh;background:#3d2f5c'></div>",
@@ -4080,7 +4085,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(page.engine.frame_surface(page.tab).is_none());
         // The page is alive and as large as it was: only the surfaces shrank.
-        assert_eq!(page.evaluate(VIEWPORT), r#"Ok(String("400x300"))"#);
+        assert_eq!(viewport(page), r#"Ok(String("400x300"))"#);
 
         // The window is resized while the tab is behind another.
         page.engine.resize(page.tab, PhysicalSize::new(500, 200));
@@ -4088,7 +4093,12 @@ mod tests {
             page.engine.size(page.tab),
             Some(PhysicalSize::new(500, 200))
         );
-        answers(page, VIEWPORT, "500x200").unwrap();
+        let resized = (0..100).any(|_| viewport(page) == r#"Ok(String("500x200"))"#);
+        assert!(
+            resized,
+            "the page did not follow the resize: {}",
+            viewport(page)
+        );
 
         assert!(
             parked(page),

@@ -245,6 +245,9 @@ pub struct TabInfo {
     pub control: Option<ControlState>,
     /// Which outside agent an agent tab belongs to; none for a user tab.
     pub agent: Option<TabAgent>,
+    /// The tab the calling outside agent works in: the one it drove last. A scan's
+    /// worker holds a tab the app opened for it, so `agent` does not name it.
+    pub held: bool,
 }
 
 /// The outside agent that owns an agent tab, as the app saw it for the caller.
@@ -817,6 +820,19 @@ impl ToolContext {
     /// A context with an empty traffic store and no browser, for tests.
     pub fn for_tests() -> Self {
         Self::new(Arc::default(), Arc::new(NoBrowser), std::env::temp_dir())
+    }
+
+    /// The address of the page a call works on when it names none: of the tab its agent
+    /// holds, and of the tab in front only when it holds none. During a scan the tab in
+    /// front is the owner's or the Scan tab, never the worker's.
+    pub async fn page_url(&self) -> Option<String> {
+        if crate::caller::is_external() {
+            let tabs = self.browser.tabs().await.unwrap_or_default();
+            if let Some(tab) = tabs.into_iter().find(|tab| tab.held) {
+                return Some(tab.url);
+            }
+        }
+        self.browser.page().await.ok().map(|page| page.url)
     }
 
     /// State shared by every call, one value per type, created on first use. A tool

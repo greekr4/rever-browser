@@ -6915,7 +6915,6 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "indexmap 2.14.2",
- "libc",
  "regex",
  "serde",
  "serde_json",

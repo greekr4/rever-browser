@@ -1558,7 +1558,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let dir = std::env::temp_dir().join(format!("rh-walk-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rh-walk-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         let registry = Arc::new(super::super::tool_registry());
         let defs = registry.defs();

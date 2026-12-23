@@ -1,6 +1,6 @@
 //! Tools for Red Team scope, findings and scans
 
-use rever_tools_api::tool::{ToolContext, ToolRegistry};
+use rever_tools_api::tool::ToolRegistry;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -16,12 +16,6 @@ pub fn register(registry: &mut ToolRegistry) {
     findings::register(registry);
     scan::register(registry);
     scope::register(registry);
-}
-
-/// `getActiveTarget()?.wc.getURL()`: the URL of the tab the agent is driving,
-/// or `None` when there is no such tab.
-pub(crate) async fn active_url(ctx: &ToolContext) -> Option<String> {
-    ctx.browser.page().await.ok().map(|page| page.url)
 }
 
 /// `JSON.stringify(value, null, 2)`. A caller outside the app gets URL

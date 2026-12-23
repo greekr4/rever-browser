@@ -5367,6 +5367,7 @@ impl Browser {
                     // A public exploration's agents see the owner's tabs as blanks: the
                     // indexes stay, and a tool given one finds nothing captured in it.
                     let blank = by_agent && self.public_exploring();
+                    let held = caller.and_then(|slot| tab_control::held_tab(&self.tabs, slot));
                     let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
                         if blank && !self.scan_tab_ids.contains(&tab.id) {
                             return TabInfo {
@@ -5384,6 +5385,7 @@ impl Browser {
                             popup_at: tab.control.popup_at,
                             control: tab.control.state.clone(),
                             agent: self.agents.tag(&tab.control, caller),
+                            held: held == Some(index),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));

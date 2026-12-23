@@ -2461,6 +2461,12 @@ impl ScanRun {
             .saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
     }
 
+    /// The store holds `stored` findings of this scan as it ends. The count while it runs
+    /// only goes up, so a finding a worker removed again was still in it.
+    pub fn findings_stored(&mut self, stored: usize) {
+        self.findings = u32::try_from(stored).unwrap_or(u32::MAX);
+    }
+
     /// Log the first `revb` call that could not start, once per scan.
     fn mark_tools_unavailable(&mut self, result: &str, tab: Option<String>) {
         if self.tools_unavailable {
@@ -6283,6 +6289,17 @@ mod tests {
         );
         scan.set_report(Ok("report".to_owned()));
         assert_eq!(scan.report, "report");
+    }
+
+    #[test]
+    fn the_end_of_a_scan_counts_the_findings_the_store_holds() {
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/", 5, "full");
+        scan.machine_findings_saved(35);
+        // Two of them were removed again while it ran.
+        scan.findings_stored(33);
+        scan.set_report(Ok("report".to_owned()));
+        assert_eq!(scan.findings, 33);
+        assert_eq!(scan.log.last().unwrap().text, "Done: 33 finding(s)");
     }
 
     #[test]
