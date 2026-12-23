@@ -18,6 +18,8 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The port the call went to as its `Host` names it. 0 when it names none.
+    pub port: u16,
 }
 
 impl Request {
@@ -77,6 +79,11 @@ pub fn parse(buffer: &[u8]) -> Option<Request> {
         .unwrap_or(0);
     let body = buffer.get(end + 4..end + 4 + length)?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let port = headers
+        .iter()
+        .find(|(name, _)| name == "host")
+        .and_then(|(_, host)| host.rsplit_once(':')?.1.parse().ok())
+        .unwrap_or(0);
     Some(Request {
         method: method.to_owned(),
         target: target.to_owned(),
@@ -84,6 +91,7 @@ pub fn parse(buffer: &[u8]) -> Option<Request> {
         query: pairs(query),
         headers,
         body: body.to_vec(),
+        port,
     })
 }
 
@@ -170,11 +178,16 @@ impl Response {
             })
             .collect();
         Self {
-            status: 200,
-            content_type: "text/event-stream; charset=utf-8".to_owned(),
-            headers: Vec::new(),
-            body: Vec::new(),
             events,
+            ..Self::bytes(200, "text/event-stream; charset=utf-8", Vec::new())
+        }
+    }
+
+    /// A body that is not text.
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            body,
+            ..Self::text(status, content_type, "")
         }
     }
 
@@ -184,14 +197,21 @@ impl Response {
     }
 
     pub fn write_to(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        if self.status == 101 {
+            return self.upgrade(stream);
+        }
         if self.events.is_empty() {
             return self.whole(stream);
         }
         // The head goes out at once. The length of a stream is not known before the end.
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        let mut head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
             self.content_type
         );
+        for (name, value) in &self.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         stream.flush()?;
         for (pause, event) in &self.events {
@@ -200,6 +220,18 @@ impl Response {
             stream.flush()?;
         }
         Ok(())
+    }
+
+    /// The head that turns a connection into a WebSocket.
+    fn upgrade(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        let mut head =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                .to_owned();
+        for (name, value) in &self.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())
     }
 
     /// One answer with its length in the head.
@@ -228,13 +260,18 @@ fn reason(status: u16) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        302 => "Found",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
         422 => "Unprocessable Content",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     }
 }

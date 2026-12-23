@@ -1,0 +1,81 @@
+# files 339e3344e7a2f776
+# load /
+2026-12-23T01:15:48.374Z GET /v1/notices 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:48.374Z GET /v1/markets 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:48.380Z GET /stream 101 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:48.505Z GET /v1/markets/sparklines?symbols=ALD-USD%2CBRN-USD%2CCDR-USD%2CGRV-USD%2CEMB-USD%2CINL-USD%2CJUN-USD%2CFJD-USD%2CHZL-USD 200 anonymous "null" origin=http://127.0.0.1:8220
+# act scrolls down the list of coins
+2026-12-23T01:15:49.686Z GET /v1/markets/sparklines?symbols=NTL-USD%2CMRL-USD%2CDUN-USD%2CLCH-USD%2CPBL-USD%2COSR-USD 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:49.781Z GET /v1/markets/sparklines?symbols=RSH-USD%2CTNS-USD%2CQLL-USD%2CKLP-USD%2CWLW-USD 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:49.916Z GET /v1/markets/sparklines?symbols=YRW-USD%2CSDG-USD%2CUMB-USD%2CVTC-USD 200 anonymous "null" origin=http://127.0.0.1:8220
+# act reads older announcements
+2026-12-23T01:15:51.386Z GET /v1/notices?cursor=NA 200 anonymous "null" origin=http://127.0.0.1:8220
+# load /trade/ALD-USD
+2026-12-23T01:15:52.327Z GET /trade/ALD-USD 200 anonymous "null"
+2026-12-23T01:15:52.383Z GET /stream 101 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:52.383Z GET /v1/depth?symbol=ALD-USD&limit=11 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:52.383Z GET /v1/trades?symbol=ALD-USD&limit=30 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:52.383Z GET /v1/klines?symbol=ALD-USD&interval=1h&limit=180 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:15:52.385Z GET /v1/markets 200 anonymous "null" origin=http://127.0.0.1:8220
+# act picks the 5 minute chart
+2026-12-23T01:15:54.896Z GET /v1/klines?symbol=ALD-USD&interval=5m&limit=180 200 anonymous "null" origin=http://127.0.0.1:8220
+# act drags the chart to older days
+2026-12-23T01:15:56.114Z GET /v1/klines?symbol=ALD-USD&interval=5m&limit=180&endTime=1796072400000 200 anonymous "null" origin=http://127.0.0.1:8220
+# act types an amount into the order form
+2026-12-23T01:15:58.100Z POST /v1/orders/preview 200 anonymous {"symbol":"string","side":"string","type":"string","quantity":"string","price":"string"} origin=http://127.0.0.1:8220
+# act opens About Alder
+2026-12-23T01:15:59.365Z GET /v1/assets/ALD 200 anonymous "null" origin=http://127.0.0.1:8220
+# load /convert
+2026-12-23T01:16:00.333Z GET /convert 200 anonymous "null"
+2026-12-23T01:16:00.379Z GET /v1/markets 200 anonymous "null" origin=http://127.0.0.1:8220
+# act types an amount to convert
+2026-12-23T01:16:01.819Z GET /v1/convert/quote?from=ALD&to=EMB&amount=12 200 anonymous "null" origin=http://127.0.0.1:8220
+# load /fees
+2026-12-23T01:16:03.102Z GET /fees 200 anonymous "null"
+2026-12-23T01:16:03.145Z GET /v1/fees 200 anonymous "null" origin=http://127.0.0.1:8220
+# act opens the networks of a coin
+2026-12-23T01:16:04.144Z GET /v1/assets/ALD/networks 200 anonymous "null" origin=http://127.0.0.1:8220
+# load /login
+2026-12-23T01:16:05.173Z GET /login 200 anonymous "null"
+# act mistypes the password
+2026-12-23T01:16:06.217Z POST /v1/session 401 anonymous {"email":"string","password":"string"} origin=http://127.0.0.1:8220
+# act logs in
+2026-12-23T01:16:07.210Z POST /v1/session 201 anonymous {"email":"string","password":"string"} origin=http://127.0.0.1:8220
+2026-12-23T01:16:07.246Z GET /v1/time 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:07.251Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# load /wallet
+2026-12-23T01:16:08.194Z GET /wallet 200 anonymous "null"
+2026-12-23T01:16:08.246Z GET /v1/time 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:08.249Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# load /orders
+2026-12-23T01:16:09.248Z GET /orders 200 anonymous "null"
+2026-12-23T01:16:09.296Z GET /v1/time 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:09.298Z GET /v1/orders?status=open 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# act opens the history and older orders
+2026-12-23T01:16:10.312Z GET /v1/orders?status=closed 200 demo@example.test "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:10.615Z GET /v1/orders?status=closed&cursor=MTI 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# load /trade/ALD-USD
+2026-12-23T01:16:11.662Z GET /trade/ALD-USD 200 anonymous "null"
+2026-12-23T01:16:11.713Z GET /stream 101 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.713Z GET /v1/depth?symbol=ALD-USD&limit=11 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.713Z GET /v1/trades?symbol=ALD-USD&limit=30 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.714Z GET /v1/time 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.713Z GET /v1/klines?symbol=ALD-USD&interval=1h&limit=180 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.715Z GET /v1/markets 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.719Z GET /v1/orders?status=open&symbol=ALD-USD 200 demo@example.test "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:11.730Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# act cancels an open order
+2026-12-23T01:16:13.984Z DELETE /v1/orders/ord_9061 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# act buys a coin
+2026-12-23T01:16:15.592Z POST /v1/orders/preview 200 anonymous {"symbol":"string","side":"string","type":"string","quantity":"string","price":"string"} origin=http://127.0.0.1:8220
+2026-12-23T01:16:16.066Z POST /v1/orders 201 demo@example.test {"symbol":"string","side":"string","type":"string","quantity":"string","price":"string"} origin=http://127.0.0.1:8220
+2026-12-23T01:16:16.097Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:16.097Z GET /v1/orders?status=open&symbol=ALD-USD 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# load /wallet
+2026-12-23T01:16:17.048Z GET /wallet 200 anonymous "null"
+2026-12-23T01:16:17.094Z GET /v1/time 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:17.096Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220
+# act withdraws a coin
+2026-12-23T01:16:18.111Z GET /v1/assets/ALD/networks 200 anonymous "null" origin=http://127.0.0.1:8220
+2026-12-23T01:16:18.480Z POST /v1/withdrawals 201 demo@example.test {"asset":"string","network":"string","address":"string","amount":"string"} origin=http://127.0.0.1:8220
+2026-12-23T01:16:18.515Z GET /v1/account/balances 200 demo@example.test "null" origin=http://127.0.0.1:8220

@@ -3,7 +3,9 @@
 //!   cargo run -p scan-sites -- list
 //!   cargo run -p scan-sites -- <site> [--hits FILE]
 //!   cargo run -p scan-sites -- truth <site>
+//!   cargo run -p scan-sites -- digest <site>
 //!   cargo run -p scan-sites -- check
+//!   cargo run -p scan-sites -- walk <site> LOG KEY
 //!
 //! A copy binds 127.0.0.1 on a fixed port. It writes a hit log with one JSON line per
 //! request. `POST /__reset` brings its data back and empties the log.
@@ -12,15 +14,19 @@ mod admin;
 mod auth;
 mod board;
 mod booking;
+mod exchange;
 mod feed;
+mod graphql;
 mod http;
 mod mail;
 mod map;
 mod search;
 mod shop;
 mod site;
+mod socket;
 mod truth;
 mod video;
+mod walk;
 
 use std::path::PathBuf;
 
@@ -32,6 +38,8 @@ struct Copy {
     port: u16,
     key: &'static str,
     check: fn(&str) -> Result<(), Vec<String>>,
+    digest: fn() -> String,
+    walk: fn(&truth::Key, &str) -> Vec<String>,
     start: fn(Option<PathBuf>) -> Result<(), String>,
 }
 
@@ -41,6 +49,8 @@ fn copy<S: Site>(start: fn(Option<PathBuf>) -> Result<(), String>) -> Copy {
         port: S::PORT,
         key: S::KEY,
         check: truth::check::<S>,
+        digest: walk::digest::<S>,
+        walk: walk::check::<S>,
         start,
     }
 }
@@ -56,10 +66,11 @@ fn copies() -> Vec<Copy> {
         copy::<booking::Booking>(serve::<booking::Booking>),
         copy::<map::Map>(serve::<map::Map>),
         copy::<board::Board>(serve::<board::Board>),
+        copy::<exchange::Exchange>(serve::<exchange::Exchange>),
     ]
 }
 
-const USAGE: &str = "usage: scan-sites list | check | truth <site> | <site> [--hits FILE]";
+const USAGE: &str = "usage: scan-sites list | check | truth <site> | digest <site> | walk <site> LOG KEY | <site> [--hits FILE]";
 
 fn run(args: &[String]) -> Result<String, String> {
     let Some((command, rest)) = args.split_first() else {
@@ -97,6 +108,25 @@ fn run(args: &[String]) -> Result<String, String> {
         "truth" => {
             let name = rest.first().ok_or(USAGE.to_owned())?;
             Ok(find(name)?.key.to_string())
+        }
+        "digest" => {
+            let name = rest.first().ok_or(USAGE.to_owned())?;
+            Ok((find(name)?.digest)())
+        }
+        // A log and a key from outside: a new walk before the binary holds it.
+        "walk" => {
+            let [name, log, key] = rest else {
+                return Err(USAGE.to_owned());
+            };
+            let read = |path: &String| {
+                std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+            };
+            let key = serde_json::from_str(&read(key)?).map_err(|error| error.to_string())?;
+            let problems = (find(name)?.walk)(&key, &read(log)?);
+            match problems.is_empty() {
+                true => Ok(format!("{name}: the walk agrees with the key\n")),
+                false => Err(problems.join("\n")),
+            }
         }
         name => {
             let copy = find(name)?;

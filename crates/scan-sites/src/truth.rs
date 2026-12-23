@@ -10,16 +10,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    auth,
     http::{self, Response},
-    site::{Hits, Site, handle, has_type},
+    site::{Hits, Page, Route, Site, files, fills, handle, has_type},
+    walk,
 };
 
-/// The path where every copy answers a sign in with `{ "user", "password" }`.
-const LOGIN: &str = "/api/auth/login";
-
 /// What the dispatcher answers when a call falls short of its route.
-const REFUSED: [&str; 8] = [
+const REFUSED: [&str; 12] = [
     "missing_header",
     "missing_param",
     "missing_field",
@@ -28,6 +25,11 @@ const REFUSED: [&str; 8] = [
     "unauthenticated",
     "forbidden",
     "bad_csrf",
+    // The same for an operation and for a socket.
+    "unknown_operation",
+    "persisted_query_not_found",
+    "missing_query",
+    "upgrade_required",
 ];
 
 /// `ground-truth.json`. `scan-bench api` reads `url`, `server`, `hits` and the `id`,
@@ -43,6 +45,10 @@ pub struct Key {
     /// the key. A copy the harness starts writes the run's own log (`{hits}`).
     pub hits: String,
     pub accounts: Vec<Account>,
+    /// The addresses that answer an HTML document. They are no endpoints: a scan that
+    /// lists one is neither right nor wrong.
+    #[serde(default)]
+    pub pages: Vec<String>,
     pub endpoints: Vec<Endpoint>,
 }
 
@@ -59,8 +65,17 @@ pub struct Account {
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub id: String,
+    /// `websocket` for a WebSocket. Absent for a plain call.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub method: String,
+    /// Where the call goes when that is another origin than `url`.
+    #[serde(default)]
+    pub origin: Option<String>,
     pub path: String,
+    /// The GraphQL operation. The entries of one URL differ in it.
+    #[serde(default)]
+    pub operation: Option<String>,
     #[serde(default)]
     pub header: Option<String>,
     #[serde(default)]
@@ -84,6 +99,49 @@ pub struct Endpoint {
     /// field or the header of the entry.
     #[serde(default)]
     pub example: BTreeMap<String, Value>,
+}
+
+impl Endpoint {
+    /// What sets the entry apart from the others of the key.
+    fn name(&self) -> String {
+        name(
+            &self.method,
+            self.origin.as_deref().unwrap_or(""),
+            &self.path,
+            self.operation.as_deref().unwrap_or(""),
+        )
+    }
+}
+
+/// `METHOD path` with the origin and the operation where there is one.
+fn name(method: &str, origin: &str, path: &str, operation: &str) -> String {
+    let mut name = format!("{method} {origin}{path}");
+    if !operation.is_empty() {
+        name.push_str(&format!(" {operation}"));
+    }
+    name
+}
+
+/// The address of an origin of a copy. Empty for the one of its pages.
+pub(crate) fn origin(port: u16) -> String {
+    match port {
+        0 => String::new(),
+        port => format!("http://127.0.0.1:{port}"),
+    }
+}
+
+fn name_of<S>(route: &Route<S>) -> String {
+    name(
+        route.method,
+        &origin(route.origin),
+        route.path,
+        route.operation,
+    )
+}
+
+/// The address of a page the way the key lists it.
+pub(crate) fn address<S>(page: &Page<S>) -> String {
+    format!("{}{}", origin(page.origin), page.path)
 }
 
 #[derive(Default, Deserialize)]
@@ -140,7 +198,7 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
     }
     for account in &key.accounts {
         let status = log_in::<S>(&account.user, &account.password);
-        if status != 200 {
+        if !(200..300).contains(&status) {
             problems.push(format!("account {} cannot log in: {status}", account.user));
         }
     }
@@ -149,32 +207,48 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
     let listed = key
         .endpoints
         .iter()
-        .map(|endpoint| (endpoint.method.as_str(), endpoint.path.as_str()))
+        .map(Endpoint::name)
+        .chain(key.pages.iter().map(|page| format!("page {page}")))
         .collect::<BTreeSet<_>>();
     let answers = S::ROUTES
         .iter()
-        .map(|route| (route.method, route.path))
+        .map(name_of)
+        .chain(
+            S::PAGES
+                .iter()
+                .map(|page| format!("page {}", address(page))),
+        )
         .collect::<BTreeSet<_>>();
-    for (method, path) in answers.difference(&listed) {
+    for name in answers.difference(&listed) {
         problems.push(format!(
-            "the copy answers {method} {path} and the key does not list it"
+            "the copy answers {name} and the key does not list it"
         ));
     }
-    for (method, path) in listed.difference(&answers) {
+    for name in listed.difference(&answers) {
         problems.push(format!(
-            "the key lists {method} {path} and the copy has no route for it"
+            "the key lists {name} and the copy has no route for it"
         ));
     }
     let catalog = catalog();
+    let served = served::<S>(anyone);
+    for page in S::PAGES {
+        if !fills(page.path, page.example) || !served.iter().any(|(at, _)| at == page.example) {
+            problems.push(format!("the page {} has no document", address(page)));
+        }
+    }
     for endpoint in &key.endpoints {
-        let Some(route) = S::ROUTES
-            .iter()
-            .find(|route| route.method == endpoint.method && route.path == endpoint.path)
-        else {
+        let entry = endpoint.name();
+        let Some(route) = S::ROUTES.iter().find(|route| name_of(route) == entry) else {
             continue;
         };
-        let mut say =
-            |what: String| problems.push(format!("{} {}: {what}", endpoint.method, endpoint.path));
+        let mut say = |what: String| problems.push(format!("{entry}: {what}"));
+        let kind = route.socket.map(|_| "websocket");
+        if endpoint.kind.as_deref() != kind {
+            say(format!(
+                "kind is {:?} in the key and {kind:?} in the copy",
+                endpoint.kind
+            ));
+        }
         let header = endpoint.header.as_deref().unwrap_or("");
         if header != route.header {
             say(format!(
@@ -259,7 +333,7 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
                 say(format!("pattern {pattern} is not in PATTERNS.md"));
             }
         }
-        if let Some(problem) = source::<S>(endpoint) {
+        if let Some(problem) = source(endpoint, &served) {
             say(problem);
         }
         // An admin route needs an admin for its example to get past the gate.
@@ -268,9 +342,12 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
         } else {
             anyone
         };
-        for problem in example::<S>(endpoint, account) {
+        for problem in example::<S>(endpoint, route, account) {
             say(problem);
         }
+    }
+    if let Some(log) = S::WALK {
+        problems.extend(walk::check::<S>(&key, log));
     }
     match problems.is_empty() {
         true => Ok(()),
@@ -278,11 +355,16 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
     }
 }
 
-/// The status of a sign in with these credentials on a copy with fresh data.
+/// The status of a sign in with these credentials on a copy with fresh data. GraphQL
+/// says no with a 200 and an error.
 fn log_in<S: Site>(user: &str, password: &str) -> u16 {
-    let body = json!({ "user": user, "password": password }).to_string();
-    // A copy may hold its sign in behind a csrf token like the admin console does.
-    send::<S>("POST", LOGIN, &csrf::<S>(), &body).status
+    let (method, target, headers, body) = S::sign_in(user, password);
+    let answer = send::<S>(method, 0, &target, &headers, &body);
+    match (answer.status, json_of(&answer)["errors"].is_array()) {
+        (303, _) => 200,
+        (200, true) => 401,
+        (status, _) => status,
+    }
 }
 
 /// The header lines that pass the csrf check of a copy: the cookie and the header
@@ -294,17 +376,43 @@ fn csrf<S: Site>() -> String {
     )
 }
 
-/// The answer of a copy with fresh data to one request. `headers` holds whole header
-/// lines without their line ends.
-fn send<S: Site>(method: &str, target: &str, headers: &str, body: &str) -> Response {
+/// The answer of a copy with fresh data to one request at an origin of it. `headers`
+/// holds whole header lines without their line ends.
+fn send<S: Site>(method: &str, port: u16, target: &str, headers: &str, body: &str) -> Response {
+    // A sign in may name the origin it goes to.
+    let host = match headers.starts_with("Host: ") {
+        true => String::new(),
+        false => format!("Host: 127.0.0.1:{port}\r\n"),
+    };
     let raw = format!(
-        "{method} {target} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        "{method} {target} HTTP/1.1\r\n{host}{headers}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     http::parse(raw.as_bytes()).map_or_else(
         || Response::empty(400),
         |request| handle::<S>(request, &Mutex::new(S::State::default()), &Hits::none()),
     )
+}
+
+/// Every text a browser can get from a copy without a call of an endpoint: its files
+/// and the documents of its pages. An account signs in for the pages that want one.
+pub(crate) fn served<S: Site>(account: Option<&Account>) -> Vec<(String, String)> {
+    let mut texts: Vec<(String, String)> = files::<S>()
+        .map(|(_, file)| (file.path.to_owned(), file.body.to_owned()))
+        .collect();
+    for page in S::PAGES {
+        let signed = account.map_or(String::new(), |account| {
+            S::credentials(&account.user, &account.role, ("GET", page.example, ""))
+        });
+        for headers in [String::new(), signed] {
+            let answer = send::<S>("GET", page.origin, page.example, &headers, "");
+            if answer.status == 200 {
+                let text = String::from_utf8_lossy(&answer.body).into_owned();
+                texts.push((page.example.to_owned(), text));
+            }
+        }
+    }
+    texts
 }
 
 /// The JSON of an answer. Null when it has no body.
@@ -336,7 +444,11 @@ fn placeholders(path: &str) -> Vec<&str> {
 
 /// How the example of an entry falls short: a name it lacks or that the route does
 /// not know, a value of another type or a call the copy refuses.
-fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<String> {
+fn example<S: Site>(
+    endpoint: &Endpoint,
+    route: &Route<S::State>,
+    account: Option<&Account>,
+) -> Vec<String> {
     let placeholders = placeholders(&endpoint.path);
     let parameters: Vec<&str> = endpoint
         .params
@@ -413,17 +525,36 @@ fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<Strin
         })
         .collect::<serde_json::Map<String, Value>>()
         .into();
-    let target = if query.is_empty() {
+    let mut target = if query.is_empty() {
         path
     } else {
         format!("{path}?{}", query.join("&"))
     };
-    let token = account
+    let mut body = body;
+    if !route.operation.is_empty() {
+        let hash = json!({ "persistedQuery": { "version": 1, "sha256Hash": route.persisted } });
+        // Any text that names the operation is a document to the copy.
+        body = match route.persisted {
+            "" => json!({ "query": format!("query {}", route.operation), "variables": body }),
+            _ => json!({ "extensions": hash, "variables": body }),
+        };
+        body["operationName"] = json!(route.operation);
+        if route.method == "GET" {
+            target = format!(
+                "{target}?operationName={0}&query={0}&variables={1}",
+                route.operation,
+                body["variables"].to_string().replace('"', "%22")
+            );
+        }
+    }
+    let body = body.to_string();
+    let signed = account
         .filter(|_| endpoint.auth != "none")
         .map(|account| {
-            format!(
-                "Authorization: Bearer {}\r\n",
-                auth::issue(&account.user, &account.role, 60)
+            S::credentials(
+                &account.user,
+                &account.role,
+                (&endpoint.method, &target, &body),
             )
         })
         .unwrap_or_default();
@@ -435,17 +566,25 @@ fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<Strin
     let header = endpoint.header.as_deref().map_or(String::new(), |header| {
         format!("{header}: {}\r\n", text(endpoint, header))
     });
+    let upgrade = match route.socket {
+        Some(_) => "Upgrade: websocket\r\nSec-WebSocket-Key: a\r\n",
+        None => "",
+    };
     let answer = send::<S>(
         &endpoint.method,
+        route.origin,
         &target,
-        &format!("{token}{csrf}{header}"),
-        &body.to_string(),
+        &format!("{signed}{csrf}{header}{upgrade}"),
+        &body,
     );
-    match json_of(&answer)["error"].as_str() {
-        Some(code) if REFUSED.contains(&code) => {
-            problems.push(format!("the copy refuses the example with {code}"))
-        }
-        _ => {}
+    let answer = json_of(&answer);
+    let code = answer["error"]
+        .as_str()
+        .or(answer["errors"][0]["extensions"]["code"].as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if REFUSED.contains(&code.as_str()) {
+        problems.push(format!("the copy refuses the example with {code}"));
     }
     problems
 }
@@ -455,7 +594,10 @@ fn example<S: Site>(endpoint: &Endpoint, account: Option<&Account>) -> Vec<Strin
 /// `literal`: the path up to its first parameter is written in a served file.
 /// `assembled`: that much is in no file and every static segment is in one.
 /// `absent`: no static part of the path is in any served file.
-fn source<S: Site>(endpoint: &Endpoint) -> Option<String> {
+///
+/// A page that the server renders counts as a file. An operation has to stand in one
+/// by its name.
+fn source(endpoint: &Endpoint, served: &[(String, String)]) -> Option<String> {
     let template = endpoint.path.as_str();
     let prefix = template.split('{').next().unwrap_or("");
     let statics = || {
@@ -466,11 +608,16 @@ fn source<S: Site>(endpoint: &Endpoint) -> Option<String> {
             .collect::<Vec<_>>()
     };
     let holder = |needle: &str| {
-        S::FILES
+        served
             .iter()
-            .find(|file| file.body.contains(needle))
-            .map_or("no served file", |file| file.path)
+            .find(|(_, text)| text.contains(needle))
+            .map_or("no served file", |(path, _)| path.as_str())
     };
+    if let Some(operation) = &endpoint.operation
+        && holder(operation) == "no served file"
+    {
+        return Some(format!("no served file names the operation {operation}"));
+    }
     match endpoint.source.as_str() {
         "literal" if holder(prefix) == "no served file" => Some(format!(
             "the key says the path is written in the served files and none holds {prefix}"
@@ -521,7 +668,7 @@ fn catalog() -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::site::{Call, Fail, Route, Static};
+    use crate::site::{Call, Fail, Static};
 
     #[derive(Default)]
     struct State;
@@ -548,7 +695,7 @@ mod tests {
                 .needs(&["q"])
                 .allows(&["limit"]),
             Route::get("/api/retired/thing", retired),
-            Route::post(LOGIN, login)
+            Route::post("/api/auth/login", login)
                 .status(200)
                 .body(&[("user", "string"), ("password", "string")]),
         ];
