@@ -6285,7 +6285,7 @@ mod tests {
         let mut scan = ScanRun::new("http://a.test/", 4, "full");
         scan.probe_plan = (0..=PROBE_CAP)
             .map(|at| ProbePlan {
-                endpoint: format!("GET http://a.test/{at}"),
+                endpoint: format!("GET http://a.test/p{at}"),
                 indices: vec![at],
                 judged: true,
             })
@@ -6296,7 +6296,7 @@ mod tests {
         scan.set_probe_outcomes(outcomes);
         let queue = queued(&scan);
         assert_eq!(queue.len(), PROBE_CAP);
-        assert_eq!(queue[0].0, format!("GET http://a.test/{PROBE_CAP}"));
+        assert_eq!(queue[0].0, format!("GET http://a.test/p{PROBE_CAP}"));
         assert_eq!(
             scan.notes(Lang::En),
             ["Endpoints only the machine probed: 1. A model checks at most 30."]

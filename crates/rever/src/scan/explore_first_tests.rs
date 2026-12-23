@@ -166,6 +166,8 @@ fn the_explorers_come_first_then_the_probes_then_the_page_agents() {
             // Nothing new for the machine after the page agents.
             "probe ",
             "start path_sweep",
+            // What only a model can judge on a write.
+            "start probe",
             "start escalate",
         ]
     );
@@ -183,6 +185,8 @@ fn without_exploring_the_scan_keeps_the_order_it_had() {
             "start page",
             "probe POST http://127.0.0.1:8099/api/order",
             "start path_sweep",
+            // What only a model can judge on a write.
+            "start probe",
             "start escalate",
         ]
     );
@@ -282,11 +286,8 @@ fn an_explorer_that_dies_gets_one_more_try_and_the_scan_goes_on() {
     stage.asked.clear();
     stage.step();
     stage.step();
-    assert_eq!(stage.asked, ["start explore"], "its page is explored again");
-    stage
-        .scan
-        .pool
-        .push(dead(&page("cart"), 1, "the session ended"));
+    // Its page is explored again. No session starts in a test, so that ends the exploring.
+    assert_eq!(stage.asked, ["start explore", "close tabs"]);
     let asked = stage.run();
     assert!(asked.iter().any(|asked| asked == "release"), "{asked:?}");
     assert!(asked.iter().any(|asked| asked == "start page"), "{asked:?}");
