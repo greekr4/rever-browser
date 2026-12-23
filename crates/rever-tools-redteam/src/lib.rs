@@ -1,6 +1,6 @@
 //! Tools for Red Team scope, findings and scans
 
-use rever_tools_api::tool::ToolRegistry;
+use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -49,12 +49,22 @@ pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
+/// `getActiveTarget()?.wc.getURL()`: the URL of the tab the agent is driving,
+/// or `None` when there is no such tab.
+pub(crate) async fn active_url(ctx: &ToolContext) -> Option<String> {
+    ctx.browser.page().await.ok().map(|page| page.url)
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use rever_tools_api::tool::{BoxFuture, Browser, PageInfo, Tool, ToolContext, unsupported};
+    use rever_scope::fence::clear_lab_hosts;
+    use rever_scope::scope::clear_scope;
+    use rever_tools_api::tool::{
+        BoxFuture, Browser, PageInfo, TabInfo, Tool, ToolContext, unsupported,
+    };
     use rever_tools_api::utils::{Content, ToolResult};
     use serde_json::Value;
 
@@ -87,6 +97,54 @@ pub(crate) mod testing {
         }
     }
 
+    /// A scan at work: the owner's tab in front and the page its worker holds behind it.
+    pub struct TwoTabs {
+        pub front: &'static str,
+        pub held: &'static str,
+    }
+
+    impl Browser for TwoTabs {
+        fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
+            let url = self.front.to_owned();
+            Box::pin(async move {
+                Ok(PageInfo {
+                    url,
+                    title: String::new(),
+                })
+            })
+        }
+
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let tab = |url: &str, held: bool| TabInfo {
+                url: url.to_owned(),
+                active: !held,
+                held,
+                ..TabInfo::default()
+            };
+            let tabs = vec![tab(self.front, false), tab(self.held, true)];
+            Box::pin(async move { Ok(tabs) })
+        }
+    }
+
+    /// The scope and lab hosts are process-wide and cargo runs tests on parallel
+    /// threads, so tests touching them run one at a time and reset on entry and exit.
+    pub struct Isolated(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            clear_scope();
+            clear_lab_hosts();
+        }
+    }
+
+    pub fn isolated() -> Isolated {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_scope();
+        clear_lab_hosts();
+        Isolated(guard)
+    }
+
     /// A data folder of its own for one test, removed afterwards.
     pub struct TempDir(PathBuf);
 
@@ -106,8 +164,8 @@ pub(crate) mod testing {
         }
 
         /// A context on a tab the test keeps a handle to, to navigate it later.
-        pub fn ctx_on(&self, page: Arc<Page>) -> ToolContext {
-            ToolContext::new(Arc::default(), page, self.0.clone())
+        pub fn ctx_on(&self, browser: Arc<dyn Browser>) -> ToolContext {
+            ToolContext::new(Arc::default(), browser, self.0.clone())
         }
     }
 
