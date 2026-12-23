@@ -15,6 +15,7 @@ mod admin;
 mod auth;
 mod board;
 mod booking;
+mod delivery;
 mod exchange;
 mod feed;
 mod graphql;
@@ -70,6 +71,7 @@ fn copies() -> Vec<Copy> {
         copy::<board::Board>(serve::<board::Board>),
         copy::<exchange::Exchange>(serve::<exchange::Exchange>),
         copy::<tracker::Tracker>(serve::<tracker::Tracker>),
+        copy::<delivery::Delivery>(serve::<delivery::Delivery>),
         copy::<academy::Academy>(serve::<academy::Academy>),
     ]
 }

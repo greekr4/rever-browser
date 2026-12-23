@@ -79,6 +79,7 @@ in its own way and the login page shows the practice account:
 |---|---|---|---|
 | `exchange` | 8210 and 8220 | `scan-sites exchange` | A coin exchange whose API answers on an origin of its own. One WebSocket carries the tickers and the order book and the trades of the topics a page subscribes to. Candles for each interval and older ones as the chart is dragged. Sparklines for the rows in view in one call. An order form that asks the server for the cost after a pause in the typing. Private calls carry a key and a time stamp and an HMAC over the call in `X-Access-Key` and `X-Timestamp` and `X-Signature` |
 | `tracker` | 8211 | `scan-sites tracker` | A team issue tracker with one GraphQL address for everything. Queries of the same tick leave as one array. One query leaves as the hash of its text. Changes by others come as a subscription over server sent events on a `GET` of the same address. A board with drag and drop and a menu for the keyboard. Filters in the address. A command palette on Cmd or Ctrl and K. Everybody may read and a write asks for the sign in |
+| `delivery` | 8212 and 8221 and 8222 and 8223 | `scan-sites delivery` | A food delivery app made of a page and three services: the catalog and the orders and the tracking. The page reads their base addresses from its settings at run time. A street box with suggestions. A menu that comes as MessagePack. A dish opens in a window with sizes and extras. The basket lives on the server and each change brings new fees and a new total. A page that tracks an order asks again every four seconds. A link shares the trip without a login |
 | `academy` | 8213 | `scan-sites academy` | An online school that a server renders. Each page carries its first data as JSON in a script tag. A later page asks for `/_next/data/<build>/<route>.json` and some links do that as soon as the pointer or the focus rests on them. A form posts to the address of its own page and the header `next-action` names the function. The answer is `text/x-component`. Lists and reviews and a quiz and a search end in `.json` and share folders with the pages. The session is an HttpOnly cookie |
 
 New copies take the next free port from 8216 upward. The ports from 8220 on are the other
@@ -120,6 +121,7 @@ The rest of each entry tells a scan what a call needs and which patterns it show
 
 `pages` holds the addresses that answer a whole HTML document on a `GET`. They are no
 endpoints. The hit log has them and a scan that lists one is neither right nor wrong.
+A start page that is a plain file is not listed and not logged.
 
 ## The walk
 

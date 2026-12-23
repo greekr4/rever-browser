@@ -1,0 +1,91 @@
+# files 449052101a33e8e2
+# load /
+2026-12-23T03:49:38.205Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:38.246Z GET /v3/kitchens 200 anonymous "null" origin=http://127.0.0.1:8221
+# act types an address and picks it from the list
+2026-12-23T03:49:40.027Z GET /v3/geo/suggest?q=14+lantern 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:40.136Z GET /v3/places?area=old-harbor 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:40.136Z GET /v3/kitchens 200 anonymous "null" origin=http://127.0.0.1:8221
+# load /area/old-harbor
+2026-12-23T03:49:41.091Z GET /area/old-harbor 200 anonymous "null"
+2026-12-23T03:49:41.105Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:41.136Z GET /v3/kitchens 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:41.136Z GET /v3/places?area=old-harbor 200 anonymous "null" origin=http://127.0.0.1:8221
+# act scrolls down to more places
+2026-12-23T03:49:42.165Z GET /v3/places?area=old-harbor&cursor=OQ 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:42.512Z GET /v3/places?area=old-harbor&cursor=MTg 200 anonymous "null" origin=http://127.0.0.1:8221
+# act filters for noodles and sorts by rating
+2026-12-23T03:49:44.575Z GET /v3/places?area=old-harbor&kitchen=noodles 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:44.587Z GET /v3/places?area=old-harbor&kitchen=noodles&sort=rating 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:44.628Z GET /v3/places?area=old-harbor&kitchen=noodles&sort=rating&open=true 200 anonymous "null" origin=http://127.0.0.1:8221
+# load /place/fornello-corner
+2026-12-23T03:49:45.594Z GET /place/fornello-corner 200 anonymous "null"
+2026-12-23T03:49:45.614Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:45.646Z GET /v3/places/fornello-corner/menu 200 anonymous "null" origin=http://127.0.0.1:8221
+# act opens a pizza
+2026-12-23T03:49:46.681Z GET /v3/dishes/10001/options 200 anonymous "null" origin=http://127.0.0.1:8221
+# act adds it to the basket
+2026-12-23T03:49:47.779Z POST /v1/baskets 201 anonymous {"place":"string","dish":"string","quantity":"integer","choices":["string"]} origin=http://127.0.0.1:8222
+# act adds a dessert
+2026-12-23T03:49:48.794Z GET /v3/dishes/10011/options 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:48.829Z POST /v1/baskets/bk_38R6J6LXFK/lines 201 anonymous {"dish":"string","quantity":"integer","choices":["string"],"note":"string"} origin=http://127.0.0.1:8222
+# act takes one more pizza
+2026-12-23T03:49:49.832Z PATCH /v1/baskets/bk_38R6J6LXFK/lines/1 200 anonymous {"quantity":"integer"} origin=http://127.0.0.1:8222
+# act types a voucher code
+2026-12-23T03:49:50.788Z PUT /v1/baskets/bk_38R6J6LXFK/voucher 200 anonymous {"code":"string"} origin=http://127.0.0.1:8222
+# act reads the reviews
+2026-12-23T03:49:51.809Z GET /v3/places/fornello-corner/reviews 200 anonymous "null" origin=http://127.0.0.1:8221
+2026-12-23T03:49:51.878Z GET /v3/places/fornello-corner/reviews?cursor=Ng 200 anonymous "null" origin=http://127.0.0.1:8221
+# load /place/fornello-corner
+2026-12-23T03:49:52.873Z GET /place/fornello-corner 200 anonymous "null"
+2026-12-23T03:49:52.884Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:52.885Z GET /v1/baskets/bk_38R6J6LXFK 200 anonymous "null" origin=http://127.0.0.1:8222
+2026-12-23T03:49:52.912Z GET /v3/places/fornello-corner/menu 200 anonymous "null" origin=http://127.0.0.1:8221
+# load /login
+2026-12-23T03:49:53.895Z GET /login 200 anonymous "null"
+2026-12-23T03:49:53.906Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:53.907Z GET /v1/baskets/bk_38R6J6LXFK 200 anonymous "null" origin=http://127.0.0.1:8222
+# act mistypes the password
+2026-12-23T03:49:54.964Z POST /v1/sessions 401 anonymous {"email":"string","password":"string"} origin=http://127.0.0.1:8222
+# act logs in
+2026-12-23T03:49:55.942Z POST /v1/sessions 201 anonymous {"email":"string","password":"string"} origin=http://127.0.0.1:8222
+2026-12-23T03:49:55.979Z GET /v1/me/orders 200 demo@example.test "null" origin=http://127.0.0.1:8222
+# load /checkout
+2026-12-23T03:49:56.915Z GET /checkout 200 anonymous "null"
+2026-12-23T03:49:56.924Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:56.925Z GET /v1/baskets/bk_38R6J6LXFK 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:49:56.966Z GET /v1/me/addresses 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:49:56.966Z GET /v1/baskets/bk_38R6J6LXFK/slots 200 demo@example.test "null" origin=http://127.0.0.1:8222
+# act pays for the order
+2026-12-23T03:49:58.047Z POST /v1/orders 201 demo@example.test {"basket":"string","address":"string","hint":"string","phone":"string","slot":"string","payment":"string"} origin=http://127.0.0.1:8222
+2026-12-23T03:49:58.093Z GET /v1/deliveries/GZDJEU 200 demo@example.test "null" origin=http://127.0.0.1:8223
+# load /orders
+2026-12-23T03:49:59.577Z GET /orders 200 anonymous "null"
+2026-12-23T03:49:59.590Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:49:59.612Z GET /v1/me/orders 200 demo@example.test "null" origin=http://127.0.0.1:8222
+# act looks at older orders and orders one again
+2026-12-23T03:50:00.653Z GET /v1/me/orders?cursor=NQ 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:00.989Z POST /v1/orders/JC7BSZ/reorder 201 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:01.046Z GET /v1/me/addresses 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:01.047Z GET /v1/baskets/bk_FZ55JFMWNS/slots 200 demo@example.test "null" origin=http://127.0.0.1:8222
+# load /track/R7KQ2M
+2026-12-23T03:50:02.025Z GET /track/R7KQ2M 200 anonymous "null"
+2026-12-23T03:50:02.044Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:50:02.046Z GET /v1/baskets/bk_FZ55JFMWNS 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:02.079Z GET /v1/deliveries/R7KQ2M 200 demo@example.test "null" origin=http://127.0.0.1:8223
+2026-12-23T03:50:06.084Z GET /v1/deliveries/R7KQ2M 200 demo@example.test "null" origin=http://127.0.0.1:8223
+# act shares the trip
+2026-12-23T03:50:07.715Z POST /v1/deliveries/R7KQ2M/share 201 demo@example.test "null" origin=http://127.0.0.1:8223
+# load /t/xcwpcx9jtbw2ekmh
+2026-12-23T03:50:08.715Z GET /t/xcwpcx9jtbw2ekmh 200 anonymous "null"
+2026-12-23T03:50:08.721Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:50:08.723Z GET /v1/baskets/bk_FZ55JFMWNS 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:08.746Z GET /v1/shared/xcwpcx9jtbw2ekmh 200 demo@example.test "null" origin=http://127.0.0.1:8223
+# load /account
+2026-12-23T03:50:09.734Z GET /account 200 anonymous "null"
+2026-12-23T03:50:09.742Z GET /config/runtime.json 200 anonymous "null"
+2026-12-23T03:50:09.743Z GET /v1/baskets/bk_FZ55JFMWNS 200 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:09.778Z GET /v1/me/addresses 200 demo@example.test "null" origin=http://127.0.0.1:8222
+# act deletes the account
+2026-12-23T03:50:10.885Z DELETE /v1/me 204 demo@example.test "null" origin=http://127.0.0.1:8222
+2026-12-23T03:50:10.913Z GET /v3/kitchens 200 anonymous "null" origin=http://127.0.0.1:8221
