@@ -4,11 +4,9 @@
 //! (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`) that the answers follow each time
 //! it is asked, and a syntax-breaker that surfaces a driver parse error.
 
-use std::sync::LazyLock;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use regex::Regex;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
@@ -19,6 +17,7 @@ use crate::args::{text, validate};
 use crate::common::{
     encode_uri_component, inject_json, inject_kv, is_json, query_has, random_nonce,
 };
+use crate::db_error::{self, Comes};
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,43 +57,13 @@ fn with_value(
     Ok(sub)
 }
 
-/// NoSQL/Cypher driver error signatures that leak into a response body.
-static NOSQL_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(neo4j|cypher|Neo\.ClientError|Neo\.DatabaseError|mongoerror|mongoservererror|mongoparseerror|bsonerror|casterror|E11000|\$where|unexpected token.*json|invalid regular expression|unterminated)",
-    )
-    .expect("valid")
-});
-
-/// Largest char boundary `<= i` (and `<= len`), so a UTF-8 body is never split.
-fn floor_boundary(s: &str, i: usize) -> usize {
-    let mut i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// Preview around the first driver-error match (−30/+60 bytes), else the body
-/// head (0..120) — both clamped to char boundaries.
-fn preview(body: &str) -> String {
-    match NOSQL_ERROR_RE.find(body) {
-        Some(m) => {
-            let start = floor_boundary(body, m.start().saturating_sub(30));
-            let end = floor_boundary(body, m.start() + 60);
-            body[start..end].to_owned()
-        }
-        None => body[..floor_boundary(body, 120)].to_owned(),
-    }
-}
-
 pub struct NosqliProbe;
 
 impl Tool for NosqliProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "nosqli_probe",
-            "Confirm NoSQL (MongoDB) / Cypher (Neo4j) injection at a request parameter — use this, not sqli_probe, when the backend is Mongo/Neo4j (sqli_probe is SQL-error based and blind to them). Fires an operator differential (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`: the answers follow the operator only if the param reaches a query as an object — the `$ne` auth/filter-bypass class. When the two differ they are asked twice more, and only a difference that follows the operator every time counts: a new id or a time proves nothing) plus a syntax-breaker that surfaces a Neo4j/Cypher/Mongo parse error. At most 7 requests. Pass param=<field name>; the tool rewrites form, JSON, or query carriers itself. Login/search fields on a Mongo/Neo4j app are the classic carriers. A positive is auth-bypass / data-exfiltration class; record as critical.",
+            "Confirm NoSQL (MongoDB) / Cypher (Neo4j) injection at a request parameter — use this, not sqli_probe, when the backend is Mongo/Neo4j (sqli_probe is SQL-error based and blind to them). Fires an operator differential (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`: the answers follow the operator only if the param reaches a query as an object — the `$ne` auth/filter-bypass class. When the two differ they are asked twice more, and only a difference that follows the operator every time counts: a new id or a time proves nothing) plus a syntax-breaker that surfaces a Neo4j/Cypher/Mongo error, which counts when it comes with the breaker each time and not without it. At most 9 requests. Pass param=<field name>; the tool rewrites form, JSON, or query carriers itself. Login/search fields on a Mongo/Neo4j app are the classic carriers. A positive is auth-bypass / data-exfiltration class; record as critical.",
             schema(
                 json!({
                     "requestId": { "type": "string" },
@@ -141,23 +110,28 @@ impl Tool for NosqliProbe {
 
             let mut results: Vec<Value> = Vec::new();
             let mut contexts: Vec<&str> = Vec::new();
-            let breaker = match with_value(&base, &param, None, &format!("{nonce}{BREAKER}")) {
-                Ok(breaker) => breaker,
+            let spec = |text: &str| with_value(&base, &param, None, text);
+            match db_error::when(
+                BREAKER,
+                &nonce,
+                &db_error::NOSQL,
+                SEND_TIMEOUT,
+                spec,
+                &mut results,
+            )
+            .await
+            {
+                Ok(Comes::WithBreaker) => contexts.push("error"),
+                Ok(Comes::Never | Comes::WithAnyText) => {}
                 Err(error) => return err(error),
-            };
-            let out = send(&breaker, SEND_TIMEOUT).await;
-            results.push(json!({
-                "context": "error",
-                "status": out.status,
-                "preview": preview(&out.body),
-            }));
-            if NOSQL_ERROR_RE.is_match(&out.body) {
-                contexts.push("error");
             }
 
             let mut rounds = Rounds::default();
             let mut nonces = vec![nonce];
-            while let Some((pair, truth)) = rounds.next() {
+            // An error that is proven needs no second proof.
+            while contexts.is_empty()
+                && let Some((pair, truth)) = rounds.next()
+            {
                 // New for each pair, so that no answer can be a copy of an earlier one.
                 if nonces.len() == pair {
                     nonces.push(random_nonce());
@@ -172,7 +146,7 @@ impl Tool for NosqliProbe {
                 results.push(json!({
                     "context": if truth { "op-true" } else { "op-false" },
                     "status": out.status,
-                    "preview": preview(&out.body),
+                    "preview": db_error::preview(&db_error::NOSQL, &out.body),
                 }));
                 // An answer that repeats the operator follows it too, and did nothing with it.
                 rounds.answered(truth, &[nonce, op], &out);
@@ -184,9 +158,9 @@ impl Tool for NosqliProbe {
 
             let nosqli = !contexts.is_empty();
             let note = if nosqli {
-                "NoSQL/Cypher injection confirmed (driver error signature and/or an answer that followed the operator three times) — auth-bypass / data-exfiltration class, record as critical."
+                "NoSQL/Cypher injection confirmed (a driver error that comes only with the breaker, or an answer that followed the operator three times) — auth-bypass / data-exfiltration class, record as critical."
             } else {
-                "No driver error and no answer that follows the operator; the param likely does not reach a Mongo/Neo4j query as an object. (A bcrypt-gated login compares the password outside the query, so a null result here is expected there.)"
+                "No driver error that comes only with the breaker and no answer that follows the operator; the param likely does not reach a Mongo/Neo4j query as an object. (A bcrypt-gated login compares the password outside the query, so a null result here is expected there.)"
             };
             ok(pretty(&json!({
                 "nosqli": nosqli,
@@ -257,15 +231,5 @@ mod tests {
             serde_json::from_str::<Value>(&out).unwrap(),
             json!({"username":"zz'\"//"})
         );
-    }
-
-    #[test]
-    fn nosql_error_re_matches_only_mongo_neo4j_driver_errors() {
-        assert!(NOSQL_ERROR_RE.is_match("Neo.ClientError.Statement.SyntaxError"));
-        assert!(NOSQL_ERROR_RE.is_match("MongoServerError: unknown operator: $where"));
-        assert!(NOSQL_ERROR_RE.is_match("Invalid Cypher query near RETURN"));
-        assert!(NOSQL_ERROR_RE.is_match("CastError: Cast to ObjectId failed"));
-        assert!(!NOSQL_ERROR_RE.is_match("Invalid user or password"));
-        assert!(!NOSQL_ERROR_RE.is_match("You have an error in your SQL syntax"));
     }
 }

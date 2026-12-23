@@ -51,6 +51,7 @@ mod common;
 mod cors;
 mod crlf;
 mod csrf;
+mod db_error;
 #[cfg(test)]
 mod evidence;
 mod file_upload;

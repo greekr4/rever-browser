@@ -239,3 +239,112 @@ async fn a_filter_that_takes_the_operator_is_a_nosql_injection_and_one_that_name
     assert_eq!(result["nosqli"], false, "{result}");
     assert_eq!(strict.sent(), 3);
 }
+
+// ── injection: an error has to be one of a database, and come with the quote ─
+
+/// A search that answers `error(text, call)`, or how many it found when there is none.
+fn searching_site(error: impl Fn(&str, usize) -> Option<String> + Send + Sync + 'static) -> Site {
+    let calls = AtomicUsize::new(0);
+    let site = Site::new(move |asked| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        match error(field(asked, "q").as_str().unwrap(), call) {
+            Some(error) => (400, json!({ "error": error }).to_string()),
+            None => (200, json!({ "found": 0 }).to_string()),
+        }
+    });
+    site.captured("r", "POST /search", Some(r#"{"q":"a"}"#), "{}");
+    site
+}
+
+#[tokio::test]
+async fn a_search_box_with_a_parser_of_its_own_is_no_injection() {
+    let args = json!({ "requestId": "r", "param": "q" });
+    let parser = |text: &str, _: usize| {
+        let at = text.find('\'')?;
+        Some(format!(
+            "Syntax error: unclosed quotation at position {at}, unterminated string"
+        ))
+    };
+    // The error comes with every text, so the quote is not what it is about.
+    let typed = |text: &str, _: usize| {
+        Some(format!(
+            "PostgresError: invalid input syntax for type integer: \"{text}\""
+        ))
+    };
+    // The database was busy for one call.
+    let busy = |_: &str, call: usize| {
+        (call == 0).then(|| "sqlite3.OperationalError: database is locked".to_owned())
+    };
+    for (site, sent) in [
+        (searching_site(parser), 3),
+        (searching_site(typed), 4),
+        (searching_site(busy), 5),
+    ] {
+        let result = site.check("sqli_probe", args.clone()).await;
+        assert_eq!(result["sqli"], false, "{result}");
+        assert_eq!(site.sent(), sent, "{result}");
+        let result = site.check("nosqli_probe", args.clone()).await;
+        assert_eq!(result["nosqli"], false, "{result}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_of_a_database_that_comes_only_with_the_quote_is_an_injection() {
+    let args = json!({ "requestId": "r", "param": "q" });
+    // The error quotes the text, which is another one each time.
+    let site = searching_site(|text, _| {
+        let error = format!("near \"{}\": syntax error", text.trim_end_matches('\''));
+        text.contains('\'').then_some(error)
+    });
+    let result = site.check("sqli_probe", args.clone()).await;
+    assert_eq!(result["contexts"], json!(["error"]), "{result}");
+
+    let site = searching_site(|text, _| {
+        let error = format!("unterminated quoted string at or near \"'{text}'\"");
+        text.contains('\'').then_some(error)
+    });
+    let result = site.check("sqli_probe", args.clone()).await;
+    assert_eq!(result["sqli"], true, "{result}");
+    assert_eq!(result["contexts"], json!(["error"]));
+    assert_eq!(site.sent(), 3);
+
+    // The value stands in the query as a number, and the page only names the driver.
+    let site = Site::new(|asked| {
+        static QUERY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\d+(?: AND (\d+)\*(\d+)=(\d+))?$").unwrap());
+        let id = field(asked, "id");
+        let Some(query) = QUERY.captures(id.as_str().unwrap()) else {
+            return (200, "<b>Warning</b>: mysqli_result expected".to_owned());
+        };
+        let number = |at: usize| {
+            query
+                .get(at)
+                .map_or(0, |n| n.as_str().parse::<u64>().unwrap())
+        };
+        let holds = number(1) * number(2) == number(3);
+        (
+            200,
+            if holds {
+                "<h1>Mug</h1>"
+            } else {
+                "<h1>Not found</h1>"
+            }
+            .to_owned(),
+        )
+    });
+    site.captured("n", "POST /product", Some(r#"{"id":"5"}"#), "<h1>Mug</h1>");
+    let number = json!({ "requestId": "n", "param": "id" });
+    let result = site.check("sqli_probe", number).await;
+    assert_eq!(result["sqli"], true, "{result}");
+    assert_eq!(result["contexts"], json!(["boolean"]));
+    assert_eq!(site.sent(), 8);
+
+    let site = searching_site(|text, _| {
+        let error = "MongoServerError: SyntaxError: unterminated string literal";
+        text.contains('\'').then(|| error.to_owned())
+    });
+    let result = site.check("nosqli_probe", args).await;
+    assert_eq!(result["nosqli"], true, "{result}");
+    assert_eq!(result["contexts"], json!(["error"]));
+    assert_eq!(site.sent(), 3);
+}

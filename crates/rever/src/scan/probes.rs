@@ -33,7 +33,7 @@ pub struct Probe {
 }
 
 /// Fields of one request body the machine probes at most: six tools and about 28
-/// requests go to each (at most 36, when the answers follow a condition), and a saved
+/// requests go to each (at most 40, when the answers show a sign), and a saved
 /// document can hold thousands of them.
 pub(super) const BODY_FIELD_CAP: usize = 20;
 
