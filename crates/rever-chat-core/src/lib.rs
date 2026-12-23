@@ -19,13 +19,15 @@ mod test_risky_tools;
 ///
 /// Requests are ACP `RequestPermissionRequest` values as rever-agent emits them
 /// (`{ sessionId, toolCall: { toolCallId, title, rawInput }, options: [...] }`).
-/// Each method has the meaning of the TypeScript function of the same name.
+/// Each method has the meaning of the TypeScript function of the same name, unless its
+/// own comment says otherwise.
 pub trait RiskyTools {
     /// `SHELL_HTTP_TOOL`: the pseudo tool id of a shell command that sends HTTP itself.
     fn shell_http_tool(&self) -> &str;
     /// The matched risky tool id, or `None` when the request may be auto-approved.
     fn matched_risky_tool(&self, req: &Value) -> Option<String>;
-    /// The gated tool id (either list, whatever the method), or `None`.
+    /// The gated tool (either list, whatever the method) a session grant of this request
+    /// is kept under, or `None` when no grant covers the request.
     fn gated_tool_name(&self, req: &Value) -> Option<String>;
     /// The host a tool input targets, from the request's `toolCall.rawInput`.
     fn extract_target_host(&self, raw_input: Option<&Value>) -> Option<String>;

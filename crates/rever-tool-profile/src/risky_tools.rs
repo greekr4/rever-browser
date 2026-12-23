@@ -703,8 +703,23 @@ pub fn gated_tool_name(req: &Value) -> Option<&'static str> {
         .find(|t| hay.contains(t))
 }
 
+/// Whether a yes may only be for this one request: it is for a gated tool, or it has
+/// `revb` in it. Codex keeps an "always" as a rule for every line that begins the
+/// same way, and a call of a gated tool can be one of those.
 pub fn is_gated_tool_request(req: &Value) -> bool {
-    gated_tool_name(req).is_some()
+    gated_tool_name(req).is_some() || risky_haystack(req).contains("revb")
+}
+
+/// The gated tool that "allow for this session" covers on this request: the request is
+/// one call of that tool and nothing else. For a shell line that means its only `revb`
+/// command ([`own_cli_command`]). `None` for every other line: it is asked about each time.
+pub fn session_grant_tool(req: &Value) -> Option<&'static str> {
+    let tool = gated_tool_name(req)?;
+    let called = match raw_input_of(req).and_then(shell_command_of) {
+        Some(line) => call_of(own_cli_command(line)?)?.0,
+        None => template_text(tool_call_of(req)?.get("title")),
+    };
+    (called == tool).then_some(tool)
 }
 
 fn options(req: &Value) -> &[Value] {
@@ -743,13 +758,22 @@ pub fn find_reject_option(req: &Value) -> String {
 // The allow option to use when approving: allow_once for gated tools,
 // otherwise allow_always (so ordinary tools don't re-prompt every call).
 pub fn choose_allow_option(req: &Value) -> String {
-    let preferred = if is_gated_tool_request(req) {
-        option_of_kind(req, "allow_once")
+    if is_gated_tool_request(req) {
+        allow_once_option(req)
     } else {
-        option_of_kind(req, "allow_always")
-    };
+        allow_option(req, "allow_always")
+    }
+}
+
+/// The allow option for this one request. Codex keeps an "always" as a rule for every
+/// line that begins the same way, and those lines are not asked about any more.
+pub fn allow_once_option(req: &Value) -> String {
+    allow_option(req, "allow_once")
+}
+
+fn allow_option(req: &Value, preferred: &str) -> String {
     // An empty id is falsy in the TypeScript and falls through too.
-    match preferred {
+    match option_of_kind(req, preferred) {
         Some(id) if !id.is_empty() => id.to_owned(),
         _ => option_with_prefix(req, "allow"),
     }
@@ -1044,6 +1068,21 @@ mod tests {
             sanitize_selection(&req("x", "burst_send"), "allow_always"),
             "allow"
         );
+    }
+
+    #[test]
+    fn a_yes_to_a_line_of_the_apps_cli_is_never_a_lasting_one() {
+        for line in [
+            "revb run steps.json",
+            "cd /a && 'revb' upgrade",
+            "re\"vb\" run a",
+        ] {
+            let r = bash(line);
+            assert!(is_gated_tool_request(&r), "{line}");
+            assert_eq!(sanitize_selection(&r, "allow_always"), "allow", "{line}");
+        }
+        let other = bash("npm test");
+        assert_eq!(sanitize_selection(&other, "allow_always"), "allow_always");
     }
 
     #[test]

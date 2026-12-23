@@ -5,9 +5,10 @@
 //! already ported in rever-agent. Not ported yet: the initialize handshake and
 //! model list, set_model, interrupt, and the permission prompt.
 //! The app's tools are the `revb` CLI, so the only Bash requests auto-approved are
-//! a single `revb` command the risky-tool rules do not gate: the agent can read the
-//! capture and drive the page, but anything else — a second command, a pipe, attack
-//! traffic — is asked about or refused.
+//! lines of `revb` commands that run without asking and that the risky-tool rules do not
+//! gate ([`line_runs_without_asking`]): the agent can read the capture and drive the
+//! page, but anything else (another program, a file, attack traffic) is asked about or
+//! refused.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -309,9 +310,17 @@ fn auto_allowed(request: &Value) -> bool {
     if allow.is_some_and(|allow| !allow_list_allows(command, allow)) {
         return false;
     }
-    let risky = is_risky_tool_request(&to_permission_request(SESSION_ID, request));
     let redteam = REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed);
-    !risky || redteam
+    redteam || line_runs_without_asking(&to_permission_request(SESSION_ID, request))
+}
+
+/// Whether a chat answers an agent's permission request with yes by itself, whichever
+/// agent it is: the request is for a shell line of the app's own CLI without a risky tool.
+pub(crate) fn line_runs_without_asking(ask: &Value) -> bool {
+    ask.pointer("/toolCall/rawInput/command")
+        .and_then(Value::as_str)
+        .is_some_and(is_own_cli)
+        && !is_risky_tool_request(ask)
 }
 
 /// Remove the wrapper written by older builds, leaving custom launchers alone.

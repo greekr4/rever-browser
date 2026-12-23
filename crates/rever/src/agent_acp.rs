@@ -15,12 +15,12 @@ use rever_agent::acp_models::model_state_from_session;
 use rever_agent::agent_env::agent_env;
 use rever_agent::claude_cli::ClaudeCliFinder;
 use rever_chat_core::acp_permission::RequestPermissionResponse;
-use rever_tool_profile::risky_tools::{choose_allow_option, is_risky_tool_request};
+use rever_tool_profile::risky_tools::allow_once_option;
 use serde_json::{Value, json};
 
 use rever_agent::claude_cli_protocol::REVER_CLI_GUIDE;
 
-use crate::agent::{AgentEvent, ChatAgent, Outbox, PermissionAsk};
+use crate::agent::{AgentEvent, ChatAgent, Outbox, PermissionAsk, line_runs_without_asking};
 
 /// The version of the protocol this client speaks.
 const PROTOCOL_VERSION: u64 = 1;
@@ -119,12 +119,12 @@ impl AcpState {
         let (mut out, mut events) = (Vec::new(), Vec::new());
         let id = message.get("id").filter(|id| !id.is_null());
         match (message["method"].as_str(), id) {
-            // The agent asks before a tool runs. A risky one is put to the user; the
-            // rest are allowed here.
+            // The agent asks before a tool runs. What the Claude chat runs without asking
+            // is allowed here too, once. Everything else is put to the user.
             (Some("session/request_permission"), Some(id)) => {
                 let params = &message["params"];
                 let reply = |id: &Value, outcome: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
-                if is_risky_tool_request(params) {
+                if !line_runs_without_asking(params) {
                     let (outbox, id) = (self.outbox.clone(), id.clone());
                     events.push(AgentEvent::Permission(PermissionAsk {
                         request: params.clone(),
@@ -134,7 +134,7 @@ impl AcpState {
                         }),
                     }));
                 } else {
-                    let option = choose_allow_option(params);
+                    let option = allow_once_option(params);
                     out.push(reply(
                         id,
                         json!({ "outcome": "selected", "optionId": option }),
@@ -471,7 +471,7 @@ mod tests {
     fn picks_allow_for_permission_request_and_rejects_unknown_requests() {
         let mut state = state();
         let ask = json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
-            "toolCall": { "title": "list_requests" },
+            "toolCall": { "rawInput": { "command": "revb call list_requests" } },
             "options": [
                 { "optionId": "allow", "kind": "allow_once" },
                 { "optionId": "reject", "kind": "reject_once" },
@@ -485,6 +485,70 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 8, "method": "fs/read_text_file", "params": {} });
         let (out, _) = state.handle(&other);
         assert_eq!(out[0]["error"]["code"], -32601);
+    }
+
+    /// Codex asking to run `command`, as codex-acp 2.14 writes it.
+    fn codex_ask(command: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "codex-1",
+            "toolCall": {
+                "toolCallId": "c1", "kind": "execute", "status": "pending",
+                "title": command, "rawInput": { "command": command, "cwd": "/tmp/w" },
+            },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Yes, proceed" },
+                { "optionId": "accept_execpolicy_amendment", "kind": "allow_always",
+                  "name": "Yes, and don't ask again for commands that start with `revb`" },
+                { "optionId": "cancel", "kind": "reject_once", "name": "No" },
+            ],
+        } })
+    }
+
+    #[test]
+    fn codex_runs_the_apps_own_lines_without_asking_and_one_at_a_time() {
+        for line in [
+            "revb list",
+            "revb describe browser_click",
+            "revb call browser_click '{\"key\":\"value\"}'",
+            "cd /a && revb call list_requests '{}' 2>&1 | head -40",
+        ] {
+            let (out, events) = state().handle(&codex_ask(line));
+            assert!(events.is_empty(), "{line}: {events:?}");
+            assert_eq!(
+                out[0]["result"]["outcome"]["optionId"], "allow_once",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_asks_about_the_lines_the_claude_chat_asks_about() {
+        let mut asks: Vec<Value> = [
+            "revb run steps.json",
+            "revb eval page.js",
+            "revb install",
+            "revb upgrade",
+            "ls",
+            "python3 build.py",
+            "revb list && ls",
+            "revb call payload_probe '{}'",
+        ]
+        .map(codex_ask)
+        .to_vec();
+        // An edit names no line, and neither does a call of another tool.
+        for title in ["Edit files", "Additional sandbox permissions"] {
+            let mut ask = codex_ask("");
+            ask["params"]["toolCall"] = json!({ "toolCallId": "c1", "title": title });
+            asks.push(ask);
+        }
+        for ask in asks {
+            let (out, events) = state().handle(&ask);
+            assert!(out.is_empty(), "answered at once: {ask}");
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Permission(_)]),
+                "{ask}"
+            );
+        }
     }
 
     /// The agent asking to run a tool the rules call risky.
