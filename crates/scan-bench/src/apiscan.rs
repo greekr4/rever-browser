@@ -1504,6 +1504,9 @@ fn hide_window(pid: u32) -> bool {
     })
 }
 
+/// How long the app may take for each step of its start.
+const APP_START: Duration = Duration::from_secs(60);
+
 /// Start the scan and wait for its last `[scan]` line.
 fn scan(
     options: &ApiOptions,
@@ -1514,23 +1517,21 @@ fn scan(
     earlier: &mut Vec<Value>,
 ) -> Result<Scan, String> {
     let endpoint = user_data.join("control-endpoint.json");
-    let mut waited = Duration::ZERO;
-    while !endpoint.is_file() {
-        if app.exited() || waited >= Duration::from_secs(60) {
-            return Err(format!(
-                "the app published no control endpoint. Its last words: {}",
-                app.tail()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        waited += Duration::from_millis(200);
+    if !app.shows(APP_START, |_| endpoint.is_file()) {
+        return Err(format!(
+            "the app published no control endpoint. Its last words: {}",
+            app.tail()
+        ));
     }
     // The first page is still loading when the endpoint appears.
     std::thread::sleep(Duration::from_secs(3));
     // Without the line the build ignored the model and its workers would run on the
-    // app's default model, which costs paid tokens: no scan starts.
+    // app's default model, which costs paid tokens: no scan starts. On a busy Mac the
+    // app prints it long after the endpoint.
     let agent = Agent::of(&options.model)?;
-    if !hook_confirmed(&app.stderr(), agent, &options.model) {
+    if !app.shows(APP_START, |app| {
+        hook_confirmed(&app.stderr(), agent, &options.model)
+    }) {
         return Err(format!(
             "the test build did not confirm its {agent:?} scan hook for {}: is it a build with test hooks?",
             options.model

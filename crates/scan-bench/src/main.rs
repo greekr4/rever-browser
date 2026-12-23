@@ -1010,6 +1010,18 @@ impl App {
         self.child.try_wait().ok().flatten().is_some()
     }
 
+    /// Wait until `shown`. False when that took longer than `within` or the app ended.
+    fn shows(&mut self, within: Duration, shown: impl Fn(&Self) -> bool) -> bool {
+        let started = Instant::now();
+        while !shown(self) {
+            if self.exited() || started.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+
     /// Its last stderr lines, for an error message.
     fn tail(&self) -> String {
         self.stderr
@@ -1246,6 +1258,20 @@ mod tests {
             .status()
             .expect("kill -0");
         assert!(!alive.success(), "the app process outlived its App");
+    }
+
+    #[test]
+    fn the_start_of_a_slow_app_is_waited_for_and_its_end_is_not() {
+        let app = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stderr(Stdio::piped());
+            App::spawn(command).expect("an app")
+        };
+        let ready = |app: &App| app.stderr().contains("ready");
+        let minute = Duration::from_secs(60);
+        assert!(app("sleep 1; echo ready >&2; exec sleep 30").shows(minute, ready));
+        assert!(!app("echo booting >&2").shows(minute, ready));
+        assert!(!app("exec sleep 30").shows(Duration::from_millis(300), ready));
     }
 
     #[test]
