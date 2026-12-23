@@ -1,0 +1,486 @@
+//! Several API scans of several copies, one after the other, and one table of them.
+//!
+//! One run says little: the same scan finds more one time and less the next. A round
+//! shows the lowest, the median and the highest of the runs that count.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::{apiscan, grouped};
+
+const USAGE: &str = "usage: scan-bench round --runs N <site or run folder>... [flags of api]";
+
+/// The flags of `api` that take no value.
+const SWITCHES: [&str; 2] = ["--no-explore", "--sign-in"];
+
+/// What the arguments of a round ask for.
+#[derive(Debug, PartialEq)]
+struct Asked {
+    runs: usize,
+    sites: Vec<String>,
+    /// Handed to every run as they are.
+    flags: Vec<String>,
+}
+
+fn asked(args: &[String]) -> Result<Asked, String> {
+    let mut asked = Asked {
+        runs: 0,
+        sites: Vec::new(),
+        flags: Vec::new(),
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with("--") {
+            asked.sites.push(arg.clone());
+            continue;
+        }
+        if SWITCHES.contains(&arg.as_str()) {
+            asked.flags.push(arg.clone());
+            continue;
+        }
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{USAGE}: {arg} needs a value"))?;
+        if arg == "--runs" {
+            asked.runs = value
+                .parse()
+                .map_err(|_| format!("{USAGE}: --runs is a number"))?;
+        } else {
+            asked.flags.extend([arg.clone(), value.clone()]);
+        }
+    }
+    if asked.runs == 0 || asked.sites.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    Ok(asked)
+}
+
+/// The runs of one copy.
+#[derive(Default)]
+struct Site {
+    name: String,
+    /// The `score.json` of every run that was scored.
+    scores: Vec<Value>,
+    /// Why the others have none.
+    failed: Vec<String>,
+}
+
+/// `round --runs N <site>... [flags]`. Every site is scanned once before any is scanned
+/// again, never two at once. A run that fails does not end the round, a limit of the
+/// subscription does. A finished run folder in place of a site is a run of a round that
+/// was stopped: it goes into the table and its site needs one run less.
+pub fn run(args: &[String], root: &Path) -> Result<(), String> {
+    let asked = asked(args)?;
+    let mut sites: Vec<Site> = Vec::new();
+    let mut options = Vec::new();
+    for name in &asked.sites {
+        let score = Path::new(name).join("score.json");
+        if let Ok(text) = std::fs::read_to_string(&score) {
+            let score: Value = serde_json::from_str(&text)
+                .map_err(|error| format!("{}: {error}", score.display()))?;
+            let name = score["site"].as_str().unwrap_or_default().to_owned();
+            site(&mut sites, &name).scores.push(score);
+            continue;
+        }
+        let args: Vec<String> = [name.clone()]
+            .into_iter()
+            .chain(asked.flags.iter().cloned())
+            .collect();
+        // Every site is read before the first run, so a wrong name costs nothing.
+        options.push((name, apiscan::api_options(&args, root)?));
+        site(&mut sites, name);
+    }
+    let mut stopped = None;
+    'round: for number in 1..=asked.runs {
+        for (name, options) in &options {
+            let site = site(&mut sites, name);
+            if site.scores.len() + site.failed.len() >= number {
+                continue;
+            }
+            println!("\n== round: run {number} of {} of {name} ==", asked.runs);
+            let limit = match apiscan::run_scored(options, root) {
+                Ok(score) => {
+                    let limit = score["limit"].is_object().then(|| score["limit"].clone());
+                    site.scores.push(score);
+                    limit
+                }
+                Err(failed) => {
+                    eprintln!("no score: {}", failed.why);
+                    site.failed.push(failed.why);
+                    failed.limit.map(|limit| serde_json::json!(limit))
+                }
+            };
+            if limit.is_some() {
+                stopped = limit;
+                break 'round;
+            }
+        }
+    }
+    print!("\n{}", table(&sites));
+    match stopped {
+        None => Ok(()),
+        Some(limit) => Err(format!(
+            "the round stopped at the {} limit of the subscription. It opens again at {}. \
+             Name the finished run folders beside the sites to go on",
+            limit["window"].as_str().unwrap_or("unknown"),
+            limit["resets_at"]
+                .as_str()
+                .unwrap_or("a time the CLI did not name")
+        )),
+    }
+}
+
+fn site<'a>(sites: &'a mut Vec<Site>, name: &str) -> &'a mut Site {
+    let at = sites.iter().position(|site| site.name == name);
+    let at = at.unwrap_or_else(|| {
+        sites.push(Site {
+            name: name.to_owned(),
+            ..Site::default()
+        });
+        sites.len() - 1
+    });
+    &mut sites[at]
+}
+
+/// The lowest, the median and the highest. The median of an even number of runs is the
+/// lower one of the two in the middle, so that every figure is one of a real run.
+fn spread(mut values: Vec<u64>) -> [u64; 3] {
+    values.sort_unstable();
+    match values.as_slice() {
+        [] => [0; 3],
+        all => [all[0], all[(all.len() - 1) / 2], all[all.len() - 1]],
+    }
+}
+
+/// `9 11 12 of 20`.
+fn of(spread: [u64; 3], expected: u64) -> String {
+    let [low, median, high] = spread;
+    format!("{low} {median} {high} of {expected}")
+}
+
+/// The table of a round. Only runs that count are in its figures.
+fn table(sites: &[Site]) -> String {
+    const HOWS: [&str; 3] = ["load", "action", "source"];
+    let number = |score: &Value, path: &str| score.pointer(path).and_then(Value::as_u64);
+    let mut rows = vec![
+        [
+            "site",
+            "runs",
+            "found",
+            "on load",
+            "by action",
+            "in source",
+            "GraphQL operations",
+            "tokens",
+            "seconds",
+            "app MB",
+            "CLI MB",
+        ]
+        .map(str::to_owned),
+    ];
+    let mut notes = String::new();
+    // Found, each `how` and the operations: the spreads and the expected of all sites.
+    let mut totals = [([0; 3], 0); 5];
+    let (mut tokens, mut secs, mut app, mut cli) = (0, 0, 0, 0);
+    for site in sites {
+        let counted: Vec<&Value> = site
+            .scores
+            .iter()
+            .filter(|score| score["counts"] == true)
+            .collect();
+        let runs = format!(
+            "{} of {}",
+            counted.len(),
+            site.scores.len() + site.failed.len()
+        );
+        let all = |path: &str| -> Vec<u64> {
+            counted
+                .iter()
+                .filter_map(|score| number(score, path))
+                .collect()
+        };
+        let figure = |found: &str, expected: &str| {
+            (
+                spread(all(found)),
+                all(expected).into_iter().max().unwrap_or(0),
+            )
+        };
+        let figures = [
+            figure("/found", "/expected"),
+            figure("/by_how/load/found", "/by_how/load/expected"),
+            figure("/by_how/action/found", "/by_how/action/expected"),
+            figure("/by_how/source/found", "/by_how/source/expected"),
+            figure("/operations/called", "/operations/expected"),
+        ];
+        for (total, figure) in totals.iter_mut().zip(figures) {
+            total
+                .0
+                .iter_mut()
+                .zip(figure.0)
+                .for_each(|(sum, one)| *sum += one);
+            total.1 += figure.1;
+        }
+        let cell = |(spread, expected): ([u64; 3], u64)| match expected {
+            0 => "-".to_owned(),
+            expected => of(spread, expected),
+        };
+        let median = |path: &str| spread(all(path))[1];
+        let highest = |path: &str| spread(all(path))[2];
+        let (used, took) = (median("/tokens"), median("/duration_secs"));
+        let memory = (highest("/peak_footprint_mb"), highest("/peak_cli_mb"));
+        tokens += used;
+        secs += took;
+        app = app.max(memory.0);
+        cli = cli.max(memory.1);
+        let [found, load, action, source, operations] = figures.map(cell);
+        rows.push([
+            site.name.clone(),
+            runs,
+            found,
+            load,
+            action,
+            source,
+            operations,
+            grouped(used),
+            grouped(took),
+            grouped(memory.0),
+            grouped(memory.1),
+        ]);
+        notes.push_str(&notes_of(site, &counted, &HOWS));
+    }
+    let cell = |(spread, expected): ([u64; 3], u64)| match expected {
+        0 => "-".to_owned(),
+        expected => of(spread, expected),
+    };
+    let [found, load, action, source, operations] = totals.map(cell);
+    rows.push([
+        "all".to_owned(),
+        String::new(),
+        found,
+        load,
+        action,
+        source,
+        operations,
+        grouped(tokens),
+        grouped(secs),
+        grouped(app),
+        grouped(cli),
+    ]);
+    format!(
+        "{}Found is lowest, median and highest of the runs that count. GraphQL operations are \
+         those the pages called: the scan lists their URL and does not name them. Tokens and \
+         seconds are medians, memory is the highest.\n{notes}",
+        aligned(&rows)
+    )
+}
+
+/// What the figures of a site do not show: what every run missed, what was wrong and
+/// which runs do not count.
+fn notes_of(site: &Site, counted: &[&Value], hows: &[&str]) -> String {
+    let mut notes = format!("\n{}\n", site.name);
+    let names = |score: &Value, field: &str| -> Vec<String> {
+        score[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    };
+    if let Some((first, others)) = counted.split_first() {
+        for how in hows {
+            let missed: Vec<String> = first["endpoints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|endpoint| endpoint["how"] == *how)
+                .filter_map(|endpoint| {
+                    let id = endpoint["id"].as_str()?.to_owned();
+                    let never = names(first, "missed").contains(&id)
+                        && others
+                            .iter()
+                            .all(|score| names(score, "missed").contains(&id));
+                    let mark = if endpoint["danger"] == true {
+                        " (danger)"
+                    } else {
+                        ""
+                    };
+                    never.then(|| format!("{id}{mark}"))
+                })
+                .collect();
+            if !missed.is_empty() {
+                notes.push_str(&format!(
+                    "  missed in every run, {how}: {}\n",
+                    missed.join(", ")
+                ));
+            }
+        }
+        let mut wrong = std::collections::BTreeMap::<String, usize>::new();
+        for name in counted.iter().flat_map(|score| names(score, "wrong")) {
+            *wrong.entry(name).or_default() += 1;
+        }
+        for (name, runs) in wrong {
+            notes.push_str(&format!(
+                "  wrong in {runs} of {} runs: {name}\n",
+                counted.len()
+            ));
+        }
+    }
+    for score in site.scores.iter().filter(|score| score["counts"] != true) {
+        notes.push_str(&format!(
+            "  {} does not count: {}\n",
+            score["run"].as_str().unwrap_or("a run"),
+            names(score, "not_counted").join("; ")
+        ));
+    }
+    for why in &site.failed {
+        notes.push_str(&format!("  a run without a score: {why}\n"));
+    }
+    notes
+}
+
+/// The rows as lines of one width a column.
+fn aligned<const N: usize>(rows: &[[String; N]]) -> String {
+    let width = |column: usize| rows.iter().map(|row| row[column].len()).max().unwrap_or(0);
+    let mut text = String::new();
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(column, cell)| format!("{cell:<0$}", width(column)))
+            .collect();
+        text.push_str(line.join("   ").trim_end());
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args(list: &str) -> Vec<String> {
+        list.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_round_takes_its_sites_and_hands_the_flags_of_api_on() {
+        let asked = asked(&args(
+            "--model claude-opus-5-6 --runs 3 exchange --sign-in tracker --pages 16",
+        ))
+        .expect("asked");
+        assert_eq!(asked.runs, 3);
+        assert_eq!(asked.sites, ["exchange", "tracker"]);
+        assert_eq!(
+            asked.flags,
+            args("--model claude-opus-5-6 --sign-in --pages 16")
+        );
+        for bad in [
+            "--runs 3",
+            "exchange",
+            "exchange --runs",
+            "exchange --runs x",
+        ] {
+            assert!(super::asked(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_median_is_the_figure_of_a_run() {
+        assert_eq!(spread(vec![12, 9, 11]), [9, 11, 12]);
+        assert_eq!(spread(vec![12, 9, 11, 10]), [9, 10, 12]);
+        assert_eq!(spread(Vec::new()), [0; 3]);
+    }
+
+    fn score(found: u64, missed: &[&str], wrong: &[&str]) -> Value {
+        json!({
+            "run": format!("run-{found}"), "counts": true, "not_counted": [],
+            "expected": 4, "found": found, "missed": missed, "wrong": wrong,
+            "by_how": {"load": {"found": found, "expected": 3}, "source": {"found": 0, "expected": 1}},
+            "tokens": found * 1_000, "duration_secs": 60 * found,
+            "peak_footprint_mb": 500 + found, "peak_cli_mb": 900,
+            "endpoints": [
+                {"id": "a", "how": "load"}, {"id": "b", "how": "load"},
+                {"id": "pay", "how": "load", "danger": true}, {"id": "s", "how": "source"}
+            ]
+        })
+    }
+
+    #[test]
+    fn the_table_shows_the_spread_of_the_runs_that_count_and_names_the_rest() {
+        let mut other = score(3, &["s"], &[]);
+        other["counts"] = json!(false);
+        other["not_counted"] = json!(["the sessions ran on claude-haiku-5-5"]);
+        let sites = [
+            Site {
+                name: "one".to_owned(),
+                scores: vec![
+                    score(1, &["b", "pay", "s"], &["GET /x"]),
+                    score(2, &["pay", "s"], &["GET /x"]),
+                    other,
+                ],
+                failed: vec!["the scan did not end in 1200 s".to_owned()],
+            },
+            Site {
+                name: "two".to_owned(),
+                scores: vec![{
+                    let mut score = score(2, &["pay", "s"], &[]);
+                    score["operations"] = json!({"expected": 20, "called": 14, "not_called": []});
+                    score
+                }],
+                failed: Vec::new(),
+            },
+        ];
+        let text = table(&sites);
+        let row = |name: &str| -> Vec<String> {
+            let line = text.lines().find(|line| line.starts_with(name));
+            line.expect("a row")
+                .split("   ")
+                .map(|cell| cell.trim().to_owned())
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        };
+        assert_eq!(
+            row("one"),
+            [
+                "one",
+                "2 of 4",
+                "1 1 2 of 4",
+                "1 1 2 of 3",
+                "-",
+                "0 0 0 of 1",
+                "-",
+                "1,000",
+                "60",
+                "502",
+                "900"
+            ]
+        );
+        assert_eq!(row("two")[6], "14 14 14 of 20");
+        assert_eq!(
+            row("all"),
+            [
+                "all",
+                "3 3 4 of 8",
+                "3 3 4 of 6",
+                "-",
+                "0 0 0 of 2",
+                "14 14 14 of 20",
+                "3,000",
+                "180",
+                "502",
+                "900"
+            ]
+        );
+        for line in [
+            "  missed in every run, load: pay (danger)",
+            "  missed in every run, source: s",
+            "  wrong in 2 of 2 runs: GET /x",
+            "  run-3 does not count: the sessions ran on claude-haiku-5-5",
+            "  a run without a score: the scan did not end in 1200 s",
+        ] {
+            assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+        }
+    }
+}

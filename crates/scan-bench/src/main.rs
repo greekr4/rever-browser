@@ -24,9 +24,11 @@
 //! checkout is with `REVER_BENCH_ROOT`.
 
 mod apiscan;
+mod claude;
 mod export;
 mod fake;
 mod logs;
+mod round;
 mod truth;
 
 use std::fs;
@@ -43,7 +45,7 @@ use truth::Truth;
 
 const USAGE: &str = "usage: scan-bench list | run <target> [--intensity redteam|probe|readonly] \
                      [--pages N] [--label NAME] [--fake] [--app PATH] [--timeout SECS] \
-                     | api <site> [flags] | export <run folder> [...] | \
+                     | api <site> [flags] | round --model M --runs N <site>... [flags] | export <run folder> [...] | \
                      export-score <run folder> [--cli OK/TOTAL] | \
                      rescore <run folder> [--key <ground-truth.json>]";
 const USAGE_API: &str = "usage: scan-bench api <site> [--pages N] [--no-explore] [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT] \
@@ -73,6 +75,8 @@ struct Scan {
     /// The most the app's footprint was while the scan ran, in kilobytes. An API
     /// scan samples it; a Red Team run does not.
     peak_footprint_kb: u64,
+    /// The same for the processes the app started, together.
+    peak_cli_kb: u64,
     /// How the test instance signed in before an API scan. A Red Team run does not.
     session: apiscan::Session,
 }
@@ -90,6 +94,7 @@ fn main() {
         Some("run") => options(&args[1..]).and_then(|options| run(&options, &root)),
         Some("api") => apiscan::api_options(&args[1..], &root)
             .and_then(|options| apiscan::run(&options, &root)),
+        Some("round") => round::run(&args[1..], &root),
         Some("export") => {
             export::options(&args[1..]).and_then(|options| export::run(&options, &root))
         }
@@ -261,6 +266,7 @@ fn scan(options: &Options, url: &str, user_data: &Path, app: &mut App) -> Result
         findings,
         stderr: app.stderr(),
         peak_footprint_kb: 0,
+        peak_cli_kb: 0,
         session: apiscan::Session::Anon,
     })
 }
@@ -704,6 +710,14 @@ fn agent_env(
             env.push(("REVER_TEST_KEYCHAIN", keychain.into()));
             env.push(("REVER_CLAUDE_CLI", claude.into()));
         }
+        // The login comes from the keychain that `claude::link_login` linked into the
+        // home of the run, so nothing but the CLI's path is handed on.
+        apiscan::Agent::Claude => {
+            let claude = claude_cli(outside).ok_or(
+                "a Claude run needs the Claude CLI: put claude on PATH or set REVER_CLAUDE_CLI",
+            )?;
+            env.push(("REVER_CLAUDE_CLI", claude.into()));
+        }
         apiscan::Agent::Codex => {
             let codex_home =
                 apiscan::bench_codex_home(outside.codex_home.as_deref(), &outside.home)?;
@@ -716,7 +730,7 @@ fn agent_env(
     Ok(env)
 }
 
-/// The Claude CLI a GLM instance runs: the one picked by hand, else `claude` on the
+/// The Claude CLI a GLM or Claude instance runs: the one picked by hand, else `claude` on the
 /// bench's `PATH`. An absolute path, so the instance's bare home does not matter.
 fn claude_cli(outside: &Outside) -> Option<PathBuf> {
     if let Some(picked) = outside.claude_cli.as_ref().filter(|cli| !cli.is_empty()) {
@@ -728,12 +742,17 @@ fn claude_cli(outside: &Outside) -> Option<PathBuf> {
         .find(|cli| cli.is_absolute() && cli.is_file())
 }
 
+/// [`claude_cli`] for this process.
+fn claude_program() -> Option<PathBuf> {
+    claude_cli(&Outside::of_this_process())
+}
+
 /// The variables among `names` that hold a key or a token, or that point a model CLI
 /// elsewhere (`ANTHROPIC_*`, `OPENAI_*`), and that `agent` does not need. A test
 /// instance gets no paid credential of the user's shell. GLM keeps `GLM_API_KEY`,
 /// which the app reads when the keychain has no GLM key; the app hands its workers
-/// the GLM base URL and token itself. Codex signs in from its `CODEX_HOME`. Only
-/// names are looked at.
+/// the GLM base URL and token itself. Codex signs in from its `CODEX_HOME`. A Claude
+/// run keeps [`claude::KEPT`] alone. Only names are looked at.
 fn key_names(
     agent: apiscan::Agent,
     names: impl IntoIterator<Item = std::ffi::OsString>,
@@ -741,17 +760,27 @@ fn key_names(
     names
         .into_iter()
         .filter(|name| {
-            let name = name.to_string_lossy().to_ascii_uppercase();
-            let key = ["_KEY", "_TOKEN"].iter().any(|end| name.ends_with(end))
-                || ["SECRET", "PASSWORD", "API_KEY", "AUTH_TOKEN"]
-                    .iter()
-                    .any(|part| name.contains(part))
-                || ["ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_"]
-                    .iter()
-                    .any(|start| name.starts_with(start));
-            key && !(agent == apiscan::Agent::Glm && name == "GLM_API_KEY")
+            let name = name.to_string_lossy();
+            if agent == apiscan::Agent::Claude {
+                return !claude::KEPT.contains(&&*name);
+            }
+            is_key_name(&name)
+                && !(agent == apiscan::Agent::Glm && name.eq_ignore_ascii_case("GLM_API_KEY"))
         })
         .collect()
+}
+
+/// Whether a variable of that name holds a key or a token, or points a model CLI
+/// elsewhere.
+fn is_key_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["_KEY", "_TOKEN"].iter().any(|end| name.ends_with(end))
+        || ["SECRET", "PASSWORD", "API_KEY", "AUTH_TOKEN"]
+            .iter()
+            .any(|part| name.contains(part))
+        || ["ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_"]
+            .iter()
+            .any(|start| name.starts_with(start))
 }
 
 /// The app, started on its own data directory so the user's own app is never touched.
@@ -801,7 +830,6 @@ impl App {
     /// workers run `model` on `agent`.
     fn start(
         app: &Path,
-        root: &Path,
         url: &str,
         user_data: &Path,
         home: &Path,
@@ -857,11 +885,17 @@ impl App {
                 return Err("Codex did not confirm the required model and effort".into());
             }
         }
+        if agent == apiscan::Agent::Claude {
+            let program = claude_program().ok_or("no Claude CLI")?;
+            claude::check_settings(&claude::managed_settings())?;
+            claude::check_login(&program, home)?;
+        }
         let mut command = Command::new(app);
         setup(&mut command);
         command
             .arg(url)
-            .current_dir(root)
+            // Not the checkout: the answer keys are in it.
+            .current_dir(user_data)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -942,9 +976,44 @@ impl App {
 /// A panic after the start must not leave the app on a data folder that is removed.
 impl Drop for App {
     fn drop(&mut self) {
+        // A model session outlives the app until its turn ends, and costs tokens.
+        let started = started_by(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if !started.is_empty() {
+            let _ = Command::new("kill")
+                .args(started.iter().map(u32::to_string))
+                .stderr(Stdio::null())
+                .status();
+        }
     }
+}
+
+/// The processes that `pid` started, and theirs.
+fn started_by(pid: u32) -> Vec<u32> {
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    descendants(&String::from_utf8_lossy(&out.stdout), pid)
+}
+
+/// The descendants of `pid` in a list of `pid ppid` lines.
+fn descendants(processes: &str, pid: u32) -> Vec<u32> {
+    let pairs: Vec<(u32, u32)> = processes
+        .lines()
+        .filter_map(|line| {
+            let (child, parent) = line.trim().split_once(char::is_whitespace)?;
+            Some((child.parse().ok()?, parent.trim().parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![pid];
+    let mut at = 0;
+    while let Some(parent) = found.get(at).copied() {
+        let children = pairs.iter().filter(|(_, of)| *of == parent);
+        found.extend(children.map(|(child, _)| *child));
+        at += 1;
+    }
+    found.split_off(1)
 }
 
 #[cfg(test)]
@@ -999,6 +1068,26 @@ mod tests {
                 .map(|name| name.to_string())
                 .collect::<Vec<_>>()
         );
+        // A Claude run hands on what is named, so a variable nobody thought of stays out.
+        let claude = removed(Agent::Claude);
+        assert!(
+            all_keys
+                .iter()
+                .all(|name| claude.contains(&name.to_string()))
+        );
+        assert!(claude.contains(&"CODEX_HOME".to_owned()));
+        assert!(
+            ["PATH", "LANG", "TMPDIR"]
+                .iter()
+                .all(|name| !claude.contains(&name.to_string()))
+        );
+    }
+
+    #[test]
+    fn the_processes_of_an_app_are_its_children_and_theirs() {
+        let processes = "  1  0\n 10  1\n 11 10\n 12 10\n 13 12\n 20  1\n";
+        assert_eq!(descendants(processes, 10), [11, 12, 13]);
+        assert!(descendants(processes, 20).is_empty());
     }
 
     #[test]
@@ -1034,6 +1123,14 @@ mod tests {
             [
                 ("REVER_TEST_SCAN_MODEL", "glm-5.4".into()),
                 ("REVER_TEST_KEYCHAIN", keychain.clone().into_os_string()),
+                ("REVER_CLAUDE_CLI", bin.join("claude").into_os_string()),
+            ]
+        );
+        // No keychain path for Claude: its login is linked into the home of the run.
+        assert_eq!(
+            env(Agent::Claude, "claude-opus-5-6", &outside).expect("Claude"),
+            [
+                ("REVER_TEST_SCAN_MODEL", "claude-opus-5-6".into()),
                 ("REVER_CLAUDE_CLI", bin.join("claude").into_os_string()),
             ]
         );

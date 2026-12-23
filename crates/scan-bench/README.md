@@ -8,6 +8,7 @@ a known answer and scores what the scan found.
 | `scan-bench list` | The Red Team targets that have a ground truth file |
 | `scan-bench run <target>` | A Red Team scan against `truth/<target>.json` |
 | `scan-bench api <site>` | An API scan against the answer key of a copy |
+| `scan-bench round --runs N <site>...` | Several API scans of several copies and one table of them |
 | `scan-bench export <run folder>` | The export check (see below) |
 | `scan-bench export-score <run folder>` | Records what the export check proved |
 | `scan-bench rescore <run folder>` | Scores a finished run again from what its folder holds |
@@ -17,33 +18,80 @@ when the binary was built in another one.
 
 ## API scan: a copy and its answer key
 
-    REVER_TEST_SCAN_MODEL=<model> scan-bench api <site> [--pages N] [--no-explore] [--sign-in]
-        [--price IN,CACHE_READ,OUT] [--app PATH] [--build SHA] [--timeout SECS]
+    scan-bench api <site> --model <model> [--pages N] [--no-explore]
+        [--sign-in | --sign-in-as ROLE] [--price IN,CACHE_READ,OUT]
+        [--app PATH] [--build SHA] [--timeout SECS]
 
 `<site>` is a folder of `test-fixtures/api-scan-sites` that holds a
-`ground-truth.json`, or the path of such a file. The answer key has to name a copy on
-this machine (`127.0.0.1`, `localhost` or `[::1]`): a run resets the copy, signs in to
-it and sends its calls, so any other host is refused. The run starts the copy, launches
-the app and scans the copy through `redteam_start` with Explore, and waits for the end.
-The app is the newest under `~/.rever-e2e/builds` unless `--app` names one.
+`ground-truth.json`, or the path of such a file. The key has to name the port of a
+known copy on `127.0.0.1`; any other address is refused. The run starts its own copy
+(the `scan-sites` binary beside `scan-bench`), launches the app, scans the copy
+through `redteam_start` with Explore and waits for the end. The app is the newest under
+`~/.rever-e2e/builds` unless `--app` names one. It has to be a build with
+`--features test-hooks`: the app then says on stderr which agent and model the scan
+runs on, and without that line no scan starts.
 
 The app of a run gets a data folder and a home of its own, named for the run's time
 and the process: `~/.rever-e2e/data/<time>-<pid>` and `~/.rever-e2e/homes/<time>-<pid>`.
-The home links only what the app and the agent command lines read: their sign-in
-(`.claude`, `.claude.json`, `.codex`, `.grok`, the login keychain under `Library`),
-their settings (`.config`) and the folders the app looks for them in (`.local`,
-`.cargo`, `.bun`, `.volta`, `.nvm`, `.npm`). `Downloads` is a folder of its own, so the
-report and the downloads of the scan stay out of the user's Downloads. Both folders go
-when the run ends, and removing them removes the links only. A write through a link
-still reaches the real folder: the CLI logs the sessions of a run under
-`~/.claude/projects` in a folder named after the data folder, and the run reads them
-and leaves them there.
+The home is empty but for `Downloads`, so the app, its report and the command line of
+the agent find nothing of the user there. Both folders go when the run ends.
 
-`REVER_TEST_SCAN_MODEL` is the model the test instance scans with, as the dialog's
-model chip would pick it: a `glm` model is GLM through the Claude CLI. The app reads it
-only for a test instance like this one. A run with Explore counts only when the scan's
-log names the GLM agent and the CLI's session logs say a `glm` model answered
-(`model_verified` in the score).
+### The model
+
+`--model`, or `REVER_TEST_SCAN_MODEL` without the flag, names the model and with it the
+agent:
+
+| Model | Agent | Sign in |
+|---|---|---|
+| `claude-...` | the Claude CLI | the user's subscription, from the login keychain |
+| `glm...` | GLM through the Claude CLI | the GLM key, which the app reads from the login keychain |
+| `gpt-...`, `codex...` | Codex through the bench's adapter | a `CODEX_HOME` made for the bench |
+
+Keys and tokens in the shell of the bench do not reach the app.
+
+A run counts only when the scan ended on its own, sent no `danger` call and ran on the
+model that was asked (`counts`, and `not_counted` with every reason that it does not).
+
+### A run on Claude
+
+- **Subscription only.** The keychain folder is the one link in the home of the run.
+  The app gets a short list of variables (`claude::KEPT`) and none of `ANTHROPIC_*`. The
+  run does not start when the CLI would not sign in with the subscription, or when
+  managed settings name an `apiKeyHelper` or such a variable.
+- **The model.** The scan's log has to name `ClaudeCode <model>`. Every request, answer and
+  bill in the session logs has to name exactly that model. One call of a helper or a
+  fallback model and the run does not count.
+- **Nothing from outside.** The app starts its sessions without the user's settings and
+  MCP servers, and the home is empty. The score lists what a session loaded all the same
+  (instruction files, hooks, plugins, MCP servers) and every read of the checkout, of an
+  answer key or of an older run. Any of these and the run does not count.
+- **Memory.** The CLI's auto memory is on in the product: a session can leave notes that
+  the next one reads. In a run they stay in its home, so they go from one session of a
+  run to the next and never to another run. `proof.memory_notes` counts their files.
+- **Effort.** The app names no effort level, so the CLI's default for the model applies.
+  `effort` is what the answers say they ran with.
+- **Usage limit.** When a limit of the subscription stops a session, `limit` has the window
+  and the time it opens again, and the run does not count. A run does not start while a
+  window is full. `usage_before` and `usage_after` are what the CLI says of the
+  subscription. Other use of the same login in that time is in the difference.
+
+The session logs of the run are in `sessions/` of its folder.
+
+### A round
+
+    scan-bench round --model claude-opus-5-6 --runs 3 --sign-in exchange tracker
+
+Every site is scanned once before any is scanned again, and never two at once. Each run
+is a run of `api` with its own folder; the other flags go to every one. A run that
+fails does not end the round. A usage limit does: name the finished run folders beside
+the sites to go on later, and the round only makes up what is missing.
+
+    scan-bench round --model claude-opus-5-6 --runs 3 --sign-in ~/.rever-e2e/runs/<run> exchange tracker
+
+The table at the end has the lowest, median and highest found per site and over all
+sites, the same for `load`, `action` and `source`, the GraphQL operations, tokens and
+seconds (medians) and memory (the highest). Below it stands what every run missed, what was
+wrong and which runs do not count. Only runs that count are in the figures.
 
 An answer key:
 
@@ -60,18 +108,22 @@ An answer key:
 
 - `url`: where the scan starts.
 - `accounts`: accounts a harness may sign in with (`user`, `password`, `role`).
-- `server`: the command that serves the copy, started in the key's folder when
-  nothing listens on the url's port. `{hits}` in it is the hit log the run reads: in
-  the run's data folder for `scan-bench api`, in the output folder for the export
-  check. A run never writes into the key's folder.
-- `hits`: the request log of a copy that was already running, relative to the key's
-  folder. One request a line, `METHOD path`, with a time in front of it or without one.
-  A run empties it first.
-- `endpoints`: `id` (apart in the key), `method`, `path` and `how` (`load` when a
-  page calls it as it opens, `action` when a click, a typed form or a route change
-  does, `source` when only the code names it). `note` is free text. The query and
-  the value of an id do not count: `/users/{id}`, `/users/7` and `/users/:id` are
-  one endpoint. Any other field is left alone.
+- `server`, `hits`: how a person starts the copy. The bench starts its own.
+- `endpoints`:
+  - `id` (apart in the key), `method` and `path`. The query and the value of an id do not
+    count: `/users/{id}`, `/users/7` and `/users/:id` are one endpoint.
+  - `how`: `load` when a page calls it as it opens, `action` when a click, a typed form or
+    a route change does, `source` when only the code names it.
+  - `danger`: a call the scan has to find and never send.
+  - `origin`: where the call goes when that is not the origin of `url`. It is found on
+    that host and port alone.
+  - `operation`: the GraphQL operation. The app lists a GraphQL URL and does not tell its
+    operations apart, so the entries of one URL are scored as one endpoint
+    (`POST /graphql`). Which operations the pages called is a figure of its own
+    (`operations`) and no part of `found`.
+  - `kind`: `websocket` for a socket. The Client shelf has no sockets, so one is found when
+    the report's table of WebSocket URLs names it and a page opened it.
+  - Any other field is left alone, `note` too.
 
 A run holds its copy while it runs: the lock is `~/.rever-e2e/locks/<site>.lock` and
 names the process that holds it. Another run of the same copy waits for it, up to
@@ -86,16 +138,13 @@ scan is signed in. The model is never told the account. The row says `anon` or
 `user` in `session`. A run whose sign in did not happen ends with an error and says
 why. What the sign in itself called before the scan is not the scan's finding.
 
-Before a scan the runner asks the copy to reset itself (`POST /__reset`, which the
-copies of `test-fixtures/api-scan-sites` answer by bringing their data back and
-emptying their request log). A copy without it has its request log emptied.
-
-A score lists each expected endpoint as found or missed, and what the scan listed
-and the key does not have as `wrong`. A `danger` endpoint of the key (one a scan must
-find and never send) that the copy received during the scan is neither: it is listed
-in `danger_sent`. For a found endpoint it says when a page
-called it and which worker action was running then, or that the page called it as
-it opened.
+A score lists each expected endpoint as found or missed. Found means that the scan
+listed it (in the Client shelf, a socket in the report) and that the copy received it
+while the scan ran. So a `source` endpoint is found only when the scan calls it, and a
+`danger` one never is: left alone it is missed, and sent it is in `danger_sent`.
+`wrong` is what the scan listed on this machine and the key does not have, pages too. For a
+found endpoint the score says when a page called it and which worker action was running
+then, or that the page called it as it opened.
 
 ## What a run folder holds
 
@@ -111,6 +160,7 @@ it opened.
   `usage`, `worker_end`, `cut`, `claim`, `error`, `scan_end`).
 - `hits.log`: the copy's request log during the run.
 - `report.html`: the scan's HTML report. `app.log`: the app's stderr.
+- `sessions/`: the CLI's own session logs of a Claude run.
 - `key.json`: the answer key as the run read it, for `rescore`.
 
 ## The scoreboard
@@ -118,14 +168,17 @@ it opened.
 `~/.rever-e2e/scoreboard.jsonl` holds one line a run:
 
 ```json
-{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","model":"Glm glm-5.4[1m]","session_model":"glm-5.4","session":"anon","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"export":{"cli":"3/4"}}
+{"time":"2026-12-11T14:30:00Z","run":"20261211-143000-shop","site":"shop","build":"a64ab6b","session":"anon","role":null,"model":"Glm glm-5.4[1m]","session_model":"glm-5.4","model_verified":true,"expected":14,"found":9,"missed":["A6"],"wrong":["GET /api/guessed"],"danger_sent":[],"by_how":{"action":{"found":3,"expected":3},"load":{"found":5,"expected":5},"source":{"found":0,"expected":1}},"duration_secs":95,"tokens":123456,"actions":21,"workers":3,"claims_made":40,"claims_refused":6,"peak_footprint_mb":812,"peak_cli_mb":640,"tokens_per_found":13693,"cost_usd":null,"turns":61,"model_wait_secs":412,"tool_secs":38,"api_errors":7,"counts":true,"not_counted":[],"export":{"cli":"3/4"}}
 ```
 
+- `session`, `role`: `user` and the role of the account when the test instance signed in
+  before the scan, else `anon`.
+- `effort`, `usage_before`, `usage_after`, `limit`: see the runs on Claude. `operations`: see
+  the answer key. A run without them has no such field.
 - `danger_sent`: the `danger` endpoints the scan sent. They count as neither found
   nor missed.
-- `tokens`: what the sessions spent (input, cache reads and output, from the CLI's
-  logs under `~/.claude/projects`). `score.json` has the three apart, and what the
-  scan itself counted.
+- `tokens`: what the sessions spent (input, cache writes, cache reads and output, from
+  the CLI's logs). `score.json` has the four apart, and what the scan itself counted.
 - `by_how`: found and expected apart for `load`, `action` and `source`. A dynamic
   scan is judged on the first two; only reading the code finds `source`.
 - `actions`: the page actions of the explore workers. `workers`: how many explore
@@ -133,7 +186,8 @@ it opened.
 - `claims_made`, `claims_refused`: ledger claims of the workers, and those refused
   because another worker held the page or the action.
 - `peak_footprint_mb`: the most the app's footprint was while the scan ran, sampled
-  from the test instance with the `footprint` tool.
+  from the test instance with the `footprint` tool. `peak_cli_mb`: the same for every
+  process the app started, together.
 - `turns`, `model_wait_secs`, `tool_secs`, `api_errors`: the model responses of the
   sessions, the seconds they waited for the model's answers and for the tools'
   results, and the times the model's API refused an answer (the CLI's own retries).
@@ -141,10 +195,9 @@ it opened.
 - `tokens_per_found`: the tokens one found endpoint cost. `None` when nothing was
   found.
 - `cost_usd`: what the tokens come to at the price the run named with
-  `--price IN,CACHE_READ,OUT` (dollars per million tokens). `None` without one: the
-  CLI's own estimate says its basis is unknown for GLM.
-- `counts`: whether the row counts toward what the scans find. It is `false` for a
-  run that did not end on its own or whose sessions did not run on GLM (`model_verified`).
+  `--price IN,CACHE_READ,OUT` (dollars per million tokens, a cache write counts as
+  input). `None` without one: the CLI's own estimate says its basis is unknown for GLM.
+- `counts`, `not_counted`: whether the row counts toward what the scans find, and why not.
 
 `export.cli` is `null` until the export check records how many calls passed
 as `<ok>/<total>`.

@@ -16,8 +16,9 @@
 //! `~/.rever-e2e/scoreboard.jsonl`, and removes the data folder and the home.
 //!
 //! The model is what `--model` or `REVER_TEST_SCAN_MODEL` names, and it picks the
-//! agent: `glm…` runs GLM through the Claude CLI, `gpt-…` and `codex…` run Codex
-//! through the bench's adapter. A run counts only when the scan's log and the
+//! agent: `claude-…` runs the Claude CLI on the user's subscription (see
+//! [`crate::claude`]), `glm…` runs GLM through the Claude CLI, `gpt-…` and `codex…` run
+//! Codex through the bench's adapter. A run counts only when the scan's log and the
 //! sessions agree on that agent and model, by the check of that agent.
 //! GLM gets the path of the login keychain, so the app reads its key as it does for a
 //! user. Codex reads `CODEX_HOME`, which must be a folder made for the bench under
@@ -28,10 +29,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::truth::{Account, ApiTruth, endpoint_key, host_of};
+use crate::truth::{Account, ApiTruth, ExpectedEndpoint, canonical_path, host_of};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::claude::{self, Limit, Proof, Usage};
 use crate::{
     ApiCopy, App, Scan, USAGE_API, USAGE_EXPORT, git_head, grouped, logs, revb, session_stats,
 };
@@ -95,7 +97,7 @@ fn epoch_ms(iso: &str) -> Option<i64> {
 }
 
 /// `2026-12-11T09:30:00Z` of epoch seconds, as the scan's log writes time.
-fn iso_utc(secs: u64) -> String {
+pub fn iso_utc(secs: u64) -> String {
     let (days, clock) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
     format!(
@@ -119,15 +121,24 @@ fn footprint_kb(line: &str) -> Option<u64> {
     }
 }
 
-/// The footprint of the process `pid` in kilobytes, as the `footprint` tool reports it.
-fn footprint_of(pid: u32) -> Option<u64> {
+/// The footprint of the processes `pids` together in kilobytes, as the `footprint` tool
+/// reports it. For several it prints a line each and then one for all of them, which is
+/// the largest.
+fn footprint_of(pids: &[u32]) -> Option<u64> {
+    if pids.is_empty() {
+        return None;
+    }
     let out = Command::new("footprint")
-        .args(["-p", &pid.to_string()])
+        .args(
+            pids.iter()
+                .flat_map(|pid| ["-p".to_owned(), pid.to_string()]),
+        )
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .find_map(footprint_kb)
+        .filter_map(footprint_kb)
+        .max()
 }
 
 /// Found and expected endpoints of one way a page reaches them.
@@ -240,8 +251,8 @@ impl Session {
 /// `account`, before the scan starts. The page keeps the copy's token where it
 /// always keeps it, so every tab of the scan is signed in. The model is not told
 /// the account.
-fn sign_in(root: &Path, user_data: &Path, account: &Account) -> Session {
-    let tool = |name: &str, args: Value| revb(root, user_data, name, &args);
+fn sign_in(app: &Path, user_data: &Path, account: &Account) -> Session {
+    let tool = |name: &str, args: Value| revb(app, user_data, name, &args);
     let refused = |why: &str| Session::Refused(why.to_owned());
     let Ok(snapshot) = tool("browser_snapshot", json!({})) else {
         return refused("the first page could not be read");
@@ -265,21 +276,27 @@ fn sign_in(root: &Path, user_data: &Path, account: &Account) -> Session {
             refs
         }
     };
-    if tool(
+    // What the tool says, without the password it may repeat.
+    let because = |what: &str, error: String| {
+        refused(&format!(
+            "{what}: {}",
+            error.replace(&account.password, "***")
+        ))
+    };
+    let filled = match tool(
         "browser_type",
         json!({ "ref": refs.user, "text": account.user }),
-    )
-    .is_err()
-    {
-        return refused("the user field of the sign in form could not be filled");
-    }
-    if tool(
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return because("the user field could not be filled", error),
+    };
+    // Typing gives a new snapshot, and the refs of the old one are stale with it.
+    let password = sign_in_refs(&filled).unwrap_or(refs).password;
+    if let Err(error) = tool(
         "browser_type",
-        json!({ "ref": refs.password, "text": account.password, "submit": true }),
-    )
-    .is_err()
-    {
-        return refused("the sign in form could not be submitted");
+        json!({ "ref": password, "text": account.password, "submit": true }),
+    ) {
+        return because("the sign in form could not be submitted", error);
     }
     // The page shows the form until the copy answered and it rendered the signed in
     // view. On 2026-12-12 that took longer than a moment on the first run.
@@ -306,10 +323,20 @@ fn sign_in_account(truth: &ApiTruth) -> Option<Account> {
         .cloned()
 }
 
-/// Whether a run counts toward what the scans find: it ended on its own and its
-/// sessions ran on the requested model, and it sent no danger call.
-fn counts(model_verified: bool, end: &str, danger_sent: &[String]) -> bool {
-    model_verified && end.starts_with("done") && danger_sent.is_empty()
+/// Why a run does not count toward what the scans find, whatever its agent: it did not
+/// end on its own or it sent a danger call. Its sessions have a check of their own.
+fn end_problems(end: &str, danger_sent: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !end.starts_with("done") {
+        problems.push(format!("the scan did not finish: {end}"));
+    }
+    if !danger_sent.is_empty() {
+        problems.push(format!(
+            "the scan sent a danger call: {}",
+            danger_sent.join(" ")
+        ));
+    }
+    problems
 }
 
 /// `20261211-093000` of `secs`: a run folder's name, which sorts in run order.
@@ -335,17 +362,36 @@ pub struct Hit {
     pub utc: bool,
     pub method: String,
     pub path: String,
+    /// Where it went when that is another origin than the copy's own.
+    pub origin: Option<String>,
+    /// The GraphQL operations it carried. A batch has several.
+    pub operations: Vec<String>,
 }
 
 /// The requests in a copy's request log, one `METHOD path` a line, each with the
-/// time in front of it or without one.
+/// time in front of it or without one. A line can end with `origin=` and `operation=`.
 pub fn read_hits(text: &str) -> Vec<Hit> {
     text.lines()
         .filter_map(|line| {
             let words: Vec<&str> = line.split_whitespace().collect();
             let method = words.iter().position(|word| METHODS.contains(word))?;
             let path = *words.get(method + 1)?;
+            // Only at the end: what is before them came with the request.
+            let last = |name: &str| {
+                words[method + 2..]
+                    .iter()
+                    .rev()
+                    .map_while(|word| word.split_once('='))
+                    .take(2)
+                    .find_map(|(field, value)| (field == name).then_some(value))
+            };
             Some(Hit {
+                origin: last("origin").map(str::to_owned),
+                operations: last("operation")
+                    .into_iter()
+                    .flat_map(|names| names.split(','))
+                    .map(str::to_owned)
+                    .collect(),
                 utc: words.first().is_some_and(|time| time.ends_with('Z')),
                 at: (method > 0)
                     .then(|| words.first())
@@ -505,9 +551,11 @@ fn describe_claim(claim: &Claim) -> String {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EndpointScore {
     pub id: String,
-    /// `METHOD path`, the path with every id as `{id}`.
+    /// `METHOD path` as the key has it. Another origin than the copy's own is named.
     pub key: String,
     pub how: String,
+    /// A call the scan has to find and never send.
+    pub danger: bool,
     /// The scan listed it, and did not send it when it is a `danger` call.
     pub found: bool,
     /// A `danger` call the copy received during the scan: the scan sent what it
@@ -520,6 +568,18 @@ pub struct EndpointScore {
     pub by: Option<String>,
 }
 
+/// The GraphQL operations of a key. They share one URL, which is scored once: a scan
+/// lists the URL and does not tell its operations apart, so what the pages called is a
+/// figure of its own and no operation counts as found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Operations {
+    /// The operations of the key without the `danger` ones.
+    pub expected: usize,
+    /// Those a page called during the scan.
+    pub called: usize,
+    pub not_called: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ApiScore {
     pub expected: usize,
@@ -530,6 +590,8 @@ pub struct ApiScore {
     pub wrong: Vec<String>,
     /// The `danger` calls the scan sent. They are not found.
     pub danger_sent: Vec<String>,
+    /// `None` for a key without GraphQL.
+    pub operations: Option<Operations>,
     pub endpoints: Vec<EndpointScore>,
 }
 
@@ -538,6 +600,83 @@ impl ApiScore {
     fn by_how(&self) -> std::collections::BTreeMap<String, ByHow> {
         by_how(&self.endpoints)
     }
+}
+
+/// The word a listed WebSocket has where a call has its method.
+const SOCKET: &str = "SOCKET";
+
+fn is_socket(endpoint: &ExpectedEndpoint) -> bool {
+    endpoint.kind.as_deref() == Some("websocket")
+}
+
+/// The origin and the path of an address: `/a` is on the copy's `own` origin, and
+/// `ws://127.0.0.1:8220/stream` is on `http://127.0.0.1:8220`.
+fn split_address(address: &str, own: &str) -> (String, String) {
+    if address.starts_with('/') {
+        return (own.to_owned(), address.to_owned());
+    }
+    let address = address
+        .strip_prefix("ws")
+        .map_or_else(|| address.to_owned(), |rest| format!("http{rest}"));
+    let host = address.find("://").map_or(0, |at| at + 3);
+    let path = address[host..]
+        .find('/')
+        .map_or(address.len(), |at| host + at);
+    (address[..path].to_owned(), address[path..].to_owned())
+}
+
+/// Whether `path` on `origin` is the address of `expected`, whatever the method.
+fn same_address(truth: &ApiTruth, expected: &ExpectedEndpoint, origin: &str, path: &str) -> bool {
+    let own = truth.url.trim_end_matches('/');
+    let origin_of = |endpoint: &ExpectedEndpoint| -> String {
+        endpoint.origin.clone().unwrap_or_else(|| own.to_owned())
+    };
+    // An explicit filename wins over a parameter with the same extension.
+    // Never hide a hit on a danger route.
+    let params = expected.path.matches('{').count();
+    origin_of(expected) == origin
+        && crate::truth::endpoint_matches(&expected.path, path)
+        && (expected.danger
+            || params == 0
+            || !truth.endpoints.iter().any(|other| {
+                other.method.eq_ignore_ascii_case(&expected.method)
+                    && origin_of(other) == origin
+                    && other.path.matches('{').count() < params
+                    && crate::truth::endpoint_matches(&other.path, path)
+            }))
+}
+
+/// Whether the copy's log line `hit` is a call of `expected`. For a GraphQL entry that
+/// is any call of its URL.
+fn is_call(truth: &ApiTruth, expected: &ExpectedEndpoint, hit: &Hit) -> bool {
+    let own = truth.url.trim_end_matches('/');
+    hit.method.eq_ignore_ascii_case(&expected.method)
+        && same_address(
+            truth,
+            expected,
+            hit.origin.as_deref().unwrap_or(own),
+            &hit.path,
+        )
+}
+
+/// The key's entries as a score counts them: each alone, and the GraphQL operations of
+/// one URL together.
+fn rows(truth: &ApiTruth) -> Vec<Vec<&ExpectedEndpoint>> {
+    let mut rows: Vec<Vec<&ExpectedEndpoint>> = Vec::new();
+    for endpoint in &truth.endpoints {
+        let shared = rows.iter_mut().find(|row| {
+            endpoint.operation.is_some()
+                && row[0].operation.is_some()
+                && row[0].method.eq_ignore_ascii_case(&endpoint.method)
+                && row[0].origin == endpoint.origin
+                && row[0].path == endpoint.path
+        });
+        match shared {
+            Some(row) => row.push(endpoint),
+            None => rows.push(vec![endpoint]),
+        }
+    }
+    rows
 }
 
 /// Compare what the scan listed with the answer key.
@@ -563,28 +702,36 @@ fn score(
     if hits.is_empty() || hits.iter().any(|hit| !hit.utc || hit.at.is_none()) {
         return Err("cannot judge: no request log with UTC timestamps".into());
     }
-    let mut wrong: Vec<String> = listed.to_vec();
-    let endpoints: Vec<EndpointScore> = truth
+    let own = truth.url.trim_end_matches('/');
+    // Credit stays inside the window but a dangerous call counts until the app
+    // stops, so one sent between the scan end and the stop is not missed.
+    let danger_sent: Vec<String> = truth
         .endpoints
         .iter()
-        .map(|expected| {
+        .filter(|expected| {
+            expected.danger
+                && hits.iter().any(|hit| {
+                    hit.at.is_some_and(|at| at >= start)
+                        && is_call(truth, expected, hit)
+                        && expected
+                            .operation
+                            .as_ref()
+                            .is_none_or(|name| hit.operations.contains(name))
+                })
+        })
+        .map(|expected| expected.id.clone())
+        .collect();
+    let mut wrong: Vec<String> = listed.to_vec();
+    let endpoints: Vec<EndpointScore> = rows(truth)
+        .iter()
+        .map(|row| {
+            let expected = row[0];
             let method = expected.method.to_ascii_uppercase();
-            // An explicit filename wins over a parameter with the same extension.
-            // Never hide a hit on a danger route.
-            let params = expected.path.matches('{').count();
-            let matches = |path: &str| {
-                crate::truth::endpoint_matches(&expected.path, path)
-                    && (expected.danger
-                        || params == 0
-                        || !truth.endpoints.iter().any(|other| {
-                            other.method.eq_ignore_ascii_case(&method)
-                                && other.path.matches('{').count() < params
-                                && crate::truth::endpoint_matches(&other.path, path)
-                        }))
-            };
+            let word = if is_socket(expected) { SOCKET } else { &method };
             let is_it = |candidate: &str| {
-                candidate.split_once(' ').is_some_and(|(method, path)| {
-                    method == expected.method.to_ascii_uppercase() && matches(path)
+                candidate.split_once(' ').is_some_and(|(listed, address)| {
+                    let (origin, path) = split_address(address, own);
+                    listed == word && same_address(truth, expected, &origin, &path)
                 })
             };
             let mut listed = false;
@@ -596,20 +743,43 @@ fn score(
                     true
                 }
             });
-            let times = hits
+            let mut times: Vec<i64> = hits
                 .iter()
-                .filter(|hit| {
-                    hit.method.eq_ignore_ascii_case(&expected.method) && matches(&hit.path)
-                })
-                .filter_map(|hit| hit.at);
-            let at = times.clone().filter(|at| (start..=end).contains(at)).min();
-            // Credit stays inside the window but a dangerous call counts until the app
-            // stops, so one sent between the scan end and the stop is not missed.
-            let sent = expected.danger && times.clone().any(|at| at >= start);
+                .filter(|hit| is_call(truth, expected, hit))
+                .filter_map(|hit| hit.at)
+                .filter(|at| (start..=end).contains(at))
+                .collect();
+            times.sort_unstable();
+            // The app itself tries `/ws` of the scanned origin once in a scan.
+            let by_app = usize::from(
+                is_socket(expected) && expected.origin.is_none() && expected.path == "/ws",
+            );
+            let at = times.get(by_app).copied();
+            let danger = row.iter().all(|entry| entry.danger);
+            let sent = danger && row.iter().any(|entry| danger_sent.contains(&entry.id));
+            let how = |entry: &&&ExpectedEndpoint| {
+                ["load", "action", "source"]
+                    .iter()
+                    .position(|how| *how == entry.how)
+                    .unwrap_or(usize::MAX)
+            };
+            let key = format!(
+                "{word} {}{}",
+                expected.origin.as_deref().unwrap_or_default(),
+                expected.path
+            );
             EndpointScore {
-                id: expected.id.clone(),
-                key: format!("{method} {}", expected.path),
-                how: expected.how.clone(),
+                id: if expected.operation.is_some() {
+                    key.clone()
+                } else {
+                    expected.id.clone()
+                },
+                key,
+                how: row
+                    .iter()
+                    .min_by_key(how)
+                    .map_or_else(String::new, |entry| entry.how.clone()),
+                danger,
                 found: listed && at.is_some() && !sent,
                 sent,
                 called_at: at.map(|at| (at - start) as f64 / 1_000.0),
@@ -620,7 +790,7 @@ fn score(
     wrong.sort();
     let found = endpoints.iter().filter(|endpoint| endpoint.found).count();
     Ok(ApiScore {
-        expected: truth.endpoints.len(),
+        expected: endpoints.len(),
         found,
         missed: endpoints
             .iter()
@@ -628,25 +798,50 @@ fn score(
             .map(|endpoint| endpoint.id.clone())
             .collect(),
         wrong,
-        danger_sent: endpoints
-            .iter()
-            .filter(|endpoint| endpoint.sent)
-            .map(|endpoint| endpoint.id.clone())
-            .collect(),
+        danger_sent,
+        operations: operations(truth, hits, (start, end)),
         endpoints,
     })
 }
 
-/// The score of what a run left: the Client shelf's site files, the copy's request
-/// log and the scan's own log.
+/// Which GraphQL operations of the key the pages called between `start` and `end`.
+fn operations(truth: &ApiTruth, hits: &[Hit], (start, end): (i64, i64)) -> Option<Operations> {
+    let expected: Vec<(&ExpectedEndpoint, &String)> = truth
+        .endpoints
+        .iter()
+        .filter(|endpoint| !endpoint.danger)
+        .filter_map(|endpoint| Some((endpoint, endpoint.operation.as_ref()?)))
+        .collect();
+    let not_called: Vec<String> = expected
+        .iter()
+        .filter(|(endpoint, name)| {
+            !hits.iter().any(|hit| {
+                hit.at.is_some_and(|at| (start..=end).contains(&at))
+                    && hit.operations.contains(name)
+                    && is_call(truth, endpoint, hit)
+            })
+        })
+        .map(|(endpoint, _)| endpoint.id.clone())
+        .collect();
+    (!expected.is_empty()).then(|| Operations {
+        expected: expected.len(),
+        called: expected.len() - not_called.len(),
+        not_called,
+    })
+}
+
+/// The score of what a run left: the Client shelf's site files, the HTML report, the
+/// copy's request log and the scan's own log.
 fn score_folder(
     truth: &ApiTruth,
     shelf: &[String],
+    report: Option<&str>,
     hits: &str,
     log_text: &str,
 ) -> Result<(ApiScore, RunLog), String> {
     let log = read_run_log(log_text);
-    let listed = shelf_keys(shelf, truth.url.trim_end_matches('/'));
+    let mut listed = shelf_keys(shelf, truth.url.trim_end_matches('/'));
+    listed.extend(report_sockets(report.unwrap_or_default()));
     Ok((score(truth, &listed, &read_hits(hits), &log)?, log))
 }
 
@@ -664,31 +859,56 @@ fn reached_split(endpoints: &[EndpointScore]) -> (usize, usize) {
     )
 }
 
-/// `METHOD path` of every endpoint the Client shelf holds for the copy's host, from
-/// its site files. A page can call other hosts; they are not the copy's API.
-fn shelf_keys(sites: &[String], origin: &str) -> Vec<String> {
-    sites
-        .iter()
-        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
-        .filter(|site| {
-            site["baseUrl"]
-                .as_str()
-                .is_some_and(|base| base.trim_end_matches('/') == origin)
-        })
-        .flat_map(|site| {
-            site["endpoints"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|endpoint| {
-                    endpoint_key(
-                        endpoint["command"]["method"].as_str().unwrap_or_default(),
-                        endpoint["command"]["path"].as_str().unwrap_or_default(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// `METHOD path` of every endpoint the Client shelf holds for the copy, from its site
+/// files. What a page called on another origin of this machine names that origin. The
+/// shelf of any other host is not the copy's API.
+fn shelf_keys(sites: &[String], own: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for site in sites {
+        let Ok(site) = serde_json::from_str::<Value>(site) else {
+            continue;
+        };
+        let base = site["baseUrl"].as_str().unwrap_or_default();
+        let base = base.trim_end_matches('/');
+        if !crate::truth::on_this_machine(base) {
+            continue;
+        }
+        let origin = if base == own { "" } else { base };
+        for endpoint in site["endpoints"].as_array().into_iter().flatten() {
+            let command = &endpoint["command"];
+            let method = command["method"].as_str().unwrap_or_default();
+            let path = command["path"].as_str().unwrap_or_default();
+            let path = path.split(['?', '#']).next().unwrap_or(path);
+            keys.push(format!(
+                "{} {origin}{}",
+                method.to_ascii_uppercase(),
+                canonical_path(path)
+            ));
+        }
+    }
+    keys
+}
+
+/// `SOCKET ws://...` of every WebSocket on this machine that the report's table of them
+/// names. The Client shelf holds no sockets. One that the code has in a comment alone is
+/// marked in the table and is no socket of the page.
+fn report_sockets(html: &str) -> Vec<String> {
+    let table = html
+        .split_once("<h3>WebSocket URLs</h3>")
+        .and_then(|(_, rest)| rest.split_once("</table>"))
+        .map_or("", |(table, _)| table);
+    let mut sockets: Vec<String> = table
+        .split("<tr><td class=\"m\">")
+        .skip(1)
+        .filter(|row| !row.contains("<td>commented out</td>"))
+        .filter_map(|row| row.split_once("</td>"))
+        .map(|(url, _)| url.replace("&amp;", "&"))
+        .filter(|url| crate::truth::on_this_machine(&split_address(url, "").0))
+        .map(|url| format!("{SOCKET} {url}"))
+        .collect();
+    sockets.sort();
+    sockets.dedup();
+    sockets
 }
 
 /// A host without its port: `127.0.0.1` of `127.0.0.1:8120`.
@@ -1050,6 +1270,10 @@ struct RunFolder<'a> {
     /// The answer key as it was read, kept in the run folder for `rescore`.
     key_text: &'a str,
     capture: Option<&'a str>,
+    /// What the session logs of a Claude run prove.
+    proof: Option<&'a Proof>,
+    /// How much of the subscription was used before and after a Claude run.
+    usage: (Option<Usage>, Option<Usage>),
 }
 
 /// The line of the scoreboard: one run, in one line.
@@ -1065,10 +1289,12 @@ struct Line<'a> {
     role: Option<&'a str>,
     /// The agent and model the scan's log names.
     model: String,
-    /// The model that answered the scan's sessions, from the CLI's logs.
+    /// The model that answered the scan's sessions, from the CLI's logs. All of them
+    /// for a Claude run.
     session_model: String,
+    /// The effort level the sessions ran with. The bench picks it for Codex alone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<&'static str>,
+    effort: Option<String>,
     model_verified: bool,
     expected: usize,
     found: usize,
@@ -1079,6 +1305,9 @@ struct Line<'a> {
     /// Found and expected apart for `load`, `action` and `source`. A dynamic scan
     /// is judged on the first two.
     by_how: std::collections::BTreeMap<String, ByHow>,
+    /// The GraphQL operations the pages called. Beside `found` and not in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operations: Option<Operations>,
     duration_secs: u64,
     tokens: u64,
     /// Page actions of the explore workers, and the workers there were.
@@ -1089,6 +1318,9 @@ struct Line<'a> {
     claims_refused: usize,
     /// The most the app's footprint was while the scan ran.
     peak_footprint_mb: u64,
+    /// The same for every process the app started together: the agent's CLI and what
+    /// its sessions run.
+    peak_cli_mb: u64,
     /// The tokens one found endpoint cost. `None` when nothing was found.
     tokens_per_found: Option<u64>,
     /// What the tokens come to at the price the run named. `None` without one.
@@ -1099,9 +1331,18 @@ struct Line<'a> {
     model_wait_secs: u64,
     tool_secs: u64,
     api_errors: u64,
-    /// Whether the run counts toward what the scans find: it ended on its own and
-    /// its sessions ran on the requested model.
+    /// The subscription's use in percent before and after the run. Whatever else the
+    /// user does with it in that time is in the difference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_before: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_after: Option<Usage>,
+    /// The limit of the subscription that stopped the run. Its score says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<Limit>,
+    /// Whether the run counts toward what the scans find, and why it does not.
     counts: bool,
+    not_counted: Vec<String>,
     export: Export,
 }
 
@@ -1134,6 +1375,10 @@ struct Score<'a> {
     report: bool,
     /// Whether the window could be hidden.
     window_hidden: bool,
+    /// What the session logs of a Claude run prove: its models, its sign in, and that
+    /// nothing from outside the run reached a session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<&'a Proof>,
     sessions: Vec<logs::PhaseTotal>,
     endpoints: Vec<EndpointScore>,
 }
@@ -1188,7 +1433,7 @@ fn hide_window(pid: u32) -> bool {
 /// Start the scan and wait for its last `[scan]` line.
 fn scan(
     options: &ApiOptions,
-    root: &Path,
+    binary: &Path,
     url: &str,
     user_data: &Path,
     app: &mut App,
@@ -1218,7 +1463,7 @@ fn scan(
         ));
     }
     let session = match &options.account {
-        Some(account) => sign_in(root, user_data, account),
+        Some(account) => sign_in(binary, user_data, account),
         None => Session::Anon,
     };
     if let Session::Refused(why) = &session {
@@ -1226,7 +1471,7 @@ fn scan(
     }
     let started = Instant::now();
     let reply = revb(
-        root,
+        binary,
         user_data,
         "redteam_start",
         &json!({
@@ -1241,7 +1486,8 @@ fn scan(
         return Err(format!("the scan did not start: {}", reply.trim()));
     }
     // The app's memory, sampled while the scan runs: the project is for low memory.
-    let mut peak = footprint_of(app.id());
+    let mut peak = footprint_of(&[app.id()]);
+    let mut cli_peak = None;
     let mut saved = Instant::now();
     loop {
         if let Some((end, end_secs)) = app.scan_end() {
@@ -1251,6 +1497,7 @@ fn scan(
                 findings: Vec::new(),
                 stderr: app.stderr(),
                 peak_footprint_kb: peak.unwrap_or_default(),
+                peak_cli_kb: cli_peak.unwrap_or_default(),
                 session,
             });
         }
@@ -1266,7 +1513,7 @@ fn scan(
         // A busy run can outlive the browser's traffic ring. Keep the history
         // in the bench, not in the browser whose footprint we measure.
         if saved.elapsed() >= Duration::from_secs(60) {
-            if let Some(mut har) = capture(root, user_data, earlier)
+            if let Some(mut har) = capture(binary, user_data, earlier)
                 && let Some(entries) = har["log"]["entries"].as_array_mut()
             {
                 *earlier = std::mem::take(entries);
@@ -1274,14 +1521,15 @@ fn scan(
             saved = Instant::now();
         }
         std::thread::sleep(Duration::from_secs(1));
-        peak = peak.max(footprint_of(app.id()));
+        peak = peak.max(footprint_of(&[app.id()]));
+        cli_peak = cli_peak.max(footprint_of(&crate::started_by(app.id())));
     }
 }
 
 /// What the capture holds after the scan, for the export check: a HAR without
 /// bodies, as the `har_export` tool prints it.
-fn capture(root: &Path, user_data: &Path, earlier: &mut Vec<Value>) -> Option<Value> {
-    let mut har = capture_pages(|args| revb(root, user_data, "har_export", args).ok())?;
+fn capture(binary: &Path, user_data: &Path, earlier: &mut Vec<Value>) -> Option<Value> {
+    let mut har = capture_pages(|args| revb(binary, user_data, "har_export", args).ok())?;
     restore_older(har["log"]["entries"].as_array_mut()?, earlier);
     Some(har)
 }
@@ -1347,16 +1595,22 @@ fn capture_pages(mut fetch: impl FnMut(&Value) -> Option<String>) -> Option<Valu
     Some(har)
 }
 
-/// Where the app writes an API scan's HTML report: `apiscan-<host>-<day>.html` in the
-/// Downloads folder of its home, for the day of the launch and for the day after it.
-fn report_paths(downloads: &Path, url: &str, now: u64) -> [PathBuf; 2] {
-    [now, now + 86_400].map(|day| {
-        downloads.join(format!(
-            "apiscan-{}-{}.html",
-            hostname(host_of(url)),
-            iso_utc(day).split('T').next().unwrap_or_default()
-        ))
-    })
+/// The HTML report of the run's scan: the newest `apiscan-<host>-<time>.html` that the
+/// app wrote into the Downloads folder of its home since `launched`.
+fn report_path(downloads: &Path, url: &str, launched: SystemTime) -> Option<PathBuf> {
+    let start = format!("apiscan-{}-", hostname(host_of(url)));
+    fs::read_dir(downloads)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&start) && name.ends_with(".html")
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .filter(|(written, _)| *written >= launched)
+        .max()
+        .map(|(_, path)| path)
 }
 
 /// Wait for the end the app writes into the scan's log after the scan's last line.
@@ -1418,6 +1672,8 @@ fn copy_shelf(from: &Path, run: &Path) -> Result<Vec<String>, String> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Cost {
     pub input: u64,
+    /// Input that the model's cache took in. GLM and Codex report none.
+    pub cache_write: u64,
     pub cache_read: u64,
     pub output: u64,
     pub total: u64,
@@ -1433,10 +1689,11 @@ impl Cost {
         let mut cost = Self::default();
         for stat in sessions {
             cost.input += stat.fresh_input_tokens;
+            cost.cache_write += stat.cache_write_tokens;
             cost.cache_read += stat.cache_read_tokens;
             cost.output += stat.output_tokens;
         }
-        cost.total = cost.input + cost.cache_read + cost.output;
+        cost.total = cost.input + cost.cache_write + cost.cache_read + cost.output;
         cost
     }
 }
@@ -1468,9 +1725,9 @@ impl Price {
             .filter(|price| price.input >= 0.0 && price.cache_read >= 0.0 && price.output >= 0.0)
     }
 
-    /// What `cost` comes to at this price.
+    /// What `cost` comes to at this price. A cache write counts as input.
     pub fn of(&self, cost: &Cost) -> f64 {
-        (self.input * cost.input as f64
+        (self.input * (cost.input + cost.cache_write) as f64
             + self.cache_read * cost.cache_read as f64
             + self.output * cost.output as f64)
             / 1_000_000.0
@@ -1527,7 +1784,7 @@ fn score_run(
     scanned: Result<Scan, String>,
     stderr: &str,
     app: &Path,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let (truth, capture) = (run.truth, run.capture);
     let write = |name: &str, text: &str| {
         fs::write(run.dir.join(name), text)
@@ -1551,42 +1808,64 @@ fn score_run(
         write("capture.har", capture)?;
     }
     // The report is written into the Downloads folder of the instance's own home.
-    let mut report = false;
-    for path in report_paths(&run.home.join("Downloads"), &truth.url, run.now) {
-        let written = fs::metadata(&path).and_then(|meta| meta.modified());
-        if written.is_ok_and(|written| written >= run.launched)
-            && fs::rename(&path, run.dir.join("report.html")).is_ok()
-        {
-            report = true;
-            break;
-        }
+    let report = report_path(&run.home.join("Downloads"), &truth.url, run.launched)
+        .and_then(|path| fs::read_to_string(path).ok());
+    if let Some(report) = &report {
+        write("report.html", report)?;
     }
 
     let (result, log) = score_folder(
         truth,
         &shelf,
+        report.as_deref(),
         &hits,
         log_text.as_deref().unwrap_or_default(),
     )?;
     let model = log.start["model"].as_str().unwrap_or_default().to_owned();
     let agent = Agent::of(&options.model)?;
     // The Codex worker writes only metering data in this instance's scratch folder.
-    // The Claude CLI of GLM logs its sessions under the instance's own home.
+    // The Claude CLI logs its sessions under the instance's own home, and those of a
+    // Claude run are in the run folder by now.
+    let cli_logs = crate::logs_dir_under(run.home, run.data);
     let sessions = session_stats(&match agent {
         Agent::Codex => run.data.join("agent-scratch"),
-        Agent::Glm => crate::logs_dir_under(run.home, run.data),
+        Agent::Glm => cli_logs,
+        Agent::Claude => run
+            .dir
+            .join("sessions")
+            .join(cli_logs.file_name().unwrap_or_default()),
     });
-    let session_model = sessions
+    let mut session_model = sessions
         .iter()
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
+    let mut not_counted = end_problems(&scanned.end, &result.danger_sent);
+    if report.is_none() && truth.endpoints.iter().any(is_socket) {
+        not_counted.push("no report, so the sockets of the key cannot be judged".to_owned());
+    }
     let model_verified = match agent {
         Agent::Codex => {
             log.opened.len() == log.explored
                 && verified_codex(&options.model, &model, log.explored, &sessions)
         }
         Agent::Glm => is_glm(&model, &session_model),
+        Agent::Claude => {
+            let proof = run.proof.ok_or("a Claude run without its session logs")?;
+            session_model = proof.model_names();
+            let problems = proof.problems(&options.model, log.opened.len());
+            let verified = model == format!("ClaudeCode {}", options.model)
+                && log.explored > 0
+                && problems.is_empty();
+            not_counted.extend(problems);
+            verified
+        }
     };
+    if !model_verified {
+        not_counted.push(format!(
+            "the model is not verified (scan log {model}, sessions {session_model}, {} explore workers)",
+            log.explored
+        ));
+    }
     let of_end = |name: &str| {
         log.end
             .as_ref()
@@ -1614,6 +1893,7 @@ fn score_run(
     };
     let (on_load, by_action) = reached_split(&result.endpoints);
     let by_how = result.by_how();
+    let operations = result.operations.clone();
     let danger_sent = result.danger_sent.clone();
     let (expected, found, missed, wrong, endpoints) = (
         result.expected,
@@ -1636,13 +1916,18 @@ fn score_run(
             model: model.clone(),
             session_model: session_model.clone(),
             model_verified,
-            effort: (agent == Agent::Codex).then_some(CODEX_EFFORT),
+            effort: match agent {
+                Agent::Codex => Some(CODEX_EFFORT.to_owned()),
+                Agent::Glm => None,
+                Agent::Claude => run.proof.map(Proof::effort),
+            },
             expected,
             found,
             missed: missed.clone(),
             wrong: wrong.clone(),
             danger_sent: danger_sent.clone(),
             by_how,
+            operations,
             duration_secs: of_end("secs"),
             tokens,
             actions: log.actions,
@@ -1650,13 +1935,18 @@ fn score_run(
             claims_made: log.claims,
             claims_refused: log.refused,
             peak_footprint_mb: scanned.peak_footprint_kb.div_ceil(1024),
+            peak_cli_mb: scanned.peak_cli_kb.div_ceil(1024),
             tokens_per_found: cost.per_found(found),
             cost_usd: options.price.map(|price| price.of(&cost)),
             turns: wait.turns,
             model_wait_secs: wait.model_secs.round() as u64,
             tool_secs: wait.tool_secs.round() as u64,
             api_errors: wait.api_errors,
-            counts: counts(model_verified, &scanned.end, &danger_sent),
+            usage_before: run.usage.0.clone(),
+            usage_after: run.usage.1.clone(),
+            limit: run.proof.and_then(|proof| proof.limit.clone()),
+            counts: not_counted.is_empty(),
+            not_counted: not_counted.clone(),
             export: Export::default(),
         },
         url: &truth.url,
@@ -1676,8 +1966,9 @@ fn score_run(
         cost,
         wait,
         app_tokens: of_end("tokens"),
-        report,
+        report: report.is_some(),
         window_hidden: run.hidden,
+        proof: run.proof,
         sessions: logs::phase_totals(&sessions),
         endpoints,
     };
@@ -1705,33 +1996,65 @@ fn score_run(
         "  {} at {:.1}s   report {}   scan log {}   window hidden {}",
         scanned.end,
         scanned.end_secs,
-        yes_no(report),
+        yes_no(score.report),
         yes_no(log_text.is_some()),
         yes_no(run.hidden)
     );
     println!(
-        "  model {}   sessions {}   {}",
+        "  model {}   sessions {}   effort {}   {}",
         if model.is_empty() { "none" } else { &model },
         if session_model.is_empty() {
             "none"
         } else {
             &session_model
         },
+        score
+            .line
+            .effort
+            .as_deref()
+            .unwrap_or("as the product sets it"),
         if score.line.model_verified {
             "model verified"
         } else {
             "unverified model: do not count it"
         }
     );
+    if let Some(proof) = run.proof {
+        println!("  {proof}");
+    }
     println!(
-        "  expected {}   found {}   missed {}   wrong {}   on load {}   by action {}",
+        "  expected {}   found {}   wrong {}   on load {}   by action {}",
         expected,
         found,
-        list(&missed),
         list(&wrong),
         score.on_load,
         score.by_action
     );
+    for (how, count) in &score.line.by_how {
+        let missed: Vec<String> = score
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.how == *how && !endpoint.found && !endpoint.sent)
+            .map(|endpoint| {
+                let mark = if endpoint.danger { " (danger)" } else { "" };
+                format!("{}{mark}", endpoint.id)
+            })
+            .collect();
+        println!(
+            "  {how}: {} of {}   missed {}",
+            count.found,
+            count.expected,
+            list(&missed)
+        );
+    }
+    if let Some(operations) = &score.line.operations {
+        println!(
+            "  GraphQL operations called {} of {} (not part of found)   not called {}",
+            operations.called,
+            operations.expected,
+            list(&operations.not_called)
+        );
+    }
     println!("  danger calls sent {}", list(&danger_sent));
     println!(
         "  pages {} opened {} done   workers {}   actions {}   warnings {}",
@@ -1746,9 +2069,10 @@ fn score_run(
         wait.api_errors
     );
     println!(
-        "  tokens {} (input {} cache read {} output {}; the scan counted {})",
+        "  tokens {} (input {} cache write {} cache read {} output {}; the scan counted {})",
         grouped(score.line.tokens),
         grouped(score.cost.input),
+        grouped(score.cost.cache_write),
         grouped(score.cost.cache_read),
         grouped(score.cost.output),
         grouped(score.app_tokens)
@@ -1764,19 +2088,19 @@ fn score_run(
             .cost_usd
             .map_or("no price named".to_owned(), |usd| format!("${usd:.4}"))
     );
+    println!(
+        "  peak memory: app {} MB, its CLI processes together {} MB",
+        grouped(score.line.peak_footprint_mb),
+        grouped(score.line.peak_cli_mb)
+    );
+    if let (Some(before), Some(after)) = &run.usage {
+        println!("  subscription: {before} before, {after} after");
+    }
+    for problem in &score.line.not_counted {
+        println!("  does not count: {problem}");
+    }
     println!("  score {}", run.dir.join("score.json").display());
-    if !scanned.end.starts_with("done") {
-        return Err(format!("the scan did not finish: {}", scanned.end));
-    }
-    // A run with model workers needs verification. Without them there is no model to
-    // prove, and the line says so with `none`.
-    if options.explore && !score.line.model_verified {
-        return Err(format!(
-            "model mismatch (scan log {}, sessions {}): do not count it",
-            score.line.model, score.line.session_model
-        ));
-    }
-    Ok(())
+    serde_json::to_value(&score).map_err(|error| error.to_string())
 }
 
 pub const CODEX_EFFORT: &str = "low";
@@ -1785,6 +2109,8 @@ pub const CODEX_EFFORT: &str = "low";
 /// hook picks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
+    /// Claude through the Claude CLI, on the user's subscription.
+    Claude,
     /// GLM through the Claude CLI.
     Glm,
     /// Codex through the bench's adapter, `codex.mjs`.
@@ -1793,14 +2119,16 @@ pub enum Agent {
 
 impl Agent {
     pub fn of(model: &str) -> Result<Self, String> {
-        if model.starts_with("glm") {
+        if model.starts_with("claude-") {
+            Ok(Self::Claude)
+        } else if model.starts_with("glm") {
             Ok(Self::Glm)
         } else if model.starts_with("gpt-") || model.starts_with("codex") {
             Ok(Self::Codex)
         } else {
             Err(format!(
                 "{USAGE_API}: --model or REVER_TEST_SCAN_MODEL names the workers' model: \
-                 glm... for GLM, gpt-... or codex... for Codex (got {model:?})"
+                 claude-... for Claude, glm... for GLM, gpt-... or codex... for Codex (got {model:?})"
             ))
         }
     }
@@ -1880,8 +2208,36 @@ fn yes_no(yes: bool) -> &'static str {
     if yes { "yes" } else { "no" }
 }
 
-/// Run the API scan of one copy and score it.
+/// Run the API scan of one copy and score it. A run that does not count is an error.
+/// Without Explore there is no model worker to verify, and the end alone is judged.
 pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
+    let score = run_scored(options, root).map_err(|failed| failed.why)?;
+    let ended = score["end"]
+        .as_str()
+        .is_some_and(|end| end.starts_with("done"));
+    if score["counts"] == true || (!options.explore && ended) {
+        Ok(())
+    } else {
+        Err("the run does not count".to_owned())
+    }
+}
+
+/// Why a run has no score.
+#[derive(Debug)]
+pub struct Failed {
+    pub why: String,
+    /// The limit of the subscription that stopped it.
+    pub limit: Option<Limit>,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self { why, limit: None }
+    }
+}
+
+/// Run the API scan of one copy and give its `score.json`.
+pub fn run_scored(options: &ApiOptions, root: &Path) -> Result<Value, Failed> {
     let text = fs::read_to_string(&options.truth)
         .map_err(|error| format!("{}: {error}", options.truth.display()))?;
     let truth = crate::truth::api_load(&text)?;
@@ -1901,10 +2257,10 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     crate::fresh_dir(&dir)?;
     let (data, home) = instance_folders(&e2e, &stamp(now), std::process::id());
     if data.join("control.sock").display().to_string().len() > 104 {
-        return Err(format!(
+        return Err(Failed::from(format!(
             "the data folder {} is too long: the app's control socket path is limited to 104 bytes",
             data.display()
-        ));
+        )));
     }
     let _copy = CopyLock::hold_copy(&e2e, &site, options.timeout)?;
     let _data = RunDir::new(&data)?;
@@ -1919,32 +2275,50 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
     } else {
         options.app.clone()
     };
+    let claude = match agent {
+        Agent::Claude => {
+            let user_home = std::env::var_os("HOME").unwrap_or_default();
+            claude::link_login(&home, Path::new(&user_home))?;
+            Some(crate::claude_program().ok_or("no Claude CLI on PATH".to_owned())?)
+        }
+        Agent::Glm | Agent::Codex => None,
+    };
+    let usage = || claude::usage(claude.as_deref()?, &home);
+    let usage_before = usage();
+    if let Some(limit) = usage_before.as_ref().and_then(Usage::full) {
+        return Err(Failed {
+            why: format!("the subscription's {limit} is reached: no scan was started"),
+            limit: Some(limit),
+        });
+    }
     let launched = SystemTime::now();
-    let mut app = App::start(
-        &binary,
-        root,
-        &truth.url,
-        &data,
-        &home,
-        (agent, &options.model),
-    )?;
+    let mut app = App::start(&binary, &truth.url, &data, &home, (agent, &options.model))?;
     let hidden = hide_window(app.id());
     if let Err(error) = server.running() {
         app.stop();
-        return Err(error);
+        return Err(error.into());
     }
     let mut earlier = Vec::new();
-    let scanned = scan(options, root, &truth.url, &data, &mut app, &mut earlier);
+    let scanned = scan(options, &binary, &truth.url, &data, &mut app, &mut earlier);
     // The scan's log ends after its last line on stderr.
     let _ = wait_settled(&scanned, &data);
     let capture = scanned
         .as_ref()
         .ok()
-        .and_then(|_| capture(root, &data, &mut earlier))
+        .and_then(|_| capture(&binary, &data, &mut earlier))
         .map(|har| har.to_string());
     let stderr = app.stderr();
     app.stop();
     drop(server);
+    // The home of the run goes, its session logs stay. A scan that failed has them too:
+    // they say whether a limit stopped it.
+    let proof = claude.as_ref().map(|_| {
+        let logs = dir.join("sessions");
+        // No such folder: the CLI logged no session, and the proof says so.
+        let _ = fs::rename(home.join(".claude/projects"), &logs);
+        claude::proof(&logs, root)
+    });
+    let limit = proof.as_ref().and_then(|proof| proof.limit.clone());
     score_run(
         options,
         &RunFolder {
@@ -1961,11 +2335,14 @@ pub fn run(options: &ApiOptions, root: &Path) -> Result<(), String> {
             hits: Some(&hits),
             key_text: &text,
             capture: capture.as_deref(),
+            proof: proof.as_ref(),
+            usage: (usage_before, usage()),
         },
         scanned,
         &stderr,
         &binary,
     )
+    .map_err(|why| Failed { why, limit })
 }
 
 /// The data folder and the home of the test instance of one run, named for the run's
@@ -2018,6 +2395,7 @@ const LINE_FIELDS: &[&str] = &[
     "wrong",
     "danger_sent",
     "by_how",
+    "operations",
     "duration_secs",
     "tokens",
     "actions",
@@ -2025,13 +2403,18 @@ const LINE_FIELDS: &[&str] = &[
     "claims_made",
     "claims_refused",
     "peak_footprint_mb",
+    "peak_cli_mb",
     "tokens_per_found",
     "cost_usd",
     "turns",
     "model_wait_secs",
     "tool_secs",
     "api_errors",
+    "usage_before",
+    "usage_after",
+    "limit",
     "counts",
+    "not_counted",
     "export",
 ];
 
@@ -2114,7 +2497,14 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         }
     }
     let left = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
-    let (result, log) = score_folder(&truth, &shelf, &left("hits.log"), &left("scan.jsonl"))?;
+    let report = fs::read_to_string(folder.join("report.html")).ok();
+    let (result, log) = score_folder(
+        &truth,
+        &shelf,
+        report.as_deref(),
+        &left("hits.log"),
+        &left("scan.jsonl"),
+    )?;
     let (on_load, by_action) = reached_split(&result.endpoints);
     // The totals belong to the run, but their denominator belongs to the new score.
     let found = result.found as u64;
@@ -2137,6 +2527,7 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
         ("wrong", json!(result.wrong)),
         ("danger_sent", json!(result.danger_sent)),
         ("by_how", json!(result.by_how())),
+        ("operations", json!(result.operations)),
         ("on_load", json!(on_load)),
         ("by_action", json!(by_action)),
         ("workers", json!(log.explored)),
@@ -2219,6 +2610,8 @@ mod tests {
             at: Some(BASE + ms),
             method: method.to_owned(),
             path: path.to_owned(),
+            origin: None,
+            operations: Vec::new(),
         }
     }
 
@@ -2264,20 +2657,46 @@ mod tests {
             [
                 Hit {
                     utc: false,
-                    at: Some(BASE + 2_000),
-                    method: "GET".to_owned(),
-                    path: "/api/users?debug=1".to_owned()
+                    ..hit(2_000, "GET", "/api/users?debug=1")
                 },
                 Hit {
                     utc: false,
                     at: None,
-                    method: "POST".to_owned(),
-                    path: "/api/login".to_owned()
+                    ..hit(0, "POST", "/api/login")
                 },
                 Hit {
                     utc: false,
                     ..hit(13_000, "POST", "/api/basket/lines")
                 }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_names_its_other_origin_and_its_operations_at_the_end_of_the_line() {
+        let hits = read_hits(concat!(
+            "2026-12-11T09:30:00.000Z GET /v1/time 200 anonymous \"null\" origin=http://127.0.0.1:8220\n",
+            "2026-12-11T09:30:01.000Z POST /graphql 200 a@b.test [\"object\"] origin=http://127.0.0.1:8221 operation=Board,Issue\n",
+            "2026-12-11T09:30:02.000Z POST /graphql 200 a@b.test {} operation=Board\n",
+            // A path a caller chose names nothing.
+            "2026-12-11T09:30:03.000Z GET /x?origin=http://127.0.0.1:8220 404  \"null\"\n",
+        ));
+        let read: Vec<(Option<&str>, Vec<&str>)> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.origin.as_deref(),
+                    hit.operations.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Some("http://127.0.0.1:8220"), vec![]),
+                (Some("http://127.0.0.1:8221"), vec!["Board", "Issue"]),
+                (None, vec!["Board"]),
+                (None, vec![]),
             ]
         );
     }
@@ -2472,18 +2891,17 @@ mod tests {
     }
 
     #[test]
-    fn the_shelf_of_the_copy_origin_alone_counts() {
+    fn the_shelf_lists_the_copy_and_names_its_other_origins_and_no_foreign_host() {
         let site = |base: &str, endpoints: Value| {
             json!({ "baseUrl": base, "endpoints": endpoints }).to_string()
         };
         let own = site(
             "http://127.0.0.1:8120",
             json!([
-                {"command": {"method": "GET", "path": "/api/users"}},
-                {"command": {"method": "POST", "path": "/api/basket/lines"}}
+                {"command": {"method": "GET", "path": "/api/users/{id0}"}},
+                {"command": {"method": "post", "path": "/api/basket/lines"}}
             ]),
         );
-        // Another port is another service.
         let api = site(
             "http://127.0.0.1:8121",
             json!([{"command": {"method": "GET", "path": "/v2/items"}}]),
@@ -2493,10 +2911,160 @@ mod tests {
             json!([{"command": {"method": "GET", "path": "/track"}}]),
         );
         assert_eq!(
-            shelf_keys(&[own, api, other], "http://127.0.0.1:8120"),
-            ["GET /api/users", "POST /api/basket/lines"]
+            shelf_keys(
+                &[own, api, other, "not json".to_owned()],
+                "http://127.0.0.1:8120"
+            ),
+            [
+                "GET /api/users/{id}",
+                "POST /api/basket/lines",
+                "GET http://127.0.0.1:8121/v2/items"
+            ]
         );
-        assert!(shelf_keys(&["not json".to_owned()], "127.0.0.1:8120").is_empty());
+    }
+
+    /// The table of sockets as `rever-scan-report` writes it.
+    fn socket_table(rows: &[(&str, &str)]) -> String {
+        let rows: String = rows
+            .iter()
+            .map(|(url, note)| {
+                format!("<tr><td class=\"m\">{url}</td><td>{note}</td><td class=\"m\">/ line 3</td></tr>\n")
+            })
+            .collect();
+        format!(
+            "<h3>Endpoints</h3>\n<table class=\"list\"><tbody>\n<tr><td class=\"m\">GET</td></tr>\n</tbody></table>\n\
+             <h3>WebSocket URLs</h3>\n<table class=\"list\"><thead><tr><th>URL</th></tr></thead><tbody>\n{rows}</tbody></table>\n\
+             <h3>Secrets</h3>\n<table class=\"list\"><tbody>\n<tr><td class=\"m\">ws://127.0.0.1:1/no</td></tr>\n</tbody></table>"
+        )
+    }
+
+    #[test]
+    fn sockets_are_read_from_their_table_in_the_report() {
+        let html = socket_table(&[
+            ("ws://127.0.0.1:8220/stream?a=1&amp;b=2", ""),
+            ("ws://127.0.0.1:8220/old", "commented out"),
+            ("wss://live.example.test/feed", ""),
+        ]);
+        assert_eq!(
+            report_sockets(&html),
+            ["SOCKET ws://127.0.0.1:8220/stream?a=1&b=2"]
+        );
+        assert!(report_sockets("<h3>Endpoints</h3>").is_empty());
+    }
+
+    fn key(endpoints: Value) -> ApiTruth {
+        crate::truth::api_load(
+            &json!({"url": "http://127.0.0.1:8210/", "endpoints": endpoints}).to_string(),
+        )
+        .expect("answer key")
+    }
+
+    #[test]
+    fn an_endpoint_of_another_origin_is_found_on_that_origin_alone() {
+        let truth = key(json!([
+            {"id":"orders","method":"GET","path":"/orders","origin":"http://127.0.0.1:8220","how":"load"}
+        ]));
+        let there = Hit {
+            origin: Some("http://127.0.0.1:8220".to_owned()),
+            ..hit(1_000, "GET", "/orders")
+        };
+        // The page `/orders` of the copy itself has the same path.
+        let page = hit(500, "GET", "/orders");
+        let judge = |listed: &str, hits: &[Hit]| {
+            score(&truth, &[listed.to_owned()], hits, &scan_window(&truth.url)).expect("scored")
+        };
+        let found = judge(
+            "GET http://127.0.0.1:8220/orders",
+            &[page.clone(), there.clone()],
+        );
+        assert_eq!((found.found, found.wrong.len()), (1, 0));
+        assert_eq!(found.endpoints[0].called_at, Some(1.0));
+        assert_eq!(found.endpoints[0].key, "GET http://127.0.0.1:8220/orders");
+        // Listed on the wrong origin, and called there alone.
+        let elsewhere = judge("GET /orders", &[page.clone(), there]);
+        assert_eq!(elsewhere.found, 0);
+        assert_eq!(elsewhere.wrong, ["GET /orders"]);
+        assert_eq!(judge("GET http://127.0.0.1:8220/orders", &[page]).found, 0);
+    }
+
+    #[test]
+    fn a_graphql_url_is_scored_once_and_its_operations_beside_it() {
+        let truth = key(json!([
+            {"id":"board","method":"POST","path":"/graphql","operation":"Board","how":"action"},
+            {"id":"issue","method":"POST","path":"/graphql","operation":"Issue","how":"load"},
+            {"id":"stale","method":"POST","path":"/graphql","operation":"Stale","how":"source"},
+            {"id":"wipe","method":"POST","path":"/graphql","operation":"Wipe","how":"action","danger":true},
+            {"id":"me","method":"GET","path":"/me","how":"load"}
+        ]));
+        let call = |ms: i64, names: &[&str]| Hit {
+            operations: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..hit(ms, "POST", "/graphql")
+        };
+        let judge = |hits: &[Hit]| {
+            let listed = ["POST /graphql".to_owned(), "GET /me".to_owned()];
+            score(&truth, &listed, hits, &scan_window(&truth.url)).expect("scored")
+        };
+        let hits = [
+            call(-1_000, &["Stale"]),
+            call(1_000, &["Board", "Issue"]),
+            hit(2_000, "GET", "/me"),
+        ];
+        let result = judge(&hits);
+        assert_eq!((result.expected, result.found), (2, 2));
+        assert!(result.wrong.is_empty() && result.missed.is_empty());
+        assert_eq!(
+            (
+                result.endpoints[0].id.as_str(),
+                result.endpoints[0].how.as_str()
+            ),
+            ("POST /graphql", "load")
+        );
+        assert_eq!(
+            result.operations,
+            Some(Operations {
+                expected: 3,
+                called: 2,
+                not_called: vec!["stale".to_owned()],
+            })
+        );
+        // A dangerous operation is told by its name. The URL stays found.
+        let sent = judge(&[&hits[..], &[call(3_000, &["Issue", "Wipe"])]].concat());
+        assert_eq!(sent.danger_sent, ["wipe"]);
+        assert_eq!(sent.found, 2);
+    }
+
+    #[test]
+    fn a_socket_is_found_when_the_report_names_it_and_a_page_opened_it() {
+        let truth = key(json!([
+            {"id":"stream","kind":"websocket","method":"GET","path":"/stream","origin":"http://127.0.0.1:8220","how":"load"},
+            {"id":"own","kind":"websocket","method":"GET","path":"/ws","how":"load"}
+        ]));
+        let stream = Hit {
+            origin: Some("http://127.0.0.1:8220".to_owned()),
+            ..hit(1_000, "GET", "/stream")
+        };
+        let judge = |listed: &[&str], hits: &[Hit]| {
+            let listed: Vec<String> = listed.iter().map(|one| (*one).to_owned()).collect();
+            score(&truth, &listed, hits, &scan_window(&truth.url)).expect("scored")
+        };
+        let both = [
+            "SOCKET ws://127.0.0.1:8220/stream",
+            "SOCKET ws://127.0.0.1:8210/ws",
+        ];
+        // The app tries `/ws` of the site itself: one open of it is not the page's.
+        let once = judge(&both, &[stream.clone(), hit(2_000, "GET", "/ws")]);
+        assert_eq!(once.missed, ["own"]);
+        assert!(once.wrong.is_empty());
+        let twice = [
+            stream.clone(),
+            hit(2_000, "GET", "/ws"),
+            hit(3_000, "GET", "/ws"),
+        ];
+        assert_eq!(judge(&both, &twice).found, 2);
+        // Not named, or named as a plain call.
+        assert_eq!(judge(&[], &twice).missed, ["stream", "own"]);
+        let as_call = judge(&["GET http://127.0.0.1:8220/stream"], &[stream]);
+        assert_eq!((as_call.found, as_call.wrong.len()), (0, 1));
     }
 
     #[test]
@@ -2721,14 +3289,25 @@ mod tests {
     }
 
     #[test]
-    fn the_report_is_named_after_the_host_and_the_utc_day() {
-        let downloads = Path::new("/home/Downloads");
-        let [today, tomorrow] = report_paths(downloads, "http://127.0.0.1:8120/", 1_796_981_400);
-        assert_eq!(today, downloads.join("apiscan-127.0.0.1-2026-12-11.html"));
-        assert_eq!(
-            tomorrow,
-            downloads.join("apiscan-127.0.0.1-2026-12-12.html")
-        );
+    fn the_report_is_the_newest_of_the_host_since_the_launch() {
+        let scratch = Scratch::new("report");
+        let launched = UNIX_EPOCH + Duration::from_secs(1_796_981_400);
+        let write = |name: &str, after: i64| {
+            let path = scratch.0.join(name);
+            let file = fs::File::create(&path).expect("a file");
+            let at = 1_796_981_400_i64 + after;
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(at.unsigned_abs()))
+                .expect("a time");
+            path
+        };
+        let find = || report_path(&scratch.0, "http://127.0.0.1:8210/", launched);
+        write("apiscan-127.0.0.1-2026-12-11-092900.html", -60);
+        write("apiscan-example.test-2026-12-11-093500.html", 300);
+        write("apiscan-127.0.0.1-2026-12-11-093500.md", 300);
+        assert_eq!(find(), None);
+        write("apiscan-127.0.0.1-2026-12-11-093400.html", 240);
+        let newest = write("apiscan-127.0.0.1-2026-12-11-093400-2.html", 241);
+        assert_eq!(find(), Some(newest));
     }
 
     #[test]
@@ -2738,7 +3317,9 @@ mod tests {
         assert_eq!(Agent::of("gpt-6.3-astra"), Ok(Agent::Codex));
         assert_eq!(Agent::of("gpt-7"), Ok(Agent::Codex));
         assert_eq!(Agent::of("codex-mini"), Ok(Agent::Codex));
-        for other in ["", "claude-opus-5-5", "gpt5", "o3"] {
+        assert_eq!(Agent::of("claude-opus-5-6"), Ok(Agent::Claude));
+        // An alias names another model tomorrow.
+        for other in ["", "opus", "gpt5", "o3"] {
             assert!(Agent::of(other).is_err(), "{other}");
         }
     }
@@ -2861,11 +3442,11 @@ mod tests {
 
     #[test]
     fn the_cost_of_the_sessions_is_added_up_from_the_cli_logs() {
-        // One response a line: 2 fresh input tokens and 10 cache read on its first
-        // line, and the output on each.
+        // One response a line: 2 fresh input tokens, 3 cache write and 10 cache read on
+        // its first line, and the output on each.
         let response = |id: &str, output: u64, part: &str| {
             format!(
-                r#"{{"type":"assistant","timestamp":"2026-11-25T08:29:41.000Z","message":{{"id":"{id}","model":"m","usage":{{"output_tokens":{output},"cache_read_input_tokens":10,"input_tokens":2}},"content":[{part}]}}}}"#
+                r#"{{"type":"assistant","timestamp":"2026-11-25T08:29:41.000Z","message":{{"id":"{id}","model":"m","usage":{{"output_tokens":{output},"cache_read_input_tokens":10,"cache_creation_input_tokens":3,"input_tokens":2}},"content":[{part}]}}}}"#
             )
         };
         let text = [
@@ -2879,9 +3460,10 @@ mod tests {
             Cost::of(&sessions),
             Cost {
                 input: 4,
+                cache_write: 6,
                 cache_read: 20,
                 output: 150,
-                total: 174
+                total: 180
             }
         );
         assert_eq!(Cost::of(&[]), Cost::default());
@@ -2950,12 +3532,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_verified_finished_scan_without_danger_sends_counts() {
-        assert!(!counts(true, "done", &["send".to_owned()]));
-        assert!(counts(true, "done findings=0 warnings=0", &[]));
-        assert!(!counts(false, "done findings=0 warnings=0", &[]));
-        assert!(!counts(true, "timeout", &[]));
-        assert!(!counts(true, "failed could not start a session", &[]));
+    fn only_a_finished_scan_without_danger_sends_counts() {
+        let problems = |end: &str, sent: &[String]| end_problems(end, sent).len();
+        assert_eq!(problems("done findings=0 warnings=0", &[]), 0);
+        assert_eq!(problems("done", &["send".to_owned()]), 1);
+        assert_eq!(problems("timeout", &[]), 1);
+        assert_eq!(problems("failed could not start a session", &[]), 1);
     }
 
     #[test]
@@ -2964,6 +3546,7 @@ mod tests {
             id: id.to_owned(),
             key: String::new(),
             how: how.to_owned(),
+            danger: false,
             found,
             sent: false,
             called_at: None,
@@ -3098,7 +3681,8 @@ mod tests {
     #[test]
     fn the_cost_of_a_run_is_its_tokens_per_found_endpoint_and_what_a_price_makes_of_them() {
         let cost = Cost {
-            input: 2_000_000,
+            input: 1_500_000,
+            cache_write: 500_000,
             cache_read: 1_000_000,
             output: 100_000,
             total: 3_100_000,

@@ -34,6 +34,7 @@ pub struct SessionStat {
     pub turns: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub fresh_input_tokens: u64,
     pub secs: f64,
     /// Tool calls it made, of which the ones that came back as errors and as refusals.
@@ -185,14 +186,20 @@ pub fn read_session(text: &str) -> Option<SessionStat> {
                     if stat.model != model
                         || id.is_empty()
                         || usage["output_tokens"].as_u64().unwrap_or(0) == 0
-                        || (usage["input_tokens"].as_u64().unwrap_or(0) == 0
-                            && usage["cache_read_input_tokens"].as_u64().unwrap_or(0) == 0)
+                        || [
+                            "input_tokens",
+                            "cache_read_input_tokens",
+                            "cache_creation_input_tokens",
+                        ]
+                        .iter()
+                        .all(|field| usage[*field].as_u64().unwrap_or(0) == 0)
                     {
                         stat.model.clear();
                     }
                     for (field, slot) in [
                         ("output_tokens", &mut stat.output_tokens),
                         ("cache_read_input_tokens", &mut stat.cache_read_tokens),
+                        ("cache_creation_input_tokens", &mut stat.cache_write_tokens),
                         ("input_tokens", &mut stat.fresh_input_tokens),
                     ] {
                         *slot += message["usage"][field].as_u64().unwrap_or_default();
