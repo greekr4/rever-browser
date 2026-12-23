@@ -6,6 +6,8 @@ publish = false
 description = "Red Team workbench: runs the app's scan against a fixture with known weaknesses and scores it"
 
 [dependencies]
+# A signal ends a run in order, with the app and its model sessions.
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 url = "2"

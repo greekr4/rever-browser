@@ -339,6 +339,13 @@ fn end_problems(end: &str, danger_sent: &[String]) -> Vec<String> {
     problems
 }
 
+/// Why the sockets of a key cannot be judged: the report of the scan names them, and
+/// nothing else does.
+fn sockets_unread(truth: &ApiTruth, report: bool) -> Option<String> {
+    (!report && truth.endpoints.iter().any(is_socket))
+        .then(|| "no report, so the sockets of the key cannot be judged".to_owned())
+}
+
 /// `20261211-093000` of `secs`: a run folder's name, which sorts in run order.
 fn stamp(secs: u64) -> String {
     let (days, clock) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -877,6 +884,11 @@ fn shelf_keys(sites: &[String], own: &str) -> Vec<String> {
         for endpoint in site["endpoints"].as_array().into_iter().flatten() {
             let command = &endpoint["command"];
             let method = command["method"].as_str().unwrap_or_default();
+            // The browser's own question before a call to another origin. The report of
+            // the app leaves it out too.
+            if method.eq_ignore_ascii_case("OPTIONS") {
+                continue;
+            }
             let path = command["path"].as_str().unwrap_or_default();
             let path = path.split(['?', '#']).next().unwrap_or(path);
             keys.push(format!(
@@ -1027,7 +1039,7 @@ fn merge(into: &mut Value, export: &Export) {
 
 /// The copy's name: its folder when the answer key is the usual `ground-truth.json`,
 /// else the file's own name.
-fn site_name(truth: &Path) -> String {
+pub fn site_name(truth: &Path) -> String {
     match truth.file_stem().and_then(|stem| stem.to_str()) {
         Some(stem) if stem != "ground-truth" => stem.to_owned(),
         _ => truth
@@ -1040,7 +1052,7 @@ fn site_name(truth: &Path) -> String {
 }
 
 /// The newest app of `~/.rever-e2e/builds/<sha>/`, for a run started without `--app`.
-fn newest_app() -> Option<PathBuf> {
+pub fn newest_app() -> Option<PathBuf> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in fs::read_dir(e2e_root().join("builds"))
         .into_iter()
@@ -1504,6 +1516,9 @@ fn scan(
         if app.exited() {
             return Err("the app exited during the scan".to_owned());
         }
+        if crate::told_to_stop() {
+            return Err("the bench was told to stop".to_owned());
+        }
         if started.elapsed() >= options.timeout {
             return Err(format!(
                 "the scan did not end in {} s",
@@ -1840,9 +1855,7 @@ fn score_run(
         .find(|stat| !stat.model.is_empty())
         .map_or(String::new(), |stat| stat.model.clone());
     let mut not_counted = end_problems(&scanned.end, &result.danger_sent);
-    if report.is_none() && truth.endpoints.iter().any(is_socket) {
-        not_counted.push("no report, so the sockets of the key cannot be judged".to_owned());
-    }
+    not_counted.extend(sockets_unread(truth, report.is_some()));
     let model_verified = match agent {
         Agent::Codex => {
             log.opened.len() == log.explored
@@ -2275,6 +2288,8 @@ pub fn run_scored(options: &ApiOptions, root: &Path) -> Result<Value, Failed> {
     } else {
         options.app.clone()
     };
+    // The app starts in its data folder, where a relative path names nothing.
+    let binary = std::path::absolute(&binary).map_err(|e| e.to_string())?;
     let claude = match agent {
         Agent::Claude => {
             let user_home = std::env::var_os("HOME").unwrap_or_default();
@@ -2319,6 +2334,7 @@ pub fn run_scored(options: &ApiOptions, root: &Path) -> Result<Value, Failed> {
         claude::proof(&logs, root)
     });
     let limit = proof.as_ref().and_then(|proof| proof.limit.clone());
+    let usage = (usage_before, usage());
     score_run(
         options,
         &RunFolder {
@@ -2336,13 +2352,19 @@ pub fn run_scored(options: &ApiOptions, root: &Path) -> Result<Value, Failed> {
             key_text: &text,
             capture: capture.as_deref(),
             proof: proof.as_ref(),
-            usage: (usage_before, usage()),
+            usage,
         },
         scanned,
         &stderr,
         &binary,
     )
-    .map_err(|why| Failed { why, limit })
+    .map_err(|mut why| {
+        if let Some(limit) = &limit {
+            why.push_str(&format!(": the subscription's {limit} stopped a session"));
+        }
+        let _ = fs::write(dir.join("failed.txt"), &why);
+        Failed { why, limit }
+    })
 }
 
 /// The data folder and the home of the test instance of one run, named for the run's
@@ -2508,9 +2530,17 @@ pub fn rescore(args: &[String]) -> Result<(), String> {
     let (on_load, by_action) = reached_split(&result.endpoints);
     // The totals belong to the run, but their denominator belongs to the new score.
     let found = result.found as u64;
-    if !result.danger_sent.is_empty() {
+    let mut not_counted: Vec<Value> = score["not_counted"].as_array().cloned().unwrap_or_default();
+    for problem in end_problems("done", &result.danger_sent)
+        .into_iter()
+        .chain(sockets_unread(&truth, report.is_some()))
+    {
         score["counts"] = json!(false);
+        if !not_counted.iter().any(|known| *known == *problem) {
+            not_counted.push(json!(problem));
+        }
     }
+    score["not_counted"] = json!(not_counted);
     score["tokens_per_found"] = json!(score["tokens"].as_u64().and_then(|n| n.checked_div(found)));
     for (total, per_found) in [
         ("duration_secs", "seconds_per_found"),
@@ -2891,7 +2921,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shelf_lists_the_copy_and_names_its_other_origins_and_no_foreign_host() {
+    fn the_shelf_lists_the_copy_and_its_other_origins_without_preflights_and_foreign_hosts() {
         let site = |base: &str, endpoints: Value| {
             json!({ "baseUrl": base, "endpoints": endpoints }).to_string()
         };
@@ -2904,7 +2934,10 @@ mod tests {
         );
         let api = site(
             "http://127.0.0.1:8121",
-            json!([{"command": {"method": "GET", "path": "/v2/items"}}]),
+            json!([
+                {"command": {"method": "GET", "path": "/v2/items"}},
+                {"command": {"method": "OPTIONS", "path": "/v2/items"}}
+            ]),
         );
         let other = site(
             "https://cdn.example.test",

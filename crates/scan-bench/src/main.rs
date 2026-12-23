@@ -37,6 +37,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +82,27 @@ struct Scan {
     session: apiscan::Session,
 }
 
+/// Set by the first signal that asks the bench to end. What waits for a scan looks at
+/// it, so that the app, its model sessions and the folders of the run go as after any
+/// other run. The next signal ends the bench at once.
+static TOLD_TO_STOP: AtomicBool = AtomicBool::new(false);
+
+fn told_to_stop() -> bool {
+    TOLD_TO_STOP.load(Ordering::Relaxed)
+}
+
+extern "C" fn stop_at_signal(signal: libc::c_int) {
+    TOLD_TO_STOP.store(true, Ordering::Relaxed);
+    // SAFETY: `signal` may be called in a signal handler.
+    unsafe { libc::signal(signal, libc::SIG_DFL) };
+}
+
 fn main() {
+    let handler = stop_at_signal as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler stores a flag and calls `signal`, no more.
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
     let result = match args.first().map(String::as_str) {
@@ -253,6 +274,9 @@ fn scan(options: &Options, url: &str, user_data: &Path, app: &mut App) -> Result
         }
         if started.elapsed() >= options.timeout {
             break ("timeout".to_owned(), options.timeout.as_secs_f64());
+        }
+        if told_to_stop() {
+            return Err("the bench was told to stop".to_owned());
         }
         std::thread::sleep(Duration::from_secs(1));
     };
@@ -643,6 +667,7 @@ fn server_command(command: &str, hits: Option<&Path>) -> String {
 fn stop_group(child: &mut Child) {
     let _ = Command::new("kill")
         .args(["-TERM", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
         .status();
     let _ = child.kill();
     let _ = child.wait();
@@ -863,6 +888,8 @@ impl App {
                 .env_remove("REVER_TEST_KEYCHAIN")
                 .envs(env.iter().map(|(name, value)| (name, value)))
                 .env("REVER_USER_DATA_DIR", user_data)
+                // This process may start the scan and sign in, see rever-control's harness.rs.
+                .env("REVER_TEST_HARNESS", std::process::id().to_string())
                 .env("HOME", home);
         };
         if agent == apiscan::Agent::Codex {
@@ -906,6 +933,7 @@ impl App {
     fn spawn(mut command: Command) -> Result<Self, String> {
         let app = command.get_program().to_string_lossy().into_owned();
         let mut child = command
+            .process_group(0)
             .spawn()
             .map_err(|error| format!("{app}: {error} (build it with: cargo build -p rever)",))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
@@ -976,16 +1004,9 @@ impl App {
 /// A panic after the start must not leave the app on a data folder that is removed.
 impl Drop for App {
     fn drop(&mut self) {
-        // A model session outlives the app until its turn ends, and costs tokens.
-        let started = started_by(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !started.is_empty() {
-            let _ = Command::new("kill")
-                .args(started.iter().map(u32::to_string))
-                .stderr(Stdio::null())
-                .status();
-        }
+        // The group, also when the app is gone by itself: a model session outlives it
+        // until its turn ends, and costs tokens.
+        stop_group(&mut self.child);
     }
 }
 

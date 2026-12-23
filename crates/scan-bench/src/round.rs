@@ -64,23 +64,31 @@ struct Site {
     scores: Vec<Value>,
     /// Why the others have none.
     failed: Vec<String>,
+    /// The runs of the round that need not be made any more.
+    made: usize,
 }
 
 /// `round --runs N <site>... [flags]`. Every site is scanned once before any is scanned
 /// again, never two at once. A run that fails does not end the round, a limit of the
 /// subscription does. A finished run folder in place of a site is a run of a round that
-/// was stopped: it goes into the table and its site needs one run less.
+/// was stopped: it goes into the table, and if it counts its site needs one run less.
 pub fn run(args: &[String], root: &Path) -> Result<(), String> {
     let asked = asked(args)?;
     let mut sites: Vec<Site> = Vec::new();
     let mut options = Vec::new();
+    let mut folders = std::collections::BTreeSet::new();
     for name in &asked.sites {
         let score = Path::new(name).join("score.json");
         if let Ok(text) = std::fs::read_to_string(&score) {
             let score: Value = serde_json::from_str(&text)
                 .map_err(|error| format!("{}: {error}", score.display()))?;
+            if !folders.insert(score["run"].to_string()) {
+                return Err(format!("{name} is named twice"));
+            }
             let name = score["site"].as_str().unwrap_or_default().to_owned();
-            site(&mut sites, &name).scores.push(score);
+            let site = site(&mut sites, &name);
+            site.made += usize::from(score["counts"] == true);
+            site.scores.push(score);
             continue;
         }
         let args: Vec<String> = [name.clone()]
@@ -88,16 +96,23 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
             .chain(asked.flags.iter().cloned())
             .collect();
         // Every site is read before the first run, so a wrong name costs nothing.
-        options.push((name, apiscan::api_options(&args, root)?));
-        site(&mut sites, name);
+        let mut run = apiscan::api_options(&args, root)?;
+        // Picked once: a build that lands during the round is not of it.
+        if run.app.as_os_str().is_empty() {
+            run.app = apiscan::newest_app().ok_or("no app under ~/.rever-e2e/builds")?;
+        }
+        let name = apiscan::site_name(&run.truth);
+        site(&mut sites, &name);
+        options.push((name, run));
     }
     let mut stopped = None;
     'round: for number in 1..=asked.runs {
         for (name, options) in &options {
             let site = site(&mut sites, name);
-            if site.scores.len() + site.failed.len() >= number {
+            if site.made >= number {
                 continue;
             }
+            site.made += 1;
             println!("\n== round: run {number} of {} of {name} ==", asked.runs);
             let limit = match apiscan::run_scored(options, root) {
                 Ok(score) => {
@@ -115,10 +130,14 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
                 stopped = limit;
                 break 'round;
             }
+            if crate::told_to_stop() {
+                break 'round;
+            }
         }
     }
     print!("\n{}", table(&sites));
     match stopped {
+        None if crate::told_to_stop() => Err("the round was told to stop".to_owned()),
         None => Ok(()),
         Some(limit) => Err(format!(
             "the round stopped at the {} limit of the subscription. It opens again at {}. \
@@ -180,6 +199,7 @@ fn table(sites: &[Site]) -> String {
         .map(str::to_owned),
     ];
     let mut notes = String::new();
+    let mut left_out = Vec::new();
     // Found, each `how` and the operations: the spreads and the expected of all sites.
     let mut totals = [([0; 3], 0); 5];
     let (mut tokens, mut secs, mut app, mut cli) = (0, 0, 0, 0);
@@ -227,6 +247,9 @@ fn table(sites: &[Site]) -> String {
         };
         let median = |path: &str| spread(all(path))[1];
         let highest = |path: &str| spread(all(path))[2];
+        if counted.is_empty() {
+            left_out.push(site.name.as_str());
+        }
         let (used, took) = (median("/tokens"), median("/duration_secs"));
         let memory = (highest("/peak_footprint_mb"), highest("/peak_cli_mb"));
         tokens += used;
@@ -255,7 +278,7 @@ fn table(sites: &[Site]) -> String {
     };
     let [found, load, action, source, operations] = totals.map(cell);
     rows.push([
-        "all".to_owned(),
+        "sum".to_owned(),
         String::new(),
         found,
         load,
@@ -267,18 +290,57 @@ fn table(sites: &[Site]) -> String {
         grouped(app),
         grouped(cli),
     ]);
+    if !left_out.is_empty() {
+        notes.insert_str(
+            0,
+            &format!("Not in the sum, no run counts: {}\n", left_out.join(", ")),
+        );
+    }
+    let scores: Vec<&Value> = sites.iter().flat_map(|site| &site.scores).collect();
+    let of_all = |field: &str| distinct(scores.iter().copied(), field);
+    let of_all = if scores.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "build {}   model {}   effort {}\n",
+            of_all("build"),
+            of_all("session_model"),
+            of_all("effort")
+        )
+    };
     format!(
-        "{}Found is lowest, median and highest of the runs that count. GraphQL operations are \
+        "{}Found is lowest, median and highest of the runs that count, and the sum adds up the \
+         rows: no single pass over the sites has to have come to it. GraphQL operations are \
          those the pages called: the scan lists their URL and does not name them. Tokens and \
-         seconds are medians, memory is the highest.\n{notes}",
-        aligned(&rows)
+         seconds are medians, memory is the highest.\n{of_all}{notes}",
+        aligned(&rows),
     )
+}
+
+/// The values that the scores have in `field`. More than one says that the runs do not
+/// compare.
+fn distinct<'a>(scores: impl Iterator<Item = &'a Value>, field: &str) -> String {
+    let values: std::collections::BTreeSet<String> = scores
+        .map(|score| &score[field])
+        .map(|value| {
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+        })
+        .collect();
+    values.into_iter().collect::<Vec<_>>().join(" and ")
 }
 
 /// What the figures of a site do not show: what every run missed, what was wrong and
 /// which runs do not count.
 fn notes_of(site: &Site, counted: &[&Value], hows: &[&str]) -> String {
     let mut notes = format!("\n{}\n", site.name);
+    for (field, what) in [("session", "sign in"), ("expected", "size of the key")] {
+        let values = distinct(counted.iter().copied(), field);
+        if values.contains(" and ") {
+            notes.push_str(&format!("  the runs differ in the {what}: {values}\n"));
+        }
+    }
     let names = |score: &Value, field: &str| -> Vec<String> {
         score[field]
             .as_array()
@@ -396,6 +458,7 @@ mod tests {
     fn score(found: u64, missed: &[&str], wrong: &[&str]) -> Value {
         json!({
             "run": format!("run-{found}"), "counts": true, "not_counted": [],
+            "build": "b1", "session_model": "claude-opus-5-6", "effort": "medium", "session": "user",
             "expected": 4, "found": found, "missed": missed, "wrong": wrong,
             "by_how": {"load": {"found": found, "expected": 3}, "source": {"found": 0, "expected": 1}},
             "tokens": found * 1_000, "duration_secs": 60 * found,
@@ -409,7 +472,11 @@ mod tests {
 
     #[test]
     fn the_table_shows_the_spread_of_the_runs_that_count_and_names_the_rest() {
-        let mut other = score(3, &["s"], &[]);
+        let changed = |mut score: Value, field: &str, value: &str| {
+            score[field] = json!(value);
+            score
+        };
+        let mut other = changed(score(3, &["s"], &[]), "build", "b2");
         other["counts"] = json!(false);
         other["not_counted"] = json!(["the sessions ran on claude-haiku-5-5"]);
         let sites = [
@@ -417,10 +484,11 @@ mod tests {
                 name: "one".to_owned(),
                 scores: vec![
                     score(1, &["b", "pay", "s"], &["GET /x"]),
-                    score(2, &["pay", "s"], &["GET /x"]),
+                    changed(score(2, &["pay", "s"], &["GET /x"]), "session", "anon"),
                     other,
                 ],
                 failed: vec!["the scan did not end in 1200 s".to_owned()],
+                made: 4,
             },
             Site {
                 name: "two".to_owned(),
@@ -430,6 +498,12 @@ mod tests {
                     score
                 }],
                 failed: Vec::new(),
+                made: 1,
+            },
+            Site {
+                name: "three".to_owned(),
+                failed: vec!["the app exited".to_owned()],
+                ..Site::default()
             },
         ];
         let text = table(&sites);
@@ -459,9 +533,9 @@ mod tests {
         );
         assert_eq!(row("two")[6], "14 14 14 of 20");
         assert_eq!(
-            row("all"),
+            row("sum"),
             [
-                "all",
+                "sum",
                 "3 3 4 of 8",
                 "3 3 4 of 6",
                 "-",
@@ -479,6 +553,9 @@ mod tests {
             "  wrong in 2 of 2 runs: GET /x",
             "  run-3 does not count: the sessions ran on claude-haiku-5-5",
             "  a run without a score: the scan did not end in 1200 s",
+            "Not in the sum, no run counts: three",
+            "build b1 and b2   model claude-opus-5-6   effort medium",
+            "  the runs differ in the sign in: anon and user",
         ] {
             assert!(text.lines().any(|found| found == line), "{line}\n{text}");
         }

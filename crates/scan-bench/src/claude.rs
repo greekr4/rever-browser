@@ -245,6 +245,8 @@ pub struct Limit {
 pub struct Proof {
     /// Sessions that got a prompt.
     pub sessions: usize,
+    /// Those of them that no model answered.
+    pub unanswered: usize,
     /// How many requests went to each model or were answered by it. A helper model and
     /// a fallback show here too.
     pub models: BTreeMap<String, u64>,
@@ -262,6 +264,9 @@ pub struct Proof {
     /// Other errors of the API that ended a turn.
     pub api_errors: BTreeMap<String, u64>,
 }
+
+/// The model of a turn that the CLI wrote itself, because the API gave no answer.
+const SYNTHETIC: &str = "<synthetic>";
 
 /// What a tool call names when it reads what a session must not know.
 fn forbidden(checkout: &Path) -> Vec<String> {
@@ -306,7 +311,7 @@ pub fn proof(projects: &Path, checkout: &Path) -> Proof {
 impl Proof {
     /// Add one session log.
     fn read(&mut self, text: &str, forbidden: &[String]) {
-        let mut prompted = false;
+        let (mut prompted, mut answered) = (false, false);
         // Tool calls whose input names something forbidden, until their result says
         // whether they ran.
         let mut asked: BTreeMap<String, String> = BTreeMap::new();
@@ -330,6 +335,7 @@ impl Proof {
                 Some("attachment") => self.attachment(&entry["attachment"]),
                 Some("assistant") => {
                     self.answer(&entry);
+                    answered |= entry["message"]["model"] != SYNTHETIC;
                     for part in parts(&entry) {
                         let input = part["input"].to_string();
                         if part["type"] == "tool_use"
@@ -357,6 +363,7 @@ impl Proof {
             }
         }
         self.sessions += usize::from(prompted);
+        self.unanswered += usize::from(prompted && !answered);
     }
 
     fn model(&mut self, model: &Value) {
@@ -367,13 +374,12 @@ impl Proof {
 
     fn answer(&mut self, entry: &Value) {
         let model = &entry["message"]["model"];
-        if model != "<synthetic>" {
+        if model != SYNTHETIC {
             if let Some(effort) = entry["effort"].as_str() {
                 self.efforts.insert(effort.to_owned());
             }
             return self.model(model);
         }
-        // The CLI wrote this turn itself: the API gave no answer.
         let quota = &entry["quotaLimits"];
         if entry["apiError"] == "usage_limit_reached" || quota["status"] == "rejected" {
             self.limit = Some(Limit {
@@ -453,6 +459,9 @@ impl Proof {
                 "{} session logs for {workers} workers",
                 self.sessions
             ));
+        }
+        if self.unanswered > 0 {
+            problems.push(format!("{} sessions got no answer", self.unanswered));
         }
         if self.models.keys().any(|name| name != model) || self.models.is_empty() {
             problems.push(format!("the sessions ran on {}", self.model_names()));
@@ -575,6 +584,14 @@ mod tests {
         );
         assert_eq!(proof.problems(MODEL, 2).len(), 1, "a worker without a log");
         assert!(!Proof::default().problems(MODEL, 0).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_no_model_answered_is_a_problem() {
+        let mut proof = proof_of(&[prompt(), route("login"), answer(MODEL, json!([]))]);
+        // The app cut this one while it waited: its log ends with the prompt.
+        proof.read(&log(&[prompt(), route("login")]), &[]);
+        assert_eq!(proof.problems(MODEL, 1), ["1 sessions got no answer"]);
     }
 
     #[test]

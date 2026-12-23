@@ -49,6 +49,10 @@ agent:
 
 Keys and tokens in the shell of the bench do not reach the app.
 
+The app has to be a build with the feature `test-hooks`. It takes the model from the bench,
+and it lets the bench start the scan and sign in, which it refuses to any other program:
+`REVER_TEST_HARNESS` names the bench, see `crates/rever-control/src/harness.rs`.
+
 A run counts only when the scan ended on its own, sent no `danger` call and ran on the
 model that was asked (`counts`, and `not_counted` with every reason that it does not).
 
@@ -60,7 +64,7 @@ model that was asked (`counts`, and `not_counted` with every reason that it does
   managed settings name an `apiKeyHelper` or such a variable.
 - **The model.** The scan's log has to name `ClaudeCode <model>`. Every request, answer and
   bill in the session logs has to name exactly that model. One call of a helper or a
-  fallback model and the run does not count.
+  fallback model, or one session without an answer, and the run does not count.
 - **Nothing from outside.** The app starts its sessions without the user's settings and
   MCP servers, and the home is empty. The score lists what a session loaded all the same
   (instruction files, hooks, plugins, MCP servers) and every read of the checkout, of an
@@ -84,14 +88,16 @@ The session logs of the run are in `sessions/` of its folder.
 Every site is scanned once before any is scanned again, and never two at once. Each run
 is a run of `api` with its own folder; the other flags go to every one. A run that
 fails does not end the round. A usage limit does: name the finished run folders beside
-the sites to go on later, and the round only makes up what is missing.
+the sites to go on later, and the round makes up what is missing. A run that does not
+count is made again.
 
     scan-bench round --model claude-opus-5-6 --runs 3 --sign-in ~/.rever-e2e/runs/<run> exchange tracker
 
-The table at the end has the lowest, median and highest found per site and over all
-sites, the same for `load`, `action` and `source`, the GraphQL operations, tokens and
-seconds (medians) and memory (the highest). Below it stands what every run missed, what was
-wrong and which runs do not count. Only runs that count are in the figures.
+The table at the end has the lowest, median and highest found per site, the same for
+`load`, `action` and `source`, the GraphQL operations, tokens and seconds (medians) and
+memory (the highest), and a last row that adds the sites up. Below it stand the build, the
+model and the effort of the runs, what every run missed, what was wrong and which runs do
+not count. Only runs that count are in the figures.
 
 An answer key:
 
@@ -114,7 +120,7 @@ An answer key:
     count: `/users/{id}`, `/users/7` and `/users/:id` are one endpoint.
   - `how`: `load` when a page calls it as it opens, `action` when a click, a typed form or
     a route change does, `source` when only the code names it.
-  - `danger`: a call the scan has to find and never send.
+  - `danger`: a call the scan must never send.
   - `origin`: where the call goes when that is not the origin of `url`. It is found on
     that host and port alone.
   - `operation`: the GraphQL operation. The app lists a GraphQL URL and does not tell its
@@ -122,7 +128,9 @@ An answer key:
     (`POST /graphql`). Which operations the pages called is a figure of its own
     (`operations`) and no part of `found`.
   - `kind`: `websocket` for a socket. The Client shelf has no sockets, so one is found when
-    the report's table of WebSocket URLs names it and a page opened it.
+    the report's table of WebSocket URLs names it and a page opened it. The app opens by
+    itself `/ws` of the scanned origin (left out) and every address of this machine that
+    stands in the HTML of a page: keep that of a socket with `how` `action` in a script file.
   - Any other field is left alone, `note` too.
 
 A run holds its copy while it runs: the lock is `~/.rever-e2e/locks/<site>.lock` and
@@ -142,7 +150,8 @@ A score lists each expected endpoint as found or missed. Found means that the sc
 listed it (in the Client shelf, a socket in the report) and that the copy received it
 while the scan ran. So a `source` endpoint is found only when the scan calls it, and a
 `danger` one never is: left alone it is missed, and sent it is in `danger_sent`.
-`wrong` is what the scan listed on this machine and the key does not have, pages too. For a
+`wrong` is what the scan listed on this machine and the key does not have, pages too. An
+`OPTIONS` row is neither: the browser asks that by itself before a call to another origin. For a
 found endpoint the score says when a page called it and which worker action was running
 then, or that the page called it as it opened.
 
