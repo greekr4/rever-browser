@@ -5,15 +5,17 @@
 
 use std::collections::HashMap;
 
-use rever_core::call_kind::CallKind;
+use rever_core::call_kind::{CallKind, http_address};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_shaped, fold_values, path_params, slugify, static_asset, stored_effect, template_of,
+    compile_shaped, fold_values, observed, path_params, slugify, static_asset, stored_effect,
+    template_of,
 };
+use crate::messages::Messages;
 
 pub const SHELF_VERSION: u32 = 1;
 /// Sites past this count are dropped, least recently updated first.
@@ -99,6 +101,7 @@ impl ShelfEndpoint {
                 name: format!("{method} {path}"),
                 method: method.to_owned(),
                 kind,
+                messages: None,
                 also_called: false,
                 multipart: false,
                 params: path_params(&path),
@@ -191,14 +194,28 @@ impl ShelfEndpoint {
     }
 
     fn describe(&mut self) {
-        self.command.desc = format!(
-            "Observed {} {} time(s), last status {}.",
-            self.command.method, self.calls, self.last_status
-        );
+        self.command.desc = observed(&self.command.method, self.calls as usize, self.last_status);
+    }
+
+    /// Takes in what a later read of a connection knows of its messages. True when it
+    /// is worth a write: a new field name, or a count that at least doubled.
+    fn note_messages(&mut self, newer: Messages) -> bool {
+        let size = |m: &Messages| {
+            let fields = m.sent_fields.len() + m.received_fields.len();
+            (fields, m.sent.checked_ilog2(), m.received.checked_ilog2())
+        };
+        let known = &mut self.command.messages;
+        let before = known.as_ref().map(size);
+        let known = known.get_or_insert_default();
+        known.merge(newer);
+        before != Some(size(known))
     }
 
     fn merge(&mut self, newer: CliCommand) {
         let answers = self.command.answers() || newer.answers();
+        if let Some(messages) = newer.messages {
+            self.note_messages(messages);
+        }
         let command = &mut self.command;
         command.kind = command.kind.max(newer.kind);
         command.also_called = command.kind.is_open_ended() && answers;
@@ -265,6 +282,23 @@ fn tag_of(path: &str) -> String {
         .find(|segment| !segment.is_empty() && !segment.starts_with('{') && !generic(segment))
         .unwrap_or("root")
         .to_owned()
+}
+
+/// How many bytes of the address `path` the template `template` spells out, or `None` when
+/// it is no address of it. A slot takes any value that has the slot's ending.
+fn spelled_out(template: &str, path: &str) -> Option<usize> {
+    let (slots, parts) = (template.split('/'), path.split('/'));
+    if slots.clone().count() != parts.clone().count() {
+        return None;
+    }
+    slots.zip(parts).try_fold(0, |bytes, (slot, part)| {
+        let ending = slot.strip_prefix('{').and_then(|rest| rest.split_once('}'));
+        let (text, fits) = match ending {
+            Some((_, ending)) => (ending, part.ends_with(ending)),
+            None => (slot, slot == part),
+        };
+        fits.then_some(bytes + text.len())
+    })
 }
 
 /// `scheme://host[:port]` of an http or https URL.
@@ -674,6 +708,41 @@ impl Shelf {
             self.sites.remove(index);
         }
         removed
+    }
+
+    /// Takes in what the capture knows of the messages of the socket or the stream
+    /// `method` `url`, which was [ingested](Self::ingest) before, and its status once it
+    /// has one.
+    /// Answers the base URL of its site when that is worth a write.
+    pub fn note_messages(
+        &mut self,
+        method: &str,
+        url: &str,
+        status: Option<u16>,
+        messages: Messages,
+    ) -> Option<&str> {
+        let url = Url::parse(&http_address(url)).ok()?;
+        let origin = url.origin().ascii_serialization();
+        let site = self.sites.iter_mut().find(|site| site.base_url == origin)?;
+        let method = if method.is_empty() { "GET" } else { method };
+        // `/rooms/lobby` and `/rooms/{id0}.json` have rows of their own beside `/rooms/{id0}`.
+        let (_, endpoint) = site
+            .endpoints
+            .iter_mut()
+            .filter(|endpoint| {
+                let command = &endpoint.command;
+                command.kind.is_open_ended() && command.method.eq_ignore_ascii_case(method)
+            })
+            .filter_map(|endpoint| {
+                Some((spelled_out(&endpoint.command.path, url.path())?, endpoint))
+            })
+            .max_by_key(|(bytes, _)| *bytes)?;
+        let answered = status.is_some_and(|status| status != endpoint.last_status);
+        if answered {
+            endpoint.last_status = status.unwrap_or_default();
+            endpoint.describe();
+        }
+        (endpoint.note_messages(messages) || answered).then_some(&site.base_url)
     }
 
     /// Takes in captured calls the shelf has not seen. The caller passes each call once,

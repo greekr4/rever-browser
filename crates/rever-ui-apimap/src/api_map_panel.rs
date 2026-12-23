@@ -343,6 +343,7 @@ impl EndpointMap {
         let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
             return;
         };
+        // Only its answer tells a stream a script posted for.
         bucket.kind = bucket.kind.max(kind);
         // a request that reports another status moves its one call there
         if let Some(old) = before {
@@ -891,8 +892,9 @@ fn tooltip(text: &str, t: &Tokens) -> impl Fn(&mut Window, &mut App) -> AnyView 
     }
 }
 
-fn method_pill(method: &str, width: f32, t: &Tokens) -> Div {
-    let color = method_color(method, t);
+fn method_pill(ep: &ApiEndpoint, width: f32, t: &Tokens) -> Div {
+    let color = method_color(&ep.method, t);
+    let method = ep.kind.verb(&ep.method);
     div()
         .flex_none()
         .w(px(width))
@@ -1305,7 +1307,7 @@ fn tree_row(
             let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
             on_open(el, &ep.last_request_id, panel)
                 .tooltip(tooltip(&title, t))
-                .child(method_pill(&ep.method, METHOD_W, t))
+                .child(method_pill(ep, METHOD_W, t))
                 .child(path_text(&ep.path, *prefix_chars, budget, t))
                 .child(call_bar(vec![(ep.count, color)], max, t))
         }
@@ -1674,7 +1676,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             on_open(el, &ep.last_request_id, panel)
                 .hover(move |style| style.bg(hover_bg))
                 .tooltip(tooltip(&title, t))
-                .child(method_pill(&ep.method, 50.0, t))
+                .child(method_pill(ep, 50.0, t))
                 .child(path_text(&ep.path, 0, budget, t))
         };
         boxes.push(

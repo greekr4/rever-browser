@@ -18,8 +18,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use regex::Regex;
 use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
+use rever_cli_spec::cli_spec::CliCommand;
+pub(crate) use rever_cli_spec::field_name::key_segment;
+use rever_cli_spec::field_name::{is_uuid, long_hex};
 use rever_cli_spec::shelf::ShelfEndpoint;
-use rever_core::call_kind::{CallKind, call_kind};
+use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::secret_scan::is_sensitive_field;
 use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
 use rever_scan_report::{EndpointRow, Table};
@@ -614,7 +617,7 @@ impl<'a> Index<'a> {
             if rever_core::traffic::is_framework_path(&row.url) || (!options && !is_api_call(row)) {
                 continue;
             }
-            let Ok(url) = url::Url::parse(&row.url) else {
+            let Ok(url) = url::Url::parse(&http_address(&row.url)) else {
                 continue;
             };
             let origin = url.origin().ascii_serialization();
@@ -933,48 +936,6 @@ fn flatten(
     }
 }
 
-/// A UUID, as an id's value or key.
-static UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-        .expect("constant pattern")
-});
-
-/// Whether `text` is 16 or more hex characters: an id or a hash.
-fn long_hex(text: &str) -> bool {
-    text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// A key of a JSON map or a form as a table writes it: `{key}` when it looks like data
-/// and not a field name (an email, a user name, a phone number or an id used as a
-/// key): any non-ASCII character, `@`, whitespace, a UUID or 16 or more hex characters,
-/// a run of 5 or more digits at either end (`user12345`), a first or last part of 4 or
-/// more digits (`2024`, `item_1234`), more than two thirds digits, or more than 40
-/// characters. Fewer digits inside a word keep a field name a name (`iso8601`,
-/// `rfc3339Time`, `y2024Total`).
-pub(crate) fn key_segment(key: &str) -> String {
-    let number = |part: &&str| part.len() >= 4 && part.chars().all(|c| c.is_ascii_digit());
-    let mut parts = key.split(|c: char| !c.is_ascii_alphanumeric());
-    let digits = key.chars().filter(char::is_ascii_digit).count();
-    let leading = key.chars().take_while(char::is_ascii_digit).count();
-    let trailing = key.chars().rev().take_while(char::is_ascii_digit).count();
-    let data = !key.is_ascii()
-        || key.contains('@')
-        || key.contains(char::is_whitespace)
-        || UUID.is_match(key)
-        || long_hex(key)
-        || leading >= 5
-        || trailing >= 5
-        || parts.next().as_ref().is_some_and(number)
-        || parts.next_back().as_ref().is_some_and(number)
-        || digits * 3 > key.len() * 2
-        || key.len() > 40;
-    if data {
-        "{key}".to_owned()
-    } else {
-        key.to_owned()
-    }
-}
-
 /// A query, path or form value as the JSON value it reads as.
 fn scalar(text: &str) -> Value {
     match text {
@@ -1104,7 +1065,7 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
                 Place::Header => name == "content-type" && MIME.is_match(text),
                 Place::Path | Place::Body => false,
             };
-            if UUID.is_match(text) {
+            if is_uuid(text) {
                 Example::Shape("uuid")
             } else if long_hex(text) {
                 Example::Shape("hex")
@@ -1263,6 +1224,49 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
     out
 }
 
+/// What the capture knows of the messages of a stream or a socket: their count and the
+/// fields of the JSON ones. The messages of an open stream are not known (`None`).
+fn message_table(command: &CliCommand, lang: Lang) -> Table {
+    let t = |key: &'static str| lang.t(key).to_owned();
+    let note = |caption: String| Table {
+        caption,
+        ..Table::default()
+    };
+    let messages = match &command.messages {
+        Some(messages) if messages.sent + messages.received > 0 => messages,
+        None if command.kind == CallKind::EventStream => {
+            return note(t("apiScan.messages.open"));
+        }
+        _ => return note(t("apiScan.messages.none")),
+    };
+    let caption = t("apiScan.messages.count")
+        .replace("{s}", &messages.sent.to_string())
+        .replace("{r}", &messages.received.to_string());
+    let rows: Vec<Vec<String>> = [
+        ("apiScan.messages.sent", &messages.sent_fields),
+        ("apiScan.messages.received", &messages.received_fields),
+    ]
+    .into_iter()
+    .flat_map(|(way, fields)| {
+        fields
+            .iter()
+            .map(move |(name, kind)| vec![name.clone(), t(way), kind.to_string()])
+    })
+    .collect();
+    if rows.is_empty() {
+        return note(caption);
+    }
+    Table {
+        caption,
+        head: vec![
+            t("apiScan.params.field"),
+            t("apiScan.messages.direction"),
+            t("apiScan.params.type"),
+        ],
+        rows,
+    }
+}
+
 /// Whether a parameter is required: sent by every call that could send it. One call
 /// cannot tell, and the cell says so.
 fn required(param: &Param, lang: Lang) -> String {
@@ -1313,6 +1317,13 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
                     .is_some_and(|set| !set.contains(&command.name))
             {
                 found[0].caption = lang.t("apiScan.params.notCalled").to_owned();
+            }
+            if command.kind.is_open_ended() {
+                // Its messages are its answer, unless a plain call got one there too.
+                if !calls.is_empty() && !command.answers() {
+                    found.pop();
+                }
+                found.push(message_table(command, lang));
             }
             if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
                 found.insert(
@@ -1500,6 +1511,7 @@ mod tests {
     use super::*;
     use crate::scan_report::tests::{site, structure};
     use crate::scan_report::{ApiHost, Why};
+    use rever_cli_spec::messages::Messages;
 
     const BASE: &str = "https://api.made-up.test";
 
@@ -3412,6 +3424,51 @@ mod tests {
         };
         assert_eq!(shown("Fetch"), [true; 3]);
         assert_eq!(shown("Document"), [false; 3]);
+    }
+
+    #[test]
+    fn a_connection_shows_what_is_known_of_its_messages() {
+        let open = |path: &str, kind: CallKind, messages: Option<Messages>| {
+            let mut endpoint = structure("GET", path);
+            (endpoint.command.kind, endpoint.command.messages) = (kind, messages);
+            endpoint
+        };
+        let mut said = Messages {
+            sent: 1,
+            received: 7,
+            ..Messages::default()
+        };
+        said.read(true, r#"{"join":"north"}"#);
+        said.read(false, r#"{"level":3}"#);
+        let hosts = hosts(vec![
+            open("/live", CallKind::WebSocket, Some(said)),
+            open("/quiet", CallKind::WebSocket, Some(Messages::default())),
+            open("/news", CallKind::EventStream, None),
+        ]);
+        let calls = ["/live", "/quiet", "/news"].map(|path| StoredRequest {
+            request_id: path.to_owned(),
+            url: format!("{}{path}", BASE.replacen("http", "ws", 1)),
+            method: "GET".to_owned(),
+            resource_type: "WebSocket".to_owned(),
+            ..StoredRequest::default()
+        });
+        let tables = endpoint_tables(&hosts, &calls, Lang::En);
+        let last = |path: &str| {
+            let key = (
+                hosts.full[0].site.title.clone(),
+                "GET".to_owned(),
+                path.to_owned(),
+            );
+            tables[&key].last().expect("a table").clone()
+        };
+        let live = last("/live");
+        assert_eq!(live.caption, "Messages sent: 1. Messages received: 7.");
+        assert_eq!(
+            live.rows,
+            [["join", "sent", "string"], ["level", "received", "int"]]
+        );
+        assert_eq!(last("/quiet").caption, "No messages were seen.");
+        assert!(last("/news").caption.contains("still open"));
     }
 
     #[test]

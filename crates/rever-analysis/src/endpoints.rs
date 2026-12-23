@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use rever_core::call_kind::call_kind;
+use rever_core::call_kind::{call_kind, http_address};
 use rever_core::traffic::StoredRequest;
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
@@ -16,9 +16,10 @@ fn origin_of(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-/// The map's origin and path after the caller has selected the API requests.
+/// The map's origin and path after the caller has selected the API requests. A socket
+/// belongs to the site it was opened from, so its origin is that site's.
 pub fn endpoint_parts(r: &StoredRequest) -> Option<(String, String)> {
-    let u = Url::parse(&r.url).ok()?;
+    let u = Url::parse(&http_address(&r.url)).ok()?;
     Some((origin_of(&u), template_path(u.path())))
 }
 
@@ -86,9 +87,10 @@ pub fn summarize_endpoints<'a>(
     eps
 }
 
-/// eTLD+1 of an http(s) URL; None otherwise. localhost:3000 and :8080 share "localhost".
+/// eTLD+1 of an http(s) or ws(s) URL; None otherwise. localhost:3000 and :8080 share
+/// "localhost".
 pub fn site_of(url: &str) -> Option<String> {
-    let u = Url::parse(url).ok()?;
+    let u = Url::parse(&http_address(url)).ok()?;
     matches!(u.scheme(), "http" | "https").then(|| registrable_domain(u.host_str().unwrap_or("")))
 }
 
@@ -208,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn a_form_post_and_a_file_are_endpoints_of_their_site() {
+    fn a_form_a_file_and_a_socket_are_endpoints_of_their_site() {
         let typed = |id: &str, method: &str, url: &str, kind: &str| StoredRequest {
             method: method.into(),
             resource_type: kind.into(),
@@ -222,6 +224,7 @@ mod tests {
                 mime_type: Some("text/csv".into()),
                 ..typed("3", "GET", "https://example.com/list", "Document")
             },
+            typed("4", "GET", "wss://example.com/live", "WebSocket"),
         ];
         let split = split_by_site(&reqs, Some("https://example.com/"));
         assert_eq!(split.other.len(), 0);
@@ -234,6 +237,7 @@ mod tests {
             keys,
             [
                 "GET https://example.com/list",
+                "GET https://example.com/live",
                 "POST https://example.com/desk",
             ]
         );

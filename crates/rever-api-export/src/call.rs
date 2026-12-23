@@ -407,6 +407,9 @@ impl Runner {
         flags: &Record<String>,
     ) -> Result<Request, CallError> {
         let command = &endpoint.command;
+        if let Some(why) = endpoint.not_callable() {
+            return Err(CallError::Refused(why.to_owned()));
+        }
         // A POST to a login is the one write that runs while writes are off:
         // without it no call behind it could be made. A path value must not take it
         // to another path.
@@ -931,6 +934,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use rever_cli_spec::cli_spec::{CliBody, CliParam, CliParamKind};
+    use rever_core::call_kind::CallKind;
     use rstest::rstest;
     use serde_json::json;
 
@@ -1927,6 +1931,33 @@ mod tests {
                 failure(error),
                 "writes disabled for this CLI. Set \"writes\": true in the bundle to allow it."
             );
+        }
+
+        #[test]
+        fn a_connection_that_stays_open_is_listed_and_never_called() {
+            let mut bundle = fixture();
+            let read = &mut bundle.endpoints[0];
+            read.command.kind = CallKind::WebSocket;
+            let refused = |bundle: &ApiBundle| {
+                let (runner, _) = runner(bundle, Credentials::None, ok(""));
+                match runner.plan(&runner.bundle().endpoints[0], &values(&[])) {
+                    Err(CallError::Refused(why)) => Some(why),
+                    _ => None,
+                }
+            };
+            assert!(refused(&bundle).is_some_and(|why| why.contains("WebSocket")));
+            let read = &mut bundle.endpoints[0];
+            (read.command.kind, read.last_status) = (CallKind::EventStream, 0);
+            assert!(refused(&bundle).is_some_and(|why| why.contains("event stream")));
+            // One the capture saw end has an answer.
+            bundle.endpoints[0].last_status = 200;
+            assert_eq!(refused(&bundle), None);
+            // So has a socket's address that a script also asked.
+            let read = &mut bundle.endpoints[0].command;
+            (read.kind, read.also_called) = (CallKind::WebSocket, true);
+            assert_eq!(refused(&bundle), None);
+            bundle.endpoints[0].command.multipart = true;
+            assert!(refused(&bundle).is_some_and(|why| why.contains("multipart")));
         }
 
         #[test]

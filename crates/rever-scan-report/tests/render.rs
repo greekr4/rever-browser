@@ -38,6 +38,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             headers: Record::default(),
             extract: None,
             kind: CallKind::Call,
+            messages: None,
             also_called: false,
             multipart: false,
         },

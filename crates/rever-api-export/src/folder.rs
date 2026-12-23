@@ -363,11 +363,12 @@ fn user_agent(bundle: &ApiBundle) -> &str {
         .map_or(USER_AGENT, |(_, value)| value.as_str())
 }
 
-/// `rever api call` of the first endpoint, the line the CLI export copies.
+/// `rever api call` of the first endpoint it can call, the line the CLI export copies.
 fn call_command(bundle: &ApiBundle, api_json: &Path, rever: &Path) -> String {
     let command = bundle
         .endpoints
-        .first()
+        .iter()
+        .find(|endpoint| endpoint.not_callable().is_none())
         .map_or("<command>", |endpoint| endpoint.command.name.as_str());
     format!(
         "{} api call {} {command}",
@@ -474,6 +475,12 @@ A call that needs the sign-in is refused with 401 or 403 until it is set."#
     let csrf = bundle.csrf.as_ref().map_or_else(String::new, |csrf| {
         format!("\nThe runner fetches the CSRF token with `{csrf}` before a call that needs it.\n")
     });
+    let listed_only = match bundle.endpoints.iter().any(|e| e.not_callable().is_some()) {
+        true => format!(
+            "\nSome of the calls are listed only. `rever api call` opens no WebSocket and no event stream that stays open, and it sends no multipart form. `{API_JSON}` says what the capture saw of the messages.\n"
+        ),
+        false => String::new(),
+    };
     format!(
         r#"# The API of {title}
 
@@ -493,7 +500,7 @@ List commands and flags, then adapt the example to the command you want.
 
 `{API_JSON}` describes the commands. `{API_CURL_SH}` shows curl examples.
 Review each line individually because the script includes writes.
-
+{listed_only}
 {signing_in}## Turn writes on
 
 `{API_JSON}` defaults to `"writes": false`. Set it to `true` only if you intend to send writes.
@@ -511,7 +518,9 @@ Review each line individually because the script includes writes.
 #[cfg(test)]
 mod tests {
     use rever_cli_spec::cli_spec::CapturedCall;
+    use rever_cli_spec::messages::Messages;
     use rever_cli_spec::shelf::Shelf;
+    use rever_core::call_kind::CallKind;
     use rstest::rstest;
 
     use super::*;
@@ -575,6 +584,30 @@ mod tests {
             1_000,
         );
         shelf.sites()[0].clone()
+    }
+
+    #[test]
+    fn an_open_connection_is_exported_with_its_kind_and_not_as_the_example() {
+        let mut socket = call("1", "GET", "https://a.test/live");
+        socket.kind = CallKind::WebSocket;
+        let mut stream = call("2", "GET", "https://a.test/news");
+        (stream.kind, stream.status) = (CallKind::EventStream, None);
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[socket, stream, call("3", "GET", "https://a.test/v1")], 1);
+        let mut messages = Messages {
+            sent: 1,
+            ..Messages::default()
+        };
+        messages.read(true, r#"{"join":"north"}"#);
+        shelf.note_messages("GET", "wss://a.test/live", Some(101), messages);
+        let export = export(&shelf.sites()[0], Path::new(ROOT));
+        let files = export.files;
+        let api = &files.api_json;
+        assert!(api.contains(r#""kind": "webSocket""#), "{api}");
+        assert!(api.contains(r#""join": "string""#) && !api.contains("north"));
+        assert!(files.readme.contains("stays open"));
+        assert!(files.call_command.ends_with(" get-v1"));
+        assert!(files.api_curl_sh.contains("curl -sS -N"));
     }
 
     /// The export of a site that has a sign-in call.

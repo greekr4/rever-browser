@@ -1732,12 +1732,13 @@ impl ScanRun {
     /// A call the capture holds, sent by the scan tab `tab` when it is one. An
     /// answered API call of the target's site that is new to the scan
     /// ([`novelty::novelty_key`]) counts for the page of `tab`, else for the scan
-    /// page its Referer names. A call no scan page sent counts for none.
+    /// page its Referer names. A call no scan page sent counts for none. A stream and a
+    /// socket stay open, so they count without an answer.
     pub fn call_answered(&mut self, tab: Option<usize>, request: &StoredRequest) {
         if !self.explore
-            || request.completed_at.is_none()
             || request.started_at < self.since_ms
-            || call_kind(request).is_none()
+            || !call_kind(request)
+                .is_some_and(|kind| request.completed_at.is_some() || kind.is_open_ended())
             || !self.checked.insert(request.request_id.clone())
         {
             return;
@@ -9544,6 +9545,33 @@ mod api_scan_tests {
                 ),
                 (Some(&1), Some(&2), 3)
             );
+        }
+
+        #[test]
+        fn a_form_a_file_and_an_open_connection_count_for_their_page() {
+            let mut scan = with_queued(&[article(1)]);
+            scan.tab_opened(&article(1), Some(2));
+            let typed = |id: &str, method: &str, kind: &str, mime: Option<&str>| StoredRequest {
+                resource_type: kind.to_owned(),
+                mime_type: mime.map(str::to_owned),
+                status: Some(200),
+                ..call(id, method, &format!("{LAB}api/{id}"), LAB, None, "")
+            };
+            // Loading a page is no call.
+            scan.call_answered(Some(2), &typed("a", "GET", "Document", Some("text/html")));
+            assert_eq!(scan.found.get(&article(1)), None);
+            scan.call_answered(Some(2), &typed("b", "POST", "Document", Some("text/html")));
+            scan.call_answered(Some(2), &typed("c", "GET", "Document", Some("text/csv")));
+            // Neither a socket nor a stream ends.
+            let mut socket = typed("d", "GET", "WebSocket", None);
+            let mut stream = typed("e", "GET", "XHR", None);
+            let accept = ("Accept".to_owned(), "text/event-stream".to_owned());
+            stream.request_headers = Some([accept].into());
+            for row in [&mut socket, &mut stream] {
+                (row.status, row.completed_at) = (None, None);
+                scan.call_answered(Some(2), row);
+            }
+            assert_eq!(scan.found.get(&article(1)), Some(&4));
         }
 
         #[test]

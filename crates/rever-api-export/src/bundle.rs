@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::{CapturedCall, CliCommand, CliParamKind, Record, slug_site};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
+use rever_core::call_kind::CallKind;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -110,6 +111,26 @@ pub struct ApiEndpoint {
     pub last_status: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
+}
+
+impl ApiEndpoint {
+    /// Why this crate cannot call it: it is a socket or a stream the capture never saw
+    /// end, or it takes a multipart form. `None` for every other endpoint.
+    pub fn not_callable(&self) -> Option<&'static str> {
+        match self.command.kind {
+            _ if self.command.multipart => {
+                Some("it takes a multipart form, which this tool cannot send.")
+            }
+            _ if self.command.also_called => None,
+            CallKind::WebSocket => {
+                Some("a WebSocket has no single answer. Open it with a WebSocket client.")
+            }
+            CallKind::EventStream if self.last_status == 0 => Some(
+                "this event stream stays open and has no single answer. Use its line in api.curl.sh.",
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
+use rever_cli_spec::messages::Messages;
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
-use rever_core::call_kind::call_kind;
+use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
@@ -33,7 +34,7 @@ pub struct Capture {
 
 impl Capture {
     /// The capture in the file at `path`: a site file the Client tab saved, or a HAR
-    /// file. A call counts once it has an answer.
+    /// file. A call counts once it is [listed](is_listed_call).
     pub fn load(path: &Path) -> Result<Self, LoadError> {
         let failed = |message: String| LoadError {
             path: path.to_owned(),
@@ -46,7 +47,7 @@ impl Capture {
             let calls: Vec<CapturedCall> = imported
                 .entries
                 .iter()
-                .filter(|row| is_api_call(row) && row.status.is_some())
+                .filter(|row| is_listed_call(row))
                 .map(captured_call)
                 .collect();
             let released = imported
@@ -63,6 +64,11 @@ impl Capture {
                 .unwrap_or(0);
             let mut shelf = Shelf::default();
             shelf.ingest(&calls, now);
+            for row in &imported.entries {
+                if let Some(messages) = stream_messages(row) {
+                    shelf.note_messages(&row.method, &row.url, row.status, messages);
+                }
+            }
             return Ok(Self {
                 path: path.to_owned(),
                 sites: shelf.sites().to_vec(),
@@ -182,6 +188,23 @@ pub fn is_api_call(row: &StoredRequest) -> bool {
             }))
 }
 
+/// Whether an API call is ready for a list: it was answered, or it is a stream or a
+/// socket, which stays open and may never have a status.
+pub fn is_listed_call(row: &StoredRequest) -> bool {
+    is_api_call(row)
+        && (row.status.is_some() || call_kind(row).is_some_and(CallKind::is_open_ended))
+}
+
+/// The messages of an event stream that ended. The capture has its text only then.
+pub fn stream_messages(row: &StoredRequest) -> Option<Messages> {
+    let streams = row.mime_type.as_deref().is_some_and(|mime| {
+        let mime = mime.split(';').next().unwrap_or_default();
+        mime.trim().eq_ignore_ascii_case("text/event-stream")
+    });
+    let body = row.response_body.as_deref()?;
+    (streams && row.response_body_base64 != Some(true)).then(|| Messages::of_event_stream(body))
+}
+
 /// Whether `url` is an address of the site at `base_url`.
 fn on_site(url: &str, base_url: &str) -> bool {
     url.strip_prefix(base_url)
@@ -212,7 +235,7 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
     CapturedCall {
         request_id: row.request_id.clone(),
         method: row.method.clone(),
-        url: row.url.clone(),
+        url: http_address(&row.url).into_owned(),
         kind: call_kind(row).unwrap_or_default(),
         resource_type: Some(row.resource_type.clone()),
         status: row.status,
@@ -345,7 +368,7 @@ mod tests {
             assert_eq!(capture.calls.len(), 2);
             let command = &capture.sites[0].endpoints[0].command;
             assert_eq!(command.path, "/records/{id0}.bin");
-            assert_eq!(command.kind, rever_core::call_kind::CallKind::Download);
+            assert_eq!(command.kind, CallKind::Download);
         }
 
         #[test]

@@ -1,6 +1,7 @@
 //! Which captured requests are calls of a site's API. The request and its answer decide,
 //! never the name in the address.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,21 @@ fn header<'a>(headers: Option<&'a Headers>, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim())
+}
+
+/// `url` as the site's HTTP address: `ws` is `http` and `wss` is `https`, so a socket
+/// belongs to the site it was opened from.
+pub fn http_address(url: &str) -> Cow<'_, str> {
+    let scheme = |from: &str| {
+        url.split_at_checked(from.len())
+            .filter(|(start, _)| start.eq_ignore_ascii_case(from))
+            .map(|(_, rest)| rest)
+    };
+    match (scheme("ws://"), scheme("wss://")) {
+        (Some(rest), _) => Cow::Owned(format!("http://{rest}")),
+        (_, Some(rest)) => Cow::Owned(format!("https://{rest}")),
+        _ => Cow::Borrowed(url),
+    }
 }
 
 #[cfg(test)]
@@ -287,5 +303,12 @@ mod tests {
         assert_eq!(call_kind(&other("GET", &navigated, 302, "")), None);
         assert_eq!(call_kind(&other("GET", &[], 200, "text/csv")), None);
         assert_eq!(call_kind(&other("POST", &[], 200, "text/plain")), None);
+    }
+
+    #[test]
+    fn a_socket_address_reads_as_the_site_it_belongs_to() {
+        assert_eq!(http_address("ws://a.test:81/x"), "http://a.test:81/x");
+        assert_eq!(http_address("WSS://a.test/x?y"), "https://a.test/x?y");
+        assert_eq!(http_address("https://a.test/ws://"), "https://a.test/ws://");
     }
 }

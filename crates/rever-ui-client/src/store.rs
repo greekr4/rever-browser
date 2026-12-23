@@ -1,23 +1,33 @@
 //! The shelf as the panel holds it: the sites, which one is picked, and which captured
 //! calls were already taken in. The host keeps it in an entity that outlives the views.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use rever_api_export::capture::{captured_call, is_api_call};
+use rever_api_export::capture::{captured_call, is_listed_call, stream_messages};
 use rever_cli_spec::cli_spec::CapturedCall;
+use rever_cli_spec::messages::Messages;
 use rever_cli_spec::shelf::{SavedRequest, Shelf, ShelfEndpoint, ShelfRequest, ShelfSite};
-use rever_core::traffic::{StoredRequest, TrafficStore};
+use rever_core::call_kind::{CallKind, call_kind};
+use rever_core::traffic::{StoredRequest, TrafficStore, WsDirection, WsFrame};
 
 use crate::shelf_files::ShelfFiles;
+
+/// The messages of one socket whose fields one read takes in. The rest is counted only.
+const MAX_READ_FRAMES: usize = 200;
 
 #[derive(Debug, Default)]
 pub struct ClientStore {
     shelf: Shelf,
     /// Where the shelf is kept. `None` keeps it in memory only.
     files: Option<ShelfFiles>,
-    /// The answered API calls of the capture that were taken in, by request id.
+    /// The API calls of the capture that were taken in, by request id.
     seen: HashSet<String>,
+    /// What was read of the messages of each socket and stream of the capture that has a
+    /// status, by request id.
+    messages: HashMap<String, Messages>,
+    /// Socket messages from before this time were read.
+    frames_until: u64,
     /// The page in front: its sites are listed first.
     page_url: String,
     /// Base URL of the site the user picked.
@@ -160,40 +170,104 @@ impl ClientStore {
         self.write(base_url)
     }
 
-    /// The answered API calls of the capture this store has not handed out before.
-    fn new_calls(&mut self, rows: &[std::sync::Arc<StoredRequest>]) -> Vec<CapturedCall> {
+    /// The API calls of the capture this store has not handed out before.
+    fn new_calls(&mut self, rows: &[Arc<StoredRequest>]) -> Vec<CapturedCall> {
         // Live snapshots are newest first. The compiler reads capture order.
-        let answered: Vec<&StoredRequest> = rows
+        let listed: Vec<&StoredRequest> = rows
             .iter()
-            .map(std::sync::Arc::as_ref)
+            .map(Arc::as_ref)
             .rev()
-            .filter(|row| is_api_call(row) && row.status.is_some())
+            .filter(|row| is_listed_call(row))
             .collect();
-        let calls = answered
+        let calls = listed
             .iter()
             .filter(|row| !self.seen.contains(&row.request_id))
             .map(|row| captured_call(row))
             .collect();
         // Rebuilt from what the capture holds now, so it never outgrows the capture.
-        self.seen = answered.iter().map(|row| row.request_id.clone()).collect();
+        self.seen = listed.iter().map(|row| row.request_id.clone()).collect();
         calls
     }
 
-    /// Takes the capture's new API calls in and writes the sites that changed. A call
-    /// counts once it has an answer. True when the shelf changed.
+    /// The sockets and streams of the capture with news, oldest first: their first status,
+    /// the end of a stream, or messages (`frames`, by request id) since the last read.
+    fn new_messages<'a>(
+        &mut self,
+        rows: &'a [Arc<StoredRequest>],
+        mut frames: HashMap<&str, Vec<WsFrame>>,
+    ) -> Vec<(&'a StoredRequest, Messages)> {
+        let mut known = std::mem::take(&mut self.messages);
+        let mut news = Vec::new();
+        for row in rows.iter().rev() {
+            let kind = call_kind(row);
+            if row.status.is_none() || !kind.is_some_and(CallKind::is_open_ended) {
+                continue;
+            }
+            let read = known.remove(&row.request_id);
+            let frames = frames.remove(row.request_id.as_str()).unwrap_or_default();
+            let fresh = read.is_none() || !frames.is_empty();
+            let mut messages = read.unwrap_or_else(|| stream_messages(row).unwrap_or_default());
+            for (at, frame) in frames.iter().enumerate() {
+                let sent = frame.direction == WsDirection::Sent;
+                *(if sent {
+                    &mut messages.sent
+                } else {
+                    &mut messages.received
+                }) += 1;
+                if at < MAX_READ_FRAMES && frame.opcode == 1 {
+                    messages.read(sent, &frame.payload_data);
+                }
+            }
+            if fresh {
+                news.push((row.as_ref(), messages.clone()));
+            }
+            // Rebuilt like `seen`: a connection that left the capture is forgotten.
+            self.messages.insert(row.request_id.clone(), messages);
+        }
+        news
+    }
+
+    /// Takes the capture's new API calls and messages in and writes the sites that
+    /// changed. A call counts once it has an answer, a socket and a stream once it was
+    /// sent. True when the shelf changed.
     pub fn ingest(&mut self, traffic: &Mutex<TrafficStore>, now: u64) -> bool {
-        let snapshot = {
+        let (snapshot, frames) = {
             let Ok(traffic) = traffic.lock() else {
                 return false;
             };
-            traffic.live_snapshot()
+            let snapshot = traffic.live_snapshot();
+            let frames: Vec<(usize, Vec<WsFrame>)> = snapshot
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.resource_type == "WebSocket")
+                .map(|(at, row)| {
+                    let since = traffic.ws_frames(&row.request_id, Some(self.frames_until));
+                    // One of this very millisecond may still be followed by another.
+                    let read = since.into_iter().filter(|frame| frame.timestamp < now);
+                    (at, read.cloned().collect())
+                })
+                .collect();
+            (snapshot, frames)
         };
+        let frames = frames
+            .into_iter()
+            .map(|(at, frames)| (snapshot[at].request_id.as_str(), frames))
+            .collect();
+        self.frames_until = now;
         let calls = self.new_calls(&snapshot);
-        drop(snapshot);
-        if calls.is_empty() {
+        let news = self.new_messages(&snapshot, frames);
+        if calls.is_empty() && news.is_empty() {
             return false;
         }
-        let change = self.shelf.ingest(&calls, now);
+        let mut change = self.shelf.ingest(&calls, now);
+        for (row, messages) in news {
+            let site = self
+                .shelf
+                .note_messages(&row.method, &row.url, row.status, messages);
+            if let Some(site) = site.filter(|site| !change.changed.iter().any(|url| url == site)) {
+                change.changed.push(site.to_owned());
+            }
+        }
         if let Some(files) = &self.files {
             for base_url in &change.removed {
                 if let Err(error) = files.remove(base_url) {
@@ -292,6 +366,202 @@ pub(crate) mod tests {
             6_000,
         );
         assert!(store.ingest(&traffic, 7_000));
+    }
+
+    #[test]
+    fn forms_files_streams_and_sockets_are_listed_once_under_their_site() {
+        let mut stream = answered("3", "GET", "https://a.test/news", "XHR");
+        stream.status = None;
+        stream.request_headers =
+            Some([("Accept".to_owned(), "text/event-stream".to_owned())].into());
+        let mut again = answered("5", "GET", "wss://a.test/live?s=2", "WebSocket");
+        again.status = None;
+        let mut file = answered("2", "GET", "https://a.test/list.csv", "Document");
+        file.mime_type = Some("text/csv".to_owned());
+        let mut form = answered("1", "POST", "https://a.test/desk", "Document");
+        form.mime_type = Some("text/html".to_owned());
+        let traffic = capture(vec![
+            form,
+            file,
+            stream,
+            answered("4", "GET", "wss://a.test/live?s=1", "WebSocket"),
+            again,
+        ]);
+        let mut store = ClientStore::new(None);
+        assert!(store.ingest(&traffic, 5_000));
+        assert_eq!(titles(&store), ["a.test"]);
+        let mut listed: Vec<String> = store.shelf().sites()[0]
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let command = &endpoint.command;
+                format!("{} {} {}", command.method, command.path, command.kind)
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                "GET /list.csv download",
+                "GET /live WebSocket",
+                "GET /news event stream",
+                "POST /desk form post",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_socket_keeps_the_fields_and_counts_of_its_messages() {
+        let traffic = capture(vec![answered("1", "GET", "wss://a.test/live", "WebSocket")]);
+        let frame = |direction, text: &str, timestamp| WsFrame {
+            direction,
+            opcode: 1,
+            payload_data: text.to_owned(),
+            timestamp,
+            mask: None,
+        };
+        let say = |frame| traffic.lock().unwrap().append_ws_frame("1", frame);
+        say(frame(WsDirection::Sent, r#"{"join":"x"}"#, 2_000));
+        let mut store = ClientStore::new(None);
+        assert!(store.ingest(&traffic, 5_000));
+        say(frame(WsDirection::Received, r#"{"level":3}"#, 5_000));
+        say(frame(WsDirection::Received, r#"{"level":4}"#, 5_001));
+        assert!(store.ingest(&traffic, 6_000));
+        // Nothing new: neither read nor written again.
+        assert!(!store.ingest(&traffic, 7_000));
+        let messages = |store: &ClientStore| {
+            store.shelf().sites()[0].endpoints[0]
+                .command
+                .messages
+                .clone()
+                .expect("a socket's messages are known")
+        };
+        let read = messages(&store);
+        assert_eq!((read.sent, read.received), (1, 2));
+        assert!(
+            read.sent_fields.contains_key("join") && read.received_fields.contains_key("level")
+        );
+    }
+
+    #[test]
+    fn messages_go_to_the_socket_of_their_own_address() {
+        let socket = |id: &str, room: &str| {
+            answered(
+                id,
+                "GET",
+                &format!("wss://a.test/rooms/{room}"),
+                "WebSocket",
+            )
+        };
+        let traffic = capture(vec![
+            socket("1", "12"),
+            socket("2", "13"),
+            socket("3", "lobby"),
+        ]);
+        traffic.lock().unwrap().append_ws_frame(
+            "3",
+            WsFrame {
+                direction: WsDirection::Received,
+                opcode: 1,
+                payload_data: r#"{"level":3}"#.to_owned(),
+                timestamp: 2_000,
+                mask: None,
+            },
+        );
+        let mut store = ClientStore::new(None);
+        assert!(store.ingest(&traffic, 5_000));
+        let received = |path: &str| {
+            let mut endpoints = store.shelf().sites()[0].endpoints.iter();
+            let endpoint = endpoints.find(|e| e.command.path == path).expect(path);
+            endpoint.command.messages.as_ref().map_or(0, |m| m.received)
+        };
+        assert_eq!((received("/rooms/lobby"), received("/rooms/{id0}")), (1, 0));
+    }
+
+    #[test]
+    fn a_stream_keeps_its_newest_status_and_its_own_method() {
+        let stream = |id: &str, method: &str, status: u16, body: &str| {
+            let mut row = answered(id, method, "https://a.test/feed", "XHR");
+            row.mime_type = Some("text/event-stream".to_owned());
+            row.response_body = Some(body.to_owned());
+            row.status = Some(status);
+            row
+        };
+        let traffic = capture(vec![
+            stream("1", "POST", 201, "data: {}\n\n"),
+            stream("2", "GET", 401, ""),
+            stream("3", "GET", 200, "data: {}\n\ndata: {}\n\n"),
+        ]);
+        let mut store = ClientStore::new(None);
+        assert!(store.ingest(&traffic, 5_000));
+        let mut seen: Vec<_> = store.shelf().sites()[0]
+            .endpoints
+            .iter()
+            .map(|e| {
+                let received = e.command.messages.as_ref().map(|m| m.received);
+                (e.command.method.as_str(), e.last_status, received)
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(seen, [("GET", 200, Some(2)), ("POST", 201, Some(1))]);
+    }
+
+    #[test]
+    fn an_address_that_a_script_asks_and_a_socket_opens_can_still_be_called() {
+        let asked = || answered("1", "GET", "https://a.test/live?transport=polling", "XHR");
+        let opened = || {
+            answered(
+                "2",
+                "GET",
+                "wss://a.test/live?transport=websocket",
+                "WebSocket",
+            )
+        };
+        for reads in [
+            vec![vec![asked(), opened()]],
+            vec![vec![asked()], vec![opened()]],
+            vec![vec![opened()], vec![asked()]],
+        ] {
+            let mut store = ClientStore::new(None);
+            for (at, patches) in reads.into_iter().enumerate() {
+                assert!(store.ingest(&capture(patches), 5_000 + at as u64));
+            }
+            let site = &store.shelf().sites()[0];
+            assert_eq!(site.endpoints.len(), 1);
+            let command = &site.endpoints[0].command;
+            assert_eq!(
+                (command.kind, command.answers()),
+                (CallKind::WebSocket, true)
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_stream_gets_its_status_and_messages_when_it_ends() {
+        let mut open = answered("1", "GET", "https://a.test/news", "XHR");
+        open.status = None;
+        open.request_headers = Some([("Accept".to_owned(), "text/event-stream".to_owned())].into());
+        let traffic = capture(vec![open]);
+        let mut store = ClientStore::new(None);
+        assert!(store.ingest(&traffic, 5_000));
+        assert!(!store.ingest(&traffic, 5_500));
+        assert!(
+            store.shelf().sites()[0].endpoints[0]
+                .command
+                .messages
+                .is_none()
+        );
+
+        let mut ended = answered("1", "GET", "https://a.test/news", "XHR");
+        ended.mime_type = Some("text/event-stream".to_owned());
+        ended.response_body = Some("data: {\"level\":3}\n\n".to_owned());
+        traffic.lock().unwrap().upsert(ended, 6_000);
+        assert!(store.ingest(&traffic, 7_000));
+        let endpoint = &store.shelf().sites()[0].endpoints[0];
+        let messages = endpoint.command.messages.as_ref().unwrap();
+        assert_eq!((endpoint.last_status, endpoint.calls), (200, 1));
+        assert_eq!(messages.received, 1);
+        assert!(messages.received_fields.contains_key("level"));
     }
 
     #[test]

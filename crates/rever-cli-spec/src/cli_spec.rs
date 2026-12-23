@@ -19,6 +19,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use url::{Url, form_urlencoded};
 
+use crate::messages::Messages;
+
 /// A JavaScript object used as a string-keyed map. Its key order is output:
 /// flags are described, exported and sent in it.
 pub type Record<V> = IndexMap<String, V>;
@@ -127,6 +129,10 @@ pub struct CliCommand {
     pub path: String,
     #[serde(default, skip_serializing_if = "CallKind::is_call")]
     pub kind: CallKind,
+    /// What the capture knows of the messages of a socket or an event stream. `None`
+    /// while it knows nothing: a stream hands its text over when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Messages>,
     /// A socket's or a stream's address that answered a plain call too: Socket.IO asks
     /// its address before it opens the socket there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -221,6 +227,7 @@ pub struct CliData {
 pub struct CapturedCall {
     pub request_id: String,
     pub method: String,
+    /// A socket's is its HTTP address ([`rever_core::call_kind::http_address`]).
     pub url: String,
     #[serde(default, skip_serializing_if = "CallKind::is_call")]
     pub kind: CallKind,
@@ -1513,6 +1520,14 @@ fn to_params(fields: &Record<CliParamKind>, required: bool) -> Record<CliParam> 
     )
 }
 
+/// The description of a command. A stream or a socket may have no status (0).
+pub(crate) fn observed(method: &str, calls: usize, last_status: u16) -> String {
+    match last_status {
+        0 => format!("Observed {method} {calls} time(s), no status."),
+        _ => format!("Observed {method} {calls} time(s), last status {last_status}."),
+    }
+}
+
 /// The path flags of `template`: one required string for each placeholder.
 pub(crate) fn path_params(template: &str) -> Record<CliParam> {
     js_key_order(
@@ -1714,10 +1729,7 @@ pub(crate) fn compile_shaped(
         };
         commands.push(CliCommand {
             name,
-            desc: format!(
-                "Observed {} {} time(s), last status {}.",
-                cluster.method, cluster.count, cluster.last_status
-            ),
+            desc: observed(&cluster.method, cluster.count, cluster.last_status),
             effect: effect_for(
                 &cluster.method,
                 &cluster.template,
@@ -1730,6 +1742,7 @@ pub(crate) fn compile_shaped(
             also_called: cluster.kind.is_open_ended() && cluster.answers,
             multipart: cluster.multipart,
             kind: cluster.kind,
+            messages: None,
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
@@ -1941,6 +1954,18 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
         if !command.kind.is_call() {
             lines.push(format!("  kind: {}", command.kind));
         }
+        if let Some(messages) = &command.messages {
+            lines.push(format!(
+                "  messages: {} sent and {} received",
+                messages.sent, messages.received
+            ));
+            let fields = |way: &str, fields: &Record<CliParamKind>| -> Vec<String> {
+                let line = |(name, kind)| format!("    {way} {name} {kind}");
+                fields.iter().map(line).collect()
+            };
+            lines.extend(fields("sent", &messages.sent_fields));
+            lines.extend(fields("received", &messages.received_fields));
+        }
         lines.push(format!("  effect: {}", command.effect));
         if let Some(extract) = &command.extract {
             lines.push(format!(
@@ -2146,8 +2171,22 @@ pub fn export_curl(data: &CliData) -> String {
             )));
             lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
         }
+        if command.multipart {
+            lines.push("# It sends a multipart form. Add each field with -F.".to_owned());
+        }
+        if command.kind == CallKind::WebSocket && !command.answers() {
+            lines.push("# A WebSocket. curl does not open it, a WebSocket client does.".to_owned());
+            lines.push(String::new());
+            continue;
+        }
+        // Without `-N` curl holds the lines of a stream back.
+        let unbuffered = if command.kind == CallKind::EventStream {
+            " -N"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
+            "curl -sS{unbuffered} -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -2695,6 +2734,7 @@ mod tests {
             headers: Record::new(),
             extract: None,
             kind: CallKind::Call,
+            messages: None,
             also_called: false,
             multipart: false,
         }
@@ -2993,6 +3033,29 @@ mod tests {
                 .expect("serializes")
                 .contains("headers")
         );
+    }
+
+    #[test]
+    fn a_form_in_plain_text_or_in_parts_gives_away_nothing_that_was_typed() {
+        let form = |content_type: &str, body: &str| {
+            let data = compile(&[CapturedCall {
+                kind: CallKind::Form,
+                request_headers: Some(strings([("Content-Type", content_type)])),
+                ..post("1", "https://shop.example/desk", body)
+            }]);
+            let saved = serde_json::to_string(&data).expect("serializes");
+            assert!(!saved.contains("harbor"), "{saved}");
+            assert!(data.commands[0].body.is_none());
+            (data.commands[0].multipart, export_curl(&data))
+        };
+        let (parts, _) = form("text/plain", "note=a\r\nharbor=b\r\n");
+        assert!(!parts);
+        let (parts, script) = form(
+            "multipart/form-data; boundary=x",
+            "--x\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nharbor=1\r\n--x--",
+        );
+        assert!(parts);
+        assert!(script.contains("Add each field with -F"), "{script}");
     }
 
     #[test]
