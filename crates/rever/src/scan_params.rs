@@ -18,15 +18,19 @@ use std::sync::{Arc, LazyLock, Mutex};
 use regex::Regex;
 use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
+use rever_cli_spec::cli_spec::CliCommand;
+pub(crate) use rever_cli_spec::field_name::key_segment;
+use rever_cli_spec::field_name::{is_uuid, long_hex};
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::secret_scan::is_sensitive_field;
-use rever_core::traffic::{StoredRequest, TrafficStore};
+use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
-use crate::scan_report::{ApiHosts, command_for, scrub, slot};
+use crate::scan_report::{ApiHosts, command_for, hidden_endpoint, kind_of, scrub, slot};
 
 /// The newest calls of one endpoint a table reads.
 pub(crate) const CALLS_READ: usize = 20;
@@ -144,37 +148,47 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
-/// The ending of a path segment `<id>.json`, for the ids the shelf makes `{id0}.json` of.
-/// A name that only starts like a UUID (`20261223-1200-daily.json`) is none.
-fn json_of_id(segment: &str) -> Option<&str> {
-    let (id, ending) = segment.split_at_checked(segment.len().checked_sub(".json".len())?)?;
+/// The ending of a path segment `<id>.json` or `<id>.csv`, for the ids the shelf makes
+/// `{id0}.json` of. A name that only starts like a UUID (`20261223-1200-daily.json`) is
+/// none.
+fn file_of_id(segment: &str) -> Option<&str> {
+    let ending = file_ending(segment);
+    let id = segment.strip_suffix(ending)?;
     let uuid = id.len() == 36 && id.split('-').count() == 5;
-    (ending.eq_ignore_ascii_case(".json")
-        && !id.is_empty()
-        && is_id(id)
-        && (uuid || !id.contains('-')))
-    .then_some(ending)
+    (!ending.is_empty() && !id.is_empty() && is_id(id) && (uuid || !id.contains('-')))
+        .then_some(ending)
 }
 
-/// `row` for the map of a scan, with `<id>.json` written `:id.json`. The map itself reads
-/// only the start of a UUID, so `<uuid>.json` and `<uuid>` would be one endpoint, and it
-/// would keep a row for each `<number>.json`. A copy has only the fields the map reads.
+/// `row` for the map of a scan, with `<id>.json` in its path written `:id.json`. The map
+/// itself would keep a row for each `<number>.json`. A copy has only the fields the map
+/// reads.
 pub(crate) fn map_row(row: &StoredRequest) -> Cow<'_, StoredRequest> {
-    let path = row.url.split(['?', '#']).next().unwrap_or_default();
-    if !path.split('/').any(|segment| json_of_id(segment).is_some()) {
+    let url = row.url.split(['?', '#']).next().unwrap_or_default();
+    // The host stands behind `scheme://` and is no segment of the path: `1688.com`.
+    let ending = |(at, segment)| file_of_id(segment).filter(|_| at > 2);
+    if !url
+        .split('/')
+        .enumerate()
+        .any(|part| ending(part).is_some())
+    {
         return Cow::Borrowed(row);
     }
-    let segments: Vec<Cow<str>> = path
+    let segments: Vec<Cow<str>> = url
         .split('/')
-        .map(|segment| match json_of_id(segment) {
+        .enumerate()
+        .map(|part| match ending(part) {
             Some(ending) => format!(":id{ending}").into(),
-            None => segment.into(),
+            None => part.1.into(),
         })
         .collect();
     Cow::Owned(StoredRequest {
         request_id: row.request_id.clone(),
         method: row.method.clone(),
         url: segments.join("/"),
+        resource_type: row.resource_type.clone(),
+        mime_type: row.mime_type.clone(),
+        request_headers: row.request_headers.clone(),
+        response_headers: row.response_headers.clone(),
         status: row.status,
         tab_id: row.tab_id,
         started_at: row.started_at,
@@ -283,7 +297,7 @@ impl KeptCalls {
     /// metadata, so merge a later eviction of that same request by id.
     fn keep(&mut self, row: Arc<StoredRequest>) {
         use std::hash::{Hash, Hasher};
-        if crate::scan_report::hidden_endpoint(&row.method, &row.url) {
+        if hidden_endpoint(kind_of(&row), &row.method, &row.url) {
             return;
         }
         let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(&row)) else {
@@ -603,7 +617,7 @@ impl<'a> Index<'a> {
             if rever_core::traffic::is_framework_path(&row.url) || (!options && !is_api_call(row)) {
                 continue;
             }
-            let Ok(url) = url::Url::parse(&row.url) else {
+            let Ok(url) = url::Url::parse(&http_address(&row.url)) else {
                 continue;
             };
             let origin = url.origin().ascii_serialization();
@@ -744,6 +758,14 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                 None => out.unread_bodies += 1,
             },
         }
+        // What somebody typed into a page's form is not shown, just what it is called.
+        if matches!(call_kind(call), Some(CallKind::Form | CallKind::Download)) {
+            for (place, _, _, example) in &mut sent {
+                if matches!(place, Place::Query | Place::Body) {
+                    *example = Example::None;
+                }
+            }
+        }
         // Each parameter counts once per call.
         let mut counted: HashSet<(Place, String)> = HashSet::new();
         for (place, name, kind, example) in sent {
@@ -823,6 +845,9 @@ fn read_body(
         flatten("", &value, 0, &mut fields);
         return Some(fields);
     }
+    if content_type.is_some_and(|kind| kind.contains("multipart/form-data")) {
+        return Some(multipart_fields(body));
+    }
     let form = content_type.is_some_and(|kind| kind.contains("x-www-form-urlencoded"))
         || (content_type.is_none() && body.contains('=') && !body.contains(char::is_whitespace));
     if !form {
@@ -835,6 +860,25 @@ fn read_body(
         fields.push((name, kind(&value), example));
     }
     Some(fields)
+}
+
+/// The fields of a multipart form by name. No value of one is read.
+fn multipart_fields(body: &str) -> Vec<(String, &'static str, Example)> {
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?im)^content-disposition:\s*form-data;.*?\bname="([^"\r\n]+)"(.*)$"#)
+            .expect("constant pattern")
+    });
+    FIELD
+        .captures_iter(body)
+        .map(|field| {
+            let kind = if field[2].contains("filename") {
+                "file"
+            } else {
+                "string"
+            };
+            (key_segment(&field[1]), kind, Example::None)
+        })
+        .collect()
 }
 
 /// The JSON answer of a call, when it has one as text.
@@ -889,48 +933,6 @@ fn flatten(
         }
         _ if path.is_empty() => {}
         _ => push(path.to_owned()),
-    }
-}
-
-/// A UUID, as an id's value or key.
-static UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-        .expect("constant pattern")
-});
-
-/// Whether `text` is 16 or more hex characters: an id or a hash.
-fn long_hex(text: &str) -> bool {
-    text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// A key of a JSON map or a form as a table writes it: `{key}` when it looks like data
-/// and not a field name (an email, a user name, a phone number or an id used as a
-/// key): any non-ASCII character, `@`, whitespace, a UUID or 16 or more hex characters,
-/// a run of 5 or more digits at either end (`user12345`), a first or last part of 4 or
-/// more digits (`2024`, `item_1234`), more than two thirds digits, or more than 40
-/// characters. Fewer digits inside a word keep a field name a name (`iso8601`,
-/// `rfc3339Time`, `y2024Total`).
-pub(crate) fn key_segment(key: &str) -> String {
-    let number = |part: &&str| part.len() >= 4 && part.chars().all(|c| c.is_ascii_digit());
-    let mut parts = key.split(|c: char| !c.is_ascii_alphanumeric());
-    let digits = key.chars().filter(char::is_ascii_digit).count();
-    let leading = key.chars().take_while(char::is_ascii_digit).count();
-    let trailing = key.chars().rev().take_while(char::is_ascii_digit).count();
-    let data = !key.is_ascii()
-        || key.contains('@')
-        || key.contains(char::is_whitespace)
-        || UUID.is_match(key)
-        || long_hex(key)
-        || leading >= 5
-        || trailing >= 5
-        || parts.next().as_ref().is_some_and(number)
-        || parts.next_back().as_ref().is_some_and(number)
-        || digits * 3 > key.len() * 2
-        || key.len() > 40;
-    if data {
-        "{key}".to_owned()
-    } else {
-        key.to_owned()
     }
 }
 
@@ -1063,7 +1065,7 @@ pub(crate) fn example(place: Place, name: &str, value: &Value) -> Example {
                 Place::Header => name == "content-type" && MIME.is_match(text),
                 Place::Path | Place::Body => false,
             };
-            if UUID.is_match(text) {
+            if is_uuid(text) {
                 Example::Shape("uuid")
             } else if long_hex(text) {
                 Example::Shape("hex")
@@ -1222,6 +1224,49 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
     out
 }
 
+/// What the capture knows of the messages of a stream or a socket: their count and the
+/// fields of the JSON ones. The messages of an open stream are not known (`None`).
+fn message_table(command: &CliCommand, lang: Lang) -> Table {
+    let t = |key: &'static str| lang.t(key).to_owned();
+    let note = |caption: String| Table {
+        caption,
+        ..Table::default()
+    };
+    let messages = match &command.messages {
+        Some(messages) if messages.sent + messages.received > 0 => messages,
+        None if command.kind == CallKind::EventStream => {
+            return note(t("apiScan.messages.open"));
+        }
+        _ => return note(t("apiScan.messages.none")),
+    };
+    let caption = t("apiScan.messages.count")
+        .replace("{s}", &messages.sent.to_string())
+        .replace("{r}", &messages.received.to_string());
+    let rows: Vec<Vec<String>> = [
+        ("apiScan.messages.sent", &messages.sent_fields),
+        ("apiScan.messages.received", &messages.received_fields),
+    ]
+    .into_iter()
+    .flat_map(|(way, fields)| {
+        fields
+            .iter()
+            .map(move |(name, kind)| vec![name.clone(), t(way), kind.to_string()])
+    })
+    .collect();
+    if rows.is_empty() {
+        return note(caption);
+    }
+    Table {
+        caption,
+        head: vec![
+            t("apiScan.params.field"),
+            t("apiScan.messages.direction"),
+            t("apiScan.params.type"),
+        ],
+        rows,
+    }
+}
+
 /// Whether a parameter is required: sent by every call that could send it. One call
 /// cannot tell, and the cell says so.
 fn required(param: &Param, lang: Lang) -> String {
@@ -1272,6 +1317,13 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
                     .is_some_and(|set| !set.contains(&command.name))
             {
                 found[0].caption = lang.t("apiScan.params.notCalled").to_owned();
+            }
+            if command.kind.is_open_ended() {
+                // Its messages are its answer, unless a plain call got one there too.
+                if !calls.is_empty() && !command.answers() {
+                    found.pop();
+                }
+                found.push(message_table(command, lang));
             }
             if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
                 found.insert(
@@ -1459,6 +1511,7 @@ mod tests {
     use super::*;
     use crate::scan_report::tests::{site, structure};
     use crate::scan_report::{ApiHost, Why};
+    use rever_cli_spec::messages::Messages;
 
     const BASE: &str = "https://api.made-up.test";
 
@@ -1631,6 +1684,7 @@ mod tests {
         }
         let mut doc = live_call(4, "/users/45");
         doc.resource_type = Some("Document".into());
+        doc.mime_type = Some("text/html".into());
         live.upsert(doc, 100);
         let scan = watch(&mut live);
         live.clear();
@@ -1783,6 +1837,7 @@ mod tests {
             ("GET", "Script", "/bundle.json"),
             ("GET", "Stylesheet", "/theme.json"),
             ("GET", "Image", "/sprite.json"),
+            // Opened as a page, and its answer is data and no page.
             ("GET", "Document", "/raw.json"),
             // `import data from './module.json'`
             ("GET", "Other", "/module.json"),
@@ -1829,6 +1884,7 @@ mod tests {
             "GET /languages.json",
             "GET /posts/{id0}.json",
             "GET /products.json",
+            "GET /raw.json",
             "POST /api/search.json",
         ];
         let seen = scan.api_seen();
@@ -1870,7 +1926,8 @@ mod tests {
             .map(|item| format!("{} {}", item.key.1, item.key.2));
         assert_eq!(sorted(keys.collect()), shown, "the summaries");
 
-        assert_eq!(scan.activity.total, shown.len(), "the activity log");
+        // Five by name, and one line that counts the rest.
+        assert_eq!(scan.activity.total, 6, "the activity log");
         assert_eq!(scan.site_endpoints(), shown.len(), "the count of the scan");
 
         let held =
@@ -1903,6 +1960,7 @@ mod tests {
             Default::default(),
             BASE,
             &scan.capture.lock().unwrap().map.sorted(),
+            &[],
             shelf,
             Vec::new(),
             String::new(),
@@ -1915,6 +1973,7 @@ mod tests {
                 "GET /languages.json",
                 "GET /posts/:id.json",
                 "GET /products.json",
+                "GET /raw.json",
                 "POST /api/search.json",
             ],
             "the Red Team report"
@@ -1939,12 +1998,19 @@ mod tests {
             // A name that starts like a UUID. The shelf holds it as a name too.
             "/reports/20261223-1200-daily.json",
             &format!("/a/{id}.en.json"),
+            "/a/12.aGVsbG8gc2VjcmV0c2ln",
             "/config.json?v=1",
             "/.json",
             "/",
         ] {
             assert_eq!(mapped(path), path);
         }
+        // A host that reads like an id with an ending.
+        let row = StoredRequest {
+            url: "https://1688.com/a/12.json".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(map_row(&row).url, "https://1688.com/a/:id.json");
     }
 
     /// `/posts/<id>` and `/posts/<id>.json` are two endpoints, and the numbers of one
@@ -2013,6 +2079,7 @@ mod tests {
             Default::default(),
             BASE,
             &scan.capture.lock().unwrap().map.sorted(),
+            &[],
             shelf,
             Vec::new(),
             String::new(),
@@ -2205,6 +2272,7 @@ mod tests {
         live.upsert(live_call(32, "/_next/static/file.js"), 101);
         let mut doc = live_call(33, "/api/doc");
         doc.resource_type = Some("Document".into());
+        doc.mime_type = Some("text/html".into());
         live.upsert(doc, 101);
         live.clear();
         let rows = freeze(&scan, &live);
@@ -2436,10 +2504,10 @@ mod tests {
             live.clear();
             assert!(!scan.capture.lock().unwrap().kept.rows.is_empty());
             if failed {
-                scan.set_report(Err("failed".to_owned()));
+                scan.set_report(Err("failed".to_owned()), Lang::En);
             } else {
                 scan.stop();
-                scan.set_report(Ok("done".to_owned()));
+                scan.set_report(Ok("done".to_owned()), Lang::En);
             }
             live.upsert(live_call(2, "/api/b"), 101);
             live.clear();
@@ -3302,6 +3370,106 @@ mod tests {
         assert_eq!(md_code("a`b"), "``a`b``");
         assert_eq!(md_code("`ab"), "`` `ab ``");
         assert_eq!(md_code("a\nb\r"), "`a b `");
+    }
+
+    #[test]
+    fn a_multipart_form_lists_its_fields_and_no_value() {
+        let body = "--x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nmy note\r\n--x\r\n\
+            Content-Disposition: form-data; name=\"scan\"; filename=\"kim.pdf\"\r\n\
+            Content-Type: application/pdf\r\n\r\n%PDF\r\n--x--\r\n";
+        let fields = read_body(body, Some("multipart/form-data; boundary=x"));
+        assert_eq!(
+            fields,
+            Some(vec![
+                ("title".to_owned(), "string", Example::None),
+                ("scan".to_owned(), "file", Example::None),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_form_and_a_download_show_their_fields_and_no_value() {
+        let hosts = hosts(vec![structure("POST", "/desk"), structure("GET", "/list")]);
+        let mut sent = StoredRequest {
+            request_id: "1".to_owned(),
+            method: "POST".to_owned(),
+            url: format!("{BASE}/desk?step=first"),
+            request_headers: Some(
+                [(
+                    "content-type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                )]
+                .into(),
+            ),
+            request_post_data: Some("size=4217".to_owned()),
+            status: Some(200),
+            ..StoredRequest::default()
+        };
+        let mut file = StoredRequest {
+            request_id: "2".to_owned(),
+            method: "GET".to_owned(),
+            url: format!("{BASE}/list?kind=monthly"),
+            mime_type: Some("text/csv".to_owned()),
+            status: Some(200),
+            ..StoredRequest::default()
+        };
+        let mut shown = |kind: &str| {
+            (sent.resource_type, file.resource_type) = (kind.to_owned(), kind.to_owned());
+            let tables = endpoint_tables(&hosts, &[sent.clone(), file.clone()], Lang::En);
+            let rows: Vec<_> = tables.values().flatten().map(|table| &table.rows).collect();
+            let text = format!("{rows:?}");
+            for name in ["step", "size", "kind"] {
+                assert!(text.contains(name), "{text}");
+            }
+            ["first", "4217", "monthly"].map(|value| text.contains(value))
+        };
+        assert_eq!(shown("Fetch"), [true; 3]);
+        assert_eq!(shown("Document"), [false; 3]);
+    }
+
+    #[test]
+    fn a_connection_shows_what_is_known_of_its_messages() {
+        let open = |path: &str, kind: CallKind, messages: Option<Messages>| {
+            let mut endpoint = structure("GET", path);
+            (endpoint.command.kind, endpoint.command.messages) = (kind, messages);
+            endpoint
+        };
+        let mut said = Messages {
+            sent: 1,
+            received: 7,
+            ..Messages::default()
+        };
+        said.read(true, r#"{"join":"north"}"#);
+        said.read(false, r#"{"level":3}"#);
+        let hosts = hosts(vec![
+            open("/live", CallKind::WebSocket, Some(said)),
+            open("/quiet", CallKind::WebSocket, Some(Messages::default())),
+            open("/news", CallKind::EventStream, None),
+        ]);
+        let calls = ["/live", "/quiet", "/news"].map(|path| StoredRequest {
+            request_id: path.to_owned(),
+            url: format!("{}{path}", BASE.replacen("http", "ws", 1)),
+            method: "GET".to_owned(),
+            resource_type: "WebSocket".to_owned(),
+            ..StoredRequest::default()
+        });
+        let tables = endpoint_tables(&hosts, &calls, Lang::En);
+        let last = |path: &str| {
+            let key = (
+                hosts.full[0].site.title.clone(),
+                "GET".to_owned(),
+                path.to_owned(),
+            );
+            tables[&key].last().expect("a table").clone()
+        };
+        let live = last("/live");
+        assert_eq!(live.caption, "Messages sent: 1. Messages received: 7.");
+        assert_eq!(
+            live.rows,
+            [["join", "sent", "string"], ["level", "received", "int"]]
+        );
+        assert_eq!(last("/quiet").caption, "No messages were seen.");
+        assert!(last("/news").caption.contains("still open"));
     }
 
     #[test]

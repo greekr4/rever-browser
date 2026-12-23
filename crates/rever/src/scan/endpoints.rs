@@ -1,9 +1,12 @@
 use std::sync::LazyLock;
 
 use rever_analysis::endpoint_template::is_id;
+use rever_core::traffic::only_missing;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use serde_json::Value;
+
+use super::checks::has_id_param;
 
 // ── Parsers (pure) ───────────────────────────────────────────────────────────
 
@@ -175,19 +178,36 @@ fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
     )
 }
 
+/// Whether a probe has something to work on in a `METHOD URL`: a query, an id, a write
+/// or a socket. A plain read has only its address.
+fn takes_input(endpoint: &str) -> bool {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+        || url.contains('?')
+        || rever_tools_probe::is_websocket_handshake(url)
+        || has_id_param(url)
+}
+
+/// How well a capture stands for its endpoint, the best first: one that succeeded, one
+/// with any other answer or none, and a 404, which was about something else.
+fn capture_rank(request: &CapturedRequest) -> u8 {
+    match request.status {
+        Some(200..300) => 0,
+        Some(404) => 2,
+        _ => 1,
+    }
+}
+
 /// The API endpoints to probe, as `METHOD URL`: the site's XHR and Fetch calls and
 /// page loads that carry a query, one per method, path and set of query parameters.
-/// The representative is a request that succeeded when there is one. Static files
+/// The representative is the best capture ([`capture_rank`]). Static files
 /// and images are left out: a probe of an image finds nothing and costs a session.
+/// So are addresses that only answered 404 ([`only_missing`]). The endpoints that take
+/// input come first, so a cap cuts plain reads before them.
 pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Vec<String> {
     type Key = (String, String, Vec<String>);
     let mut by_key: std::collections::HashMap<Key, &CapturedRequest> = Default::default();
     let mut order: Vec<Key> = Vec::new();
-    let succeeded = |request: &CapturedRequest| {
-        request
-            .status
-            .is_some_and(|status| (200..300).contains(&status))
-    };
     for request in captured {
         let is_api = matches!(request.resource_type.as_str(), "XHR" | "Fetch")
             || (request.resource_type == "Document" && request.url.contains('?'))
@@ -203,7 +223,7 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
         }
         match by_key.get_mut(&key) {
             Some(held) => {
-                if !succeeded(held) && succeeded(request) {
+                if capture_rank(request) < capture_rank(held) {
                     *held = request;
                 }
             }
@@ -212,16 +232,20 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
             }
         }
     }
-    order
+    let mut endpoints: Vec<String> = order
         .into_iter()
-        .take(cap)
-        .map(|key| {
-            by_key
-                .get(&key)
-                .map(|request| format!("{} {}", key.0, without_cache_busters(&request.url)))
-                .unwrap_or_default()
+        .filter_map(|key| {
+            let request = by_key.get(&key)?;
+            // The best of its captures is a 404, so they all are.
+            if only_missing(request.status.as_slice()) {
+                return None;
+            }
+            Some(format!("{} {}", key.0, without_cache_busters(&request.url)))
         })
-        .collect()
+        .collect();
+    endpoints.sort_by_key(|endpoint| !takes_input(endpoint));
+    endpoints.truncate(cap);
+    endpoints
 }
 
 /// WebSocket endpoints the crawl should open so the servo-net tap captures the
@@ -374,11 +398,11 @@ pub fn merge_query_endpoints(endpoints: Vec<String>, links: &[String], cap: usiz
             list.push(replacement);
         }
     }
-    order
-        .iter()
-        .flat_map(|key| by_path[key].clone())
-        .take(cap)
-        .collect()
+    let mut merged: Vec<String> = order.iter().flat_map(|key| by_path[key].clone()).collect();
+    // Grouping by path put a plain read next to the write of the same path.
+    merged.sort_by_key(|endpoint| !takes_input(endpoint));
+    merged.truncate(cap);
+    merged
 }
 
 /// What the scan needs to know about one request in the traffic store.
@@ -531,7 +555,7 @@ pub fn connected_hosts(captured: &[CapturedRequest], site: &str) -> Vec<String> 
 }
 
 /// The captured requests that are an endpoint: the same URL, or else the same path
-/// and method. A successful one comes first; at most four.
+/// and method. The best come first ([`capture_rank`]); at most four.
 pub fn captures_of<'a>(
     method: &str,
     url: &str,
@@ -548,11 +572,7 @@ pub fn captures_of<'a>(
             .collect()
     };
     // A stable sort: the store's order stays within each group.
-    found.sort_by_key(|request| {
-        !request
-            .status
-            .is_some_and(|status| (200..300).contains(&status))
-    });
+    found.sort_by_key(|request| capture_rank(request));
     found.truncate(4);
     found
 }

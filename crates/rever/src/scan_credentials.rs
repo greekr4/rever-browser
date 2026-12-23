@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use regex::Regex;
 use rever_analysis::token_decode::{decode_base64_url, try_parse_json};
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{CredentialsPart, Table};
 use rever_ui_kit::i18n::Lang;
@@ -444,7 +445,12 @@ pub(crate) fn credentials<'a>(
             endpoint.command.path.clone(),
         );
         for &row in found {
+            let form = call_kind(row) == Some(CallKind::Form);
             for (carrier, name, scheme, value) in sent(row, &mut budget) {
+                // What somebody typed into a page's form is no credential of the page.
+                if form && carrier == Carrier::Body {
+                    continue;
+                }
                 let at = match traced
                     .iter()
                     .position(|t| t.host == *host && t.carrier == carrier && t.name == name)
@@ -1439,7 +1445,7 @@ mod tests {
         ))
         .expect("a bundle");
         let mut scan = crate::scan::ScanRun::api_scan(TARGET, 1);
-        scan.set_report(Ok(markdown));
+        scan.set_report(Ok(markdown), Lang::En);
         let log: String = scan.log.iter().map(|line| line.text.clone()).collect();
         let mut digests: Vec<String> = DIGESTS.iter().map(|d| (*d).to_owned()).collect();
         for value in [TOKEN.to_owned(), format!("Bearer {TOKEN}")] {
@@ -1498,6 +1504,26 @@ mod tests {
             }
             assert!(markdown.contains("| masked |"), "{markdown}");
         }
+    }
+
+    #[test]
+    fn what_a_user_typed_into_a_form_is_no_credential_and_stays_masked() {
+        let hosts = hosts(vec![structure("POST", "/v1/keys")]);
+        let mut form = sending(
+            call("1", 10, "POST", &format!("{API}/v1/keys")),
+            "content-type",
+            "application/x-www-form-urlencoded",
+        );
+        form.request_post_data = Some(format!("access_token={TOKEN}"));
+        assert_eq!(
+            only(&trace(&hosts, &[form.clone()])).carrier,
+            Carrier::Body,
+            "a script sent it"
+        );
+        form.resource_type = "Document".to_owned();
+        assert!(trace(&hosts, &[form.clone()]).is_empty());
+        let masked = summary_credentials(&[form], &HashSet::from([TOKEN]));
+        assert!(masked.contains(TOKEN));
     }
 
     #[test]

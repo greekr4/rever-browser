@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use rever_cli_spec::cli_spec::{CliParam, Record};
 use rever_cli_spec::shelf::ShelfSite;
+#[cfg(test)]
+use rever_core::call_kind::CallKind;
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{EndpointRow, ReportInput, Summary};
 use serde_json::Value;
@@ -122,7 +124,7 @@ pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest])
     let (now, earlier): (Vec<&EndpointRow>, Vec<&EndpointRow>) = rows
         .iter()
         .filter(|row| {
-            !row.framework && !crate::scan_report::hidden_endpoint(&row.method, &row.path)
+            !row.framework && !crate::scan_report::hidden_endpoint(row.kind, &row.method, &row.path)
         })
         .partition(|row| !row.earlier_session);
     let mut keys = HashSet::new();
@@ -627,7 +629,7 @@ where
                     AgentEvent::Permission(_) => {
                         return Err("the model asked to run a tool".to_owned());
                     }
-                    AgentEvent::ToolResult(..) => {}
+                    AgentEvent::ToolResult(..) | AgentEvent::Refusal(_) => {}
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -895,6 +897,7 @@ mod tests {
             host: "127.0.0.1:8780".to_owned(),
             method: method.to_owned(),
             path: path.to_owned(),
+            kind: CallKind::Call,
             calls: 2,
             statuses: vec![200],
             shelf: Some(structure(method, path)),

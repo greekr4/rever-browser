@@ -19,6 +19,7 @@ use url::Url;
 use super::space::SCAN_SPACE;
 use super::{Browser, Tab, TabKind};
 use crate::bridge::{Command, Target};
+use crate::engine::TabId;
 
 /// How many tabs one outside agent may have open at a time. Each costs about 77MB.
 pub(crate) const AGENT_TAB_BUDGET: usize = 6;
@@ -206,6 +207,12 @@ impl Agents {
         self.get(slot).is_some_and(|agent| agent.gone)
     }
 
+    /// The process of the agent in `slot`, when its id names one.
+    pub(crate) fn pid(&self, slot: Slot) -> Option<u32> {
+        let (pid, _) = self.get(Some(slot))?.process?;
+        Some(pid)
+    }
+
     pub(crate) fn label(&self, slot: Option<Slot>) -> &str {
         self.get(slot)
             .map_or("shared", |agent| agent.label.as_str())
@@ -333,6 +340,26 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         | Command::Toast(_)
         | Command::ByAgent(..) => (None, false),
     }
+}
+
+/// Why a page command that names no tab cannot run: the tab in front is drawn by the app
+/// (the view of a running scan) and has no page.
+pub(crate) fn no_page_refusal(front: TabKind, command: &Command) -> Option<String> {
+    let front_page = matches!(
+        command,
+        Command::Navigate(None, ..)
+            | Command::Back(None, _)
+            | Command::Forward(None, _)
+            | Command::Input(None, ..)
+            | Command::EvaluateIn(None, ..)
+            | Command::FrameOf(None, ..)
+            | Command::Screenshot(None, ..)
+    );
+    (front_page && front != TabKind::Web).then(|| {
+        "The tab in front is not a web page. Pass \"tab\" with the number of a page tab \
+         (browser_tabs lists them) or open one with browser_tabs."
+            .to_owned()
+    })
 }
 
 /// The slots of the agent tabs, those of gone agents too.
@@ -500,6 +527,27 @@ pub(crate) fn target_position(
     }
 }
 
+/// Where the tab the agent in `slot` works in is, when it is a worker of the scan whose
+/// tabs are `scan_tabs`: the one it drove last, else one it opened, else a page of its
+/// scan (a probe worker has no tab). `None` for every other agent: what it calls the
+/// current page is the tab in front, as in the page tools.
+pub(crate) fn held_tab(tabs: &[Tab], slot: Slot, scan_tabs: Option<&[TabId]>) -> Option<usize> {
+    let scan_tabs = scan_tabs?;
+    let at = |tab: &Tab| {
+        let control = &tab.control;
+        if control.acted_by == Some(slot) {
+            Some(control.outside_acted)
+        } else {
+            (control.agent == Some(slot)).then_some(None)
+        }
+    };
+    (0..tabs.len())
+        .filter_map(|index| Some((at(&tabs[index])?, index)))
+        .max()
+        .map(|(_, index)| index)
+        .or_else(|| tabs.iter().position(|tab| scan_tabs.contains(&tab.id)))
+}
+
 /// `url` unless an outside caller asked for an address other than http, https or
 /// `about:blank`: a `file:` page would let it read local files through a snapshot.
 pub(crate) fn outside_url_refusal(url: &Url, external: bool) -> Result<Url, String> {
@@ -595,7 +643,6 @@ fn take_popup_receipts(tabs: &mut [Tab], agent: Option<Slot>) -> Vec<PopupReceip
 mod tests {
     use super::*;
     use crate::app::space::SpaceId;
-    use crate::engine::TabId;
 
     /// Claude in slot 0 and Codex in slot 1: two agents that share the app.
     const CLAUDE: Slot = 0;
@@ -856,6 +903,27 @@ mod tests {
         );
         let (answer, _) = futures::channel::oneshot::channel();
         assert_eq!(command_reach(&Command::Tabs(answer)), (None, false));
+    }
+
+    #[test]
+    fn a_page_command_without_a_tab_is_told_to_name_one_while_the_scan_view_is_in_front() {
+        let read = |target| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::EvaluateIn(target, None, "document.title".into(), answer)
+        };
+        let refusal = no_page_refusal(TabKind::Scan, &read(None)).unwrap();
+        assert!(refusal.contains("Pass \"tab\""), "{refusal}");
+        assert_eq!(
+            no_page_refusal(TabKind::Scan, &read(Some(Target::Number(3)))),
+            None
+        );
+        assert_eq!(no_page_refusal(TabKind::Web, &read(None)), None);
+        // What the tab in front is can be asked of any tab.
+        let (answer, _) = futures::channel::oneshot::channel();
+        assert_eq!(
+            no_page_refusal(TabKind::Scan, &Command::Page(None, answer)),
+            None
+        );
     }
 
     #[test]
@@ -1204,6 +1272,52 @@ mod tests {
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(0))), Some(0));
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(1))), None);
         assert_eq!(target_position(&tabs, 0, None), Some(0));
+    }
+
+    #[test]
+    fn only_a_scan_worker_holds_a_tab() {
+        let mut driven = tab(2, TabOwner::User);
+        driven.control.acted_by = Some(CLAUDE);
+        driven.control.outside_acted = ago(3_600);
+        let tabs = [
+            tab(1, TabOwner::User),
+            driven,
+            owned(3, CODEX),
+            tab(4, TabOwner::User),
+        ];
+        // The chat and an outside agent mean the tab in front, as the page tools do.
+        assert_eq!(held_tab(&tabs, CLAUDE, None), None);
+        assert_eq!(held_tab(&tabs, CODEX, None), None);
+        let scan = [TabId(2), TabId(4)];
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&scan)), Some(1));
+        // A probe worker has no tab. The pages of its scan are the site it works on.
+        assert_eq!(held_tab(&tabs, 7, Some(&scan)), Some(1));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), None);
+    }
+
+    #[test]
+    fn a_worker_holds_the_tab_it_drove_last_and_not_the_one_in_front() {
+        // The scan's pages are the app's tabs: only who drove them tells them apart.
+        let driven = |number, slot, seconds| {
+            let mut tab = tab(number, TabOwner::User);
+            tab.control.acted_by = Some(slot);
+            tab.control.outside_acted = ago(seconds);
+            tab
+        };
+        let mut tabs = vec![
+            tab(1, TabOwner::User),
+            driven(2, CLAUDE, 60),
+            driven(3, CLAUDE, 5),
+            driven(4, CODEX, 1),
+        ];
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&[])), Some(2));
+        assert_eq!(held_tab(&tabs, CODEX, Some(&[])), Some(3));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), None);
+        // One it only opened is its own, but the one it drove comes first.
+        tabs.push(owned(5, CLAUDE));
+        assert_eq!(held_tab(&tabs, CLAUDE, Some(&[])), Some(2));
+        tabs.push(owned(6, 7));
+        assert_eq!(held_tab(&tabs, 7, Some(&[])), Some(5));
     }
 
     #[test]

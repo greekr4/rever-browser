@@ -11,11 +11,13 @@ use std::time::Duration;
 use regex::Regex;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
+use rever_tools_http::{build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 
 use crate::args::{text, validate};
-use crate::common::{encode_uri_component, inject_json, inject_kv, random_nonce};
+use crate::common::{
+    encode_uri_component, inject_json, inject_kv, is_json, query_has, random_nonce,
+};
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -100,14 +102,6 @@ fn nosqli_evaluated(replies: &[NosqliReply]) -> NosqliOutcome {
     }
 }
 
-/// Case-insensitive `content-type` header value, or `""`.
-fn content_type(spec: &RequestSpec) -> &str {
-    spec.headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map_or("", |(_, value)| value.as_str())
-}
-
 /// Largest char boundary `<= i` (and `<= len`), so a UTF-8 body is never split.
 fn floor_boundary(s: &str, i: usize) -> usize {
     let mut i = i.min(s.len());
@@ -175,13 +169,8 @@ impl Tool for NosqliProbe {
                 }
             };
 
-            let in_query = base
-                .url
-                .contains(&format!("{}=", encode_uri_component(&param)))
-                || base.url.contains(&format!("{param}="));
-            let is_json = content_type(&base)
-                .to_ascii_lowercase()
-                .contains("application/json");
+            let in_query = query_has(&base.url, &param);
+            let is_json = is_json(&base);
             if !in_query && base.body.is_none() {
                 return err(format!(
                     "no carrier for \"{param}\": the request has no query string and no body to inject into"

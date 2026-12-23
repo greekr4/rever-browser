@@ -1,8 +1,9 @@
-//! Groups captured XHR/Fetch requests
+//! Groups captured API requests
 //! into endpoints and formats the list for the agent.
 
 use std::collections::HashMap;
 
+use rever_core::call_kind::{call_kind, http_address};
 use rever_core::traffic::StoredRequest;
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
@@ -10,21 +11,15 @@ use url::Url;
 
 use crate::endpoint_template::template_path;
 
-// Same set the renderer's API map aggregates — documents, assets and pings are not endpoints.
-pub const API_TYPES: [&str; 2] = ["XHR", "Fetch"];
-
-pub(crate) fn is_api_type(resource_type: &str) -> bool {
-    API_TYPES.contains(&resource_type)
-}
-
 /// `new URL(url).origin`: "null" for schemes without one.
 fn origin_of(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-/// The map's origin and path after the caller has selected the API requests.
+/// The map's origin and path after the caller has selected the API requests. A socket
+/// belongs to the site it was opened from, so its origin is that site's.
 pub fn endpoint_parts(r: &StoredRequest) -> Option<(String, String)> {
-    let u = Url::parse(&r.url).ok()?;
+    let u = Url::parse(&http_address(&r.url)).ok()?;
     Some((origin_of(&u), template_path(u.path())))
 }
 
@@ -46,14 +41,14 @@ pub struct EndpointSummary {
     pub last_seen: u64,
 }
 
-/// Group XHR/Fetch requests by method + origin + templated path, most-called first.
+/// Group API requests ([`call_kind`]) by method + origin + templated path, most-called first.
 pub fn summarize_endpoints<'a>(
     reqs: impl IntoIterator<Item = &'a StoredRequest>,
 ) -> Vec<EndpointSummary> {
     let mut eps: Vec<EndpointSummary> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for r in reqs {
-        if !is_api_type(&r.resource_type) {
+        if call_kind(r).is_none() {
             continue;
         }
         let Some((origin, path)) = endpoint_parts(r) else {
@@ -92,9 +87,10 @@ pub fn summarize_endpoints<'a>(
     eps
 }
 
-/// eTLD+1 of an http(s) URL; None otherwise. localhost:3000 and :8080 share "localhost".
+/// eTLD+1 of an http(s) or ws(s) URL; None otherwise. localhost:3000 and :8080 share
+/// "localhost".
 pub fn site_of(url: &str) -> Option<String> {
-    let u = Url::parse(url).ok()?;
+    let u = Url::parse(&http_address(url)).ok()?;
     matches!(u.scheme(), "http" | "https").then(|| registrable_domain(u.host_str().unwrap_or("")))
 }
 
@@ -138,7 +134,7 @@ pub fn format_endpoints(
     };
     if eps.is_empty() {
         let site = scope.map_or(String::new(), |s| format!(" for site {}", s.site));
-        return format!("No XHR/Fetch endpoints captured yet{site}.{hidden}");
+        return format!("No API endpoints captured yet{site}.{hidden}");
     }
     let lines: Vec<String> = eps
         .iter()
@@ -214,7 +210,41 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_xhr_and_fetch() {
+    fn a_form_a_file_and_a_socket_are_endpoints_of_their_site() {
+        let typed = |id: &str, method: &str, url: &str, kind: &str| StoredRequest {
+            method: method.into(),
+            resource_type: kind.into(),
+            ..at(id, url)
+        };
+        let reqs = [
+            typed("1", "GET", "https://example.com/desk", "Document"),
+            typed("2", "POST", "https://example.com/desk", "Document"),
+            StoredRequest {
+                status: Some(200),
+                mime_type: Some("text/csv".into()),
+                ..typed("3", "GET", "https://example.com/list", "Document")
+            },
+            typed("4", "GET", "wss://example.com/live", "WebSocket"),
+        ];
+        let split = split_by_site(&reqs, Some("https://example.com/"));
+        assert_eq!(split.other.len(), 0);
+        let mut keys: Vec<String> = summarize_endpoints(split.same)
+            .iter()
+            .map(|ep| format!("{} {}{}", ep.method, ep.origin, ep.path))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "GET https://example.com/list",
+                "GET https://example.com/live",
+                "POST https://example.com/desk",
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_no_part_of_a_page() {
         let eps = summarize_endpoints(&[
             StoredRequest {
                 resource_type: "Image".into(),
@@ -271,7 +301,7 @@ mod tests {
 
     #[test]
     fn returns_notice_when_no_endpoints() {
-        assert!(format_endpoints(&[], 50, None).contains("No XHR/Fetch"));
+        assert!(format_endpoints(&[], 50, None).contains("No API endpoints"));
     }
 
     #[test]
@@ -455,7 +485,7 @@ mod tests {
         };
         assert_eq!(
             format_endpoints(&[], 50, Some(&scope)),
-            "No XHR/Fetch endpoints captured yet for site example.com."
+            "No API endpoints captured yet for site example.com."
         );
     }
 

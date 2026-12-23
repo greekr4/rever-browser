@@ -18,6 +18,8 @@
 //! crate: its `\s`, `\b` and case folding are Unicode-aware, and it counts the
 //! `{0,120}` gap in code points where JavaScript counts UTF-16 units.
 
+use serde_json::Value;
+
 use crate::is_js_whitespace;
 
 const MODEL_FALLBACK: &str = "model fallback";
@@ -86,9 +88,95 @@ pub fn detect_safeguard_notice(text: Option<&str>) -> bool {
     safeguard_stopped(&text) || fallback_declined(&text) || declined_cyber(&text)
 }
 
+/// A message Claude's safeguards refused, as the Claude Code CLI reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refusal {
+    /// What the safeguards took it for (`cyber`), when they said it.
+    pub category: Option<String>,
+    /// The model that answers in the session from then on, when the CLI changed it.
+    pub model: Option<String>,
+}
+
+/// The refusal a line of the CLI's stream reports. One refusal can take several lines: a
+/// notice in words, the change of the model, and a result that ends on the refusal.
+pub fn refusal_of(message: &Value) -> Option<Refusal> {
+    // The stream writes snake_case and the transcript on disk camelCase.
+    let text = |names: [&str; 2]| {
+        names
+            .iter()
+            .find_map(|name| message[*name].as_str())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let kind = message["type"].as_str()?;
+    let refused = match message["subtype"].as_str().unwrap_or_default() {
+        "model_refusal_fallback" | "model_refusal_no_fallback" => kind == "system",
+        "informational" => kind == "system" && detect_safeguard_notice(message["content"].as_str()),
+        _ => kind == "result" && message["stop_reason"] == "refusal",
+    };
+    refused.then(|| Refusal {
+        category: text(["api_refusal_category", "apiRefusalCategory"]),
+        model: text(["fallback_model", "fallbackModel"]),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_refusal_names_its_category_and_the_model_that_goes_on() {
+        let named = Some(Refusal {
+            category: Some("cyber".into()),
+            model: Some("claude-opus-4-8".into()),
+        });
+        let bare = Some(Refusal::default());
+        let cases = [
+            (
+                json!({ "type": "system", "subtype": "model_refusal_fallback",
+                    "original_model": "claude-opus-5-6", "fallback_model": "claude-opus-4-8",
+                    "api_refusal_category": "cyber" }),
+                named.clone(),
+            ),
+            (
+                json!({ "type": "system", "subtype": "model_refusal_fallback",
+                    "originalModel": "claude-opus-5-6", "fallbackModel": "claude-opus-4-8",
+                    "apiRefusalCategory": "cyber" }),
+                named,
+            ),
+            (
+                json!({ "type": "system", "subtype": "model_refusal_no_fallback",
+                    "original_model": "claude-opus-5-6", "api_refusal_category": null }),
+                bare.clone(),
+            ),
+            (
+                json!({ "type": "system", "subtype": "informational",
+                    "content": "Opus 5.6's safeguards stopped the response above" }),
+                bare.clone(),
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "stop_reason": "refusal" }),
+                bare,
+            ),
+            (
+                json!({ "type": "system", "subtype": "informational", "content": "Compacted" }),
+                None,
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "stop_reason": "end_turn" }),
+                None,
+            ),
+            // A page the worker read is no notice of the CLI.
+            (
+                json!({ "type": "user", "content": "safeguards flagged this message" }),
+                None,
+            ),
+        ];
+        for (message, wanted) in cases {
+            assert_eq!(refusal_of(&message), wanted, "{message}");
+        }
+    }
 
     #[test]
     fn detects_safeguard_stopped_response_notice() {

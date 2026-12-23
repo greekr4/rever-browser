@@ -205,32 +205,13 @@ impl Tool for LabTarget {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::Arc;
 
     use rever_scope::fence::is_lab_host;
     use rever_scope::scope::scope_block_for_url;
 
     use super::*;
-    use crate::testing::{TempDir, call};
-
-    /// The scope and lab hosts are process-wide and cargo runs tests on parallel
-    /// threads, so tests touching them run one at a time and reset on entry and exit.
-    struct Isolated(#[allow(dead_code)] MutexGuard<'static, ()>);
-
-    impl Drop for Isolated {
-        fn drop(&mut self) {
-            clear_scope();
-            clear_lab_hosts();
-        }
-    }
-
-    fn isolated() -> Isolated {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        clear_scope();
-        clear_lab_hosts();
-        Isolated(guard)
-    }
+    use crate::testing::{TempDir, TwoTabs, call, isolated};
 
     const OFF: &str = r#"{
   "enabled": false,
@@ -294,6 +275,26 @@ mod tests {
         clear_scope();
         let args = json!({ "hosts": [] });
         assert_eq!(call(&ScopeSet, &ctx, args).await, (false, expected.into()));
+    }
+
+    // What goes into the fence is the page the user looks at, whoever asks.
+    #[tokio::test]
+    async fn without_hosts_the_scope_and_the_lab_target_are_the_tab_in_front() {
+        use rever_tools_api::caller::as_external;
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let ctx = dir.ctx_on(Arc::new(TwoTabs {
+            front: "https://shop.example.com/cart",
+            held: "https://other.example.org/page",
+        }));
+        for (is_error, _) in [
+            as_external(call(&ScopeSet, &ctx, json!({}))).await,
+            as_external(call(&LabTarget, &ctx, json!({}))).await,
+        ] {
+            assert!(!is_error);
+        }
+        assert_eq!(get_scope().domains, ["example.com"]);
+        assert_eq!(get_lab_hosts(), ["example.com"]);
     }
 
     #[tokio::test]

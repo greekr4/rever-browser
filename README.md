@@ -111,6 +111,13 @@ Some things are blocked or left to you.
 - Signing in is yours. Password, one-time code and card fields refuse an agent's keys. When a page needs you, the agent hands you the tab and you press **Continue** when you are done.
 - Uploading a file or clearing one site's cookies and storage waits until you press **Allow** in Rever, every time.
 
+## Self-run benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-dark.svg" />
+  <img src="./docs/media/readme/benchmarks-light.svg" alt="Three bar charts. Memory usage with 5 browsers running: Rever Browser 3.8 GB, Chrome 5.7 GB, Playwright MCP 6.6 GB, Chrome DevTools MCP 7.8 GB. Startup time from launch to local page load: 0.29 s, 0.41 s, 0.57 s and 0.69 s. Token usage per Wikipedia task: Rever Browser about 24,000, Playwright MCP about 350,000, Chrome DevTools MCP about 400,000." width="560" />
+</picture>
+
 ## Build from source
 
 Paste this into Claude Code or any coding agent that can run a shell:

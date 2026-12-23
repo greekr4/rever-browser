@@ -5,6 +5,7 @@
 //! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
 //! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use gpui::{
 };
 use rever_analysis::endpoints::{endpoint_parts, site_of};
 use rever_cli_spec::cli_spec::{answer_shape, fold_values};
+use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -149,6 +151,7 @@ pub struct ApiEndpoint {
     pub host: String,
     pub path: String,
     pub method: String,
+    pub kind: CallKind,
     pub count: usize,
     pub last_request_id: String,
     /// Epoch milliseconds of the last request.
@@ -168,6 +171,7 @@ pub struct Arrival {
     pub tab_id: Option<u64>,
     /// The endpoint's [`ApiEndpoint::key`].
     pub key: String,
+    pub kind: CallKind,
     pub status: Option<u16>,
 }
 
@@ -203,12 +207,13 @@ impl Folded {
         self.keys.get(key).map_or(key, String::as_str)
     }
 
-    /// Whether "hide static" hides the row ([`rever_core::traffic::hidden_map_endpoint`]).
+    /// Whether "hide static" hides the row ([`rever_core::traffic::hidden_map_endpoint`]):
+    /// that, or an address that is not there.
     pub fn is_noise(&self, row: &ApiEndpoint) -> bool {
-        self.noise
-            .get(&row.key)
-            .copied()
-            .unwrap_or_else(|| rever_core::traffic::hidden_map_endpoint(&row.method, &row.path))
+        rever_core::traffic::only_missing(&row.statuses)
+            || self.noise.get(&row.key).copied().unwrap_or_else(|| {
+                rever_core::traffic::hidden_map_endpoint(row.kind, &row.method, &row.path)
+            })
     }
 }
 
@@ -316,6 +321,7 @@ impl EndpointMap {
                 request_id: request.request_id.clone(),
                 tab_id: request.tab_id,
                 key: key.clone(),
+                kind: call_kind(request).unwrap_or_default(),
                 status: request.status,
             });
             if self.folding && request.method.eq_ignore_ascii_case("GET") {
@@ -332,10 +338,13 @@ impl EndpointMap {
             return;
         }
         let before = std::mem::replace(&mut counted.status, request.status);
+        let kind = call_kind(request).unwrap_or_default();
         // The bucket may have been dropped since the request was counted.
         let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
             return;
         };
+        // Only its answer tells a stream a script posted for.
+        bucket.kind = bucket.kind.max(kind);
         // a request that reports another status moves its one call there
         if let Some(old) = before {
             for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
@@ -380,9 +389,11 @@ impl EndpointMap {
     /// Count `request` into its bucket and return the bucket's key.
     fn count(&mut self, request: &StoredRequest, origin: String, path: String) -> String {
         let key = format!("{} {origin}{path}", request.method);
+        let kind = call_kind(request).unwrap_or_default();
         match self.buckets.iter_mut().find(|ep| ep.key == key) {
             Some(hit) => {
                 hit.count += 1;
+                hit.kind = hit.kind.max(kind);
                 hit.last_request_id = request.request_id.clone();
                 hit.last_seen = request.started_at;
             }
@@ -397,6 +408,7 @@ impl EndpointMap {
                     origin,
                     path,
                     method: request.method.clone(),
+                    kind,
                     count: 1,
                     last_request_id: request.request_id.clone(),
                     last_seen: request.started_at,
@@ -485,17 +497,24 @@ impl EndpointMap {
     /// counted keys ([`EndpointMap::apply`], [`EndpointMap::sorted`]) do not change.
     /// It reads no answer: shapes come from [`EndpointMap::read_shapes`].
     pub fn folded(&mut self) -> Folded {
-        // The shared rule writes a slot `{...}`; this map writes it `:id`.
-        let slots = |path: &str, from: &[&str], to: &str| {
+        // The shared rule writes a slot `{...}`; this map writes it `:id`. Both keep what
+        // stands after it (`:id.json`).
+        let rewrite = |path: &str, slot: fn(&str) -> Option<String>| {
             let segs = path
                 .split('/')
-                .map(|seg| if from.contains(&seg) { to } else { seg });
+                .map(|seg| slot(seg).map_or(Cow::Borrowed(seg), Cow::Owned));
             segs.collect::<Vec<_>>().join("/")
         };
         let paths: Vec<String> = self
             .buckets
             .iter()
-            .map(|ep| slots(&ep.path, &[":id"], "{id}"))
+            .map(|ep| {
+                rewrite(&ep.path, |seg| {
+                    let ending = seg.strip_prefix(":id")?;
+                    (ending.is_empty() || ending.starts_with(['.', ':']))
+                        .then(|| format!("{{id}}{ending}"))
+                })
+            })
             .collect();
         let groups: Vec<String> = self
             .buckets
@@ -518,7 +537,10 @@ impl EndpointMap {
         let fresh = fold_values(&rows);
         for (ep, fold) in self.buckets.iter().zip(fresh) {
             if let Some(path) = fold {
-                let path = slots(&path, &["{}", "{id}"], ":id");
+                let path = rewrite(&path, |seg| {
+                    let (_, ending) = seg.strip_prefix('{')?.split_once('}')?;
+                    Some(format!(":id{ending}"))
+                });
                 self.folds.entry(ep.key.clone()).or_insert(path);
             }
         }
@@ -545,6 +567,7 @@ impl EndpointMap {
             };
             let row = &mut folded.endpoints[index];
             row.count += ep.count;
+            row.kind = row.kind.max(ep.kind);
             row.auth |= ep.auth;
             if ep.last_seen >= row.last_seen {
                 row.last_seen = ep.last_seen;
@@ -562,13 +585,13 @@ impl EndpointMap {
                 }
             }
         }
-        // A row with a folded endpoint is noise when all of its endpoints are: the fold
-        // writes `:id` over a file's extension.
+        // A row with a folded endpoint is noise when all of its endpoints are: a folded
+        // path need not end as its files do.
         let rows_folded: HashSet<&String> = folded.keys.values().collect();
         for ep in &self.buckets {
             let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
             if rows_folded.contains(row) {
-                let noise = rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
+                let noise = rever_core::traffic::hidden_map_endpoint(ep.kind, &ep.method, &ep.path);
                 *folded.noise.entry(row.clone()).or_insert(true) &= noise;
             }
         }
@@ -869,8 +892,9 @@ fn tooltip(text: &str, t: &Tokens) -> impl Fn(&mut Window, &mut App) -> AnyView 
     }
 }
 
-fn method_pill(method: &str, width: f32, t: &Tokens) -> Div {
-    let color = method_color(method, t);
+fn method_pill(ep: &ApiEndpoint, width: f32, t: &Tokens) -> Div {
+    let color = method_color(&ep.method, t);
+    let method = ep.kind.verb(&ep.method);
     div()
         .flex_none()
         .w(px(width))
@@ -1283,7 +1307,7 @@ fn tree_row(
             let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
             on_open(el, &ep.last_request_id, panel)
                 .tooltip(tooltip(&title, t))
-                .child(method_pill(&ep.method, METHOD_W, t))
+                .child(method_pill(ep, METHOD_W, t))
                 .child(path_text(&ep.path, *prefix_chars, budget, t))
                 .child(call_bar(vec![(ep.count, color)], max, t))
         }
@@ -1652,7 +1676,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             on_open(el, &ep.last_request_id, panel)
                 .hover(move |style| style.bg(hover_bg))
                 .tooltip(tooltip(&title, t))
-                .child(method_pill(&ep.method, 50.0, t))
+                .child(method_pill(ep, 50.0, t))
                 .child(path_text(&ep.path, 0, budget, t))
         };
         boxes.push(
@@ -2557,6 +2581,7 @@ mod tests {
                     host: String::new(),
                     path: "/users/:id".into(),
                     method: "GET".into(),
+                    kind: CallKind::Call,
                     count: 2,
                     last_request_id: "r2".into(),
                     last_seen: 1_001,
@@ -2570,6 +2595,7 @@ mod tests {
                     host: String::new(),
                     path: "/users/:id".into(),
                     method: "POST".into(),
+                    kind: CallKind::Call,
                     count: 1,
                     last_request_id: "r3".into(),
                     last_seen: 1_002,
@@ -2597,6 +2623,15 @@ mod tests {
             );
         }
         assert!(!folded.is_noise(&endpoint("GET", "https://a.test", "/api/cart?file=a.js", 1)));
+        // A guess that only ever answered 404 is no endpoint. One other answer makes it one.
+        let answered = |statuses: &[u16]| ApiEndpoint {
+            statuses: statuses.to_vec(),
+            ..endpoint("GET", "https://a.test", "/api/admin", 1)
+        };
+        assert!(folded.is_noise(&answered(&[404])));
+        for statuses in [&[404, 200][..], &[401], &[405], &[500], &[]] {
+            assert!(!folded.is_noise(&answered(statuses)), "{statuses:?}");
+        }
     }
 
     #[test]
@@ -2845,6 +2880,7 @@ mod tests {
         let arrived = |id: &str, key: &str, status: Option<u16>, tab_id| Arrival {
             request_id: id.into(),
             key: key.into(),
+            kind: CallKind::Call,
             status,
             tab_id,
         };
@@ -3124,7 +3160,10 @@ mod tests {
         map.apply(&store);
         map.read_shapes(&store);
         let folded = map.folded();
-        assert_eq!(keys(&folded.endpoints), ["GET https://a.test/locales/:id"]);
+        assert_eq!(
+            keys(&folded.endpoints),
+            ["GET https://a.test/locales/:id.json"]
+        );
         assert!(folded.is_noise(&folded.endpoints[0]));
         assert_eq!(
             hidden_count(&folded.endpoints, "a.test", |ep| folded.is_noise(ep)),
@@ -3266,8 +3305,9 @@ mod tests {
             endpoint("GET", "https://api.a.test", "/api/me", 1),
             endpoint("GET", "https://b.test", "/_next/data/b1/home.json", 1),
         ];
-        let noise =
-            |ep: &ApiEndpoint| rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
+        let noise = |ep: &ApiEndpoint| {
+            rever_core::traffic::hidden_map_endpoint(ep.kind, &ep.method, &ep.path)
+        };
         assert_eq!(hidden_count(&all, "a.test", noise), 2);
         assert_eq!(hidden_count(&all, "b.test", noise), 1);
     }
@@ -3799,7 +3839,7 @@ mod view_tests {
             assert_eq!(
                 keys,
                 [
-                    "GET https://solo.test/locales/:id",
+                    "GET https://solo.test/locales/:id.json",
                     "GET https://solo.test/v1/me"
                 ]
             );

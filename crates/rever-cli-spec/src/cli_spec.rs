@@ -12,11 +12,14 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use rever_core::call_kind::CallKind;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use url::{Url, form_urlencoded};
+
+use crate::messages::Messages;
 
 /// A JavaScript object used as a string-keyed map. Its key order is output:
 /// flags are described, exported and sent in it.
@@ -124,6 +127,19 @@ pub struct CliCommand {
     pub desc: String,
     pub method: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "CallKind::is_call")]
+    pub kind: CallKind,
+    /// What the capture knows of the messages of a socket or an event stream. `None`
+    /// while it knows nothing: a stream hands its text over when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Messages>,
+    /// A socket's or a stream's address that answered a plain call too: Socket.IO asks
+    /// its address before it opens the socket there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub also_called: bool,
+    /// A call sent a multipart form. Its fields are not kept here, so none can be built.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multipart: bool,
     pub effect: CliEffect,
     pub evidence_request_ids: Vec<String>,
     #[serde(deserialize_with = "saved_flags")]
@@ -156,6 +172,20 @@ pub struct CliCommand {
         skip_serializing_if = "Option::is_none"
     )]
     pub extract: Option<CliExtract>,
+}
+
+impl CliCommand {
+    /// Whether a request to it gets an answer that ends.
+    pub fn answers(&self) -> bool {
+        !self.kind.is_open_ended() || self.also_called
+    }
+
+    /// Whether a multipart form is the only body it was seen to take: no field of a JSON
+    /// body or of a plain form is known.
+    pub fn multipart_only(&self) -> bool {
+        let fields = [json_fields(self), form_fields(self)];
+        self.multipart && fields.into_iter().flatten().all(Record::is_empty)
+    }
 }
 
 /// The header a browser library adds to an XHR, and the one value kept for it.
@@ -204,7 +234,10 @@ pub struct CliData {
 pub struct CapturedCall {
     pub request_id: String,
     pub method: String,
+    /// A socket's is its HTTP address ([`rever_core::call_kind::http_address`]).
     pub url: String,
+    #[serde(default, skip_serializing_if = "CallKind::is_call")]
+    pub kind: CallKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1007,10 +1040,25 @@ pub fn answer_shape(method: &str, status: Option<u16>, body: Option<&str>) -> Op
     Some(format!("{hash:016x}"))
 }
 
-/// Whether a path segment reads as a value and not a resource name: it holds a digit,
-/// joins two or more words with `-` or `_`, or is [`LONG_VALUE`] bytes or more. A
-/// version (`v1`) is none.
+/// The file types a data address ends in: no part of the value before them.
+const FILE_TYPES: [&str; 14] = [
+    ".json", ".jsonl", ".ndjson", ".geojson", ".xml", ".rss", ".atom", ".csv", ".tsv", ".txt",
+    ".yaml", ".yml", ".html", ".php",
+];
+
+/// The [file type](FILE_TYPES) at the end of a path segment, or an empty text.
+fn file_type(seg: &str) -> &str {
+    seg.rfind('.')
+        .map(|at| &seg[at..])
+        .filter(|end| FILE_TYPES.iter().any(|kind| end.eq_ignore_ascii_case(kind)))
+        .unwrap_or_default()
+}
+
+/// Whether a path segment, without its [`file_type`], reads as a value and not a resource
+/// name: it holds a digit, joins two or more words with `-` or `_`, or is [`LONG_VALUE`]
+/// bytes or more. A version (`v1`) is none.
 pub fn looks_like_value(seg: &str) -> bool {
+    let seg = &seg[..seg.len() - file_type(seg).len()];
     let version = seg
         .strip_prefix(['v', 'V'])
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
@@ -1040,10 +1088,10 @@ fn slot_ending(seg: &str) -> Option<&str> {
 /// origin). Rows of one group with as many segments, equal but in one segment past the
 /// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
 /// there [looks like a value](looks_like_value) fold, and a row whose value [joins
-/// alone](joins_alone) folds beside a slot already there. A value with the ending of such
-/// a slot keeps it (`bob2.json` beside `{id0}.json` is `{}.json`). A row without a shape
-/// ([`fold_shape`]: GET only) never folds. The result depends on the set of rows only,
-/// not on their order.
+/// alone](joins_alone) folds beside a slot already there. What stands after the value stays
+/// (`{}.json`): the ending of such a slot, the one all siblings share, or a
+/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) never folds. The result
+/// depends on the set of rows only, not on their order.
 pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and the ending of the slot the row holds there already.
@@ -1064,13 +1112,29 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
             })
             .collect()
     }
+    // The ending all siblings share, from a `.` or a `:` and a letter on (`-one:state`,
+    // `-two:state`). The end of a version or of a time is part of the value.
+    fn shared<'a>(values: &[&'a str]) -> Option<&'a str> {
+        let first = values.first().filter(|_| values.len() >= VALUE_SIBLINGS)?;
+        let mut ends = first.match_indices(['.', ':']).map(|(at, _)| &first[at..]);
+        ends.find(|end| {
+            end[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+                && values.iter().all(|value| value_before(value, end))
+        })
+    }
+    fn value_before(seg: &str, end: &str) -> bool {
+        seg.strip_suffix(end).is_some_and(looks_like_value)
+    }
     // (values, the endings of the slots there) of each family.
-    let mut counts: BTreeMap<Key, (usize, Vec<&str>)> = BTreeMap::new();
+    let mut counts: BTreeMap<Key, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     for row in rows {
         for (key, slot) in families(row) {
-            let count = counts.entry(key).or_default();
-            count.0 += usize::from(slot.is_none());
-            count.1.extend(slot);
+            let value = row.1.split('/').nth(key.2);
+            let (values, slots) = counts.entry(key).or_default();
+            match slot {
+                Some(ending) => slots.push(ending),
+                None => values.extend(value),
+            }
         }
     }
     rows.iter()
@@ -1078,17 +1142,20 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
             let mut segs: Vec<&str> = row.1.split('/').collect();
             let qualifies = |key: &Key| {
                 let (values, slots) = &counts[key];
-                *values >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
+                values.len() >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
             };
             // The largest family wins; of two as large, the one whose segment comes first.
             let (key, _) = families(row)
                 .into_iter()
                 .filter(|(key, slot)| slot.is_none() && qualifies(key))
-                .max_by_key(|(key, _)| (counts[key].0, std::cmp::Reverse(key.2)))?;
+                .max_by_key(|(key, _)| (counts[key].0.len(), std::cmp::Reverse(key.2)))?;
             let value = segs[key.2];
-            let fits = |end: &&&str| value.strip_suffix(**end).is_some_and(looks_like_value);
-            let endings = counts[&key].1.iter().filter(fits);
-            let ending = endings.max_by_key(|end| end.len()).copied();
+            let (values, slots) = &counts[&key];
+            let slots = slots.iter().copied().filter(|end| value_before(value, end));
+            let ending = slots
+                .chain(shared(values))
+                .chain([file_type(value)])
+                .max_by_key(|end| end.len());
             let slot = format!("{{}}{}", ending.unwrap_or_default());
             segs[key.2] = &slot;
             Some(segs.join("/"))
@@ -1218,6 +1285,10 @@ struct Cluster {
     method: String,
     origin: String,
     template: String,
+    kind: CallKind,
+    /// A call that ends was seen.
+    answers: bool,
+    multipart: bool,
     first_index: usize,
     count: usize,
     last_status: u16,
@@ -1331,11 +1402,13 @@ enum PostBody {
     /// Top-level entries of a JSON object: the text of each value (None for a null,
     /// an object or an array) and the kind its JSON type gives.
     Json(Vec<(String, Option<String>, CliParamKind)>),
+    /// Its parts are no `name=value` pairs, and a file's bytes would read as names.
+    Multipart,
     /// Empty, or a body that is not a field map.
     Other,
 }
 
-fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
+fn read_post(post: &str, headers: Option<&Record<String>>, kind: CallKind) -> PostBody {
     if post.is_empty() {
         return PostBody::Other;
     }
@@ -1344,6 +1417,19 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
         .flatten()
         .find(|(key, _)| key.to_lowercase() == "content-type")
         .map_or("", |(_, value)| value.as_str());
+    let is = |media: &str| {
+        content_type
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with(media)
+    };
+    if is("multipart/") {
+        return PostBody::Multipart;
+    }
+    // A page's form that is sent as plain text writes its values without any escape.
+    if kind == CallKind::Form && is("text/plain") {
+        return PostBody::Other;
+    }
     if content_type.contains("application/x-www-form-urlencoded")
         || (!js_trim(post).starts_with('{') && post.contains('='))
     {
@@ -1368,6 +1454,8 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
 
 fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[&str]) {
     cluster.count += 1;
+    cluster.kind = cluster.kind.max(call.kind);
+    cluster.answers |= !call.kind.is_open_ended();
     cluster.last_status = call.status.unwrap_or(cluster.last_status);
     cluster.ids.push(call.request_id.clone());
     if looks_json(call) {
@@ -1410,7 +1498,8 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     }
     cluster.raw_for_effect.push('\n');
     cluster.raw_for_effect.push_str(post);
-    match read_post(post, headers) {
+    match read_post(post, headers, call.kind) {
+        PostBody::Multipart => cluster.multipart = true,
         PostBody::Form(pairs) => add_fields(&mut cluster.form_body, pairs),
         PostBody::Json(entries) => add_kinds(
             &mut cluster.json_body,
@@ -1436,6 +1525,14 @@ fn to_params(fields: &Record<CliParamKind>, required: bool) -> Record<CliParam> 
             })
             .collect(),
     )
+}
+
+/// The description of a command. A stream or a socket may have no status (0).
+pub(crate) fn observed(method: &str, calls: usize, last_status: u16) -> String {
+    match last_status {
+        0 => format!("Observed {method} {calls} time(s), no status."),
+        _ => format!("Observed {method} {calls} time(s), last status {last_status}."),
+    }
 }
 
 /// The path flags of `template`: one required string for each placeholder.
@@ -1503,7 +1600,9 @@ pub(crate) fn compile_shaped(
                     call.mime_type.as_deref(),
                     call.response_body.as_deref(),
                 ));
-        if dropped || static_asset(&path) {
+        // A form, a file, a stream or a socket was told by its request and answer: the
+        // type and the name of its address say nothing more.
+        if call.kind.is_call() && (dropped || static_asset(&path)) {
             continue;
         }
         let method = if call.method.is_empty() {
@@ -1637,10 +1736,7 @@ pub(crate) fn compile_shaped(
         };
         commands.push(CliCommand {
             name,
-            desc: format!(
-                "Observed {} {} time(s), last status {}.",
-                cluster.method, cluster.count, cluster.last_status
-            ),
+            desc: observed(&cluster.method, cluster.count, cluster.last_status),
             effect: effect_for(
                 &cluster.method,
                 &cluster.template,
@@ -1650,6 +1746,10 @@ pub(crate) fn compile_shaped(
             ),
             method: cluster.method,
             path: cluster.template,
+            also_called: cluster.kind.is_open_ended() && cluster.answers,
+            multipart: cluster.multipart,
+            kind: cluster.kind,
+            messages: None,
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
@@ -1741,10 +1841,12 @@ pub struct CapturedFlagSource {
     pub request_headers: Option<Record<String>>,
 }
 
-/// The name and fixed extension in a `{name}` or `{name}.ext` path segment.
+/// The name and what stands after it in a `{name}`, `{name}.ext` or `{name}:method` path
+/// segment.
 fn placeholder_name(seg: &str) -> Option<(&str, &str)> {
     let (name, suffix) = seg.strip_prefix('{')?.split_once('}')?;
-    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((name, suffix))
+    (!name.is_empty() && (suffix.is_empty() || suffix.starts_with(['.', ':'])))
+        .then_some((name, suffix))
 }
 
 /// Flag values still visible on the captured call. Used to fill the call example
@@ -1788,7 +1890,7 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
             take(&key, &value);
         }
         let post = call.request_post_data.as_deref().unwrap_or("");
-        match read_post(post, call.request_headers.as_ref()) {
+        match read_post(post, call.request_headers.as_ref(), CallKind::Call) {
             PostBody::Form(pairs) => {
                 for (key, value) in pairs {
                     take(&key, &value);
@@ -1802,7 +1904,7 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
                 }
             }
             // A body that is not a field map adds no example values.
-            PostBody::Other => {}
+            PostBody::Multipart | PostBody::Other => {}
         }
     }
     js_key_order(out)
@@ -1856,6 +1958,21 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     for command in commands {
         lines.push(command.name.clone());
         lines.push(format!("  {} {}", command.method, command.path));
+        if !command.kind.is_call() {
+            lines.push(format!("  kind: {}", command.kind));
+        }
+        if let Some(messages) = &command.messages {
+            lines.push(format!(
+                "  messages: {} sent and {} received",
+                messages.sent, messages.received
+            ));
+            let fields = |way: &str, fields: &Record<CliParamKind>| -> Vec<String> {
+                let line = |(name, kind)| format!("    {way} {name} {kind}");
+                fields.iter().map(line).collect()
+            };
+            lines.extend(fields("sent", &messages.sent_fields));
+            lines.extend(fields("received", &messages.received_fields));
+        }
         lines.push(format!("  effect: {}", command.effect));
         if let Some(extract) = &command.extract {
             lines.push(format!(
@@ -1919,8 +2036,9 @@ fn shell_variable(name: &str) -> String {
 
 /// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
 /// the shell variable of its name (see [`shell_variable`]), in braces when a letter,
-/// a digit or `_` follows, and the rest as text. The variable is made from the name
-/// before anything is escaped, so no text of a capture becomes an expansion.
+/// a digit, `_` or `:` follows (zsh reads `$name:s` as a change to the value), and the
+/// rest as text. The variable is made from the name before anything is escaped, so no
+/// text of a capture becomes an expansion.
 fn curl_path(path: &str) -> String {
     let path = encode_controls(path);
     let mut quoted = String::with_capacity(path.len());
@@ -1931,8 +2049,8 @@ fn curl_path(path: &str) -> String {
         };
         quoted.push_str(&double_quote_safe(&path[rest..whole.start()]));
         let variable = shell_variable(name.as_str());
-        let joined =
-            path[whole.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let joined = path[whole.end()..]
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
         match joined {
             true => quoted.push_str(&format!("${{{variable}}}")),
             false => quoted.push_str(&format!("${variable}")),
@@ -2060,8 +2178,27 @@ pub fn export_curl(data: &CliData) -> String {
             )));
             lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
         }
+        if command.multipart_only() {
+            lines.push("# It sends a multipart form. Add each field with -F.".to_owned());
+        } else if command.multipart {
+            lines.push(
+                "# It takes a multipart form too: each field with -F in place of --data."
+                    .to_owned(),
+            );
+        }
+        if command.kind == CallKind::WebSocket && !command.answers() {
+            lines.push("# A WebSocket. curl does not open it, a WebSocket client does.".to_owned());
+            lines.push(String::new());
+            continue;
+        }
+        // Without `-N` curl holds the lines of a stream back.
+        let unbuffered = if command.kind == CallKind::EventStream {
+            " -N"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "curl -sS -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
+            "curl -sS{unbuffered} -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -2608,6 +2745,10 @@ mod tests {
             response_pointers: Vec::new(),
             headers: Record::new(),
             extract: None,
+            kind: CallKind::Call,
+            messages: None,
+            also_called: false,
+            multipart: false,
         }
     }
 
@@ -2904,6 +3045,44 @@ mod tests {
                 .expect("serializes")
                 .contains("headers")
         );
+    }
+
+    #[test]
+    fn a_form_in_plain_text_or_in_parts_gives_away_nothing_that_was_typed() {
+        let form = |content_type: &str, body: &str| {
+            let data = compile(&[CapturedCall {
+                kind: CallKind::Form,
+                request_headers: Some(strings([("Content-Type", content_type)])),
+                ..post("1", "https://shop.example/desk", body)
+            }]);
+            let saved = serde_json::to_string(&data).expect("serializes");
+            assert!(!saved.contains("harbor"), "{saved}");
+            assert!(data.commands[0].body.is_none());
+            (data.commands[0].multipart, export_curl(&data))
+        };
+        let (parts, _) = form("text/plain", "note=a\r\nharbor=b\r\n");
+        assert!(!parts);
+        let (parts, script) = form(
+            "multipart/form-data; boundary=x",
+            "--x\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nharbor=1\r\n--x--",
+        );
+        assert!(parts);
+        assert!(script.contains("Add each field with -F"), "{script}");
+    }
+
+    #[test]
+    fn a_curl_line_with_a_body_does_not_ask_for_the_fields_of_a_form_too() {
+        let sent = |id: &str, content_type: &str, body: &str| CapturedCall {
+            request_headers: Some(strings([("Content-Type", content_type)])),
+            ..post(id, "https://shop.example/api/items", body)
+        };
+        let script = export_curl(&compile(&[
+            sent("1", "application/json", r#"{"title":"Hat"}"#),
+            sent("2", "multipart/form-data; boundary=x", "--x--"),
+        ]));
+        assert!(script.contains("--data"), "{script}");
+        assert!(!script.contains("Add each field with -F"), "{script}");
+        assert!(script.contains("-F in place of --data"), "{script}");
     }
 
     #[test]
@@ -4032,12 +4211,72 @@ mod tests {
         ];
         assert_eq!(compiled_paths(&urls), ["/users/{id0}", "/users/{id0}.json"]);
         assert_eq!(compiled_paths(&urls[..2]), ["/users/{id0}.json"]);
-        // `v2` is a version and no value, so it does not fit the slot `{id0}.json`.
+        // `v2` is a version and no value, so `v2.json` is no value either.
         let urls = ["1.json", "v2.json"].map(|name| format!("https://t.test/schema/{name}"));
         assert_eq!(
             compiled_paths(&[(&urls[0], item), (&urls[1], item)]),
-            ["/schema/{id0}", "/schema/{id0}.json"]
+            ["/schema/v2.json", "/schema/{id0}.json"]
         );
+    }
+
+    #[test]
+    fn folded_siblings_keep_what_stands_after_the_value() {
+        let item = r#"{"name":"n","size":1}"#;
+        let folded = |names: &[&str]| {
+            let urls: Vec<String> = names
+                .iter()
+                .map(|name| format!("https://t.test/files/{name}"))
+                .collect();
+            let calls: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), item)).collect();
+            compiled_paths(&calls)
+        };
+        assert_eq!(
+            folded(&["red-one.json", "blue-two.json", "green-three.json"]),
+            ["/files/{id0}.json"]
+        );
+        // An ending no list knows, shared by all of them.
+        assert_eq!(
+            folded(&["red-one.v1.list", "blue-two.v1.list", "green-three.v1.list"]),
+            ["/files/{id0}.v1.list"]
+        );
+        assert_eq!(
+            folded(&["red-one:state", "blue-two:state", "green-three:state"]),
+            ["/files/{id0}:state"]
+        );
+        // One file among plain values is another address.
+        assert_eq!(
+            folded(&["red-one", "blue-two", "green-three.json"]),
+            ["/files/{id0}", "/files/{id0}.json"]
+        );
+        // A dot inside the value is no ending.
+        assert_eq!(
+            folded(&["my-shop.com", "your-shop.net", "their-shop.org"]),
+            ["/files/{id0}"]
+        );
+        // The end of a version or of a time is part of the value.
+        assert_eq!(folded(&["1.2.0", "1.3.0", "1.4.0"]), ["/files/{id0}"]);
+        assert_eq!(
+            folded(&["12-21T00:00:00Z", "12-22T00:00:00Z", "12-23T00:00:00Z"]),
+            ["/files/{id0}"]
+        );
+        // The file type alone does not make a word a value.
+        assert_eq!(folded(&["red.json", "blue.json", "green.json"]).len(), 3);
+    }
+
+    #[test]
+    fn a_slot_with_a_word_behind_it_is_filled_and_exported() {
+        let calls = ["red-one", "blue-two", "green-three"]
+            .map(|name| tool_call(name, &format!("https://t.test/files/{name}:state"), RUN));
+        let data = compile(&calls);
+        let command = &data.commands[0];
+        assert_eq!(command.path, "/files/{id0}:state");
+        let source = CapturedFlagSource {
+            url: "https://t.test/files/red-one:state".to_owned(),
+            ..CapturedFlagSource::default()
+        };
+        assert_eq!(captured_flag_values(command, &[source])["id0"], "red-one");
+        let curl = export_curl(&data);
+        assert!(curl.contains("/files/${flag_id0}:state\""), "{curl}");
     }
 
     #[test]

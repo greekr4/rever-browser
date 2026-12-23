@@ -37,7 +37,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::args::{text, validate};
-use crate::common::{apply_payload, is_form_urlencoded, mark_param};
+use crate::common::{
+    apply_payload, field_name, is_form_urlencoded, json_fields, mark_param, param_value,
+};
 use crate::{pretty, schema};
 
 const RAW_TIMEOUT: Duration = Duration::from_secs(8);
@@ -152,21 +154,6 @@ fn host_like(hostport: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
-/// The value of `param` in the URL query or the form body, if present.
-fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String> {
-    if let Ok(parsed) = Url::parse(url)
-        && let Some((_, value)) = parsed.query_pairs().find(|(k, _)| k == param)
-    {
-        return Some(value.into_owned());
-    }
-    body.and_then(|body| {
-        body.split('&').find_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            (name == param).then(|| value.to_owned())
-        })
-    })
-}
-
 /// SSRF-prone parameter names the request carries whose value already looks like
 /// a server-fetched URL (query first, then body). This is the narrow matcher: a
 /// parameter whose name is in [`is_ssrf_param`] but whose value is not URL-like
@@ -175,7 +162,8 @@ fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String> {
 pub fn ssrf_url_params(url: &str, body: Option<&str>) -> Vec<String> {
     let mut names = Vec::new();
     let mut consider = |name: String, value: &str| {
-        if is_ssrf_param(&name) && looks_like_url_value(value) && !names.contains(&name) {
+        if is_ssrf_param(field_name(&name)) && looks_like_url_value(value) && !names.contains(&name)
+        {
             names.push(name);
         }
     };
@@ -184,7 +172,11 @@ pub fn ssrf_url_params(url: &str, body: Option<&str>) -> Vec<String> {
             consider(name.into_owned(), &value);
         }
     }
-    if let Some(body) = body {
+    if let Some(fields) = body.and_then(json_fields) {
+        for (name, value) in fields {
+            consider(name, &value);
+        }
+    } else if let Some(body) = body {
         for pair in body.split('&') {
             if let Some((name, value)) = pair.split_once('=') {
                 consider(name.to_owned(), value);
@@ -628,6 +620,17 @@ mod tests {
                 Some("webhook=https://10.0.0.1/hook&name=bob")
             ),
             vec!["webhook".to_owned()]
+        );
+        let json = r#"{"name":"bob","hook":{"webhook":"https://10.0.0.1/h","dest":"/home"}}"#;
+        assert_eq!(
+            ssrf_url_params("https://x/p", Some(json)),
+            vec!["/hook/webhook".to_owned()]
+        );
+        // The items of a list have the name of their list.
+        let list = r#"{"hook":{"webhook":["https://10.0.0.1/h"]},"0":"https://10.0.0.1/n"}"#;
+        assert_eq!(
+            ssrf_url_params("https://x/p", Some(list)),
+            vec!["/hook/webhook/0".to_owned()]
         );
     }
 

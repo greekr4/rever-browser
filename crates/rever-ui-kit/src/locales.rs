@@ -793,6 +793,26 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "스캔할 사이트 URL",
     ),
     ("scan.bar.start", "Start", "시작"),
+    (
+        "scan.cut.endpoints",
+        "Endpoints not probed: {n}. One scan probes at most {cap}.",
+        "점검하지 못한 엔드포인트가 {n}개 있습니다. 한 번에 최대 {cap}개까지 점검합니다.",
+    ),
+    (
+        "scan.cut.fields",
+        "Body fields not probed: {n}. One request gets at most {cap}.",
+        "점검하지 못한 본문 필드가 {n}개 있습니다. 요청 하나에 최대 {cap}개까지 점검합니다.",
+    ),
+    (
+        "scan.cut.sessions",
+        "Endpoints only the machine probed: {n}. A model checks at most {cap}.",
+        "자동 점검만 한 엔드포인트가 {n}개 있습니다. 모델은 최대 {cap}개까지 점검합니다.",
+    ),
+    (
+        "scan.end.refused",
+        "Claude refused {n} message(s). The report says in which step.",
+        "Claude가 메시지 {n}개를 거부했습니다. 어느 단계인지는 보고서에 있습니다.",
+    ),
     ("scan.log.altResult", "{state}", "{state}"),
     (
         "scan.log.altTenant",
@@ -953,6 +973,21 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.stop", "Stop", "중지"),
     ("scan.panel.target", "Target", "Target"),
     ("scan.panel.yes", "Start", "시작"),
+    (
+        "scan.refusal.category",
+        "The reason was {category}.",
+        "이유는 {category}입니다.",
+    ),
+    (
+        "scan.refusal.model",
+        "{model} answered from then on.",
+        "그 뒤로는 {model} 모델이 답했습니다.",
+    ),
+    (
+        "scan.refusal.step",
+        "Claude refused {n} message(s) in the {step} step.",
+        "{step} 단계에서 Claude가 메시지 {n}개를 거부했습니다.",
+    ),
     ("scan.report.apiTitle", "API Scan Report", "API 스캔 보고서"),
     (
         "scan.report.empty",
@@ -988,6 +1023,14 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "Stopping — writing report from findings so far…",
         "중지 — 지금까지 발견으로 보고서 작성 중…",
     ),
+    ("scan.step.altTenant", "second account", "두 번째 계정"),
+    ("scan.step.auth", "sign in", "로그인"),
+    ("scan.step.discovery", "discovery", "대상 탐색"),
+    ("scan.step.escalate", "escalation", "임팩트 증명"),
+    ("scan.step.explore", "exploring", "페이지 탐험"),
+    ("scan.step.page", "page", "페이지 점검"),
+    ("scan.step.pathSweep", "hidden path", "숨은 경로"),
+    ("scan.step.probe", "endpoint", "엔드포인트 점검"),
     ("scan.tab.error", "Error", "오류"),
     ("scan.tab.found", "{n} found", "발견 {n}"),
     ("scan.tab.loading", "Loading", "로딩"),

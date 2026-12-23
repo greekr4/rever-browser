@@ -6,6 +6,8 @@ publish = false
 description = "The revb command-line spec, ported from src/shared/cli-spec.ts"
 
 [dependencies]
+# The kind of a captured call.
+rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 # raw_value: a captured JSON body is read one top-level field at a time, so a number
 # keeps its source text and prints the way JavaScript's String(value) does.

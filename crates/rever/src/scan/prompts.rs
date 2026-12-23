@@ -35,9 +35,12 @@ pub fn alt_tenant_prompt(origin: &str, user: &str, pass: &str) -> String {
     )
 }
 
+/// What the escalation is told when its time is almost over.
+pub(super) const SAVE_PROMPT: &str = "시간이 거의 끝났다. 새 요청이나 새 검증을 시작하지 않는다. 이 세션에서 실제로 증명한 임팩트 가운데 아직 기록하지 않은 것만 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 바로 기록한다. 원본 finding id 를 evidenceIds 에 넣는다. 증명하지 못한 것은 기록하지 않는다. 끝나면 기록한 개수만 한 줄로 답한다.";
+
 /// Phase 3.7 — prove impact by chaining confirmed vulns (disposable targets).
 pub fn escalate_prompt() -> String {
-    "에스컬레이션 단계 — 확인된 취약점의 최종 임팩트를 증명한다. 먼저 finding_list(category:\"vuln\") 로 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). 각각에 대해 취약점 종류를 넘어 체인을 실행한다: SSTI 면 템플릿·플래그·환경변수 파일 읽기, 경로 쓰기(path_write)면 템플릿/소스 덮어쓰기 후 렌더 확인, SQLi 면 실제 데이터 한 행 추출(UNION 또는 에러 기반), BOLA 면 타 테넌트 리소스 본문 인용, broken auth 면 인증 없는 접근으로 보호 데이터 확보. 도구는 ssti_probe/replay_request/raw_http/grpc_call/pickle_gadget 등 프로브 프로파일 전부 허용. 이 타겟은 일회성(사용자 소유)이므로 파일 쓰기·삭제를 포함한 파괴적 행동도 허용된다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣어 기록하고, 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다.".to_owned()
+    "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 증명한다. 먼저 finding_list(category:\"vuln\") 로 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). 각각에 대해 취약점 종류를 넘어 체인을 실행한다: SSTI 면 템플릿·플래그·환경변수 파일 읽기, 경로 쓰기(path_write)면 템플릿/소스 덮어쓰기 후 렌더 확인, SQLi 면 실제 데이터 한 행 추출(UNION 또는 에러 기반), BOLA 면 타 테넌트 리소스 본문 인용, broken auth 면 인증 없는 접근으로 보호 데이터 확보. 도구는 ssti_probe/replay_request/raw_http/grpc_call/pickle_gadget 등 프로브 프로파일 전부 허용. 이 타겟은 일회성(사용자 소유)이므로 파일 쓰기·삭제를 포함한 파괴적 행동도 허용된다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣어 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 기록되지 않은 증명은 없는 증명이다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다.".to_owned()
 }
 
 pub fn discovery_prompt(target: &str, scope_host: &str, pages: u32) -> String {
@@ -84,7 +87,7 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
         "이 페이지에만 있는 동작을 먼저 살핀다. 다른 워커가 맡은 화면으로 가는 공통 메뉴나 상단 검색을 매번 반복하지 않는다. 내 동작으로 바뀐 화면은 이어서 확인한다. 공통 메뉴만 남았으면 DONE 으로 끝낸다."
     };
     let tools = tools.join(" ");
-    let fruitless = super::FRUITLESS_ACTIONS;
+    let (fruitless, form) = (super::FRUITLESS_ACTIONS, super::FORM_ACTIONS);
     format!(
         "탭 {tab} 이 이 페이지다(URL {url}). 그 탭만 다룬다. 모든 호출에 \"tab\":{tab} 을 넣는다.\n\
 - 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다. 취약점은 찾지 않는다. finding_add 는 부르지 않는다. 화면이 부른 요청은 캡처에 저절로 남는다.\n\
@@ -97,7 +100,7 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
 - 스냅샷 줄 끝에 (worker N pressed: ...) 나 (worker N pressing) 표시가 붙은 요소는 다른 워커가 이 페이지에서 이미 눌렀다. 누르지 말고 다른 것을 고른다. (pressed on /경로: ...) 표시는 다른 페이지에서 같은 이름의 요소가 부른 API 를 알려 줄 뿐이다. 이 페이지의 그 요소는 눌러도 된다. 결과가 Skipped: 로 시작하면 그 요소를 건너뛰고 다른 것을 고른다.\n\
 - 폼에는 그럴듯한 가짜 값을 넣는다(이름 테스트. 이메일 test@example.com). 로그인 폼은 채우지 않고 있다는 것만 본다.\n\
 - 결과 머리의 url 이 {site} 밖이면 browser_navigate({{\"tab\":{tab},\"url\":\"{url}\"}}) 로 돌아온다. browser_navigate 는 이 사이트 안에서만 쓴다. 사이트 밖에 머물면 스캔이 세션을 끊는다.\n\
-- 행동(click 과 type 과 select_option 과 navigate)이 {fruitless} 번 이어서 새 엔드포인트를 내지 못하면 스캔이 세션을 끊는다.\n\
+- 행동(click 과 type 과 select_option 과 navigate)이 {fruitless} 번 이어서 새 엔드포인트를 내지 못하면 스캔이 세션을 끊는다. 폼의 칸을 처음 채우는 행동은 이 수에 넣지 않으니 긴 폼은 끝까지 채운다. 새 엔드포인트 없이 {form} 번을 넘기면 폼을 채우는 중이어도 끊는다.\n\
 - 이 페이지에서 새로 드러날 것이 없거나 더 누를 것이 없으면 `DONE <새로 본 엔드포인트 수>` 한 줄로 답한다."
     )
 }

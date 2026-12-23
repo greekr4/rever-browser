@@ -111,6 +111,13 @@ rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 - 로그인은 사용자가 합니다. 비밀번호와 일회용 코드와 카드 번호 칸은 에이전트의 입력을 받지 않습니다. 사람이 해야 하는 페이지가 나오면 에이전트가 탭을 넘기고 사용자가 마친 뒤 **계속**을 누릅니다.
 - 파일 올리기와 한 사이트의 쿠키와 저장소 지우기는 매번 사용자가 Rever에서 **허용**을 눌러야 진행됩니다.
 
+## Self-run benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
+  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 메모리 사용량은 브라우저 5개를 동시에 실행했을 때 Rever Browser 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 시작 시간은 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 토큰 사용량은 위키백과 작업 1건에 Rever Browser 약 24,000개이고 Playwright MCP 약 350,000개이고 Chrome DevTools MCP 약 400,000개입니다." width="560" />
+</picture>
+
 ## Build from source
 
 Claude Code나 셸을 쓸 수 있는 코딩 에이전트에 아래 내용을 붙여 넣으세요.

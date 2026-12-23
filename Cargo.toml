@@ -29,6 +29,8 @@ servo-constellation = { path = "vendor/servo-constellation" }
 # A document that cannot wait in the session history as it is loads again on the way back.
 # A CSS animation starts when the page is first rendered and not while a stylesheet blocks it.
 servo-script = { path = "vendor/servo-script" }
+# Two packed WebGL2 pixel types were counted too small, so an upload was read past its end.
+servo-canvas-traits = { path = "vendor/servo-canvas-traits" }
 # AVIF images: Servo 0.9 decodes none. Needs libdav1d and pkg-config on the build machine.
 servo-pixels = { path = "vendor/servo-pixels" }
 # Inline `<svg>` drawn with the page's paint, `mask-image` icons, and other layout fixes.

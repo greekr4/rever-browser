@@ -19,12 +19,13 @@ use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli, looks_like_value};
 use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
+use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
-use rever_core::traffic::StoredRequest;
 pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 #[cfg(test)]
 use rever_core::traffic::{ListFilter, TrafficStore};
+use rever_core::traffic::{StoredRequest, only_missing};
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
@@ -88,23 +89,37 @@ fn target_host(target: &str) -> String {
 /// The report's input. Only endpoints of the target's site are kept (a scanned page
 /// can call third parties). When the scan saw none, which happens when the capture
 /// was cleared while it ran, the shelf's entry for the target's origin stands in.
+/// An address that only answered 404 is left out, unless `captured`, the calls of every
+/// tab, has another answer: the scan guessed `/orders/1` and `/orders/7` is there.
 pub(crate) fn report_input(
     meta: ReportMeta,
     target: &str,
     seen: &[ApiEndpoint],
+    captured: &[ApiEndpoint],
     shelf: &[ShelfSite],
     findings: Vec<Finding>,
     findings_markdown: String,
 ) -> ReportInput {
     let target = normalize_address(target);
     let site = site_of(&target).filter(|site| !site.is_empty());
-    let mut endpoints: Vec<EndpointRow> = seen
+    let of_site: Vec<&ApiEndpoint> = seen
         .iter()
         .filter(|ep| site.is_some() && site_of(&ep.origin) == site)
+        .collect();
+    let there = |ep: &ApiEndpoint| {
+        !only_missing(&ep.statuses)
+            || captured
+                .iter()
+                .any(|known| known.key == ep.key && !only_missing(&known.statuses))
+    };
+    let mut endpoints: Vec<EndpointRow> = of_site
+        .iter()
+        .filter(|ep| there(ep))
         .map(|ep| EndpointRow {
             host: host_of(ep),
             method: ep.method.clone(),
             path: ep.path.clone(),
+            kind: ep.kind,
             calls: ep.count,
             statuses: ep.statuses.clone(),
             shelf: joined(shelf, ep).cloned(),
@@ -114,10 +129,10 @@ pub(crate) fn report_input(
             params: Vec::new(),
         })
         .collect();
-    if endpoints.is_empty() {
+    if of_site.is_empty() {
         endpoints = shelf_rows(shelf, &target);
     }
-    endpoints.retain(|ep| !hidden_endpoint(&ep.method, &ep.path));
+    endpoints.retain(|ep| !hidden_endpoint(ep.kind, &ep.method, &ep.path));
     ReportInput {
         meta,
         endpoints,
@@ -131,6 +146,11 @@ pub(crate) fn report_input(
         credentials: None,
         notice: None,
     }
+}
+
+/// The kind of a row that is an API call. A JSONP script is a plain call.
+pub(crate) fn kind_of(row: &StoredRequest) -> CallKind {
+    call_kind(row).unwrap_or_default()
 }
 
 /// Resolve each raw call or map path to one command. An exact path wins,
@@ -201,6 +221,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         host: site.title.clone(),
         method: e.command.method.clone(),
         path: e.command.path.clone(),
+        kind: e.command.kind,
         calls: e.calls as usize,
         statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
         shelf: Some(e.clone()),
@@ -265,7 +286,8 @@ pub(crate) fn report_hosts(
     let samples: HashSet<_> = captured
         .iter()
         .filter(|r| {
-            rever_api_export::capture::is_api_call(r) && !hidden_endpoint(&r.method, &r.url)
+            rever_api_export::capture::is_api_call(r)
+                && !hidden_endpoint(kind_of(r), &r.method, &r.url)
         })
         .filter_map(|r| rever_analysis::endpoints::endpoint_key(&map_row(r)))
         .collect();
@@ -286,6 +308,7 @@ pub(crate) fn report_hosts(
         site.endpoints.push(ShelfEndpoint::report_only(
             &ep.method,
             &ep.path,
+            ep.kind,
             ep.last_seen,
         ));
     }
@@ -761,7 +784,7 @@ pub(crate) fn api_shelf(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
     let mut sites = page_calls(shelf, since);
     for site in &mut sites {
         site.endpoints
-            .retain(|e| !hidden_endpoint(&e.command.method, &e.command.path));
+            .retain(|e| !hidden_endpoint(e.command.kind, &e.command.method, &e.command.path));
     }
     sites
 }
@@ -797,7 +820,7 @@ pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
 }
 
 pub(crate) fn api_endpoint(ep: &ApiEndpoint, since: u64) -> bool {
-    page_endpoint(ep, since) && !hidden_endpoint(&ep.method, &ep.path)
+    page_endpoint(ep, since) && !hidden_endpoint(ep.kind, &ep.method, &ep.path)
 }
 
 /// What the pages called of `seen` during the API scan that started at `since`
@@ -858,6 +881,7 @@ pub(crate) fn api_report_input(
                         .map_or_else(|| site.title.clone(), |ep| host_of(ep)),
                     method: e.command.method.clone(),
                     path: e.command.path.clone(),
+                    kind: e.command.kind,
                     calls: if saw.is_empty() {
                         e.calls as usize
                     } else {
@@ -887,6 +911,7 @@ pub(crate) fn api_report_input(
         host: host_of(ep),
         method: ep.method.clone(),
         path: ep.path.clone(),
+        kind: ep.kind,
         calls: ep.count,
         statuses: ep.statuses.clone(),
         shelf: None,
@@ -1188,11 +1213,12 @@ pub(crate) fn framework_rows(
         .flat_map(|site| {
             site.endpoints
                 .iter()
-                .filter(|e| hidden_endpoint(&e.command.method, &e.command.path))
+                .filter(|e| hidden_endpoint(e.command.kind, &e.command.method, &e.command.path))
                 .map(|e| EndpointRow {
                     host: site.title.clone(),
                     method: e.command.method.clone(),
                     path: e.command.path.clone(),
+                    kind: e.command.kind,
                     calls: e.calls as usize,
                     statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
                     earlier_session: earlier_session(e, since),
@@ -1205,7 +1231,7 @@ pub(crate) fn framework_rows(
         page_seen(seen.to_vec(), since)
             .iter()
             .filter(|ep| {
-                hidden_endpoint(&ep.method, &ep.path)
+                hidden_endpoint(ep.kind, &ep.method, &ep.path)
                     && shown(&ep.origin)
                     && joined(&sites, ep).is_none()
             })
@@ -1213,6 +1239,7 @@ pub(crate) fn framework_rows(
                 host: host_of(ep),
                 method: ep.method.clone(),
                 path: ep.path.clone(),
+                kind: ep.kind,
                 calls: ep.count,
                 statuses: ep.statuses.clone(),
                 framework: true,
@@ -1354,7 +1381,11 @@ pub(crate) fn api_map_markdown(
     }
     for row in extra {
         let path = scrub(&format!("{} {}{}", row.method, row.host, row.path)).replace('`', "%60");
-        out.push_str(&format!("\n- `{path}`\n"));
+        let kind = match row.kind {
+            CallKind::Call => String::new(),
+            kind => format!(" {kind}"),
+        };
+        out.push_str(&format!("\n- `{path}`{kind}\n"));
     }
     if !hosts.others.is_empty() {
         out.push_str(&format!("\n{}\n\n", lang.t("apiScan.map.others")));
@@ -2013,6 +2044,10 @@ api(`/api/carts/${id}`);"
                 response_pointers: Vec::new(),
                 headers: Record::default(),
                 extract: None,
+                kind: CallKind::Call,
+                messages: None,
+                also_called: false,
+                multipart: false,
             },
             tag: "api".to_owned(),
             calls: 9,
@@ -2045,10 +2080,44 @@ api(`/api/carts/${id}`);"
             ReportMeta::default(),
             "127.0.0.1:8780",
             seen,
+            &[],
             shelf,
             Vec::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn a_red_team_report_leaves_out_an_address_that_only_answered_404() {
+        let answered = |path: &str, statuses: &[u16]| ApiEndpoint {
+            statuses: statuses.to_vec(),
+            ..seen(ORIGIN, "GET", path)
+        };
+        let seen = [
+            answered("/api/guess", &[404]),
+            answered("/api/admin", &[403]),
+            answered("/api/item", &[200, 404]),
+        ];
+        let paths = |captured: &[ApiEndpoint]| -> Vec<String> {
+            let meta = ReportMeta::default();
+            report_input(
+                meta,
+                ORIGIN,
+                &seen,
+                captured,
+                &[],
+                Vec::new(),
+                String::new(),
+            )
+            .endpoints
+            .into_iter()
+            .map(|row| row.path)
+            .collect()
+        };
+        assert_eq!(paths(&seen), ["/api/admin", "/api/item"]);
+        // Another tab got an answer from it.
+        let elsewhere = [answered("/api/guess", &[404, 200])];
+        assert_eq!(paths(&elsewhere), ["/api/guess", "/api/admin", "/api/item"]);
     }
 
     #[test]
@@ -2057,7 +2126,7 @@ api(`/api/carts/${id}`);"
             ORIGIN,
             vec![
                 structure("GET", "/real"),
-                ShelfEndpoint::report_only("GET", "/temporary", 1),
+                ShelfEndpoint::report_only("GET", "/temporary", CallKind::Call, 1),
             ],
         )];
         let seen = [
