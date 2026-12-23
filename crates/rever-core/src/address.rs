@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use url::{Url, form_urlencoded};
 
-use crate::secret_scan::SECRET_PATTERNS;
+use crate::secret_scan::{SECRET_PATTERNS, is_secret_param, is_sensitive_header};
 
 static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(localhost|[^./\s]+\.localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(:\d+)?(/|$|\?|#)")
@@ -61,15 +61,16 @@ pub fn address_or_search(input: &str) -> String {
 }
 
 /// Whether `target` names a host: one with a dot, a port, a slash after it, or an IPv6
-/// literal. A bare word does not. A scheme, a loopback host, a password, a query string or
-/// a key always counts, even in a broken address, so what was meant for a server is not
-/// sent to Google.
+/// literal. A bare word or a number does not. A scheme, a loopback host, a password, a query
+/// string, a key or a secret value always counts, even in a broken address, so what was
+/// meant for a server is not sent to Google.
 fn is_address(target: &str) -> bool {
     if target.contains("://")
         || [&HAS_SCHEME, &LOOPBACK, &PASSWORD, &QUERY]
             .iter()
             .any(|address| address.is_match(target))
         || holds_key(target)
+        || holds_secret_value(target)
     {
         return true;
     }
@@ -80,13 +81,19 @@ fn is_address(target: &str) -> bool {
         return false;
     }
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let has_port = host.rsplit_once(':').is_some_and(|(_, port)| digits(port));
+    let (name, has_port) = match host.rsplit_once(':') {
+        Some((name, port)) if digits(port) => (name, true),
+        _ => (host, false),
+    };
+    let is_number = name.chars().all(|c| c.is_numeric() || DOTS.contains(&c));
+    let parts = name.split(DOTS).filter(|part| !part.is_empty()).count();
+    // `24/7`, `16:9` and `3.14`. The URL parser reads them as short IP addresses.
+    if is_number && (1..4).contains(&parts) {
+        return false;
+    }
     if Url::parse(&normalize_address(target)).is_err() {
-        // A mistyped port or IP address (`192.168.0.256`), but not `site:github.com`.
-        return has_port
-            || host
-                .rsplit_once(DOTS)
-                .is_some_and(|(_, label)| digits(label));
+        // A mistyped port or IP address (`192.168.0.256`), but not `gpt-4.5`.
+        return has_port || (is_number && parts >= 4);
     }
     host.contains(DOTS)
         || has_port
@@ -94,20 +101,35 @@ fn is_address(target: &str) -> bool {
         || target[host.len()..].starts_with('/')
 }
 
-/// Whether `target` holds an API key or a token: a known kind anywhere in it, or one long
+/// Whether `target` holds an API key or a token: a known kind anywhere in it, or a long
 /// word that mixes small letters, capitals and digits. A hash has letters of one case and
 /// is looked up like any word.
 fn holds_key(target: &str) -> bool {
-    let has = |kind: fn(&u8) -> bool| target.as_bytes().iter().any(kind);
-    let long_word = target.len() >= 20 && target.bytes().all(|byte| byte.is_ascii_graphic());
-    (long_word
-        && has(u8::is_ascii_lowercase)
-        && has(u8::is_ascii_uppercase)
-        && has(u8::is_ascii_digit))
-        || AUTHORIZATION.is_match(target)
+    target.split(|c: char| !c.is_ascii_graphic()).any(|word| {
+        let has = |kind: fn(&u8) -> bool| word.as_bytes().iter().any(kind);
+        word.len() >= 20
+            && has(u8::is_ascii_lowercase)
+            && has(u8::is_ascii_uppercase)
+            && has(u8::is_ascii_digit)
+    }) || AUTHORIZATION.is_match(target)
         || SECRET_PATTERNS
             .iter()
             .any(|pattern| pattern.re.is_match(target))
+}
+
+/// Whether `target` gives a value to a name that says it is a secret: a credential header
+/// at the start (`Cookie: ...`), or `password=...` in any word or query pair.
+fn holds_secret_value(target: &str) -> bool {
+    target
+        .split_once(':')
+        .is_some_and(|(name, _)| is_sensitive_header(name))
+        || target
+            .split(|c: char| c.is_whitespace() || c == '&')
+            .filter_map(|pair| pair.split_once('='))
+            // The name in `--pass=...` is `pass`.
+            .any(|(name, _)| {
+                is_secret_param(name.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+            })
 }
 
 #[cfg(test)]
@@ -362,6 +384,51 @@ mod tests {
     }
 
     #[test]
+    fn a_key_between_other_words_is_never_sent_to_google() {
+        for input in [
+            "export ANTHROPIC_API_KEY=sk-ant-api03-AbCd1234efGH5678",
+            "X-Api-Key: aB3dE5fG7hJ9kL1mN3pQ5rS7",
+            "DB_HOST=10.0.0.5 DB_PASSWORD=S3cretPassw0rd",
+            "my key aB3dE5fG7hJ9kL1mN3pQ5rS7 fails",
+            "토큰:aB3dE5fG7hJ9kL1mN3pQ5rS7",
+            // Also held back: a long identifier looks the same.
+            "what is NSURLErrorDomain-1009",
+        ] {
+            opens(input);
+        }
+        // Small letters, capitals and digits, but in different words.
+        searches(
+            "Internationalization of 2026 calendars",
+            "Internationalization+of+2026+calendars",
+        );
+    }
+
+    #[test]
+    fn a_value_under_a_secret_name_is_never_sent_to_google() {
+        for input in [
+            "password=hunter2hunter2",
+            "user=admin&password=hunter2",
+            "sessionid=8f3a9c2e1b7d4f6a8c0e2b4d6f8a1c3e",
+            "login user=admin password=hunter2",
+            "mysqldump --pass=hunter2",
+            "password= hunter2",
+            "Cookie: sessionid=8f3a9c2e1b7d4f6a8c0e2b4d6f8a1c3e",
+            "cookie: theme=dark",
+            "x-csrf-token: abc",
+            "Proxy-Authorization: Digest abc",
+            // `user:password` in base64, too short for the rule on long words.
+            "curl -H 'Authorization: Basic dXNlcjpwYXNz' intranet",
+        ] {
+            opens(input);
+        }
+        searches("what is a session cookie", "what+is+a+session+cookie");
+        searches("password manager", "password+manager");
+        searches("a = b", "a+%3D+b");
+        searches("color=red&size=2", "color%3Dred%26size%3D2");
+        searches("recipe: cookie dough", "recipe%3A+cookie+dough");
+    }
+
+    #[test]
     fn a_mistyped_ip_address_or_port_is_not_sent_to_google() {
         for input in [
             "192.168.0.256",
@@ -372,6 +439,53 @@ mod tests {
         }
         // Too long for an IP address, but a number people look up.
         searches("9788966262281", "9788966262281");
+    }
+
+    #[test]
+    fn address_bar_searches_names_with_a_version() {
+        for input in [
+            "gpt-4.5",
+            "claude-3.5",
+            "python3.12",
+            "ubuntu22.04",
+            "v1.2.3",
+            "2026.12.23",
+        ] {
+            searches(input, input);
+        }
+    }
+
+    #[test]
+    fn address_bar_searches_numbers_that_are_no_ip_address() {
+        for (input, query) in [
+            ("24/7", "24%2F7"),
+            ("9/11 memorial", "9%2F11+memorial"),
+            ("1/2 cup in grams", "1%2F2+cup+in+grams"),
+            ("16:9", "16%3A9"),
+            ("3.14", "3.14"),
+            ("3.14.", "3.14."),
+            ("999.5", "999.5"),
+            // The URL parser reads full width digits as an IP address too.
+            (
+                "\u{FF13}\u{FF0E}\u{FF11}\u{FF14}",
+                "%EF%BC%93%EF%BC%8E%EF%BC%91%EF%BC%94",
+            ),
+        ] {
+            searches(input, query);
+        }
+        for input in [
+            "1.1.1.1",
+            "192.168.0.1/24",
+            "192.168.0.256:8080",
+            "1.2.3.4.5",
+            "http://10.1/",
+            "0.0.0.0:3000",
+            "127.0.0.1/7",
+            "ac/dc",
+            "ci/cd pipeline",
+        ] {
+            opens(input);
+        }
     }
 
     #[test]
