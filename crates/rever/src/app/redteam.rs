@@ -151,6 +151,32 @@ impl ScanTarget {
     }
 }
 
+/// What the HTML report of a finished Red Team scan shows. The scan's notes
+/// ([`crate::scan::ScanRun::notes`]) are in its Markdown report, which the HTML includes.
+fn red_team_input(
+    scan: &crate::scan::ScanRun,
+    captured: &[rever_ui_apimap::api_map_panel::ApiEndpoint],
+    shelf: &[rever_cli_spec::shelf::ShelfSite],
+    findings: Vec<rever_tools_redteam::findings::Finding>,
+) -> rever_scan_report::ReportInput {
+    crate::scan_report::report_input(
+        crate::scan_report::report_meta(
+            scan.target(),
+            scan.intensity(),
+            scan.pages_seen(),
+            scan.elapsed_secs(),
+            scan.fenced(),
+            now_ms(),
+        ),
+        scan.target(),
+        &scan.capture.lock().unwrap().map.sorted(),
+        captured,
+        shelf,
+        findings,
+        scan.report.clone(),
+    )
+}
+
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
@@ -784,28 +810,14 @@ impl Browser {
             input.framework_label = self.lang.t("apiScan.report.frameworkFiles").to_owned();
             return input;
         }
-        let findings = self.scan_findings(scan);
-        let meta = crate::scan_report::report_meta(
-            target,
-            scan.intensity(),
-            scan.pages_seen(),
-            scan.elapsed_secs(),
-            scan.fenced(),
-            now_ms(),
-        );
         let mut captured = rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
         captured.apply(&self.stores.traffic.lock().unwrap());
-        let mut input = crate::scan_report::report_input(
-            meta,
-            target,
-            &scan.capture.lock().unwrap().map.sorted(),
+        red_team_input(
+            scan,
             captured.entries(),
             self.stores.client.read(cx).shelf().sites(),
-            findings,
-            scan.report.clone(),
-        );
-        input.notes = scan.notes(self.lang);
-        input
+            self.scan_findings(scan),
+        )
     }
 
     /// `--ui-shot`: a finished scan of the seeded `api.shop.test` traffic with two
@@ -1101,7 +1113,7 @@ impl Browser {
                     ))
                 }
             };
-            actions.extend(scan.set_report(report));
+            actions.extend(scan.set_report(report, self.lang));
             // Built at every scan end, findings or not: the owner reads this one.
             let input = self.scan_report_input(&scan, api, cx);
             let summaries = input
@@ -2118,6 +2130,25 @@ impl Browser {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+    use rever_ui_kit::i18n::Lang;
+
+    #[test]
+    fn a_red_team_report_says_each_note_once_and_in_the_language_of_the_app() {
+        for (lang, other) in [(Lang::Ko, Lang::En), (Lang::En, Lang::Ko)] {
+            let mut scan = crate::scan::ScanRun::new("http://localhost:8099/", 1, "full");
+            scan.ui_shot_notes();
+            scan.set_report(Ok("# Findings".to_owned()), lang);
+            let html = rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new()));
+            let notes = scan.notes(lang);
+            assert_eq!(notes.len(), 2);
+            for note in notes {
+                assert_eq!(html.matches(&note).count(), 1, "{note}");
+            }
+            for note in scan.notes(other) {
+                assert!(!html.contains(&note), "{note}");
+            }
+        }
+    }
 
     #[test]
     fn only_a_scan_tab_starts_with_the_start_tabs_session_storage() {

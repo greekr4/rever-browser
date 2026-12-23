@@ -3919,12 +3919,12 @@ impl ScanRun {
     }
 
     /// The app wrote the report ([`ScanAction::ExportReport`]): the scan ends with
-    /// it, well or badly. Either way its tabs are the app's to close.
-    pub fn set_report(&mut self, report: Result<String, String>) -> Vec<ScanAction> {
+    /// it, well or badly, and puts its notes above it in `lang`. Either way its tabs are
+    /// the app's to close.
+    pub fn set_report(&mut self, report: Result<String, String>, lang: Lang) -> Vec<ScanAction> {
         self.capture.lock().unwrap().finish();
         match report {
             Ok(report) => {
-                let lang = Lang::detect();
                 let blind = self
                     .tools_unavailable
                     .then(|| lang.t("scan.report.toolsUnavailable").to_owned());
@@ -6569,7 +6569,10 @@ mod tests {
                 AgentEvent::ToolResult("Bash".to_owned(), "revb: command not found".to_owned()),
             ],
         );
-        scan.set_report(Ok("No findings recorded yet for localhost:8080.".to_owned()));
+        scan.set_report(
+            Ok("No findings recorded yet for localhost:8080.".to_owned()),
+            Lang::En,
+        );
         assert!(
             scan.report.starts_with("> ")
                 && scan.report.contains("No findings recorded yet")
@@ -6592,7 +6595,7 @@ mod tests {
                 AgentEvent::ToolResult("Bash".to_owned(), "Exit code 127".to_owned()),
             ],
         );
-        scan.set_report(Ok("report".to_owned()));
+        scan.set_report(Ok("report".to_owned()), Lang::En);
         assert_eq!(scan.report, "report");
     }
 
@@ -6602,7 +6605,7 @@ mod tests {
         scan.machine_findings_saved(35);
         // Two of them were removed again while it ran.
         scan.findings_stored(33);
-        scan.set_report(Ok("report".to_owned()));
+        scan.set_report(Ok("report".to_owned()), Lang::En);
         assert_eq!(scan.findings, 33);
         assert_eq!(scan.log.last().unwrap().text, "Done: 33 finding(s)");
     }
@@ -6776,7 +6779,7 @@ mod tests {
     fn an_api_scan_says_its_count_is_of_this_scan() {
         let mut scan = ScanRun::api_scan("http://a.test/", 4);
         scan.phase = Phase::Report;
-        scan.set_report(Ok("# report".to_owned()));
+        scan.set_report(Ok("# report".to_owned()), Lang::En);
         assert_eq!(
             scan.log.last().unwrap().text,
             "Done: 0 endpoint(s) seen in this scan"
@@ -6789,7 +6792,7 @@ mod tests {
         scan.phase = Phase::Report;
         scan.findings = 3;
         scan.warnings = 2;
-        let actions = scan.set_report(Ok("# report".to_owned()));
+        let actions = scan.set_report(Ok("# report".to_owned()), Lang::En);
         // A scan with warnings does not end on a clean "done".
         assert_eq!(
             scan.log.last().unwrap().text,
@@ -6848,7 +6851,7 @@ cat > /dev/null
 "#,
         );
         let mut scan = escalate_with(session, Duration::ZERO);
-        scan.set_report(Ok("# report".to_owned()));
+        scan.set_report(Ok("# report".to_owned()), Lang::En);
 
         let log: Vec<&str> = scan.log.iter().map(|line| line.text.as_str()).collect();
         let named = |text: &str| text.contains("cyber") && text.contains("claude-opus-4-8");
@@ -6985,7 +6988,7 @@ done
     fn a_report_that_could_not_be_written_fails_the_scan() {
         let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
         scan.phase = Phase::Report;
-        scan.set_report(Err("the store is unreadable".to_owned()));
+        scan.set_report(Err("the store is unreadable".to_owned()), Lang::En);
         assert_eq!(
             scan.phase,
             Phase::Failed("the store is unreadable".to_owned())
@@ -8850,7 +8853,7 @@ mod api_scan_tests {
                 pump(&mut scan, &mut spawned),
                 vec![ScanAction::ExportReport]
             );
-            scan.set_report(Ok(String::new()));
+            scan.set_report(Ok(String::new()), Lang::En);
             let path = scan.close_run_log(0, 0).expect("the scan had a log");
 
             let written = events(&path);

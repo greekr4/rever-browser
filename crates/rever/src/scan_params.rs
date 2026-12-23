@@ -2438,10 +2438,10 @@ mod tests {
             live.clear();
             assert!(!scan.capture.lock().unwrap().kept.rows.is_empty());
             if failed {
-                scan.set_report(Err("failed".to_owned()));
+                scan.set_report(Err("failed".to_owned()), Lang::En);
             } else {
                 scan.stop();
-                scan.set_report(Ok("done".to_owned()));
+                scan.set_report(Ok("done".to_owned()), Lang::En);
             }
             live.upsert(live_call(2, "/api/b"), 101);
             live.clear();
