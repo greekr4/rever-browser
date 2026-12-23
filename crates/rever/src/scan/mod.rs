@@ -901,8 +901,8 @@ impl Turn {
 /// The form field a page action filled, by its page, place and label: `typed into r5
 /// (textbox "Name")`, an option picked, a box ticked. Questions share labels (`Yes`), so
 /// the ref counts too. The second part is empty for a field without a label: refs start
-/// again with every step of a form, so nothing tells two of those apart. A text sent at
-/// once (`+ submit`) is a search and no field.
+/// again with every step of a form, so only two in a row tell the same field
+/// ([`Pace::unlabelled`]). A text sent at once (`+ submit`) is a search and no field.
 /// shortcut: one field per tool call, a command with several calls counts its first. Each
 /// option of a list and each radio button is a field of its own. [`FORM_ACTIONS`] ends a
 /// worker that ticks its way through a page.
@@ -941,6 +941,8 @@ struct Pace {
     dry: u8,
     /// The form fields with a label it filled ([`filled_field`]).
     fields: std::collections::HashSet<(String, String)>,
+    /// The page, place and role of the last field without a label it filled.
+    unlabelled: String,
     /// New endpoints its page had found when it last looked.
     found: u32,
     /// The scan stopped it for going [`EXPLORE_IDLE`] without a page action.
@@ -2799,10 +2801,16 @@ impl ScanRun {
                         }
                     }
                     if self.explore && !turn.done {
-                        let filled = filled_field(&result);
-                        if filled.is_some_and(|field| {
-                            field.1.is_empty() || turn.pace.fields.insert(field)
-                        }) {
+                        let pace = &mut turn.pace;
+                        let first = filled_field(&result).is_some_and(|(place, label)| {
+                            if label.is_empty() {
+                                let again = pace.unlabelled == place;
+                                pace.unlabelled = place;
+                                return !again;
+                            }
+                            pace.fields.insert((place, label))
+                        });
+                        if first {
                             turn.pace.fruitless = 0;
                             if let Some(agent) = self.agent_of_turn(turn) {
                                 agent.fruitless = 0;
@@ -8767,6 +8775,21 @@ mod api_scan_tests {
                 does(&mut scan, &mut turn, "browser_type", &typed, LAB);
             }
             assert_eq!((turn.actions, turn.done), (6, true));
+        }
+
+        #[test]
+        fn a_worker_that_fills_one_field_without_a_label_again_is_ended_by_the_limit() {
+            let mut scan = exploring(8);
+            for (tool, did) in [
+                ("browser_type", "typed into r5 (textbox)"),
+                ("browser_click", "clicked r7 (checkbox)"),
+            ] {
+                let mut turn = live_turn(LAB);
+                for _ in 0..20 {
+                    does(&mut scan, &mut turn, tool, did, LAB);
+                }
+                assert_eq!((turn.actions, turn.done), (7, true), "{did}");
+            }
         }
 
         #[test]
