@@ -30,6 +30,13 @@ API Map에는 사이트가 부른 엔드포인트가 모두 모입니다. Repeat
 
 Rever 안의 에이전트 채팅은 Claude Code와 함께 Codex처럼 ACP(Agent Client Protocol)를 쓰는 에이전트를 돌립니다. Rever 밖의 코딩 에이전트는 앱에 들어 있는 CLI `revb`로 Rever를 움직입니다.
 
+## Self-run benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
+  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 메모리 사용량은 브라우저 5개를 동시에 실행했을 때 Rever Browser 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 시작 시간은 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 토큰 사용량은 위키백과 작업 1건에 Rever Browser 약 24,000개이고 Playwright MCP 약 350,000개이고 Chrome DevTools MCP 약 400,000개입니다." width="560" />
+</picture>
+
 ## Getting started
 
 1. [최신 릴리스](https://github.com/greekr4/rever-browser/releases/latest)에서 dmg를 받아 열고 앱을 Applications로 끌어다 놓으세요.

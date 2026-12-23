@@ -15,6 +15,7 @@ use rever_cli_spec::cli_spec::{
     OUTCOME_UNKNOWN, Record, build_cli_request, build_extract_expression, compile_cli,
     parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets, static_asset,
 };
+use rever_core::call_kind::call_kind;
 use rever_core::traffic::ListFilter;
 use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
 use rever_scope::scope::{get_scope, scope_block_for_url};
@@ -71,6 +72,10 @@ pub fn compile_captured(
             request_id: row.request_id.clone(),
             method: row.method.clone(),
             url: row.url.clone(),
+            // A command runs one request to its answer: a stream and a socket have none.
+            kind: call_kind(row)
+                .filter(|kind| !kind.is_open_ended())
+                .unwrap_or_default(),
             resource_type: Some(row.resource_type.clone()),
             status: row.status,
             mime_type: row.mime_type.clone(),

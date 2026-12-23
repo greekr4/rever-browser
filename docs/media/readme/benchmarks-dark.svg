@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 575" width="560" height="575" role="img" aria-label="Benchmarks of Rever Browser, Chrome and two MCP servers" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<text x="0" y="17" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Memory usage</text>
+<text x="0" y="40" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">5 browsers running</text>
+<text x="172" y="76" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
+<path d="M182 63h133.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-133.2z" fill="#338ced"/>
+<text x="327.2225777550237" y="77" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">3.8 GB</text>
+<text x="172" y="106" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome</text>
+<path d="M182 93h199.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-199.4z" fill="#59606a"/>
+<text x="393.4148214514271" y="107" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">5.7 GB</text>
+<text x="172" y="136" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Playwright MCP</text>
+<path d="M182 123h233.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-233.4z" fill="#59606a"/>
+<text x="427.42480481249197" y="137" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">6.6 GB</text>
+<text x="172" y="166" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome DevTools MCP</text>
+<path d="M182 153h276.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-276.0z" fill="#59606a"/>
+<text x="470.0" y="167" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">7.8 GB</text>
+<path d="M181.5 59V177" stroke="#474747" stroke-width="1"/>
+<text x="0" y="226" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Startup time</text>
+<text x="0" y="249" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Launch to local page load, median of 10</text>
+<text x="172" y="285" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
+<path d="M182 272h113.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-113.5z" fill="#338ced"/>
+<text x="307.5108538350217" y="286" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">0.29 s</text>
+<text x="172" y="315" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome</text>
+<path d="M182 302h162.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-162.9z" fill="#59606a"/>
+<text x="356.9464544138929" y="316" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.41 s</text>
+<text x="172" y="345" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Playwright MCP</text>
+<path d="M182 332h225.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-225.8z" fill="#59606a"/>
+<text x="419.75397973950794" y="346" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.57 s</text>
+<text x="172" y="375" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome DevTools MCP</text>
+<path d="M182 362h276.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-276.0z" fill="#59606a"/>
+<text x="470.0" y="376" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">0.69 s</text>
+<path d="M181.5 268V386" stroke="#474747" stroke-width="1"/>
+<text x="0" y="435" fill="#efefef" font-size="18" font-weight="600" text-anchor="start">Token usage</text>
+<text x="0" y="458" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Tool output per Wikipedia task (estimate)</text>
+<text x="172" y="494" fill="#efefef" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
+<path d="M182 481h12.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-12.8z" fill="#338ced"/>
+<text x="206.8" y="495" fill="#efefef" font-size="15" font-weight="600" text-anchor="start">~24,000</text>
+<text x="172" y="524" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Playwright MCP</text>
+<path d="M182 511h241.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-241.0z" fill="#59606a"/>
+<text x="435.0" y="525" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">~350,000</text>
+<text x="172" y="554" fill="#9198a1" font-size="15" font-weight="400" text-anchor="end">Chrome DevTools MCP</text>
+<path d="M182 541h276.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-276.0z" fill="#59606a"/>
+<text x="470.0" y="555" fill="#efefef" font-size="15" font-weight="400" text-anchor="start">~400,000</text>
+<path d="M181.5 477V565" stroke="#474747" stroke-width="1"/>
+</svg>

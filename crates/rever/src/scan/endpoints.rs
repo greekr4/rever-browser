@@ -205,8 +205,15 @@ fn capture_rank(request: &CapturedRequest) -> u8 {
     }
 }
 
+/// Whether an explorer may have sent a form that loads a page with `request`. Only on this
+/// computer: elsewhere no probe repeats the form of a sign up.
+fn is_own_form_post(request: &CapturedRequest) -> bool {
+    !request.method.eq_ignore_ascii_case("GET") && is_loopback_host(&request.url)
+}
+
 /// The API endpoints to probe, as `METHOD URL`: the site's XHR and Fetch calls and
-/// page loads that carry a query, one per method, path and set of query parameters.
+/// page loads that carry a query or a form ([`is_own_form_post`]), one per method, path
+/// and set of query parameters.
 /// The representative is the best capture ([`capture_rank`]). Static files
 /// and images are left out: a probe of an image finds nothing and costs a session.
 /// So are addresses that only answered 404 ([`only_missing`]). The endpoints that take
@@ -217,7 +224,8 @@ pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Ve
     let mut order: Vec<Key> = Vec::new();
     for request in captured {
         let is_api = matches!(request.resource_type.as_str(), "XHR" | "Fetch")
-            || (request.resource_type == "Document" && request.url.contains('?'))
+            || (request.resource_type == "Document"
+                && (request.url.contains('?') || is_own_form_post(request)))
             // A WebSocket handshake is an endpoint worth probing: websocket_probe
             // reads it offline and (loopback / lab) tries one cross-origin upgrade.
             || request.resource_type == "WebSocket";

@@ -163,6 +163,17 @@ pub fn masked_credentials(request: &ShelfRequest) -> Vec<String> {
 /// its kind, and whether the endpoint needs it.
 fn parameter_rows(command: &CliCommand) -> Vec<(&'static str, &str, String, bool)> {
     let body = command.body.as_ref();
+    let messages = command.messages.iter().flat_map(|messages| {
+        [
+            ("client.in.sent", &messages.sent_fields),
+            ("client.in.received", &messages.received_fields),
+        ]
+    });
+    let messages = messages.flat_map(|(way, fields)| {
+        fields
+            .iter()
+            .map(move |(name, kind)| (way, name.as_str(), kind.to_string(), false))
+    });
     [
         ("client.in.path", Some(&command.params)),
         ("client.in.query", Some(&command.query)),
@@ -175,6 +186,7 @@ fn parameter_rows(command: &CliCommand) -> Vec<(&'static str, &str, String, bool
             (place, name.as_str(), param.kind.to_string(), param.required)
         })
     })
+    .chain(messages)
     .collect()
 }
 
@@ -651,7 +663,7 @@ impl ClientPanel {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(method_color(&command.method, theme))
-                    .child(command.method.clone()),
+                    .child(command.kind.verb(&command.method).to_owned()),
             )
             .child(
                 // Never cut: the list scrolls sideways for a path wider than the column.
@@ -663,6 +675,15 @@ impl ClientPanel {
                     .text_size(px(11.0))
                     .child(command.path.clone()),
             )
+            .when(!command.kind.is_call(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_dim)
+                        .child(command.kind.to_string()),
+                )
+            })
             .when(endpoint.last_status != 0, |row| {
                 row.child(
                     div()

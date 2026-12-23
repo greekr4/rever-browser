@@ -16,6 +16,7 @@ mod svg;
 use rever_analysis::source_scan::SourceFindings;
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::call_kind::CallKind;
 use rever_scope::findings_dedupe::is_scan_noise;
 use rever_tools_redteam::findings::{Finding, ReportBucket, report_bucket};
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub struct EndpointRow {
     pub method: String,
     /// The path template, e.g. `/api/product/{id0}`.
     pub path: String,
+    pub kind: CallKind,
     pub calls: usize,
     pub statuses: Vec<u16>,
     /// The Client shelf structure, when the app could join it.
@@ -470,6 +472,9 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
          <span class=\"method {method}\">{method}</span><span class=\"path mono\">{}</span>",
         esc(&ep.path)
     ));
+    if !ep.kind.is_call() {
+        out.push_str(&format!("<span class=\"effect\">{}</span>", ep.kind));
+    }
     if let Some(shelf) = &ep.shelf {
         out.push_str(&format!(
             "<span class=\"effect\">{}</span>",

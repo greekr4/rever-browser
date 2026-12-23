@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
+use rever_cli_spec::messages::Messages;
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
+use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
@@ -32,7 +34,7 @@ pub struct Capture {
 
 impl Capture {
     /// The capture in the file at `path`: a site file the Client tab saved, or a HAR
-    /// file. A call counts once it has an answer.
+    /// file. A call counts once it is [listed](is_listed_call).
     pub fn load(path: &Path) -> Result<Self, LoadError> {
         let failed = |message: String| LoadError {
             path: path.to_owned(),
@@ -45,7 +47,7 @@ impl Capture {
             let calls: Vec<CapturedCall> = imported
                 .entries
                 .iter()
-                .filter(|row| is_api_call(row) && row.status.is_some())
+                .filter(|row| is_listed_call(row))
                 .map(captured_call)
                 .collect();
             let released = imported
@@ -62,6 +64,11 @@ impl Capture {
                 .unwrap_or(0);
             let mut shelf = Shelf::default();
             shelf.ingest(&calls, now);
+            for row in &imported.entries {
+                if let Some(messages) = stream_messages(row) {
+                    shelf.note_messages(&row.method, &row.url, row.status, messages);
+                }
+            }
             return Ok(Self {
                 path: path.to_owned(),
                 sites: shelf.sites().to_vec(),
@@ -165,26 +172,11 @@ fn versioned(mut site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// A HAR without resource types labels streams and binary fetches as Other.
+/// Whether the captured request is a call of the site's API: one of a [`CallKind`], or a
+/// JSONP script.
 pub fn is_api_call(row: &StoredRequest) -> bool {
-    let kind = &row.resource_type;
-    kind.eq_ignore_ascii_case("xhr")
-        || kind.eq_ignore_ascii_case("fetch")
-        || (kind.eq_ignore_ascii_case("other")
-            && row.request_headers.as_ref().is_some_and(|headers| {
-                headers.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("sec-fetch-dest")
-                        && value.trim().eq_ignore_ascii_case("empty")
-                })
-            }))
-        || ((kind.eq_ignore_ascii_case("other") || kind.eq_ignore_ascii_case("eventsource"))
-            && row.method.eq_ignore_ascii_case("GET")
-            && row
-                .mime_type
-                .as_deref()
-                .and_then(|mime| mime.split(';').next())
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")))
-        || (kind.eq_ignore_ascii_case("script")
+    call_kind(row).is_some()
+        || (row.resource_type.eq_ignore_ascii_case("script")
             && row.url.contains('?')
             && url::Url::parse(&row.url).is_ok_and(|url| {
                 // A base64 body is not read here: JSONP is text.
@@ -194,6 +186,23 @@ pub fn is_api_call(row: &StoredRequest) -> bool {
                     .filter(|_| row.response_body_base64 != Some(true));
                 jsonp_script(&row.method, &url, row.mime_type.as_deref(), body)
             }))
+}
+
+/// Whether an API call is ready for a list: it was answered, or it is a stream or a
+/// socket, which stays open and may never have a status.
+pub fn is_listed_call(row: &StoredRequest) -> bool {
+    is_api_call(row)
+        && (row.status.is_some() || call_kind(row).is_some_and(CallKind::is_open_ended))
+}
+
+/// The messages of an event stream that ended. The capture has its text only then.
+pub fn stream_messages(row: &StoredRequest) -> Option<Messages> {
+    let streams = row.mime_type.as_deref().is_some_and(|mime| {
+        let mime = mime.split(';').next().unwrap_or_default();
+        mime.trim().eq_ignore_ascii_case("text/event-stream")
+    });
+    let body = row.response_body.as_deref()?;
+    (streams && row.response_body_base64 != Some(true)).then(|| Messages::of_event_stream(body))
 }
 
 /// Whether `url` is an address of the site at `base_url`.
@@ -226,7 +235,8 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
     CapturedCall {
         request_id: row.request_id.clone(),
         method: row.method.clone(),
-        url: row.url.clone(),
+        url: http_address(&row.url).into_owned(),
+        kind: call_kind(row).unwrap_or_default(),
         resource_type: Some(row.resource_type.clone()),
         status: row.status,
         mime_type: row.mime_type.clone(),
@@ -354,11 +364,11 @@ mod tests {
                 &[row("empty"), row("image"), row("document")],
             );
             let capture = Capture::load(&path).expect("reads the HAR");
-            assert_eq!(capture.calls.len(), 1);
-            assert_eq!(
-                capture.sites[0].endpoints[0].command.path,
-                "/records/{id0}.bin"
-            );
+            // The script's fetch and the file the user opened. The picture is part of a page.
+            assert_eq!(capture.calls.len(), 2);
+            let command = &capture.sites[0].endpoints[0].command;
+            assert_eq!(command.path, "/records/{id0}.bin");
+            assert_eq!(command.kind, CallKind::Download);
         }
 
         #[test]
@@ -551,10 +561,12 @@ mod tests {
         #[test]
         fn a_capture_without_a_site_is_an_error() {
             let scratch = Scratch::new("capture-empty");
+            let mut page = entry(Some("document"), "GET", "https://a.test/", 200);
+            page["response"]["content"]["mimeType"] = Value::from("text/html");
             let path = har(
                 scratch.path(),
                 &[
-                    entry(Some("document"), "GET", "https://a.test/", 200),
+                    page,
                     entry(Some("xhr"), "GET", "https://a.test/api/pending", 0),
                 ],
             );

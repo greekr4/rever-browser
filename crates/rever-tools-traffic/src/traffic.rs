@@ -189,7 +189,7 @@ tool!(
     ListEndpoints,
     ToolDef::new(
         "list_endpoints",
-        "Map of the API endpoints seen so far: captured XHR/Fetch requests grouped by method + origin + path (numeric/hex/uuid segments become :id), one line each with call count, status codes and the latest requestId. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests — call this first to find the API, then get_request the last=# id.",
+        "Map of the API endpoints seen so far: captured requests of scripts, form posts, downloads, event streams and WebSockets grouped by method + origin + path (numeric/hex/uuid segments become :id), one line each with call count, status codes and the latest requestId. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests. Call this first to find the API, then get_request the last=# id.",
         schema(
             json!({
                 "host": prop(
@@ -930,7 +930,7 @@ mod tests {
         let empty = ToolContext::for_tests();
         assert_eq!(
             call(&ListEndpoints, &empty, json!({})).await.unwrap(),
-            "No XHR/Fetch endpoints captured yet."
+            "No API endpoints captured yet."
         );
     }
 

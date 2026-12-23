@@ -418,6 +418,20 @@ fn ids_in_a_path_are_one_endpoint_and_the_best_answer_stands_for_it() {
 }
 
 #[test]
+fn a_form_that_loads_a_page_is_an_endpoint_on_this_computer_only() {
+    let endpoints = |target: &str| {
+        let captured = ["POST", "GET"].map(|method| {
+            let mut request = call("r1", method, &format!("{target}desk"), 200);
+            request.resource_type = "Document".to_owned();
+            request
+        });
+        api_endpoints(&captured, &scope_key(target).unwrap(), usize::MAX)
+    };
+    assert_eq!(endpoints(LAB), [format!("POST {LAB}desk")]);
+    assert!(endpoints(PUBLIC).is_empty());
+}
+
+#[test]
 fn the_finding_of_a_machine_probe_names_its_endpoint_with_ids_folded() {
     let endpoint =
         |check, url: &str| log::machine_finding(check, "post", url, "{}", true, false).endpoint;

@@ -6,9 +6,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use rever_core::call_kind::call_kind;
 use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
 
-use crate::endpoints::{endpoint_key, is_api_type};
+use crate::endpoints::endpoint_key;
 
 /// How many correlated requests to list inline before summarising the rest.
 pub const MAX_TRIGGERED: usize = 20;
@@ -45,9 +46,10 @@ pub struct Triggered<'a> {
     pub hidden: usize,
 }
 
-/// Pure filter for the requests an action set off: XHR/Fetch only, the acting
-/// tab only (other tabs share the store), minus endpoints that were already
-/// recurring before the action. Hidden ones are counted, never dropped silently.
+/// Pure filter for the requests an action set off: API requests only (a script's, a form
+/// post, a download, a stream, a socket), the acting tab only (other tabs share the
+/// store), minus endpoints that were already recurring before the action. Hidden ones are
+/// counted, never dropped silently.
 /// A request no tab sent (a beacon) belongs to no acting tab: another tab's beacon
 /// carries that tab's page address.
 pub fn filter_triggered<'a, 'b>(
@@ -55,9 +57,8 @@ pub fn filter_triggered<'a, 'b>(
     background: impl IntoIterator<Item = &'b StoredRequest>,
     tab_id: Option<u64>,
 ) -> Triggered<'a> {
-    let relevant = |r: &StoredRequest| {
-        is_api_type(&r.resource_type) && (tab_id.is_none() || r.tab_id == tab_id)
-    };
+    let relevant =
+        |r: &StoredRequest| call_kind(r).is_some() && (tab_id.is_none() || r.tab_id == tab_id);
     let mut hits: HashMap<String, usize> = HashMap::new();
     for r in background {
         if !relevant(r) {
@@ -101,7 +102,7 @@ pub fn format_triggered_requests(triggered: &Triggered, since: u64, max: usize) 
     };
     if shown.is_empty() {
         return format!(
-            "\n\n--- no XHR/Fetch requests triggered by this action (since={since}) ---{hidden_note}"
+            "\n\n--- no API requests triggered by this action (since={since}) ---{hidden_note}"
         );
     }
     let lines: Vec<String> = shown
@@ -228,6 +229,26 @@ mod tests {
     }
 
     #[test]
+    fn a_form_post_that_loads_a_page_is_shown() {
+        let load = |id: &str, method: &str| StoredRequest {
+            method: method.into(),
+            resource_type: "Document".into(),
+            status: Some(200),
+            mime_type: Some("text/html".into()),
+            ..req(id)
+        };
+        // The post, and the page its answer sends the browser to.
+        let candidates = [load("1", "POST"), load("2", "GET")];
+        let t = filter_triggered(&candidates, &NONE, Some(1));
+        assert_eq!(ids(&t.shown), ["1"]);
+        let out = format_triggered_requests(&t, 0, MAX_TRIGGERED);
+        assert!(
+            out.contains("#1 POST 200 https://api.example.com/x"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn drops_requests_from_other_tabs() {
         let tab = |id: &str, tab_id: u64| StoredRequest {
             tab_id: Some(tab_id),
@@ -324,7 +345,7 @@ mod tests {
     #[test]
     fn reports_no_requests_and_reference_time_on_one_line() {
         let out = format_triggered_requests(&Triggered::default(), 1000, MAX_TRIGGERED);
-        assert!(out.contains("no XHR/Fetch requests triggered by this action"));
+        assert!(out.contains("no API requests triggered by this action"));
         assert!(out.contains("since=1000"));
     }
 

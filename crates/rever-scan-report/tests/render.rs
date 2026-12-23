@@ -1,5 +1,6 @@
 use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParam, CliParamKind, Record};
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::call_kind::CallKind;
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, render};
 use rever_tools_redteam::findings::Finding;
 use serde_json::json;
@@ -36,6 +37,10 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             response_pointers: vec!["id".to_owned()],
             headers: Record::default(),
             extract: None,
+            kind: CallKind::Call,
+            messages: None,
+            also_called: false,
+            multipart: false,
         },
         tag: "api".to_owned(),
         calls: 3,
@@ -50,6 +55,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
         host: "127.0.0.1:8780".to_owned(),
         method: method.to_owned(),
         path: path.to_owned(),
+        kind: CallKind::Call,
         calls: 3,
         statuses: vec![200],
         shelf: Some(shelf(

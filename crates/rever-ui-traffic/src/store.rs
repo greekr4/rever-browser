@@ -4,8 +4,10 @@
 //! The TypeScript keeps this in a zustand store; here it is one `TrafficState`
 //! the views share through a GPUI entity.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use rever_core::traffic::after_id;
 use url::Url;
 
 use crate::types::{ApiEndpoint, NetworkEvent, TrafficEntry};
@@ -25,7 +27,7 @@ fn is_hex(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_hexdigit)
 }
 
-/// /users/12/orders/9f8a-... → /users/:id/orders/:id
+/// /users/12/orders/9f8a-... → /users/:id/orders/:id, and `<uuid>.json` → `:id.json`
 ///
 /// Same rules as `templatePath` in the Electron app's shared endpoint-template
 /// module, whose Rust port lives in a crate this one may not depend on. The
@@ -44,7 +46,11 @@ fn template_path(path: &str) -> String {
                         && b.get(8) == Some(&b'-')
                         && b.get(9..13).is_some_and(is_hex)
                         && b.get(13) == Some(&b'-')));
-            if is_id { ":id" } else { seg }
+            if is_id {
+                Cow::Owned(format!(":id{}", after_id(seg)))
+            } else {
+                Cow::Borrowed(seg)
+            }
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -418,6 +424,14 @@ mod tests {
         );
         assert_eq!(template_path("/o/9f8a1b2c-3d4e-anything"), "/o/:id");
         assert_eq!(template_path("/o/9f8a1b2c-3d4e"), "/o/9f8a1b2c-3d4e");
+        assert_eq!(
+            template_path("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json"),
+            "/o/:id.json"
+        );
+        for value in [".aGVsbG8gc2VjcmV0c2ln", ":alice"] {
+            let path = format!("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{value}");
+            assert_eq!(template_path(&path), "/o/:id");
+        }
         assert_eq!(template_path("//a/"), "//a/");
         assert_eq!(template_path("/v1/١٢"), "/v1/١٢");
         assert_eq!(template_path(""), "");
