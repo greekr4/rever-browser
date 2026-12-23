@@ -112,6 +112,8 @@ core-graphics = "0.24"
 libc = "0.2"
 
 [dev-dependencies]
+# Makes the certificate of a local HTTPS server at each run (rustls uses it already).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 # The page side of a held request's body stream, for the tests of the engine's body read.
 ipc-channel = "0.23"
