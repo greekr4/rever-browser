@@ -2894,42 +2894,48 @@ mod tests {
         ]
     }
 
+    /// The processor time this thread has used. A wall clock also counts the time in which
+    /// other threads and programs had the processor.
+    fn thread_time() -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the call only writes the time into `now`.
+        let failed = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+        assert_eq!(failed, 0);
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
     fn time_to_mask(body: &str) -> std::time::Duration {
-        let started = std::time::Instant::now();
+        let started = thread_time();
         let masked = mask_body_secrets(body);
-        let took = started.elapsed();
+        let took = thread_time() - started;
         assert!(!masked.contains("hunter2"));
         took
     }
 
     #[test]
     fn hostile_xml_bodies_are_masked_in_linear_time() {
-        // Full size: 2 MB for the first shape, 80,000 openers and 1 MB of spaces
-        // for the others. Before the fixes the first took 149.5 s and the others
-        // did not finish in 300 s (114 s and 118 s at a quarter of the size).
-        for (shape, body) in hostile_xml_bodies(100_000)
-            .into_iter()
-            .take(1)
-            .chain(hostile_xml_bodies(80_000).into_iter().skip(1))
-        {
-            assert!(body.len() > 1_000_000, "{shape}");
-            let took = time_to_mask(&body);
-            assert!(took < std::time::Duration::from_secs(5), "{shape} {took:?}");
-        }
         let masked = mask_body_secrets(&hostile_xml_bodies(1_000)[0].1).into_owned();
         assert!(masked.ends_with("<password>****</password></r>"));
 
-        // Doubling the body must not much more than double the time. The best of
-        // three runs and a small allowance keep a busy machine from failing it.
-        let best = |body: &str| (0..3).map(|_| time_to_mask(body)).min().unwrap();
-        let small = hostile_xml_bodies(10_000);
-        let large = hostile_xml_bodies(20_000);
-        for ((shape, small), (_, large)) in small.iter().zip(&large) {
-            let (once, twice) = (best(small), best(large));
-            assert!(
-                twice < once * 3 + std::time::Duration::from_millis(20),
-                "{shape}: {once:?} at n, {twice:?} at 2n"
-            );
+        // A body 16 times as long takes 16 times as long, and 256 times when the time is
+        // quadratic. The limit lies between: a busy processor, or a slower core for one of
+        // the two, does not reach it. The second pair ends at 1.7 MB for the first shape
+        // and 80,000 openers and 1 MB of spaces for the others. Before the fixes that took
+        // minutes, so the short pair is first.
+        const TIMES: usize = 16;
+        for n in [500, 5_000] {
+            let (small, large) = (hostile_xml_bodies(n), hostile_xml_bodies(n * TIMES));
+            for ((shape, small), (_, large)) in small.iter().zip(&large) {
+                let best = |body: &str| (0..3).map(|_| time_to_mask(body)).min().unwrap();
+                let (once, more) = (best(small), best(large));
+                assert!(
+                    more < once * TIMES as u32 * 4,
+                    "{shape}: {once:?} at {n}, {more:?} at {TIMES} times that"
+                );
+            }
         }
     }
 

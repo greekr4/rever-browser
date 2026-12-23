@@ -1054,11 +1054,11 @@ mod tests {
         let mut holder: Child = Command::new("sqlite3")
             .arg(&db)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         {
-            use std::io::Write;
+            use std::io::{BufRead, BufReader, Write};
             let stdin = holder.stdin.as_mut().unwrap();
             stdin
                 .write_all(
@@ -1067,8 +1067,10 @@ mod tests {
                 )
                 .unwrap();
             stdin.flush().unwrap();
+            // The lock is there once the last statement answers. The first one names the mode.
+            let stdout = BufReader::new(holder.stdout.as_mut().unwrap());
+            assert_eq!(stdout.lines().nth(1).unwrap().unwrap(), "1");
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let locked = Command::new("sqlite3")
             .arg(&db)
             .arg("SELECT count(*) FROM cookies")
