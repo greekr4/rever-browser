@@ -184,7 +184,7 @@ pub fn sign_in_refs(snapshot: &str) -> Option<SignInRefs> {
         let Some((indent, "textbox", name, field)) = snapshot_entry(line) else {
             continue;
         };
-        if name.to_lowercase().contains("password") {
+        if name.to_lowercase().contains("password") || name.contains("비밀번호") {
             if let Some((level, email)) = user.take()
                 && level == indent
             {
@@ -213,9 +213,9 @@ fn snapshot_entry(line: &str) -> Option<(usize, &str, &str, &str)> {
 }
 
 /// The ref of the link that leads to a sign in form ("Sign in", "Log in",
-/// "Account"), when the page shows one.
+/// "Account" or the Korean word), when the page shows one.
 pub fn sign_in_link(snapshot: &str) -> Option<String> {
-    const WORDS: &[&str] = &["sign in", "log in", "login", "account"];
+    const WORDS: &[&str] = &["sign in", "log in", "login", "account", "로그인"];
     snapshot
         .lines()
         .filter_map(snapshot_entry)
@@ -3911,6 +3911,16 @@ mod tests {
                 password: "r6".to_owned()
             })
         );
+        // Each field in a paragraph of its own, as the portal copy has it.
+        const KOREAN: &str = "- RootWebArea \"x\"\n  - link \"로그인\" [ref=r1]\n  - form\n    - paragraph\n      - textbox \"아이디\" [ref=r11]\n    - paragraph\n      - textbox \"비밀번호\" [ref=r12]\n    - button \"로그인\" [ref=r13]\n";
+        assert_eq!(
+            sign_in_refs(KOREAN),
+            Some(SignInRefs {
+                user: "r11".to_owned(),
+                password: "r12".to_owned()
+            })
+        );
+        assert_eq!(sign_in_link(KOREAN), Some("r1".to_owned()));
         // The search box above the form is not the sign in's user field.
         assert_eq!(
             sign_in_refs(
