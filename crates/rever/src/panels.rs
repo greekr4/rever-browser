@@ -182,7 +182,12 @@ impl Views {
         cx: &mut Context<Browser>,
     ) -> Self {
         let address = cx.new(|cx| TextInput::new(lang.t("toolbar.addressPlaceholder"), cx));
+        cx.subscribe(&address, |this, _, _: &Edited, _| {
+            this.address_edited = true;
+        })
+        .detach();
         cx.subscribe(&address, |this, _, event: &Submitted, cx| {
+            this.address_edited = false;
             // The page's own address was not typed: an odd one (`blob:`) is no search either.
             if event.0 == this.tabs[this.active].url {
                 this.navigate(&event.0, cx)

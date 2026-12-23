@@ -43,7 +43,7 @@ use rever_ui_chat::permission_prompt::{
 };
 use rever_ui_history::history::NewHistoryEntry;
 use rever_ui_kit::i18n::Lang;
-use rever_ui_kit::text_input::{Submitted, TextInput};
+use rever_ui_kit::text_input::{SelectAll, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
 use rever_ui_menus::ui::{Look, LookFn, fill};
@@ -1679,6 +1679,9 @@ pub(crate) struct Browser {
     /// Focused as a fallback when nothing else is, so the window shortcuts (which hang
     /// off the root) still reach their handlers when no page or input holds focus.
     pub root_focus: FocusHandle,
+    /// The user changed the text of the address bar and has not sent it: a page that
+    /// reports its address must not replace it.
+    pub address_edited: bool,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
     pub layout: Layout,
@@ -3305,6 +3308,7 @@ impl Browser {
             tool_context,
             page_focus,
             root_focus: cx.focus_handle(),
+            address_edited: false,
             lang,
             theme_mode,
             layout,
@@ -3913,8 +3917,17 @@ impl Browser {
                     }
                     // Do not overwrite what the user is typing.
                     let address = &self.views.address;
-                    if tab == active && !address.focus_handle(cx).is_focused(window) {
-                        address.update(cx, |input, cx| input.set_text(address_text(&url), cx));
+                    let focused = address.focus_handle(cx).is_focused(window);
+                    if tab == active && !(focused && self.address_edited) {
+                        self.address_edited = false;
+                        let text = address_text(&url);
+                        if address.read(cx).text() != text {
+                            address.update(cx, |input, cx| input.set_text(text, cx));
+                            if focused {
+                                // What is typed next replaces the address, as after Cmd+L.
+                                window.dispatch_action(Box::new(SelectAll), cx);
+                            }
+                        }
                     }
                     let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
                         continue;
@@ -4240,6 +4253,7 @@ impl Browser {
     /// A panel or a menu asked for this page: show it in the address bar and load it in
     /// the active tab, as the navigation request effect in App.tsx does.
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.address_edited = false;
         self.views
             .address
             .update(cx, |input, cx| input.set_text(address_text(url), cx));
@@ -4247,25 +4261,27 @@ impl Browser {
     }
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(url) = Url::parse(NEW_TAB_URL) {
-            self.open_tab(url, window, cx);
+        if let Ok(url) = Url::parse(NEW_TAB_URL)
+            && self.open_tab(url, window, cx)
+        {
             // A blank page takes no text, so typing starts in the address bar.
             window.focus(&self.views.address.focus_handle(cx), cx);
         }
     }
 
-    /// Open `url` in a new tab and show it.
-    pub fn open_tab(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open `url` in a new tab and show it. False when the engine opened none.
+    pub fn open_tab(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let size = self
             .engine
             .size(self.active_id())
             .unwrap_or(PhysicalSize::new(800, 600));
         let address = url.to_string();
         let Ok(id) = self.engine.open(url, size) else {
-            return;
+            return false;
         };
         self.tabs.push(Tab::new(id, self.space, address, "".into()));
         self.select_tab(self.tabs.len() - 1, window, cx);
+        true
     }
 
     /// Open `url` in a new tab behind the shown one, as a wheel-button click on a link does.
@@ -4340,6 +4356,7 @@ impl Browser {
             cx,
         );
         let url = self.tabs[index].url.clone();
+        self.address_edited = false;
         self.views
             .address
             .update(cx, |input, cx| input.set_text(address_text(&url), cx));
