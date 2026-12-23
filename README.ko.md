@@ -34,10 +34,10 @@ Rever 안의 에이전트 채팅은 Claude Code와 함께 Codex처럼 ACP(Agent 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
-  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 브라우저 5개가 함께 일할 때 메모리는 Rever 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 켜고 나서 페이지가 열릴 때까지는 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 위키백과 작업 하나에 에이전트가 읽는 글은 Rever 93KB이고 Playwright MCP 1,257KB이고 Chrome DevTools MCP 1,232KB입니다." width="560" />
+  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 메모리 사용량은 브라우저 5개를 동시에 실행했을 때 Rever 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 시작 시간은 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 토큰 사용량은 위키백과 작업 1건에 Rever 약 24,000개이고 Playwright MCP 약 350,000개이고 Chrome DevTools MCP 약 400,000개입니다." width="560" />
 </picture>
 
-<sub>Rever 0.3.6을 헤드리스 Chrome 159와 Playwright MCP 0.0.88과 Chrome DevTools MCP 1.17.0과 비교했습니다. 맥 미니(M2 Pro와 메모리 16GB)에서 쟀습니다.</sub>
+<sub>Rever 0.3.6을 헤드리스 Chrome 159와 Playwright MCP 0.0.88과 Chrome DevTools MCP 1.17.0과 비교했습니다. 맥 미니(M2 Pro와 메모리 16GB)에서 쟀습니다. 토큰은 추정치입니다(o200k_base). Rever는 화면의 개요를 돌려주고 MCP 서버는 페이지 전체를 돌려줍니다.</sub>
 
 ## Getting started
 

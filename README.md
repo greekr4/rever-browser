@@ -34,10 +34,10 @@ Rever's own agent chat runs Claude Code, and Codex or any other agent that speak
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-dark.svg" />
-  <img src="./docs/media/readme/benchmarks-light.svg" alt="Three bar charts. Memory with 5 browsers at work: Rever 3.8 GB, Chrome 5.7 GB, Playwright MCP 6.6 GB, Chrome DevTools MCP 7.8 GB. Time from launch to an open page: 0.29 s, 0.41 s, 0.57 s and 0.69 s. Text an agent reads per Wikipedia task: Rever 93 KB, Playwright MCP 1,257 KB, Chrome DevTools MCP 1,232 KB." width="560" />
+  <img src="./docs/media/readme/benchmarks-light.svg" alt="Three bar charts. Memory usage with 5 browsers running: Rever 3.8 GB, Chrome 5.7 GB, Playwright MCP 6.6 GB, Chrome DevTools MCP 7.8 GB. Startup time from launch to local page load: 0.29 s, 0.41 s, 0.57 s and 0.69 s. Token usage per Wikipedia task: Rever about 24,000, Playwright MCP about 350,000, Chrome DevTools MCP about 400,000." width="560" />
 </picture>
 
-<sub>Rever 0.3.6 against headless Chrome 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0 on a Mac mini (M2 Pro, 16 GB).</sub>
+<sub>Rever 0.3.6 against headless Chrome 159, Playwright MCP 0.0.88 and Chrome DevTools MCP 1.17.0 on a Mac mini (M2 Pro, 16 GB). Tokens are estimates (o200k_base). Rever returns an outline of the screen, the MCP servers return the full page.</sub>
 
 ## Getting started
 
