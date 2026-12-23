@@ -348,3 +348,109 @@ async fn an_error_of_a_database_that_comes_only_with_the_quote_is_an_injection()
     assert_eq!(result["contexts"], json!(["error"]));
     assert_eq!(site.sent(), 3);
 }
+
+// ── race: the action has to take effect more than once ───────────────────────
+
+/// How a site handles a call to its action.
+#[derive(Clone, Copy, PartialEq)]
+enum Guard {
+    /// It looks whether the coupon is used, and marks it used a moment later.
+    CheckThenAct,
+    /// The same, and whoever opens the wallet may use the coupon again.
+    OpenedAgain,
+    /// It looks and marks in one step.
+    Locked,
+    /// Each call succeeds and the coupon still counts once.
+    Repeatable,
+}
+
+/// A site with a coupon that adds ten to a balance, which `/wallet` shows. Every call that
+/// it takes is answered with the same words.
+fn coupon_site(guard: Guard) -> Site {
+    let state = Arc::new(Mutex::new((false, 100)));
+    let site = Site::new(move |asked| {
+        if asked.method == "GET" {
+            let mut state = state.lock().unwrap();
+            state.0 &= guard != Guard::OpenedAgain;
+            return (
+                200,
+                json!({ "owner": "ann", "balance": state.1 }).to_string(),
+            );
+        }
+        let taken = (200, json!({ "message": "coupon applied" }).to_string());
+        let mut held = state.lock().unwrap();
+        if held.0 && guard != Guard::Repeatable {
+            return (409, json!({ "error": "coupon already used" }).to_string());
+        }
+        if matches!(guard, Guard::CheckThenAct | Guard::OpenedAgain) {
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            held = state.lock().unwrap();
+        } else if held.0 {
+            return taken;
+        }
+        *held = (true, held.1 + 10);
+        taken
+    });
+    let wallet = r#"{"owner":"ann","balance":100}"#;
+    site.captured("w", "GET /wallet", None, wallet).captured(
+        "r",
+        "POST /coupon/redeem",
+        Some(r#"{"code":"SAVE"}"#),
+        r#"{"message":"coupon applied"}"#,
+    );
+    site
+}
+
+#[tokio::test]
+async fn a_coupon_that_counts_more_than_once_is_a_race_although_every_answer_is_the_same() {
+    let site = coupon_site(Guard::CheckThenAct);
+    let result = site.check("race_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(result["vulnerable"], true, "{result}");
+    assert_eq!(result["read"], json!(["GET /wallet"]));
+    let seen = site.seen.lock().unwrap();
+    let posts = seen.iter().filter(|asked| asked.method == "POST").count();
+    assert_eq!((posts, seen.len() - posts), (15, 2));
+}
+
+#[tokio::test]
+async fn a_page_that_changes_something_when_it_is_read_does_not_hide_a_race() {
+    let site = coupon_site(Guard::OpenedAgain);
+    let result = site.check("race_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(result["aloneAfterwards"], 409, "{result}");
+    assert_eq!(result["vulnerable"], true, "{result}");
+}
+
+#[tokio::test]
+async fn a_coupon_that_counts_once_is_no_race() {
+    let args = json!({ "requestId": "r" });
+    // Every call succeeds: at most something for a person to look at.
+    let site = coupon_site(Guard::Repeatable);
+    let result = site.check("race_probe", args.clone()).await;
+    assert_eq!(result["vulnerable"], false, "{result}");
+    assert_eq!(result["successes"], 14);
+    assert_eq!(result["findings"][0]["status"], "candidate");
+    // One call succeeds and the others are refused.
+    let site = coupon_site(Guard::Locked);
+    let result = site.check("race_probe", args).await;
+    assert_eq!(result["vulnerable"], false, "{result}");
+    assert_eq!(result["successes"], 1);
+    assert_eq!(result["findings"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_call_that_only_shows_its_form_again_is_not_sent() {
+    let page = |token: &str| {
+        format!(
+            r#"<h1>Invite</h1><form><input name="t" value="{token}"><button>Send</button></form>"#
+        )
+    };
+    let shown = page("c");
+    let site = Site::new(move |_| (200, shown.clone()));
+    site.captured("p", "GET /invite", None, &page("a"))
+        .captured("r", "POST /invite", Some("{}"), &page("b"));
+    let result = site.check("race_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(result["vulnerable"], false, "{result}");
+    assert_eq!(result["fired"], false);
+    assert_eq!(site.sent(), 0);
+}

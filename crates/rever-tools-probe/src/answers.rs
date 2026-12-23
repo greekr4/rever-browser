@@ -40,6 +40,16 @@ impl Answer {
         self.0.keys().map(String::as_str)
     }
 
+    /// Whether a person sees the same in both: the attributes of a page (a token, an
+    /// address) may differ.
+    pub fn shows_the_same(&self, other: &Self) -> bool {
+        let shown = |answer: &Self| -> Vec<(String, Vec<String>)> {
+            let places = answer.0.iter().filter(|(place, _)| !place.ends_with('@'));
+            places.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        shown(self) == shown(other)
+    }
+
     fn add(&mut self, place: &str, value: &str) {
         let values = self.0.entry(place.to_owned()).or_default();
         values.push(value.to_owned());

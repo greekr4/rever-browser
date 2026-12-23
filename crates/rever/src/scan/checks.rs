@@ -118,7 +118,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "race",
         owasp: "WSTG-BUSL:Race Condition / TOCTOU",
         severity: "high",
-        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
+        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사하고 잔액이나 개수나 목록이 두 번 이상 바뀐 흔적이 있을 때만 vulnerable:true 다. 성공 응답이 여러 건인 것만으로는 candidate 다. 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
     },
     VulnCheck {
         id: "file_upload",
