@@ -1,0 +1,97 @@
+# files 8d93237bab13026c
+# load /
+2026-12-23T03:46:25.209Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"team":"string","filter":{}}}] operation=Board,Viewer,Workspace
+2026-12-23T03:46:25.234Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# act picks a label to filter the board
+2026-12-23T03:46:26.357Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"team":"string","filter":{"label":"string"}}} operation=Board
+# act types into the filter and clears it
+2026-12-23T03:46:27.832Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"team":"string","filter":{"text":"string","label":"string"}}} operation=Board
+2026-12-23T03:46:28.123Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"team":"string","filter":{}}} operation=Board
+# act looks for an issue in the command palette
+2026-12-23T03:46:29.707Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"text":"string","first":"integer"}} operation=SearchIssues
+2026-12-23T03:46:29.819Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"id":"string"}} operation=Issue
+# load /issue/PLT-248
+2026-12-23T03:46:30.788Z GET /issue/PLT-248 200 anonymous "null"
+2026-12-23T03:46:30.824Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"id":"string"}}] operation=Issue,Viewer,Workspace
+2026-12-23T03:46:30.838Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# load /team/PLT/list
+2026-12-23T03:46:31.785Z GET /team/PLT/list 200 anonymous "null"
+2026-12-23T03:46:31.804Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"team":"string","filter":{},"first":"integer"}}] operation=IssueList,Viewer,Workspace
+2026-12-23T03:46:31.828Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# load /issues
+2026-12-23T03:46:32.790Z GET /issues 200 anonymous "null"
+2026-12-23T03:46:32.843Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"filter":{},"first":"integer"}}] operation=IssueList,Viewer,Workspace
+2026-12-23T03:46:32.861Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# act scrolls down the list of all issues
+2026-12-23T03:46:33.959Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"filter":{},"first":"integer","after":"string"}} operation=IssueList
+2026-12-23T03:46:34.463Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"filter":{},"first":"integer","after":"string"}} operation=IssueList
+# load /team/PLT/cycles
+2026-12-23T03:46:36.298Z GET /team/PLT/cycles 200 anonymous "null"
+2026-12-23T03:46:36.358Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"team":"string"}}] operation=Cycles,Viewer,Workspace
+2026-12-23T03:46:36.373Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# load /insights
+2026-12-23T03:46:37.389Z GET /insights 200 anonymous "null"
+2026-12-23T03:46:37.425Z POST /graphql 200 anonymous [{"operationName":"string","variables":{"weeks":"integer"},"extensions":{"persistedQuery":{"version":"integer","sha256Hash":"string"}}}] operation=Insights,Viewer,Workspace
+2026-12-23T03:46:37.442Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# act looks at half a year
+2026-12-23T03:46:38.524Z POST /graphql 200 anonymous {"operationName":"string","variables":{"weeks":"integer"},"extensions":{"persistedQuery":{"version":"integer","sha256Hash":"string"}}} operation=Insights
+# load /login
+2026-12-23T03:46:39.498Z GET /login 200 anonymous "null"
+2026-12-23T03:46:39.520Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{}}] operation=Viewer,Workspace
+2026-12-23T03:46:39.537Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# act mistypes the password
+2026-12-23T03:46:40.608Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"email":"string","password":"string"}} operation=SignIn
+# act signs in
+2026-12-23T03:46:41.608Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"email":"string","password":"string"}} operation=SignIn
+2026-12-23T03:46:41.655Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"team":"string","filter":{}}} operation=Board
+# load /team/PLT/board
+2026-12-23T03:46:42.636Z GET /team/PLT/board 200 demo@example.test "null"
+2026-12-23T03:46:42.694Z POST /graphql 200 demo@example.test [{"operationName":"string","query":"string","variables":{"team":"string","filter":{}}}] operation=Board,Viewer,Workspace
+2026-12-23T03:46:42.709Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 demo@example.test "null" operation=WorkspaceEvents
+# act drags a card to In progress
+2026-12-23T03:46:48.034Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"id":"string","input":{"state":"string","before":"string"}}} operation=UpdateIssue
+# act changes the status with the keyboard
+2026-12-23T03:46:49.058Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"id":"string","input":{"state":"string"}}} operation=UpdateIssue
+# act writes a new issue
+2026-12-23T03:46:50.221Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"input":{"team":"string","title":"string","description":"string","state":"string","priority":"integer","labels":[],"assignee":"null"}}} operation=CreateIssue
+2026-12-23T03:46:50.225Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"team":"string","filter":{}}} operation=Board
+# load /issue/PLT-248
+2026-12-23T03:46:51.201Z GET /issue/PLT-248 200 demo@example.test "null"
+2026-12-23T03:46:51.235Z POST /graphql 200 demo@example.test [{"operationName":"string","query":"string","variables":{"id":"string"}}] operation=Issue,Viewer,Workspace
+2026-12-23T03:46:51.259Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 demo@example.test "null" operation=WorkspaceEvents
+# act writes a comment
+2026-12-23T03:46:52.323Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"issue":"string","body":"string"}} operation=AddComment
+# load /team/PLT/list
+2026-12-23T03:46:53.299Z GET /team/PLT/list 200 demo@example.test "null"
+2026-12-23T03:46:53.338Z POST /graphql 200 demo@example.test [{"operationName":"string","query":"string","variables":{"team":"string","filter":{},"first":"integer"}}] operation=IssueList,Viewer,Workspace
+2026-12-23T03:46:53.362Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 demo@example.test "null" operation=WorkspaceEvents
+# load /inbox
+2026-12-23T03:46:54.357Z GET /inbox 200 demo@example.test "null"
+2026-12-23T03:46:54.390Z POST /graphql 200 demo@example.test [{"operationName":"string","query":"string","variables":{}}] operation=Viewer,Workspace
+2026-12-23T03:46:54.404Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 demo@example.test "null" operation=WorkspaceEvents
+2026-12-23T03:46:54.404Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{}} operation=Inbox
+# act opens a new message
+2026-12-23T03:46:55.419Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"ids":["string"]}} operation=MarkRead
+2026-12-23T03:46:55.419Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"id":"string"}} operation=Issue
+# act marks the rest as read
+2026-12-23T03:46:56.473Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"ids":["string"]}} operation=MarkRead
+# load /settings
+2026-12-23T03:46:57.451Z GET /settings 200 demo@example.test "null"
+2026-12-23T03:46:57.487Z POST /graphql 200 demo@example.test [{"operationName":"string","query":"string","variables":{}}] operation=Viewer,Workspace
+2026-12-23T03:46:57.504Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 demo@example.test "null" operation=WorkspaceEvents
+2026-12-23T03:46:57.504Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{}} operation=Settings
+# act switches a mail on
+2026-12-23T03:46:58.605Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"input":{"moved":"boolean"}}} operation=UpdateSettings
+# act signs out in the account menu
+2026-12-23T03:46:59.672Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{}} operation=SignOut
+2026-12-23T03:46:59.705Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"team":"string","filter":{}}} operation=Board
+# load /settings
+2026-12-23T03:47:00.705Z GET /settings 200 anonymous "null"
+2026-12-23T03:47:00.757Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{}}] operation=Viewer,Workspace
+2026-12-23T03:47:00.768Z GET /graphql?operationName=WorkspaceEvents&query=subscription+WorkspaceEvents%28%24workspace%3A+ID%21%29+%7B%0A++++workspaceEvents%28workspace%3A+%24workspace%29+%7B%0A++++++id%0A++++++kind%0A++++++at%0A++++++actor+%7B+...Person+%7D%0A++++++issue+%7B+...IssueCard+%7D%0A++++++comment+%7B+id+body+createdAt+author+%7B+...Person+%7D+%7D%0A++++%7D%0A++%7D%0A++fragment+IssueCard+on+Issue+%7B%0A++++id%0A++++title%0A++++team%0A++++state%0A++++priority%0A++++estimate%0A++++cycle%0A++++updatedAt%0A++++commentCount%0A++++labels%0A++++assignee+%7B+...Person+%7D%0A++%7D%0A++fragment+Person+on+Member+%7B%0A++++id%0A++++name%0A++++color%0A++%7D&variables=%7B%22workspace%22%3A%22wsp_larkfield%22%7D 200 anonymous "null" operation=WorkspaceEvents
+# act signs in where the settings ask for it
+2026-12-23T03:47:01.800Z POST /graphql 200 anonymous {"operationName":"string","query":"string","variables":{"email":"string","password":"string"}} operation=SignIn
+2026-12-23T03:47:01.825Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{}} operation=Settings
+# act deletes the workspace
+2026-12-23T03:47:02.839Z POST /graphql 200 demo@example.test {"operationName":"string","query":"string","variables":{"name":"string"}} operation=DeleteWorkspace
+2026-12-23T03:47:02.874Z POST /graphql 200 anonymous [{"operationName":"string","query":"string","variables":{"team":"string","filter":{}}}] operation=Board,Viewer,Workspace

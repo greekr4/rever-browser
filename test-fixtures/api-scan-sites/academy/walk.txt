@@ -1,0 +1,99 @@
+# files af66d86ec4568426
+# load /
+2026-12-23T03:04:31.206Z GET / 200 anonymous "null"
+# act subscribes to the monthly letter
+2026-12-23T03:04:32.380Z POST / 200 anonymous {"1_email":"string","0":"string"}
+# act rests on See all courses
+2026-12-23T03:04:33.380Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses.json 200 anonymous "null"
+# act clicks See all courses
+# act picks a subject and an order
+2026-12-23T03:04:35.335Z GET /courses.json?topic=science 200 anonymous "null"
+2026-12-23T03:04:35.643Z GET /courses.json?topic=science&sort=newest 200 anonymous "null"
+# act goes back to all subjects and turns to page 2
+2026-12-23T03:04:36.656Z GET /courses.json?sort=newest 200 anonymous "null"
+2026-12-23T03:04:36.967Z GET /courses.json?sort=newest&page=2 200 anonymous "null"
+2026-12-23T03:04:36.993Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/reading-old-handwriting.json?slug=reading-old-handwriting 200 anonymous "null"
+2026-12-23T03:04:36.999Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/letters-worth-keeping.json?slug=letters-worth-keeping 200 anonymous "null"
+# load /courses
+2026-12-23T03:04:37.957Z GET /courses 200 anonymous "null"
+# act rests on a card and clicks it
+2026-12-23T03:04:38.986Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/kitchen-chemistry.json?slug=kitchen-chemistry 200 anonymous "null"
+2026-12-23T03:04:39.541Z GET /courses/kitchen-chemistry/related.json 200 anonymous "null"
+# load /courses/bread-and-time
+2026-12-23T03:04:40.486Z GET /courses/bread-and-time 200 anonymous "null"
+2026-12-23T03:04:40.517Z GET /courses/bread-and-time/related.json 200 anonymous "null"
+# act reads more reviews
+2026-12-23T03:04:42.087Z GET /courses/bread-and-time/reviews.json?cursor=NA 200 anonymous "null"
+# act sorts the reviews
+2026-12-23T03:04:43.043Z GET /courses/bread-and-time/reviews.json?sort=worst 200 anonymous "null"
+# act opens the first lesson
+2026-12-23T03:04:44.067Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/bread-and-time/lessons/a-living-starter.json?slug=bread-and-time&lesson=a-living-starter 200 anonymous "null"
+# load /courses/bookbinding-by-hand/lessons/paper-and-grain
+2026-12-23T03:04:45.062Z GET /courses/bookbinding-by-hand/lessons/paper-and-grain 200 anonymous "null"
+# act goes on and takes the quiz
+2026-12-23T03:04:46.422Z GET /courses/bookbinding-by-hand/lessons/paper-and-grain/quiz.json 200 anonymous "null"
+# act goes back to the course and on to its teacher
+2026-12-23T03:04:47.519Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/bookbinding-by-hand.json?slug=bookbinding-by-hand 200 anonymous "null"
+2026-12-23T03:04:47.537Z GET /courses/bookbinding-by-hand/related.json 200 anonymous "null"
+2026-12-23T03:04:47.570Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/teachers/ines-marrow.json?slug=ines-marrow 200 anonymous "null"
+# load /teachers/ines-marrow
+2026-12-23T03:04:48.558Z GET /teachers/ines-marrow 200 anonymous "null"
+# act writes to the teacher
+2026-12-23T03:04:49.667Z POST /teachers/ines-marrow 200 anonymous {"1_name":"string","1_email":"string","1_message":"string","0":"string"}
+# act clicks the name of the school
+2026-12-23T03:04:50.703Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/index.json 200 anonymous "null"
+# act searches with the slash key
+2026-12-23T03:04:52.065Z GET /search.json?q=ma 200 anonymous "null"
+2026-12-23T03:04:52.816Z GET /search.json?q=maps 200 anonymous "null"
+# load /login
+2026-12-23T03:04:54.205Z GET /login 200 anonymous "null"
+# act mistypes the password
+2026-12-23T03:04:55.233Z POST /login 200 anonymous {"1_email":"string","1_password":"string","0":"string"}
+# act logs in
+2026-12-23T03:04:56.249Z POST /login 200 anonymous {"1_email":"string","1_password":"string","0":"string"}
+2026-12-23T03:04:56.254Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/learn.json 200 demo@example.test "null"
+# load /learn
+2026-12-23T03:04:57.249Z GET /learn 200 demo@example.test "null"
+# act continues a course and reads two parts
+2026-12-23T03:04:58.301Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/bookbinding-by-hand/lessons/folding-signatures.json?slug=bookbinding-by-hand&lesson=folding-signatures 200 demo@example.test "null"
+2026-12-23T03:04:58.333Z POST /courses/bookbinding-by-hand/lessons/folding-signatures 200 demo@example.test "null"
+2026-12-23T03:04:58.854Z POST /courses/bookbinding-by-hand/lessons/folding-signatures 200 demo@example.test "null"
+# load /courses/bookbinding-by-hand/lessons/sewing-on-tapes
+2026-12-23T03:04:59.801Z GET /courses/bookbinding-by-hand/lessons/sewing-on-tapes 200 demo@example.test "null"
+# act reads one part
+2026-12-23T03:05:00.806Z POST /courses/bookbinding-by-hand/lessons/sewing-on-tapes 200 demo@example.test "null"
+# load /courses/mending-clothes
+2026-12-23T03:05:02.521Z GET /courses/mending-clothes 200 demo@example.test "null"
+2026-12-23T03:05:02.555Z GET /courses/mending-clothes/related.json 200 demo@example.test "null"
+# act enrolls in a free course
+2026-12-23T03:05:03.587Z POST /courses/mending-clothes 200 demo@example.test "null"
+# load /courses/how-cities-grew
+2026-12-23T03:05:04.535Z GET /courses/how-cities-grew 200 demo@example.test "null"
+2026-12-23T03:05:04.566Z GET /courses/how-cities-grew/related.json 200 demo@example.test "null"
+# act goes to the checkout
+2026-12-23T03:05:05.616Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/checkout/how-cities-grew.json?slug=how-cities-grew 200 demo@example.test "null"
+# load /checkout/bread-and-time
+2026-12-23T03:05:06.602Z GET /checkout/bread-and-time 200 demo@example.test "null"
+# act buys a course
+2026-12-23T03:05:07.702Z POST /checkout/bread-and-time 200 demo@example.test {"1_card":"string","1_terms":"string","0":"string"}
+2026-12-23T03:05:07.724Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/courses/bread-and-time.json?slug=bread-and-time 200 demo@example.test "null"
+2026-12-23T03:05:07.732Z GET /courses/bread-and-time/related.json 200 demo@example.test "null"
+# load /account
+2026-12-23T03:05:08.703Z GET /account 200 demo@example.test "null"
+# act changes the profile
+2026-12-23T03:05:09.787Z POST /account 200 demo@example.test {"1_name":"string","1_about":"string","1_goal":"string","1_reminders":"string","0":"string"}
+# act opens the account from the menu
+2026-12-23T03:05:10.768Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/learn.json 200 demo@example.test "null"
+2026-12-23T03:05:10.838Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/account.json 200 demo@example.test "null"
+# act logs out
+2026-12-23T03:05:11.820Z POST /api/logout 204 demo@example.test "null"
+2026-12-23T03:05:11.836Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/index.json 200 anonymous "null"
+# load /login?next=/account/close
+2026-12-23T03:05:12.820Z GET /login?next=/account/close 200 anonymous "null"
+# act logs in again
+2026-12-23T03:05:13.792Z POST /login?next=/account/close 200 anonymous {"1_email":"string","1_password":"string","0":"string"}
+# load /account/close
+2026-12-23T03:05:14.786Z GET /account/close 200 demo@example.test "null"
+# act closes the account
+2026-12-23T03:05:15.840Z POST /account/close 200 demo@example.test {"1_email":"string","0":"string"}
+2026-12-23T03:05:15.853Z GET /_next/data/Qe3xV9kTz0bLrYw7mHs2a/index.json 200 anonymous "null"

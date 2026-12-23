@@ -15,9 +15,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_text_args, error_response,
-    permission_denied, permission_response, to_permission_request, translate, turn_outcome,
-    usage_of, user_message,
+    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_scan_args,
+    claude_cli_text_args, error_response, permission_denied, permission_response,
+    to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
@@ -174,7 +174,9 @@ fn public_denial(request: &Value) -> Option<&'static str> {
 pub const SCAN_DENIAL: &str = "Not allowed in an unattended scan. Run a tool as one \
     `revb call` command: no other program, no file, no heredoc, no `revb run`. A leading \
     `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, grep or jq are \
-    fine. Example: revb call list_requests '{}'";
+    fine. Behind the pipe use short options only (`-C3` or `-r`) with the pattern last \
+    and in quotes and no file name. Put URLs in quotes. \
+    Example: revb call list_requests '{}'";
 
 /// Why a text session refused a tool call.
 const NO_TOOLS: &str = "No tool is available in this session. Answer with text only.";
@@ -268,6 +270,9 @@ pub struct AgentSession {
     outbox: Outbox,
     /// A session that only writes text: every tool request is refused.
     no_tools: bool,
+    /// A scan's worker. Nobody is there to ask: what it may not run by itself is refused
+    /// with [`SCAN_DENIAL`].
+    scan_worker: bool,
 }
 
 /// Shell agents learn the app tools through the revb guide.
@@ -351,6 +356,26 @@ fn prepend_to_path(cmd: &mut Command, dir: &Path) {
     }
 }
 
+/// `env` for a scan's CLI session, with the CLI's auto memory off. Every session of the
+/// app runs in one folder, so the CLI would hand a note on one site to the next scan.
+fn scan_env<'a>(env: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
+    let mut env = env.to_vec();
+    env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_owned()));
+    env
+}
+
+fn cli_command(program: &str, cwd: &Path, args: &[String], env: &[(&str, String)]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepend_revb_path(&mut cmd);
+    cmd
+}
+
 /// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
 /// folders (an app started from the Finder has a minimal PATH).
 fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Child, String> {
@@ -366,15 +391,7 @@ fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Chil
     };
     let mut last_error = String::new();
     for candidate in candidates {
-        let mut cmd = Command::new(&candidate);
-        cmd.args(args)
-            .current_dir(cwd)
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepend_revb_path(&mut cmd);
-        match cmd.spawn() {
+        match cli_command(&candidate, cwd, args, env).spawn() {
             Ok(child) => return Ok(child),
             Err(error) => last_error = format!("{candidate}: {error}"),
         }
@@ -402,29 +419,34 @@ impl AgentSession {
         model: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::spawn_with_env(cwd, model, &[], wake)
+        Self::start(cwd, &cli_args(model), &[], wake, false)
     }
 
-    /// [`AgentSession::spawn`] with extra env for the CLI (another backend, as
+    /// A scan worker's session: [`AgentSession::spawn`] without the CLI's auto memory and
+    /// without a way to write files, and with extra env (another backend, as
     /// [`crate::chat_agents::glm_cli_env`] gives).
-    pub fn spawn_with_env(
+    pub fn spawn_scan_worker(
         cwd: &Path,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start(cwd, &cli_args(model), env, wake, false)
+        let args = claude_cli_scan_args(model);
+        let mut session = Self::start(cwd, &args, &scan_env(env), wake, false)?;
+        session.scan_worker = true;
+        Ok(session)
     }
 
-    /// A session that only writes text, such as a scan report's summaries: no built-in
-    /// tool, no tool guide, and every tool request it still makes is refused.
+    /// A scan's session that only writes text (its report's summaries): no auto memory, no
+    /// built-in tool, no tool guide, and every tool request it still makes is refused.
     pub fn spawn_text(
         cwd: &Path,
         model: Option<&str>,
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start(cwd, &claude_cli_text_args(model), env, wake, true)
+        let args = claude_cli_text_args(model);
+        Self::start(cwd, &args, &scan_env(env), wake, true)
     }
 
     fn start(
@@ -482,6 +504,7 @@ impl AgentSession {
             usage_counted: Usage::default(),
             outbox,
             no_tools,
+            scan_worker: false,
         })
     }
 
@@ -520,7 +543,9 @@ impl AgentSession {
                         permission_response(id, &allow, request.get("input"))
                     } else if let Some(reason) = public_denial(request) {
                         permission_denied(id, reason)
-                    } else if REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                    } else if self.scan_worker
+                        || REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         permission_denied(id, SCAN_DENIAL)
                     } else {
                         // Someone has to say yes: the answer comes through the outbox.
@@ -595,6 +620,62 @@ mod tests {
         assert_eq!(args[at + 2], "--disallowed-tools");
     }
 
+    const AUTO_MEMORY_SWITCH: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+    #[test]
+    fn a_scan_session_starts_without_auto_memory_and_a_worker_without_write_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        // A stand-in CLI, found on the session's PATH, that prints what it was given.
+        let bin = crate::scan::Scratch::new("auto-memory");
+        let cli = bin.path().join("claude");
+        let script = format!(
+            "#!/bin/sh
+            until [ \"$1\" = --disallowed-tools ]; do shift; done
+            echo '{{\"memory_off\":\"'${AUTO_MEMORY_SWITCH}'\",\"url\":\"'$ANTHROPIC_BASE_URL'\",\"denied\":\"'\"$2\"'\"}}'\n"
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = ("PATH", bin.path().display().to_string());
+
+        let claude = vec![path.clone()];
+        let mut glm = crate::chat_agents::glm_cli_env("k", None);
+        glm.push(path);
+        let zai = Some("https://api.z.ai/api/anthropic");
+        for (env, url) in [(claude, None), (glm, zai)] {
+            for text_only in [false, true] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = move || {
+                    let _ = tx.send(());
+                };
+                let session = if text_only {
+                    AgentSession::spawn_text(bin.path(), None, &env, wake)
+                } else {
+                    AgentSession::spawn_scan_worker(bin.path(), None, &env, wake)
+                }
+                .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+                let got = session.inbox.lock().unwrap()[0].clone();
+                assert_eq!(got["memory_off"], "1", "text only {text_only}: {got}");
+                assert_eq!(session.scan_worker, !text_only);
+                if let Some(url) = url {
+                    assert_eq!(got["url"], url, "the backend's env stays");
+                }
+                // The summary session has no built-in tool to refuse.
+                if !text_only {
+                    let denied = "Task,Agent,Workflow,Write,Edit,NotebookEdit,Edit(//**)";
+                    assert_eq!(got["denied"], denied);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_session_keeps_the_auto_memory_and_the_write_tools_of_the_cli() {
+        let cmd = cli_command("claude", Path::new("/made/up"), &cli_args(None), &[]);
+        assert!(!cmd.get_envs().any(|(key, _)| key == AUTO_MEMORY_SWITCH));
+        assert!(cmd.get_args().any(|arg| arg == "Task,Agent,Workflow"));
+    }
+
     /// A session whose CLI is `cat`: what the session writes comes back as a line.
     fn echo_session(no_tools: bool) -> (AgentSession, BufReader<std::process::ChildStdout>) {
         let mut child = Command::new("cat")
@@ -613,6 +694,7 @@ mod tests {
             usage_counted: Usage::default(),
             outbox: Outbox::new(Arc::new(|| ())),
             no_tools,
+            scan_worker: false,
         };
         (session, BufReader::new(stdout))
     }
@@ -787,6 +869,44 @@ mod tests {
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["response"]["response"]["behavior"], "deny");
         assert!(SCAN_DENIAL.contains("revb call list_requests"));
+        // What the denial tells the model to write passes and what it corrects does not.
+        let call = r#"revb call raw_http '{"url":"https://a.test/x?y=1"}'"#;
+        for (reader, passes) in [
+            ("grep -C3 'token'", true),
+            ("jq -r '.[0].url'", true),
+            ("grep -C 3 token", false),
+            ("jq --raw-output '.[0].url'", false),
+            ("grep 'token' notes.txt", false),
+        ] {
+            assert_eq!(
+                scan_allows(&format!("{call} | {reader}")),
+                passes,
+                "{reader}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_scan_worker_is_told_the_rule_and_a_chat_asks_its_user() {
+        for scan_worker in [true, false] {
+            let (mut session, mut echo) = echo_session(false);
+            session.scan_worker = scan_worker;
+            session.inbox.lock().unwrap().push(json!({
+                "type": "control_request",
+                "request_id": "r1",
+                "request": request("Bash", json!({ "command": "revb list | grep -C 3 token" })),
+            }));
+            let events = session.drain();
+            let asks = events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Permission(_)));
+            assert_eq!(asks, !scan_worker, "{events:?}");
+            if scan_worker {
+                let mut line = String::new();
+                echo.read_line(&mut line).unwrap();
+                assert_eq!(line, permission_denied("r1", SCAN_DENIAL));
+            }
+        }
     }
 
     #[test]

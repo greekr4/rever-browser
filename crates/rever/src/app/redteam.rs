@@ -994,7 +994,7 @@ impl Browser {
         let mut spawn = move |prompt: &str| {
             let _ = prompt;
             let wake = wake.clone();
-            crate::agent::AgentSession::spawn_with_env(
+            crate::agent::AgentSession::spawn_scan_worker(
                 &scratch,
                 model.as_deref(),
                 &env,

@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunk_N_E)?globalThis.webpackChunk_N_E:globalThis.webpackChunk_N_E=[]).push([[203],{203(a,e,r){var h=r(789),l=r(580);r.d(e,["Y",0,({teacher:a,large:e})=>(0,h.Y)("span",{class:`face ${a.slug}${e?" large":""}`,"aria-hidden":"true",children:l.yC(a.name)})])}}]);
