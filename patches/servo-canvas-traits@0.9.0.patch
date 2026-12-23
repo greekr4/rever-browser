@@ -1,0 +1,19 @@
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webgl.rs b/webgl.rs
+--- a/webgl.rs	2006-07-24 10:21:28
++++ b/webgl.rs	2026-12-23 18:53:18
+@@ -1615,11 +1615,13 @@
+             TexDataType::UnsignedInt => 1,
+             TexDataType::UnsignedInt10f11f11fRev => 3,
+             TexDataType::UnsignedInt2101010Rev => 4,
+-            TexDataType::UnsignedInt5999Rev => 4,
++            // rever patch: the exponent that the three components share is not a component.
++            TexDataType::UnsignedInt5999Rev => 3,
+             TexDataType::UnsignedInt248 => 2,
+             TexDataType::Float => 1,
+             TexDataType::HalfFloat => 1,
+-            TexDataType::Float32UnsignedInt248Rev => 2,
++            // rever patch: two elements, the depth and then the stencil.
++            TexDataType::Float32UnsignedInt248Rev => 1,
+         }
+     }
+ 

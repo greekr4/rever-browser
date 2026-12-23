@@ -565,7 +565,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/dom/webgl/webgl2renderingcontext.rs b/dom/webgl/webgl2renderingcontext.rs
 --- a/dom/webgl/webgl2renderingcontext.rs	2006-07-24 10:21:28
 +++ b/dom/webgl/webgl2renderingcontext.rs	2026-12-11 10:34:36
-@@ -3839,6 +3839,110 @@
+@@ -3839,6 +3839,121 @@
          )
      }
  
@@ -614,42 +614,53 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +
 +        let unpacking_alignment = self.base.texture_unpacking_alignment();
 +
-+        let src_elem_size = src_data.get_array_type().byte_size().unwrap();
++        // A `DataView` has no element size.
++        let Some(src_elem_size) = src_data.get_array_type().byte_size() else {
++            self.base.webgl_error(InvalidOperation);
++            return Ok(());
++        };
 +        let src_byte_offset = src_offset as usize * src_elem_size;
 +        if src_data.len() <= src_byte_offset {
 +            self.base.webgl_error(InvalidOperation);
 +            return Ok(());
 +        }
 +
-+        let expected_byte_length = match self.base.validate_tex_image_2d_data(
++        let checked = self.base.validate_tex_image_2d_data(
 +            width,
 +            height,
 +            format,
 +            data_type,
 +            unpacking_alignment,
 +            Some(&*src_data),
-+        ) {
-+            Ok(byte_length) => byte_length,
-+            Err(()) => return Ok(()),
-+        };
++        );
++        if checked.is_err() {
++            return Ok(());
++        }
 +
++        let cpp = bytes_per_pixel(format, data_type);
 +        let src_data_slice = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
 +        let block = match self.base.unpack_block(
 +            &src_data_slice[src_byte_offset..],
 +            width,
 +            height,
 +            None,
-+            bytes_per_pixel(format, data_type),
++            cpp,
 +        ) {
 +            Ok(block) => block,
 +            Err(()) => return Ok(()),
 +        };
-+        let buff = GenericSharedMemory::from_bytes(&block);
-+
-+        if buff.len() < expected_byte_length as usize {
++        // `block` may go on to the end of `srcData`, the whole WASM heap for CanvasKit. Only
++        // the rows of this upload are copied, the last one without padding. Counted in
++        // `usize`: the `u32` of the check above wraps at 4 GiB.
++        let row = width as usize * cpp as usize;
++        let rows_before_last = (height as usize).saturating_sub(1);
++        let needed = row.next_multiple_of(unpacking_alignment as usize) * rows_before_last +
++            if height == 0 { 0 } else { row };
++        let Some(pixels) = block.get(..needed) else {
 +            self.base.webgl_error(InvalidOperation);
 +            return Ok(());
-+        }
++        };
++        let buff = GenericSharedMemory::from_bytes(pixels);
 +
 +        let (alpha_treatment, y_axis_treatment) =
 +            self.base.get_current_unpack_state(Alpha::NotPremultiplied);
