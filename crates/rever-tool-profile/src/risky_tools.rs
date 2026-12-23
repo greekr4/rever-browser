@@ -6,8 +6,8 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
-use serde_json::Value;
+use regex::{Captures, Regex};
+use serde_json::{Value, json};
 use url::Url;
 
 // Tools whose side effects are destructive or high-volume enough that they must
@@ -94,6 +94,27 @@ pub fn tool_haystack(req: &Value) -> String {
     format!("{} {}", field("toolCallId"), field("title")).to_lowercase()
 }
 
+/// A character of a JSON string written by its number.
+static JSON_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\\u([0-9a-f]{4})"));
+
+/// What the lists of risky tools are looked up in: the [`tool_haystack`] and, when the
+/// request is for a shell command, its words as the program receives them. A tool may
+/// also be named inside a JSON argument (`run_steps`), so the escapes of JSON are undone.
+fn risky_haystack(req: &Value) -> String {
+    let title = template_text(tool_call_of(req).and_then(|tc| tc.get("title")));
+    let command = raw_input_of(req)
+        .and_then(shell_command_of)
+        .unwrap_or(&title);
+    let words = shell_words(command).join(" ").to_lowercase();
+    let words = JSON_ESCAPE_RE.replace_all(&words, |escape: &Captures| {
+        u32::from_str_radix(&escape[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(String::new, String::from)
+    });
+    format!("{} {words}", tool_haystack(req))
+}
+
 // Where a request field may live in a tool's input: top level, or inside the
 // wrapper object each tool's schema uses (replay_request → overrides,
 // repeater_send → modifications).
@@ -136,8 +157,8 @@ pub fn extract_target_host(raw_input: &Value) -> Option<String> {
     if let Some(host) = input_field(raw_input, "host").and_then(Value::as_str) {
         return Some(host.to_owned());
     }
-    let cmd_url = COMMAND_URL_RE.find(shell_command_of(raw_input)?)?;
-    url_host(cmd_url.as_str())
+    let words = shell_words(shell_command_of(raw_input)?).join(" ");
+    url_host(COMMAND_URL_RE.find(&words)?.as_str())
 }
 
 // Shell commands that send HTTP themselves (Bash → curl / wget / inline
@@ -196,18 +217,20 @@ fn is_shell_http_request(req: &Value) -> bool {
 
 // Returns the matched risky tool id, or None when the request may be
 // auto-approved. Method-gated tools return their id only for non-idempotent
-// methods; an unknown method is treated as risky (fail safe).
+// methods; an unknown method is treated as risky (fail safe). In a shell command it
+// always is: the input of the shell holds no method of the call.
 pub fn matched_risky_tool(req: &Value) -> Option<&'static str> {
     if is_shell_http_request(req) {
         return Some(SHELL_HTTP_TOOL);
     }
-    let hay = tool_haystack(req);
+    let hay = risky_haystack(req);
     if let Some(t) = ALWAYS_RISKY_TOOLS.into_iter().find(|t| hay.contains(t)) {
         return Some(t);
     }
     METHOD_GATED_TOOLS.into_iter().find(|t| {
         hay.contains(t)
             && !raw_input_of(req)
+                .filter(|input| shell_command_of(input).is_none())
                 .and_then(extract_method)
                 .is_some_and(is_safe_method)
     })
@@ -429,8 +452,8 @@ pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
 }
 
 /// Whether the app may run this shell line by itself. Every part of it has to be a
-/// `revb` command, an `echo` of plain words or a `cd` to a plain folder, and one of
-/// them a `revb` command. The wrappers the CLI's own guidance puts around a command
+/// `revb` command that runs without asking ([`OPEN_SUBCOMMANDS`]), an `echo` of plain
+/// words or a `cd` to a plain folder, and one of them a `revb` command. The wrappers the CLI's own guidance puts around a command
 /// make no difference: at the end a harmless redirection, or a pipe into a program
 /// that only reads that pipe ([`Reader`]). Inside quotes a character is only itself, so a
 /// finding's body may have line breaks. Anything else — a program that acts, a file, a
@@ -461,7 +484,26 @@ fn is_bare_char(c: char) -> bool {
     is_shell_syntax(c) || matches!(c, '\t' | '/') || is_plain_argument_char(c)
 }
 
+/// The subcommands of `revb` that run without asking, next to `call`. They print what
+/// revb and the app say of themselves or open an address. Every other one asks until it
+/// is added here: `run` and `eval` read a file, `install`, `uninstall` and `upgrade`
+/// change this computer.
+const OPEN_SUBCOMMANDS: [&str; 8] = [
+    "--help", "-h", "skill", "list", "--list", "describe", "endpoint", "md",
+];
+
+/// Whether a `revb` command is one of [`OPEN_SUBCOMMANDS`] or a call that can be read.
+fn runs_without_asking(command: &str) -> bool {
+    match revb_words(command).get(1).map(String::as_str) {
+        // Bare `revb` prints its usage.
+        None => true,
+        Some("call") => call_of(command).is_some(),
+        Some(subcommand) => OPEN_SUBCOMMANDS.contains(&subcommand),
+    }
+}
+
 /// The `revb` command inside one part of a line ([`own_cli_line`]), without wrappers.
+/// `None` for one the user has to approve, too.
 pub fn part_revb_command(part: &str) -> Option<&str> {
     let masked = mask_quotes(part)?;
     let core = without_readers(part, &masked);
@@ -472,8 +514,9 @@ pub fn part_revb_command(part: &str) -> Option<&str> {
         "revb" => true,
         other => other.starts_with('/') && other.rsplit('/').next() == Some("revb"),
     };
-    (is_revb && !core.chars().any(is_shell_syntax))
-        .then(|| &part[..byte_at(part, core.chars().count())])
+    let command = &part[..byte_at(part, core.chars().count())];
+    (is_revb && !core.chars().any(is_shell_syntax) && runs_without_asking(command))
+        .then_some(command)
 }
 
 /// `masked` without the redirections and readers at its end. `part` is the same text
@@ -551,6 +594,14 @@ fn shell_words(text: &str) -> Vec<String> {
     words
 }
 
+/// The words of a `revb` command ([`part_revb_command`]) as revb reads them, its own name
+/// first: it takes a `--no-launch` out wherever that stands.
+pub fn revb_words(command: &str) -> Vec<String> {
+    let mut words = shell_words(command);
+    words.retain(|word| word != "--no-launch");
+    words
+}
+
 /// The `revb` command a line holds, when it holds exactly one ([`own_cli_line`]).
 pub fn own_cli_command(command: &str) -> Option<&str> {
     let parts = own_cli_parts(command)?;
@@ -565,7 +616,7 @@ pub fn is_own_cli(command: &str) -> bool {
 }
 
 /// Every `revb call` on a line the app may run by itself: the tool each names and the
-/// JSON it was given (`None` when the arguments are flags or not JSON).
+/// JSON it was given (`None` when the arguments are flags).
 pub fn own_cli_calls(command: &str) -> Vec<(String, Option<Value>)> {
     own_cli_parts(command)
         .unwrap_or_default()
@@ -579,71 +630,25 @@ pub fn own_cli_call(command: &str) -> Option<(String, Option<Value>)> {
     own_cli_calls(command).into_iter().next()
 }
 
+/// The tool and the argument of a `revb call`, read with the parser revb uses, so that
+/// both take the same one of two equal keys. `None` for another command and for an
+/// argument that is neither flags nor one JSON object.
 fn call_of(command: &str) -> Option<(String, Option<Value>)> {
-    let masked = mask_quotes(command)?;
-    let words = words_of(&masked);
-    let word = |at: usize| {
-        words
-            .get(at)
-            .map(|(from, to)| &command[byte_at(command, *from)..byte_at(command, *to)])
+    let words = revb_words(command);
+    let [_, call, tool, argument @ ..] = words.as_slice() else {
+        return None;
     };
-    let program = word(0)?;
-    if !program.ends_with("revb") || word(1) != Some("call") {
+    if call != "call" {
         return None;
     }
-    let tool = word(2)?.to_owned();
-    // Everything after the tool name is its argument: one quoted JSON, or flags.
-    let argument = match (words.get(3), words.last()) {
-        (Some((from, _)), Some((_, to))) => {
-            Some(&command[byte_at(command, *from)..byte_at(command, *to)])
-        }
-        _ => None,
+    let args = match argument {
+        [] => Some(json!({})),
+        // Only the tool's schema tells what flags mean.
+        [flag, ..] if flag.starts_with("--") => None,
+        [json] => Some(serde_json::from_str(json).ok().filter(Value::is_object)?),
+        _ => return None,
     };
-    Some((
-        tool,
-        argument.and_then(|argument| serde_json::from_str(&unquote(argument)).ok()),
-    ))
-}
-
-/// Where each word of `masked` begins and ends, counted in characters. A word ends at
-/// whitespace, and nothing inside quotes is whitespace once it is masked.
-fn words_of(masked: &str) -> Vec<(usize, usize)> {
-    let mut words = Vec::new();
-    let mut start = None;
-    for (at, c) in masked.chars().chain([' ']).enumerate() {
-        if c.is_whitespace() {
-            if let Some(from) = start.take() {
-                words.push((from, at));
-            }
-        } else if start.is_none() {
-            start = Some(at);
-        }
-    }
-    words
-}
-
-/// A shell word as the program receives it: without the quotes around it, and with the
-/// escapes a double-quoted word allows undone.
-fn unquote(argument: &str) -> String {
-    let inner = || &argument[1..argument.len() - 1];
-    match argument.chars().next() {
-        Some('\'') if argument.len() > 1 && argument.ends_with('\'') => inner().to_owned(),
-        Some('"') if argument.len() > 1 && argument.ends_with('"') => {
-            let mut out = String::with_capacity(argument.len());
-            let mut chars = inner().chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        out.push(escaped);
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        }
-        _ => argument.to_owned(),
-    }
+    Some((tool.clone(), args))
 }
 
 /// `text` without one pair of matching quotes around it.
@@ -691,7 +696,7 @@ pub fn gated_tool_name(req: &Value) -> Option<&'static str> {
     if is_shell_http_request(req) {
         return Some(SHELL_HTTP_TOOL);
     }
-    let hay = tool_haystack(req);
+    let hay = risky_haystack(req);
     ALWAYS_RISKY_TOOLS
         .into_iter()
         .chain(METHOD_GATED_TOOLS)
@@ -778,8 +783,6 @@ pub fn fallback_option(req: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     // claude-agent-acp의 실제 옵션 세트 (acp-agent.js canUseTool)
@@ -1165,6 +1168,11 @@ mod tests {
             extract_target_host(&json!({ "command": "echo $(curl http://p.test/)" })),
             Some("p.test".to_owned())
         );
+        // The host the program gets, not the text up to the first quote.
+        assert_eq!(
+            extract_target_host(&json!({ "command": "curl http://p''.test/" })),
+            Some("p.test".to_owned())
+        );
         assert_eq!(extract_target_host(&json!({ "command": "ls -la" })), None);
         assert_eq!(extract_target_host(&json!({ "command": 7 })), None);
     }
@@ -1342,7 +1350,7 @@ mod tests {
         assert!(is_own_cli("revb list"));
         assert!(is_own_cli("  revb call list_requests '{\"limit\":5}'  "));
         assert!(is_own_cli(
-            "/opt/homebrew/bin/revb scan http://127.0.0.1:8777"
+            "/opt/homebrew/bin/revb md http://127.0.0.1:8777"
         ));
         // A second command, a pipe or a redirection is the user's call.
         assert!(!is_own_cli("revb list; rm -rf ~"));
@@ -1386,7 +1394,8 @@ mod tests {
             "revb list | head -1; rm -rf ~",
             "revb list | grep $(whoami)",
             "revb list > /tmp/x",
-            "revb run - <<'EOF'",
+            "revb describe - <<'EOF'",
+            "revb list < /tmp/x",
             "cd $(pwd) && revb list",
             "cd /tmp; revb list; ls",
             "cd /tmp && revb list && curl http://x",
@@ -1447,7 +1456,7 @@ mod tests {
             "revb describe a; ls",
             "echo $(whoami); revb list",
             "echo a > /tmp/x; revb list",
-            "revb run - <<'EOF'; revb list",
+            "revb describe - <<'EOF'; revb list",
         ] {
             assert!(!is_own_cli(command), "{command}");
         }
@@ -1503,7 +1512,7 @@ mod tests {
             "a $ in double quotes"
         );
         assert!(
-            !is_own_cli("revb call x \"`id`\""),
+            !is_own_cli("revb describe \"`id`\""),
             "a backtick in double quotes"
         );
         // Inside single quotes the shell leaves those alone too.
@@ -1516,7 +1525,7 @@ mod tests {
             "revb call x '{}'\nrm -rf ~",
             "revb call x '{}'; rm -rf ~",
             "revb call x 'a''; rm -rf ~' ; ls",
-            "revb call x '{\"a\":\"b",
+            "revb describe '{\"a\":\"b",
             "echo 'unterminated; revb list",
         ] {
             assert!(!is_own_cli(command), "{command:?}");
@@ -1527,10 +1536,10 @@ mod tests {
     fn an_escaped_quote_outside_quotes_does_not_open_a_quote() {
         // To the shell `\';` is a literal quote and then a separator, so `rm` would run.
         // Read as a quote that stays open until the next one, the line would pass.
-        let command = "revb call x \\'; rm -rf ~ ; echo \\'; revb list";
+        let command = "revb describe \\'; rm -rf ~ ; echo \\'; revb list";
         assert!(!is_own_cli(command));
         // In a word it is only a character.
-        assert!(is_own_cli("revb call x a\\'b"));
+        assert!(is_own_cli("revb call x --text a\\'b"));
     }
 
     #[test]
@@ -1703,12 +1712,15 @@ mod tests {
             "revb list #'\ntouch x #'",
             "revb list # x",
             "revb list;# x",
-            "revb call x ''# x",
+            "revb describe ''# x",
             "revb call x --url http://x/#a",
         ] {
             assert!(!is_own_cli(command), "{command:?}");
         }
-        for command in ["revb call x '{\"selector\":\"#id\"}'", "revb call x \\#id"] {
+        for command in [
+            "revb call x '{\"selector\":\"#id\"}'",
+            "revb call x --ref \\#id",
+        ] {
             assert!(is_own_cli(command), "{command:?}");
         }
     }
@@ -1727,21 +1739,21 @@ mod tests {
             "revb list a\0b",
             "revb list 'a\0b'",
             "revb list a\\",
-            "revb call x $'a\\'; touch x; revb \\'b'",
-            "revb call x $\"a b\"",
-            "revb call x =ls",
-            "revb call x \\\n=ls",
+            "revb describe $'a\\'; touch x; revb \\'b'",
+            "revb describe $\"a b\"",
+            "revb describe =ls",
+            "revb describe \\\n=ls",
             "revb list;=ls",
-            "revb call x !!",
-            "revb call x {a,b}",
-            "revb call x {1..3}",
-            "revb call x ~/.ssh/*",
-            "revb call x ?",
-            "revb call x [a]",
-            "revb call x ^a",
-            "revb call x ~-",
-            "revb call x a~b",
-            "revb call x ''~",
+            "revb describe !!",
+            "revb describe {a,b}",
+            "revb describe {1..3}",
+            "revb describe ~/.ssh/*",
+            "revb describe ?",
+            "revb describe [a]",
+            "revb describe ^a",
+            "revb describe ~-",
+            "revb describe a~b",
+            "revb describe ''~",
             "revb list &&",
             "revb list; ;",
             "revb list 2>&1>/dev/null",
@@ -1756,12 +1768,12 @@ mod tests {
             "revb call list_requests --host api.example.com --methodOrType Fetch --limit 20",
             "revb call browser_wait_for --url /order/ --text=Paid",
             "revb call browser_tabs {}",
-            "revb call x \"it's 100% done, really!\"",
-            "revb call x '=ls * ? [a] {a,b} ^ ! $HOME'",
+            "revb call x --text \"it's 100% done, really!\"",
+            "revb call x --text '=ls * ? [a] {a,b} ^ ! $HOME'",
             "revb call x \\\n  '{}' \\\n  | head -3",
             "\n cd ~/repo && revb\tlist 2>/dev/null\n",
             "cd ~; revb list",
-            "revb call x 가나다",
+            "revb call x --text \u{ac00}\u{b098}",
         ] {
             assert!(is_own_cli(command), "{command:?}");
         }
@@ -1771,5 +1783,198 @@ mod tests {
     fn own_cli_command_is_the_revb_command_of_a_line_that_has_exactly_one() {
         assert_eq!(own_cli_command("cd /repo; revb list"), Some("revb list"));
         assert_eq!(own_cli_command("revb describe a; revb describe b"), None);
+    }
+
+    #[test]
+    fn the_lines_the_prompts_teach_run_without_asking() {
+        for command in [
+            // The guide in the system prompt and the two texts a scan answers with.
+            "revb list",
+            "revb describe browser_click",
+            "revb skill",
+            "revb call browser_click '{\"key\":\"value\"}'",
+            "revb call browser_snapshot '{\"tab\":3}'",
+            "cd /a && revb call list_requests '{}' 2>&1 | grep -C3 'token'",
+            // `revb skill`, apart from its code blocks: those have a test in revb.
+            "revb call browser_tabs --action list",
+            "revb call browser_tabs --action close --tab t3",
+            "revb call browser_snapshot --tab 0 --markdown=false",
+            "revb call browser_wait_for --url /order/ --text Paid",
+            "revb call wait_for_request --path /api/orders --method POST --since 1766400000001",
+            "revb call browser_hand_off --tab t3 --reason \"Sign in to your bank\"",
+            "revb call browser_click_selector --selector 'role=button[name=\"Save\"]'",
+            "revb --help",
+            // As models write them.
+            "revb call finding_add '{\"title\":\"it'\\''s open\",\"body\":\"a\\nb \\\"c\\\" \\u00e9\"}'",
+            "revb call browser_evaluate '{\"expression\":\"document.querySelector('\\''a'\\'').href\"}'",
+            "revb call browser_type \"{\\\"ref\\\":\\\"r3\\\",\\\"text\\\":\\\"it's\\\"}\"",
+            "revb call list_requests '{\n  \"limit\": 5\n}' | jq -r '.[].url' | sort -u | head -20",
+            "revb call list_requests",
+        ] {
+            assert!(is_own_cli(command), "{command}");
+            assert_eq!(matched_risky_tool(&bash(command)), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_subcommand_that_is_not_listed_is_the_users_call() {
+        for command in [
+            "revb run steps.json",
+            "revb run --last steps.json",
+            "revb run -",
+            "revb run",
+            "revb eval page.js",
+            "revb eval -",
+            "revb install",
+            "revb install --dry-run",
+            "revb uninstall",
+            "revb upgrade",
+            "revb some-new-command",
+            "/opt/homebrew/bin/revb run steps.json",
+            "cd /tmp && revb run steps.json",
+            "revb list; revb eval page.js | head -3",
+            // revb drops this word wherever it stands.
+            "revb --no-launch run steps.json",
+            "revb 'run' steps.json",
+            "revb r\\un steps.json",
+            "revb ''eval page.js",
+            "revb '' run steps.json",
+        ] {
+            assert!(!is_own_cli(command), "{command}");
+        }
+        for command in [
+            "revb",
+            "revb --no-launch list",
+            "revb --list",
+            "revb endpoint",
+            "revb skill --full | head -40",
+            "revb md https://example.org",
+        ] {
+            assert!(is_own_cli(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_risky_tool_is_matched_by_the_word_the_shell_hands_over() {
+        for name in [
+            "payload_probe",
+            "'payload_probe'",
+            "payload''_probe",
+            "pay\"load_\"probe",
+            "payload\\_probe",
+            "payload\\\n_probe",
+            "--no-launch payload\\_probe",
+        ] {
+            let r = bash(&format!("revb call {name} '{{}}'"));
+            assert_eq!(matched_risky_tool(&r), Some("payload_probe"), "{name}");
+            // One approval must not cover the rest of the session either.
+            assert_eq!(gated_tool_name(&r), Some("payload_probe"), "{name}");
+            assert_eq!(choose_allow_option(&r), "allow", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_risky_tool_is_matched_inside_the_steps_of_a_call() {
+        for argument in [
+            r#"'{"steps":[{"tool":"repeater_send","input":{"method":"GET"}}]}'"#,
+            r#"'{"steps":[{"tool":"repeater\u005Fsend","input":{"method":"GET"}}]}'"#,
+            r#"--steps='[{"tool":"\u0072epeater_send"}]'"#,
+        ] {
+            let r = bash(&format!("revb call run_steps {argument}"));
+            assert_eq!(matched_risky_tool(&r), Some("repeater_send"), "{argument}");
+        }
+        let r = bash(r#"revb call run_steps '{"steps":[{"tool":"browser_snapshot"}]}'"#);
+        assert_eq!(matched_risky_tool(&r), None);
+    }
+
+    #[test]
+    fn a_replay_in_a_command_is_risky_whatever_stands_beside_the_command() {
+        let command = "revb call replay\\_request '{\"overrides\":{\"method\":\"POST\"}}'";
+        assert_eq!(matched_risky_tool(&bash(command)), Some("replay_request"));
+        // The method of the call is in the command, not in the input of the shell.
+        let r = req_with(
+            "toolu_1",
+            command,
+            json!({ "command": command, "method": "GET" }),
+        );
+        assert_eq!(matched_risky_tool(&r), Some("replay_request"));
+    }
+
+    #[test]
+    fn a_call_is_read_with_the_argument_revb_gets() {
+        for (argument, args) in [
+            ("", json!({})),
+            ("'{\"tab\":2}'", json!({ "tab": 2 })),
+            ("--no-launch '{\"tab\":2}'", json!({ "tab": 2 })),
+            ("'{\"text\":\"it'\\''s\"}'", json!({ "text": "it's" })),
+            (
+                "'{\"tab\":2,\"a\":\"'\\\",\\\"host\\\":\\\"bank'\"}'",
+                json!({ "tab": 2, "a": "", "host": "bank" }),
+            ),
+            // revb takes the last of two equal keys, however they are written.
+            ("'{\"tab\":2,\"tab\":3}'", json!({ "tab": 3 })),
+            ("'{\"tab\":2,\"t\\u0061b\":3}'", json!({ "tab": 3 })),
+        ] {
+            assert_eq!(
+                own_cli_calls(&format!("revb call list_endpoints {argument}")),
+                [("list_endpoints".to_owned(), Some(args))],
+                "{argument}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_whose_argument_cannot_be_read_is_the_users_call() {
+        for argument in [
+            "'{\"tab\":2'",
+            "'{\"tab\":2}' '{\"tab\":3}'",
+            "'{\"tab\":2}' --all",
+            "'{\"tab\":2}{}'",
+            "tab=2",
+            "'[2]'",
+            "2",
+            "''",
+        ] {
+            let command = format!("revb call list_endpoints {argument}");
+            assert!(!is_own_cli(&command), "{command}");
+            assert!(!is_own_cli(&format!("revb list; {command}")), "{command}");
+        }
+        assert!(!is_own_cli("revb call"));
+    }
+
+    #[test]
+    fn a_call_is_read_as_bash_and_zsh_hand_it_over() {
+        for argument in [
+            "'{\"text\":\"it'\\''s\"}'",
+            "'{\"tab\":2,\"a\":\"'\\\",\\\"host\\\":\\\"bank'\"}'",
+            "\"{\\\"a\\\":\\\"b \\\\\\\\ c\\\"}\"",
+            "'{\"a\":'\"\\\"b\\\"\"\\}",
+            "\\{\\\"a\\\":1,\\\"a\\\":2\\}",
+            "\\\n  '{\"a\"'\\\n':\"b\\n\"}'",
+            "{}",
+            "''{}\"\"",
+        ] {
+            let line = format!("revb call find\"ing\"_\\add {argument}");
+            let calls = own_cli_calls(&line);
+            let (tool, args) = calls.first().unwrap_or_else(|| panic!("{line}"));
+            for (shell, no_rc) in [("/bin/bash", "--norc"), ("/bin/zsh", "-f")] {
+                if !std::path::Path::new(shell).exists() {
+                    continue;
+                }
+                let script = format!("revb() {{ printf '%s\\0' \"$@\"; }}\n{line}");
+                let out = std::process::Command::new(shell)
+                    .args([no_rc, "-c", &script])
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8(out.stdout).unwrap();
+                let words: Vec<&str> = out.split_terminator('\0').collect();
+                let [call, name, json] = words[..] else {
+                    panic!("{shell}: {line}: {words:?}");
+                };
+                assert_eq!((call, name), ("call", tool.as_str()), "{shell}: {line}");
+                let got: Value = serde_json::from_str(json).unwrap();
+                assert_eq!(args.as_ref(), Some(&got), "{shell}: {line}");
+            }
+        }
     }
 }

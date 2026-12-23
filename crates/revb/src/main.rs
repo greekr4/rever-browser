@@ -379,6 +379,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use rever_tool_profile::risky_tools::is_own_cli;
+
     use super::*;
 
     #[test]
@@ -400,5 +402,21 @@ mod tests {
             assert!(!text.contains("<!--"), "{text}");
             assert!(text.contains("## Work DOM first") && text.contains("## Commands"));
         }
+    }
+
+    #[test]
+    fn every_command_in_a_code_block_of_the_inside_guide_runs_without_asking() {
+        let inside = guide(true);
+        let mut commands = 0;
+        for block in inside.split("```").skip(1).step_by(2) {
+            for line in block.lines().filter(|line| line.contains("revb ")) {
+                let line = line.split("  #").next().unwrap().replace(['<', '>'], "");
+                assert!(is_own_cli(&line), "{line}");
+                commands += 1;
+            }
+        }
+        assert!(commands > 9, "{commands}");
+        // Outside agents do not pass this gate, so their guide keeps the step files.
+        assert!(guide(false).contains("revb run steps.json"));
     }
 }
