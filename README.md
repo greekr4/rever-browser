@@ -30,7 +30,7 @@ The API Map shows every endpoint a site calls. In the Repeater you edit and send
 
 Rever's own agent chat runs Claude Code, and Codex or any other agent that speaks ACP (Agent Client Protocol). Coding agents outside Rever drive it through `revb`, a CLI that ships inside the app.
 
-## Benchmarks
+## Self-run benchmarks
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-dark.svg" />

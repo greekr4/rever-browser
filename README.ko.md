@@ -30,7 +30,7 @@ API Map에는 사이트가 부른 엔드포인트가 모두 모입니다. Repeat
 
 Rever 안의 에이전트 채팅은 Claude Code와 함께 Codex처럼 ACP(Agent Client Protocol)를 쓰는 에이전트를 돌립니다. Rever 밖의 코딩 에이전트는 앱에 들어 있는 CLI `revb`로 Rever를 움직입니다.
 
-## Benchmarks
+## Self-run benchmarks
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
