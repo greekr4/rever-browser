@@ -11,9 +11,9 @@
         body: include_str!("src/favicon.svg"),
     },
     Static {
-        path: "/assets/app-OUWMR6TV.js",
+        path: "/assets/app-IMSU4OXU.js",
         content_type: "text/javascript; charset=utf-8",
-        body: include_str!("assets/app-OUWMR6TV.js"),
+        body: include_str!("assets/app-IMSU4OXU.js"),
     },
     Static {
         path: "/assets/app-WUHEGU4Y.css",
@@ -61,9 +61,9 @@
         body: include_str!("assets/chunk-RIJCKSF3.js"),
     },
     Static {
-        path: "/assets/library-GOC2ERVD.js",
+        path: "/assets/library-FD52ETE3.js",
         content_type: "text/javascript; charset=utf-8",
-        body: include_str!("assets/library-GOC2ERVD.js"),
+        body: include_str!("assets/library-FD52ETE3.js"),
     },
     Static {
         path: "/assets/login-3DQKIB3I.js",

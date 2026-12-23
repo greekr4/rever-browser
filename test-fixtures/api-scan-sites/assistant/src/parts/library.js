@@ -71,20 +71,11 @@ class PromptLibrary extends HTMLElement {
         this.kinds.append(...['All', ...categories].map((name) => make('button', { type: 'button', textContent: name, onclick: () => this.show(name === 'All' ? undefined : name) })));
       }
       for (const button of this.kinds.children) button.setAttribute('aria-pressed', button.textContent === (category || 'All'));
-      this.list.replaceChildren(...prompts.map(({ id, title, about }) =>
-        make('li', {}, make('button', { type: 'button', onclick: () => this.pick(id) }, make('strong', { textContent: title }), make('small', { textContent: about })))));
+      this.list.replaceChildren(...prompts.map(({ title, about, text }) =>
+        make('li', {}, make('button', { type: 'button', onclick: () => this.dispatchEvent(new CustomEvent('pick', { detail: text })) }, make('strong', { textContent: title }), make('small', { textContent: about })))));
       this.list.scrollTop = 0;
     } catch (error) {
       this.say(error.message, () => this.show(category));
-    }
-  }
-
-  async pick(id) {
-    try {
-      const { text } = await get(`/prompts/${id}`);
-      this.dispatchEvent(new CustomEvent('pick', { detail: text }));
-    } catch (error) {
-      this.say(error.message, () => this.show(this.wanted));
     }
   }
 }

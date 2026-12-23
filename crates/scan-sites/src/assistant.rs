@@ -1446,7 +1446,6 @@ impl Site for Assistant {
         Route::post("/api/chats/{id}/share", share).for_user(),
         Route::get("/api/shares/{id}", shared),
         Route::get("/api/prompts", prompts).allows(&["category"]),
-        Route::get("/api/prompts/{id}", prompt),
         Route::get("/api/settings", settings).for_user(),
         Route::patch("/api/settings", change).for_user().body(&[
             ("instructions", "?string"),
@@ -1890,21 +1889,11 @@ fn prompts(_: &mut State, call: &mut Call<'_>) -> Answer {
     let rows = PROMPTS.iter().enumerate();
     let rows = rows
         .filter(|(_, prompt)| wanted.is_none_or(|wanted| prompt.0 == wanted))
-        .map(|(n, (category, title, about, _))| {
-            json!({ "id": format!("p{}", 101 + n), "category": category, "title": title, "about": about })
+        .map(|(n, (category, title, about, text))| {
+            json!({ "id": format!("p{}", 101 + n), "category": category, "title": title,
+                "about": about, "text": text })
         });
     Ok(json!({ "categories": categories, "prompts": rows.collect::<Vec<_>>() }))
-}
-
-fn prompt(_: &mut State, call: &mut Call<'_>) -> Answer {
-    let id = call.path("id");
-    let at = id
-        .strip_prefix('p')
-        .and_then(|number| number.parse::<usize>().ok()?.checked_sub(101))
-        .filter(|at| *at < PROMPTS.len())
-        .ok_or_else(|| refuse(404, "unknown_prompt", "This prompt is gone."))?;
-    let (category, title, about, text) = PROMPTS[at];
-    Ok(json!({ "id": id, "category": category, "title": title, "about": about, "text": text }))
 }
 
 fn settings(state: &mut State, _: &mut Call<'_>) -> Answer {
