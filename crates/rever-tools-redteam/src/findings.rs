@@ -15,8 +15,10 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Captures, Regex};
+use rever_analysis::token_decode::{jwts_in, token_kind};
 use rever_scope::findings_dedupe::{
-    DedupableFinding, MergeResult, endpoint_key_of, is_scan_noise, merge_duplicate_endpoints,
+    DedupableFinding, MergeResult, endpoint_key_of, is_scan_noise, is_token_claim,
+    merge_duplicate_endpoints,
 };
 use rever_scope::findings_scope::{
     ExportScope, HasOrigin, canonical_origin_key, filter_by_origin, origin_of, resolve_export_scope,
@@ -384,6 +386,106 @@ pub struct MachineFinding {
     /// finding is persisted `confirmed` and shows in the report's Confirmed
     /// section without a model session. Offline / weak candidates stay false.
     pub confirmed: bool,
+    /// The kind of token the finding is about ([`rever_analysis::token_decode::token_kind`]).
+    /// Such a finding is stored once per kind and site.
+    pub token_kind: Option<String>,
+}
+
+/// The stored finding about a token of `kind` on this site. A finding that does not say
+/// its kind is about any token of the site.
+fn token_finding<'a>(
+    findings: &'a mut [Finding],
+    origin: Option<&str>,
+    kind: Option<&str>,
+) -> Option<&'a mut Finding> {
+    let origin = canonical_origin_key(origin)?;
+    let known = |f: &Finding| {
+        f.0.get("tokenKind")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let of_site = |f: &Finding| {
+        canonical_origin_key(f.origin()).as_ref() == Some(&origin)
+            && (known(f).is_some() || is_token_claim(&f.view()))
+    };
+    let at = findings
+        .iter()
+        .position(|f| of_site(f) && known(f).as_deref() == kind)
+        .or_else(|| {
+            findings
+                .iter()
+                .position(|f| of_site(f) && (kind.is_none() || known(f).is_none()))
+        })?;
+    findings.get_mut(at)
+}
+
+/// Adds a second finding about a token to the stored one, so that both texts stay. The row
+/// goes by the one that stands higher: proven before unproven, then the severity.
+/// `false` when the row says it all already.
+fn absorb_token_finding(row: &mut Finding, new: &Finding) -> bool {
+    let standing = |f: &Finding| {
+        let bucket = report_bucket(f.text("category"), f.text("severity"), f.text("status"));
+        (
+            bucket == ReportBucket::Confirmed,
+            severity_rank(f.text("severity")),
+        )
+    };
+    let leads = standing(new) > standing(row);
+    let said = format!("{}\n{}", row.text("title"), row.text("body"));
+    if !leads && said.contains(new.text("title")) && said.contains(new.text("body")) {
+        return false;
+    }
+    let (first, second) = if leads { (new, &*row) } else { (&*row, new) };
+    let body = format!(
+        "{}\n\nAlso on this token ({}, {}): {}\n{}",
+        first.text("body"),
+        second.text("severity"),
+        second.text("status"),
+        second.text("title"),
+        second.text("body")
+    );
+    let union = |key: &str| {
+        let mut all = row.list(key);
+        all.extend(new.list(key));
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|item| seen.insert(item.clone()));
+        json!(all)
+    };
+    let (tags, evidence) = (union("tags"), union("evidenceIds"));
+    for key in [
+        "title",
+        "severity",
+        "category",
+        "status",
+        "url",
+        "requestId",
+        "reproCommand",
+        "tokenKind",
+    ] {
+        if let Some(value) = new.0.get(key)
+            && (leads || !row.0.contains_key(key))
+        {
+            row.0.insert(key.into(), value.clone());
+        }
+    }
+    row.0.insert("body".into(), json!(body));
+    row.0.insert("tags".into(), tags);
+    row.0.insert("evidenceIds".into(), evidence);
+    true
+}
+
+/// The kind of the first token in the captured requests a finding cites.
+fn cited_token_kind<'a>(ctx: &ToolContext, cited: impl Iterator<Item = &'a str>) -> Option<String> {
+    let traffic = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+    cited.filter_map(|id| traffic.get(id)).find_map(|request| {
+        let headers = request.request_headers.iter().flat_map(|all| all.values());
+        headers
+            .map(String::as_str)
+            .chain(request.request_post_data.as_deref())
+            .chain([request.url.as_str()])
+            .flat_map(jwts_in)
+            .find_map(token_kind)
+    })
 }
 
 /// Persist machine-probe findings idempotently (status `confirmed` when the probe
@@ -399,6 +501,7 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
     }
     with_store(ctx, |findings| {
         let mut added = 0usize;
+        let mut changed = false;
         for item in items {
             let origin = canonical_origin_key(origin_of(Some(&item.url)).as_deref());
             let url = mask_pii(&item.url);
@@ -410,6 +513,8 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
                     // row once swallowed every later site's firing of the same check.
                     && (origin.is_some()
                         || f.0.get("url").and_then(Value::as_str) == Some(url.as_str()))
+                    // A finding about a token goes by its kind, see `token_finding`.
+                    && item.token_kind.is_none()
             });
             if exists {
                 continue;
@@ -436,10 +541,25 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
                 f.insert("origin".into(), json!(origin));
             }
             f.insert("createdAt".into(), json!(now_ms()));
-            findings.push(Finding(f));
+            let kind = item.token_kind.as_deref().map(mask_pii);
+            if let Some(kind) = &kind {
+                f.insert("tokenKind".into(), json!(kind));
+            }
+            let new = Finding(f);
+            if kind.is_some()
+                && let Some(row) = token_finding(findings, origin.as_deref(), kind.as_deref())
+            {
+                // The tags name the issues: the same ones at another address are no news.
+                let tags = row.list("tags");
+                if !item.tags.iter().all(|tag| tags.contains(tag)) {
+                    changed |= absorb_token_finding(row, &new);
+                }
+                continue;
+            }
+            findings.push(new);
             added += 1;
         }
-        (added, added > 0)
+        (added, changed || added > 0)
     })
 }
 
@@ -733,7 +853,8 @@ impl Tool for FindingAdd {
             let cited = request_id
                 .into_iter()
                 .chain(evidence_ids.iter().map(String::as_str));
-            let origin = finding_origin(ctx, url, cited).await;
+            let origin = finding_origin(ctx, url, cited.clone()).await;
+            let kind = cited_token_kind(ctx, cited).map(|kind| mask_pii(&kind));
 
             with_store(ctx, |findings| {
                 // Duplicate gate: parallel tab workers each see the same public endpoint
@@ -803,7 +924,24 @@ impl Tool for FindingAdd {
                     f.insert("origin".into(), json!(origin));
                 }
                 f.insert("createdAt".into(), json!(now_ms()));
-                findings.push(Finding(f));
+                let mut new = Finding(f);
+                if is_token_claim(&new.view()) {
+                    if let Some(kind) = &kind {
+                        new.0.insert("tokenKind".into(), json!(kind));
+                    }
+                    let site = new.origin().map(str::to_owned);
+                    if let Some(row) = token_finding(findings, site.as_deref(), kind.as_deref()) {
+                        let changed = absorb_token_finding(row, &new);
+                        let told = format!(
+                            "added to finding #{} (now {}, {}): a site has one finding per kind of token. Nothing else to record.",
+                            row.text("id"),
+                            row.text("severity"),
+                            row.text("status")
+                        );
+                        return (ok(told), changed);
+                    }
+                }
+                findings.push(new);
 
                 let mut saved = Map::new();
                 saved.insert("id".into(), json!(id));
@@ -1682,6 +1820,7 @@ mod tests {
             check: "websocket".to_owned(),
             tags: vec!["machine-probe".to_owned(), "websocket".to_owned()],
             confirmed: false,
+            token_kind: None,
         };
 
         assert_eq!(persist_machine_findings(&ctx, vec![hmr]), 1);
@@ -1702,6 +1841,7 @@ mod tests {
             check: "sqli".to_owned(),
             tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
             confirmed: false,
+            token_kind: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![sqli()]), 1);
 
@@ -1731,6 +1871,127 @@ mod tests {
         );
     }
 
+    /// `{"alg":"HS256"}` with the claims `sub` and `exp`, of two users, and one of another kind.
+    const USER_A: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIiwiZXhwIjoxfQ.c2ln";
+    const USER_B: &str = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjIsInN1YiI6IjIifQ.c2ln";
+    const OTHER_KIND: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIiwicGFzc3dvcmQiOiJ4In0.c2ln";
+
+    /// A machine finding about `token` at `path`, for one `issue`.
+    fn token_hit(path: &str, token: &str, issue: &str) -> MachineFinding {
+        MachineFinding {
+            url: format!("http://127.0.0.1:8099{path}"),
+            title: format!("Machine probe candidate: jwt (GET {path})"),
+            body: format!("jwt reported {issue} at {path}"),
+            category: "vuln".to_owned(),
+            severity: "medium".to_owned(),
+            check: "jwt".to_owned(),
+            tags: ["machine-probe", "jwt", issue].map(str::to_owned).to_vec(),
+            confirmed: false,
+            token_kind: token_kind(token),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_has_one_machine_finding_per_kind_and_site() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let hits = vec![
+            token_hit("/me", USER_A, "jwt_exp_missing"),
+            token_hit("/orders", USER_B, "jwt_exp_missing"),
+            token_hit("/admin", OTHER_KIND, "jwt_sensitive_claims"),
+        ];
+        assert_eq!(persist_machine_findings(&ctx, hits.clone()), 2);
+        assert_eq!(persist_machine_findings(&dir.ctx(None), hits), 0);
+        // The same kind on another site is about another site.
+        let mut elsewhere = token_hit("/me", USER_A, "jwt_exp_missing");
+        elsewhere.url = "http://127.0.0.1:9000/me".to_owned();
+        assert_eq!(persist_machine_findings(&ctx, vec![elsewhere]), 1);
+
+        // An issue that is new for the kind goes onto its finding and is not lost.
+        let kid = token_hit("/kid", USER_B, "jwt_kid_injection");
+        assert_eq!(persist_machine_findings(&ctx, vec![kid]), 0);
+        let all = list_findings(&ctx);
+        assert_eq!(all.len(), 3);
+        let row = all
+            .iter()
+            .find(|f| f.origin() == Some("localhost:8099") && f.text("body").contains("at /me"))
+            .unwrap();
+        assert!(
+            row.text("body")
+                .contains("jwt reported jwt_kid_injection at /kid")
+        );
+        assert!(row.list("tags").contains(&"jwt_kid_injection".to_owned()));
+        assert!(
+            !row.text("body").contains("/orders"),
+            "{}",
+            row.text("body")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_adds_its_token_finding_to_the_one_of_the_site() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        for (id, token) in [("a", USER_A), ("b", USER_B), ("c", OTHER_KIND)] {
+            let bearer = [("Authorization".to_owned(), format!("Bearer {token}"))];
+            let patch = rever_core::traffic::RequestPatch {
+                request_id: id.to_owned(),
+                url: Some("http://127.0.0.1:8099/me".to_owned()),
+                request_headers: Some(bearer.into_iter().collect()),
+                ..Default::default()
+            };
+            let mut traffic = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+            traffic.upsert(patch, 1);
+        }
+        let add = async |title: &str, tag: &str, request: &str, status: &str| {
+            let args = json!({
+                "title": title, "body": format!("{title}: seen"), "category": "vuln",
+                "severity": "critical", "requestId": request, "evidenceIds": ["x", "y"],
+                "status": status, "tags": [tag], "url": "http://127.0.0.1:8099/me"
+            });
+            call(&FindingAdd, &ctx, args).await
+        };
+        // A session can come first: the record of the machine then goes onto its finding.
+        assert!(
+            !add("Token of a user never ends", "jwt", "a", "candidate")
+                .await
+                .0
+        );
+        let hit = token_hit("/me", USER_A, "jwt_exp_missing");
+        assert_eq!(persist_machine_findings(&ctx, vec![hit]), 0);
+
+        let (failed, told) = add("alg none is accepted", "jwt", "b", "validated").await;
+        assert!(!failed && told.starts_with("added to finding #"), "{told}");
+        // The scan counts a finding by the id in the answer: this one is no new finding.
+        assert!(!told.contains("\"id\""), "{told}");
+        let all = list_findings(&ctx);
+        let [row] = all.as_slice() else {
+            panic!("{all:?}");
+        };
+        assert_eq!(row.text("title"), "alg none is accepted");
+        assert_eq!(row.text("status"), "validated");
+        for part in [
+            "alg none is accepted: seen",
+            "never ends",
+            "jwt_exp_missing at /me",
+        ] {
+            assert!(
+                row.text("body").contains(part),
+                "{part}: {}",
+                row.text("body")
+            );
+        }
+
+        // Another kind of token, and a finding that is not about the token, stand alone.
+        assert!(
+            !add("Password in the claims", "jwt", "c", "candidate")
+                .await
+                .0
+        );
+        assert!(!add("BOLA on /orders", "jwt", "a", "candidate").await.0);
+        assert_eq!(list_findings(&ctx).len(), 3);
+    }
+
     #[tokio::test]
     async fn a_confirmed_machine_finding_persists_confirmed_and_reports_under_confirmed() {
         let dir = TempDir::new();
@@ -1744,6 +2005,7 @@ mod tests {
             check: "csrf".to_owned(),
             tags: vec!["machine-probe".to_owned(), "csrf".to_owned()],
             confirmed: true,
+            token_kind: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![proven]), 1);
         let list = list_findings(&ctx);

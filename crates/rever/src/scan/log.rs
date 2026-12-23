@@ -132,6 +132,7 @@ pub(super) fn machine_finding(
         check: check.to_owned(),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
         confirmed,
+        token_kind: None,
     }
 }
 

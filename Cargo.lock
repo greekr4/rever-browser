@@ -7157,6 +7157,7 @@ name = "rever-tools-redteam"
 version = "0.0.0"
 dependencies = [
  "regex",
+ "rever-analysis",
  "rever-core",
  "rever-robots",
  "rever-scope",

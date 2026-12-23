@@ -8,6 +8,8 @@ description = "Tools for Red Team scope, findings and scans"
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
+# What kind of token a finding is about.
+rever-analysis = { path = "../rever-analysis" }
 # Scope, fence and findings logic: the safety boundary of a Red Team scan.
 rever-scope = { path = "../rever-scope" }
 # robots.txt rule sets annotating the findings report.
