@@ -428,6 +428,10 @@ mod tests {
             template_path("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json"),
             "/o/:id.json"
         );
+        for value in [".aGVsbG8gc2VjcmV0c2ln", ":alice"] {
+            let path = format!("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{value}");
+            assert_eq!(template_path(&path), "/o/:id");
+        }
         assert_eq!(template_path("//a/"), "//a/");
         assert_eq!(template_path("/v1/١٢"), "/v1/١٢");
         assert_eq!(template_path(""), "");

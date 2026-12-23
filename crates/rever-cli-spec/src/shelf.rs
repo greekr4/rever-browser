@@ -75,13 +75,13 @@ pub struct ShelfEndpoint {
 impl ShelfEndpoint {
     /// A report-only row for an observed path with no compiled command. It
     /// supplies the path flags but carries no captured fields or example. An id in
-    /// `path` is written `:id`, with what stands after it (`:id.json`, `:id:state`).
+    /// `path` is written `:id`, with its ending (`:id.json`).
     pub fn report_only(method: &str, path: &str, kind: CallKind, last_seen: u64) -> Self {
         let mut index = 0;
         let path = path
             .split('/')
             .map(|part| match part.strip_prefix(":id") {
-                Some(ending) if ending.is_empty() || ending.starts_with(['.', ':']) => {
+                Some(ending) if ending.is_empty() || ending.starts_with('.') => {
                     let slot = format!("{{id{index}}}{ending}");
                     index += 1;
                     slot

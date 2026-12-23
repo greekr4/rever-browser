@@ -1998,6 +1998,7 @@ mod tests {
             // A name that starts like a UUID. The shelf holds it as a name too.
             "/reports/20261223-1200-daily.json",
             &format!("/a/{id}.en.json"),
+            "/a/12.aGVsbG8gc2VjcmV0c2ln",
             "/config.json?v=1",
             "/.json",
             "/",

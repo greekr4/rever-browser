@@ -26,8 +26,8 @@ pub fn is_id(seg: &str) -> bool {
             && b.get(13) == Some(&b'-'))
 }
 
-/// /users/12/orders/9f8a-... → /users/:id/orders/:id. What stands after a UUID stays:
-/// `/files/9f8a-....json` → `/files/:id.json`.
+/// /users/12/orders/9f8a-... → /users/:id/orders/:id. A short ending of a UUID
+/// stays: `/files/9f8a-....json` → `/files/:id.json`.
 pub fn template_path(path: &str) -> String {
     path.split('/')
         .map(|seg| {
@@ -78,9 +78,22 @@ mod tests {
             "/o/:id.json"
         );
         assert_eq!(template_path("/o/9f8a1b2c-3d4e-a.1"), "/o/:id");
-        for ending in [":state", ".v1.json"] {
-            let path = format!("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{ending}");
-            assert_eq!(template_path(&path), format!("/o/:id{ending}"));
+        assert_eq!(
+            template_path("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.v1.json"),
+            "/o/:id.v1.json"
+        );
+    }
+
+    #[test]
+    fn a_signature_or_a_name_behind_an_id_makes_no_row_of_its_own() {
+        for value in [
+            ".aGVsbG8gc2VjcmV0c2ln",
+            ".c2Vjb25kIHNpZ25hdHVyZQ",
+            ":alice",
+            ":bob",
+        ] {
+            let path = format!("/share/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{value}");
+            assert_eq!(template_path(&path), "/share/:id", "{value}");
         }
     }
 

@@ -862,26 +862,37 @@ pub fn hidden_map_endpoint(kind: CallKind, method: &str, url: &str) -> bool {
         || (kind.is_call() && lower_path(url).ends_with(".json"))
 }
 
-/// The ending of a path segment that names a file (`.json` of `<uuid>.json`), or an empty
-/// text: a dot and a word of letters and digits that starts with a letter.
-pub fn file_ending(segment: &str) -> &str {
-    let ending = segment.rfind('.').map_or("", |at| &segment[at..]);
-    let word = ending.strip_prefix('.').unwrap_or_default();
-    let is_type = word.starts_with(|c: char| c.is_ascii_alphabetic())
-        && word.bytes().all(|b| b.is_ascii_alphanumeric());
-    if is_type { ending } else { "" }
+/// Whether `word` reads as a part of an ending (`json`, `v1`): up to 8 letters and digits
+/// after a first letter. A longer word is a signature or another value.
+fn is_ending_word(word: &str) -> bool {
+    word.len() <= 8
+        && word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// What stands after the id a path segment starts with: all of it behind a whole UUID
-/// (`:state`, `.v1.json`), else its [`file_ending`].
+/// The ending of a path segment that names a file (`.json` of `<uuid>.json`), or an empty
+/// text: a dot and one short word.
+pub fn file_ending(segment: &str) -> &str {
+    segment
+        .rfind('.')
+        .map(|at| &segment[at..])
+        .filter(|ending| is_ending_word(&ending[1..]))
+        .unwrap_or_default()
+}
+
+/// What stands after the id a path segment starts with: every ending behind a whole UUID
+/// (`.v1.json`) when they are 16 bytes or less, else its [`file_ending`]. What stands
+/// behind a colon goes: one address does not tell a value (`:alice`) from a method.
 pub fn after_id(segment: &str) -> &str {
-    let named = |rest: &str| {
-        let word = rest.strip_prefix(['.', ':']).unwrap_or_default();
-        word.starts_with(|c: char| c.is_ascii_alphabetic())
+    let endings = |rest: &str| {
+        rest.len() <= 16
+            && rest
+                .strip_prefix('.')
+                .is_some_and(|words| words.split('.').all(is_ending_word))
     };
     segment
         .split_at_checked(36)
-        .filter(|(id, rest)| id.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && named(rest))
+        .filter(|(id, rest)| id.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && endings(rest))
         .map_or_else(|| file_ending(segment), |(_, rest)| rest)
 }
 
@@ -994,6 +1005,27 @@ mod tests {
         ] {
             assert!(!is_noise_asset(url), "{url} should not be noise");
         }
+    }
+
+    #[test]
+    fn only_a_short_ending_is_kept_behind_an_id() {
+        let id = "9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8";
+        for ending in [".json", ".geojson", ".tar.gz", ".v1.json"] {
+            assert_eq!(after_id(&format!("{id}{ending}")), ending);
+        }
+        // A signature or a name behind the id is another value, and each would be a row.
+        for (rest, kept) in [
+            (".aGVsbG8gc2VjcmV0c2ln", ""),
+            (".aGVsbG8gc2VjcmV0c2ln.json", ".json"),
+            (".one.two.three.four.five", ".five"),
+            (".v1.a-b", ""),
+            (":alice", ""),
+            (":alice.json", ".json"),
+        ] {
+            assert_eq!(after_id(&format!("{id}{rest}")), kept, "{rest}");
+        }
+        assert_eq!(file_ending("12.csv"), ".csv");
+        assert_eq!(file_ending("12.aGVsbG8gc2VjcmV0c2ln"), "");
     }
 
     #[test]
