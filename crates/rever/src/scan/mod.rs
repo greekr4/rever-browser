@@ -431,8 +431,8 @@ pub fn test_scan_model_from_env() -> Option<(rever_ui_state::constants::AcpAgent
 }
 
 /// The line a harness waits for on stderr before it starts a scan: the hook is on,
-/// and the scan's workers run the model `asked` on GLM or Codex. `None` for another
-/// agent or no hook, so a harness that sees no line starts no scan.
+/// and the scan's workers run the model `asked` on GLM, Codex or Claude. `None` for
+/// another model name or no hook, so a harness that sees no line starts no scan.
 fn test_hook_line(
     selected: Option<&(rever_ui_state::constants::AcpAgentId, String)>,
     asked: Option<&str>,
@@ -441,6 +441,8 @@ fn test_hook_line(
     let agent = match selected? {
         (AcpAgentId::Glm, _) => "Glm",
         (AcpAgentId::Codex, _) => "Codex",
+        // Only a full Claude name: any other name lands on this agent too.
+        (AcpAgentId::ClaudeCode, model) if model.starts_with("claude-") => "Claude",
         _ => return None,
     };
     Some(format!("[scan-bench] {agent} {}", asked?.trim()))
@@ -4216,7 +4218,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_line_names_glm_and_codex_with_the_model_asked_for() {
+    fn the_hook_line_names_the_agent_with_the_model_asked_for() {
         let line = |value: &str| {
             test_hook_line(
                 test_scan_model_gated(true, Some(value)).as_ref(),
@@ -4229,8 +4231,15 @@ mod tests {
             Some("[scan-bench] Glm glm-5.4[1m]")
         );
         assert_eq!(line("gpt-7").as_deref(), Some("[scan-bench] Codex gpt-7"));
-        // The Claude CLI default and a build without hooks confirm nothing.
-        assert_eq!(line("claude-sonnet-5-5"), None);
+        assert_eq!(
+            line("claude-opus-5-6").as_deref(),
+            Some("[scan-bench] Claude claude-opus-5-6")
+        );
+        // A name the CLI would resolve on its own and a build without hooks confirm
+        // nothing.
+        for alias in ["opus", "default", "sonnet"] {
+            assert_eq!(line(alias), None, "{alias}");
+        }
         assert_eq!(
             test_hook_line(
                 test_scan_model_gated(false, Some("glm")).as_ref(),
