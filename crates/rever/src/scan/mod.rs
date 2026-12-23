@@ -56,7 +56,10 @@ use endpoints::{
 use log::{
     finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
 };
-use probes::{Probe, ProbePlan, probe_candidate, probe_confirmed, probe_fired, probe_plan};
+use probes::{
+    BODY_FIELD_CAP, Probe, ProbePlan, body_fields, probe_candidate, probe_confirmed, probe_fired,
+    probe_plan,
+};
 use prompts::{
     PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
     explore_prompt, level_line, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
@@ -3762,6 +3765,10 @@ impl ScanRun {
         // 2026-11-30 sixteen sessions of four minutes each added two findings, and the
         // scan did not end inside thirty minutes.
         if machine {
+            for endpoint in &endpoints {
+                let fields = body_fields(endpoint, captured);
+                self.cut("scan.cut.fields", fields, BODY_FIELD_CAP);
+            }
             let mut all = Vec::new();
             self.probe_plan = endpoints
                 .iter()
@@ -4858,6 +4865,12 @@ mod tests {
             ["username", "password"]
         );
         assert_eq!(body_params("note=hi&status=open"), ["note", "status"]);
+        // A field inside an object is named by its JSON pointer, and a list by its first
+        // item: `{"filter":{"q":..}}` had one slot that replaced the whole filter.
+        assert_eq!(
+            body_params(r#"{"filter":{"q":"a","a/b":1},"tags":["x","y"],"page":2,"sort":{}}"#),
+            ["/filter/q", "/filter/a~1b", "/tags/0", "page", "sort"]
+        );
         // No value yet, a bracketed name and an encoded one are still fields.
         assert_eq!(
             body_params("token=&filter[name]=x&user%20name=y"),

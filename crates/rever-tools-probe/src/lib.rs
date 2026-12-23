@@ -8,6 +8,9 @@
 use rever_tools_api::tool::ToolRegistry;
 use serde_json::{Value, json};
 
+/// The fields of a JSON body the parameter probes can fill, by the name they take.
+pub use common::{json_fields, json_pointer};
+
 /// The narrow GraphQL-endpoint matcher, so the scan attaches `graphql_probe`
 /// only to real GraphQL endpoints.
 pub use graphql::is_graphql_endpoint;
@@ -126,4 +129,154 @@ pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
 /// `JSON.stringify(value, null, 2)`.
 pub(crate) fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    use rever_core::traffic::{RequestPatch, TrafficStore};
+    use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
+    use serde_json::{Value, json};
+
+    /// One request as the server read it: its target and its body.
+    fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
+        let mut raw = Vec::new();
+        let mut piece = [0u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    let target = head.split(' ').nth(1)?.to_owned();
+                    return Some((target, body.to_owned()));
+                }
+            }
+            match socket.read(&mut piece) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => raw.extend_from_slice(&piece[..read]),
+            }
+        }
+    }
+
+    /// What `tool` sent for `param` of a captured `POST` with this query, body and type.
+    async fn sent(
+        tool: &str,
+        query: &str,
+        content_type: &str,
+        body: &str,
+        param: &str,
+    ) -> Vec<(String, String)> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                if let Some(request) = read_request(&mut socket) {
+                    log.lock().unwrap().push(request);
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let mut store = TrafficStore::default();
+        let headers = [("Content-Type".to_owned(), content_type.to_owned())];
+        let request = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some(format!("http://127.0.0.1:{port}/search{query}")),
+            method: Some("POST".to_owned()),
+            request_headers: Some(headers.into_iter().collect()),
+            request_post_data: Some(body.to_owned()),
+            ..Default::default()
+        };
+        store.upsert(request, 1);
+        let ctx = ToolContext::new(
+            Arc::new(Mutex::new(store)),
+            Arc::new(NoBrowser),
+            std::env::temp_dir(),
+        );
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        let args = json!({ "requestId": "r", "param": param });
+        let result = registry.find(tool).unwrap().call(&ctx, args).await;
+        assert!(!result.is_error, "{tool}: {:?}", result.content);
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "{tool} sent nothing");
+        seen
+    }
+
+    const FIELD_PROBES: [&str; 6] = [
+        "payload_probe",
+        "crlf_test",
+        "ssti_probe",
+        "sqli_probe",
+        "nosqli_probe",
+        "cmd_probe",
+    ];
+
+    /// The bodies `tool` sent, each checked to leave the query and the other fields as
+    /// they were captured, with the value at `slot` taken out.
+    async fn values_at(
+        tool: &str,
+        query: &str,
+        content_type: &str,
+        body: &str,
+        (param, slot): (&str, &str),
+    ) -> Vec<Value> {
+        let mut captured: Value = serde_json::from_str(body).unwrap();
+        let before = captured.pointer_mut(slot).unwrap().take();
+        let mut values = Vec::new();
+        for (target, sent) in sent(tool, query, content_type, body, param).await {
+            assert_eq!(target, format!("/search{query}"), "{tool}");
+            let mut sent: Value = serde_json::from_str(&sent)
+                .unwrap_or_else(|error| panic!("{tool} broke the JSON ({error}): {sent}"));
+            let value = sent.pointer_mut(slot).unwrap().take();
+            assert_eq!(sent, captured, "{tool} changed another field");
+            assert_ne!(value, before, "{tool}");
+            values.push(value);
+        }
+        values
+    }
+
+    #[tokio::test]
+    async fn a_field_of_a_json_body_carries_the_value_in_the_body() {
+        // `seq=` ends in `q=`: a probe that looked for that text put its value for `q`
+        // in the address, and the body went out as it was captured.
+        let body = r#"{"q":"shoes","page":1}"#;
+        for tool in FIELD_PROBES {
+            let values = values_at(tool, "?seq=7", "application/json", body, ("q", "/q")).await;
+            assert!(!values.is_empty(), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_inside_an_object_is_probed_alone() {
+        let body = r#"{"filter":{"q":"shoes","lang":"en"},"page":1}"#;
+        for tool in FIELD_PROBES {
+            let slot = ("/filter/q", "/filter/q");
+            let values = values_at(tool, "", "application/json", body, slot).await;
+            assert!(!values.is_empty(), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_json_body_stays_json_whatever_type_it_was_sent_as() {
+        let body = r#"{"q":"shoes","page":1}"#;
+        for tool in FIELD_PROBES {
+            for content_type in ["application/vnd.api+json", "text/plain;charset=UTF-8"] {
+                let values = values_at(tool, "", content_type, body, ("q", "/q")).await;
+                assert!(!values.is_empty(), "{tool}");
+            }
+        }
+    }
 }

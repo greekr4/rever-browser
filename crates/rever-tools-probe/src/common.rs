@@ -112,16 +112,24 @@ pub fn apply_payload(base: &RequestSpec, payload: &str, form_body: bool) -> Requ
     }
 }
 
-/// Whether the request body is `application/json`.
-fn is_json(spec: &RequestSpec) -> bool {
-    spec.headers
+/// Whether the request body is JSON, as its type says or as it reads: a page may send
+/// it as `application/vnd.api+json` or as `text/plain`.
+pub fn is_json(spec: &RequestSpec) -> bool {
+    let named = spec
+        .headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .is_some_and(|(_, value)| value.to_ascii_lowercase().contains("application/json"))
+        .is_some_and(|(_, value)| value.to_ascii_lowercase().contains("application/json"));
+    named
+        || spec
+            .body
+            .as_deref()
+            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+            .is_some_and(|body| body.is_object() || body.is_array())
 }
 
 /// `text` as it goes between the quotes of a JSON string.
-fn json_string_text(text: &str) -> String {
+pub fn json_string_text(text: &str) -> String {
     serde_json::to_string(text)
         .ok()
         .filter(|quoted| quoted.len() >= 2)
@@ -129,55 +137,128 @@ fn json_string_text(text: &str) -> String {
         .unwrap_or_else(|| text.to_owned())
 }
 
-/// `body` with the value of its `param` key replaced by the `§` marker. `None`
-/// unless the body is a JSON object that has the key.
+/// The fields of a JSON object body and the value of each, one per value a probe can
+/// replace while the others stay as captured. A field of the object itself goes by its
+/// name, one further in by its JSON pointer (`/filter/q`): [`mark_param`] takes both. A
+/// list goes by its first item, which stands for the others. `None` for any other body.
+pub fn json_fields(body: &str) -> Option<Vec<(String, String)>> {
+    fn walk(value: &Value, name: String, pointer: &str, out: &mut Vec<(String, String)>) {
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                for (key, value) in fields {
+                    let pointer = format!("{pointer}{}", json_pointer(key));
+                    walk(value, pointer.clone(), &pointer, out);
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let pointer = format!("{pointer}/0");
+                walk(&items[0], pointer.clone(), &pointer, out);
+            }
+            Value::String(text) => out.push((name, text.clone())),
+            other => out.push((name, other.to_string())),
+        }
+    }
+    let Value::Object(fields) = serde_json::from_str(body).ok()? else {
+        return None;
+    };
+    let mut out = Vec::new();
+    for (key, value) in &fields {
+        walk(value, key.clone(), &json_pointer(key), &mut out);
+    }
+    Some(out)
+}
+
+/// The JSON pointer of the field `key` of an object.
+pub fn json_pointer(key: &str) -> String {
+    format!("/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+/// The value `param` names in a JSON body ([`json_fields`]).
+fn json_slot<'a>(body: &'a mut Value, param: &str) -> Option<&'a mut Value> {
+    if body.get(param).is_some() {
+        body.get_mut(param)
+    } else if param.starts_with('/') {
+        body.pointer_mut(param)
+    } else {
+        None
+    }
+}
+
+/// `body` with the value `param` names replaced by the `§` marker. `None` unless the
+/// body is JSON that has it.
 fn json_slot_to_marker(body: &str, param: &str) -> Option<String> {
     let mut parsed: Value = serde_json::from_str(body).ok()?;
-    *parsed.get_mut(param)? = Value::String("§".to_owned());
+    *json_slot(&mut parsed, param)? = Value::String("§".to_owned());
     serde_json::to_string(&parsed).ok()
 }
 
+/// Whether `pairs` (`a=1&b=2`) has a field named `param`, as written or as encoded.
+fn has_pair(pairs: &str, param: &str) -> bool {
+    let encoded = encode_uri_component(param);
+    pairs
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| pair.split('=').next())
+        .any(|name| name == param || name == encoded)
+}
+
+/// Whether the query of `url` has the parameter `param`. A search of the address for
+/// `q=` also finds it in `?seq=7`, and then the value for the body's `q` went there.
+pub fn query_has(url: &str, param: &str) -> bool {
+    url.split_once('?')
+        .and_then(|(_, query)| query.split('#').next())
+        .is_some_and(|query| has_pair(query, param))
+}
+
 /// Mark the slot `param` names when the request has it: a query parameter of the
-/// URL, a field of a form body, or a key of a JSON object body. `false` when it
+/// URL, a field of a JSON body ([`json_fields`]), or a field of a form body. `false` when it
 /// has none, so a caller that names a parameter the request does not carry hears
 /// that instead of sending a request with a new one.
 pub fn mark_param(url: &mut String, body: &mut Option<String>, param: &str) -> bool {
-    let carries = |pairs: &str| {
-        pairs
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .any(|pair| pair.split('=').next() == Some(param))
-    };
-    let query = url
-        .split_once('?')
-        .map(|(_, query)| query)
-        .and_then(|query| query.split('#').next())
-        .unwrap_or_default();
-    if carries(query) {
+    if query_has(url, param) {
         *url = url_slot_to_marker(url, param);
         return true;
     }
-    if body.as_deref().is_some_and(carries) {
-        *body = Some(form_slot_to_marker(
-            body.as_deref().unwrap_or_default(),
-            param,
-        ));
-        return true;
+    // JSON first: a value like "a&q=1" in it reads as a form field too.
+    let marked = body.as_deref().and_then(|body| {
+        json_slot_to_marker(body, param)
+            .or_else(|| has_pair(body, param).then(|| form_slot_to_marker(body, param)))
+    });
+    let found = marked.is_some();
+    if found {
+        *body = marked;
     }
-    if let Some(marked) = body
-        .as_deref()
-        .and_then(|body| json_slot_to_marker(body, param))
+    found
+}
+
+/// The captured value of `param`: decoded from the query, or as the body has it.
+pub fn param_value(url: &str, body: Option<&str>, param: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some((_, value)) = parsed.query_pairs().find(|(name, _)| name == param)
     {
-        *body = Some(marked);
-        return true;
+        return Some(value.into_owned());
     }
-    false
+    let body = body?;
+    if let Some(fields) = json_fields(body) {
+        return fields
+            .into_iter()
+            .find_map(|(name, value)| (name == param).then_some(value));
+    }
+    body.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == param).then(|| value.to_owned())
+    })
 }
 
 /// Rewrite one query param of a URL to the `§` marker; append it if absent.
 pub fn url_slot_to_marker(url: &str, param: &str) -> String {
     let encoded = encode_uri_component(param);
-    let re = Regex::new(&format!(r"([?&]){}=[^&]*", regex::escape(param))).expect("valid");
+    let re = Regex::new(&format!(
+        r"([?&])(?:{}|{})=[^&]*",
+        regex::escape(param),
+        regex::escape(&encoded)
+    ))
+    .expect("valid");
     if re.is_match(url) {
         return re
             .replace(url, |caps: &regex::Captures| {
@@ -254,15 +335,20 @@ pub fn inject_kv(s: &str, param: &str, replacement: &str) -> String {
     }
 }
 
-/// Set one key of a JSON object body to `value` and reserialize. Empty body =
-/// `{}`. Errors if the body isn't a JSON object.
+/// Set one field of a JSON object body ([`json_fields`]) to `value` and reserialize: a
+/// name the body does not have is added. Empty body = `{}`. Errors if the body isn't a
+/// JSON object.
 pub fn inject_json(body: &str, param: &str, value: Value) -> Result<String, String> {
     let text = if body.is_empty() { "{}" } else { body };
     let mut parsed: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let object = parsed
-        .as_object_mut()
-        .ok_or_else(|| "body is not a JSON object".to_owned())?;
-    object.insert(param.to_owned(), value);
+    if let Some(slot) = json_slot(&mut parsed, param) {
+        *slot = value;
+    } else {
+        parsed
+            .as_object_mut()
+            .ok_or_else(|| "body is not a JSON object".to_owned())?
+            .insert(param.to_owned(), value);
+    }
     serde_json::to_string(&parsed).map_err(|e| e.to_string())
 }
 
@@ -348,6 +434,59 @@ mod tests {
         .unwrap();
         assert_eq!(marked["username"], "§");
         assert_eq!(marked["n"], 1);
+    }
+
+    #[test]
+    fn a_nested_json_field_is_marked_by_its_pointer() {
+        let mut url = "https://x.test/api".to_owned();
+        let captured = r#"{"filter":{"q":"a","a/b":1},"tags":["x","y"],"note":"1&q=2"}"#;
+        let slots = [
+            (
+                "/filter/q",
+                r#"{"filter":{"q":"§","a/b":1},"tags":["x","y"],"note":"1&q=2"}"#,
+            ),
+            (
+                "/filter/a~1b",
+                r#"{"filter":{"q":"a","a/b":"§"},"tags":["x","y"],"note":"1&q=2"}"#,
+            ),
+            (
+                "/tags/0",
+                r#"{"filter":{"q":"a","a/b":1},"tags":["§","y"],"note":"1&q=2"}"#,
+            ),
+            (
+                "note",
+                r#"{"filter":{"q":"a","a/b":1},"tags":["x","y"],"note":"§"}"#,
+            ),
+        ];
+        for (param, want) in slots {
+            let mut body = Some(captured.to_owned());
+            assert!(mark_param(&mut url, &mut body, param), "{param}");
+            assert_eq!(body.as_deref(), Some(want));
+        }
+        let names: Vec<String> = json_fields(captured)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, slots.map(|(param, _)| param));
+        for missing in ["q2", "/filter/z", "/", ""] {
+            let mut body = Some(captured.to_owned());
+            assert!(!mark_param(&mut url, &mut body, missing), "{missing}");
+            assert_eq!(body.as_deref(), Some(captured));
+        }
+    }
+
+    #[test]
+    fn a_query_parameter_is_found_by_its_whole_name() {
+        assert!(query_has("https://x.test/?q=1", "q"));
+        assert!(query_has("https://x.test/?f%5Bq%5D=1", "f[q]"));
+        assert!(!query_has("https://x.test/?seq=7", "q"));
+        assert!(!query_has("https://x.test/q=1", "q"));
+        assert!(!query_has("https://x.test/?a=1#q=1", "q"));
+        assert_eq!(
+            url_slot_to_marker("https://x.test/?f%5Bq%5D=1&b=2", "f[q]"),
+            "https://x.test/?f%5Bq%5D=§&b=2"
+        );
     }
 
     #[test]

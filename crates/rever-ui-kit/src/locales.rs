@@ -799,6 +799,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "점검하지 못한 엔드포인트가 {n}개 있습니다. 한 번에 최대 {cap}개까지 점검합니다.",
     ),
     (
+        "scan.cut.fields",
+        "Body fields not probed: {n}. One request gets at most {cap}.",
+        "점검하지 못한 본문 필드가 {n}개 있습니다. 요청 하나에 최대 {cap}개까지 점검합니다.",
+    ),
+    (
         "scan.cut.sessions",
         "Endpoints only the machine probed: {n}. A model checks at most {cap}.",
         "자동 점검만 한 엔드포인트가 {n}개 있습니다. 모델은 최대 {cap}개까지 점검합니다.",

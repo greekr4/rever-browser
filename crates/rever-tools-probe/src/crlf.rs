@@ -11,7 +11,7 @@ use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 
 use crate::args::{strings, text, validate};
-use crate::common::{has_marker, mark_param};
+use crate::common::{has_marker, is_json, json_string_text, mark_param};
 use crate::{pretty, schema};
 
 /// The default CRLF payload set, verbatim from crlf.ts.
@@ -30,7 +30,8 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// The script the fourth default payload plants after its blank line.
 const SCRIPT: &str = "<script>alert(1)</script>";
 
-/// Replace every `§` marker in the url, header values, and body with `payload`.
+/// Replace every `§` marker in the url, header values, and body with `payload`. A JSON
+/// body takes it escaped: a raw line break there is a body no server reads.
 fn substitute(base: &RequestSpec, payload: &str) -> RequestSpec {
     RequestSpec {
         url: base.url.replace('§', payload),
@@ -40,7 +41,13 @@ fn substitute(base: &RequestSpec, payload: &str) -> RequestSpec {
             .iter()
             .map(|(name, value)| (name.clone(), value.replace('§', payload)))
             .collect(),
-        body: base.body.as_deref().map(|body| body.replace('§', payload)),
+        body: base.body.as_deref().map(|body| {
+            if is_json(base) {
+                body.replace('§', &json_string_text(payload))
+            } else {
+                body.replace('§', payload)
+            }
+        }),
     }
 }
 

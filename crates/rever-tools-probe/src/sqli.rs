@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::args::{text, validate};
 use crate::common::{
     apply_payload, encode_uri_component, form_slot_to_marker, has_marker, is_form_urlencoded,
-    pick_prime, random_nonce, url_slot_to_marker,
+    pick_prime, query_has, random_nonce, url_slot_to_marker,
 };
 use crate::{pretty, schema};
 
@@ -190,10 +190,7 @@ impl Tool for SqliProbe {
             };
 
             if let Some(param) = &param {
-                if base
-                    .url
-                    .contains(&format!("{}=", encode_uri_component(param)))
-                {
+                if query_has(&base.url, param) {
                     base.url = url_slot_to_marker(&base.url, param);
                 } else {
                     base.body = Some(form_slot_to_marker(
