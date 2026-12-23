@@ -1,0 +1,12 @@
+query Insights($team: String, $weeks: Int!) {
+  insights(team: $team, weeks: $weeks) {
+    open
+    urgent
+    created
+    completed
+    medianDays
+    weeks { start created completed }
+    people { person { id name color } open }
+    labels { label open }
+  }
+}

@@ -25,6 +25,7 @@ mod search;
 mod shop;
 mod site;
 mod socket;
+mod tracker;
 mod truth;
 mod video;
 mod walk;
@@ -68,6 +69,7 @@ fn copies() -> Vec<Copy> {
         copy::<map::Map>(serve::<map::Map>),
         copy::<board::Board>(serve::<board::Board>),
         copy::<exchange::Exchange>(serve::<exchange::Exchange>),
+        copy::<tracker::Tracker>(serve::<tracker::Tracker>),
         copy::<academy::Academy>(serve::<academy::Academy>),
     ]
 }
