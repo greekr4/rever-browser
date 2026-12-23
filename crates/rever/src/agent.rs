@@ -246,6 +246,9 @@ pub trait ChatAgent: Send {
     fn drain(&mut self) -> Vec<AgentEvent>;
     /// Use another model from the next message on, keeping the conversation.
     fn set_model(&mut self, model: &str) -> Result<(), String>;
+    /// The chat's auto-approve setting, at the start of a session and on every switch. Only
+    /// an agent that can review its own requests needs to know it.
+    fn set_auto_approve(&mut self, _on: bool) {}
 }
 
 impl ChatAgent for AgentSession {

@@ -143,14 +143,10 @@ impl Browser {
             let wake = move || {
                 let _ = wake.unbounded_send(());
             };
-            self.agent = Some(chat_agents::spawn_agent(
-                self.chat_agent,
-                model,
-                &scratch,
-                control,
-                profile,
-                wake,
-            )?);
+            let mut agent =
+                chat_agents::spawn_agent(self.chat_agent, model, &scratch, control, profile, wake)?;
+            agent.set_auto_approve(self.permissions.borrow().acp_auto_approve());
+            self.agent = Some(agent);
         }
         let agent = self.agent.as_mut().ok_or("no agent session")?;
         agent.send(text)?;
@@ -205,6 +201,9 @@ impl Browser {
         let on = !store.acp_auto_approve();
         store.set_acp_auto_approve(on);
         drop(store);
+        if let Some(agent) = &mut self.agent {
+            agent.set_auto_approve(on);
+        }
         cx.notify();
     }
 
