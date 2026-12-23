@@ -169,6 +169,16 @@ impl Listener {
             while !stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
+                        // On macOS the stream takes over the mode of the listener, and a
+                        // request that came a moment after its connection was lost. The
+                        // limit is short because `stop` joins this thread from the window.
+                        if stream.set_nonblocking(false).is_err()
+                            || stream
+                                .set_read_timeout(Some(Duration::from_millis(500)))
+                                .is_err()
+                        {
+                            continue;
+                        }
                         let mut buf = [0_u8; 2048];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let head = String::from_utf8_lossy(&buf[..n]);
@@ -526,44 +536,31 @@ mod tests {
         assert_eq!(parse_request_line("\r\n"), None);
     }
 
+    /// What the listener recorded for a client that connects and asks after `pause`.
+    fn hits_of_a_client(pause: Duration) -> Vec<Hit> {
+        let mut listener = Listener::new("rvrtest".into());
+        listener.start(0);
+        let address = listener.bound_addr().expect("a free port").to_owned();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        std::thread::sleep(pause);
+        let _ = write!(stream, "GET /rvrtest/callback HTTP/1.1\r\nHost: x\r\n\r\n");
+        // The hit is recorded before the answer.
+        let _ = stream.read_to_end(&mut Vec::new());
+        listener.hits()
+    }
+
     #[test]
     fn listener_records_a_real_loopback_hit() {
-        use std::io::Write;
-        // Binding a specific free port races with parallel tests reclaiming it, so
-        // retry on a fresh one until the bind takes.
-        let mut listener = Listener::new("rvrtest".into());
-        let mut port = 0;
-        for _ in 0..20 {
-            port = cheap_free_port();
-            listener.start(port);
-            if listener.listening() {
-                break;
-            }
-        }
-        assert!(listener.listening(), "error: {:?}", listener.error);
-        // Knock on the listener.
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(stream, "GET /rvrtest/callback HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        // Give the accept loop a moment.
-        for _ in 0..50 {
-            if !listener.hits().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let hits = listener.hits();
-        listener.stop();
+        let hits = hits_of_a_client(Duration::ZERO);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].method, "GET");
         assert_eq!(hits[0].path, "/rvrtest/callback");
     }
 
-    fn cheap_free_port() -> u16 {
-        // Bind to 0 to get a free port, then drop and reuse it (small race window,
-        // acceptable for a local test).
-        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let p = l.local_addr().unwrap().port();
-        drop(l);
-        p
+    /// The accept loop looks every 120 ms, so the connection is taken before the request
+    /// is there.
+    #[test]
+    fn listener_records_a_request_that_comes_after_its_connection() {
+        assert_eq!(hits_of_a_client(Duration::from_millis(150)).len(), 1);
     }
 }
