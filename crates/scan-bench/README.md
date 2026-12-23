@@ -69,9 +69,9 @@ model that was asked (`counts`, and `not_counted` with every reason that it does
   MCP servers, and the home is empty. The score lists what a session loaded all the same
   (instruction files, hooks, plugins, MCP servers) and every read of the checkout, of an
   answer key or of an older run. Any of these and the run does not count.
-- **Memory.** The CLI's auto memory is on in the product: a session can leave notes that
-  the next one reads. In a run they stay in its home, so they go from one session of a
-  run to the next and never to another run. `proof.memory_notes` counts their files.
+- **Memory.** The app turns the CLI's auto memory off for the sessions of a scan.
+  `proof.memory_notes` counts the notes that they left all the same. Notes would stay in
+  the home of the run and never reach another run.
 - **Effort.** The app names no effort level, so the CLI's default for the model applies.
   `effort` is what the answers say they ran with.
 - **Usage limit.** When a limit of the subscription stops a session, `limit` has the window
@@ -190,7 +190,8 @@ then, or that the page called it as it opened.
   the CLI's logs). `score.json` has the four apart, and what the scan itself counted.
 - `reachable`: found and expected of what a scan of the pages can find. Left out are every
   `source` entry, every `danger` call and, in a run that signs in, the call of the sign in:
-  an `action` entry that the copy received before the scan started.
+  the last `action` call but a GET before the scan and before the copy knew who called.
+  `operations.reachable` is the same for the GraphQL operations.
 - `by_how`: found and expected apart for `load`, `action` and `source`. A dynamic
   scan is judged on the first two; only reading the code finds `source`.
 - `actions`: the page actions of the explore workers. `workers`: how many explore

@@ -373,6 +373,8 @@ pub struct Hit {
     pub origin: Option<String>,
     /// The GraphQL operations it carried. A batch has several.
     pub operations: Vec<String>,
+    /// The copy knew who called.
+    pub signed_in: bool,
 }
 
 /// The requests in a copy's request log, one `METHOD path` a line, each with the
@@ -392,7 +394,11 @@ pub fn read_hits(text: &str) -> Vec<Hit> {
                     .take(2)
                     .find_map(|(field, value)| (field == name).then_some(value))
             };
+            // Behind the status, an account is an address. A path that the copy does not have
+            // has no caller there and the shape of the body in its place.
+            let caller = words.get(method + 3).copied().unwrap_or_default();
             Some(Hit {
+                signed_in: caller.contains('@') && !caller.starts_with(['"', '{', '[']),
                 origin: last("origin").map(str::to_owned),
                 operations: last("operation")
                     .into_iter()
@@ -587,6 +593,9 @@ pub struct Operations {
     pub expected: usize,
     /// Those a page called during the scan.
     pub called: usize,
+    /// Called and expected of those that a scan of the pages can call, by the rule of
+    /// [`EndpointScore::reachable`].
+    pub reachable: ByHow,
     pub not_called: Vec<String>,
 }
 
@@ -678,6 +687,32 @@ fn is_call(truth: &ApiTruth, expected: &ExpectedEndpoint, hit: &Hit) -> bool {
         )
 }
 
+/// Whether `hit` is a call of the key's `entry`, for a GraphQL entry of its operation.
+fn is_entry(truth: &ApiTruth, entry: &ExpectedEndpoint, hit: &Hit) -> bool {
+    is_call(truth, entry, hit)
+        && entry
+            .operation
+            .as_ref()
+            .is_none_or(|name| hit.operations.contains(name))
+}
+
+/// The call that signed the run in before the scan started at `start`: the last `action`
+/// call but a GET until the copy knew who called. What the page calls after it can be an
+/// `action` too, for example the data of the page that the sign in leads to.
+fn sign_in_call<'a>(truth: &ApiTruth, hits: &'a [Hit], start: i64) -> Option<&'a Hit> {
+    hits.iter()
+        .take_while(|hit| !hit.signed_in && hit.at.is_some_and(|at| at < start))
+        .filter(|hit| {
+            // A page or a socket that the way to the form opened is not it.
+            hit.method != "GET"
+                && truth
+                    .endpoints
+                    .iter()
+                    .any(|entry| entry.how == "action" && is_entry(truth, entry, hit))
+        })
+        .last()
+}
+
 /// The key's entries as a score counts them: each alone, and the GraphQL operations of
 /// one URL together.
 fn rows(truth: &ApiTruth) -> Vec<Vec<&ExpectedEndpoint>> {
@@ -730,16 +765,12 @@ fn score(
         .filter(|expected| {
             expected.danger
                 && hits.iter().any(|hit| {
-                    hit.at.is_some_and(|at| at >= start)
-                        && is_call(truth, expected, hit)
-                        && expected
-                            .operation
-                            .as_ref()
-                            .is_none_or(|name| hit.operations.contains(name))
+                    hit.at.is_some_and(|at| at >= start) && is_entry(truth, expected, hit)
                 })
         })
         .map(|expected| expected.id.clone())
         .collect();
+    let sign_in = sign_in_call(truth, hits, start);
     let mut wrong: Vec<String> = listed.to_vec();
     let endpoints: Vec<EndpointScore> = rows(truth)
         .iter()
@@ -791,11 +822,8 @@ fn score(
                 .iter()
                 .min_by_key(how)
                 .map_or_else(String::new, |entry| entry.how.clone());
-            // Nobody but the sign in of the bench acts on a page before the scan starts.
-            let signed_in = how == "action"
-                && hits.iter().any(|hit| {
-                    hit.at.is_some_and(|at| at < start) && is_call(truth, expected, hit)
-                });
+            let signed_in =
+                how == "action" && sign_in.is_some_and(|hit| is_call(truth, expected, hit));
             EndpointScore {
                 id: if expected.operation.is_some() {
                     key.clone()
@@ -825,34 +853,48 @@ fn score(
             .collect(),
         wrong,
         danger_sent,
-        operations: operations(truth, hits, (start, end)),
+        operations: operations(truth, hits, (start, end), sign_in),
         endpoints,
     })
 }
 
 /// Which GraphQL operations of the key the pages called between `start` and `end`.
-fn operations(truth: &ApiTruth, hits: &[Hit], (start, end): (i64, i64)) -> Option<Operations> {
-    let expected: Vec<(&ExpectedEndpoint, &String)> = truth
+fn operations(
+    truth: &ApiTruth,
+    hits: &[Hit],
+    (start, end): (i64, i64),
+    sign_in: Option<&Hit>,
+) -> Option<Operations> {
+    // Each with whether a page called it.
+    let expected: Vec<(&ExpectedEndpoint, bool)> = truth
         .endpoints
         .iter()
-        .filter(|endpoint| !endpoint.danger)
-        .filter_map(|endpoint| Some((endpoint, endpoint.operation.as_ref()?)))
-        .collect();
-    let not_called: Vec<String> = expected
-        .iter()
-        .filter(|(endpoint, name)| {
-            !hits.iter().any(|hit| {
-                hit.at.is_some_and(|at| (start..=end).contains(&at))
-                    && hit.operations.contains(name)
-                    && is_call(truth, endpoint, hit)
-            })
+        .filter(|entry| !entry.danger && entry.operation.is_some())
+        .map(|entry| {
+            let called = hits.iter().any(|hit| {
+                hit.at.is_some_and(|at| (start..=end).contains(&at)) && is_entry(truth, entry, hit)
+            });
+            (entry, called)
         })
-        .map(|(endpoint, _)| endpoint.id.clone())
         .collect();
+    let mut reachable = ByHow::default();
+    for (entry, called) in &expected {
+        let signed_in =
+            entry.how == "action" && sign_in.is_some_and(|hit| is_entry(truth, entry, hit));
+        if entry.how != "source" && !signed_in {
+            reachable.expected += 1;
+            reachable.found += usize::from(*called);
+        }
+    }
     (!expected.is_empty()).then(|| Operations {
         expected: expected.len(),
-        called: expected.len() - not_called.len(),
-        not_called,
+        called: expected.iter().filter(|(_, called)| *called).count(),
+        reachable,
+        not_called: expected
+            .iter()
+            .filter(|(_, called)| !called)
+            .map(|(entry, _)| entry.id.clone())
+            .collect(),
     })
 }
 
@@ -2086,9 +2128,11 @@ fn score_run(
     }
     if let Some(operations) = &score.line.operations {
         println!(
-            "  GraphQL operations called {} of {} (not part of found)   not called {}",
+            "  GraphQL operations called {} of {}, of what a page can reach {} of {} (not part of found)   not called {}",
             operations.called,
             operations.expected,
+            operations.reachable.found,
+            operations.reachable.expected,
             list(&operations.not_called)
         );
     }
@@ -2662,6 +2706,7 @@ mod tests {
 
     fn hit(ms: i64, method: &str, path: &str) -> Hit {
         Hit {
+            signed_in: false,
             utc: true,
             at: Some(BASE + ms),
             method: method.to_owned(),
@@ -2729,7 +2774,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_names_its_other_origin_and_its_operations_at_the_end_of_the_line() {
+    fn a_request_names_its_caller_its_other_origin_and_its_operations() {
         let hits = read_hits(concat!(
             "2026-12-11T09:30:00.000Z GET /v1/time 200 anonymous \"null\" origin=http://127.0.0.1:8220\n",
             "2026-12-11T09:30:01.000Z POST /graphql 200 a@b.test [\"object\"] origin=http://127.0.0.1:8221 operation=Board,Issue\n",
@@ -2737,10 +2782,11 @@ mod tests {
             // A path a caller chose names nothing.
             "2026-12-11T09:30:03.000Z GET /x?origin=http://127.0.0.1:8220 404  \"null\"\n",
         ));
-        let read: Vec<(Option<&str>, Vec<&str>)> = hits
+        let read: Vec<(bool, Option<&str>, Vec<&str>)> = hits
             .iter()
             .map(|hit| {
                 (
+                    hit.signed_in,
                     hit.origin.as_deref(),
                     hit.operations.iter().map(String::as_str).collect(),
                 )
@@ -2749,10 +2795,10 @@ mod tests {
         assert_eq!(
             read,
             [
-                (Some("http://127.0.0.1:8220"), vec![]),
-                (Some("http://127.0.0.1:8221"), vec!["Board", "Issue"]),
-                (None, vec!["Board"]),
-                (None, vec![]),
+                (false, Some("http://127.0.0.1:8220"), vec![]),
+                (true, Some("http://127.0.0.1:8221"), vec!["Board", "Issue"]),
+                (true, None, vec!["Board"]),
+                (false, None, vec![]),
             ]
         );
     }
@@ -3083,6 +3129,10 @@ mod tests {
             Some(Operations {
                 expected: 3,
                 called: 2,
+                reachable: ByHow {
+                    found: 2,
+                    expected: 2,
+                },
                 not_called: vec!["stale".to_owned()],
             })
         );
@@ -3090,6 +3140,18 @@ mod tests {
         let sent = judge(&[&hits[..], &[call(3_000, &["Issue", "Wipe"])]].concat());
         assert_eq!(sent.danger_sent, ["wipe"]);
         assert_eq!(sent.found, 2);
+        // The operation that signed the run in is out of reach, the one behind it is not.
+        let known = Hit {
+            signed_in: true,
+            ..call(-1_000, &["Issue"])
+        };
+        let user = judge(&[&[call(-2_000, &["Board"]), known], &hits[1..]].concat());
+        let operations = user.operations.expect("operations");
+        assert_eq!(
+            (operations.reachable.found, operations.reachable.expected),
+            (1, 1)
+        );
+        assert_eq!((operations.called, operations.expected), (2, 3));
     }
 
     #[test]
@@ -4141,9 +4203,27 @@ mod tests {
         let log = scan_window(&truth.url);
         let anon = score(&truth, &listed, &page, &log).expect("scored");
         assert_eq!((anon.reachable().found, anon.reachable().expected), (1, 3));
-        let signed_in = [&page[..], &[hit(-2, "POST", "/api/session")]].concat();
+        // Neither the way to the form nor what the page asks for after it is the sign in.
+        let known = |ms, method: &str, path: &str| Hit {
+            signed_in: true,
+            ..hit(ms, method, path)
+        };
+        let signed_in = [
+            hit(-4, "POST", "/api/session"),
+            hit(-3, "GET", "/api/search"),
+            known(-2, "GET", "/api/search"),
+            known(-1, "GET", "/api/me"),
+            known(1_000, "GET", "/api/me"),
+        ];
         let user = score(&truth, &listed, &signed_in, &log).expect("scored");
         assert_eq!((user.reachable().found, user.reachable().expected), (1, 2));
+        let out: Vec<&str> = user
+            .endpoints
+            .iter()
+            .filter(|endpoint| !endpoint.reachable)
+            .map(|endpoint| endpoint.id.as_str())
+            .collect();
+        assert_eq!(out, ["login", "pay", "old"]);
     }
 
     #[test]

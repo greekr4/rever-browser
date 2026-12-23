@@ -192,6 +192,7 @@ fn table(sites: &[Site]) -> String {
             "by action",
             "in source",
             "GraphQL operations",
+            "of reachable",
             "tokens",
             "seconds",
             "app MB",
@@ -202,7 +203,7 @@ fn table(sites: &[Site]) -> String {
     let mut notes = String::new();
     let mut left_out = Vec::new();
     // The spreads and the expected of all sites, in the order of the columns.
-    let mut totals = [([0; 3], 0); 6];
+    let mut totals = [([0; 3], 0); 7];
     let (mut tokens, mut secs, mut app, mut cli) = (0, 0, 0, 0);
     for site in sites {
         let counted: Vec<&Value> = site
@@ -234,6 +235,10 @@ fn table(sites: &[Site]) -> String {
             figure("/by_how/action/found", "/by_how/action/expected"),
             figure("/by_how/source/found", "/by_how/source/expected"),
             figure("/operations/called", "/operations/expected"),
+            figure(
+                "/operations/reachable/found",
+                "/operations/reachable/expected",
+            ),
         ];
         for (total, figure) in totals.iter_mut().zip(figures) {
             total
@@ -258,7 +263,7 @@ fn table(sites: &[Site]) -> String {
         secs += took;
         app = app.max(memory.0);
         cli = cli.max(memory.1);
-        let [found, reachable, load, action, source, operations] = figures.map(cell);
+        let [found, reachable, load, action, source, operations, called] = figures.map(cell);
         rows.push([
             site.name.clone(),
             runs,
@@ -268,6 +273,7 @@ fn table(sites: &[Site]) -> String {
             action,
             source,
             operations,
+            called,
             grouped(used),
             grouped(took),
             grouped(memory.0),
@@ -279,7 +285,7 @@ fn table(sites: &[Site]) -> String {
         0 => "-".to_owned(),
         expected => of(spread, expected),
     };
-    let [found, reachable, load, action, source, operations] = totals.map(cell);
+    let [found, reachable, load, action, source, operations, called] = totals.map(cell);
     rows.push([
         "sum".to_owned(),
         String::new(),
@@ -289,6 +295,7 @@ fn table(sites: &[Site]) -> String {
         action,
         source,
         operations,
+        called,
         grouped(tokens),
         grouped(secs),
         grouped(app),
@@ -514,7 +521,8 @@ mod tests {
                 name: "two".to_owned(),
                 scores: vec![{
                     let mut score = score(2, &["pay", "s"], &[]);
-                    score["operations"] = json!({"expected": 20, "called": 14, "not_called": []});
+                    score["operations"] = json!({"expected": 20, "called": 14, "not_called": [],
+                        "reachable": {"found": 14, "expected": 16}});
                     score
                 }],
                 failed: Vec::new(),
@@ -546,6 +554,7 @@ mod tests {
                 "-",
                 "0 0 0 of 1",
                 "-",
+                "-",
                 "1,000",
                 "60",
                 "502",
@@ -563,6 +572,7 @@ mod tests {
                 "-",
                 "0 0 0 of 2",
                 "14 14 14 of 20",
+                "14 14 14 of 16",
                 "3,000",
                 "180",
                 "502",

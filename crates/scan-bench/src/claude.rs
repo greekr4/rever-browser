@@ -2,10 +2,10 @@
 //! get, and what their own logs prove afterwards.
 //!
 //! The app starts its sessions with `--setting-sources ""` and `--strict-mcp-config`,
-//! so no CLAUDE.md, hook, plugin or MCP server of the user reaches them. The CLI's
-//! auto memory does: notes under `~/.claude/projects/<folder>/memory`, which a session
-//! writes without asking and the next one reads. So the CLI of a run gets the run's
-//! own empty home. Only the login keychain is linked into it.
+//! so no CLAUDE.md, hook, plugin or MCP server of the user reaches them, and it turns
+//! the CLI's auto memory off. The CLI of a run gets the run's own empty home all the
+//! same, so nothing that a session leaves under `~/.claude` reaches another run. Only
+//! the login keychain is linked into it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
