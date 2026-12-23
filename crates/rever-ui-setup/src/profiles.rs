@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use gpui::{App, Context, Task};
-use rever_ui_state::tabs::AddTabOptions;
+use rever_ui_state::tabs::{AddTabOptions, NEW_TAB_URL};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{
@@ -29,7 +29,6 @@ pub struct ImportProfileResult {
 }
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
-const NEW_TAB_URL: &str = "https://www.google.com";
 
 /// The app going away while a call was in flight.
 fn app_gone<E>(_: E) -> String {
@@ -355,9 +354,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             host.calls(),
-            [
-                "add_tab t1 https://www.google.com partition=None profile=Some(\"default\") proxy=false"
-            ]
+            ["add_tab t1 about:blank partition=None profile=Some(\"default\") proxy=false"]
         );
     }
 
@@ -374,7 +371,7 @@ mod tests {
         assert_eq!(
             host.calls(),
             [
-                "add_tab t1 https://www.google.com partition=Some(\"persist:rever-profile-work\") profile=Some(\"work\") proxy=false",
+                "add_tab t1 about:blank partition=Some(\"persist:rever-profile-work\") profile=Some(\"work\") proxy=false",
                 "register_tab_partition t1 persist:rever-profile-work",
                 "set_active_tab t1",
             ]
@@ -433,7 +430,7 @@ mod tests {
             host.calls(),
             [
                 "create_profile \"태균\" Persistent Some(\"Chrome\")",
-                "add_tab t1 https://www.google.com partition=Some(\"persist:rever-profile-태균\") profile=Some(\"p-태균\") proxy=false",
+                "add_tab t1 about:blank partition=Some(\"persist:rever-profile-태균\") profile=Some(\"p-태균\") proxy=false",
                 "register_tab_partition t1 persist:rever-profile-태균",
                 "set_active_tab t1",
                 r#"browser_import {"browser":"chrome","profile":"Profile 1","hosts":[]}"#,

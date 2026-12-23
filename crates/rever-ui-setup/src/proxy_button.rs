@@ -13,7 +13,7 @@ use gpui::{
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
-use rever_ui_state::tabs::{AddTabOptions, ProxyConfig, ProxyScheme, Tab};
+use rever_ui_state::tabs::{AddTabOptions, NEW_TAB_URL, ProxyConfig, ProxyScheme, Tab};
 
 use crate::host::SetupHost;
 use crate::ui::{
@@ -142,17 +142,14 @@ pub fn proxy_partition(now_ms: u64, random: u64) -> String {
     format!("rever-proxy-{}{suffix:0>4}", to_base36(now_ms))
 }
 
-/// Where the new proxy tab goes: the current page when it is a web page (`/^https?:\/\//i`).
+/// Where the new proxy tab goes: the current page when it is a web page (`/^https?:\/\//i`),
+/// else nowhere: it stays blank.
 pub fn nav_target(url: &str) -> &str {
     let is_web = ["http://", "https://"].iter().any(|prefix| {
         url.get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     });
-    if is_web {
-        url
-    } else {
-        "https://www.google.com"
-    }
+    if is_web { url } else { NEW_TAB_URL }
 }
 
 /// The proxy when it is switched on (`on && proxy`).
@@ -951,19 +948,16 @@ mod tests {
     }
 
     #[test]
-    fn new_proxy_tab_goes_to_google_for_non_web_page() {
+    fn new_proxy_tab_stays_blank_for_non_web_page() {
         assert_eq!(nav_target("https://a.test/x?y=1"), "https://a.test/x?y=1");
         assert_eq!(nav_target("http://a.test"), "http://a.test");
         assert_eq!(nav_target("HTTPS://A.TEST"), "HTTPS://A.TEST");
-        assert_eq!(nav_target("about:blank"), "https://www.google.com");
-        assert_eq!(
-            nav_target("view-source:https://a.test"),
-            "https://www.google.com"
-        );
-        assert_eq!(nav_target("file:///tmp/a.html"), "https://www.google.com");
-        assert_eq!(nav_target(""), "https://www.google.com");
+        assert_eq!(nav_target("about:blank"), "about:blank");
+        assert_eq!(nav_target("view-source:https://a.test"), "about:blank");
+        assert_eq!(nav_target("file:///tmp/a.html"), "about:blank");
+        assert_eq!(nav_target(""), "about:blank");
         // A multi-byte start must not split a character.
-        assert_eq!(nav_target("한글한글한글"), "https://www.google.com");
+        assert_eq!(nav_target("한글한글한글"), "about:blank");
     }
 
     #[test]
@@ -1194,14 +1188,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn proxy_tab_opened_from_non_web_tab_goes_to_google(cx: &mut TestAppContext) {
+    fn proxy_tab_opened_from_blank_tab_stays_blank(cx: &mut TestAppContext) {
         let fixture = fixture(Some(tab("about:blank")));
         let (_, _, cx) = button(&fixture, cx);
         click("proxy-button", cx);
         click("proxy-apply", cx);
         assert_eq!(
             fixture.host.calls().last().unwrap(),
-            "request_navigation https://www.google.com"
+            "request_navigation about:blank"
         );
     }
 

@@ -10,6 +10,7 @@ use gpui::{
     px, rgb,
 };
 use rever_ui_kit::theme::Theme;
+use rever_ui_state::tabs::{NEW_TAB_URL, address_text};
 
 use super::{icon, icon_button};
 use crate::app::{Browser, Layout, TabKind};
@@ -478,7 +479,8 @@ impl Browser {
             })
             .child(agent_ring(
                 self.favicon_ring(index),
-                match tab.favicon.clone() {
+                // Kept for the way forward: a blank tab shows no icon of the page it left.
+                match tab.favicon.clone().filter(|_| tab.url != NEW_TAB_URL) {
                     Some(favicon) => img(favicon).size(px(16.0)).flex_none().into_any_element(),
                     None if tab.kind == TabKind::Client => {
                         icon("client", 16.0, dim).into_any_element()
@@ -605,7 +607,7 @@ impl Render for TabCard {
         let site = url::Url::parse(&tab.url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| tab.url.clone());
+            .unwrap_or_else(|| address_text(&tab.url));
         // A sleeping tab has no page: an older report must not speak for it.
         let memory = (!tab.asleep)
             .then(|| page_bytes(&browser.page_memory, &tab.url))
@@ -616,7 +618,9 @@ impl Render for TabCard {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
-        .child(div().text_color(theme.text_dim).truncate().child(site))
+        .when(!site.is_empty(), |card| {
+            card.child(div().text_color(theme.text_dim).truncate().child(site))
+        })
         .children(memory.map(|bytes| {
             div()
                 .mt(px(4.0))

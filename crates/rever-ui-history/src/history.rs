@@ -61,6 +61,10 @@ impl HistoryStore {
     /// last one its tab had for the address: going back to a page that was kept does not
     /// report a title when it is the same as that of the page left.
     pub fn push_at(&mut self, entry: NewHistoryEntry, now_ms: u64) {
+        // Every new tab opens it: that is no page the user visited.
+        if entry.url == "about:blank" {
+            return;
+        }
         let repeat = self
             .entries
             .last()
@@ -242,6 +246,13 @@ mod tests {
         assert_eq!(store.entries()[2].title, "New");
         store.push_at(visit("t2", "https://a.test/", ""), 4);
         assert_eq!(store.entries()[3].title, "");
+    }
+
+    #[test]
+    fn blank_new_tab_is_not_a_visit() {
+        let mut store = empty_store();
+        store.push_at(visit("t1", "about:blank", ""), 1);
+        assert!(store.entries().is_empty());
     }
 
     #[test]

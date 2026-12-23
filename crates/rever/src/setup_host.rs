@@ -19,7 +19,7 @@ use rever_ui_setup::profiles::DEFAULT_PROFILE_ID;
 use rever_ui_state::Storage;
 use rever_ui_state::agent_choice::{AgentChoiceStore, has_onboarded};
 use rever_ui_state::constants::AcpAgentId;
-use rever_ui_state::tabs::{AddTabOptions, ProxyConfig};
+use rever_ui_state::tabs::{AddTabOptions, NEW_TAB_URL, ProxyConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -174,7 +174,7 @@ impl SetupHost for SetupBridge {
             .then(|| self.awaits_cookies.borrow_mut().take())
             .flatten();
         if let Some(profile) = waiting {
-            let spec = self.profile_window(&profile, IMPORTED_START);
+            let spec = self.profile_window(&profile, NEW_TAB_URL);
             let app = std::env::current_exe().map_err(|error| error.to_string());
             return cx.background_spawn(async move {
                 let hosts = opts.hosts.filter(|hosts| !hosts.is_empty());
@@ -335,9 +335,6 @@ impl SetupHost for SetupBridge {
 }
 
 /// The id `add_tab` answers for the window the proxy button is about to open.
-/// What a profile made from another browser's logins opens on.
-const IMPORTED_START: &str = "https://www.google.com";
-
 const PROXY_WINDOW: &str = "proxy-window";
 
 /// The folder the profile list and the profiles' folders live in: the first window's

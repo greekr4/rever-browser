@@ -205,7 +205,8 @@ impl Browser {
                 .find(|tab| Some(tab.id) == space.shown)
                 .or(tabs.first())
                 .map(|tab| tab.title.clone())
-                .unwrap_or_default();
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| lang.t("tab.new").into());
             let working = tabs.iter().any(|tab| self.agent_on(tab));
             // A small button on the picture, beside the agent's terminal line.
             let pill = |name: &'static str, key: &'static str| {
