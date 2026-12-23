@@ -621,9 +621,16 @@ fn now_ms() -> u64 {
     since_epoch.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// Whether a site ([`origin_of`]) is in the scope. Nothing is while no scope is set.
+fn in_scope(site: &str) -> bool {
+    get_scope().enabled && scope_block_for_url(Some(&format!("http://{site}"))).is_none()
+}
+
 /// The site a finding is about: the one its own address names, then the one of the first
 /// captured request it cites, and only then the page its caller works on. The report
 /// keeps the findings of one site, so a wrong or missing site loses the finding there.
+/// What a scan's worker finds about a host outside the scan (the site sends its token to
+/// an analytics host) is therefore about the page the worker holds.
 async fn finding_origin(
     ctx: &ToolContext,
     url: Option<&str>,
@@ -635,10 +642,16 @@ async fn finding_origin(
             .filter_map(|id| traffic.get(id))
             .find_map(|request| origin_of(Some(&request.url)))
     });
-    if named.is_some() {
-        return named;
+    let Some(named) = named else {
+        return origin_of(ctx.page_url().await.as_deref());
+    };
+    if in_scope(&named) {
+        return Some(named);
     }
-    origin_of(ctx.page_url().await.as_deref())
+    let held = origin_of(ctx.held_page().await.as_deref());
+    // Without a scope the page the scan opened is all there is to know its site by.
+    held.filter(|held| in_scope(held) || !get_scope().enabled)
+        .or(Some(named))
 }
 
 pub struct FindingAdd;
@@ -918,7 +931,6 @@ pub fn export_findings(
 /// started for another host of its scope (the API of a local front end listens on
 /// another port) or for no known site.
 pub fn scan_findings(ctx: &ToolContext, target: &str, since_ms: u64) -> Vec<Finding> {
-    let in_scope = |url: &str| get_scope().enabled && scope_block_for_url(Some(url)).is_none();
     let target = rever_core::address::normalize_address(target);
     of_scan(list_findings(ctx), &target, since_ms, in_scope)
 }
@@ -932,9 +944,7 @@ fn of_scan(
     let site = origin_of(Some(target));
     findings.retain(|f| match f.origin() {
         Some(origin) if site.as_deref() == Some(origin) => true,
-        origin => {
-            f.created_at() >= since_ms as f64 && (origin.is_none() || in_scope(f.text("url")))
-        }
+        origin => f.created_at() >= since_ms as f64 && origin.is_none_or(&in_scope),
     });
     findings
 }
@@ -1000,7 +1010,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::testing::{Page, TempDir, call};
+    use crate::testing::{Page, TempDir, TwoTabs, call, isolated};
+    use rever_scope::scope::set_scope;
 
     // --- ported from findings.test.ts ---
 
@@ -1456,36 +1467,11 @@ mod tests {
     #[tokio::test]
     async fn a_finding_that_names_no_address_takes_the_tab_its_worker_holds() {
         use rever_tools_api::caller::as_external;
-        use rever_tools_api::tool::{BoxFuture, Browser, PageInfo, TabInfo};
-
-        /// The owner's mail in front and a scan's page behind it, held by the caller.
-        struct TwoTabs;
-        impl Browser for TwoTabs {
-            fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
-                Box::pin(async {
-                    Ok(PageInfo {
-                        url: "https://mail.example.org/inbox".to_owned(),
-                        title: String::new(),
-                    })
-                })
-            }
-            fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
-                let tab = |url: &str, held: bool| TabInfo {
-                    url: url.to_owned(),
-                    active: !held,
-                    held,
-                    ..TabInfo::default()
-                };
-                Box::pin(async move {
-                    Ok(vec![
-                        tab("https://mail.example.org/inbox", false),
-                        tab("http://127.0.0.1:8099/page", true),
-                    ])
-                })
-            }
-        }
         let dir = TempDir::new();
-        let ctx = ToolContext::new(Arc::default(), Arc::new(TwoTabs), dir.path().to_owned());
+        let ctx = dir.ctx_on(Arc::new(TwoTabs {
+            front: "https://mail.example.org/inbox",
+            held: "http://127.0.0.1:8099/page",
+        }));
         let args = json!({ "title": "t", "body": "b" });
         assert!(!as_external(call(&FindingAdd, &ctx, args.clone())).await.0);
         assert_eq!(list_findings(&ctx)[0].origin(), Some("localhost:8099"));
@@ -1496,6 +1482,81 @@ mod tests {
             .filter_map(|f| f.origin().map(str::to_owned))
             .collect();
         assert!(origins.contains(&"example.org".to_owned()), "{origins:?}");
+    }
+
+    // "The session token goes to an analytics host" names that host, and the report of
+    // the site then left it out without a word.
+    #[tokio::test]
+    async fn a_scans_finding_about_an_outside_host_belongs_to_the_page_of_its_worker() {
+        use rever_tools_api::caller::as_external;
+        const PAGE: &str = "http://127.0.0.1:8099/page";
+        const OUTSIDE: &str = "https://collect.tracker.example.net/v1?token=1";
+        const API: &str = "http://localhost:3000/v1/users";
+        let _serial = isolated();
+        let rows = [
+            // The scope, the page the worker holds, the address it names, the site.
+            (vec!["localhost:8099"], PAGE, OUTSIDE, "localhost:8099"),
+            // No worker has set the scope yet.
+            (vec![], PAGE, OUTSIDE, "localhost:8099"),
+            // The page's own API is in the scope and keeps its site.
+            (
+                vec!["localhost:8099", "localhost:3000"],
+                PAGE,
+                API,
+                "localhost:3000",
+            ),
+            // A worker that left the site gives no better answer.
+            (
+                vec!["localhost:8099"],
+                "https://login.example.org/",
+                OUTSIDE,
+                "example.net",
+            ),
+        ];
+        for (scope, held, url, site) in rows {
+            set_scope(&scope);
+            let dir = TempDir::new();
+            let front = "http://localhost:8099/the-owners-tab";
+            let ctx = dir.ctx_on(Arc::new(TwoTabs { front, held }));
+            let args = json!({ "title": "Token leaves the site", "body": "b", "url": url });
+            assert!(!as_external(call(&FindingAdd, &ctx, args.clone())).await.0);
+            let stored = &list_findings(&ctx)[0];
+            assert_eq!(stored.origin(), Some(site), "{scope:?} {held}");
+            assert_eq!(stored.text("url"), url);
+        }
+        // Nobody holds a page here, so the address decides as before.
+        set_scope(&["localhost:8099"]);
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some(PAGE));
+        let args = json!({ "title": "t", "body": "b", "url": OUTSIDE });
+        assert!(!as_external(call(&FindingAdd, &ctx, args)).await.0);
+        assert_eq!(list_findings(&ctx)[0].origin(), Some("example.net"));
+    }
+
+    #[tokio::test]
+    async fn a_finding_of_another_site_without_a_full_address_is_not_the_scans() {
+        let _serial = isolated();
+        set_scope(&["localhost:8080", "localhost:3000", "http://[fd00::1]:9000/"]);
+        let dir = TempDir::new();
+        let rows = [
+            ("the site", "localhost:8080", "/login"),
+            ("another port", "localhost:3000", "/v1/users"),
+            ("another address", "[fd00::1]:9000", ""),
+            ("other, relative", "example.com", "/cart"),
+            ("other, empty", "example.com", ""),
+            ("other address", "[fd00::2]:9000", ""),
+        ];
+        let stored: Vec<Value> = rows
+            .iter()
+            .map(|(id, origin, url)| {
+                json!({ "id": id, "origin": origin, "url": url, "createdAt": 20 })
+            })
+            .collect();
+        let text = serde_json::to_string(&stored).unwrap();
+        std::fs::write(dir.path().join("findings.json"), text).unwrap();
+        let kept = scan_findings(&dir.ctx(None), "http://localhost:8080/", 10);
+        let ids: Vec<&str> = kept.iter().map(|f| f.text("id")).collect();
+        assert_eq!(ids, ["the site", "another port", "another address"]);
     }
 
     #[test]
@@ -1518,7 +1579,7 @@ mod tests {
             finding("no site", "/reset", 20),
             finding("old no site", "/reset", 5),
         ];
-        let in_scope = |url: &str| url.starts_with("http://localhost:3000");
+        let in_scope = |site: &str| site == "localhost:3000";
         let kept = of_scan(stored, "http://localhost:8080/", 10, in_scope);
         let ids: Vec<&str> = kept.iter().map(|f| f.text("id")).collect();
         assert_eq!(ids, ["site", "api", "no site"]);
