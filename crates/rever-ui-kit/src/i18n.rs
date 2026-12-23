@@ -129,8 +129,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.hidden",
-        "{n} framework file(s) and preflight (OPTIONS) call(s) are left out of this map.",
-        "프레임워크 파일과 사전 요청(OPTIONS) {n}개는 이 지도에서 뺐습니다.",
+        "{n} static file(s) and preflight (OPTIONS) call(s) are left out of this map.",
+        "정적 파일과 사전 요청(OPTIONS) {n}개는 이 지도에서 뺐습니다.",
     ),
     (
         "apiScan.map.hostCount",
@@ -190,8 +190,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.map.onlyHidden",
-        "# API map\n\nThe scan saw only framework files and preflights. They are hidden.\n",
-        "# API 지도\n\n스캔이 본 것은 프레임워크 파일과 사전 요청뿐이며 숨겼습니다.\n",
+        "# API map\n\nThe scan saw only static files and preflights. They are hidden.\n",
+        "# API 지도\n\n스캔이 본 것은 정적 파일과 사전 요청뿐이며 숨겼습니다.\n",
     ),
     (
         "apiScan.map.others",
@@ -283,8 +283,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "apiScan.report.frameworkFiles",
-        "Framework files and preflights ({n})",
-        "프레임워크 파일과 사전 요청 ({n}개)",
+        "Static files and preflights ({n})",
+        "정적 파일과 사전 요청 ({n}개)",
     ),
     (
         "apimap.hiddenStatic",

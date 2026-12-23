@@ -302,17 +302,26 @@ fn map_sets_its_font_as_an_attribute() {
 }
 
 #[test]
-fn a_finding_url_matches_a_colon_id_template() {
-    let mut report = input(vec![row("GET", "/api/product/:id")], "");
-    report.findings = vec![finding(json!({
-        "title": "t",
-        "severity": "medium",
-        "category": "vuln",
-        "status": "candidate",
-        "url": "http://127.0.0.1:8780/api/product/7",
-    }))];
-    let html = render(&report);
-    assert!(html.contains("<span class=\"sev medium\">medium</span>"));
+fn a_finding_url_matches_an_id_template() {
+    for (template, path, fits) in [
+        ("/api/product/:id", "/api/product/7", true),
+        ("/api/product/{id0}", "/api/product/7", true),
+        ("/api/product/:id.json", "/api/product/7.json", true),
+        ("/api/product/{id0}.json", "/api/product/7.json", true),
+        ("/api/product/{id0}.json", "/api/product/7", false),
+    ] {
+        let mut report = input(vec![row("GET", template)], "");
+        report.findings = vec![finding(json!({
+            "title": "t",
+            "severity": "medium",
+            "category": "vuln",
+            "status": "candidate",
+            "url": format!("http://127.0.0.1:8780{path}"),
+        }))];
+        let html = render(&report);
+        let marked = html.contains("<span class=\"sev medium\">medium</span>");
+        assert_eq!(marked, fits, "{path} on {template}");
+    }
 }
 
 fn svg_part(html: &str) -> &str {

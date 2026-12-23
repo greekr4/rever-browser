@@ -22,13 +22,14 @@ use rever_core::address::normalize_address;
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
 use rever_core::traffic::StoredRequest;
-pub(crate) use rever_core::traffic::hidden_map_endpoint as hidden_endpoint;
+pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 #[cfg(test)]
 use rever_core::traffic::{ListFilter, TrafficStore};
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
+use crate::scan_params::map_row;
 use crate::scan_summary::Summaries;
 use rever_ui_kit::i18n::Lang;
 
@@ -266,7 +267,7 @@ pub(crate) fn report_hosts(
         .filter(|r| {
             rever_api_export::capture::is_api_call(r) && !hidden_endpoint(&r.method, &r.url)
         })
-        .filter_map(rever_analysis::endpoints::endpoint_key)
+        .filter_map(|r| rever_analysis::endpoints::endpoint_key(&map_row(r)))
         .collect();
     for ep in seen {
         if !samples.contains(&ep.key)
@@ -438,12 +439,11 @@ impl SiteCalls {
             if !self.read.insert(row.request_id.clone()) || !site_call(row, target, since, tabs) {
                 continue;
             }
-            let Ok(url) = url::Url::parse(&row.url) else {
+            let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(row))
+            else {
                 continue;
             };
-            let origin = url.origin().ascii_serialization();
             let method = row.method.to_ascii_uppercase();
-            let path = rever_analysis::endpoint_template::template_path(url.path());
             scope_changed |= self
                 .called
                 .entry(origin.clone())
@@ -789,7 +789,7 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
 }
 
 /// What an API scan that started at `since` saw of the capture, without what the
-/// pages did not call ([`page_call`]) or the map hides ([`hidden_endpoint`]).
+/// pages did not call ([`page_call`]) or a report leaves out ([`hidden_endpoint`]).
 pub(crate) fn api_seen(seen: Vec<ApiEndpoint>, since: u64) -> Vec<ApiEndpoint> {
     seen.into_iter()
         .filter(|ep| api_endpoint(ep, since))
@@ -1136,12 +1136,15 @@ fn bare_path(url: &str) -> &str {
 }
 
 /// Whether the scan saw `method url` in traffic. The query is ignored. An `:id` segment
-/// of the map matches any segment, and so does what the script computes ([`ID`]) next to
-/// the text it spells out. [`UNKNOWN_METHOD`] matches any method.
+/// of the map matches any segment (`:id.json` any with that ending), and so does what the
+/// script computes ([`ID`]) next to the text it spells out. [`UNKNOWN_METHOD`] matches
+/// any method.
 fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     let fits = |theirs: &str, ours: &str| {
+        if let Some(ending) = theirs.strip_prefix(":id") {
+            return ours.ends_with(ending);
+        }
         theirs == ours
-            || theirs.starts_with(':')
             || match (ours.split_once(ID), ours.rsplit_once(ID)) {
                 (Some((start, _)), Some((_, end))) => {
                     theirs.len() > start.len() + end.len()
@@ -2103,6 +2106,30 @@ api(`/api/carts/${id}`);"
         );
     }
 
+    #[test]
+    fn a_map_id_joins_the_slot_with_its_own_ending() {
+        let named = |paths: &[&str], path: &str| {
+            let endpoints = paths.iter().map(|path| structure("GET", path)).collect();
+            command_for(&site(ORIGIN, endpoints), "GET", path).map(|e| e.command.path.clone())
+        };
+        let (plain, json) = ("/posts/{id0}", "/posts/{id0}.json");
+        for paths in [[plain, json], [json, plain]] {
+            assert_eq!(named(&paths, "/posts/:id").as_deref(), Some(plain));
+            assert_eq!(named(&paths, "/posts/:id.json").as_deref(), Some(json));
+        }
+        assert_eq!(named(&[json], "/posts/:id"), None);
+        assert_eq!(named(&[plain], "/posts/:id.json"), None);
+    }
+
+    #[test]
+    fn a_call_to_a_json_file_marks_no_source_path_without_the_ending() {
+        let traffic = [seen(ORIGIN, "GET", "/posts/:id.json")];
+        assert!(seen_in(&traffic, "GET", "/posts/7.json"));
+        assert!(seen_in(&traffic, "GET", "/posts/{id}.json"));
+        assert!(!seen_in(&traffic, "GET", "/posts/7"));
+        assert!(!seen_in(&traffic, "GET", "/posts/{id}"));
+    }
+
     fn one_host(site: ShelfSite) -> ApiHosts {
         ApiHosts {
             full: vec![ApiHost {
@@ -2226,9 +2253,12 @@ api(`/api/carts/${id}`);"
             paths.map(|(method, path)| structure(method, path)).into(),
         )];
         for report in [input(&live, &[]), input(&[], &shelf)] {
-            assert_eq!(report.endpoints.len(), 1);
-            assert_eq!(report.endpoints[0].method, "GET");
-            assert_eq!(report.endpoints[0].path, "/api/cart");
+            let rows: Vec<(&str, &str)> = report
+                .endpoints
+                .iter()
+                .map(|row| (row.method.as_str(), row.path.as_str()))
+                .collect();
+            assert_eq!(rows, [("GET", "/api/index.json"), ("GET", "/api/cart")]);
         }
     }
 
@@ -2824,6 +2854,33 @@ api(`/api/carts/${id}`);"
                 ]
             );
             assert_eq!(hosts.others, [("chat.widget.test".to_owned(), 1)]);
+        }
+
+        #[test]
+        fn an_api_of_another_domain_keeps_an_id_with_and_without_json() {
+            let base = "https://data.partner.test";
+            let id = "9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8";
+            let key = [("Authorization", "Bearer site-made-up")];
+            let captured = [
+                tab_call("s1", "GET", "https://api.shop.test/v1/me", PAGE_TAB, &key),
+                tab_call("d1", "GET", &format!("{base}/posts/{id}"), PAGE_TAB, &key),
+                tab_call(
+                    "d2",
+                    "GET",
+                    &format!("{base}/posts/{id}.json"),
+                    PAGE_TAB,
+                    &key,
+                ),
+            ];
+            let paths = ["/posts/{id0}", "/posts/{id0}.json"];
+            let shelf = [site(base, paths.map(|path| structure("GET", path)).into())];
+            let hosts = api_hosts(&shelf, &[], &scan_calls(&captured), WWW);
+            assert_eq!(hosts.full.len(), 1);
+            let shown = hosts.full[0].site.endpoints.iter();
+            assert_eq!(
+                shown.map(|e| e.command.path.as_str()).collect::<Vec<_>>(),
+                paths
+            );
         }
 
         /// The capture of an API scan of `WWW` that started at 100 in `PAGE_TAB`, with
@@ -3487,7 +3544,7 @@ api(`/api/carts/${id}`);"
                 [
                     "13 page(s) under `/article/*` were left out.",
                     "2 page(s) were left out: the page ledger was full.",
-                    "4 framework file(s) and preflight (OPTIONS) call(s) are left out of this map.",
+                    "4 static file(s) and preflight (OPTIONS) call(s) are left out of this map.",
                     "1 endpoint(s) the scan saw on api.shop.test have no command in this map or \
                      the export. The Client shelf keeps the newest 200 of a host.",
                 ]
@@ -3614,7 +3671,7 @@ api(`/api/carts/${id}`);"
             input.framework_label = Lang::En.t("apiScan.report.frameworkFiles").to_owned();
             let html = rever_scan_report::render(&input);
             assert!(
-                html.contains("Framework files and preflights (2)</label>"),
+                html.contains("Static files and preflights (2)</label>"),
                 "{html}"
             );
             // With the switch off one endpoint is counted, and it alone can be summarized.
@@ -3627,7 +3684,7 @@ api(`/api/carts/${id}`);"
             let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
             assert!(!map.contains("OPTIONS /"), "{map}");
             assert!(
-                map.contains("2 framework file(s) and preflight (OPTIONS) call(s)"),
+                map.contains("2 static file(s) and preflight (OPTIONS) call(s)"),
                 "{map}"
             );
             let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
@@ -3680,7 +3737,7 @@ api(`/api/carts/${id}`);"
             let html = rever_scan_report::render(&input);
             let switch = "<input type=\"checkbox\" id=\"show-fw\" class=\"fwbox\" \
                           autocomplete=\"off\" aria-controls=\"fw-rows\"><label for=\"show-fw\" class=\"fwlabel\">\
-                          프레임워크 파일과 사전 요청 (2개)</label>";
+                          정적 파일과 사전 요청 (2개)</label>";
             assert!(html.contains(switch), "{html}");
             assert!(html.contains("#show-fw:not(:checked) ~ section .fw { display:none; }"));
             let block = &html[html
@@ -3700,7 +3757,7 @@ api(`/api/carts/${id}`);"
             assert!(!map.contains("/_next/"), "{map}");
             assert!(
                 map.contains(
-                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                    "2 static file(s) and preflight (OPTIONS) call(s) are left out of this map."
                 ),
                 "{map}"
             );
@@ -3721,11 +3778,11 @@ api(`/api/carts/${id}`);"
             );
             assert!(
                 map.starts_with(
-                    "# API map\n\nThe scan saw only framework files and preflights. They are hidden.\n"
+                    "# API map\n\nThe scan saw only static files and preflights. They are hidden.\n"
                 ),
                 "{map}"
             );
-            assert!(map.contains("2 framework file(s)"), "{map}");
+            assert!(map.contains("2 static file(s)"), "{map}");
         }
 
         #[test]
@@ -3747,15 +3804,15 @@ api(`/api/carts/${id}`);"
             let paths = [
                 "/_next/data/b1/x.json",
                 "/_next/static/chunks/a.js",
+                "/_next/image",
+                "/app.js",
                 "/v1/export.json",
                 "/products.json",
                 "/users/{id0}.json",
-                "/_next/image",
                 "/api/items.JSON",
-                "/app.js",
                 "/api/items",
             ];
-            let kept_paths = &paths[8..];
+            let kept_paths = &paths[4..];
             let files: Vec<ShelfEndpoint> = paths.iter().map(|path| seen_at(path, 100)).collect();
             let shelf = api_shelf(&[site(ORIGIN, files.clone())], 100);
             let page = |path: &str| ApiEndpoint {
@@ -3818,7 +3875,7 @@ api(`/api/carts/${id}`);"
             );
             assert!(
                 map.contains(
-                    "2 framework file(s) and preflight (OPTIONS) call(s) are left out of this map."
+                    "2 static file(s) and preflight (OPTIONS) call(s) are left out of this map."
                 ),
                 "{map}"
             );
@@ -3856,7 +3913,7 @@ api(`/api/carts/${id}`);"
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "프레임워크 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
+                "정적 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");
