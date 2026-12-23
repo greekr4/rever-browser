@@ -23,7 +23,8 @@ use rever_agent::claude_cli_protocol::{
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
-    is_own_cli, own_cli_calls, own_cli_parts, part_revb_command, revb_words,
+    asks_for_more_than_the_line, is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
+    revb_words,
 };
 use serde_json::{Value, json};
 
@@ -315,12 +316,14 @@ fn auto_allowed(request: &Value) -> bool {
 }
 
 /// Whether a chat answers an agent's permission request with yes by itself, whichever
-/// agent it is: the request is for a shell line of the app's own CLI without a risky tool.
+/// agent it is: the request is for a shell line of the app's own CLI without a risky tool,
+/// and for nothing beside the line.
 pub(crate) fn line_runs_without_asking(ask: &Value) -> bool {
     ask.pointer("/toolCall/rawInput/command")
         .and_then(Value::as_str)
         .is_some_and(is_own_cli)
         && !is_risky_tool_request(ask)
+        && !asks_for_more_than_the_line(ask)
 }
 
 /// Remove the wrapper written by older builds, leaving custom launchers alone.

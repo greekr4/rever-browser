@@ -722,12 +722,24 @@ pub fn is_gated_tool_request(req: &Value) -> bool {
     gated_tool_name(req).is_some() || risky_haystack(req).contains("revb")
 }
 
+/// Whether the request is for more than its shell line: codex-acp puts the wider sandbox
+/// permissions a line asks for, or the address of a network approval, beside `command`.
+pub fn asks_for_more_than_the_line(req: &Value) -> bool {
+    raw_input_of(req).is_some_and(|input| {
+        ["additionalPermissions", "url"]
+            .into_iter()
+            .any(|field| input.get(field).is_some_and(|value| !value.is_null()))
+    })
+}
+
 /// The gated tool that "allow for this session" covers on this request: the request is
 /// one call of that tool and nothing else. For a shell line that means its only `revb`
-/// command ([`own_cli_command`]). `None` for every other line: it is asked about each time.
+/// command ([`own_cli_command`]). `None` for every other line, and for one that comes with
+/// [more](asks_for_more_than_the_line): it is asked about each time.
 pub fn session_grant_tool(req: &Value) -> Option<&'static str> {
     let tool = gated_tool_name(req)?;
     let called = match raw_input_of(req).and_then(shell_command_of) {
+        Some(_) if asks_for_more_than_the_line(req) => return None,
         Some(line) => call_of(own_cli_command(line)?)?.0,
         None => template_text(tool_call_of(req)?.get("title")),
     };
@@ -1064,6 +1076,20 @@ mod tests {
             )),
             "allow"
         );
+    }
+
+    #[test]
+    fn a_session_grant_leaves_out_a_call_that_asks_for_more() {
+        let line = "revb call payload_probe '{}'";
+        let tool = |input: Value| session_grant_tool(&req_with("x", line, input)).is_some();
+        assert!(tool(json!({ "command": line, "cwd": "/tmp/w" })));
+        let more = json!({ "network": { "enabled": true }, "fileSystem": null });
+        assert!(!tool(
+            json!({ "command": line, "additionalPermissions": more })
+        ));
+        assert!(!tool(
+            json!({ "command": line, "url": "https://example.com" })
+        ));
     }
 
     #[test]

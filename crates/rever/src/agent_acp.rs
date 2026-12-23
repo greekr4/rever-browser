@@ -605,6 +605,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codex_asks_about_the_apps_own_line_when_it_also_asks_for_more() {
+        for (field, more) in [
+            (
+                "additionalPermissions",
+                json!({ "network": null, "fileSystem": { "write": ["/tmp/other"] } }),
+            ),
+            ("url", json!("https://example.com")),
+        ] {
+            let mut ask = codex_ask("revb list");
+            ask["params"]["toolCall"]["rawInput"][field] = more;
+            let (out, events) = state().handle(&ask);
+            assert!(out.is_empty(), "answered at once: {ask}");
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Permission(_)]),
+                "{field}"
+            );
+        }
+        // A field without a value asks for nothing.
+        let mut ask = codex_ask("revb list");
+        ask["params"]["toolCall"]["rawInput"]["additionalPermissions"] = Value::Null;
+        assert!(state().handle(&ask).1.is_empty());
+    }
+
     /// Stands in for codex-acp 2.14.1 (`AgentMode` and `setSessionMode` in its source): the
     /// modes it offers, and who reviews a request in each. No Codex runs.
     struct Codex {
