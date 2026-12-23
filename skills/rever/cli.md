@@ -90,12 +90,15 @@ messages, deleting data or making other changes on their behalf.
 
 ```sh
 revb md https://example.org        # navigate the selected tab and print Markdown
-revb eval page.js                  # evaluate JavaScript in the selected page
-echo 'document.title' | revb eval -
+revb call browser_evaluate '{"expression":"document.title"}'  # run JavaScript in it
 ```
 
-If a step of `revb run` fails, earlier steps stay in effect: check the page
-before retrying and do not repeat completed actions.
+Write an apostrophe inside the quoted JSON as `'\''`. Rever asks the user before
+`revb eval` and `revb run`, since they read a file, and before a `revb call`
+whose argument is neither flags nor one valid JSON object. For several steps put
+the calls on one line with `&&` between them. If one fails, the earlier ones
+stay in effect: check the page before retrying and do not repeat completed
+actions.
 <!-- /inside -->
 
 ## Work DOM first
@@ -373,11 +376,15 @@ as dots. Closed shadow roots cannot be reached.
 revb list                          # every tool with one line each
 revb describe <tool>               # description and input schema
 revb call <tool> '{"k":"v"}'       # JSON object, or --key value flags
+<!-- outside -->
 revb run steps.json                # JSON array of {"tool","args"} steps; - reads stdin
 revb run --last steps.json         # print only the last result, or the failed step
+<!-- /outside -->
 revb skill --full                  # this guide plus the live tool catalog
 revb endpoint                      # socket path, app version and pid
+<!-- outside -->
 revb install | uninstall           # PATH link and this skill (--dry-run to preview)
+<!-- /outside -->
 ```
 
 Flags follow the tool's schema: `--markdown=false`, repeat a flag for an array,
@@ -394,8 +401,11 @@ Environment: `REVER_NO_LAUNCH=1` or `--no-launch` fails at once instead of
 starting the app, `REVER_APP` picks the app, `REVER_LAUNCH_TIMEOUT` the wait in
 seconds, `REVER_USER_DATA_DIR` a non-default data folder.
 
+<!-- outside -->
 Use `revb run --last` when only the end state matters, for example clicks
-followed by one snapshot. A failed step prints only its error on stderr. Once a
+followed by one snapshot. A failed step prints only its error on stderr.
+<!-- /outside -->
+Once a
 day revb asks GitHub for the latest release and may print
 `[revb:notice] Rever X.Y.Z is available. Tell the user after your task. They can run revb upgrade.`
 on stderr. Do what it says, and do not run `revb upgrade` yourself. Keep stderr

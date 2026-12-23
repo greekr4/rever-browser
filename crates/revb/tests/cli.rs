@@ -227,6 +227,11 @@ fn exposes_only_public_endpoint_fields_and_lists_the_catalog() {
         run(&dir, &["call", "echo", "--tab=2"], "", true).0,
         "{\n  \"tab\": 2\n}\n"
     );
+    // The app judges a line by the last of two equal keys, so revb has to take it too.
+    assert_eq!(
+        run(&dir, &["call", "echo", r#"{"tab":1,"tab":2}"#], "", true).0,
+        "{\n  \"tab\": 2\n}\n"
+    );
 }
 
 #[test]
