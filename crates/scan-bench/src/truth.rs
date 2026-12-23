@@ -36,6 +36,15 @@ pub struct ExpectedEndpoint {
     /// The path as the copy serves it. An id-like segment may be written as any id:
     /// `/users/{id}`, `/users/:id` and `/users/7` are one endpoint.
     pub path: String,
+    /// Where the call goes when that is another origin than the key's `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The GraphQL operation: the entries of one URL differ in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// `websocket` for a WebSocket. Absent for a plain call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// How a page reaches it, for whoever reads the score: `load` when a page calls
     /// it as it opens, `action` when a click, a typed form or a route change does.
     #[serde(default)]
@@ -259,16 +268,35 @@ pub fn on_this_machine(url: &str) -> bool {
 
 /// The local fixtures have one dedicated port each. No address from a key
 /// chooses the server, a command line, or an alternate listener.
-const API_COPIES: [&str; 9] = [
-    "shop", "feed", "admin", "video", "search", "mail", "booking", "map", "board",
+const API_COPIES: [(&str, u16); 15] = [
+    ("shop", 8200),
+    ("feed", 8201),
+    ("admin", 8202),
+    ("video", 8203),
+    ("search", 8204),
+    ("mail", 8205),
+    ("booking", 8206),
+    ("map", 8207),
+    ("board", 8208),
+    ("exchange", 8210),
+    ("tracker", 8211),
+    ("delivery", 8212),
+    ("academy", 8213),
+    ("assistant", 8214),
+    ("portal", 8215),
 ];
 
+/// Whether `port` serves the pages of a copy.
+pub fn is_api_port(port: u16) -> bool {
+    API_COPIES.iter().any(|(_, copy)| *copy == port)
+}
+
 pub fn api_origin(site: &str, url: &str) -> Result<String, String> {
-    let index = API_COPIES
+    let (_, port) = API_COPIES
         .iter()
-        .position(|name| *name == site)
+        .find(|(name, _)| *name == site)
         .ok_or("unknown API copy")?;
-    let origin = format!("http://127.0.0.1:{}", 8200 + index);
+    let origin = format!("http://127.0.0.1:{port}");
     if url != format!("{origin}/") {
         return Err("the key does not name this copy's designated HTTP origin".into());
     }
@@ -302,6 +330,8 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
         let twice = truth.endpoints.iter().any(|other| {
             !std::ptr::eq(other, endpoint)
                 && other.method.eq_ignore_ascii_case(&endpoint.method)
+                && other.origin == endpoint.origin
+                && other.operation == endpoint.operation
                 && (endpoint_key(&other.method, &other.path)
                     == endpoint_key(&endpoint.method, &endpoint.path)
                     || (endpoint_matches(&other.path, &endpoint.path)
@@ -319,7 +349,7 @@ pub fn api_check(truth: &ApiTruth) -> Result<(), String> {
     }
     if !API_COPIES
         .iter()
-        .any(|site| api_origin(site, &truth.url).is_ok())
+        .any(|(site, _)| api_origin(site, &truth.url).is_ok())
     {
         return Err("not on this machine's approved API copy ports".into());
     }
@@ -612,6 +642,9 @@ mod tests {
             id: id.to_owned(),
             method: method.to_owned(),
             path: path.to_owned(),
+            origin: None,
+            operation: None,
+            kind: None,
             how: String::new(),
             note: None,
             danger: false,
@@ -627,6 +660,44 @@ mod tests {
             .is_err()
         );
         assert!(api_check(&with(vec![row("A1", "GET", "/a"), row("A1", "POST", "/b")])).is_err());
+        // Two operations of one URL and one path on two origins are apart.
+        let operation = |id: &str, name: &str| ExpectedEndpoint {
+            operation: Some(name.to_owned()),
+            ..row(id, "POST", "/graphql")
+        };
+        assert!(
+            api_check(&with(vec![
+                operation("A1", "Me"),
+                operation("A2", "Boards")
+            ]))
+            .is_ok()
+        );
+        assert!(api_check(&with(vec![operation("A1", "Me"), operation("A2", "Me")])).is_err());
+        let far = ExpectedEndpoint {
+            origin: Some("http://127.0.0.1:8221".to_owned()),
+            ..row("A2", "GET", "/a")
+        };
+        assert!(api_check(&with(vec![row("A1", "GET", "/a"), far])).is_ok());
+    }
+
+    #[test]
+    fn every_shipped_answer_key_of_a_copy_is_readable_and_checkable() {
+        let mut checked = 0;
+        for (site, _) in API_COPIES {
+            let path = crate::workspace_root()
+                .join("test-fixtures/api-scan-sites")
+                .join(site)
+                .join("ground-truth.json");
+            // The newest copies land one after another: a key that is not there yet waits.
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let truth = api_load(&text).unwrap_or_else(|error| panic!("{site}: {error}"));
+            api_check(&truth).unwrap_or_else(|error| panic!("{site}: {error}"));
+            api_origin(site, &truth.url).unwrap_or_else(|error| panic!("{site}: {error}"));
+            checked += 1;
+        }
+        assert!(checked >= 9, "only {checked} answer keys were read");
     }
 
     #[test]

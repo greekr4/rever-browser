@@ -811,7 +811,7 @@ impl App {
         let origin = url::Url::parse(url).map_err(|e| e.to_string())?;
         if origin.scheme() != "http"
             || origin.host_str() != Some("127.0.0.1")
-            || !matches!(origin.port(), Some(8200..=8208))
+            || !origin.port().is_some_and(truth::is_api_port)
         {
             return Err("the test worker needs an approved local copy".into());
         }
