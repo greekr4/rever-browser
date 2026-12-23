@@ -12,3 +12,7 @@ base64 = "0.22"
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 url = "2"
+
+[dev-dependencies]
+# The processor time of one thread, which std does not tell.
+libc = "0.2"

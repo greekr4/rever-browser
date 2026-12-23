@@ -22,7 +22,7 @@ use rever_agent::claude_cli_protocol::{
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
-    is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
+    is_own_cli, own_cli_calls, own_cli_parts, part_revb_command, revb_words,
 };
 use serde_json::{Value, json};
 
@@ -64,9 +64,9 @@ fn scan_allows(command: &str) -> bool {
     for part in parts {
         // A `cd` or an `echo` is in a line only to keep it readable.
         if let Some(command) = part_revb_command(part) {
-            let mut words = command.split_whitespace();
+            let mut words = revb_words(command).into_iter();
             if !matches!(
-                (words.next(), words.next()),
+                (words.next().as_deref(), words.next().as_deref()),
                 (Some("revb"), Some("call" | "list" | "describe" | "skill"))
             ) {
                 return false;
@@ -172,10 +172,11 @@ fn public_denial(request: &Value) -> Option<&'static str> {
 /// Why a scan refused a tool call. A scan has nobody to ask, so the model is told
 /// the rule and corrects its command in the next turn instead of guessing.
 pub const SCAN_DENIAL: &str = "Not allowed in an unattended scan. Run a tool as one \
-    `revb call` command: no other program, no file, no heredoc, no `revb run`. A leading \
-    `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, grep or jq are \
-    fine. Behind the pipe use short options only (`-C3` or `-r`) with the pattern last \
-    and in quotes and no file name. Put URLs in quotes. \
+    `revb call` command: no other program, no file, no heredoc, no `revb run`. The \
+    argument is one valid JSON object in single quotes, with an apostrophe in it written \
+    as '\\''. A leading `cd <folder> &&`, a trailing `2>&1` and a pipe into head, tail, \
+    grep or jq are fine. Behind the pipe use short options only (`-C3` or `-r`) with the \
+    pattern last and in quotes and no file name. Put URLs in quotes. \
     Example: revb call list_requests '{}'";
 
 /// Why a text session refused a tool call.
@@ -851,7 +852,7 @@ mod tests {
         assert!(scan_allows("revb list"));
         assert!(scan_allows("revb describe finding_add"));
         assert!(scan_allows("revb skill"));
-        assert!(!scan_allows("revb run - <<'EOF'"));
+        assert!(!scan_allows("revb describe - <<'EOF'"));
         assert!(!scan_allows("revb run steps.json"));
         assert!(!scan_allows("/opt/homebrew/bin/revb call list_requests"));
         assert!(!scan_allows("cd /repo && revb call x && curl http://evil"));
@@ -888,13 +889,19 @@ mod tests {
 
     #[test]
     fn a_refused_scan_worker_is_told_the_rule_and_a_chat_asks_its_user() {
-        for scan_worker in [true, false] {
+        let lines = ["revb list | grep -C 3 token", "revb run steps.json"];
+        for (scan_worker, command) in [
+            (true, lines[0]),
+            (true, lines[1]),
+            (false, lines[0]),
+            (false, lines[1]),
+        ] {
             let (mut session, mut echo) = echo_session(false);
             session.scan_worker = scan_worker;
             session.inbox.lock().unwrap().push(json!({
                 "type": "control_request",
                 "request_id": "r1",
-                "request": request("Bash", json!({ "command": "revb list | grep -C 3 token" })),
+                "request": request("Bash", json!({ "command": command })),
             }));
             let events = session.drain();
             let asks = events
@@ -945,6 +952,51 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_asks_before_revb_reads_a_file_or_changes_this_computer() {
+        for command in [
+            "revb run steps.json",
+            "revb run -",
+            "revb eval page.js",
+            "revb eval -",
+            "revb install",
+            "revb uninstall",
+            "revb upgrade",
+            "revb list && revb run steps.json",
+        ] {
+            let request = request("Bash", json!({ "command": command }));
+            assert!(!auto_allowed(&request), "{command}");
+            assert!(!scan_allows(command), "{command}");
+        }
+        // The same work through a tool call runs on.
+        assert!(auto_allowed(&request(
+            "Bash",
+            json!({ "command": "revb call browser_evaluate '{\"expression\":\"document.title\"}'" })
+        )));
+    }
+
+    #[test]
+    fn the_gate_judges_the_words_revb_gets() {
+        for command in [
+            "revb call payload\\_probe '{}'",
+            "revb call replay''_request '{\"overrides\":{\"method\":\"POST\"}}'",
+            // Not one JSON object: revb would refuse it too.
+            "revb call list_requests '{\"limit\":5'",
+            "revb call list_requests '{}' '{}'",
+        ] {
+            let request = request("Bash", json!({ "command": command }));
+            assert!(!auto_allowed(&request), "{command}");
+        }
+        assert!(!scan_allows("revb call list_requests '{\"limit\":5'"));
+        assert!(!scan_allows("revb call list_requests '{}' '{}'"));
+        assert!(scan_allows("revb 'call' list_requests '{}'"));
+        // An allow list reads the tool the same way.
+        assert!(!allow_list_allows(
+            "revb 'call' payload_probe '{}'",
+            crate::scan::EXPLORE_TOOLS
+        ));
+    }
+
+    #[test]
     fn a_public_worker_call_needs_its_own_tab() {
         let public = crate::scan::EXPLORE_TOOLS_PUBLIC;
         for refused in [
@@ -952,6 +1004,9 @@ mod tests {
             "revb call browser_click --ref r3",
             "revb call list_endpoints '{\"all\":true,\"tab\":2}'",
             "revb call list_endpoints '{\"host\":\"bank\",\"tab\":2}'",
+            "revb call list_endpoints '{\"tab\":2,\"a\":\"'\\\",\\\"host\\\":\\\"bank'\"}'",
+            "revb call list_endpoints '{\"tab\":2,\"all\":false,\"all\":true}'",
+            "revb call browser_snapshot '{\"tab\":2,\"tab\":null}'",
             "revb call list_endpoints '{}'",
         ] {
             assert!(!allow_list_allows(refused, public), "{refused}");
@@ -964,6 +1019,7 @@ mod tests {
         for allowed in [
             "revb call browser_click '{\"tab\":2,\"ref\":\"r3\"}'",
             "revb call list_endpoints '{\"tab\":2,\"limit\":20}'",
+            "revb call browser_type '{\"tab\":2,\"ref\":\"r3\",\"text\":\"it'\\''s\"}'",
         ] {
             assert!(allow_list_allows(allowed, public), "{allowed}");
         }
