@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 575" width="560" height="575" role="img" aria-label="Rever와 Chrome과 MCP 서버 두 개의 벤치마크" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 575" width="560" height="575" role="img" aria-label="Rever Browser와 Chrome과 MCP 서버 두 개의 벤치마크" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <text x="0" y="17" fill="#191919" font-size="18" font-weight="600" text-anchor="start">메모리 사용량</text>
 <text x="0" y="40" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">브라우저 5개 동시 실행</text>
-<text x="172" y="76" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever</text>
+<text x="172" y="76" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
 <path d="M182 63h133.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-133.2z" fill="#257de0"/>
 <text x="327.2225777550237" y="77" fill="#191919" font-size="15" font-weight="600" text-anchor="start">3.8 GB</text>
 <text x="172" y="106" fill="#59636e" font-size="15" font-weight="400" text-anchor="end">Chrome</text>
@@ -16,7 +16,7 @@
 <path d="M181.5 59V177" stroke="#c2c2c2" stroke-width="1"/>
 <text x="0" y="226" fill="#191919" font-size="18" font-weight="600" text-anchor="start">시작 시간</text>
 <text x="0" y="249" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">실행부터 로컬 페이지 로드까지 (10회 중앙값)</text>
-<text x="172" y="285" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever</text>
+<text x="172" y="285" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
 <path d="M182 272h113.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-113.5z" fill="#257de0"/>
 <text x="307.5108538350217" y="286" fill="#191919" font-size="15" font-weight="600" text-anchor="start">0.29초</text>
 <text x="172" y="315" fill="#59636e" font-size="15" font-weight="400" text-anchor="end">Chrome</text>
@@ -31,7 +31,7 @@
 <path d="M181.5 268V386" stroke="#c2c2c2" stroke-width="1"/>
 <text x="0" y="435" fill="#191919" font-size="18" font-weight="600" text-anchor="start">토큰 사용량</text>
 <text x="0" y="458" fill="#59636e" font-size="14" font-weight="400" text-anchor="start">위키백과 작업 1건당 도구 응답</text>
-<text x="172" y="494" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever</text>
+<text x="172" y="494" fill="#191919" font-size="15" font-weight="600" text-anchor="end">Rever Browser</text>
 <path d="M182 481h12.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-12.8z" fill="#257de0"/>
 <text x="206.8" y="495" fill="#191919" font-size="15" font-weight="600" text-anchor="start">~24,000</text>
 <text x="172" y="524" fill="#59636e" font-size="15" font-weight="400" text-anchor="end">Playwright MCP</text>
