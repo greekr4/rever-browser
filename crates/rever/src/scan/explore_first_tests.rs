@@ -250,8 +250,27 @@ fn a_scan_whose_fences_are_not_in_place_goes_on_without_explorers() {
         !asked.iter().any(|asked| asked == "start explore"),
         "{asked:?}"
     );
-    assert!(asked.iter().any(|asked| asked == "start page"), "{asked:?}");
     assert!(asked.iter().any(|asked| asked == "release"), "{asked:?}");
+    // The order without explorers: the page agents, then the probes.
+    let at = |step: &str| asked.iter().position(|asked| asked.starts_with(step));
+    assert!(at("start page") < at("probe"), "{asked:?}");
+    assert!(at("start page").is_some(), "{asked:?}");
+}
+
+#[test]
+fn the_answer_of_the_start_decides_what_the_explorers_hold() {
+    // A name no other test marks.
+    let target = "https://shop.lab-while-exploring.test/";
+    let mut scan = ScanRun::red_team_exploring(target);
+    let _lab = lab_hosts_for_test(&[target]);
+    assert_eq!(
+        (
+            scan.holds_fence(),
+            scan.explore_tools(),
+            scan.target_as_started()
+        ),
+        (true, EXPLORE_TOOLS_PUBLIC, false)
+    );
 }
 
 /// An explorer on `url` whose session ended with `error`, on its try number `attempts`.
@@ -301,6 +320,7 @@ fn explorers_that_all_die_end_the_exploring_and_not_the_scan() {
         stage.scan.pool.push(dead(name, 1, "usage limit reached"));
     }
     stage.scan.queue.push_back(Job::new(page("g")));
+    stage.scan.queue_page(page("found/on/the/way"));
     stage.asked.clear();
     let warnings = stage.scan.warnings;
     let asked = stage.run();
@@ -315,6 +335,36 @@ fn explorers_that_all_die_end_the_exploring_and_not_the_scan() {
     );
     assert!(!stage.scan.stop_asked());
     assert!(stage.scan.warnings > warnings);
+    // No tile waits for a page nobody opens any more.
+    let left = stage.scan.tabs.iter();
+    assert_eq!(
+        left.filter(|tile| tile.status == TabStatus::Opening)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_stop_while_the_explorers_tabs_close_says_what_they_did_once() {
+    let mut stage = exploring(&[page("cart")]);
+    while stage.scan.phase != Phase::ExploreClosing {
+        stage.step();
+    }
+    stage.scan.stop();
+    stage.run();
+    let said = stage.scan.log.iter();
+    assert_eq!(
+        said.filter(|line| line.text.starts_with("Explore used"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_target_has_one_tile_whatever_spelling_the_discovery_gave_it() {
+    let mut stage = Stage::discovered(red_team(true), &["http://127.0.0.1:8099".to_owned()]);
+    stage.run();
+    assert_eq!(stage.scan.tabs.len(), 1, "{:?}", stage.scan.links);
 }
 
 #[test]

@@ -1162,6 +1162,10 @@ pub struct ScanRun {
     explore: bool,
     /// A Red Team scan explores before its page workers start ([`Self::plan_explore`]).
     explore_first: bool,
+    /// Whether the target's writes were to be held ([`holds_write_fence`]) when the user
+    /// started the scan. The user answered for that, and the agents before the exploring
+    /// phase can change the lab list.
+    writes_held: bool,
     /// The most pages that phase takes. `None` is no limit.
     explore_pages: Option<u32>,
     /// The page workers of a Red Team scan that explored first have not started yet.
@@ -1338,6 +1342,7 @@ impl ScanRun {
             quiet: None,
             explore: false,
             explore_first: false,
+            writes_held: false,
             explore_pages: None,
             pages_due: false,
             tabs_closed: None,
@@ -1435,6 +1440,7 @@ impl ScanRun {
             && self.purpose == ScanPurpose::RedTeam
             && self.intensity == "full"
             && may_explore(&self.target, confirmed);
+        self.writes_held = holds_write_fence(&self.target);
         self.explore_pages = pages;
     }
 
@@ -1471,7 +1477,16 @@ impl ScanRun {
     /// Whether this scan holds writes back now: an API scan of a public host, and a Red
     /// Team scan of one while it explores.
     pub fn holds_fence(&self) -> bool {
-        (self.purpose == ScanPurpose::ApiScan || self.explore) && holds_write_fence(&self.target)
+        match self.purpose {
+            ScanPurpose::ApiScan => holds_write_fence(&self.target),
+            ScanPurpose::RedTeam => self.explore && self.writes_held,
+        }
+    }
+
+    /// Whether the target is still what the user started a Red Team scan on: a host whose
+    /// writes are held, or one whose writes go through.
+    pub fn target_as_started(&self) -> bool {
+        self.purpose == ScanPurpose::ApiScan || self.writes_held == holds_write_fence(&self.target)
     }
 
     /// What an API scan reports of its map: what the pages called
@@ -3356,7 +3371,12 @@ impl ScanRun {
             // The app took the fences, or it could not and the scan does not explore.
             Phase::ExploreOpening if self.explore => self.enter_explore(&mut actions),
             Phase::ExploreOpening => {
-                self.unanswered("explore", Some("the fences were not in place".to_owned()));
+                let why = if self.target_as_started() {
+                    "the fences were not in place"
+                } else {
+                    "the target is not what it was at the start: whether its writes are held changed"
+                };
+                self.unanswered("explore", Some(why.to_owned()));
                 self.leave_explore(spawn, captured, &mut actions);
             }
             Phase::ExploreClosing
@@ -3827,10 +3847,16 @@ impl ScanRun {
     /// and open the tabs of the first explorers.
     fn enter_explore(&mut self, actions: &mut Vec<ScanAction>) {
         let mut pages: Vec<String> = Vec::new();
+        let target = page_key(&self.target);
+        if self.purpose == ScanPurpose::RedTeam
+            && let Some(link) = self.links.iter_mut().find(|link| page_key(link) == target)
+        {
+            // One spelling, so that the page agent after the explorers finds its tile.
+            link.clone_from(&self.target);
+        }
         let mut start = self.links.clone();
         if self.purpose == ScanPurpose::RedTeam {
             // The discovery may have left the target out, or named it in another spelling.
-            let target = page_key(&self.target);
             start.retain(|link| page_key(link) != target);
             start.insert(0, self.target.clone());
             start.truncate(self.explore_limit().map_or(usize::MAX, |max| max as usize));
@@ -3886,7 +3912,10 @@ impl ScanRun {
         }
         // No page found from here on is queued.
         self.explore_pages = Some(0);
-        self.queue.clear();
+        // A tile left on Opening would keep the phase waiting for its tab.
+        for job in std::mem::take(&mut self.queue) {
+            self.mark_tile(&job.url, TabStatus::Skipped, 0);
+        }
         self.passed.clear();
         self.unanswered(
             "explore",
@@ -3921,7 +3950,7 @@ impl ScanRun {
         captured: &[CapturedRequest],
         actions: &mut Vec<ScanAction>,
     ) {
-        self.explore = false;
+        let explored = std::mem::take(&mut self.explore);
         // A pool the model's service made narrower stays narrow.
         self.parallel = self.parallel.min(*MAX_PARALLEL);
         self.quiet = None;
@@ -3939,7 +3968,8 @@ impl ScanRun {
         if !hosts.is_empty() {
             actions.push(ScanAction::AddScopeHosts(hosts));
         }
-        if self.aggressive {
+        // Without explorers the probes come after the page agents, as they always did.
+        if self.aggressive && explored {
             self.pages_due = true;
             self.enter_probes(spawn, captured, actions);
         } else {
@@ -4239,7 +4269,9 @@ impl ScanRun {
 
     fn start_report(&mut self) {
         // A Red Team scan said it when its explorers ended.
-        if self.purpose == ScanPurpose::ApiScan || self.explore {
+        if self.purpose == ScanPurpose::ApiScan
+            || (self.explore && self.phase != Phase::ExploreClosing)
+        {
             self.log_explored();
         }
         self.log(LineKind::Phase, "Writing report", None);

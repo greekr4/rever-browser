@@ -190,10 +190,14 @@ impl ScanHold {
     /// explored), the write fence of a public target, and for an exploring scan the
     /// strict fence and its tools in `allow`. A hold still in
     /// `slot` from an earlier scan is given back first. A scan whose fences are not
-    /// in place afterwards does not explore.
+    /// in place afterwards does not explore, nor does one whose target changed since the
+    /// user started it ([`crate::scan::ScanRun::target_as_started`]).
     fn take(slot: &mut Option<Self>, scan: &mut crate::scan::ScanRun, allow: &ToolAllow) {
         if let Some(stale) = slot.take() {
             stale.release(allow);
+        }
+        if !scan.target_as_started() {
+            scan.set_explore(false, false);
         }
         let (fence, explore) = (scan.holds_fence(), scan.explores());
         if !fence && !explore {
@@ -2283,6 +2287,19 @@ mod slot_tests {
         // An agent's launch and the Start of a scan nobody asked about never explore a
         // public target.
         assert!(!crate::scan::may_explore(target, false));
+    }
+
+    #[test]
+    fn a_target_that_became_a_lab_host_after_the_start_is_not_explored() {
+        // A name no other test marks.
+        let target = "https://shop.lab-after-start.test/";
+        let mut scan = crate::scan::ScanRun::red_team_exploring(target);
+        assert!(scan.explores());
+        // An agent of the first phases marks it, which lifts the write fence there.
+        let _lab = crate::scan::lab_hosts_for_test(&[target]);
+        let (mut hold, allow) = (None, ToolAllow::default());
+        ScanHold::take(&mut hold, &mut scan, &allow);
+        assert!(!scan.explores() && hold.is_none() && lock_allow(&allow).is_none());
     }
 
     #[test]
