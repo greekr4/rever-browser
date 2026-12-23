@@ -11,6 +11,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes::Aes128;
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
@@ -465,8 +466,13 @@ impl Snapshot {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("rever-cookies-{}-{nanos}", std::process::id()));
+        // The clock counts in microseconds here, and two imports can read the same time.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rever-cookies-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         // 0700: the copy holds the user's (still encrypted) cookies.
         std::fs::DirBuilder::new()
             .mode(0o700)
