@@ -2116,7 +2116,7 @@ mod tests {
         assert_eq!(action, "navigated to https://b.test/x");
         assert!(rest.contains("button \"Save\" [ref=r1]"));
         assert!(
-            rest.contains("\n\n--- no XHR/Fetch requests triggered by this action (since="),
+            rest.contains("\n\n--- no API requests triggered by this action (since="),
             "{rest}"
         );
         assert_eq!(browser.calls()[0], "navigate:https://b.test/x");

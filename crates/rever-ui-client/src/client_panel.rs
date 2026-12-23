@@ -663,6 +663,15 @@ impl ClientPanel {
                     .text_size(px(11.0))
                     .child(command.path.clone()),
             )
+            .when(!command.kind.is_call(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_dim)
+                        .child(command.kind.to_string()),
+                )
+            })
             .when(endpoint.last_status != 0, |row| {
                 row.child(
                     div()

@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use rever_core::call_kind::CallKind;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -124,6 +125,15 @@ pub struct CliCommand {
     pub desc: String,
     pub method: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "CallKind::is_call")]
+    pub kind: CallKind,
+    /// A socket's or a stream's address that answered a plain call too: Socket.IO asks
+    /// its address before it opens the socket there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub also_called: bool,
+    /// A call sent a multipart form. Its fields are not kept here, so none can be built.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multipart: bool,
     pub effect: CliEffect,
     pub evidence_request_ids: Vec<String>,
     #[serde(deserialize_with = "saved_flags")]
@@ -156,6 +166,13 @@ pub struct CliCommand {
         skip_serializing_if = "Option::is_none"
     )]
     pub extract: Option<CliExtract>,
+}
+
+impl CliCommand {
+    /// Whether a request to it gets an answer that ends.
+    pub fn answers(&self) -> bool {
+        !self.kind.is_open_ended() || self.also_called
+    }
 }
 
 /// The header a browser library adds to an XHR, and the one value kept for it.
@@ -205,6 +222,8 @@ pub struct CapturedCall {
     pub request_id: String,
     pub method: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "CallKind::is_call")]
+    pub kind: CallKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1252,6 +1271,10 @@ struct Cluster {
     method: String,
     origin: String,
     template: String,
+    kind: CallKind,
+    /// A call that ends was seen.
+    answers: bool,
+    multipart: bool,
     first_index: usize,
     count: usize,
     last_status: u16,
@@ -1365,11 +1388,13 @@ enum PostBody {
     /// Top-level entries of a JSON object: the text of each value (None for a null,
     /// an object or an array) and the kind its JSON type gives.
     Json(Vec<(String, Option<String>, CliParamKind)>),
+    /// Its parts are no `name=value` pairs, and a file's bytes would read as names.
+    Multipart,
     /// Empty, or a body that is not a field map.
     Other,
 }
 
-fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
+fn read_post(post: &str, headers: Option<&Record<String>>, kind: CallKind) -> PostBody {
     if post.is_empty() {
         return PostBody::Other;
     }
@@ -1378,6 +1403,19 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
         .flatten()
         .find(|(key, _)| key.to_lowercase() == "content-type")
         .map_or("", |(_, value)| value.as_str());
+    let is = |media: &str| {
+        content_type
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with(media)
+    };
+    if is("multipart/") {
+        return PostBody::Multipart;
+    }
+    // A page's form that is sent as plain text writes its values without any escape.
+    if kind == CallKind::Form && is("text/plain") {
+        return PostBody::Other;
+    }
     if content_type.contains("application/x-www-form-urlencoded")
         || (!js_trim(post).starts_with('{') && post.contains('='))
     {
@@ -1402,6 +1440,8 @@ fn read_post(post: &str, headers: Option<&Record<String>>) -> PostBody {
 
 fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[&str]) {
     cluster.count += 1;
+    cluster.kind = cluster.kind.max(call.kind);
+    cluster.answers |= !call.kind.is_open_ended();
     cluster.last_status = call.status.unwrap_or(cluster.last_status);
     cluster.ids.push(call.request_id.clone());
     if looks_json(call) {
@@ -1444,7 +1484,8 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     }
     cluster.raw_for_effect.push('\n');
     cluster.raw_for_effect.push_str(post);
-    match read_post(post, headers) {
+    match read_post(post, headers, call.kind) {
+        PostBody::Multipart => cluster.multipart = true,
         PostBody::Form(pairs) => add_fields(&mut cluster.form_body, pairs),
         PostBody::Json(entries) => add_kinds(
             &mut cluster.json_body,
@@ -1537,7 +1578,9 @@ pub(crate) fn compile_shaped(
                     call.mime_type.as_deref(),
                     call.response_body.as_deref(),
                 ));
-        if dropped || static_asset(&path) {
+        // A form, a file, a stream or a socket was told by its request and answer: the
+        // type and the name of its address say nothing more.
+        if call.kind.is_call() && (dropped || static_asset(&path)) {
             continue;
         }
         let method = if call.method.is_empty() {
@@ -1684,6 +1727,9 @@ pub(crate) fn compile_shaped(
             ),
             method: cluster.method,
             path: cluster.template,
+            also_called: cluster.kind.is_open_ended() && cluster.answers,
+            multipart: cluster.multipart,
+            kind: cluster.kind,
             evidence_request_ids: cluster.ids,
             params,
             query: to_params(&cluster.query, false),
@@ -1824,7 +1870,7 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
             take(&key, &value);
         }
         let post = call.request_post_data.as_deref().unwrap_or("");
-        match read_post(post, call.request_headers.as_ref()) {
+        match read_post(post, call.request_headers.as_ref(), CallKind::Call) {
             PostBody::Form(pairs) => {
                 for (key, value) in pairs {
                     take(&key, &value);
@@ -1838,7 +1884,7 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
                 }
             }
             // A body that is not a field map adds no example values.
-            PostBody::Other => {}
+            PostBody::Multipart | PostBody::Other => {}
         }
     }
     js_key_order(out)
@@ -1892,6 +1938,9 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     for command in commands {
         lines.push(command.name.clone());
         lines.push(format!("  {} {}", command.method, command.path));
+        if !command.kind.is_call() {
+            lines.push(format!("  kind: {}", command.kind));
+        }
         lines.push(format!("  effect: {}", command.effect));
         if let Some(extract) = &command.extract {
             lines.push(format!(
@@ -2645,6 +2694,9 @@ mod tests {
             response_pointers: Vec::new(),
             headers: Record::new(),
             extract: None,
+            kind: CallKind::Call,
+            also_called: false,
+            multipart: false,
         }
     }
 

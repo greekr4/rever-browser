@@ -1,21 +1,15 @@
-//! Groups captured XHR/Fetch requests
+//! Groups captured API requests
 //! into endpoints and formats the list for the agent.
 
 use std::collections::HashMap;
 
+use rever_core::call_kind::call_kind;
 use rever_core::traffic::StoredRequest;
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
 use url::Url;
 
 use crate::endpoint_template::template_path;
-
-// Same set the renderer's API map aggregates — documents, assets and pings are not endpoints.
-pub const API_TYPES: [&str; 2] = ["XHR", "Fetch"];
-
-pub(crate) fn is_api_type(resource_type: &str) -> bool {
-    API_TYPES.contains(&resource_type)
-}
 
 /// `new URL(url).origin`: "null" for schemes without one.
 fn origin_of(url: &Url) -> String {
@@ -46,14 +40,14 @@ pub struct EndpointSummary {
     pub last_seen: u64,
 }
 
-/// Group XHR/Fetch requests by method + origin + templated path, most-called first.
+/// Group API requests ([`call_kind`]) by method + origin + templated path, most-called first.
 pub fn summarize_endpoints<'a>(
     reqs: impl IntoIterator<Item = &'a StoredRequest>,
 ) -> Vec<EndpointSummary> {
     let mut eps: Vec<EndpointSummary> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for r in reqs {
-        if !is_api_type(&r.resource_type) {
+        if call_kind(r).is_none() {
             continue;
         }
         let Some((origin, path)) = endpoint_parts(r) else {
@@ -138,7 +132,7 @@ pub fn format_endpoints(
     };
     if eps.is_empty() {
         let site = scope.map_or(String::new(), |s| format!(" for site {}", s.site));
-        return format!("No XHR/Fetch endpoints captured yet{site}.{hidden}");
+        return format!("No API endpoints captured yet{site}.{hidden}");
     }
     let lines: Vec<String> = eps
         .iter()
@@ -214,7 +208,39 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_xhr_and_fetch() {
+    fn a_form_post_and_a_file_are_endpoints_of_their_site() {
+        let typed = |id: &str, method: &str, url: &str, kind: &str| StoredRequest {
+            method: method.into(),
+            resource_type: kind.into(),
+            ..at(id, url)
+        };
+        let reqs = [
+            typed("1", "GET", "https://example.com/desk", "Document"),
+            typed("2", "POST", "https://example.com/desk", "Document"),
+            StoredRequest {
+                status: Some(200),
+                mime_type: Some("text/csv".into()),
+                ..typed("3", "GET", "https://example.com/list", "Document")
+            },
+        ];
+        let split = split_by_site(&reqs, Some("https://example.com/"));
+        assert_eq!(split.other.len(), 0);
+        let mut keys: Vec<String> = summarize_endpoints(split.same)
+            .iter()
+            .map(|ep| format!("{} {}{}", ep.method, ep.origin, ep.path))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "GET https://example.com/list",
+                "POST https://example.com/desk",
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_no_part_of_a_page() {
         let eps = summarize_endpoints(&[
             StoredRequest {
                 resource_type: "Image".into(),
@@ -271,7 +297,7 @@ mod tests {
 
     #[test]
     fn returns_notice_when_no_endpoints() {
-        assert!(format_endpoints(&[], 50, None).contains("No XHR/Fetch"));
+        assert!(format_endpoints(&[], 50, None).contains("No API endpoints"));
     }
 
     #[test]
@@ -455,7 +481,7 @@ mod tests {
         };
         assert_eq!(
             format_endpoints(&[], 50, Some(&scope)),
-            "No XHR/Fetch endpoints captured yet for site example.com."
+            "No API endpoints captured yet for site example.com."
         );
     }
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
+use rever_core::call_kind::call_kind;
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
 use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
@@ -165,26 +166,11 @@ fn versioned(mut site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     Ok(site)
 }
 
-/// A HAR without resource types labels streams and binary fetches as Other.
+/// Whether the captured request is a call of the site's API: one of a [`CallKind`], or a
+/// JSONP script.
 pub fn is_api_call(row: &StoredRequest) -> bool {
-    let kind = &row.resource_type;
-    kind.eq_ignore_ascii_case("xhr")
-        || kind.eq_ignore_ascii_case("fetch")
-        || (kind.eq_ignore_ascii_case("other")
-            && row.request_headers.as_ref().is_some_and(|headers| {
-                headers.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("sec-fetch-dest")
-                        && value.trim().eq_ignore_ascii_case("empty")
-                })
-            }))
-        || ((kind.eq_ignore_ascii_case("other") || kind.eq_ignore_ascii_case("eventsource"))
-            && row.method.eq_ignore_ascii_case("GET")
-            && row
-                .mime_type
-                .as_deref()
-                .and_then(|mime| mime.split(';').next())
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")))
-        || (kind.eq_ignore_ascii_case("script")
+    call_kind(row).is_some()
+        || (row.resource_type.eq_ignore_ascii_case("script")
             && row.url.contains('?')
             && url::Url::parse(&row.url).is_ok_and(|url| {
                 // A base64 body is not read here: JSONP is text.
@@ -227,6 +213,7 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
         request_id: row.request_id.clone(),
         method: row.method.clone(),
         url: row.url.clone(),
+        kind: call_kind(row).unwrap_or_default(),
         resource_type: Some(row.resource_type.clone()),
         status: row.status,
         mime_type: row.mime_type.clone(),
@@ -354,11 +341,11 @@ mod tests {
                 &[row("empty"), row("image"), row("document")],
             );
             let capture = Capture::load(&path).expect("reads the HAR");
-            assert_eq!(capture.calls.len(), 1);
-            assert_eq!(
-                capture.sites[0].endpoints[0].command.path,
-                "/records/{id0}.bin"
-            );
+            // The script's fetch and the file the user opened. The picture is part of a page.
+            assert_eq!(capture.calls.len(), 2);
+            let command = &capture.sites[0].endpoints[0].command;
+            assert_eq!(command.path, "/records/{id0}.bin");
+            assert_eq!(command.kind, rever_core::call_kind::CallKind::Download);
         }
 
         #[test]
@@ -551,10 +538,12 @@ mod tests {
         #[test]
         fn a_capture_without_a_site_is_an_error() {
             let scratch = Scratch::new("capture-empty");
+            let mut page = entry(Some("document"), "GET", "https://a.test/", 200);
+            page["response"]["content"]["mimeType"] = Value::from("text/html");
             let path = har(
                 scratch.path(),
                 &[
-                    entry(Some("document"), "GET", "https://a.test/", 200),
+                    page,
                     entry(Some("xhr"), "GET", "https://a.test/api/pending", 0),
                 ],
             );

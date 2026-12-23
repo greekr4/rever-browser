@@ -19,6 +19,7 @@ use gpui::{
 };
 use rever_analysis::endpoints::{endpoint_parts, site_of};
 use rever_cli_spec::cli_spec::{answer_shape, fold_values};
+use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -150,6 +151,7 @@ pub struct ApiEndpoint {
     pub host: String,
     pub path: String,
     pub method: String,
+    pub kind: CallKind,
     pub count: usize,
     pub last_request_id: String,
     /// Epoch milliseconds of the last request.
@@ -169,6 +171,7 @@ pub struct Arrival {
     pub tab_id: Option<u64>,
     /// The endpoint's [`ApiEndpoint::key`].
     pub key: String,
+    pub kind: CallKind,
     pub status: Option<u16>,
 }
 
@@ -208,11 +211,9 @@ impl Folded {
     /// that, or an address that is not there.
     pub fn is_noise(&self, row: &ApiEndpoint) -> bool {
         rever_core::traffic::only_missing(&row.statuses)
-            || self
-                .noise
-                .get(&row.key)
-                .copied()
-                .unwrap_or_else(|| rever_core::traffic::hidden_map_endpoint(&row.method, &row.path))
+            || self.noise.get(&row.key).copied().unwrap_or_else(|| {
+                rever_core::traffic::hidden_map_endpoint(row.kind, &row.method, &row.path)
+            })
     }
 }
 
@@ -320,6 +321,7 @@ impl EndpointMap {
                 request_id: request.request_id.clone(),
                 tab_id: request.tab_id,
                 key: key.clone(),
+                kind: call_kind(request).unwrap_or_default(),
                 status: request.status,
             });
             if self.folding && request.method.eq_ignore_ascii_case("GET") {
@@ -336,10 +338,12 @@ impl EndpointMap {
             return;
         }
         let before = std::mem::replace(&mut counted.status, request.status);
+        let kind = call_kind(request).unwrap_or_default();
         // The bucket may have been dropped since the request was counted.
         let Some(bucket) = self.buckets.iter_mut().find(|ep| ep.key == counted.key) else {
             return;
         };
+        bucket.kind = bucket.kind.max(kind);
         // a request that reports another status moves its one call there
         if let Some(old) = before {
             for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
@@ -384,9 +388,11 @@ impl EndpointMap {
     /// Count `request` into its bucket and return the bucket's key.
     fn count(&mut self, request: &StoredRequest, origin: String, path: String) -> String {
         let key = format!("{} {origin}{path}", request.method);
+        let kind = call_kind(request).unwrap_or_default();
         match self.buckets.iter_mut().find(|ep| ep.key == key) {
             Some(hit) => {
                 hit.count += 1;
+                hit.kind = hit.kind.max(kind);
                 hit.last_request_id = request.request_id.clone();
                 hit.last_seen = request.started_at;
             }
@@ -401,6 +407,7 @@ impl EndpointMap {
                     origin,
                     path,
                     method: request.method.clone(),
+                    kind,
                     count: 1,
                     last_request_id: request.request_id.clone(),
                     last_seen: request.started_at,
@@ -559,6 +566,7 @@ impl EndpointMap {
             };
             let row = &mut folded.endpoints[index];
             row.count += ep.count;
+            row.kind = row.kind.max(ep.kind);
             row.auth |= ep.auth;
             if ep.last_seen >= row.last_seen {
                 row.last_seen = ep.last_seen;
@@ -582,7 +590,7 @@ impl EndpointMap {
         for ep in &self.buckets {
             let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
             if rows_folded.contains(row) {
-                let noise = rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
+                let noise = rever_core::traffic::hidden_map_endpoint(ep.kind, &ep.method, &ep.path);
                 *folded.noise.entry(row.clone()).or_insert(true) &= noise;
             }
         }
@@ -2571,6 +2579,7 @@ mod tests {
                     host: String::new(),
                     path: "/users/:id".into(),
                     method: "GET".into(),
+                    kind: CallKind::Call,
                     count: 2,
                     last_request_id: "r2".into(),
                     last_seen: 1_001,
@@ -2584,6 +2593,7 @@ mod tests {
                     host: String::new(),
                     path: "/users/:id".into(),
                     method: "POST".into(),
+                    kind: CallKind::Call,
                     count: 1,
                     last_request_id: "r3".into(),
                     last_seen: 1_002,
@@ -2868,6 +2878,7 @@ mod tests {
         let arrived = |id: &str, key: &str, status: Option<u16>, tab_id| Arrival {
             request_id: id.into(),
             key: key.into(),
+            kind: CallKind::Call,
             status,
             tab_id,
         };
@@ -3292,8 +3303,9 @@ mod tests {
             endpoint("GET", "https://api.a.test", "/api/me", 1),
             endpoint("GET", "https://b.test", "/_next/data/b1/home.json", 1),
         ];
-        let noise =
-            |ep: &ApiEndpoint| rever_core::traffic::hidden_map_endpoint(&ep.method, &ep.path);
+        let noise = |ep: &ApiEndpoint| {
+            rever_core::traffic::hidden_map_endpoint(ep.kind, &ep.method, &ep.path)
+        };
         assert_eq!(hidden_count(&all, "a.test", noise), 2);
         assert_eq!(hidden_count(&all, "b.test", noise), 1);
     }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use rever_core::call_kind::CallKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Url, form_urlencoded};
@@ -72,8 +73,8 @@ pub struct ShelfEndpoint {
 impl ShelfEndpoint {
     /// A report-only row for an observed path with no compiled command. It
     /// supplies the path flags but carries no captured fields or example. An id in
-    /// `path` is written `:id`, or `:id.json` when it has that ending.
-    pub fn report_only(method: &str, path: &str, last_seen: u64) -> Self {
+    /// `path` is written `:id`, with what stands after it (`:id.json`, `:id:state`).
+    pub fn report_only(method: &str, path: &str, kind: CallKind, last_seen: u64) -> Self {
         let mut index = 0;
         let path = path
             .split('/')
@@ -97,6 +98,9 @@ impl ShelfEndpoint {
             command: CliCommand {
                 name: format!("{method} {path}"),
                 method: method.to_owned(),
+                kind,
+                also_called: false,
+                multipart: false,
                 params: path_params(&path),
                 path,
                 effect: CliEffect::Unknown,
@@ -194,7 +198,11 @@ impl ShelfEndpoint {
     }
 
     fn merge(&mut self, newer: CliCommand) {
+        let answers = self.command.answers() || newer.answers();
         let command = &mut self.command;
+        command.kind = command.kind.max(newer.kind);
+        command.also_called = command.kind.is_open_ended() && answers;
+        command.multipart |= newer.multipart;
         union(&mut command.query, newer.query);
         union(&mut command.headers, newer.headers);
         for (name, value) in newer.fixed_headers {
@@ -456,14 +464,22 @@ impl ShelfSite {
 
     /// A site as this compiler would have made it: a record an older one wrote can
     /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
-    /// route joins the one it belongs to, and a saved request follows it.
+    /// route joins the one it belongs to, and a saved request follows it. The older one
+    /// also read the parts of a multipart form as fields, whose names hold line breaks.
     pub fn tidy(&mut self) {
         let mut moved: Vec<(String, String, String)> = Vec::new();
         for mut endpoint in std::mem::take(&mut self.endpoints) {
             let original = endpoint.command.name.clone();
             let command = &mut endpoint.command;
-            if static_asset(&command.path) {
+            if command.kind.is_call() && static_asset(&command.path) {
                 continue;
+            }
+            let form = command.body.as_mut().and_then(|body| body.form.as_mut());
+            if let Some(form) = form {
+                form.retain(|name, _| !name.contains('\n'));
+                if form.is_empty() {
+                    command.body = command.body.take().filter(|body| body.json.is_some());
+                }
             }
             command.effect = stored_effect(
                 &command.method,
@@ -661,7 +677,7 @@ impl Shelf {
     }
 
     /// Takes in captured calls the shelf has not seen. The caller passes each call once,
-    /// and XHR and fetch calls only: every http(s) origin among them gets a site.
+    /// and API calls only: every http(s) origin among them gets a site.
     pub fn ingest(&mut self, calls: &[CapturedCall], now: u64) -> ShelfChange {
         let by_id: HashMap<&str, &CapturedCall> = calls
             .iter()
@@ -1338,6 +1354,33 @@ mod tests {
             .evidence_request_ids
             .clear();
         assert_eq!(reloaded, expected);
+    }
+
+    #[test]
+    fn a_saved_shelf_drops_the_parts_of_a_multipart_form_read_as_fields() {
+        let mut shelf = Shelf::default();
+        let mut form = call("1", "POST", "https://a.test/files");
+        form.request_post_data = Some("size=1".to_owned());
+        shelf.ingest(&[form], 1_000);
+        let mut site = shelf.sites()[0].clone();
+        let form = |site: &mut ShelfSite| site.endpoints[0].command.body.as_mut()?.form.take();
+        let mut fields = form(&mut site).expect("a form");
+        let part = "--x\r\nContent-Disposition: form-data; name".to_owned();
+        fields.insert(part, fields["size"]);
+        let put = |site: &mut ShelfSite, fields: Record<CliParam>| {
+            site.endpoints[0].command.body = Some(CliBody {
+                form: Some(fields),
+                json: None,
+            });
+        };
+        put(&mut site, fields.clone());
+        site.tidy();
+        let left = form(&mut site).expect("the field of the form");
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["size"]);
+        fields.shift_remove("size");
+        put(&mut site, fields);
+        site.tidy();
+        assert_eq!(site.endpoints[0].command.body, None);
     }
 
     #[test]

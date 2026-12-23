@@ -6,6 +6,8 @@ publish = false
 description = "The HTML report a scan writes in one file: overview and API map and endpoints. A Red Team scan ends with findings and an API scan with the CLI export"
 
 [dependencies]
+# call_kind: what kind of call an endpoint is.
+rever-core = { path = "../rever-core" }
 rever-cli-spec = { path = "../rever-cli-spec" }
 # source_scan: the types of the static pass the API scan report lists.
 rever-analysis = { path = "../rever-analysis" }

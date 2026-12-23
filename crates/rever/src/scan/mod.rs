@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_chat_core::provider_notice::Refusal;
+use rever_core::call_kind::call_kind;
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
@@ -1389,7 +1390,7 @@ impl ScanRun {
                     && rever_analysis::endpoints::site_of(&ep.origin) == site
                     && match self.purpose {
                         ScanPurpose::RedTeam => {
-                            !crate::scan_report::hidden_endpoint(&ep.method, &ep.path)
+                            !crate::scan_report::hidden_endpoint(ep.kind, &ep.method, &ep.path)
                                 && !rever_core::traffic::only_missing(&ep.statuses)
                         }
                         ScanPurpose::ApiScan => {
@@ -1729,14 +1730,14 @@ impl ScanRun {
     }
 
     /// A call the capture holds, sent by the scan tab `tab` when it is one. An
-    /// answered XHR or fetch of the target's site that is new to the scan
+    /// answered API call of the target's site that is new to the scan
     /// ([`novelty::novelty_key`]) counts for the page of `tab`, else for the scan
     /// page its Referer names. A call no scan page sent counts for none.
     pub fn call_answered(&mut self, tab: Option<usize>, request: &StoredRequest) {
         if !self.explore
             || request.completed_at.is_none()
             || request.started_at < self.since_ms
-            || !matches!(request.resource_type.as_str(), "XHR" | "Fetch")
+            || call_kind(request).is_none()
             || !self.checked.insert(request.request_id.clone())
         {
             return;
@@ -4296,10 +4297,14 @@ impl ScanRun {
         &mut self,
         arrivals: &'a [rever_ui_apimap::api_map_panel::Arrival],
     ) -> Vec<(usize, &'a rever_ui_apimap::api_map_panel::Arrival)> {
-        let visible = arrivals.iter().map(|a| a.key.as_str()).filter(|key| {
-            !key.split_once(' ')
-                .is_some_and(|(method, path)| crate::scan_report::hidden_endpoint(method, path))
-        });
+        let visible = arrivals
+            .iter()
+            .filter(|a| {
+                !a.key.split_once(' ').is_some_and(|(method, path)| {
+                    crate::scan_report::hidden_endpoint(a.kind, method, path)
+                })
+            })
+            .map(|a| a.key.as_str());
         let (named, more) = self.activity.new_endpoints(visible);
         let mut lines = Vec::with_capacity(named.len());
         for key in named {

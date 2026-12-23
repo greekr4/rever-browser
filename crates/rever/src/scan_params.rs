@@ -19,6 +19,7 @@ use regex::Regex;
 use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::secret_scan::is_sensitive_field;
 use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
 use rever_scan_report::{EndpointRow, Table};
@@ -26,7 +27,7 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
-use crate::scan_report::{ApiHosts, command_for, scrub, slot};
+use crate::scan_report::{ApiHosts, command_for, hidden_endpoint, kind_of, scrub, slot};
 
 /// The newest calls of one endpoint a table reads.
 pub(crate) const CALLS_READ: usize = 20;
@@ -181,6 +182,10 @@ pub(crate) fn map_row(row: &StoredRequest) -> Cow<'_, StoredRequest> {
         request_id: row.request_id.clone(),
         method: row.method.clone(),
         url: segments.join("/"),
+        resource_type: row.resource_type.clone(),
+        mime_type: row.mime_type.clone(),
+        request_headers: row.request_headers.clone(),
+        response_headers: row.response_headers.clone(),
         status: row.status,
         tab_id: row.tab_id,
         started_at: row.started_at,
@@ -289,7 +294,7 @@ impl KeptCalls {
     /// metadata, so merge a later eviction of that same request by id.
     fn keep(&mut self, row: Arc<StoredRequest>) {
         use std::hash::{Hash, Hasher};
-        if crate::scan_report::hidden_endpoint(&row.method, &row.url) {
+        if hidden_endpoint(kind_of(&row), &row.method, &row.url) {
             return;
         }
         let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(&row)) else {
@@ -750,6 +755,14 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                 None => out.unread_bodies += 1,
             },
         }
+        // What somebody typed into a page's form is not shown, just what it is called.
+        if matches!(call_kind(call), Some(CallKind::Form | CallKind::Download)) {
+            for (place, _, _, example) in &mut sent {
+                if matches!(place, Place::Query | Place::Body) {
+                    *example = Example::None;
+                }
+            }
+        }
         // Each parameter counts once per call.
         let mut counted: HashSet<(Place, String)> = HashSet::new();
         for (place, name, kind, example) in sent {
@@ -829,6 +842,9 @@ fn read_body(
         flatten("", &value, 0, &mut fields);
         return Some(fields);
     }
+    if content_type.is_some_and(|kind| kind.contains("multipart/form-data")) {
+        return Some(multipart_fields(body));
+    }
     let form = content_type.is_some_and(|kind| kind.contains("x-www-form-urlencoded"))
         || (content_type.is_none() && body.contains('=') && !body.contains(char::is_whitespace));
     if !form {
@@ -841,6 +857,25 @@ fn read_body(
         fields.push((name, kind(&value), example));
     }
     Some(fields)
+}
+
+/// The fields of a multipart form by name. No value of one is read.
+fn multipart_fields(body: &str) -> Vec<(String, &'static str, Example)> {
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?im)^content-disposition:\s*form-data;.*?\bname="([^"\r\n]+)"(.*)$"#)
+            .expect("constant pattern")
+    });
+    FIELD
+        .captures_iter(body)
+        .map(|field| {
+            let kind = if field[2].contains("filename") {
+                "file"
+            } else {
+                "string"
+            };
+            (key_segment(&field[1]), kind, Example::None)
+        })
+        .collect()
 }
 
 /// The JSON answer of a call, when it has one as text.
@@ -1637,6 +1672,7 @@ mod tests {
         }
         let mut doc = live_call(4, "/users/45");
         doc.resource_type = Some("Document".into());
+        doc.mime_type = Some("text/html".into());
         live.upsert(doc, 100);
         let scan = watch(&mut live);
         live.clear();
@@ -1789,6 +1825,7 @@ mod tests {
             ("GET", "Script", "/bundle.json"),
             ("GET", "Stylesheet", "/theme.json"),
             ("GET", "Image", "/sprite.json"),
+            // Opened as a page, and its answer is data and no page.
             ("GET", "Document", "/raw.json"),
             // `import data from './module.json'`
             ("GET", "Other", "/module.json"),
@@ -1835,6 +1872,7 @@ mod tests {
             "GET /languages.json",
             "GET /posts/{id0}.json",
             "GET /products.json",
+            "GET /raw.json",
             "POST /api/search.json",
         ];
         let seen = scan.api_seen();
@@ -1876,7 +1914,8 @@ mod tests {
             .map(|item| format!("{} {}", item.key.1, item.key.2));
         assert_eq!(sorted(keys.collect()), shown, "the summaries");
 
-        assert_eq!(scan.activity.total, shown.len(), "the activity log");
+        // Five by name, and one line that counts the rest.
+        assert_eq!(scan.activity.total, 6, "the activity log");
         assert_eq!(scan.site_endpoints(), shown.len(), "the count of the scan");
 
         let held =
@@ -1922,6 +1961,7 @@ mod tests {
                 "GET /languages.json",
                 "GET /posts/:id.json",
                 "GET /products.json",
+                "GET /raw.json",
                 "POST /api/search.json",
             ],
             "the Red Team report"
@@ -2219,6 +2259,7 @@ mod tests {
         live.upsert(live_call(32, "/_next/static/file.js"), 101);
         let mut doc = live_call(33, "/api/doc");
         doc.resource_type = Some("Document".into());
+        doc.mime_type = Some("text/html".into());
         live.upsert(doc, 101);
         live.clear();
         let rows = freeze(&scan, &live);
@@ -3316,6 +3357,61 @@ mod tests {
         assert_eq!(md_code("a`b"), "``a`b``");
         assert_eq!(md_code("`ab"), "`` `ab ``");
         assert_eq!(md_code("a\nb\r"), "`a b `");
+    }
+
+    #[test]
+    fn a_multipart_form_lists_its_fields_and_no_value() {
+        let body = "--x\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nmy note\r\n--x\r\n\
+            Content-Disposition: form-data; name=\"scan\"; filename=\"kim.pdf\"\r\n\
+            Content-Type: application/pdf\r\n\r\n%PDF\r\n--x--\r\n";
+        let fields = read_body(body, Some("multipart/form-data; boundary=x"));
+        assert_eq!(
+            fields,
+            Some(vec![
+                ("title".to_owned(), "string", Example::None),
+                ("scan".to_owned(), "file", Example::None),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_form_and_a_download_show_their_fields_and_no_value() {
+        let hosts = hosts(vec![structure("POST", "/desk"), structure("GET", "/list")]);
+        let mut sent = StoredRequest {
+            request_id: "1".to_owned(),
+            method: "POST".to_owned(),
+            url: format!("{BASE}/desk?step=first"),
+            request_headers: Some(
+                [(
+                    "content-type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                )]
+                .into(),
+            ),
+            request_post_data: Some("size=4217".to_owned()),
+            status: Some(200),
+            ..StoredRequest::default()
+        };
+        let mut file = StoredRequest {
+            request_id: "2".to_owned(),
+            method: "GET".to_owned(),
+            url: format!("{BASE}/list?kind=monthly"),
+            mime_type: Some("text/csv".to_owned()),
+            status: Some(200),
+            ..StoredRequest::default()
+        };
+        let mut shown = |kind: &str| {
+            (sent.resource_type, file.resource_type) = (kind.to_owned(), kind.to_owned());
+            let tables = endpoint_tables(&hosts, &[sent.clone(), file.clone()], Lang::En);
+            let rows: Vec<_> = tables.values().flatten().map(|table| &table.rows).collect();
+            let text = format!("{rows:?}");
+            for name in ["step", "size", "kind"] {
+                assert!(text.contains(name), "{text}");
+            }
+            ["first", "4217", "monthly"].map(|value| text.contains(value))
+        };
+        assert_eq!(shown("Fetch"), [true; 3]);
+        assert_eq!(shown("Document"), [false; 3]);
     }
 
     #[test]

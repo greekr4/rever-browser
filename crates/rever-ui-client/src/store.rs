@@ -246,7 +246,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_answered_xhr_and_fetch_calls_become_endpoints() {
+    fn a_page_and_an_unanswered_call_become_no_endpoints() {
         let mut unanswered = answered("3", "GET", "https://pending.test/x", "XHR");
         unanswered.status = None;
         let traffic = capture(vec![

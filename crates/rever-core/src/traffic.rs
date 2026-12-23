@@ -12,6 +12,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::call_kind::CallKind;
+
 pub const MAX_ENTRIES: usize = 500;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
 /// JS bundles survive intact; longer bodies are truncated and flagged.
@@ -853,10 +855,11 @@ pub fn is_noise_asset(url: &str) -> bool {
 }
 
 /// The API Map's default filter: what a scan report leaves out
-/// ([`hidden_report_endpoint`]) and every path that ends in `.json`, `/api/` included.
-/// The panel has a switch that shows them.
-pub fn hidden_map_endpoint(method: &str, url: &str) -> bool {
-    hidden_report_endpoint(method, url) || lower_path(url).ends_with(".json")
+/// ([`hidden_report_endpoint`]) and every script's call whose path ends in `.json`,
+/// `/api/` included. The panel has a switch that shows them.
+pub fn hidden_map_endpoint(kind: CallKind, method: &str, url: &str) -> bool {
+    hidden_report_endpoint(kind, method, url)
+        || (kind.is_call() && lower_path(url).ends_with(".json"))
 }
 
 /// The ending of a path segment that names a file (`.json` of `<uuid>.json`), or an empty
@@ -917,18 +920,20 @@ fn is_translation_or_animation(path: &str) -> bool {
 /// in a folder of translations or animations ([`NOISE_JSON_FOLDERS`]): just calls the
 /// pages made with fetch or XHR get this far (`rever_api_export::capture::is_api_call`),
 /// so the page asked for it as data. A `.json` the page loaded as a script, an image or
-/// its manifest never does.
-pub fn hidden_report_endpoint(method: &str, url: &str) -> bool {
+/// its manifest never does. A file name says nothing of the other kinds of call, whose
+/// request and answer told what they are (a picture the user downloads).
+pub fn hidden_report_endpoint(kind: CallKind, method: &str, url: &str) -> bool {
     if method.eq_ignore_ascii_case("OPTIONS") {
         return true;
     }
     let path = lower_path(url);
     path.split('/').any(|segment| segment == "_next")
         || NOISE_PATHS.iter().any(|part| path.contains(part))
-        || NOISE_ASSET_EXTENSIONS
-            .iter()
-            .any(|ext| *ext != ".json" && path.ends_with(ext))
-        || (method.eq_ignore_ascii_case("GET") && is_translation_or_animation(&path))
+        || (kind.is_call()
+            && (NOISE_ASSET_EXTENSIONS
+                .iter()
+                .any(|ext| *ext != ".json" && path.ends_with(ext))
+                || (method.eq_ignore_ascii_case("GET") && is_translation_or_animation(&path))))
 }
 
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
@@ -1017,8 +1022,14 @@ mod tests {
             "/messages/12.json",
             "/countries/kr.json",
         ] {
-            assert!(hidden_map_endpoint("GET", url), "{url} on the map");
-            assert!(!hidden_report_endpoint("GET", url), "{url} in a report");
+            assert!(
+                hidden_map_endpoint(CallKind::Call, "GET", url),
+                "{url} on the map"
+            );
+            assert!(
+                !hidden_report_endpoint(CallKind::Call, "GET", url),
+                "{url} in a report"
+            );
         }
     }
 
@@ -1032,11 +1043,17 @@ mod tests {
             ("GET", "/config.js.map?v=.json"),
             ("GET", "/fonts/inter.woff2"),
         ] {
-            assert!(hidden_map_endpoint(method, url), "{url} on the map");
-            assert!(hidden_report_endpoint(method, url), "{url} in a report");
+            assert!(
+                hidden_map_endpoint(CallKind::Call, method, url),
+                "{url} on the map"
+            );
+            assert!(
+                hidden_report_endpoint(CallKind::Call, method, url),
+                "{url} in a report"
+            );
         }
-        assert!(!hidden_map_endpoint("GET", "/api/items"));
-        assert!(!hidden_report_endpoint("GET", "/api/items"));
+        assert!(!hidden_map_endpoint(CallKind::Call, "GET", "/api/items"));
+        assert!(!hidden_report_endpoint(CallKind::Call, "GET", "/api/items"));
     }
 
     #[test]
@@ -1054,7 +1071,10 @@ mod tests {
             "animations",
         ] {
             let path = format!("/assets/{folder}/a.json");
-            assert!(hidden_report_endpoint("GET", &path), "{path}");
+            assert!(
+                hidden_report_endpoint(CallKind::Call, "GET", &path),
+                "{path}"
+            );
         }
         for url in [
             "/locales/ko.json",
@@ -1065,7 +1085,7 @@ mod tests {
             // The version is of the file and not of an API.
             "/locales/v2/ko.json",
         ] {
-            assert!(hidden_report_endpoint("get", url), "{url}");
+            assert!(hidden_report_endpoint(CallKind::Call, "get", url), "{url}");
         }
         for (method, url) in [
             ("GET", "/api/translations/42.json"),
@@ -1079,11 +1099,38 @@ mod tests {
             ("GET", "http://lang/ko.json"),
             ("GET", "http://lang:8080/products/12.json"),
         ] {
-            assert!(!hidden_report_endpoint(method, url), "{method} {url}");
+            assert!(
+                !hidden_report_endpoint(CallKind::Call, method, url),
+                "{method} {url}"
+            );
         }
         // The host `api` is no segment of the path either.
-        assert!(hidden_report_endpoint("GET", "http://api/locales/ko.json"));
-        assert!(hidden_report_endpoint("GET", "http://v1/locales/ko.json"));
+        assert!(hidden_report_endpoint(
+            CallKind::Call,
+            "GET",
+            "http://api/locales/ko.json"
+        ));
+        assert!(hidden_report_endpoint(
+            CallKind::Call,
+            "GET",
+            "http://v1/locales/ko.json"
+        ));
+        // A downloaded picture is a file of the site, a framework's own socket is not.
+        assert!(!hidden_report_endpoint(
+            CallKind::Download,
+            "GET",
+            "/files/7.png"
+        ));
+        assert!(!hidden_map_endpoint(
+            CallKind::Download,
+            "GET",
+            "/files/7.json"
+        ));
+        assert!(hidden_report_endpoint(
+            CallKind::WebSocket,
+            "GET",
+            "/_next/webpack-hmr"
+        ));
     }
 
     #[test]
