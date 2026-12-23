@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use url::{Url, form_urlencoded};
 
+use crate::secret_scan::SECRET_PATTERNS;
+
 static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(localhost|[^./\s]+\.localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(:\d+)?(/|$|\?|#)")
         .expect("built-in pattern compiles")
@@ -22,9 +24,16 @@ static HAS_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
 static PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s):\S(.*\S)?@|^\S+\s*:\s*\S+\s*@").expect("built-in pattern compiles")
 });
-/// `host?key=value`: the values are for that host, and may be a password or a token.
+/// `host?key=value` or `host#key=value`, alone or after a word (`curl host?key=value`): the
+/// values are for that host, and may be a password or a token.
 static QUERY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\S+\?[^\s=]+=").expect("built-in pattern compiles"));
+    LazyLock::new(|| Regex::new(r"(^|\s)\S+[?#][^\s=]+=").expect("built-in pattern compiles"));
+/// The value of an `Authorization` header, or the header itself.
+static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(Bearer|Basic) |(?i:authorization:)").expect("built-in pattern compiles")
+});
+/// The dots a host may be typed with. The URL parser reads the full width ones as `.` too.
+const DOTS: [char; 4] = ['.', '\u{FF0E}', '\u{3002}', '\u{FF61}'];
 
 pub fn normalize_address(input: &str) -> String {
     let target = input.trim();
@@ -52,13 +61,15 @@ pub fn address_or_search(input: &str) -> String {
 }
 
 /// Whether `target` names a host: one with a dot, a port, a slash after it, or an IPv6
-/// literal. A bare word does not. A typed scheme, loopback, password or query string is
-/// always an address, even a broken one, so what was meant for a server is not sent to
-/// Google.
+/// literal. A bare word does not. A scheme, a loopback host, a password, a query string or
+/// a key always counts, even in a broken address, so what was meant for a server is not
+/// sent to Google.
 fn is_address(target: &str) -> bool {
-    if [&HAS_SCHEME, &LOOPBACK, &PASSWORD, &QUERY]
-        .iter()
-        .any(|address| address.is_match(target))
+    if target.contains("://")
+        || [&HAS_SCHEME, &LOOPBACK, &PASSWORD, &QUERY]
+            .iter()
+            .any(|address| address.is_match(target))
+        || holds_key(target)
     {
         return true;
     }
@@ -68,13 +79,35 @@ fn is_address(target: &str) -> bool {
     if host.contains(char::is_whitespace) {
         return false;
     }
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let has_port = host.rsplit_once(':').is_some_and(|(_, port)| digits(port));
     if Url::parse(&normalize_address(target)).is_err() {
-        return false;
+        // A mistyped port or IP address (`192.168.0.256`), but not `site:github.com`.
+        return has_port
+            || host
+                .rsplit_once(DOTS)
+                .is_some_and(|(_, label)| digits(label));
     }
-    let has_port = host.rsplit_once(':').is_some_and(|(_, port)| {
-        !port.is_empty() && port.bytes().all(|digit| digit.is_ascii_digit())
-    });
-    host.contains('.') || has_port || host.starts_with('[') || target[host.len()..].starts_with('/')
+    host.contains(DOTS)
+        || has_port
+        || host.starts_with('[')
+        || target[host.len()..].starts_with('/')
+}
+
+/// Whether `target` holds an API key or a token: a known kind anywhere in it, or one long
+/// word that mixes small letters, capitals and digits. A hash has letters of one case and
+/// is looked up like any word.
+fn holds_key(target: &str) -> bool {
+    let has = |kind: fn(&u8) -> bool| target.as_bytes().iter().any(kind);
+    let long_word = target.len() >= 20 && target.bytes().all(|byte| byte.is_ascii_graphic());
+    (long_word
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_digit))
+        || AUTHORIZATION.is_match(target)
+        || SECRET_PATTERNS
+            .iter()
+            .any(|pattern| pattern.re.is_match(target))
 }
 
 #[cfg(test)]
@@ -278,11 +311,80 @@ mod tests {
             "jenkins?user=me&password=x",
             "192.168.0.300/login?token=x",
             "example.com:99999/reset?token=x y",
+            "curl intranet.corp/reset?token=abc",
+            "GET /api?key=abc",
+            "intranet#access_token=abc",
+            "what is a?b=c",
         ] {
             opens(input);
         }
-        searches("what is a?b=c", "what+is+a%3Fb%3Dc");
         searches("why?", "why%3F");
+        searches("c# list = new", "c%23+list+%3D+new");
+    }
+
+    #[test]
+    fn text_with_a_url_in_it_is_never_sent_to_google() {
+        for input in [
+            "Link: https://intranet.corp/reset?token=abc",
+            "GET https://10.0.0.5/api",
+            "<https://intranet.corp/x>",
+            "blob:http://10.0.0.5:8080/x",
+            "jdbc:mysql://10.0.0.5:3306/db",
+        ] {
+            opens(input);
+        }
+    }
+
+    #[test]
+    fn a_key_or_a_token_is_never_sent_to_google() {
+        for input in [
+            "Bearer abc",
+            "Basic dXNlcjpwYXNz",
+            "authorization: Basic dXNlcjpwYXNz",
+            "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+            "sk-ant-api03-AbCd1234",
+            // A known kind of key is found between other words too.
+            "export GH=ghp_16C7e42F292c6912E7710c838347Ae178B4a now",
+        ] {
+            opens(input);
+        }
+        // People look up hashes, and words that only begin like a header.
+        for input in [
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709",
+            "internationalization",
+            "aB3aB3aB3aB3aB3aB3a",
+        ] {
+            searches(input, input);
+        }
+        searches("bearer token", "bearer+token");
+        searches("Basically yes", "Basically+yes");
+    }
+
+    #[test]
+    fn a_mistyped_ip_address_or_port_is_not_sent_to_google() {
+        for input in [
+            "192.168.0.256",
+            "192.168.0.256/admin",
+            "intranet.corp:99999",
+        ] {
+            opens(input);
+        }
+        // Too long for an IP address, but a number people look up.
+        searches("9788966262281", "9788966262281");
+    }
+
+    #[test]
+    fn address_bar_opens_a_domain_typed_in_full_width() {
+        for input in [
+            "\u{FF4E}\u{FF41}\u{FF56}\u{FF45}\u{FF52}\u{FF0E}\u{FF43}\u{FF4F}\u{FF4D}",
+            "naver\u{3002}com",
+            "naver\u{FF61}com",
+        ] {
+            opens(input);
+            let opened = Url::parse(&address_or_search(input)).unwrap();
+            assert_eq!(opened.host_str(), Some("naver.com"));
+        }
     }
 
     #[test]
