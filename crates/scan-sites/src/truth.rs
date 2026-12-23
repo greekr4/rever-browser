@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     http::{self, Response},
-    site::{Hits, Page, Route, Site, files, fills, handle, has_type},
+    site::{Hits, Route, Site, files, fills, handle, has_type},
     walk,
 };
 
@@ -139,11 +139,6 @@ fn name_of<S>(route: &Route<S>) -> String {
     )
 }
 
-/// The address of a page the way the key lists it.
-pub(crate) fn address<S>(page: &Page<S>) -> String {
-    format!("{}{}", origin(page.origin), page.path)
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -213,11 +208,7 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
     let answers = S::ROUTES
         .iter()
         .map(name_of)
-        .chain(
-            S::PAGES
-                .iter()
-                .map(|page| format!("page {}", address(page))),
-        )
+        .chain(S::PAGES.iter().map(|page| format!("page {}", page.path)))
         .collect::<BTreeSet<_>>();
     for name in answers.difference(&listed) {
         problems.push(format!(
@@ -233,7 +224,7 @@ pub fn check<S: Site>(text: &str) -> Result<(), Vec<String>> {
     let served = served::<S>(anyone);
     for page in S::PAGES {
         if !fills(page.path, page.example) || !served.iter().any(|(at, _)| at == page.example) {
-            problems.push(format!("the page {} has no document", address(page)));
+            problems.push(format!("the page {} has no document", page.path));
         }
     }
     for endpoint in &key.endpoints {
@@ -405,7 +396,7 @@ pub(crate) fn served<S: Site>(account: Option<&Account>) -> Vec<(String, String)
             S::credentials(&account.user, &account.role, ("GET", page.example, ""))
         });
         for headers in [String::new(), signed] {
-            let answer = send::<S>("GET", page.origin, page.example, &headers, "");
+            let answer = send::<S>("GET", 0, page.example, &headers, "");
             if answer.status == 200 {
                 let text = String::from_utf8_lossy(&answer.body).into_owned();
                 texts.push((page.example.to_owned(), text));

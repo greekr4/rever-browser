@@ -1,0 +1,53 @@
+<div id="mainVisual">
+	<div class="wrap">
+		<div class="copy">
+			<p class="small">시청에 오지 않아도 됩니다</p>
+			<p class="big">집에서 신청하고<br>집에서 받는 민원</p>
+			<a href="/minwon/minwonList.do">민원 신청하기</a>
+		</div>
+		${loginBox}
+	</div>
+</div>
+<main id="content" class="wrap main">
+	<h2 class="blind">자주 찾는 서비스</h2>
+	<ul class="quick">
+		<li><a href="/minwon/minwonList.do"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M8 4h12l5 5v19H8z"/><path d="M20 4v5h5M12 14h9M12 18h9M12 22h6"/></svg>민원사무 찾기</a></li>
+		<li><a href="/cert/certIssue.do"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 12V4h14v8M9 22H5V12h22v10h-4"/><path d="M9 18h14v10H9z"/></svg>증명서 발급</a></li>
+		<li><a href="/mypage/myMinwonList.do"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="14" r="9"/><path d="M21 21l7 7M10 14l3 3 5-6"/></svg>처리 상황 조회</a></li>
+		<li><a href="/minwon/minwonView.do?minwonId=M037"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 10h18l-2 18H9zM5 10h22M12 10V6h8v4M13 15v8M19 15v8"/></svg>대형 폐기물</a></li>
+		<li><a href="/minwon/minwonView.do?minwonId=M030"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 19l3-9h16l3 9v6H5zM5 19h22"/><circle cx="10" cy="22" r="1"/><circle cx="22" cy="22" r="1"/></svg>거주자 주차</a></li>
+		<li><a href="/info/faq.do"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 6h24v17H15l-6 5v-5H4z"/><path d="M13 12c0-4 7-4 7 0 0 2-3 2-3 5M17 19.500v.5"/></svg>자주 묻는 질문</a></li>
+		<li><a href="/org/orgChart.do"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M12 4h8v6h-8zM4 21h8v6H4zM20 21h8v6h-8zM16 10v6M8 21v-5h16v5"/></svg>조직도와 전화</a></li>
+	</ul>
+	<div class="cols">
+		<section class="news">
+			<h2 class="blind">새 소식</h2>
+			<ul class="tabs" role="tablist">
+				<li><a href="#newsList" role="tab" id="tabNOTICE" class="on" aria-selected="true" onclick="fn_newsTab('NOTICE'); return false;">공지사항</a></li>
+				<li><a href="#newsList" role="tab" id="tabGOSI" aria-selected="false" onclick="fn_newsTab('GOSI'); return false;">고시 공고</a></li>
+				<li><a href="#newsList" role="tab" id="tabJOB" aria-selected="false" onclick="fn_newsTab('JOB'); return false;">채용</a></li>
+			</ul>
+			<div id="newsList">${news}</div>
+		</section>
+		<section class="zone" aria-label="알림판">
+			<h2>알림판</h2>
+			<div id="popupZone">
+				<a href="/bbs/noticeView.do?nttId=1036" class="z1"><b>수도계량기 동파 예방</b><span>계량기함을 헌옷으로<br>채워 주십시오</span></a>
+				<a href="/bbs/noticeView.do?nttId=1035" class="z2" hidden><b>12월 자동차세</b><span>12월 16일부터<br>31일까지 납부합니다</span></a>
+				<a href="/bbs/noticeView.do?nttId=1032" class="z3" hidden><b>무료 예방접종</b><span>어르신 접종 기간을<br>12월 24일까지 늘렸습니다</span></a>
+			</div>
+			<div class="ctrl"><span><b id="zoneNo">1</b> / 3</span> <button type="button" onclick="fn_moveZone(-1);">이전</button> <button type="button" onclick="fn_moveZone(1);">다음</button></div>
+		</section>
+	</div>
+	<section class="often">
+		<h2>많이 찾는 민원</h2>
+		<ol>
+${often}
+		</ol>
+	</section>
+	<section class="record">
+		<h2>11월 민원 처리 현황</h2>
+		<dl><div><dt>접수</dt><dd><b>9,412</b>건</dd></div><div><dt>처리 완료</dt><dd><b>8,987</b>건</dd></div><div><dt>평균 처리 기간</dt><dd><b>2.8</b>일</dd></div><div><dt>온라인 신청 비율</dt><dd><b>71.4</b>%</dd></div></dl>
+	</section>
+</main>
+<script src="/js/main/main.js?v=170308"></script>

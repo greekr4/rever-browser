@@ -1,0 +1,56 @@
+@charset "utf-8";
+/* 우편번호 창 */
+.pop { padding: 0 20px 24px; }
+.pop h1 { margin: 0 -20px 18px; padding: 0 20px; background: #1c5fa8; color: #fff; font-size: 16px; line-height: 46px; }
+.zipSearch { padding: 14px 16px; border: 1px solid #dde3ea; background: #f7f9fb; }
+.zipSearch label { font-weight: bold; }
+.zipSearch p { display: flex; gap: 6px; margin-top: 6px; }
+.zipSearch input { flex: 1; min-width: 0; }
+.zipSearch .ex { color: #888; font-size: 12px; }
+#zipResult { min-height: 300px; margin-top: 16px; }
+#zipResult caption { padding-bottom: 6px; font-size: 12px; text-align: left; }
+#zipResult caption b { color: #c04333; }
+#zipResult .guide { padding: 60px 0; color: #777; text-align: center; }
+.c_zip { width: 90px; }
+
+/* 조직도 */
+.org { display: flex; height: 638px; }
+.org .tree { width: 230px; padding: 16px 14px; border-right: 1px solid #dde3ea; background: #f7f9fb; overflow-y: auto; }
+.org h1 { margin-bottom: 8px; padding-bottom: 8px; border-bottom: 2px solid #1c5fa8; color: #17375c; font-size: 16px; }
+.org .tree button { width: 100%; padding: 6px 8px; border: 0; background: none; text-align: left; }
+.org .tree button:hover { background: #e8f1fa; }
+.org .bureau { font-weight: bold; }
+.org .bureau::before { content: "+"; display: inline-block; width: 15px; height: 15px; margin-right: 7px; border: 1px solid #9fb0c2; background: #fff; color: #1c5fa8; font-size: 12px; line-height: 12px; text-align: center; }
+.org .bureau.on::before { content: "-"; }
+.org .tree ul ul { margin: 0 0 6px 15px; border-left: 1px dotted #9fb0c2; padding-left: 8px; }
+.org .tree .dept.on { background: #1c5fa8; color: #fff; }
+.org .emp { flex: 1; min-width: 0; padding: 16px 18px; overflow-y: auto; }
+.org h2 { margin-bottom: 12px; color: #222; font-size: 17px; }
+.c_pos { width: 76px; } .c_name { width: 76px; } .c_tel { width: 120px; }
+
+/* 증명서 */
+.paper { min-height: 100vh; padding: 16px; background: #e9ecef; }
+.paper .tools { max-width: 680px; margin: 0 auto 12px; text-align: right; }
+.doc { max-width: 680px; margin: 0 auto; padding: 50px 56px 40px; border: 1px solid #c4c9cf; background: #fff; }
+.doc .num { color: #666; }
+.doc h1 { margin: 30px 0 34px; color: #111; font-size: 30px; letter-spacing: 6px; text-align: center; }
+.doc table { border: 1px solid #555; }
+.doc th { width: 120px; padding: 13px; border: 1px solid #999; background: #f5f6f7; color: #222; }
+.doc td { padding: 13px 16px; border: 1px solid #999; color: #222; }
+.doc .say { margin: 46px 0 26px; color: #111; font-size: 16px; text-align: center; }
+.doc .day { color: #111; font-size: 15px; text-align: center; }
+.doc .by { margin: 30px 0 44px; color: #111; font-size: 24px; font-weight: bold; text-align: center; }
+.doc .seal { display: inline-block; margin-left: 10px; padding: 6px 7px; border: 3px solid #c63a2b; border-radius: 4px; color: #c63a2b; font-size: 14px; line-height: 1.2; vertical-align: middle; }
+.doc .foot { padding-top: 12px; border-top: 1px dotted #999; color: #777; font-size: 12px; }
+@media print { .paper { padding: 0; background: #fff; } .paper .tools { display: none; } .doc { border: 0; } }
+
+@media (max-width: 600px) {
+	.org { display: block; height: auto; }
+	.org .tree { width: auto; border-right: 0; border-bottom: 1px solid #dde3ea; }
+	.org .emp { padding: 14px 10px; }
+	.c_pos { width: 54px; } .c_name { width: 54px; } .c_tel { width: 100px; }
+	.org table.list td { padding: 6px 3px; font-size: 12px; }
+	.doc { padding: 26px 16px; }
+	.doc h1 { font-size: 22px; letter-spacing: 2px; }
+	.doc th { width: 84px; padding: 9px 6px; }
+}

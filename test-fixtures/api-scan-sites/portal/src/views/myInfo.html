@@ -1,0 +1,18 @@
+		<p class="lead">아래 정보는 민원을 신청할 때 신청서에 자동으로 입력됩니다.</p>
+		<form name="infoForm" onsubmit="fn_save(); return false;">
+			<table class="write">
+				<caption class="blind">내 정보</caption>
+				<tbody>
+					<tr><th scope="row">아이디</th><td>${id}</td></tr>
+					<tr><th scope="row">이름</th><td>${name}</td></tr>
+					<tr><th scope="row"><label for="mbtlnum">휴대전화</label> <span class="req">*</span></th><td><input type="text" id="mbtlnum" name="mbtlnum" value="${mbtlnum}" maxlength="13" inputmode="tel"></td></tr>
+					<tr><th scope="row"><label for="emailAdres">전자우편</label></th><td><input type="text" id="emailAdres" name="emailAdres" value="${emailAdres}" maxlength="40" class="w300"></td></tr>
+					<tr><th scope="row"><label for="zip">주소</label> <span class="req">*</span></th><td>
+						<p><input type="text" id="zip" name="zip" value="${zip}" class="w80" readonly title="우편번호"> <button type="button" class="btn sm" onclick="fn_zipPopup();">우편번호 찾기</button></p>
+						<p><input type="text" id="adres" name="adres" value="${adres}" class="w300" readonly aria-label="기본 주소"> <input type="text" id="detailAdres" name="detailAdres" value="${detailAdres}" maxlength="40" class="w200" aria-label="상세 주소" placeholder="상세 주소"></p></td></tr>
+					<tr><th scope="row">문자 알림</th><td class="radios"><input type="checkbox" id="smsRecptnYn" name="smsRecptnYn" value="Y"${sms}> <label for="smsRecptnYn">처리 상황을 문자로 받습니다</label></td></tr>
+				</tbody>
+			</table>
+			<div class="btns"><button type="submit" class="btn blue">저장</button> <a href="/mypage/withdrawForm.do" class="btn">회원 탈퇴</a></div>
+		</form>
+		<script src="/js/mypage/myInfo.js?v=190625"></script>

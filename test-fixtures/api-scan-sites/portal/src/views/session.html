@@ -1,0 +1,11 @@
+<form name="logoutForm" method="post"><input type="hidden" name="reason" value=""></form>
+<div class="layer" id="layerSession" hidden>
+	<div class="layer_box small" role="dialog" aria-modal="true" aria-labelledby="layerSessionTitle" tabindex="-1">
+		<h2 id="layerSessionTitle">자동 로그아웃 안내</h2>
+		<div class="layer_cont">
+			<p><b id="sessionRemain">60</b>초 뒤에 자동으로 로그아웃됩니다.</p>
+			<p>계속 이용하려면 시간을 연장해 주십시오.</p>
+			<div class="btns"><button type="button" class="btn blue" onclick="fn_extendSession('N');">계속 이용</button> <button type="button" class="btn" onclick="fn_logout();">지금 로그아웃</button></div>
+		</div>
+	</div>
+</div>

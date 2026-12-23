@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     site::{Site, files, fills},
-    truth::{Endpoint, Key, address, origin, served},
+    truth::{Endpoint, Key, served},
 };
 
 /// A short name for everything a copy serves. A walk names the one it was made with.
@@ -102,9 +102,7 @@ pub fn check<S: Site>(key: &Key, log: &str) -> Vec<String> {
             continue;
         };
         let page = S::PAGES.iter().find(|page| {
-            step.method == "GET"
-                && origin(page.origin) == step.origin
-                && fills(page.path, step.path)
+            step.method == "GET" && step.origin.is_empty() && fills(page.path, step.path)
         });
         for operation in &step.operations {
             match entry(key, &step, operation) {
@@ -122,7 +120,7 @@ pub fn check<S: Site>(key: &Key, log: &str) -> Vec<String> {
             }
         }
         if let Some(page) = page.filter(|_| opens) {
-            opened.insert(address(page));
+            opened.insert(page.path);
         }
     }
     for stranger in strangers {
@@ -131,7 +129,11 @@ pub fn check<S: Site>(key: &Key, log: &str) -> Vec<String> {
             stranger.trim_end()
         ));
     }
-    for page in key.pages.iter().filter(|page| !opened.contains(*page)) {
+    for page in key
+        .pages
+        .iter()
+        .filter(|page| !opened.contains(page.as_str()))
+    {
         problems.push(format!("the walk never opens the page {page}"));
     }
     let sent = |opens: bool, id: &str| seen.get(&opens).is_some_and(|ids| ids.contains(id));

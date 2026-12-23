@@ -1,0 +1,1 @@
+Built with `node build.mjs portal` in the folder above. There is no bundler: `css`, `img` and `js` are served as they are and the build only writes `files.rs`. The server fills the pages in `views` with what `content.json` holds.

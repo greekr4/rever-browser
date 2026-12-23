@@ -1,0 +1,21 @@
+		<form name="listForm" class="search wide" onsubmit="fn_minwonList(1); return false;">
+			<input type="hidden" name="pageIndex" value="1">
+			<input type="hidden" name="searchCate" value="">
+			<ul class="cate">
+				<li><button type="button" class="on" onclick="fn_cate(this, '');">전체</button></li>
+${cates}
+			</ul>
+			<p><label for="searchWrd">민원명</label>
+			<input type="text" id="searchWrd" name="searchWrd" value="${searchWrd}" maxlength="30">
+			<button type="submit" class="btn navy">검색</button>
+			<button type="button" class="btn" onclick="fn_reset();">초기화</button></p>
+		</form>
+		<div class="listTop"><p class="total">전체 <b id="totalCnt">0</b>건</p><button type="button" class="btn excel" onclick="fn_excelDown();">엑셀 내려받기</button></div>
+		<table class="list minwon">
+			<caption class="blind">민원사무 목록</caption>
+			<colgroup><col><col class="c_cate"><col class="c_dept"><col class="c_day"><col class="c_fee"><col class="c_btn"></colgroup>
+			<thead><tr><th scope="col">민원명</th><th scope="col">분야</th><th scope="col">담당 부서</th><th scope="col">처리 기간</th><th scope="col" class="num">수수료</th><th scope="col">신청</th></tr></thead>
+			<tbody id="minwonBody"><tr><td colspan="6" class="nodata">목록을 불러오고 있습니다.</td></tr></tbody>
+		</table>
+		<div class="paging" id="paging"></div>
+		<script src="/js/minwon/minwonList.js?v=160211"></script>

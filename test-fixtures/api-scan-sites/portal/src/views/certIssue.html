@@ -1,0 +1,60 @@
+		<p class="lead">발급할 증명서를 선택하고 발급 PIN을 입력해 주십시오.</p>
+		<form name="certForm" onsubmit="fn_issue(); return false;">
+			<table class="list cert">
+				<caption class="blind">증명서 종류</caption>
+				<colgroup><col class="c_chk"><col class="c_cert"><col><col class="c_fee"></colgroup>
+				<thead><tr><th scope="col">선택</th><th scope="col">증명서</th><th scope="col">내용</th><th scope="col" class="num">수수료</th></tr></thead>
+				<tbody>
+${certs}
+				</tbody>
+			</table>
+			<table class="write">
+				<caption class="blind">발급 정보</caption>
+				<tbody>
+					<tr><th scope="row"><label for="useSe">사용 용도</label> <span class="req">*</span></th><td><select id="useSe" name="useSe"><option value="">선택해 주십시오</option><option>금융기관 제출</option><option>관공서 제출</option><option>회사 제출</option><option>본인 확인</option></select></td></tr>
+					<tr><th scope="row"><label for="sbmsnNm">제출 기관</label></th><td><input type="text" id="sbmsnNm" name="sbmsnNm" maxlength="30" class="w300"></td></tr>
+					<tr><th scope="row"><label for="copyCnt">발급 부수</label> <span class="req">*</span></th><td><select id="copyCnt" name="copyCnt"><option value="1">1부</option><option value="2">2부</option><option value="3">3부</option></select></td></tr>
+					<tr><th scope="row"><label for="pinView">발급 PIN</label> <span class="req">*</span></th><td><input type="hidden" name="keypadId"><input type="hidden" name="encPin"><input type="text" id="pinView" class="w120" readonly placeholder="숫자 6자리" onclick="fn_openKeypad();"> <button type="button" class="btn sm" onclick="fn_openKeypad();">키패드 열기</button> <span class="hint">체험 계정의 발급 PIN은 ${pin}입니다.</span></td></tr>
+				</tbody>
+			</table>
+			<div class="btns"><button type="submit" class="btn blue">발급 신청</button></div>
+		</form>
+		<h3>발급 내역</h3>
+		<table class="list">
+			<caption class="blind">발급 내역</caption>
+			<colgroup><col class="c_issue"><col><col class="c_date"><col class="c_fee"><col class="c_state"><col class="c_btn"></colgroup>
+			<thead><tr><th scope="col">발급 번호</th><th scope="col">증명서</th><th scope="col">신청일</th><th scope="col" class="num">수수료</th><th scope="col">상태</th><th scope="col">출력</th></tr></thead>
+			<tbody>
+${issued}
+			</tbody>
+		</table>
+		<div class="layer" id="layerKeypad" hidden>
+			<div class="layer_box pad" role="dialog" aria-modal="true" aria-labelledby="padTitle" tabindex="-1">
+				<h2 id="padTitle">발급 PIN 입력</h2>
+				<button type="button" class="close" onclick="fn_closeLayer('layerKeypad');">닫기</button>
+				<div class="layer_cont">
+					<p class="dots" id="padDots" aria-live="polite"></p>
+					<div class="keys" id="padKeys"></div>
+					<div class="btns"><button type="button" class="btn" onclick="fn_padClear();">모두 지우기</button> <button type="button" class="btn blue" onclick="fn_padDone();">입력 완료</button></div>
+				</div>
+			</div>
+		</div>
+		<div class="layer" id="layerPay" hidden>
+			<div class="layer_box" role="dialog" aria-modal="true" aria-labelledby="payTitle" tabindex="-1">
+				<h2 id="payTitle">수수료 납부</h2>
+				<button type="button" class="close" onclick="fn_closeLayer('layerPay');">닫기</button>
+				<div class="layer_cont">
+					<form name="payForm" onsubmit="fn_pay(); return false;">
+						<input type="hidden" name="issueNo">
+						<table class="view rows"><caption class="blind">납부 내용</caption><tbody>
+							<tr><th scope="row">증명서</th><td id="payCert"></td></tr>
+							<tr><th scope="row">납부할 금액</th><td><b id="payAmt"></b>원</td></tr>
+							<tr><th scope="row">납부 방법</th><td class="radios"><input type="radio" id="pay1" name="payMthdSe" value="CARD" checked> <label for="pay1">등록한 카드 (끝자리 0000)</label><br><input type="radio" id="pay2" name="payMthdSe" value="ACNT"> <label for="pay2">등록한 계좌 (끝자리 0000)</label></td></tr>
+						</tbody></table>
+						<div class="btns"><button type="submit" class="btn blue">납부하기</button></div>
+					</form>
+				</div>
+			</div>
+		</div>
+		<script src="/js/cmm/keypad.js?v=170512"></script>
+		<script src="/js/cert/certIssue.js?v=170512"></script>

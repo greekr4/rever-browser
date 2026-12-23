@@ -1,0 +1,83 @@
+# files 43c3fbf173f332f8
+# load /
+2026-12-23T05:45:01.145Z GET /api/models 200 anonymous "null"
+# act asks how to turn cups into grams
+2026-12-23T05:45:04.290Z POST /api/messages 200 anonymous {"text":"string","model":"string","files":[]}
+2026-12-23T05:45:06.612Z POST /api/chats/c_17m5d6oc9a/title 200 anonymous "null"
+# act gives a thumb up
+2026-12-23T05:45:07.668Z PUT /api/messages/m_16n1camsw6/feedback 200 anonymous {"value":"string"}
+# act looks into the prompt library and takes a prompt for a hike
+2026-12-23T05:45:08.715Z GET /api/prompts 200 anonymous "null"
+2026-12-23T05:45:09.043Z GET /api/prompts?category=Travel 200 anonymous "null"
+# act sends the prompt and stops the answer
+2026-12-23T05:45:10.661Z POST /api/messages 200 anonymous {"text":"string","model":"string","chat":"string","files":[]}
+2026-12-23T05:45:12.330Z POST /api/messages/m_7fyipcholv/stop 204 anonymous {"length":"integer"}
+# act opens the help and reads how sharing works
+2026-12-23T05:45:13.374Z GET /v1/topics 200 anonymous "null" origin=http://127.0.0.1:8224
+2026-12-23T05:45:13.461Z GET /v1/articles/share-a-chat 200 anonymous "null" origin=http://127.0.0.1:8224
+# act writes to the support
+2026-12-23T05:45:14.728Z POST /v1/messages 201 anonymous {"email":"string","text":"string"} origin=http://127.0.0.1:8224
+# load /share/s_e23gkq5yz3
+2026-12-23T05:45:15.741Z GET /share/s_e23gkq5yz3 200 anonymous "null"
+2026-12-23T05:45:15.877Z GET /api/shares/s_e23gkq5yz3 200 anonymous "null"
+# load /login
+2026-12-23T05:45:17.207Z GET /login 200 anonymous "null"
+# act mistypes the password
+2026-12-23T05:45:18.265Z POST /api/session 401 anonymous {"email":"string","password":"string"}
+# act logs in
+2026-12-23T05:45:19.237Z POST /api/session 200 anonymous {"email":"string","password":"string"}
+2026-12-23T05:45:19.263Z GET /api/models 200 demo@example.test "null"
+2026-12-23T05:45:19.263Z GET /api/chats 200 demo@example.test "null"
+# act scrolls down the history
+2026-12-23T05:45:20.408Z GET /api/chats?cursor=MTc5NDYzMDYwMDAwMA 200 demo@example.test "null"
+# act looks for a chat about SQL
+2026-12-23T05:45:22.811Z GET /api/chats?q=query 200 demo@example.test "null"
+# act opens the chat it found
+2026-12-23T05:45:23.974Z GET /api/chats/c_x2gjf0p182 200 demo@example.test "null"
+# load /c/c_l00pa318jr
+2026-12-23T05:45:24.952Z GET /c/c_l00pa318jr 200 anonymous "null"
+2026-12-23T05:45:24.979Z GET /api/chats 200 demo@example.test "null"
+2026-12-23T05:45:25.012Z GET /api/chats/c_l00pa318jr 200 demo@example.test "null"
+2026-12-23T05:45:25.014Z GET /api/models 200 demo@example.test "null"
+# act adds a list of guests to a new chat
+2026-12-23T05:45:26.463Z POST /api/files 201 demo@example.test {"file":{"filename":"string","size":"integer","text":"string"}}
+# act asks about the list
+2026-12-23T05:45:28.447Z POST /api/messages 200 demo@example.test {"text":"string","model":"string","files":["string"]}
+2026-12-23T05:45:30.539Z POST /api/chats/c_ml3azogknb/title 200 demo@example.test "null"
+# act picks the Deep model and asks why the sky is blue
+2026-12-23T05:45:32.571Z POST /api/messages 200 demo@example.test {"text":"string","model":"string","chat":"string","files":[]}
+# act asks for another answer
+2026-12-23T05:45:38.148Z POST /api/messages/m_s0boc5yccg/retry 200 demo@example.test {"model":"string"}
+# act rates it down and says why
+2026-12-23T05:45:41.478Z PUT /api/messages/m_s0boc5yccg/feedback 200 demo@example.test {"value":"string"}
+2026-12-23T05:45:41.511Z PUT /api/messages/m_s0boc5yccg/feedback 200 demo@example.test {"value":"string","reason":"string"}
+# act edits the question
+2026-12-23T05:45:42.601Z POST /api/messages 200 demo@example.test {"text":"string","model":"string","chat":"string","replaces":"string","files":[]}
+# act renames an old chat
+2026-12-23T05:45:48.843Z PATCH /api/chats/c_7iycgpktan 200 demo@example.test {"title":"string"}
+# act shares it
+2026-12-23T05:45:50.046Z POST /api/chats/c_7iycgpktan/share 201 demo@example.test "null"
+# act deletes another one
+2026-12-23T05:45:51.799Z DELETE /api/chats/c_ajsuf1axqp 204 demo@example.test "null"
+# act reads an old script in dark mode
+2026-12-23T05:45:52.815Z GET /api/chats/c_u75el7ewhh 200 demo@example.test "null"
+# load /c/c_7iycgpktan
+2026-12-23T05:45:54.564Z GET /c/c_7iycgpktan 200 anonymous "null"
+2026-12-23T05:45:54.707Z GET /api/chats 200 demo@example.test "null"
+2026-12-23T05:45:54.730Z GET /api/models 200 demo@example.test "null"
+2026-12-23T05:45:54.731Z GET /api/chats/c_7iycgpktan 200 demo@example.test "null"
+# load /settings
+2026-12-23T05:45:56.214Z GET /settings 200 anonymous "null"
+2026-12-23T05:45:56.265Z GET /api/chats 200 demo@example.test "null"
+2026-12-23T05:45:56.286Z GET /api/settings 200 demo@example.test "null"
+# act writes what every answer should know
+2026-12-23T05:46:01.860Z PATCH /api/settings 200 demo@example.test {"instructions":"string","tone":"string"}
+# act switches the memory off and forgets one line
+2026-12-23T05:46:02.936Z PATCH /api/settings 200 demo@example.test {"remember":"boolean"}
+2026-12-23T05:46:02.977Z DELETE /api/memories/f_j0kxalwwcj 204 demo@example.test "null"
+# act deletes all chats
+2026-12-23T05:46:04.076Z DELETE /api/chats 204 demo@example.test "null"
+2026-12-23T05:46:04.096Z GET /api/chats 200 demo@example.test "null"
+# act deletes the account
+2026-12-23T05:46:05.230Z DELETE /api/account 204 demo@example.test {"password":"string"}
+2026-12-23T05:46:05.284Z GET /api/models 200 anonymous "null"

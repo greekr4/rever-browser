@@ -417,8 +417,6 @@ pub struct Page<S> {
     pub path: &'static str,
     /// An address that fills the template.
     pub example: &'static str,
-    /// The port the page answers on. 0 is the port of the copy.
-    pub origin: u16,
     /// The document. Without one the page is the shell of the copy: its file at `/`.
     pub show: Option<Show<S>>,
 }
@@ -432,7 +430,6 @@ impl<S> Page<S> {
         Self {
             path,
             example,
-            origin: 0,
             show: None,
         }
     }
@@ -442,15 +439,8 @@ impl<S> Page<S> {
         Self {
             path,
             example,
-            origin: 0,
             show: Some(show),
         }
-    }
-
-    /// The page answers on another port of the copy.
-    pub const fn on(mut self, port: u16) -> Self {
-        self.origin = port;
-        self
     }
 }
 
@@ -815,9 +805,9 @@ fn waiting(answer: &Answer) -> bool {
 
 /// The document of the page that takes the path of a request.
 fn page<S: Site>(request: &Request, origin: u16, state: &Mutex<S::State>) -> Option<Response> {
-    let page = S::PAGES.iter().find(|page| {
-        request.method == "GET" && page.origin == origin && fills(page.path, &request.path)
-    })?;
+    let page = S::PAGES
+        .iter()
+        .find(|page| request.method == "GET" && origin == 0 && fills(page.path, &request.path))?;
     let kind = "text/html; charset=utf-8";
     let Some(show) = page.show else {
         let shell = S::FILES.iter().find(|file| file.path == "/")?;

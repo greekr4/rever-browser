@@ -1,0 +1,16 @@
+${steps}
+		<div class="message">
+			<p class="big">민원이 접수되었습니다.</p>
+			<p class="no">접수 번호 <b>${rceptNo}</b></p>
+		</div>
+		<table class="view rows">
+			<caption class="blind">접수 내용</caption>
+			<tbody>
+				<tr><th scope="row">민원명</th><td>${name}</td></tr>
+				<tr><th scope="row">접수일</th><td>${date}</td></tr>
+				<tr><th scope="row">담당 부서</th><td>${dept} <span class="tel">${tel}</span></td></tr>
+				<tr><th scope="row">처리 예정일</th><td>${due}</td></tr>
+			</tbody>
+		</table>
+		<p class="note">회원은 나의 민원에서 처리 상황을 볼 수 있습니다. 회원이 아니면 접수 번호를 적어 두고 담당 부서에 전화해 주십시오.</p>
+		<div class="btns">${mine}<a href="/main.do" class="btn">홈으로</a></div>

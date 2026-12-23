@@ -1,0 +1,19 @@
+		<form name="searchForm" class="search" method="post" onsubmit="fn_search(); return false;">
+			<input type="hidden" name="pageIndex" value="${pageIndex}">
+			<label for="searchCnd" class="blind">검색 구분</label>
+			<select id="searchCnd" name="searchCnd">${conditions}</select>
+			<label for="searchWrd" class="blind">검색어</label>
+			<input type="text" id="searchWrd" name="searchWrd" value="${searchWrd}" maxlength="30">
+			<button type="submit" class="btn navy">검색</button>
+		</form>
+		<p class="total">전체 <b>${total}</b>건 <span>${pageIndex} / ${pages} 쪽</span></p>
+		<table class="list">
+			<caption class="blind">공지사항 목록</caption>
+			<colgroup><col class="c_no"><col><col class="c_dept"><col class="c_file"><col class="c_date"><col class="c_hit"></colgroup>
+			<thead><tr><th scope="col">번호</th><th scope="col">제목</th><th scope="col">담당 부서</th><th scope="col">첨부</th><th scope="col">등록일</th><th scope="col">조회</th></tr></thead>
+			<tbody>
+${rows}
+			</tbody>
+		</table>
+		<div class="paging">${paging}</div>
+		<script src="/js/bbs/notice.js?v=130402"></script>

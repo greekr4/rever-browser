@@ -12,6 +12,7 @@
 
 mod academy;
 mod admin;
+mod assistant;
 mod auth;
 mod board;
 mod booking;
@@ -22,6 +23,7 @@ mod graphql;
 mod http;
 mod mail;
 mod map;
+mod portal;
 mod search;
 mod shop;
 mod site;
@@ -73,6 +75,8 @@ fn copies() -> Vec<Copy> {
         copy::<tracker::Tracker>(serve::<tracker::Tracker>),
         copy::<delivery::Delivery>(serve::<delivery::Delivery>),
         copy::<academy::Academy>(serve::<academy::Academy>),
+        copy::<assistant::Assistant>(serve::<assistant::Assistant>),
+        copy::<portal::Portal>(serve::<portal::Portal>),
     ]
 }
 

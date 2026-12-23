@@ -1,0 +1,26 @@
+		<form name="myForm" class="search wide" onsubmit="fn_myList(1); return false;">
+			<input type="hidden" name="pageIndex" value="1">
+			<p><label for="searchBgnDe">신청일</label> <input type="date" id="searchBgnDe" name="searchBgnDe" value="2026-01-01"> ~ <input type="date" id="searchEndDe" name="searchEndDe" value="2026-12-01" aria-label="신청일의 끝">
+			<label for="searchSttus">상태</label> <select id="searchSttus" name="searchSttus"><option value="">전체</option><option>접수</option><option>처리중</option><option>완료</option><option>반려</option><option>취소</option></select>
+			<button type="submit" class="btn navy">조회</button></p>
+		</form>
+		<p class="total">전체 <b id="totalCnt">0</b>건</p>
+		<table class="list my">
+			<caption class="blind">민원 신청 내역</caption>
+			<colgroup><col class="c_issue"><col><col class="c_dept"><col class="c_date"><col class="c_date"><col class="c_state"></colgroup>
+			<thead><tr><th scope="col">접수 번호</th><th scope="col">민원명</th><th scope="col">담당 부서</th><th scope="col">신청일</th><th scope="col">처리 예정일</th><th scope="col">상태</th></tr></thead>
+			<tbody id="myBody"><tr><td colspan="6" class="nodata">신청 내역을 불러오고 있습니다.</td></tr></tbody>
+		</table>
+		<div class="paging" id="paging"></div>
+		<p class="note">접수 상태인 민원만 취소할 수 있습니다. 민원명을 누르면 신청 내용을 볼 수 있습니다.</p>
+		<div class="layer" id="layerDetail" hidden>
+			<div class="layer_box" role="dialog" aria-modal="true" aria-labelledby="detailTitle" tabindex="-1">
+				<h2 id="detailTitle">신청 내용</h2>
+				<button type="button" class="close" onclick="fn_closeLayer('layerDetail');">닫기</button>
+				<div class="layer_cont">
+					<table class="view rows"><caption class="blind">신청 내용</caption><tbody id="detailBody"></tbody></table>
+					<div class="btns"><button type="button" class="btn red" id="btnCancel" onclick="fn_cancel();">신청 취소</button> <button type="button" class="btn" onclick="fn_closeLayer('layerDetail');">확인</button></div>
+				</div>
+			</div>
+		</div>
+		<script src="/js/mypage/myMinwon.js?v=160211"></script>

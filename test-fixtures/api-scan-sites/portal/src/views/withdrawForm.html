@@ -1,0 +1,16 @@
+		<div class="box">
+			<h3>탈퇴하기 전에 확인해 주십시오</h3>
+			<ul class="dot"><li>신청 내역과 발급한 증명서를 더 이상 볼 수 없습니다.</li><li>처리 중인 민원 ${open}건은 그대로 처리되며 결과는 문자로만 안내합니다.</li><li>탈퇴한 아이디는 다시 사용할 수 없습니다.</li></ul>
+		</div>
+		<form name="infoForm" onsubmit="fn_withdraw(); return false;">
+			<table class="write">
+				<caption class="blind">회원 탈퇴</caption>
+				<tbody>
+					<tr><th scope="row"><label for="reasonSe">탈퇴 사유</label></th><td><select id="reasonSe" name="reasonSe"><option value="01">자주 이용하지 않음</option><option value="02">이사</option><option value="03">이용이 불편함</option><option value="04">개인정보 유출 우려</option></select></td></tr>
+					<tr><th scope="row"><label for="userPw">비밀번호</label> <span class="req">*</span></th><td><input type="password" id="userPw" name="userPw" maxlength="20" autocomplete="current-password"></td></tr>
+					<tr><th scope="row">동의</th><td class="radios"><input type="checkbox" id="agreeYn" name="agreeYn" value="Y"> <label for="agreeYn">위 내용을 확인했고 탈퇴에 동의합니다</label></td></tr>
+				</tbody>
+			</table>
+			<div class="btns"><button type="submit" class="btn red">회원 탈퇴</button> <a href="/mypage/myInfo.do" class="btn">취소</a></div>
+		</form>
+		<script src="/js/mypage/myInfo.js?v=190625"></script>
