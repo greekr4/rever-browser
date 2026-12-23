@@ -270,10 +270,11 @@ mod instance_lock_tests {
     #[test]
     fn a_second_app_on_the_same_data_dir_is_refused_until_the_first_ends() {
         let dir = std::env::temp_dir().join(format!("rever-lock-{}", std::process::id()));
-        let first = lock_data_dir(&dir).unwrap();
-        assert!(first.is_some());
+        let first = lock_data_dir(&dir).unwrap().unwrap();
         assert!(lock_data_dir(&dir).unwrap().is_none());
-        drop(first);
+        // Not by closing the file: a process that another test is starting holds a copy of
+        // it for a moment, and the lock lives as long as the last copy.
+        first.unlock().unwrap();
         assert!(lock_data_dir(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }

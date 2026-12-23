@@ -193,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_outside_caller_never_sees_a_dialog_of_a_held_tab() {
-        let dir = std::env::temp_dir().join("rever-tools-page-held-dialog");
+        let dir = std::env::temp_dir().join(format!("rever-tools-page-{}", std::process::id()));
         let ctx = rever_tools_api::tool::ToolContext::new(
             std::sync::Arc::default(),
             std::sync::Arc::new(HeldDialog),
