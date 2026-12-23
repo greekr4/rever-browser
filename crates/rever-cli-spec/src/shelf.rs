@@ -5,14 +5,17 @@
 
 use std::collections::HashMap;
 
+use rever_core::call_kind::{CallKind, http_address};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_shaped, fold_values, path_params, slugify, static_asset, stored_effect, template_of,
+    compile_shaped, fold_values, observed, path_params, slugify, static_asset, stored_effect,
+    template_of,
 };
+use crate::messages::Messages;
 
 pub const SHELF_VERSION: u32 = 1;
 /// Sites past this count are dropped, least recently updated first.
@@ -72,8 +75,8 @@ pub struct ShelfEndpoint {
 impl ShelfEndpoint {
     /// A report-only row for an observed path with no compiled command. It
     /// supplies the path flags but carries no captured fields or example. An id in
-    /// `path` is written `:id`, or `:id.json` when it has that ending.
-    pub fn report_only(method: &str, path: &str, last_seen: u64) -> Self {
+    /// `path` is written `:id`, with its ending (`:id.json`).
+    pub fn report_only(method: &str, path: &str, kind: CallKind, last_seen: u64) -> Self {
         let mut index = 0;
         let path = path
             .split('/')
@@ -97,6 +100,10 @@ impl ShelfEndpoint {
             command: CliCommand {
                 name: format!("{method} {path}"),
                 method: method.to_owned(),
+                kind,
+                messages: None,
+                also_called: false,
+                multipart: false,
                 params: path_params(&path),
                 path,
                 effect: CliEffect::Unknown,
@@ -187,14 +194,32 @@ impl ShelfEndpoint {
     }
 
     fn describe(&mut self) {
-        self.command.desc = format!(
-            "Observed {} {} time(s), last status {}.",
-            self.command.method, self.calls, self.last_status
-        );
+        self.command.desc = observed(&self.command.method, self.calls as usize, self.last_status);
+    }
+
+    /// Takes in what a later read of a connection knows of its messages. True when it
+    /// is worth a write: a new field name, or a count that at least doubled.
+    fn note_messages(&mut self, newer: Messages) -> bool {
+        let size = |m: &Messages| {
+            let fields = m.sent_fields.len() + m.received_fields.len();
+            (fields, m.sent.checked_ilog2(), m.received.checked_ilog2())
+        };
+        let known = &mut self.command.messages;
+        let before = known.as_ref().map(size);
+        let known = known.get_or_insert_default();
+        known.merge(newer);
+        before != Some(size(known))
     }
 
     fn merge(&mut self, newer: CliCommand) {
+        let answers = self.command.answers() || newer.answers();
+        if let Some(messages) = newer.messages {
+            self.note_messages(messages);
+        }
         let command = &mut self.command;
+        command.kind = command.kind.max(newer.kind);
+        command.also_called = command.kind.is_open_ended() && answers;
+        command.multipart |= newer.multipart;
         union(&mut command.query, newer.query);
         union(&mut command.headers, newer.headers);
         for (name, value) in newer.fixed_headers {
@@ -257,6 +282,23 @@ fn tag_of(path: &str) -> String {
         .find(|segment| !segment.is_empty() && !segment.starts_with('{') && !generic(segment))
         .unwrap_or("root")
         .to_owned()
+}
+
+/// How many bytes of the address `path` the template `template` spells out, or `None` when
+/// it is no address of it. A slot takes any value that has the slot's ending.
+fn spelled_out(template: &str, path: &str) -> Option<usize> {
+    let (slots, parts) = (template.split('/'), path.split('/'));
+    if slots.clone().count() != parts.clone().count() {
+        return None;
+    }
+    slots.zip(parts).try_fold(0, |bytes, (slot, part)| {
+        let ending = slot.strip_prefix('{').and_then(|rest| rest.split_once('}'));
+        let (text, fits) = match ending {
+            Some((_, ending)) => (ending, part.ends_with(ending)),
+            None => (slot, slot == part),
+        };
+        fits.then_some(bytes + text.len())
+    })
 }
 
 /// `scheme://host[:port]` of an http or https URL.
@@ -456,14 +498,22 @@ impl ShelfSite {
 
     /// A site as this compiler would have made it: a record an older one wrote can
     /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
-    /// route joins the one it belongs to, and a saved request follows it.
+    /// route joins the one it belongs to, and a saved request follows it. The older one
+    /// also read the parts of a multipart form as fields, whose names hold line breaks.
     pub fn tidy(&mut self) {
         let mut moved: Vec<(String, String, String)> = Vec::new();
         for mut endpoint in std::mem::take(&mut self.endpoints) {
             let original = endpoint.command.name.clone();
             let command = &mut endpoint.command;
-            if static_asset(&command.path) {
+            if command.kind.is_call() && static_asset(&command.path) {
                 continue;
+            }
+            let form = command.body.as_mut().and_then(|body| body.form.as_mut());
+            if let Some(form) = form {
+                form.retain(|name, _| !name.contains('\n'));
+                if form.is_empty() {
+                    command.body = command.body.take().filter(|body| body.json.is_some());
+                }
             }
             command.effect = stored_effect(
                 &command.method,
@@ -660,8 +710,43 @@ impl Shelf {
         removed
     }
 
+    /// Takes in what the capture knows of the messages of the socket or the stream
+    /// `method` `url`, which was [ingested](Self::ingest) before, and its status once it
+    /// has one.
+    /// Answers the base URL of its site when that is worth a write.
+    pub fn note_messages(
+        &mut self,
+        method: &str,
+        url: &str,
+        status: Option<u16>,
+        messages: Messages,
+    ) -> Option<&str> {
+        let url = Url::parse(&http_address(url)).ok()?;
+        let origin = url.origin().ascii_serialization();
+        let site = self.sites.iter_mut().find(|site| site.base_url == origin)?;
+        let method = if method.is_empty() { "GET" } else { method };
+        // `/rooms/lobby` and `/rooms/{id0}.json` have rows of their own beside `/rooms/{id0}`.
+        let (_, endpoint) = site
+            .endpoints
+            .iter_mut()
+            .filter(|endpoint| {
+                let command = &endpoint.command;
+                command.kind.is_open_ended() && command.method.eq_ignore_ascii_case(method)
+            })
+            .filter_map(|endpoint| {
+                Some((spelled_out(&endpoint.command.path, url.path())?, endpoint))
+            })
+            .max_by_key(|(bytes, _)| *bytes)?;
+        let answered = status.is_some_and(|status| status != endpoint.last_status);
+        if answered {
+            endpoint.last_status = status.unwrap_or_default();
+            endpoint.describe();
+        }
+        (endpoint.note_messages(messages) || answered).then_some(&site.base_url)
+    }
+
     /// Takes in captured calls the shelf has not seen. The caller passes each call once,
-    /// and XHR and fetch calls only: every http(s) origin among them gets a site.
+    /// and API calls only: every http(s) origin among them gets a site.
     pub fn ingest(&mut self, calls: &[CapturedCall], now: u64) -> ShelfChange {
         let by_id: HashMap<&str, &CapturedCall> = calls
             .iter()
@@ -1338,6 +1423,33 @@ mod tests {
             .evidence_request_ids
             .clear();
         assert_eq!(reloaded, expected);
+    }
+
+    #[test]
+    fn a_saved_shelf_drops_the_parts_of_a_multipart_form_read_as_fields() {
+        let mut shelf = Shelf::default();
+        let mut form = call("1", "POST", "https://a.test/files");
+        form.request_post_data = Some("size=1".to_owned());
+        shelf.ingest(&[form], 1_000);
+        let mut site = shelf.sites()[0].clone();
+        let form = |site: &mut ShelfSite| site.endpoints[0].command.body.as_mut()?.form.take();
+        let mut fields = form(&mut site).expect("a form");
+        let part = "--x\r\nContent-Disposition: form-data; name".to_owned();
+        fields.insert(part, fields["size"]);
+        let put = |site: &mut ShelfSite, fields: Record<CliParam>| {
+            site.endpoints[0].command.body = Some(CliBody {
+                form: Some(fields),
+                json: None,
+            });
+        };
+        put(&mut site, fields.clone());
+        site.tidy();
+        let left = form(&mut site).expect("the field of the form");
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["size"]);
+        fields.shift_remove("size");
+        put(&mut site, fields);
+        site.tidy();
+        assert_eq!(site.endpoints[0].command.body, None);
     }
 
     #[test]

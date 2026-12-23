@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod approval;
+pub mod call_kind;
 pub mod har_import;
 pub mod input;
 pub mod paths;

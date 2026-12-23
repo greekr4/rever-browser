@@ -362,6 +362,70 @@ fn theme_name(mode: ThemeMode) -> &'static str {
     }
 }
 
+/// Whether `method` asks for something and changes nothing.
+fn only_reads(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The ids the hops of request `id` are stored under, first to last. The hops of a fetch
+/// share the id of the first. A page load gets a new id for each hop.
+fn hops(store: &TrafficStore, id: &str) -> Vec<String> {
+    std::iter::once(id.to_owned())
+        .chain((2..).map(|hop| format!("{id}.hop{hop}")))
+        .take_while(|hop| store.get(hop).is_some())
+        .collect()
+}
+
+/// The id to store a request event under. What a post leads to gets a row of its own: it
+/// would take the place of the post, and nobody would know what was sent.
+fn request_hop(store: &TrafficStore, id: &str, method: &str, url: &str) -> String {
+    let hops = hops(store, id);
+    let Some(last) = hops.last() else {
+        return id.to_owned();
+    };
+    let moved = store
+        .get(last)
+        .is_some_and(|row| !only_reads(&row.method) && (row.method != method || row.url != url));
+    if moved {
+        format!("{id}.hop{}", hops.len() + 1)
+    } else {
+        last.clone()
+    }
+}
+
+/// The id to store an answer under. Every hop's answer comes with the address of the first,
+/// so the status tells them apart: a redirect belongs to the first hop without an answer,
+/// anything else to the last hop.
+fn answer_hop(store: &TrafficStore, id: &str, status: u16) -> String {
+    let mut hops = hops(store, id);
+    let unanswered = |hop: &String| store.get(hop).is_some_and(|row| row.status.is_none());
+    match hops.iter().position(unanswered) {
+        Some(at) if is_redirect(status) => hops.swap_remove(at),
+        _ => hops.pop().unwrap_or_else(|| id.to_owned()),
+    }
+}
+
+/// The address the row `id` keeps when its answer comes with `first`, the address its
+/// chain of redirects began at: its own, when that chain began with a post. The row would
+/// read as an answer of the post otherwise. A file behind a link stays at its link.
+fn own_address(store: &TrafficStore, id: &str, first: &str) -> Option<String> {
+    let row = store.get(id).filter(|row| row.url != first)?;
+    // The hops of a page load share no id: the newest row at `first` began the chain.
+    let began = || {
+        let rows = store.live_snapshot();
+        let mut before = rows.iter().filter(|sent| sent.request_id != id);
+        before
+            .find(|sent| sent.url == first && sent.tab_id == row.tab_id)
+            .is_some_and(|sent| !only_reads(&sent.method) && sent.status.is_none_or(is_redirect))
+    };
+    let follows_post = id.contains(".hop") || (row.resource_type == "Document" && began());
+    follows_post.then(|| row.url.clone())
+}
+
 /// Runs on Servo's network threads: record what the tap saw.
 fn record(
     store: &Mutex<TrafficStore>,
@@ -406,8 +470,15 @@ fn record(
                 };
                 url.as_mut_url().set_scheme(scheme).ok();
             }
+            let (id, user_held) = {
+                let store = store.lock().unwrap();
+                let held = store.get(&id).is_some_and(|sent| sent.user_held);
+                let id = request_hop(&store, &id, method.as_str(), url.as_str());
+                (id, held.then_some(true))
+            };
             RequestPatch {
                 request_id: id,
+                user_held,
                 url: Some(url.to_string()),
                 method: Some(method.to_string()),
                 resource_type: Some(resource_type.to_owned()),
@@ -430,6 +501,15 @@ fn record(
         } => {
             let response_headers = headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
             let mime = traffic::mime_of(&response_headers);
+            let (id, own) = {
+                let store = store.lock().unwrap();
+                let id = answer_hop(&store, &id, status);
+                let own = own_address(&store, &id, url.as_str());
+                (id, own)
+            };
+            if let Some(own) = own.and_then(|own| own.parse().ok()) {
+                url = own;
+            }
             // What this id was classified as decides two things below.
             let (entry_type, tab, request_held) = store
                 .lock()
@@ -6802,6 +6882,192 @@ mod tests {
         assert!(downloads.list(10)[0].user_held);
         let store = store.lock().unwrap();
         assert!(store.get("page.inline-1").unwrap().user_held);
+    }
+
+    fn sent_as(id: &str, method: &str, path: &str, destination: &str) -> NetworkTapEvent {
+        let method: http::Method = method.parse().unwrap();
+        let reads = only_reads(method.as_str());
+        NetworkTapEvent::Request {
+            id: id.to_owned(),
+            url: format!("http://127.0.0.1:8099{path}").parse().unwrap(),
+            method,
+            headers: http::HeaderMap::new(),
+            body: if reads {
+                Vec::new()
+            } else {
+                b"note=x".to_vec()
+            },
+            body_truncated: false,
+            destination: destination.to_owned(),
+            webview_id: Some(1),
+        }
+    }
+
+    /// An answer as the engine reports it: `first` is where its redirects began.
+    fn answered_at(id: &str, status: u16, first: &str) -> NetworkTapEvent {
+        NetworkTapEvent::Response {
+            id: id.to_owned(),
+            url: format!("http://127.0.0.1:8099{first}").parse().unwrap(),
+            status,
+            headers: http::HeaderMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// `METHOD path status` of every row of a tab that sent and got `events`, by id.
+    fn rows_after(events: Vec<NetworkTapEvent>) -> Vec<(String, String)> {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        for event in events {
+            record(&store, &held, &DownloadState::default(), event);
+        }
+        let store = store.lock().unwrap();
+        let mut rows: Vec<_> = store
+            .live_snapshot()
+            .iter()
+            .map(|row| {
+                let path = row.url.trim_start_matches("http://127.0.0.1:8099");
+                let status = row.status.unwrap_or_default();
+                let sent = row.request_post_data.as_deref().unwrap_or_default();
+                let line = format!("{} {path} {status} {sent}", row.method);
+                (row.request_id.clone(), line.trim_end().to_owned())
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn row(id: &str, line: &str) -> (String, String) {
+        (id.to_owned(), line.to_owned())
+    }
+
+    #[test]
+    fn a_post_keeps_its_row_when_its_answer_leads_elsewhere() {
+        // The hops of a fetch share one id. An answer may be read to its end before or
+        // after the next hop is asked for.
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "POST", "/notes", "None"),
+                sent_as("7", "GET", "/notes/12", "None"),
+                answered_at("7", 200, "/notes"),
+                answered_at("7", 303, "/notes"),
+            ]),
+            [
+                row("7", "POST /notes 303 note=x"),
+                row("7.hop2", "GET /notes/12 200")
+            ]
+        );
+        // A chain of three, and one that leads back to its own address.
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "POST", "/a", "None"),
+                answered_at("7", 307, "/a"),
+                sent_as("7", "POST", "/b", "None"),
+                answered_at("7", 303, "/a"),
+                sent_as("7", "GET", "/a", "None"),
+                answered_at("7", 200, "/a"),
+            ]),
+            [
+                row("7", "POST /a 307 note=x"),
+                row("7.hop2", "POST /b 303 note=x"),
+                row("7.hop3", "GET /a 200")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_page_behind_a_form_post_keeps_its_own_address() {
+        // Each hop of a page load has an id of its own.
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "POST", "/desk", "Document"),
+                answered_at("7", 303, "/desk"),
+                sent_as("8", "GET", "/desk/export.csv", "Document"),
+                answered_at("8", 200, "/desk"),
+            ]),
+            [
+                row("7", "POST /desk 303 note=x"),
+                row("8", "GET /desk/export.csv 200")
+            ]
+        );
+        // A form whose address moved is sent again to the new one.
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "POST", "/old", "Document"),
+                answered_at("7", 308, "/old"),
+                sent_as("8", "POST", "/new", "Document"),
+                answered_at("8", 200, "/old"),
+            ]),
+            [
+                row("7", "POST /old 308 note=x"),
+                row("8", "POST /new 200 note=x")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_that_was_posted_to_before_stays_at_its_own_address() {
+        let before = |kind: &str| {
+            vec![
+                sent_as("1", "POST", "/files/7", kind),
+                answered_at("1", 303, "/files/7"),
+            ]
+        };
+        let mut page = before("Document");
+        page.extend([
+            sent_as("7", "GET", "/files/7", "Document"),
+            answered_at("7", 302, "/files/7"),
+            sent_as("8", "GET", "/store/ab12", "Document"),
+            answered_at("8", 200, "/files/7"),
+        ]);
+        assert_eq!(rows_after(page)[2], row("8", "GET /files/7 200"));
+        let mut script = before("None");
+        script.extend([
+            sent_as("7", "GET", "/files/7", "None"),
+            answered_at("7", 302, "/files/7"),
+            sent_as("7", "GET", "/store/ab12", "None"),
+            answered_at("7", 200, "/files/7"),
+        ]);
+        assert_eq!(rows_after(script)[1], row("7", "GET /files/7 200"));
+    }
+
+    #[test]
+    fn a_page_or_a_file_that_moved_stays_at_the_address_of_its_link() {
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "GET", "/files/7", "Document"),
+                answered_at("7", 302, "/files/7"),
+                sent_as("8", "GET", "/store/ab12", "Document"),
+                answered_at("8", 200, "/files/7"),
+            ]),
+            [row("7", "GET /files/7 302"), row("8", "GET /files/7 200")]
+        );
+        assert_eq!(
+            rows_after(vec![
+                sent_as("7", "GET", "/old", "None"),
+                answered_at("7", 302, "/old"),
+                sent_as("7", "GET", "/new", "None"),
+                answered_at("7", 200, "/old"),
+            ]),
+            [row("7", "GET /old 200")]
+        );
+    }
+
+    #[test]
+    fn what_a_held_post_leads_to_is_the_users_too() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        held.lock().unwrap().insert(1);
+        let downloads = DownloadState::default();
+        record(
+            &store,
+            &held,
+            &downloads,
+            sent_as("7", "POST", "/a", "None"),
+        );
+        held.lock().unwrap().clear();
+        record(&store, &held, &downloads, sent_as("7", "GET", "/b", "None"));
+        assert!(store.lock().unwrap().get("7.hop2").unwrap().user_held);
     }
 
     #[test]

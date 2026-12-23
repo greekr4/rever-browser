@@ -213,6 +213,24 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
         "# API map of {host}",
         "# {host} API 지도",
     ),
+    (
+        "apiScan.messages.count",
+        "Messages sent: {s}. Messages received: {r}.",
+        "메시지를 {s}개 보내고 {r}개 받았습니다.",
+    ),
+    ("apiScan.messages.direction", "Direction", "방향"),
+    (
+        "apiScan.messages.none",
+        "No messages were seen.",
+        "본 메시지가 없습니다.",
+    ),
+    (
+        "apiScan.messages.open",
+        "This stream was still open. Its messages can be read only after it ends.",
+        "스트림이 아직 열려 있었습니다. 메시지는 스트림이 끝난 뒤에만 읽을 수 있습니다.",
+    ),
+    ("apiScan.messages.received", "received", "받음"),
+    ("apiScan.messages.sent", "sent", "보냄"),
     ("apiScan.params.body", "body", "본문"),
     (
         "apiScan.params.cut",
@@ -309,6 +327,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("client.in.body", "body", "body"),
     ("client.in.path", "path", "path"),
     ("client.in.query", "query", "query"),
+    ("client.in.received", "received", "received"),
+    ("client.in.sent", "sent", "sent"),
     (
         "client.noMatch",
         "No endpoint matches.",

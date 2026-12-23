@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rever_agent::claude_cli_protocol::Usage;
 use rever_chat_core::acp_permission::{RequestPermissionOutcome, RequestPermissionResponse};
 use rever_chat_core::provider_notice::Refusal;
+use rever_core::call_kind::call_kind;
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
@@ -136,6 +137,9 @@ const EXPLORE_PARALLEL: usize = 5;
 /// Page actions in a row that found no new endpoint for the page
 /// ([`novelty::novelty_key`]) before its explore worker ends.
 pub const FRUITLESS_ACTIONS: u8 = 6;
+/// Page actions in a row that found no new endpoint before an explore worker ends,
+/// even while it fills one new form field after another: a long form and some more.
+const FORM_ACTIONS: u8 = 40;
 /// The most page actions one explore worker takes, for a page that finds a new
 /// endpoint on every action. The page then counts as left unfinished.
 const EXPLORE_ACTION_BACKSTOP: u8 = 100;
@@ -583,7 +587,8 @@ pub struct ScanAgent {
     pub actions: u8,
     /// New endpoints the tab's page found: exploring scans only.
     pub endpoints: Option<u32>,
-    /// Page actions in a row that found none, of [`FRUITLESS_ACTIONS`].
+    /// Page actions in a row that found none and filled no new form field, of
+    /// [`FRUITLESS_ACTIONS`].
     pub fruitless: u8,
     /// The last thing a worker did in the tab, as the log says it.
     pub action: Option<String>,
@@ -893,13 +898,51 @@ impl Turn {
     }
 }
 
+/// The form field a page action filled, by its page, place and label: `typed into r5
+/// (textbox "Name")`, an option picked, a box ticked. Questions share labels (`Yes`), so
+/// the ref counts too. The second part is empty for a field without a label: refs start
+/// again with every step of a form, so only two in a row tell the same field
+/// ([`Pace::unlabelled`]). A text sent at once (`+ submit`) is a search and no field.
+/// shortcut: one field per tool call, a command with several calls counts its first. Each
+/// option of a list and each radio button is a field of its own. [`FORM_ACTIONS`] ends a
+/// worker that ticks its way through a page.
+fn filled_field(result: &str) -> Option<(String, String)> {
+    static FILLED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"^(?:typed into|selected .* in|clicked) (?<at>r\d+) \((?<role>\w+)(?: "(?<name>.*)")?\)$"#,
+        )
+        .expect("constant pattern")
+    });
+    let mut lines = result.lines();
+    let filled = lines.by_ref().find_map(|line| FILLED.captures(line))?;
+    let role = &filled["role"];
+    let pressed = filled[0].starts_with("clicked");
+    if pressed && !matches!(role, "checkbox" | "radio" | "switch" | "option") {
+        return None;
+    }
+    let page = lines.find_map(|line| line.strip_prefix("url: "));
+    let page = page.unwrap_or_default().split(['?', '#']).next();
+    let name = filled.name("name").map_or("", |name| name.as_str());
+    Some((
+        format!("{} {} {role}", page.unwrap_or_default(), &filled["at"]),
+        name.to_owned(),
+    ))
+}
+
 /// How an explore worker's page actions went.
 #[derive(Debug, Default)]
 struct Pace {
     /// When it took its last page action.
     acted: Option<Instant>,
-    /// Page actions since its page last found a new endpoint.
+    /// Page actions since its page last found a new endpoint or it filled a form field
+    /// for the first time.
     fruitless: u8,
+    /// Page actions since its page last found a new endpoint.
+    dry: u8,
+    /// The form fields with a label it filled ([`filled_field`]).
+    fields: std::collections::HashSet<(String, String)>,
+    /// The page, place and role of the last field without a label it filled.
+    unlabelled: String,
     /// New endpoints its page had found when it last looked.
     found: u32,
     /// The scan stopped it for going [`EXPLORE_IDLE`] without a page action.
@@ -1389,7 +1432,7 @@ impl ScanRun {
                     && rever_analysis::endpoints::site_of(&ep.origin) == site
                     && match self.purpose {
                         ScanPurpose::RedTeam => {
-                            !crate::scan_report::hidden_endpoint(&ep.method, &ep.path)
+                            !crate::scan_report::hidden_endpoint(ep.kind, &ep.method, &ep.path)
                                 && !rever_core::traffic::only_missing(&ep.statuses)
                         }
                         ScanPurpose::ApiScan => {
@@ -1729,14 +1772,15 @@ impl ScanRun {
     }
 
     /// A call the capture holds, sent by the scan tab `tab` when it is one. An
-    /// answered XHR or fetch of the target's site that is new to the scan
+    /// answered API call of the target's site that is new to the scan
     /// ([`novelty::novelty_key`]) counts for the page of `tab`, else for the scan
-    /// page its Referer names. A call no scan page sent counts for none.
+    /// page its Referer names. A call no scan page sent counts for none. A stream and a
+    /// socket stay open, so they count without an answer.
     pub fn call_answered(&mut self, tab: Option<usize>, request: &StoredRequest) {
         if !self.explore
-            || request.completed_at.is_none()
             || request.started_at < self.since_ms
-            || !matches!(request.resource_type.as_str(), "XHR" | "Fetch")
+            || !call_kind(request)
+                .is_some_and(|kind| request.completed_at.is_some() || kind.is_open_ended())
             || !self.checked.insert(request.request_id.clone())
         {
             return;
@@ -2704,14 +2748,19 @@ impl ScanRun {
                             .unwrap_or(0);
                         if found > turn.pace.found {
                             turn.pace.found = found;
-                            turn.pace.fruitless = 0;
+                            (turn.pace.fruitless, turn.pace.dry) = (0, 0);
                         }
-                        if turn.pace.fruitless >= FRUITLESS_ACTIONS && !turn.done {
+                        let limit = if turn.pace.fruitless >= FRUITLESS_ACTIONS {
+                            Some(FRUITLESS_ACTIONS)
+                        } else {
+                            Some(FORM_ACTIONS).filter(|limit| turn.pace.dry >= *limit)
+                        };
+                        if let Some(limit) = limit.filter(|_| !turn.done) {
                             self.turn_log(
                                 turn,
                                 LineKind::Phase,
                                 format!(
-                                    "{FRUITLESS_ACTIONS} actions in a row found no new endpoint. The worker stopped"
+                                    "{limit} actions in a row found no new endpoint. The worker stopped"
                                 ),
                             );
                             self.cut_turn(turn, "no_new_endpoint");
@@ -2720,6 +2769,7 @@ impl ScanRun {
                         if acts > 0 {
                             turn.pace.acted = Some(Instant::now());
                             turn.pace.fruitless = turn.pace.fruitless.saturating_add(acts as u8);
+                            turn.pace.dry = turn.pace.dry.saturating_add(acts as u8);
                         }
                         turn.actions = turn.actions.saturating_add(acts as u8);
                         let (actions, fruitless) = (turn.actions, turn.pace.fruitless);
@@ -2751,6 +2801,21 @@ impl ScanRun {
                         }
                     }
                     if self.explore && !turn.done {
+                        let pace = &mut turn.pace;
+                        let first = filled_field(&result).is_some_and(|(place, label)| {
+                            if label.is_empty() {
+                                let again = pace.unlabelled == place;
+                                pace.unlabelled = place;
+                                return !again;
+                            }
+                            pace.fields.insert((place, label))
+                        });
+                        if first {
+                            turn.pace.fruitless = 0;
+                            if let Some(agent) = self.agent_of_turn(turn) {
+                                agent.fruitless = 0;
+                            }
+                        }
                         self.check_explore(turn, &result);
                     }
                 }
@@ -4065,6 +4130,7 @@ impl ScanRun {
                 "per_parent": PAGES_PER_PARENT,
                 "idle_secs": EXPLORE_IDLE.as_secs(),
                 "fruitless_actions": FRUITLESS_ACTIONS,
+                "form_actions": FORM_ACTIONS,
                 "action_backstop": EXPLORE_ACTION_BACKSTOP,
                 "repeats": {
                     "items": SHAPE_REPEATS,
@@ -4296,10 +4362,14 @@ impl ScanRun {
         &mut self,
         arrivals: &'a [rever_ui_apimap::api_map_panel::Arrival],
     ) -> Vec<(usize, &'a rever_ui_apimap::api_map_panel::Arrival)> {
-        let visible = arrivals.iter().map(|a| a.key.as_str()).filter(|key| {
-            !key.split_once(' ')
-                .is_some_and(|(method, path)| crate::scan_report::hidden_endpoint(method, path))
-        });
+        let visible = arrivals
+            .iter()
+            .filter(|a| {
+                !a.key.split_once(' ').is_some_and(|(method, path)| {
+                    crate::scan_report::hidden_endpoint(a.kind, method, path)
+                })
+            })
+            .map(|a| a.key.as_str());
         let (named, more) = self.activity.new_endpoints(visible);
         let mut lines = Vec::with_capacity(named.len());
         for key in named {
@@ -8639,6 +8709,101 @@ mod api_scan_tests {
             );
         }
 
+        /// One page action on `turn` whose result starts with `did`, on `page`. A worker
+        /// that was ended takes none.
+        fn does(scan: &mut ScanRun, turn: &mut Turn, tool: &str, did: &str, page: &str) {
+            if turn.done {
+                return;
+            }
+            let mut events = action(tool, page);
+            let result = format!("{did}\n\n--- snapshot ---\nurl: {page}\ntitle: x\n");
+            events.truncate(2);
+            events.push(AgentEvent::ToolResult("Bash".to_owned(), result));
+            scan.apply_events(turn, events);
+        }
+
+        #[test]
+        fn a_long_form_is_filled_to_its_post() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            scan.on_tab.insert(0, LAB.to_owned());
+            for n in 1..7 {
+                let typed = format!("typed into r{n} (textbox \"Answer {n}\")");
+                does(&mut scan, &mut turn, "browser_type", &typed, LAB);
+                let picked = format!("selected Two in r3 (combobox \"Size {n}\")");
+                does(&mut scan, &mut turn, "browser_select_option", &picked, LAB);
+            }
+            // Fields without a label, on a step whose refs start again.
+            for n in [1, 2, 1] {
+                let typed = format!("typed into r{n} (textbox)");
+                does(&mut scan, &mut turn, "browser_type", &typed, LAB);
+            }
+            // Questions with the same answers.
+            for n in 30..38 {
+                let ticked = format!("clicked r{n} (radio \"Yes\")");
+                does(&mut scan, &mut turn, "browser_click", &ticked, LAB);
+            }
+            let saved = "clicked r10 (button \"Save\")";
+            does(&mut scan, &mut turn, "browser_click", saved, LAB);
+            let mut post = call("a", "POST", &format!("{LAB}desk"), LAB, Some("a=1"), "<p>");
+            post.resource_type = "Document".to_owned();
+            scan.call_answered(Some(0), &post);
+            does(
+                &mut scan,
+                &mut turn,
+                "browser_click",
+                "clicked r1 (tab)",
+                LAB,
+            );
+            assert_eq!((turn.actions, turn.done), (25, false));
+            assert_eq!((turn.pace.found, turn.pace.fruitless), (1, 1));
+        }
+
+        #[test]
+        fn a_worker_that_fills_the_same_fields_again_is_ended_by_the_limit() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for n in 0..20 {
+                let typed = format!("typed into r5 (textbox \"Row {}\")", n % 2);
+                does(&mut scan, &mut turn, "browser_type", &typed, LAB);
+            }
+            assert_eq!((turn.actions, turn.done), (8, true));
+            // A search is no form.
+            let mut turn = live_turn(LAB);
+            for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+                let typed = format!("typed into r5 (searchbox \"{name}\") + submit");
+                does(&mut scan, &mut turn, "browser_type", &typed, LAB);
+            }
+            assert_eq!((turn.actions, turn.done), (6, true));
+        }
+
+        #[test]
+        fn a_worker_that_fills_one_field_without_a_label_again_is_ended_by_the_limit() {
+            let mut scan = exploring(8);
+            for (tool, did) in [
+                ("browser_type", "typed into r5 (textbox)"),
+                ("browser_click", "clicked r7 (checkbox)"),
+            ] {
+                let mut turn = live_turn(LAB);
+                for _ in 0..20 {
+                    does(&mut scan, &mut turn, tool, did, LAB);
+                }
+                assert_eq!((turn.actions, turn.done), (7, true), "{did}");
+            }
+        }
+
+        #[test]
+        fn a_worker_that_only_fills_fields_ends_too() {
+            let mut scan = exploring(8);
+            let mut turn = live_turn(LAB);
+            for n in 0..90 {
+                let page = format!("{LAB}step{n}");
+                let typed = "typed into r5 (textbox \"Name\")";
+                does(&mut scan, &mut turn, "browser_type", typed, &page);
+            }
+            assert_eq!((turn.actions, turn.done), (40, true));
+        }
+
         #[test]
         fn a_worker_without_an_action_for_its_idle_time_is_stopped() {
             let long_ago = Instant::now()
@@ -9539,6 +9704,33 @@ mod api_scan_tests {
                 ),
                 (Some(&1), Some(&2), 3)
             );
+        }
+
+        #[test]
+        fn a_form_a_file_and_an_open_connection_count_for_their_page() {
+            let mut scan = with_queued(&[article(1)]);
+            scan.tab_opened(&article(1), Some(2));
+            let typed = |id: &str, method: &str, kind: &str, mime: Option<&str>| StoredRequest {
+                resource_type: kind.to_owned(),
+                mime_type: mime.map(str::to_owned),
+                status: Some(200),
+                ..call(id, method, &format!("{LAB}api/{id}"), LAB, None, "")
+            };
+            // Loading a page is no call.
+            scan.call_answered(Some(2), &typed("a", "GET", "Document", Some("text/html")));
+            assert_eq!(scan.found.get(&article(1)), None);
+            scan.call_answered(Some(2), &typed("b", "POST", "Document", Some("text/html")));
+            scan.call_answered(Some(2), &typed("c", "GET", "Document", Some("text/csv")));
+            // Neither a socket nor a stream ends.
+            let mut socket = typed("d", "GET", "WebSocket", None);
+            let mut stream = typed("e", "GET", "XHR", None);
+            let accept = ("Accept".to_owned(), "text/event-stream".to_owned());
+            stream.request_headers = Some([accept].into());
+            for row in [&mut socket, &mut stream] {
+                (row.status, row.completed_at) = (None, None);
+                scan.call_answered(Some(2), row);
+            }
+            assert_eq!(scan.found.get(&article(1)), Some(&4));
         }
 
         #[test]
