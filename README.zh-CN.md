@@ -65,11 +65,13 @@ Rever 会在新标签页中打开一份 HTML 报告。报告分别统计读取�
 
 <img src="./docs/media/readme/export-run.png" alt="终端中列出了导出的维基百科命令行工具，并运行其中的标题搜索命令，返回三篇匹配的条目。" width="800" />
 
-Scan 面板中的 **Export CLI** 会保存 `api.json`，其中每个接口对应一条命令，由应用自带的可执行文件 `rever` 运行。也可以让你的 AI 智能体根据 `api.json` 编写一个命令行工具。
+Scan 面板中的 **Export CLI** 会保存 `api.json`，其中每个接口对应一条命令，由应用自带的可执行文件 `rever` 运行。也可以让你的 AI 智能体根据 `api.json` 编写一个命令行工具。同时还会保存 `openapi.json`，以 OpenAPI 3.1 格式描述同一套 API。
 
 ```bash
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 ```
+
+`rever api diff <旧> <新>` 会显示两次导出之间的变化。
 
 ### 翻译一句话时，Google 翻译会发送什么？
 
