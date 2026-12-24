@@ -5,9 +5,10 @@
 //! already ported in rever-agent. Not ported yet: the initialize handshake and
 //! model list, set_model, interrupt, and the permission prompt.
 //! The app's tools are the `revb` CLI, so the only Bash requests auto-approved are
-//! a single `revb` command the risky-tool rules do not gate: the agent can read the
-//! capture and drive the page, but anything else — a second command, a pipe, attack
-//! traffic — is asked about or refused.
+//! lines of `revb` commands that run without asking and that the risky-tool rules do not
+//! gate ([`line_runs_without_asking`]): the agent can read the capture and drive the
+//! page, but anything else (another program, a file, attack traffic) is asked about or
+//! refused.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,8 @@ use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_chat_core::provider_notice::{Refusal, refusal_of};
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
-    is_own_cli, own_cli_calls, own_cli_parts, part_revb_command, revb_words,
+    asks_for_more_than_the_line, is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
+    revb_words,
 };
 use serde_json::{Value, json};
 
@@ -244,6 +246,9 @@ pub trait ChatAgent: Send {
     fn drain(&mut self) -> Vec<AgentEvent>;
     /// Use another model from the next message on, keeping the conversation.
     fn set_model(&mut self, model: &str) -> Result<(), String>;
+    /// The chat's auto-approve setting, at the start of a session and on every switch. Only
+    /// an agent that can review its own requests needs to know it.
+    fn set_auto_approve(&mut self, _on: bool) {}
 }
 
 impl ChatAgent for AgentSession {
@@ -314,9 +319,19 @@ fn auto_allowed(request: &Value) -> bool {
     if allow.is_some_and(|allow| !allow_list_allows(command, allow)) {
         return false;
     }
-    let risky = is_risky_tool_request(&to_permission_request(SESSION_ID, request));
     let redteam = REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed);
-    !risky || redteam
+    redteam || line_runs_without_asking(&to_permission_request(SESSION_ID, request))
+}
+
+/// Whether a chat answers an agent's permission request with yes by itself, whichever
+/// agent it is: the request is for a shell line of the app's own CLI without a risky tool,
+/// and for nothing beside the line.
+pub(crate) fn line_runs_without_asking(ask: &Value) -> bool {
+    ask.pointer("/toolCall/rawInput/command")
+        .and_then(Value::as_str)
+        .is_some_and(is_own_cli)
+        && !is_risky_tool_request(ask)
+        && !asks_for_more_than_the_line(ask)
 }
 
 /// Remove the wrapper written by older builds, leaving custom launchers alone.

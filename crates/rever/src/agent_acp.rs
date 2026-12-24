@@ -15,18 +15,57 @@ use rever_agent::acp_models::model_state_from_session;
 use rever_agent::agent_env::agent_env;
 use rever_agent::claude_cli::ClaudeCliFinder;
 use rever_chat_core::acp_permission::RequestPermissionResponse;
-use rever_tool_profile::risky_tools::{choose_allow_option, is_risky_tool_request};
+use rever_tool_profile::risky_tools::allow_once_option;
 use serde_json::{Value, json};
 
 use rever_agent::claude_cli_protocol::REVER_CLI_GUIDE;
 
-use crate::agent::{AgentEvent, ChatAgent, Outbox, PermissionAsk};
+use crate::agent::{AgentEvent, ChatAgent, Outbox, PermissionAsk, line_runs_without_asking};
 
 /// The version of the protocol this client speaks.
 const PROTOCOL_VERSION: u64 = 1;
 /// Ids of the requests whose answers move the session forward.
 const INITIALIZE: u64 = 1;
 const NEW_SESSION: u64 = 2;
+
+/// The mode a session should be in under the auto-approve setting, out of `modes`, the
+/// agent's answer to `session/new`. An agent with the usual `default` mode asks the app in
+/// it, so it gets that one under both settings. codex-acp has no such mode. It starts in
+/// `agent`, in which Codex reviews its own requests, and stays there with auto-approve on.
+/// With it off the user reviews them, in its `workspace-write`, which has the same sandbox.
+/// The error is for the log: the session stays as it is and may not ask the app.
+fn wanted_mode(modes: &Value, auto_approve: bool) -> Result<&str, String> {
+    let started = modes["currentModeId"].as_str().unwrap_or_default();
+    let offered: Vec<&str> = modes["availableModes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|mode| mode["id"].as_str())
+        .collect();
+    if started.is_empty() {
+        return Ok(started);
+    }
+    if offered.contains(&"default") {
+        return Ok("default");
+    }
+    // Codex asks the user in `read-only` too, and its sandbox is the stricter one.
+    if auto_approve || started == "read-only" {
+        return Ok(started);
+    }
+    // The sandbox comes from the user's own Codex settings: not the app's to replace.
+    if started.starts_with("permission-profile:") {
+        return Err(format!(
+            "the agent stays in {started}, whose own settings say who reviews its requests"
+        ));
+    }
+    if offered.contains(&"workspace-write") {
+        return Ok("workspace-write");
+    }
+    Err(format!(
+        "the agent stays in the mode {started} and may not ask the app: it offers only {}",
+        offered.join(", ")
+    ))
+}
 
 pub struct AcpSession {
     child: Child,
@@ -48,6 +87,17 @@ struct AcpState {
     model: Option<String>,
     model_config_id: Option<String>,
     tool_names: HashMap<String, String>,
+    /// The chat's auto-approve setting. A session that is not told of it (a step of a
+    /// workflow) keeps the mode the agent starts in.
+    auto_approve: bool,
+    /// The modes the agent offered when the session opened, with the one it started in.
+    modes: Value,
+    /// The mode last asked for.
+    mode: String,
+    /// The `session/set_mode` requests in flight, each with its mode.
+    mode_requests: HashMap<u64, String>,
+    /// Lines for the app's log.
+    notes: Vec<String>,
     /// Where the answer to a permission the user decides is written.
     outbox: Outbox,
 }
@@ -68,6 +118,11 @@ impl AcpState {
             model: model.map(str::to_owned),
             model_config_id: None,
             tool_names: HashMap::new(),
+            auto_approve: true,
+            modes: Value::Null,
+            mode: String::new(),
+            mode_requests: HashMap::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -114,17 +169,43 @@ impl AcpState {
         }
     }
 
+    /// The request that puts the session into the mode it should be in, if it is not.
+    fn set_mode(&mut self, session_id: &str) -> Option<Value> {
+        let mode = match wanted_mode(&self.modes, self.auto_approve) {
+            Ok(mode) if mode != self.mode => mode.to_owned(),
+            Ok(_) => return None,
+            Err(note) => {
+                self.notes.push(note);
+                return None;
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let params = json!({ "sessionId": session_id, "modeId": mode });
+        self.mode.clone_from(&mode);
+        self.mode_requests.insert(id, mode);
+        Some(request(id, "session/set_mode", params))
+    }
+
+    /// The setting changed: the request that takes an open session along. codex-acp keeps
+    /// the mode of a running turn, so the change counts from the next prompt.
+    fn set_auto_approve(&mut self, on: bool) -> Option<Value> {
+        self.auto_approve = on;
+        let session_id = self.session_id.clone()?;
+        self.set_mode(&session_id)
+    }
+
     /// One message from the agent: what to write back, and what the chat should see.
     fn handle(&mut self, message: &Value) -> (Vec<Value>, Vec<AgentEvent>) {
         let (mut out, mut events) = (Vec::new(), Vec::new());
         let id = message.get("id").filter(|id| !id.is_null());
         match (message["method"].as_str(), id) {
-            // The agent asks before a tool runs. A risky one is put to the user; the
-            // rest are allowed here.
+            // The agent asks before a tool runs. What the Claude chat runs without asking
+            // is allowed here too, once. Everything else is put to the user.
             (Some("session/request_permission"), Some(id)) => {
                 let params = &message["params"];
                 let reply = |id: &Value, outcome: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
-                if is_risky_tool_request(params) {
+                if !line_runs_without_asking(params) {
                     let (outbox, id) = (self.outbox.clone(), id.clone());
                     events.push(AgentEvent::Permission(PermissionAsk {
                         request: params.clone(),
@@ -134,7 +215,7 @@ impl AcpState {
                         }),
                     }));
                 } else {
-                    let option = choose_allow_option(params);
+                    let option = allow_once_option(params);
                     out.push(reply(
                         id,
                         json!({ "outcome": "selected", "optionId": option }),
@@ -216,16 +297,12 @@ impl AcpState {
                 events.push(AgentEvent::Failed("the agent opened no session".to_owned()));
                 return;
             };
-            // Any other mode can refuse the app's tools without asking.
-            if result["modes"]["currentModeId"]
+            self.modes = result["modes"].clone();
+            self.mode = result["modes"]["currentModeId"]
                 .as_str()
-                .is_some_and(|mode| mode != "default")
-            {
-                let id = self.next_id;
-                self.next_id += 1;
-                let params = json!({ "sessionId": session_id, "modeId": "default" });
-                out.push(request(id, "session/set_mode", params));
-            }
+                .unwrap_or_default()
+                .to_owned();
+            out.extend(self.set_mode(&session_id));
             let models = model_state_from_session(result);
             self.model_config_id = models.model_config_id;
             if let Some(model) = self
@@ -245,8 +322,14 @@ impl AcpState {
                 Some(error) => AgentEvent::Failed(error),
                 None => AgentEvent::Done,
             });
+        } else if let Some(mode) = id.and_then(|id| self.mode_requests.remove(&id))
+            && let Some(error) = failure
+        {
+            self.notes.push(format!(
+                "the agent did not change to the mode {mode}: {error}"
+            ));
         }
-        // Answers to set_mode and set_model need nothing done.
+        // An answer to set_model needs nothing done.
     }
 }
 
@@ -330,6 +413,12 @@ impl AcpSession {
         }
         self.stdin.flush()
     }
+
+    fn log_notes(&mut self) {
+        for note in self.state.notes.drain(..) {
+            eprintln!("rever: {note}");
+        }
+    }
 }
 
 impl ChatAgent for AcpSession {
@@ -364,6 +453,7 @@ impl ChatAgent for AcpSession {
             }
             events.append(&mut new_events);
         }
+        self.log_notes();
         events
     }
 
@@ -374,6 +464,13 @@ impl ChatAgent for AcpSession {
         };
         let request = self.state.set_model(&session_id, model);
         self.write(&[request]).map_err(|error| error.to_string())
+    }
+
+    fn set_auto_approve(&mut self, on: bool) {
+        let change = self.state.set_auto_approve(on);
+        // This fails only when the agent is gone, which `drain` reports.
+        let _ = self.write(change.as_slice());
+        self.log_notes();
     }
 }
 
@@ -416,7 +513,7 @@ mod tests {
         state.model = Some("gpt-6".into());
         let opened = json!({ "jsonrpc": "2.0", "id": 2, "result": {
             "sessionId": "s1",
-            "modes": { "currentModeId": "plan" },
+            "modes": { "currentModeId": "plan", "availableModes": [{ "id": "default" }, { "id": "plan" }] },
             "models": { "currentModelId": "gpt-5", "availableModels": [] },
         } });
         let (out, events) = state.handle(&opened);
@@ -471,7 +568,7 @@ mod tests {
     fn picks_allow_for_permission_request_and_rejects_unknown_requests() {
         let mut state = state();
         let ask = json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
-            "toolCall": { "title": "list_requests" },
+            "toolCall": { "rawInput": { "command": "revb call list_requests" } },
             "options": [
                 { "optionId": "allow", "kind": "allow_once" },
                 { "optionId": "reject", "kind": "reject_once" },
@@ -485,6 +582,307 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 8, "method": "fs/read_text_file", "params": {} });
         let (out, _) = state.handle(&other);
         assert_eq!(out[0]["error"]["code"], -32601);
+    }
+
+    /// Codex asking to run `command`, as codex-acp 2.14 writes it.
+    fn codex_ask(command: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "codex-1",
+            "toolCall": {
+                "toolCallId": "c1", "kind": "execute", "status": "pending",
+                "title": command, "rawInput": { "command": command, "cwd": "/tmp/w" },
+            },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Yes, proceed" },
+                { "optionId": "accept_execpolicy_amendment", "kind": "allow_always",
+                  "name": "Yes, and don't ask again for commands that start with `revb`" },
+                { "optionId": "cancel", "kind": "reject_once", "name": "No" },
+            ],
+        } })
+    }
+
+    #[test]
+    fn codex_runs_the_apps_own_lines_without_asking_and_one_at_a_time() {
+        for line in [
+            "revb list",
+            "revb describe browser_click",
+            "revb call browser_click '{\"key\":\"value\"}'",
+            "cd /a && revb call list_requests '{}' 2>&1 | head -40",
+        ] {
+            let (out, events) = state().handle(&codex_ask(line));
+            assert!(events.is_empty(), "{line}: {events:?}");
+            assert_eq!(
+                out[0]["result"]["outcome"]["optionId"], "allow_once",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_asks_about_the_lines_the_claude_chat_asks_about() {
+        let mut asks: Vec<Value> = [
+            "revb run steps.json",
+            "revb eval page.js",
+            "revb install",
+            "revb upgrade",
+            "ls",
+            "python3 build.py",
+            "revb list && ls",
+            "revb call payload_probe '{}'",
+        ]
+        .map(codex_ask)
+        .to_vec();
+        // An edit names no line, and neither does a call of another tool.
+        for title in ["Edit files", "Additional sandbox permissions"] {
+            let mut ask = codex_ask("");
+            ask["params"]["toolCall"] = json!({ "toolCallId": "c1", "title": title });
+            asks.push(ask);
+        }
+        for ask in asks {
+            let (out, events) = state().handle(&ask);
+            assert!(out.is_empty(), "answered at once: {ask}");
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Permission(_)]),
+                "{ask}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_asks_about_the_apps_own_line_when_it_also_asks_for_more() {
+        for (field, more) in [
+            (
+                "additionalPermissions",
+                json!({ "network": null, "fileSystem": { "write": ["/tmp/other"] } }),
+            ),
+            ("url", json!("https://example.com")),
+        ] {
+            let mut ask = codex_ask("revb list");
+            ask["params"]["toolCall"]["rawInput"][field] = more;
+            let (out, events) = state().handle(&ask);
+            assert!(out.is_empty(), "answered at once: {ask}");
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Permission(_)]),
+                "{field}"
+            );
+        }
+        // A field without a value asks for nothing.
+        let mut ask = codex_ask("revb list");
+        ask["params"]["toolCall"]["rawInput"]["additionalPermissions"] = Value::Null;
+        assert!(state().handle(&ask).1.is_empty());
+    }
+
+    /// Stands in for codex-acp 2.14.1 (`AgentMode` and `setSessionMode` in its source): the
+    /// modes it offers, and who reviews a request in each. No Codex runs.
+    struct Codex {
+        /// The offered modes, each with whether the user is the reviewer.
+        modes: Vec<(&'static str, bool)>,
+        current: &'static str,
+    }
+
+    impl Codex {
+        fn new() -> Self {
+            Self {
+                modes: vec![
+                    ("read-only", true),
+                    ("workspace-write", true),
+                    ("agent", false),
+                    ("agent-full-access", false),
+                ],
+                current: "agent",
+            }
+        }
+
+        fn answer(&mut self, message: &Value) -> Option<Value> {
+            let ok =
+                |result: Value| json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
+            match message["method"].as_str()? {
+                "session/new" => {
+                    let offered: Vec<Value> = self
+                        .modes
+                        .iter()
+                        .map(|(id, _)| json!({ "id": id, "name": id }))
+                        .collect();
+                    let modes = json!({ "availableModes": offered, "currentModeId": self.current });
+                    Some(ok(json!({ "sessionId": "codex-1", "modes": modes })))
+                }
+                "session/set_mode" => {
+                    let wanted = message["params"]["modeId"].as_str();
+                    match self.modes.iter().find(|(id, _)| Some(*id) == wanted) {
+                        Some((id, _)) => {
+                            self.current = *id;
+                            Some(ok(json!({})))
+                        }
+                        None => Some(json!({ "jsonrpc": "2.0", "id": message["id"],
+                            "error": { "code": -32602, "message": "Invalid params" } })),
+                    }
+                }
+                // The model wants to run a line that needs a yes. The app hears of it only
+                // when the user is the reviewer.
+                "session/prompt" => self
+                    .modes
+                    .contains(&(self.current, true))
+                    .then(|| codex_ask("ls /")),
+                _ => Some(ok(json!({}))),
+            }
+        }
+
+        /// Opens a chat under the setting and sends its first prompt: whether the app was
+        /// asked.
+        fn open(&mut self, auto_approve: bool) -> (AcpState, bool) {
+            let mut state = state();
+            assert_eq!(state.set_auto_approve(auto_approve), None);
+            state.waiting_prompt = Some("list the folder".into());
+            let hello = state.new_session();
+            let asked = self.talk(&mut state, vec![hello]);
+            (state, asked)
+        }
+
+        /// Turns the switch in an open chat and sends another prompt: the mode Codex is in
+        /// then, and whether the app was asked.
+        fn switch(&mut self, state: &mut AcpState, on: bool) -> (&'static str, bool) {
+            let change = state.set_auto_approve(on).into_iter().collect();
+            self.talk(state, change);
+            let prompt = state.prompt("codex-1", "and the next one");
+            let asked = self.talk(state, vec![prompt]);
+            (self.current, asked)
+        }
+
+        /// Passes the messages back and forth: whether the app was asked.
+        fn talk(&mut self, state: &mut AcpState, mut out: Vec<Value>) -> bool {
+            let mut asked = false;
+            while !out.is_empty() {
+                for message in std::mem::take(&mut out) {
+                    let Some(answer) = self.answer(&message) else {
+                        continue;
+                    };
+                    let (next, events) = state.handle(&answer);
+                    out.extend(next);
+                    asked |= events
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::Permission(_)));
+                }
+            }
+            asked
+        }
+    }
+
+    #[test]
+    fn with_auto_approve_off_codex_asks_the_app_from_the_first_prompt() {
+        let mut codex = Codex::new();
+        let (state, asked) = codex.open(false);
+        assert!(asked, "Codex stayed in {}", codex.current);
+        assert_eq!(codex.current, "workspace-write");
+        assert!(state.notes.is_empty(), "{:?}", state.notes);
+    }
+
+    #[test]
+    fn with_auto_approve_on_codex_keeps_the_mode_it_starts_in() {
+        for started in ["agent", "agent-full-access", "read-only", "workspace-write"] {
+            let mut codex = Codex::new();
+            codex.current = started;
+            let (state, _) = codex.open(true);
+            assert_eq!(codex.current, started);
+            assert!(state.notes.is_empty(), "{:?}", state.notes);
+        }
+        // Its own reviewer decides.
+        assert!(!Codex::new().open(true).1);
+    }
+
+    #[test]
+    fn the_auto_approve_switch_takes_an_open_codex_chat_along() {
+        for started in ["agent", "agent-full-access"] {
+            for on in [true, false] {
+                let mut codex = Codex::new();
+                codex.current = started;
+                let (mut state, _) = codex.open(on);
+                assert_eq!(codex.switch(&mut state, false), ("workspace-write", true));
+                assert_eq!(codex.switch(&mut state, true), (started, false));
+                assert_eq!(codex.switch(&mut state, false), ("workspace-write", true));
+                assert!(state.notes.is_empty(), "{:?}", state.notes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_sandbox_the_user_chose_is_kept() {
+        let mut codex = Codex::new();
+        codex.current = "read-only";
+        let (state, asked) = codex.open(false);
+        assert!(asked);
+        assert_eq!(codex.current, "read-only");
+        assert!(state.notes.is_empty(), "{:?}", state.notes);
+
+        // Only the user's own Codex settings know who reviews in a permission profile.
+        let mut codex = Codex::new();
+        codex.modes.push(("permission-profile:strict", true));
+        codex.current = "permission-profile:strict";
+        let (state, asked) = codex.open(false);
+        assert!(asked);
+        assert_eq!(codex.current, "permission-profile:strict");
+        assert!(
+            matches!(state.notes.as_slice(), [note] if note.contains("permission-profile:strict")),
+            "{:?}",
+            state.notes
+        );
+    }
+
+    #[test]
+    fn the_log_says_when_no_offered_mode_asks_the_app() {
+        let mut codex = Codex::new();
+        codex.modes.retain(|(_, user)| !user);
+        let (state, asked) = codex.open(false);
+        assert!(!asked);
+        assert_eq!(codex.current, "agent");
+        assert!(
+            matches!(state.notes.as_slice(), [note]
+                if note.contains("offers only agent, agent-full-access")),
+            "{:?}",
+            state.notes
+        );
+    }
+
+    #[test]
+    fn the_log_says_when_the_agent_refuses_the_mode() {
+        for (on, kept, refused) in [
+            (false, "agent", "workspace-write"),
+            (true, "workspace-write", "agent"),
+        ] {
+            let mut codex = Codex::new();
+            let (mut state, _) = codex.open(!on);
+            codex.modes.retain(|(id, _)| *id != refused);
+            assert_eq!(codex.switch(&mut state, on).0, kept);
+            let note = format!("the agent did not change to the mode {refused}: Invalid params");
+            assert_eq!(state.notes, [note]);
+        }
+    }
+
+    #[test]
+    fn an_agent_with_a_default_mode_is_still_put_into_it() {
+        let modes = |current: &str| {
+            json!({ "currentModeId": current, "availableModes": [
+                { "id": "read-only" }, { "id": "workspace-write" }, { "id": "default" }, { "id": "plan" },
+            ] })
+        };
+        for auto_approve in [true, false] {
+            for started in ["plan", "read-only", "workspace-write", "default"] {
+                let mut state = state();
+                state.auto_approve = auto_approve;
+                let opened = json!({ "jsonrpc": "2.0", "id": 2,
+                    "result": { "sessionId": "s1", "modes": modes(started) } });
+                let (out, _) = state.handle(&opened);
+                let asked_for: Vec<_> = out.iter().map(|m| &m["params"]["modeId"]).collect();
+                if started == "default" {
+                    assert!(asked_for.is_empty(), "{asked_for:?}");
+                } else {
+                    assert_eq!(asked_for, ["default"], "{started}");
+                }
+                // The switch changes nothing for it.
+                assert_eq!(state.set_auto_approve(!auto_approve), None);
+            }
+            // An agent without modes.
+            assert_eq!(wanted_mode(&Value::Null, auto_approve), Ok(""));
+        }
     }
 
     /// The agent asking to run a tool the rules call risky.

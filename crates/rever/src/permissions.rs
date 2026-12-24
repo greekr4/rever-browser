@@ -6,7 +6,7 @@
 //! any other. With it off every call is asked about.
 
 use rever_chat_core::RiskyTools;
-use rever_tool_profile::risky_tools::is_own_cli;
+use rever_tool_profile::risky_tools::{allow_once_option, is_own_cli};
 use rever_ui_chat::permission_prompt::ToolRules;
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ fn outside_tool(request: &Value) -> Option<String> {
     if name == "ToolSearch" {
         return None;
     }
-    // The app's tools are a CLI, so a single `revb` command is the app's own work.
+    // The app's tools are a CLI, so a line of its commands is the app's own work.
     if name == "Bash" {
         let command = request
             .pointer("/toolCall/rawInput/command")
@@ -49,19 +49,18 @@ impl RiskyTools for ChatRules {
             .or_else(|| outside_tool(request))
     }
 
-    // A gated tool is never answered "always allow": the grant lives in the queue.
     fn gated_tool_name(&self, request: &Value) -> Option<String> {
-        ToolRules
-            .gated_tool_name(request)
-            .or_else(|| outside_tool(request))
+        ToolRules.gated_tool_name(request)
     }
 
     fn extract_target_host(&self, raw_input: Option<&Value>) -> Option<String> {
         ToolRules.extract_target_host(raw_input)
     }
 
+    // Never "always allow": a session grant lives in the queue, and every other line is
+    // decided here again.
     fn choose_allow_option(&self, request: &Value) -> String {
-        ToolRules.choose_allow_option(request)
+        allow_once_option(request)
     }
 
     fn find_reject_option(&self, request: &Value) -> String {
@@ -78,7 +77,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use rever_agent::claude_cli_protocol::to_permission_request;
-    use rever_chat_core::acp_permission::{PermissionStore, RequestPermissionResponse};
+    use rever_chat_core::acp_permission::{
+        ApproveOptions, PermissionStore, RequestPermissionOutcome, RequestPermissionResponse,
+    };
     use rever_chat_core::red_team_mode::RedTeamMode;
     use serde_json::json;
 
@@ -152,6 +153,86 @@ mod tests {
     fn without_auto_approve_asks_for_outside_tools() {
         let (waits, _) = ask_as(false, cli_request("Bash", json!({ "command": "ls" })));
         assert!(waits);
+    }
+
+    /// Whether `line` waits for the user after "allow for this session" on `granted`.
+    fn asks_after_grant(granted: &str, line: &str) -> bool {
+        let mut store = PermissionStore::new(ChatRules, |_| {});
+        store.set_acp_auto_approve(false);
+        let mut waits = |command: &str| {
+            let request = cli_request("Bash", json!({ "command": command }));
+            let waits = store
+                .request_permission_from_user(request, &RedTeamMode::new(), |_| {})
+                .is_some();
+            store.approve_current_permission(ApproveOptions {
+                grant_session: true,
+            });
+            waits
+        };
+        assert!(waits(granted), "{granted}");
+        waits(line)
+    }
+
+    #[test]
+    fn a_session_grant_covers_one_call_of_its_tool() {
+        let granted = "revb call payload_probe '{\"url\":\"http://a.test/\"}'";
+        for line in [
+            "revb call payload_probe '{\"url\":\"http://b.test/\"}'",
+            "revb call payload_probe --url http://b.test/",
+            "cd /a && revb call payload_probe '{}' 2>&1 | head -40",
+        ] {
+            assert!(!asks_after_grant(granted, line), "{line}");
+        }
+        for line in [
+            "revb call payload_probe '{}' && ls",
+            "revb call payload_probe '{}' | tee x",
+            "revb call payload_probe '{}'; revb run steps.json",
+            "revb run payload_probe.json",
+            "revb call payload_probe '{}'; revb call burst_send '{}'",
+            "revb call payload_probe '{}'; revb call payload_probe '{}'",
+            "revb call list_requests '{}'; revb call payload_probe '{}'",
+            "revb call run_steps '{\"steps\":[{\"tool\":\"payload_probe\"}]}'",
+            "revb call payload_probe '{\"url\":'",
+            "revb call burst_send '{}'",
+        ] {
+            assert!(asks_after_grant(granted, line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_more_than_one_call_gives_no_session_grant() {
+        let call = "revb call payload_probe '{}'";
+        for granted in [
+            "revb call payload_probe '{}' && ls",
+            "revb call payload_probe '{}'; revb call burst_send '{}'",
+        ] {
+            assert!(asks_after_grant(granted, call), "{granted}");
+            assert!(asks_after_grant(granted, granted), "{granted}");
+        }
+        let curl = "curl http://a.test/";
+        assert!(asks_after_grant(curl, curl));
+        assert!(asks_after_grant(curl, "curl http://a.test/; ls"));
+    }
+
+    #[test]
+    fn an_automatic_yes_is_for_one_line_only() {
+        // Codex keeps an "always" as a rule of its own and asks no more.
+        let (waits, answer) = ask(json!({
+            "sessionId": "codex-1",
+            "toolCall": { "toolCallId": "c1", "title": "ls", "rawInput": { "command": "ls" } },
+            "options": [
+                { "optionId": "once", "kind": "allow_once" },
+                { "optionId": "always", "kind": "allow_always" },
+                { "optionId": "no", "kind": "reject_once" },
+            ],
+        }));
+        assert!(!waits);
+        assert_eq!(
+            answer.map(|answer| answer.outcome),
+            Some(RequestPermissionOutcome::Selected {
+                option_id: "once".to_owned()
+            })
+        );
     }
 
     #[test]
