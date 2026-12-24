@@ -141,11 +141,17 @@ const SKIP_ROLES: [&str; 9] = [
 /// has - except a control nested inside, which keeps its own ref and survives.
 const LABEL_ONLY_SUBTREE: [&str; 6] = ["button", "link", "menuitem", "tab", "option", "switch"];
 
-const ACTIONABLE_ROLES: [&str; 13] = [
+const ACTIONABLE_ROLES: [&str; 17] = [
     "button",
     "link",
     "textbox",
     "searchbox",
+    // A number, a date or a time field: without a ref a form that asks for one could
+    // not be filled in.
+    "spinbutton",
+    "Date",
+    "DateTime",
+    "InputTime",
     "combobox",
     "checkbox",
     "radio",
