@@ -171,6 +171,25 @@ fn vuln_class_of(f: &DedupableFinding) -> Option<&'static str> {
         .map(|(class, _)| *class)
 }
 
+/// Whether a finding is about a token itself (how it is signed, how long it lives, what it
+/// carries): it has the `jwt` tag of the checklist and names no other weakness. The token
+/// that reads another user's order is an access finding.
+pub fn is_token_claim(f: &DedupableFinding) -> bool {
+    let tagged = |start: &str| {
+        f.tags
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().starts_with(start))
+    };
+    let text = format!("{} {}", f.title, f.tags.join(" ")).to_ascii_lowercase();
+    f.category != "endpoint"
+        && f.severity != "info"
+        && tagged("jwt")
+        && !tagged("broken_auth")
+        && VULN_CLASS_PATTERNS
+            .iter()
+            .all(|(class, re)| ["jwt", "auth", "secret"].contains(class) || !re.is_match(&text))
+}
+
 static VULN_PARAM_PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     [
         js_regex(r#"[`'"](\w{2,})[`'"]\s*\b(?i-u:param(?:eter)?)\b"#),
@@ -356,6 +375,31 @@ mod tests {
             created_at: 1_700_000_000_000,
             ..DedupableFinding::default()
         }
+    }
+
+    #[test]
+    fn a_token_claim_has_the_jwt_tag_and_names_no_other_weakness() {
+        let claim = |title: &str, tags: &[&str]| {
+            is_token_claim(&DedupableFinding {
+                tags: strs(tags),
+                ..vuln(title, "")
+            })
+        };
+        assert!(claim("alg none is accepted: auth bypass", &["jwt"]));
+        assert!(claim("Weak secret", &["jwt_weak_secret"]));
+        for (title, tags) in [
+            ("JWT in a header", &["auth"][..]),
+            ("BOLA on /orders with any token", &["jwt"]),
+            ("Orders readable by another user", &["jwt", "idor"]),
+            ("Served without a token", &["broken_auth", "jwt"]),
+        ] {
+            assert!(!claim(title, tags), "{title}");
+        }
+        let inventory = DedupableFinding {
+            tags: strs(&["jwt"]),
+            ..f("GET /api/me takes a JWT", "")
+        };
+        assert!(!is_token_claim(&inventory));
     }
 
     fn vuln(title: &str, body: &str) -> DedupableFinding {

@@ -404,9 +404,9 @@ fn build_report(
         "note": if findings.is_empty() {
             "No CSRF weakness found: the request is read-only, cookie-less, token-protected, or SameSite=Strict."
         } else if verdict.confirmed {
-            "Record with finding_add, dedup by (endpoint). The active replay confirmed the server does not validate the request origin."
+            "The active replay confirmed the server does not validate the request origin."
         } else {
-            "Record with finding_add, dedup by (endpoint). Candidate: confirm on a loopback / lab target where the active replay can send a cross-site-origin request."
+            "Candidate: confirm on a loopback / lab target where the active replay can send a cross-site-origin request."
         },
     })
 }

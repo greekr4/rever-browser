@@ -258,7 +258,7 @@ fn report(is_xml: bool, content_type: Option<&str>, active: Vec<SendView>) -> Va
         } else if findings.is_empty() {
             "No XXE sign was found. The parser rejected the DOCTYPE or the external entity or the response has no channel that reflects it.".to_owned()
         } else {
-            "Record it with finding_add. A candidate means external entity resolution was confirmed; validated means an actual file read came back in band. Out-of-band exfiltration is not attempted (no collaborator is set up).".to_owned()
+            "A candidate means external entity resolution was confirmed; validated means an actual file read came back in band. Out-of-band exfiltration is not attempted (no collaborator is set up).".to_owned()
         },
     })
 }

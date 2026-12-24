@@ -2,6 +2,9 @@
 //!
 //! The TypeScript reads the clock for the expiry note; here "now" is passed in.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::{decode_uri_component, is_truthy, js_trim, json_parse};
@@ -97,6 +100,40 @@ fn decode_hex(s: &str) -> String {
         .map(|pair| pair.iter().fold(0, |byte, b| (byte << 4) | nibble(*b)))
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// A JWT in free text: `eyJ...` (base64url of `{"`) then two more base64url
+/// segments. The signature segment may be empty (`alg:none`).
+static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"eyJ[0-9A-Za-z_-]{2,}\.[0-9A-Za-z_-]{2,}\.[0-9A-Za-z_-]*").expect("valid")
+});
+
+/// The JWTs written in `text`, in order. What looks like one and does not decode is among them.
+pub fn jwts_in(text: &str) -> impl Iterator<Item = &str> {
+    JWT_RE.find_iter(text).map(|token| token.as_str())
+}
+
+/// What kind of token a JWT is, whoever holds it: its algorithm, its type, who issued it
+/// and the names of its claims. `None` for a text that is no JWT.
+pub fn token_kind(raw: &str) -> Option<String> {
+    let token = decode_token(raw, 0);
+    if token["type"] != "jwt" {
+        return None;
+    }
+    let mut claims: Vec<&str> = token["payload"]
+        .as_object()?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    claims.sort_unstable();
+    let name = |value: &Value| value.as_str().unwrap_or("-").to_owned();
+    Some(format!(
+        "alg={} typ={} iss={} claims={}",
+        name(&token["header"]["alg"]),
+        name(&token["header"]["typ"]),
+        name(&token["payload"]["iss"]),
+        claims.join(",")
+    ))
 }
 
 /// Detect and decode a token value. Returns a plain object describing the result.
@@ -197,6 +234,24 @@ mod tests {
     // {"sub":"u1","exp":1700000000}
     const EXP_PAYLOAD: &str = "eyJzdWIiOiJ1MSIsImV4cCI6MTcwMDAwMDAwMH0";
     const EXP_MS: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn a_token_kind_is_the_same_for_two_users_and_another_for_other_claims() {
+        // {"sub":"1","exp":1} and {"exp":2,"sub":"2"}, then {"sub":"1","password":"x"}
+        let token = |payload: &str| format!("{HEADER}.{payload}.sig");
+        let first = token("eyJzdWIiOiIxIiwiZXhwIjoxfQ");
+        let second = token("eyJleHAiOjIsInN1YiI6IjIifQ");
+        let other = token("eyJzdWIiOiIxIiwicGFzc3dvcmQiOiJ4In0");
+        assert_eq!(
+            token_kind(&first).as_deref(),
+            Some("alg=HS256 typ=JWT iss=- claims=exp,sub")
+        );
+        assert_eq!(token_kind(&first), token_kind(&second));
+        assert_ne!(token_kind(&first), token_kind(&other));
+        assert_eq!(token_kind("eyJhbGciOi.not-one.sig"), None);
+        let text = format!("Bearer {first}; next={second}");
+        assert_eq!(jwts_in(&text).collect::<Vec<_>>(), [first, second]);
+    }
 
     // ── cases of pure-helpers.test.ts ──────────────────────────
 

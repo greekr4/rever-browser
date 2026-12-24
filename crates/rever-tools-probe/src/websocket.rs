@@ -321,7 +321,7 @@ fn report(
         "note": if findings.is_empty() {
             "No WebSocket issue found. The handshake is wss://, carries no URL token, and showed no cookie-authed cross-origin acceptance."
         } else {
-            "Record each with finding_add. A `candidate` CSWSH is confirmed by the active upgrade (loopback / lab only); cleartext and URL-token findings are read straight from the capture."
+            "A `candidate` CSWSH is confirmed by the active upgrade (loopback / lab only); cleartext and URL-token findings are read straight from the capture."
         },
     })
 }

@@ -11,14 +11,16 @@
 //! techniques (alg:none, HS/RS confusion, kid/jku/x5u/jwk header injection, weak
 //! HMAC secret, expiry handling, sensitive claims).
 
-use std::sync::{LazyLock, PoisonError};
+use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use regex::Regex;
-use rever_analysis::token_decode::decode_token;
+use rever_analysis::token_decode::{decode_token, jwts_in, token_kind};
+use rever_core::traffic::StoredRequest;
+use rever_scope::scope::scope_key;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{build_request_spec, restore_marker};
@@ -110,10 +112,16 @@ const SENSITIVE_CLAIMS: &[&str] = &[
     "pin",
 ];
 
-/// A JWT in free text: `eyJ...` (base64url of `{"`) then two more base64url
-/// segments. The signature segment may be empty (`alg:none`).
-static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"eyJ[0-9A-Za-z_-]{2,}\.[0-9A-Za-z_-]{2,}\.[0-9A-Za-z_-]*").expect("valid")
+/// A public key in an answer, or a sign-in service that names an asymmetric algorithm for
+/// its tokens. A quote may be escaped (a key inside a JSON string), and the PEM needs its key
+/// data: a library names the first line of one too.
+static PUBLIC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#""kty\\?"\s*:\s*\\?"(?:RSA|EC|OKP)\b"#,
+        r#"|-----BEGIN (?:RSA |EC )?PUBLIC KEY-----(?:\\[rn]|\s)*[A-Za-z0-9+/]{40}"#,
+        r#"|"id_token_signing_alg_values_supported\\?"\s*:\s*\[[^\]]*"(?:[RPE]S\d{3}|EdDSA)\b"#,
+    ))
+    .expect("valid")
 });
 
 /// `Date.now()` in milliseconds.
@@ -136,6 +144,51 @@ fn is_none_alg(alg: &str) -> bool {
 
 fn is_hmac_alg(alg: &str) -> bool {
     matches!(alg, "HS256" | "HS384" | "HS512")
+}
+
+fn is_asymmetric_alg(alg: &str) -> bool {
+    alg == "EdDSA" || ["RS", "PS", "ES"].iter().any(|kind| alg.starts_with(kind))
+}
+
+/// What shows that the site of `url` knows an asymmetric key, and where it was seen: a
+/// public key, or a token signed with one. Without it an HMAC token says nothing about key
+/// confusion. Nothing is looked for when none of `tokens` is one.
+fn asymmetric_sign(
+    tokens: &[FoundToken],
+    seen: &[Arc<StoredRequest>],
+    url: &str,
+) -> Option<String> {
+    let alg_of = |raw: &str| Some(decode_token(raw, 0)["header"]["alg"].as_str()?.to_owned());
+    let hmac = |token: &FoundToken| alg_of(&token.raw).is_some_and(|alg| is_hmac_alg(&alg));
+    if !tokens.iter().any(hmac) {
+        return None;
+    }
+    let site = scope_key(url)?;
+    seen.iter()
+        .filter(|request| !request.user_held && scope_key(&request.url).as_ref() == Some(&site))
+        .find_map(|request| {
+            let address = request.url.split(['?', '#']).next().unwrap_or_default();
+            let place = format!("{} {address}", request.method);
+            let body = request
+                .response_body
+                .as_deref()
+                .filter(|_| request.response_body_base64 != Some(true))
+                .unwrap_or_default();
+            if PUBLIC_KEY_RE.is_match(body) {
+                return Some(format!("a public key in the answer of {place}"));
+            }
+            [&request.request_headers, &request.response_headers]
+                .into_iter()
+                .flatten()
+                .flat_map(|headers| headers.values().map(String::as_str))
+                .chain(request.request_post_data.as_deref())
+                .chain([body])
+                .flat_map(jwts_in)
+                .find_map(|raw| {
+                    let alg = alg_of(raw).filter(|alg| is_asymmetric_alg(alg))?;
+                    Some(format!("a token signed with {alg} at {place}"))
+                })
+        })
 }
 
 /// Verify an HS* signature over `signing_input` with `secret`, in constant time.
@@ -232,8 +285,8 @@ fn lifetime_secs(payload: &Value, now_s: i64) -> Option<i64> {
 }
 
 /// Analyze one decoded JWT and return the weaknesses it carries. `now_ms` is the
-/// clock (injected so the expiry logic is testable).
-fn analyze_token(raw: &str, now_ms: u64) -> (Value, Vec<Issue>) {
+/// clock (injected so the expiry logic is testable), `sign` what [`asymmetric_sign`] saw.
+fn analyze_token(raw: &str, now_ms: u64, sign: Option<&str>) -> (Value, Vec<Issue>) {
     let decoded = decode_token(raw, now_ms);
     if decoded["type"] != "jwt" {
         let summary = json!({
@@ -258,15 +311,18 @@ fn analyze_token(raw: &str, now_ms: u64) -> (Value, Vec<Issue>) {
             detail: "The token's own `alg` header selects the verifier. A verifier that honours \"none\" accepts an unsigned token: set header {\"alg\":\"none\"}, edit the payload (e.g. role:\"admin\" or another user's id), drop the signature but KEEP the trailing dot (header.payload.), and replay. Try case variants None/NONE/nOnE. Candidate: forge offline, then send once to confirm the server honours it."
                 .to_owned(),
         });
-    } else if is_hmac_alg(alg) {
+    } else if is_hmac_alg(alg)
+        && let Some(sign) = sign
+    {
         issues.push(Issue {
             id: "jwt_alg_confusion",
             severity: "medium",
             category: "vuln",
             candidate: true,
             title: format!("JWT is HMAC ({alg}): test RS/HS key confusion"),
-            detail: "This token is symmetric (HMAC). If the app's real tokens are RS256/ES256 and the verifier still accepts HS256, an attacker re-signs an edited payload with HS256 using the server's PUBLIC key as the HMAC secret (the public key is, by definition, public). Do NOT auto-exploit: report the risk and the test — obtain the RSA public key (jwks.json / bundle), re-sign an edited payload HS256 with it, send once."
-                .to_owned(),
+            detail: format!(
+                "This token is symmetric (HMAC), and the site also knows an asymmetric key: {sign}. If one verifier takes both, an attacker re-signs an edited payload with HS256 using the server's PUBLIC key as the HMAC secret (the public key is, by definition, public). Do NOT auto-exploit: report the risk and the test: obtain the public key (jwks.json / bundle), re-sign an edited payload HS256 with it, send once."
+            ),
         });
     }
 
@@ -411,9 +467,8 @@ struct FoundToken {
 fn collect_tokens(sources: &[(&str, &str)]) -> Vec<FoundToken> {
     let mut found: Vec<FoundToken> = Vec::new();
     for (location, text) in sources {
-        for m in JWT_RE.find_iter(text) {
-            let raw = m.as_str().to_owned();
-            if decode_token(&raw, 0)["type"] != "jwt" {
+        for raw in jwts_in(text) {
+            if decode_token(raw, 0)["type"] != "jwt" {
                 continue;
             }
             match found.iter_mut().find(|t| t.raw == raw) {
@@ -424,7 +479,7 @@ fn collect_tokens(sources: &[(&str, &str)]) -> Vec<FoundToken> {
                 }
                 None => found.push(FoundToken {
                     locations: vec![(*location).to_owned()],
-                    raw,
+                    raw: raw.to_owned(),
                 }),
             }
         }
@@ -457,18 +512,23 @@ fn header_value<'a>(headers: &'a rever_core::traffic::Headers, name: &str) -> Op
         .map(|(_, value)| value.as_str())
 }
 
-/// Build the `{summary, findings, findingsCount}` result for a set of tokens.
-fn report(tokens: &[FoundToken], now_ms: u64) -> Value {
+/// Build the result for a set of tokens. Only what the probe has proven is a hit
+/// (`vulnerable`): the other issues are candidates.
+fn report(tokens: &[FoundToken], now_ms: u64, sign: Option<&str>) -> Value {
     let mut summaries = Vec::new();
-    let mut findings: Vec<Value> = Vec::new();
+    let mut issues: Vec<(Issue, &FoundToken)> = Vec::new();
     for token in tokens {
-        let (mut summary, mut issues) = analyze_token(&token.raw, now_ms);
+        let (mut summary, found) = analyze_token(&token.raw, now_ms, sign);
         summary["locations"] = json!(token.locations);
         summaries.push(summary);
-        // Highest severity first; ids are already unique per token.
-        issues.sort_by_key(|i| std::cmp::Reverse(severity_rank(i.severity)));
-        for issue in issues {
-            findings.push(json!({
+        issues.extend(found.into_iter().map(|issue| (issue, token)));
+    }
+    // Highest severity first; ids are already unique per token.
+    issues.sort_by_key(|(issue, _)| std::cmp::Reverse(severity_rank(issue.severity)));
+    let findings: Vec<Value> = issues
+        .iter()
+        .map(|(issue, token)| {
+            json!({
                 "tag": issue.id,
                 "severity": issue.severity,
                 "category": issue.category,
@@ -476,20 +536,22 @@ fn report(tokens: &[FoundToken], now_ms: u64) -> Value {
                 "title": issue.title,
                 "detail": issue.detail,
                 "token": token.locations,
-            }));
-        }
-    }
+                // One finding per kind of token and site, whoever holds it.
+                "kind": token_kind(&token.raw),
+            })
+        })
+        .collect();
     json!({
-        // A top-level boolean so the scan's `probe_fired` sees this machine probe
-        // fire when it found something; false otherwise (nothing to record).
-        "vulnerable": !findings.is_empty(),
+        "vulnerable": issues.iter().any(|(issue, _)| !issue.candidate),
+        // First, because the record the scan keeps of a result is cut.
+        "issues": issues.iter().map(|(issue, _)| &issue.title).collect::<Vec<_>>(),
         "tokens": summaries,
         "findings": findings,
         "findingsCount": findings.len(),
         "note": if findings.is_empty() {
             "No JWT weaknesses found offline. Decode-only analysis; absence here is not proof the verifier is safe."
         } else {
-            "Offline analysis only — nothing was sent. Record each with finding_add; forge-and-send to confirm a candidate (jwt_weak_secret is already proven)."
+            "Offline analysis only: nothing was sent. A candidate is not proven until a forged token was sent and accepted. A recovered secret (jwt_weak_secret) is proven."
         },
     })
 }
@@ -500,7 +562,7 @@ impl Tool for JwtProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "jwt_probe",
-            "Analyze a captured JWT fully OFFLINE (no network, no forged-and-sent token; needs no loopback/lab fence). Decodes header+payload without verifying and flags: alg \"none\"/empty (signature stripping, critical), HMAC alg (RS/HS key-confusion test, candidate), a weak HMAC secret recovered against a tiny built-in wordlist (critical, PROVEN offline), kid path-traversal / SQLi / command-injection hints, jku/x5u off-origin key URLs and an embedded jwk header (key injection), a missing or very long-lived exp, and sensitive claims in the payload. Reads the token from the captured request's Authorization bearer, a cookie or the body (or pass token= directly). One finding per distinct (token, issue); forging and sending is left to the operator. JWT methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Analyze a captured JWT fully OFFLINE (no network, no forged-and-sent token; needs no loopback/lab fence). Decodes header+payload without verifying and flags: alg \"none\"/empty (signature stripping, critical), an HMAC alg on a site that also shows a public key or an asymmetric token (RS/HS key-confusion test, candidate), a weak HMAC secret recovered against a tiny built-in wordlist (critical, PROVEN offline), kid path-traversal / SQLi / command-injection hints, jku/x5u off-origin key URLs and an embedded jwk header (key injection), a missing or very long-lived exp, and sensitive claims in the payload. Reads the token from the captured request's Authorization bearer, a cookie or the body (or pass token= directly). `vulnerable` is true only for what is proven. A finding is about the site: one per kind of token; forging and sending is left to the operator. JWT methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request whose Authorization bearer / cookie / body carries a JWT" },
@@ -522,23 +584,28 @@ impl Tool for JwtProbe {
                 return refusal;
             }
             let now = now_ms();
+            let request_id = text(&args, "requestId").unwrap_or_default().to_owned();
+            let (base, seen) = {
+                let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+                let base = build_request_spec(&store, Some(&request_id), None);
+                (base.map(restore_marker), store.live_snapshot())
+            };
             // An explicit token is analyzed directly — no request needed.
             if let Some(token) = text(&args, "token").filter(|t| !t.is_empty()) {
                 let tokens = vec![FoundToken {
                     locations: vec!["arg".to_owned()],
                     raw: token.to_owned(),
                 }];
-                return ok(pretty(&report(&tokens, now)));
+                let sign = base
+                    .ok()
+                    .and_then(|base| asymmetric_sign(&tokens, &seen, &base.url));
+                return ok(pretty(&report(&tokens, now, sign.as_deref())));
             }
 
-            let request_id = text(&args, "requestId").unwrap_or_default().to_owned();
             let location = text(&args, "location");
-            let base = {
-                let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                match build_request_spec(&store, Some(&request_id), None) {
-                    Ok(spec) => restore_marker(spec),
-                    Err(error) => return err(error),
-                }
+            let base = match base {
+                Ok(base) => base,
+                Err(error) => return err(error),
             };
             let authorization = header_value(&base.headers, "authorization");
             let cookie = header_value(&base.headers, "cookie");
@@ -549,7 +616,8 @@ impl Tool for JwtProbe {
                     "no JWT found in the captured request (no eyJ… token in the Authorization header, a cookie or the body). Pass token= to analyze one directly.",
                 );
             }
-            ok(pretty(&report(&tokens, now)))
+            let sign = asymmetric_sign(&tokens, &seen, &base.url);
+            ok(pretty(&report(&tokens, now, sign.as_deref())))
         })
     }
 }
@@ -572,7 +640,7 @@ mod tests {
     const NOW_MS: u64 = 1_700_000_001_000;
 
     fn ids(raw: &str, now_ms: u64) -> Vec<&'static str> {
-        analyze_token(raw, now_ms)
+        analyze_token(raw, now_ms, None)
             .1
             .into_iter()
             .map(|i| i.id)
@@ -580,7 +648,7 @@ mod tests {
     }
 
     fn issue(raw: &str, now_ms: u64, id: &str) -> Option<Issue> {
-        analyze_token(raw, now_ms)
+        analyze_token(raw, now_ms, None)
             .1
             .into_iter()
             .find(|i| i.id == id)
@@ -620,9 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_hmac_token_for_key_confusion_and_recovered_secret() {
-        let got = ids(HS256_WEAK, NOW_MS);
-        assert!(got.contains(&"jwt_alg_confusion"));
+    fn flags_a_recovered_secret_as_proven() {
         let weak = issue(HS256_WEAK, NOW_MS, "jwt_weak_secret").expect("weak secret");
         assert_eq!(weak.severity, "critical");
         // A recovered secret is proven offline, not a candidate.
@@ -631,10 +697,84 @@ mod tests {
     }
 
     #[test]
-    fn strong_secret_token_has_confusion_candidate_but_no_recovered_secret() {
-        let got = ids(HS256_STRONG, NOW_MS);
-        assert!(got.contains(&"jwt_alg_confusion"));
-        assert!(!got.contains(&"jwt_weak_secret"));
+    fn an_hmac_token_is_a_key_confusion_candidate_only_with_a_sign_of_an_asymmetric_key() {
+        assert!(ids(HS256_STRONG, NOW_MS).is_empty());
+        let seen = "a public key in the answer of GET http://a.test/jwks.json";
+        let (_, issues) = analyze_token(HS256_STRONG, NOW_MS, Some(seen));
+        let [confusion] = issues.as_slice() else {
+            panic!("{issues:?}");
+        };
+        assert_eq!(confusion.id, "jwt_alg_confusion");
+        assert!(confusion.candidate && confusion.detail.contains(seen));
+        // The sign says nothing about a token that is not HMAC.
+        assert!(analyze_token(RS256_CLEAN, NOW_MS, Some(seen)).1.is_empty());
+    }
+
+    /// One captured answer of `url` with this body.
+    fn answered(url: &str, body: &str) -> Arc<StoredRequest> {
+        Arc::new(StoredRequest {
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            response_body: Some(body.to_owned()),
+            ..StoredRequest::default()
+        })
+    }
+
+    #[test]
+    fn a_public_key_or_an_asymmetric_token_of_the_same_site_is_a_sign() {
+        const PEM: &str = "-----BEGIN PUBLIC KEY-----\\nMFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf";
+        let tokens = collect_tokens(&[("authorization", HS256_STRONG)]);
+        let sign = |url: &str, body: &str| {
+            asymmetric_sign(&tokens, &[answered(url, body)], "https://api.shop.test/me")
+        };
+        for body in [
+            r#"{"keys":[{"kty":"RSA","n":"x","e":"AQAB"}]}"#,
+            r#"{"config":"{\"kty\": \"EC\"}"}"#,
+            &format!(r#"{{"key":"{PEM}"}}"#),
+            r#"{"id_token_signing_alg_values_supported":["HS256","RS256"]}"#,
+            &format!(r#"{{"id_token":"{RS256_CLEAN}"}}"#),
+        ] {
+            let seen = sign("https://shop.test/x?token=1", body);
+            assert!(
+                seen.as_deref()
+                    .is_some_and(|seen| seen.ends_with("GET https://shop.test/x")),
+                "{body}: {seen:?}"
+            );
+            assert_eq!(sign("https://other.test/x", body), None, "{body}");
+        }
+        for body in [
+            // A library names both, and an app that only knows HMAC names HMAC.
+            r#"if(t.kty==="RSA")return"-----BEGIN PUBLIC KEY-----\\n"+k"#,
+            r#"{"id_token_signing_alg_values_supported":["HS256"]}"#,
+            &format!(r#"{{"token":"{HS256_WEAK}"}}"#),
+        ] {
+            assert_eq!(sign("https://shop.test/x", body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_token_in_a_header_of_the_same_site_is_a_sign_too() {
+        let tokens = collect_tokens(&[("authorization", HS256_STRONG)]);
+        let mut request = StoredRequest {
+            url: "http://localhost:3000/login".to_owned(),
+            method: "POST".to_owned(),
+            response_headers: Some(
+                [("Set-Cookie".to_owned(), format!("id={RS256_CLEAN}; Path=/"))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..StoredRequest::default()
+        };
+        let sign = |request: &StoredRequest| {
+            let seen = [Arc::new(request.clone())];
+            asymmetric_sign(&tokens, &seen, "http://localhost:3000/api")
+        };
+        assert_eq!(
+            sign(&request).as_deref(),
+            Some("a token signed with RS256 at POST http://localhost:3000/login")
+        );
+        request.user_held = true;
+        assert_eq!(sign(&request), None);
     }
 
     #[test]
@@ -660,8 +800,8 @@ mod tests {
 
     #[test]
     fn non_jwt_input_yields_no_issues() {
-        assert!(analyze_token("not.a.jwt", NOW_MS).1.is_empty());
-        assert!(analyze_token("plain-opaque-token", NOW_MS).1.is_empty());
+        assert!(ids("not.a.jwt", NOW_MS).is_empty());
+        assert!(ids("plain-opaque-token", NOW_MS).is_empty());
     }
 
     #[test]
@@ -696,7 +836,7 @@ mod tests {
     #[test]
     fn report_counts_findings_and_marks_recovered_secret_validated() {
         let tokens = collect_tokens(&[("authorization", HS256_WEAK)]);
-        let out = report(&tokens, NOW_MS);
+        let out = report(&tokens, NOW_MS, None);
         let findings = out["findings"].as_array().unwrap();
         assert_eq!(out["findingsCount"], json!(findings.len()));
         // A top-level `vulnerable:true` so the scan's probe_fired sees it fire.
@@ -715,10 +855,48 @@ mod tests {
 
     #[test]
     fn report_marks_not_vulnerable_when_no_findings() {
-        assert!(analyze_token(RS256_CLEAN, NOW_MS).1.is_empty());
+        assert!(ids(RS256_CLEAN, NOW_MS).is_empty());
         let tokens = collect_tokens(&[("authorization", RS256_CLEAN)]);
-        let out = report(&tokens, NOW_MS);
+        let out = report(&tokens, NOW_MS, None);
         assert_eq!(out["findingsCount"], json!(0));
         assert_eq!(out["vulnerable"], json!(false));
+    }
+
+    #[test]
+    fn only_a_recovered_secret_is_a_hit_and_every_other_issue_stays_a_candidate() {
+        // {"alg":"HS256","jku":"https://k.test","x5u":"https://k.test","jwk":{}} . {"exp":1700000001}
+        const KEY_HEADERS: &str = "eyJhbGciOiJIUzI1NiIsImprdSI6Imh0dHBzOi8vay50ZXN0IiwieDV1IjoiaHR0cHM6Ly9rLnRlc3QiLCJqd2siOnt9fQ.eyJleHAiOjE3MDAwMDAwMDF9.c2ln";
+        // The secret of this one is on the list, so its signature is taken off.
+        let kid = KID_TRAVERSAL.rsplit_once('.').unwrap().0.to_owned() + ".c2ln";
+        let rows = [
+            (ALG_NONE, "jwt_alg_none", "critical"),
+            (kid.as_str(), "jwt_kid_injection", "high"),
+            (KEY_HEADERS, "jwt_jku_injection", "high"),
+            (KEY_HEADERS, "jwt_x5u_injection", "high"),
+            (KEY_HEADERS, "jwt_jwk_embedded", "high"),
+            (NO_EXP, "jwt_exp_missing", "medium"),
+            (LONG_LIVED, "jwt_exp_long_lived", "medium"),
+            (SENSITIVE, "jwt_sensitive_claims", "medium"),
+        ];
+        for (raw, id, severity) in rows {
+            let out = report(&collect_tokens(&[("authorization", raw)]), NOW_MS, None);
+            assert_eq!(out["vulnerable"], json!(false), "{id}");
+            let findings = out["findings"].as_array().unwrap();
+            let row = findings.iter().find(|row| row["tag"] == id).expect(id);
+            assert_eq!(
+                (&row["status"], &row["severity"]),
+                (&json!("candidate"), &json!(severity))
+            );
+            assert_eq!(row["kind"].as_str(), token_kind(raw).as_deref(), "{id}");
+            // The record of the scan keeps the start of the result: every issue is named there.
+            assert!(
+                out["issues"].as_array().unwrap().contains(&row["title"]),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            report(&collect_tokens(&[("body", HS256_WEAK)]), NOW_MS, None)["vulnerable"],
+            true
+        );
     }
 }

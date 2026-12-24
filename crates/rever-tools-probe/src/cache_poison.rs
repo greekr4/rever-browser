@@ -419,11 +419,11 @@ impl Tool for CachePoisonProbe {
                     }))
                     .collect::<Vec<_>>(),
                 "note": if vulnerable {
-                    "Record each with finding_add. A confirmed poisoning means a clean request served the attacker marker from a shared cache."
+                    "A confirmed poisoning means a clean request served the attacker marker from a shared cache."
                 } else if findings.is_empty() {
                     "No cache poisoning found. The endpoint is not cacheable, reflects no unkeyed header, or the active pair did not confirm."
                 } else {
-                    "A candidate: the response is cacheable and reflects an unkeyed header, but the clean request did not serve the marker. Record with finding_add as a candidate, not confirmed."
+                    "A candidate: the response is cacheable and reflects an unkeyed header, but the clean request did not serve the marker. It is a candidate, not confirmed."
                 },
             })))
         })

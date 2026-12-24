@@ -1,127 +1,60 @@
 //! Confirm NoSQL (MongoDB) /
 //! Cypher (Neo4j) injection at a request parameter, where `sqli_probe` is blind
 //! (Mongo throws no SQL error). Two signals: an operator differential
-//! (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`) and a syntax-breaker that
-//! surfaces a driver parse error.
+//! (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`) that the answers follow each time
+//! it is asked, and a syntax-breaker that surfaces a driver parse error.
 
-use std::sync::LazyLock;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use regex::Regex;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_request_spec, restore_marker, send};
+use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 
+use crate::answers::Rounds;
 use crate::args::{text, validate};
 use crate::common::{
     encode_uri_component, inject_json, inject_kv, is_json, query_has, random_nonce,
 };
+use crate::db_error::{self, Comes};
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// `'op-true' | 'op-false' | 'error'` — kept as `&'static str` contexts.
-struct NosqliCase {
-    context: &'static str,
-    op: Option<&'static str>,
-    value: String,
-}
+/// A breaker that upsets Mongo `$where`/JSON parsing and Cypher alike.
+const BREAKER: &str = "'\"\\)}];//";
 
-/// `buildNosqliCases`: the operator true/false pair plus one syntax breaker.
-fn build_nosqli_cases(nonce: &str) -> Vec<NosqliCase> {
-    vec![
-        NosqliCase {
-            context: "op-true",
-            op: Some("ne"),
-            value: nonce.to_owned(),
-        },
-        NosqliCase {
-            context: "op-false",
-            op: Some("eq"),
-            value: nonce.to_owned(),
-        },
-        // A breaker that upsets Mongo `$where`/JSON parsing and Cypher alike.
-        NosqliCase {
-            context: "error",
-            op: None,
-            value: format!("{nonce}'\"\\)}}];//"),
-        },
-    ]
-}
-
-/// NoSQL/Cypher driver error signatures that leak into a response body.
-static NOSQL_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(neo4j|cypher|Neo\.ClientError|Neo\.DatabaseError|mongoerror|mongoservererror|mongoparseerror|bsonerror|casterror|E11000|\$where|unexpected token.*json|invalid regular expression|unterminated)",
-    )
-    .expect("valid")
-});
-
-static WHITESPACE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("valid"));
-
-struct NosqliReply {
-    context: &'static str,
-    status: u16,
-    body: String,
-    nonce: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct NosqliOutcome {
-    nosqli: bool,
-    contexts: Vec<String>,
-}
-
-/// Strip every nonce echo, collapse whitespace, prefix the status — so a page
-/// that merely reflects the nonce doesn't register as a differential.
-fn normalize_body(r: &NosqliReply) -> String {
-    let stripped = r.body.replace(&r.nonce, "");
-    let collapsed = WHITESPACE_RE.replace_all(&stripped, " ");
-    format!("{}|{}", r.status, collapsed)
-}
-
-/// Confirmed iff a NoSQL error signature appears, or the operator pair differs.
-fn nosqli_evaluated(replies: &[NosqliReply]) -> NosqliOutcome {
-    let by_ctx = |ctx: &str| replies.iter().find(|r| r.context == ctx);
-    let mut contexts: Vec<String> = Vec::new();
-    if let Some(e) = by_ctx("error")
-        && NOSQL_ERROR_RE.is_match(&e.body)
-    {
-        contexts.push("error".to_owned());
+/// `base` with `value` in the place of `param`: as it is, or as the argument of the Mongo
+/// operator `op`.
+fn with_value(
+    base: &RequestSpec,
+    param: &str,
+    op: Option<&str>,
+    value: &str,
+) -> Result<RequestSpec, String> {
+    let mut sub = base.clone();
+    let pair = match op {
+        Some(op) => format!("{param}[{op}]={value}"),
+        None => format!("{param}={}", encode_uri_component(value)),
+    };
+    if query_has(&sub.url, param) {
+        let (path, query) = sub.url.split_once('?').unwrap_or((&sub.url, ""));
+        sub.url = format!("{path}?{}", inject_kv(query, param, &pair));
+    } else if is_json(&sub) {
+        let value = match op {
+            Some(op) => json!({ op: value }),
+            None => json!(value),
+        };
+        sub.body = Some(inject_json(
+            sub.body.as_deref().unwrap_or(""),
+            param,
+            value,
+        )?);
+    } else {
+        sub.body = Some(inject_kv(sub.body.as_deref().unwrap_or(""), param, &pair));
     }
-    if let (Some(t), Some(f)) = (by_ctx("op-true"), by_ctx("op-false"))
-        && normalize_body(t) != normalize_body(f)
-    {
-        contexts.push("operator".to_owned());
-    }
-    NosqliOutcome {
-        nosqli: !contexts.is_empty(),
-        contexts,
-    }
-}
-
-/// Largest char boundary `<= i` (and `<= len`), so a UTF-8 body is never split.
-fn floor_boundary(s: &str, i: usize) -> usize {
-    let mut i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// Preview around the first driver-error match (−30/+60 bytes), else the body
-/// head (0..120) — both clamped to char boundaries.
-fn preview(body: &str) -> String {
-    match NOSQL_ERROR_RE.find(body) {
-        Some(m) => {
-            let start = floor_boundary(body, m.start().saturating_sub(30));
-            let end = floor_boundary(body, m.start() + 60);
-            body[start..end].to_owned()
-        }
-        None => body[..floor_boundary(body, 120)].to_owned(),
-    }
+    Ok(sub)
 }
 
 pub struct NosqliProbe;
@@ -130,7 +63,7 @@ impl Tool for NosqliProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "nosqli_probe",
-            "Confirm NoSQL (MongoDB) / Cypher (Neo4j) injection at a request parameter — use this, not sqli_probe, when the backend is Mongo/Neo4j (sqli_probe is SQL-error based and blind to them). Fires an operator differential (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`: the responses differ only if the param reaches a query as an object — the `$ne` auth/filter-bypass class) plus a syntax-breaker that surfaces a Neo4j/Cypher/Mongo parse error. Pass param=<field name>; the tool rewrites form, JSON, or query carriers itself. Login/search fields on a Mongo/Neo4j app are the classic carriers. A positive is auth-bypass / data-exfiltration class; record as critical.",
+            "Confirm NoSQL (MongoDB) / Cypher (Neo4j) injection at a request parameter — use this, not sqli_probe, when the backend is Mongo/Neo4j (sqli_probe is SQL-error based and blind to them). Fires an operator differential (`param[$ne]=<nonce>` vs `param[$eq]=<nonce>`: the answers follow the operator only if the param reaches a query as an object — the `$ne` auth/filter-bypass class. When the two differ they are asked twice more, and only a difference that follows the operator every time counts: a new id or a time proves nothing) plus a syntax-breaker that surfaces a Neo4j/Cypher/Mongo error, which counts when it comes with the breaker each time and not without it. At most 9 requests. Pass param=<field name>; the tool rewrites form, JSON, or query carriers itself. Login/search fields on a Mongo/Neo4j app are the classic carriers. A positive is auth-bypass / data-exfiltration class; record as critical.",
             schema(
                 json!({
                     "requestId": { "type": "string" },
@@ -161,81 +94,81 @@ impl Tool for NosqliProbe {
 
             // Lock the store only long enough to build the spec; the sends below
             // must not hold it.
-            let base = {
+            let (base, captured) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                match build_request_spec(&store, Some(&request_id), None) {
+                let base = match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
-                }
+                };
+                (base, db_error::captured_answer(&store, &request_id))
             };
 
-            let in_query = query_has(&base.url, &param);
-            let is_json = is_json(&base);
-            if !in_query && base.body.is_none() {
+            if !query_has(&base.url, &param) && base.body.is_none() {
                 return err(format!(
                     "no carrier for \"{param}\": the request has no query string and no body to inject into"
                 ));
             }
 
-            let cases = build_nosqli_cases(&nonce);
-            let mut replies: Vec<NosqliReply> = Vec::with_capacity(cases.len());
-            let mut results: Vec<Value> = Vec::with_capacity(cases.len());
-            for case in &cases {
-                let mut sub = base.clone();
-                let kv_replacement = match case.op {
-                    Some(op) => format!("{param}[${op}]={}", case.value),
-                    None => format!("{param}={}", encode_uri_component(&case.value)),
-                };
-                if in_query {
-                    let (path, qs) = sub.url.split_once('?').map_or_else(
-                        || (sub.url.clone(), String::new()),
-                        |(p, q)| (p.to_owned(), q.to_owned()),
-                    );
-                    sub.url = format!("{path}?{}", inject_kv(&qs, &param, &kv_replacement));
-                } else if is_json {
-                    let value = match case.op {
-                        Some(op) => {
-                            let mut map = serde_json::Map::new();
-                            map.insert(format!("${op}"), json!(case.value));
-                            Value::Object(map)
-                        }
-                        None => json!(case.value),
-                    };
-                    match inject_json(sub.body.as_deref().unwrap_or(""), &param, value) {
-                        Ok(body) => sub.body = Some(body),
-                        Err(error) => return err(error),
-                    }
-                } else {
-                    sub.body = Some(inject_kv(
-                        sub.body.as_deref().unwrap_or(""),
-                        &param,
-                        &kv_replacement,
-                    ));
-                }
-
-                let out = send(&sub, SEND_TIMEOUT).await;
-                results.push(json!({
-                    "context": case.context,
-                    "status": out.status,
-                    "preview": preview(&out.body),
-                }));
-                replies.push(NosqliReply {
-                    context: case.context,
-                    status: out.status,
-                    body: out.body,
-                    nonce: case.value.clone(),
-                });
+            let mut results: Vec<Value> = Vec::new();
+            let mut contexts: Vec<&str> = Vec::new();
+            let spec = |text: &str| with_value(&base, &param, None, text);
+            match db_error::when(
+                BREAKER,
+                &nonce,
+                &db_error::NOSQL,
+                &captured,
+                SEND_TIMEOUT,
+                spec,
+                &mut results,
+            )
+            .await
+            {
+                Ok(Comes::WithBreaker) => contexts.push("error"),
+                Ok(Comes::Never | Comes::WithAnyText) => {}
+                Err(error) => return err(error),
             }
 
-            let outcome = nosqli_evaluated(&replies);
-            let note = if outcome.nosqli {
-                "NoSQL/Cypher injection confirmed (operator differential and/or driver error signature) — auth-bypass / data-exfiltration class, record as critical."
+            let mut rounds = Rounds::default();
+            let mut nonces = vec![nonce];
+            // An error that is proven needs no second proof.
+            while contexts.is_empty()
+                && let Some((pair, truth)) = rounds.next()
+            {
+                // New for each pair, so that no answer can be a copy of an earlier one.
+                if nonces.len() == pair {
+                    nonces.push(random_nonce());
+                }
+                let nonce = &nonces[pair];
+                let op = if truth { "$ne" } else { "$eq" };
+                let asked = match with_value(&base, &param, Some(op), nonce) {
+                    Ok(asked) => asked,
+                    Err(error) => return err(error),
+                };
+                let out = send(&asked, SEND_TIMEOUT).await;
+                results.push(json!({
+                    "context": if truth { "op-true" } else { "op-false" },
+                    "status": out.status,
+                    "preview": db_error::preview(&db_error::NOSQL, &out.body),
+                }));
+                // An answer that repeats the operator follows it too, and did nothing with it.
+                rounds.answered(truth, &[nonce, op], &out);
+            }
+            let difference = rounds.verdict();
+            if difference.is_some() {
+                contexts.push("operator");
+            }
+
+            let nosqli = !contexts.is_empty();
+            let note = if nosqli {
+                "NoSQL/Cypher injection confirmed (a driver error that comes only with the breaker, or an answer that followed the operator three times) — auth-bypass / data-exfiltration class, record as critical."
             } else {
-                "No driver error and no operator differential; the param likely does not reach a Mongo/Neo4j query as an object. (A bcrypt-gated login compares the password outside the query, so a null result here is expected there.)"
+                "No driver error that comes only with the breaker and no answer that follows the operator; the param likely does not reach a Mongo/Neo4j query as an object. (A bcrypt-gated login compares the password outside the query, so a null result here is expected there.)"
             };
             ok(pretty(&json!({
-                "nosqli": outcome.nosqli,
-                "contexts": outcome.contexts,
+                "nosqli": nosqli,
+                "contexts": contexts,
+                // The place of the answer that followed the operator.
+                "difference": difference,
                 "note": note,
                 "results": results,
             })))
@@ -246,30 +179,6 @@ impl Tool for NosqliProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{inject_json, inject_kv};
-
-    fn reply(context: &'static str, nonce: &str, body: &str, status: u16) -> NosqliReply {
-        NosqliReply {
-            context,
-            status,
-            body: body.to_owned(),
-            nonce: nonce.to_owned(),
-        }
-    }
-
-    #[test]
-    fn builds_operator_true_false_pair_and_error_breaker() {
-        let cases = build_nosqli_cases("zXYZz");
-        assert_eq!(
-            cases.iter().map(|c| c.context).collect::<Vec<_>>(),
-            ["op-true", "op-false", "error"]
-        );
-        assert_eq!(cases[0].op, Some("ne"));
-        assert_eq!(cases[0].value, "zXYZz");
-        assert_eq!(cases[1].op, Some("eq"));
-        assert_eq!(cases[1].value, "zXYZz");
-        assert!(cases[2].value.contains("'\""));
-    }
 
     #[test]
     fn inject_kv_replaces_target_form_param_with_operator_clause() {
@@ -323,79 +232,6 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap(),
             json!({"username":"zz'\"//"})
-        );
-    }
-
-    #[test]
-    fn nosql_error_re_matches_only_mongo_neo4j_driver_errors() {
-        assert!(NOSQL_ERROR_RE.is_match("Neo.ClientError.Statement.SyntaxError"));
-        assert!(NOSQL_ERROR_RE.is_match("MongoServerError: unknown operator: $where"));
-        assert!(NOSQL_ERROR_RE.is_match("Invalid Cypher query near RETURN"));
-        assert!(NOSQL_ERROR_RE.is_match("CastError: Cast to ObjectId failed"));
-        assert!(!NOSQL_ERROR_RE.is_match("Invalid user or password"));
-        assert!(!NOSQL_ERROR_RE.is_match("You have an error in your SQL syntax"));
-    }
-
-    #[test]
-    fn confirms_error_when_error_reply_has_driver_signature() {
-        let out = nosqli_evaluated(&[
-            reply("op-true", "zz", "same", 200),
-            reply("op-false", "zz", "same", 200),
-            reply(
-                "error",
-                "zz'\"",
-                "500 Neo.ClientError.Statement.SyntaxError",
-                500,
-            ),
-        ]);
-        assert_eq!(
-            out,
-            NosqliOutcome {
-                nosqli: true,
-                contexts: vec!["error".to_owned()]
-            }
-        );
-    }
-
-    #[test]
-    fn confirms_operator_when_operator_true_false_replies_differ() {
-        let out = nosqli_evaluated(&[
-            reply("op-true", "zz", "Welcome admin dashboard", 302),
-            reply("op-false", "zz", "Invalid user or password", 200),
-            reply("error", "zz'\"", "ok", 200),
-        ]);
-        assert_eq!(
-            out,
-            NosqliOutcome {
-                nosqli: true,
-                contexts: vec!["operator".to_owned()]
-            }
-        );
-    }
-
-    #[test]
-    fn nonce_reflection_only_difference_is_not_differential_no_false_positive() {
-        let out = nosqli_evaluated(&[
-            reply("op-true", "zz", "you searched for zz", 200),
-            reply("op-false", "zz", "you searched for zz", 200),
-            reply("error", "zz'\"", "ok", 200),
-        ]);
-        assert!(!out.nosqli);
-    }
-
-    #[test]
-    fn negative_when_three_replies_match_like_bcrypt_login() {
-        let out = nosqli_evaluated(&[
-            reply("op-true", "zz", "Invalid user or password", 200),
-            reply("op-false", "zz", "Invalid user or password", 200),
-            reply("error", "zz'\"", "Invalid user or password", 200),
-        ]);
-        assert_eq!(
-            out,
-            NosqliOutcome {
-                nosqli: false,
-                contexts: vec![]
-            }
         );
     }
 }

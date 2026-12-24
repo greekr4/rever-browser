@@ -834,6 +834,7 @@ impl Browser {
             check: format!("ui-shot-{severity}"),
             tags: Vec::new(),
             confirmed,
+            token_kind: None,
         };
         persist_machine_findings(
             &self.tool_context,
