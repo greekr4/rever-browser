@@ -517,6 +517,29 @@ async fn a_coupon_that_counts_once_is_no_race() {
 }
 
 #[tokio::test]
+async fn a_race_reads_pages_and_no_address_that_acts() {
+    let site = Site::new(|_| (200, json!({ "balance": 5 }).to_string()));
+    let wallet = r#"{"balance":5}"#;
+    let twin = "GET /wallet/transfer?to=ann&amount=1";
+    for (id, call) in [
+        ("a", "GET /wallet"),
+        ("b", "GET /wallet/today"),
+        ("c", "GET /wallet"),
+        ("d", twin),
+        ("e", "GET /token/refresh"),
+        ("f", "GET /notices/read"),
+    ] {
+        site.captured(id, call, None, wallet);
+    }
+    let body = r#"{"to":"ann","amount":1}"#;
+    site.captured("r", "POST /wallet/transfer", Some(body), wallet);
+    site.captured("g", "GET /account/checkout", None, wallet);
+    let result = site.check("race_probe", json!({ "requestId": "r" })).await;
+    // The page that the site asked for twice first.
+    assert_eq!(result["read"], json!(["GET /wallet"]), "{result}");
+}
+
+#[tokio::test]
 async fn a_call_that_only_shows_its_form_again_is_not_sent() {
     let page = |token: &str| {
         format!(
@@ -531,4 +554,12 @@ async fn a_call_that_only_shows_its_form_again_is_not_sent() {
     assert_eq!(result["vulnerable"], false, "{result}");
     assert_eq!(result["fired"], false);
     assert_eq!(site.sent(), 0);
+    // That it was not tested has to be seen.
+    assert_eq!(result["findings"][0]["status"], "candidate");
+    assert!(
+        result["note"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was sent")
+    );
 }

@@ -329,9 +329,20 @@ fn shown(hundredths: i64) -> String {
     }
 }
 
-/// The numbers of the reads that went one step for each of the `calls` that were taken, or
-/// one more for the call alone when that was not `refused`.
-fn effects_in_reads(reads: &[Read], calls: i64, refused: bool, amounts: &[i64]) -> Vec<Effect> {
+/// How many calls did what a read shows, and whether the one sent alone was refused.
+struct Calls {
+    /// Those that succeeded and were not answered like a refusal.
+    taken: i64,
+    successes: i64,
+    /// The call alone got a status that refuses it.
+    refused: bool,
+    /// It got a 2xx with the words of a refusal. That is a guess.
+    told_off: bool,
+}
+
+/// The numbers of the reads that went one step for each call that was taken, or for each
+/// that succeeded and the one alone as well.
+fn effects_in_reads(reads: &[Read], calls: &Calls, amounts: &[i64]) -> Vec<Effect> {
     let mut effects = Vec::new();
     for moved in reads.iter().flat_map(moved) {
         let way = moved.to - moved.from;
@@ -339,17 +350,24 @@ fn effects_in_reads(reads: &[Read], calls: i64, refused: bool, amounts: &[i64]) 
         let whole = moved.from % 100 == 0 && moved.to % 100 == 0;
         let unit = if whole { 100 } else { 1 };
         // The amount of the request fewer times is not the effect of each call.
-        let fewer = |amount: &i64| way % amount == 0 && way.abs() / amount < calls;
+        let fewer = |amount: &i64| way % amount == 0 && way.abs() / amount < calls.taken;
         if moved.about_time || way == 0 || amounts.iter().any(fewer) {
             continue;
         }
         let step = |calls: i64| (way % (calls * unit) == 0).then_some(way / calls);
-        let (step, alone) = match (step(calls), step(calls + 1).filter(|_| !refused)) {
-            // Either fits: only an amount of the request says which one it was.
-            (Some(step), Some(_)) if amounts.contains(&step.abs()) => (step, Alone::Still),
+        // A step that is about the call: an amount of the request, or one for each call.
+        let linked = |step: i64| step.abs() == 100 || amounts.contains(&step.abs());
+        let went_on = step(calls.successes + 1).filter(|_| !calls.refused);
+        let nobody_refused = !calls.refused && !calls.told_off;
+        let (step, alone) = match (step(calls.taken), went_on) {
+            // Either fits. The request says which one it was, then the words of the answers.
+            (Some(step), Some(more)) if linked(step) || (calls.told_off && !linked(more)) => {
+                (step, Alone::Still)
+            }
             (_, Some(step)) => (step, Alone::WentOn),
-            // A list that is cut at some length stands still too.
-            (Some(_), None) if moved.counted && !refused => continue,
+            // Many numbers move while nobody was refused, and a list that is cut at some
+            // length stands still too.
+            (Some(step), None) if nobody_refused && (moved.counted || !linked(step)) => continue,
             (Some(step), None) => (step, Alone::Still),
             (None, None) => continue,
         };
@@ -517,13 +535,16 @@ fn amounts_of(url: &str, body: Option<&str>) -> Vec<i64> {
     found
 }
 
-/// A refusal that names a quantity: some calls may have fitted into it.
-static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+/// A refusal because something ran out.
+static RAN_OUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)sold.?out|out.of.stock|insufficient|not enough|no .{0,20}left|limit|quota|exceed|maximum|품절|매진|부족|초과|한도|소진",
+        r"(?i)sold.?out|out.of.stock|insufficient|not enough|no .{0,20}left|품절|매진|부족|소진",
     )
     .expect("valid")
 });
+/// A refusal that names a limit, of a quantity or of how often.
+static LIMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)limit|quota|exceed|maximum|초과|한도").expect("valid"));
 
 /// Decide the race from the answers to the `burst`, the answer to the same call `alone`
 /// afterwards (`None` when it was not sent) and the `reads`.
@@ -577,23 +598,24 @@ fn race_decision(
     let succeeded: Vec<Answer> = succeeded.map(|r| Answer::of(r.status, &r.body)).collect();
     // A site may refuse with a 200 too: then the call alone was answered like the refused, or
     // otherwise than calls that all got the same words.
-    let mut taken = succeeded.clone();
-    taken.retain(|answer| *answer != last);
-    let refused_with_200 = !taken.is_empty()
-        && (taken.len() < successes || taken.iter().all(|answer| *answer == taken[0]));
-    if taken.is_empty() {
-        taken = succeeded;
+    let refusal = last.clone().words();
+    let words: Vec<Answer> = succeeded.iter().map(|a| a.clone().words()).collect();
+    let others: Vec<&Answer> = words.iter().filter(|words| **words != refusal).collect();
+    let told_off = !others.is_empty()
+        && (others.len() < successes || others.iter().all(|words| *words == others[0]));
+    let mut taken = succeeded;
+    if !others.is_empty() {
+        let mut words = words.iter();
+        taken.retain(|_| words.next().is_some_and(|words| *words != refusal));
     }
 
-    let mut effects = Vec::new();
-    if taken.len() > 1 {
-        for calls in [taken.len(), successes] {
-            if effects.is_empty() {
-                let refused = refused || refused_with_200;
-                effects = effects_in_reads(reads, calls as i64, refused, amounts);
-            }
-        }
-    }
+    let calls = Calls {
+        taken: taken.len() as i64,
+        successes: successes as i64,
+        refused,
+        told_off,
+    };
+    let mut effects = effects_in_reads(reads, &calls, amounts);
     effects.extend(effects_in_answers(&taken, &last, amounts));
     effects.retain(|effect| effect.alone != Alone::Other);
 
@@ -630,7 +652,9 @@ fn race_decision(
     }
     let below_zero = effects.iter().any(|effect| effect.below_zero);
     let used_up = effects.iter().filter(|effect| effect.used_up);
-    if !below_zero && used_up.clone().any(|effect| effect.accounted) {
+    // Refused for another reason (one for each customer), it is not what held.
+    let ran_out = RAN_OUT.is_match(&alone.body);
+    if !below_zero && ran_out && used_up.clone().any(|effect| effect.accounted) {
         return verdict(
             Outcome::Held,
             format!(
@@ -640,12 +664,12 @@ fn race_decision(
         );
     }
     let some_refused = rejects > 0 || taken.len() < successes;
-    let quantity = some_refused && QUANTITY.is_match(&alone.body);
+    let quantity = some_refused && (ran_out || LIMIT.is_match(&alone.body));
     if !below_zero && !effects.is_empty() && (quantity || used_up.count() > 0) {
         return verdict(
             Outcome::Unclear,
             format!(
-                "{sent} The action took effect {} times, and its limit is a quantity: {}. Find out whether that many calls fitted into it.",
+                "{sent} The action took effect {} times, and its limit may be a quantity: {}. Find out whether that many calls fitted into it, or whether it may be used less often.",
                 taken.len(),
                 texts(Alone::Still)
             ),
@@ -710,7 +734,8 @@ fn only_shows_a_form(action: &StoredRequest, gets: &[Arc<StoredRequest>]) -> boo
 }
 
 /// Whether the words of an address say that a GET of it does something: `/cart/add`,
-/// `?do=logout`, `/addToCart`.
+/// `?do=logout`, `/wallet/transfer`. A list (`/votes`) and the thing that an action is
+/// about (`/giftcard/A1`) only show it, and there its effect is seen.
 fn does_something(url: &str) -> bool {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Z]?[a-z]+|[A-Z]+").expect("valid"));
@@ -718,11 +743,9 @@ fn does_something(url: &str) -> bool {
         "accept",
         "activate",
         "add",
-        "apply",
         "approve",
         "buy",
         "cancel",
-        "claim",
         "clear",
         "confirm",
         "create",
@@ -741,7 +764,9 @@ fn does_something(url: &str) -> bool {
         "off",
         "out",
         "pay",
-        "redeem",
+        "promote",
+        "read",
+        "refresh",
         "reject",
         "remove",
         "reset",
@@ -759,21 +784,23 @@ fn does_something(url: &str) -> bool {
         "unlike",
         "unsubscribe",
         "update",
-        "upvote",
         "verify",
-        "vote",
     ];
+    const THINGS: &[&str] = &["coupon", "voucher", "giftcard", "promo", "referral"];
+    let acts = |word: &str| {
+        let mut actions = SENSITIVE.iter().filter(|token| !THINGS.contains(token));
+        VERBS.contains(&word) || (!word.ends_with('s') && actions.any(|token| word.contains(token)))
+    };
     let address = Url::parse(url).map_or_else(
         |_| url.to_owned(),
         |url| format!("{} {}", url.path(), url.query().unwrap_or_default()),
     );
     WORD.find_iter(&address)
-        .any(|word| VERBS.contains(&word.as_str().to_ascii_lowercase().as_str()))
+        .any(|word| acts(&word.as_str().to_ascii_lowercase()))
 }
 
-/// The captured GETs of the site of `action` that can be read again: answered, with a text,
-/// and not one that does something by itself.
-fn readable(store: &TrafficStore, action: &StoredRequest) -> Vec<Arc<StoredRequest>> {
+/// The captured GETs of the site of `action` that were answered with a text.
+fn pages(store: &TrafficStore, action: &StoredRequest) -> Vec<Arc<StoredRequest>> {
     let Ok(site) = Url::parse(&action.url).map(|url| url.origin()) else {
         return Vec::new();
     };
@@ -790,14 +817,13 @@ fn readable(store: &TrafficStore, action: &StoredRequest) -> Vec<Arc<StoredReque
                     .as_deref()
                     .is_some_and(|body| body.trim_start().starts_with(['{', '[', '<']))
                 && Url::parse(&get.url).is_ok_and(|url| url.origin() == site)
-                && !does_something(&get.url)
         })
         .collect()
 }
 
 /// The addresses that most likely show what `action` changes: the nearest one by its path,
 /// the first one the site asked for afterwards, the last one that has a balance or a count,
-/// and the page that sent it.
+/// and the page that sent it. One that the site asked for more than once itself comes first.
 fn to_read(action: &StoredRequest, gets: &[Arc<StoredRequest>]) -> Vec<Arc<StoredRequest>> {
     static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)balance|credit|points|votes|stock|remaining|quantity|total|count|잔액|잔고|포인트|재고|투표|수량|합계")
@@ -820,21 +846,22 @@ fn to_read(action: &StoredRequest, gets: &[Arc<StoredRequest>]) -> Vec<Arc<Store
         .filter(|(name, _)| name.eq_ignore_ascii_case("referer"))
         .map(|(_, value)| value.as_str())
         .next();
+    let again = |get: &StoredRequest| gets.iter().filter(|other| other.url == get.url).count() > 1;
     let nearest = gets
         .iter()
         .filter(|get| shared(get) > 0)
-        .max_by_key(|get| (shared(get), get.started_at));
+        .max_by_key(|get| (again(get), shared(get), get.started_at));
     let next = gets
         .iter()
         .filter(|get| get.started_at > action.started_at)
-        .min_by_key(|get| get.started_at);
+        .min_by_key(|get| (!again(get), get.started_at));
     let amount = gets
         .iter()
         .filter(|get| {
             let body = get.response_body.as_deref();
             body.is_some_and(|body| AMOUNT.is_match(body))
         })
-        .max_by_key(|get| get.started_at);
+        .max_by_key(|get| (again(get), get.started_at));
     let page = gets.iter().rfind(|get| Some(get.url.as_str()) == referer);
     let mut picked: Vec<Arc<StoredRequest>> = Vec::new();
     for get in [nearest, next, amount, page].into_iter().flatten() {
@@ -872,7 +899,7 @@ impl Tool for RaceProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "race_probe",
-            "Confirm a race condition / TOCTOU at a single-use state-changing endpoint (coupon double-spend, gift-card reuse, balance transfer/withdraw, vote inflation, limited-stock purchase). Sends N identical copies of the captured request through the fence-gated sender: all but one in parallel (the same concurrent-send core as burst_send), the last one alone afterwards. Successes alone prove nothing, a call that may be repeated succeeds each time. A race is confirmed only when something moved once for each call that succeeded (a balance, a count or a list in up to 3 captured GETs of the site that are read before and after, or a number in the answers) and the call alone no longer moves it: the action has a limit and the burst got past it. Otherwise two or more successes are a candidate that says what to look at. INTRUSIVE: it repeats a state-changing action, so the active burst runs ONLY against loopback / lab hosts (mark your owned target a lab host). On any other target it sends nothing and records a candidate note instead.",
+            "Confirm a race condition / TOCTOU at a single-use state-changing endpoint (coupon double-spend, gift-card reuse, balance transfer/withdraw, vote inflation, limited-stock purchase). Sends N identical copies of the captured request through the fence-gated sender: all but one in parallel (the same concurrent-send core as burst_send), the last one alone afterwards. Successes alone prove nothing, a call that may be repeated succeeds each time. A race is confirmed only when something moved once for each call that succeeded (a balance, a count or a list in up to 3 captured GETs of the site that are read before and after, or a number in the answers) and the call alone no longer moves it: the action has a limit and the burst got past it. When the call alone was not refused, the step has to be an amount of the request or one. Otherwise two or more successes are a candidate that says what to look at. INTRUSIVE: it repeats a state-changing action, so the active burst runs ONLY against loopback / lab hosts (mark your owned target a lab host). On any other target it sends nothing and records a candidate note instead.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured state-changing request (POST/PUT/PATCH/DELETE) for a single-use action" },
@@ -901,8 +928,11 @@ impl Tool for RaceProbe {
                     Err(error) => return err(error),
                 };
                 let action = store.get(&request_id);
-                let gets = action.map(|action| readable(&store, action));
-                let gets = gets.unwrap_or_default();
+                let gets = action.map(|action| pages(&store, action));
+                let mut gets = gets.unwrap_or_default();
+                let shows_a_form = action.is_some_and(|action| only_shows_a_form(action, &gets));
+                // Read again are only those that do nothing by themselves.
+                gets.retain(|get| !does_something(&get.url));
                 let reads: Vec<RequestSpec> = action
                     .map(|action| to_read(action, &gets))
                     .unwrap_or_default()
@@ -910,7 +940,6 @@ impl Tool for RaceProbe {
                     .filter_map(|get| build_request_spec(&store, Some(&get.request_id), None).ok())
                     .map(restore_marker)
                     .collect();
-                let shows_a_form = action.is_some_and(|action| only_shows_a_form(action, &gets));
                 (spec, reads, shows_a_form)
             };
 
@@ -932,6 +961,11 @@ impl Tool for RaceProbe {
                     "fired": false,
                     "note": "the captured call only showed its form again, so it changed nothing that could happen twice. Nothing was sent. Capture a call that the site accepts.",
                     "target": spec.url,
+                    "findings": [{
+                        "title": "The action was not tested for a race: the captured call only showed its form again",
+                        "status": "candidate",
+                        "severity": "low",
+                    }],
                 })));
             }
 
@@ -1184,12 +1218,6 @@ mod tests {
         let verdict = race_decision(&taken, Some(&resp(200, TAKEN)), &reads, &[1000]);
         assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
         assert!(verdict.note.contains("the one sent alone too"));
-        // What each call adds is not named: fourteen steps of fifteen or fifteen of fourteen.
-        let numbered: Vec<String> = (1..15).map(|n| json!({ "n": n }).to_string()).collect();
-        let alone = resp(200, r#"{"n":"none"}"#);
-        let reads = balances([0, 210]);
-        let verdict = race_decision(&burst(&numbered, 0), Some(&alone), &reads, &[]);
-        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
         // Every call makes a new order.
         let orders: Vec<String> = (41..55).map(|id| json!({ "id": id }).to_string()).collect();
         let alone = resp(200, r#"{"id":55}"#);
@@ -1209,6 +1237,10 @@ mod tests {
             .collect();
         let verdict = race_decision(&burst(&left, 11), Some(&refused), &[], &[1000]);
         assert_eq!(verdict.outcome, Outcome::Held, "{}", verdict.note);
+        // The refusal is about another limit, and three calls got past that one.
+        let once = resp(409, r#"{"error":"limit of one per customer"}"#);
+        let verdict = race_decision(&some, Some(&once), &balances([30, 0]), &[1000]);
+        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
     }
 
     #[test]
@@ -1265,6 +1297,52 @@ mod tests {
     }
 
     #[test]
+    fn a_time_in_the_answers_is_no_refusal() {
+        // The burst crosses a second, and the call alone comes in the second one.
+        let at =
+            |second: usize| format!(r#"{{"applied":true,"at":"2026-12-24T08:00:0{second}Z"}}"#);
+        let answers = |early: usize| {
+            let mut answers = same(&at(1), early);
+            answers.extend(same(&at(2), 14 - early));
+            burst(&answers, 0)
+        };
+        // Each of the fifteen calls books ten, so ten of them would have booked fifteen.
+        let reads = balances([1000, 850]);
+        let verdict = race_decision(&answers(10), Some(&resp(200, &at(2))), &reads, &[]);
+        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
+        // Every call counted and the one alone was refused, whatever second the first one had.
+        let refused = resp(409, r#"{"error":"already used"}"#);
+        for early in [1, 13] {
+            let reads = balances([0, 14]);
+            let verdict = race_decision(&answers(early), Some(&refused), &reads, &[]);
+            assert_eq!(verdict.outcome, Outcome::Race, "{}", verdict.note);
+            let verdict = race_decision(&answers(early), Some(&resp(200, &at(2))), &reads, &[]);
+            assert_eq!(verdict.outcome, Outcome::Race, "{}", verdict.note);
+        }
+    }
+
+    #[test]
+    fn a_number_that_moved_for_another_reason_is_no_race_while_nobody_was_refused() {
+        let taken = burst(&same(TAKEN, 14), 0);
+        let alone = resp(200, TAKEN);
+        let rate = |hundredths: u32| format!(r#"{{"rate":1.{hundredths}}}"#);
+        for reads in [
+            balances([100, 128]),
+            read([&rate(10), &rate(24)]),
+            // Fourteen steps of fifteen or fifteen of fourteen.
+            balances([0, 210]),
+        ] {
+            let verdict = race_decision(&taken, Some(&alone), &reads, &[]);
+            assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
+        }
+        // One for each call, or the amount that the request names, is about the call.
+        let verdict = race_decision(&taken, Some(&alone), &balances([5, 19]), &[]);
+        assert_eq!(verdict.outcome, Outcome::Race, "{}", verdict.note);
+        let verdict = race_decision(&taken, Some(&alone), &balances([0, 280]), &[2000]);
+        assert_eq!(verdict.outcome, Outcome::Race, "{}", verdict.note);
+    }
+
+    #[test]
     fn an_address_that_does_something_is_not_read() {
         for url in [
             "http://x/cart/add?id=5",
@@ -1272,6 +1350,15 @@ mod tests {
             "http://x/?do=logout",
             "http://x/sign-out",
             "http://x/posts/1/LIKE",
+            "http://x/wallet/transfer?to=ann",
+            "http://x/withdraw",
+            "http://x/api?do=purchase",
+            "http://x/checkout",
+            "http://x/payout",
+            "http://x/token/refresh",
+            "http://x/users/3/promote",
+            "http://x/notices/read",
+            "http://x/applycoupon",
         ] {
             assert!(does_something(url), "{url}");
         }
@@ -1279,6 +1366,10 @@ mod tests {
             "http://x/api/wallet",
             "http://x/address?settings=1",
             "http://x/likes",
+            // Where an action shows: the list of them, and the thing it is about.
+            "http://x/api/votes?sort=claims",
+            "http://x/transfers",
+            "http://x/giftcard/A1",
             "http://add.example.test/votes",
         ] {
             assert!(!does_something(url), "{url}");

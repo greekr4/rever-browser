@@ -50,6 +50,15 @@ impl Answer {
         shown(self) == shown(other)
     }
 
+    /// The answer without the values that have a digit: a time, an id and a count change by
+    /// themselves, and the words of a refusal do not.
+    pub fn words(mut self) -> Self {
+        for values in self.0.values_mut() {
+            values.retain(|value| !value.contains(|c: char| c.is_ascii_digit()));
+        }
+        self
+    }
+
     fn add(&mut self, place: &str, value: &str) {
         let values = self.0.entry(place.to_owned()).or_default();
         values.push(value.to_owned());
