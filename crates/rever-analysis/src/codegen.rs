@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
-use rever_core::secret_scan::mask;
-use rever_core::traffic::Headers;
+use rever_core::secret_scan::{is_sign_in_key, mask};
+use rever_core::traffic::{HOOK_ID, Headers, StoredRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -37,7 +37,12 @@ pub struct RequestIR {
     pub method: String,
     pub url: String,
     pub headers: Record,
+    /// By name, for the languages that keep cookies in a dictionary: one of each name.
     pub cookies: Record,
+    /// Every cookie in the order it was sent: its name and value, or its text alone when it
+    /// has no `=`. The cookies of two paths may share a name.
+    #[serde(skip)]
+    pub cookie_pairs: Vec<(String, Option<String>)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub body_type: BodyType,
@@ -139,18 +144,27 @@ pub fn build_request_ir(input: &CodegenInput) -> RequestIR {
             cookie_header = v;
             continue;
         }
-        set(&mut headers, k.clone(), v.clone());
-    }
-    let mut cookies = Record::new();
-    for part in cookie_header.split(';') {
-        let Some((name, value)) = part.split_once('=') else {
+        // `:authority` and its like are the request line of HTTP/2, no headers.
+        if k.starts_with(':') {
             continue;
-        };
-        set(
-            &mut cookies,
-            js_trim(name).to_owned(),
-            js_trim(value).to_owned(),
-        );
+        }
+        // The capture joins the values of a repeated header with a line break.
+        set(&mut headers, k.clone(), v.replace('\n', ", "));
+    }
+    let cookie_pairs: Vec<(String, Option<String>)> = cookie_header
+        .split([';', '\n'])
+        .map(js_trim)
+        .filter(|cookie| !cookie.is_empty())
+        .map(|cookie| match cookie.split_once('=') {
+            Some((name, value)) => (js_trim(name).to_owned(), Some(js_trim(value).to_owned())),
+            None => (cookie.to_owned(), None),
+        })
+        .collect();
+    let mut cookies = Record::new();
+    for (name, value) in &cookie_pairs {
+        if let Some(value) = value {
+            set(&mut cookies, name.clone(), value.clone());
+        }
     }
     let method = if input.method.is_empty() {
         "GET"
@@ -163,16 +177,26 @@ pub fn build_request_ir(input: &CodegenInput) -> RequestIR {
         body_type: detect_body_type(&headers, input.request_post_data),
         headers,
         cookies,
+        cookie_pairs,
         body: input.request_post_data.map(str::to_owned),
     }
 }
 
-fn mask_record(rec: &Record, re: &Regex) -> Record {
+fn sensitive_field(name: &str) -> bool {
+    SENSITIVE_FIELD_RE.is_match(name)
+}
+
+fn mask_named(name: &str, value: &str, secret: impl Fn(&str) -> bool) -> String {
+    if secret(name) {
+        mask(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+fn mask_record(rec: &Record, secret: impl Fn(&str) -> bool) -> Record {
     rec.iter()
-        .map(|(k, v)| {
-            let value = if re.is_match(k) { mask(v) } else { v.clone() };
-            (k.clone(), value)
-        })
+        .map(|(k, v)| (k.clone(), mask_named(k, v, &secret)))
         .collect()
 }
 
@@ -253,21 +277,21 @@ fn mask_body(ir: &RequestIR) -> Option<String> {
             // their exact bytes.
             changed.then(|| json_stringify(&value))
         }),
-        BodyType::Form => {
-            let fields = parse_form_body(body);
-            fields
-                .keys()
-                .any(|k| SENSITIVE_FIELD_RE.is_match(k))
-                .then(|| {
-                    mask_record(&fields, &SENSITIVE_FIELD_RE)
-                        .iter()
-                        .map(|(k, v)| {
-                            format!("{}={}", encode_uri_component(k), encode_uri_component(v))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("&")
+        // Only the masked values are written anew, every other part stays as it was sent.
+        BodyType::Form => Some(
+            body.split('&')
+                .map(|part| {
+                    let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                    let decoded =
+                        |text: &str| decode_uri_component(text).unwrap_or_else(|| text.to_owned());
+                    if v.is_empty() || !SENSITIVE_FIELD_RE.is_match(&decoded(k)) {
+                        return part.to_owned();
+                    }
+                    format!("{k}={}", encode_uri_component(&mask(&decoded(v))))
                 })
-        }
+                .collect::<Vec<_>>()
+                .join("&"),
+        ),
         BodyType::Text | BodyType::None => None,
     };
     Some(masked.unwrap_or_else(|| body.to_owned()))
@@ -283,28 +307,41 @@ fn apply_mask(ir: &RequestIR, on: bool) -> RequestIR {
     RequestIR {
         method: ir.method.clone(),
         url: mask_url(&ir.url),
-        headers: mask_record(&ir.headers, &SENSITIVE_HEADER_RE),
-        cookies: mask_record(&ir.cookies, &SENSITIVE_FIELD_RE),
+        headers: mask_record(&ir.headers, |name| {
+            SENSITIVE_HEADER_RE.is_match(name) || is_sign_in_key(name)
+        }),
+        cookies: mask_record(&ir.cookies, sensitive_field),
+        cookie_pairs: ir
+            .cookie_pairs
+            .iter()
+            .map(|(k, v)| match v {
+                Some(v) => (k.clone(), Some(mask_named(k, v, sensitive_field))),
+                // Nothing names it, so it may be a secret.
+                None => (mask(k), None),
+            })
+            .collect(),
         body: mask_body(ir),
         body_type: ir.body_type,
     }
 }
 
-fn parse_form_body(body: &str) -> Record {
-    let mut out = Record::new();
-    for part in body.split('&') {
-        if part.is_empty() {
-            continue;
-        }
-        let (k, v) = part.split_once('=').unwrap_or((part, ""));
-        // Both or neither: one undecodable half keeps the pair raw.
-        let (k, v) = match (decode_uri_component(k), decode_uri_component(v)) {
-            (Some(k), Some(v)) => (k, v),
-            _ => (k.to_owned(), v.to_owned()),
-        };
-        set(&mut out, k, v);
+/// The fields of a form body as a dictionary, which Python encodes again. `None` when that
+/// would send something else: a name that is there twice, a `+` for a space, a part that
+/// cannot be decoded.
+fn form_record(body: &str) -> Option<Record> {
+    if body.contains('+') {
+        return None;
     }
-    out
+    let mut out = Record::new();
+    for part in body.split('&').filter(|part| !part.is_empty()) {
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        let k = decode_uri_component(k)?;
+        if out.contains_key(&k) {
+            return None;
+        }
+        set(&mut out, k, decode_uri_component(v)?);
+    }
+    Some(out)
 }
 
 /// `JSON.stringify(v, null, indent)` of a string record.
@@ -324,18 +361,131 @@ fn py_dict(v: &Record) -> String {
     pretty(v, "    ")
 }
 
-// POSIX single-quoting: nothing inside is expanded, so captured values like
-// `$(…)` or backticks stay literal when the user runs the command.
+/// One word of a shell line that is read back as `v`, in a script and pasted. Nothing in
+/// it is expanded, so captured values like `$(…)` or backticks stay literal when the user
+/// runs the command. Plain quotes, which every shell knows, hold line breaks too.
+///
+/// Any other control character does not survive a paste: zsh turns a carriage return into
+/// a line break, and bash completes a file name at a tab even inside of quotes. Such a
+/// value is spelled in the `$'…'` of bash and zsh, with bytes and not `\u`, which the bash
+/// of macOS does not know. That bash also takes a `!` there for its history once a quote
+/// came before it, so both are spelled as well.
 fn shq(v: &str) -> String {
-    format!("'{}'", v.replace('\'', r"'\''"))
+    if !v.contains(|c: char| c.is_control() && c != '\n') {
+        return format!("'{}'", v.replace('\'', r"'\''"));
+    }
+    let mut word = String::from("$'");
+    for c in v.chars() {
+        match c {
+            '\\' => word.push_str(r"\\"),
+            '\n' => word.push_str(r"\n"),
+            '\r' => word.push_str(r"\r"),
+            '\t' => word.push_str(r"\t"),
+            c if c.is_control() || matches!(c, '\'' | '!') => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    word.push_str(&format!(r"\x{byte:02x}"));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    word.push('\'');
+    word
 }
 
-fn cookie_string(cookies: &Record) -> String {
+/// The `Cookie` header with every cookie, as the browser sent it.
+fn cookie_string(cookies: &[(String, Option<String>)]) -> String {
     cookies
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(name, value)| match value {
+            Some(value) => format!("{name}={value}"),
+            None => name.clone(),
+        })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Whether this header asks for a compressed answer. The browser reads more encodings than
+/// curl, requests and httpx do, and each of them asks for its own when it is left out: the
+/// curl of macOS fails at an answer in brotli, requests hands it over unread.
+fn asks_compressed(name: &str, value: &str) -> bool {
+    let value = value.trim();
+    name.eq_ignore_ascii_case("accept-encoding")
+        && !value.is_empty()
+        && !value.eq_ignore_ascii_case("identity")
+}
+
+/// Whether this header is the length of the body, which a client counts by itself. The
+/// length 0 of a request without a body stays: curl leaves it out and some servers insist.
+fn is_body_length(name: &str, body: Option<&str>) -> bool {
+    body.is_some() && name.eq_ignore_ascii_case("content-length")
+}
+
+/// Why no code sends a captured request again as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoReplay {
+    /// A script in a page's own HTML. The capture lists it, but only the page was asked for.
+    InlineScript,
+    /// The capture has only a part of the body, or none of it.
+    BodyCut,
+    /// The body is no text, and the capture, which keeps it as text, has lost bytes of it.
+    BodyNotText,
+    /// The body has a NUL, which no argument of a command holds.
+    BodyNul,
+}
+
+impl NoReplay {
+    /// What an agent is told.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            NoReplay::InlineScript => {
+                "This is a script inside a page and no request of its own. Export the request of the page."
+            }
+            NoReplay::BodyCut => {
+                "The capture does not hold the whole body of this request, so no code can send it again."
+            }
+            NoReplay::BodyNotText => {
+                "The body of this request is not text and the capture has lost bytes of it, so no code can send it again."
+            }
+            NoReplay::BodyNul => {
+                "The body of this request has a NUL byte, which a curl command cannot hold. Ask for python or typescript."
+            }
+        }
+    }
+}
+
+/// Why code in `lang` would send something else than what `row` is the capture of.
+pub fn no_replay(row: &StoredRequest, lang: CodegenLang) -> Option<NoReplay> {
+    if row.url.contains("#inline-script-") {
+        return Some(NoReplay::InlineScript);
+    }
+    if row.request_post_data_truncated == Some(true) {
+        return Some(NoReplay::BodyCut);
+    }
+    let body = row.request_post_data.as_deref();
+    if lang == CodegenLang::Curl && body.is_some_and(|body| body.contains('\0')) {
+        return Some(NoReplay::BodyNul);
+    }
+    let header = |name: &str| {
+        let mut headers = row.request_headers.iter().flatten();
+        headers.find(|(key, _)| key.eq_ignore_ascii_case(name))
+    };
+    // An answer that came before the whole body was sent leaves the start of the body.
+    let sent = header("content-length").and_then(|(_, length)| length.parse::<usize>().ok());
+    let whole = sent.map(|sent| sent == body.map_or(0, str::len));
+    // The capture reads every body as UTF-8, and U+FFFD stands for what was none. The
+    // length does not tell: three lost bytes may make one of these, which has three too.
+    if body.is_some_and(|body| body.contains('\u{fffd}')) {
+        return Some(NoReplay::BodyNotText);
+    }
+    // A rule's answer leaves no body in the capture, only the type of the one there was.
+    // The scan's fence, which answers 204, has the body read first: none means none.
+    let left_out = row.request_id.starts_with(HOOK_ID)
+        && row.status != Some(204)
+        && body.is_none()
+        && header("content-type").is_some()
+        && !["GET", "HEAD"].contains(&row.method.as_str());
+    (left_out || whole == Some(false)).then_some(NoReplay::BodyCut)
 }
 
 pub fn emit_python(raw: &RequestIR, mask_secrets: bool, library: PythonLibrary) -> String {
@@ -343,7 +493,16 @@ pub fn emit_python(raw: &RequestIR, mask_secrets: bool, library: PythonLibrary) 
         PythonLibrary::Httpx => ("httpx", "httpx.Client"),
         PythonLibrary::Requests => ("requests", "requests.Session"),
     };
-    let ir = apply_mask(raw, mask_secrets);
+    let mut ir = apply_mask(raw, mask_secrets);
+    let body = ir.body.as_deref();
+    ir.headers
+        .retain(|k, v| !asks_compressed(k, v) && !is_body_length(k, body));
+    // A dictionary holds one cookie of a name. The header holds them all.
+    if ir.cookies.len() != ir.cookie_pairs.len() {
+        ir.cookies.clear();
+        ir.headers
+            .insert("Cookie".into(), cookie_string(&ir.cookie_pairs));
+    }
     let method = ir.method.to_lowercase();
     let mut lines = vec![
         format!("import {lib}"),
@@ -359,11 +518,12 @@ pub fn emit_python(raw: &RequestIR, mask_secrets: bool, library: PythonLibrary) 
 
     let mut call = format!("resp = s.{method}({}", json_string(&ir.url));
     if let Some(body) = &ir.body {
-        let data = match ir.body_type {
-            BodyType::Form => py_dict(&parse_form_body(body)),
-            // Send the exact JSON bytes; Content-Type comes from the captured headers.
-            _ => json_string(body),
+        let form = match ir.body_type {
+            BodyType::Form => form_record(body),
+            _ => None,
         };
+        // Else the exact text; Content-Type comes from the captured headers.
+        let data = form.map_or_else(|| json_string(body), |form| py_dict(&form));
         lines.push(format!("data = {data}"));
         call.push_str(", data=data");
     }
@@ -381,17 +541,54 @@ pub fn emit_curl(raw: &RequestIR, mask_secrets: bool) -> String {
     } else {
         shq(&ir.method)
     };
-    let mut parts = vec![format!("curl -X {method} {}", shq(&ir.url))];
+    // The engine escapes these three when it sends, after the capture.
+    let url = ir.url.replace('|', "%7C");
+    let url = url.replace('{', "%7B").replace('}', "%7D");
+    let mut parts = vec![format!("curl -X {method} {}", shq(&url))];
+    let mut compressed = false;
     for (k, v) in &ir.headers {
-        parts.push(format!("  -H {}", shq(&format!("{k}: {v}"))));
+        if asks_compressed(k, v) {
+            compressed = true;
+            continue;
+        }
+        if is_body_length(k, ir.body.as_deref()) {
+            continue;
+        }
+        // `name:` with nothing after it takes a header out of the request, `name;` sends
+        // it empty.
+        let header = if v.trim().is_empty() {
+            format!("{k};")
+        } else {
+            format!("{k}: {v}")
+        };
+        parts.push(format!("  -H {}", shq(&header)));
     }
-    let cookie_str = cookie_string(&ir.cookies);
-    if !cookie_str.is_empty() {
+    let cookie_str = cookie_string(&ir.cookie_pairs);
+    if cookie_str.contains('=') {
         parts.push(format!("  -b {}", shq(&cookie_str)));
+    } else if !cookie_str.is_empty() {
+        // `-b` takes a text without a `=` for the name of a file.
+        parts.push(format!("  -H {}", shq(&format!("cookie: {cookie_str}"))));
     }
     // --data-raw: plain --data would read a file when the body starts with "@".
     if let Some(body) = &ir.body {
         parts.push(format!("  --data-raw {}", shq(body)));
+    }
+    for (needed, option) in [
+        (compressed, "  --compressed"),
+        // curl calls a body a form unless its type is taken out.
+        (
+            ir.body.is_some() && header_value(&ir.headers, "content-type").is_none(),
+            "  -H 'content-type:'",
+        ),
+        // curl reads brackets as a pattern of many addresses.
+        (url.contains(['[', ']']), "  --globoff"),
+        // Without it curl waits for the body a HEAD never gets.
+        (ir.method == "HEAD", "  --head"),
+    ] {
+        if needed {
+            parts.push(option.into());
+        }
     }
     parts.join(" \\\n")
 }
@@ -399,7 +596,7 @@ pub fn emit_curl(raw: &RequestIR, mask_secrets: bool) -> String {
 pub fn emit_typescript(raw: &RequestIR, mask_secrets: bool) -> String {
     let ir = apply_mask(raw, mask_secrets);
     let mut headers = ir.headers.clone();
-    let cookie_str = cookie_string(&ir.cookies);
+    let cookie_str = cookie_string(&ir.cookie_pairs);
     if !cookie_str.is_empty() {
         headers.insert("Cookie".into(), cookie_str);
     }
@@ -525,6 +722,20 @@ mod tests {
         assert!(!py.contains("supersecrettoken1234567890"));
         assert!(!py.contains("abcdef1234567890"));
         assert!(py.contains("Bear…7890")); // masked authorization value
+    }
+
+    #[test]
+    fn masks_a_sign_in_key_header_by_default() {
+        let h = headers(&[
+            ("Ocp-Apim-Subscription-Key", "plainwordone"),
+            ("X-Auth-Key", "plainwordtwo"),
+        ]);
+        let curl = generate_code(&json_post(&h), &opts(CodegenLang::Curl));
+        assert!(
+            curl.to_lowercase().contains("ocp-apim-subscription-key")
+                && !curl.contains("plainword"),
+            "{curl}"
+        );
     }
 
     #[test]
@@ -868,7 +1079,7 @@ console.log(res.status, await res.text())"#
     }
 
     #[test]
-    fn reencodes_masked_form_body_as_uri_components() {
+    fn a_masked_form_keeps_its_other_fields_as_they_were_sent() {
         let h = headers(FORM);
         let c = generate_code(
             &post(
@@ -879,7 +1090,7 @@ console.log(res.status, await res.text())"#
             &opts(CodegenLang::Curl),
         );
         assert!(c.ends_with(
-            "--data-raw 'user=me%2Byou&passwd=form%E2%80%A6t999%20(13%20chars)&x=%25zz&empty=&=v&a%20b=c%26d'"
+            "--data-raw 'user=me+you&passwd=form%E2%80%A6t999%20(13%20chars)&x=%zz&empty&=v&a%20b=c%26d'"
         ));
         // Nothing sensitive: the form body keeps its exact bytes.
         let plain = generate_code(
@@ -896,12 +1107,12 @@ console.log(res.status, await res.text())"#
             &post(
                 "https://x.io/login",
                 &h,
-                "user=me+you&2=b&x=%zz&empty&1=a&a%20b=c%26d",
+                "user=me%2Byou&2=b&empty&1=a&a%20b=c%26d",
             ),
             &raw(CodegenLang::Python),
         );
         assert!(py.contains(
-            "data = {\n    \"1\": \"a\",\n    \"2\": \"b\",\n    \"user\": \"me+you\",\n    \"x\": \"%zz\",\n    \"empty\": \"\",\n    \"a b\": \"c&d\"\n}\n"
+            "data = {\n    \"1\": \"a\",\n    \"2\": \"b\",\n    \"user\": \"me+you\",\n    \"empty\": \"\",\n    \"a b\": \"c&d\"\n}\n"
         ));
     }
 
@@ -918,7 +1129,7 @@ console.log(res.status, await res.text())"#
         );
         assert_eq!(
             c,
-            "curl -X 'M-SEARCH' 'not a url?token=abcdefghijklmnop' \\\n  --data-raw 'plain @text'"
+            "curl -X 'M-SEARCH' 'not a url?token=abcdefghijklmnop' \\\n  --data-raw 'plain @text' \\\n  -H 'content-type:'"
         );
     }
 
@@ -931,5 +1142,286 @@ console.log(res.status, await res.text())"#
         assert!(SENSITIVE_FIELD_RE.is_match("userPassWd"));
         assert!(SENSITIVE_FIELD_RE.is_match("PHPSESSID"));
         assert!(!SENSITIVE_FIELD_RE.is_match("theme"));
+    }
+
+    #[test]
+    fn no_language_loses_a_cookie() {
+        let cookies = "sid=1; theme=dark; sid=2; seen";
+        let h = headers(&[("accept", "*/*"), ("cookie", cookies)]);
+        let request = CodegenInput {
+            url: "https://x.io/",
+            request_headers: Some(&h),
+            ..CodegenInput::default()
+        };
+        let whole = [
+            CodegenLang::Python,
+            CodegenLang::Typescript,
+            CodegenLang::Curl,
+        ];
+        for lang in whole {
+            let code = generate_code(&request, &raw(lang));
+            assert!(code.contains(cookies), "{code}");
+        }
+        // The text of the one without a name may be a secret.
+        for lang in whole {
+            let code = generate_code(&request, &opts(lang));
+            assert!(
+                code.contains("sid=****; theme=dark; sid=****; ****"),
+                "{code}"
+            );
+        }
+        // As a file name `-b` would read it from the disk.
+        let h = headers(&[("cookie", "seen")]);
+        let request = CodegenInput {
+            request_headers: Some(&h),
+            ..request
+        };
+        assert_eq!(
+            generate_code(&request, &raw(CodegenLang::Curl)),
+            "curl -X GET 'https://x.io/' \\\n  -H 'cookie: seen'"
+        );
+    }
+
+    #[test]
+    fn a_form_field_that_is_sent_twice_stays_twice() {
+        let h = headers(FORM);
+        let request = post("https://x.io/", &h, "ids=1&ids=2&passwd=formsecret999");
+        let py = generate_code(&request, &raw(CodegenLang::Python));
+        assert!(
+            py.contains(r#"data = "ids=1&ids=2&passwd=formsecret999""#),
+            "{py}"
+        );
+        for lang in [CodegenLang::Python, CodegenLang::Curl] {
+            let code = generate_code(&request, &opts(lang));
+            assert!(code.contains("ids=1&ids=2&passwd=form"), "{code}");
+            assert!(!code.contains("formsecret999"), "{code}");
+        }
+    }
+
+    #[test]
+    fn python_sends_a_form_it_cannot_encode_again_as_it_was() {
+        let h = headers(FORM);
+        for body in ["q=hello+world", "x=%zz&a=1", "ids=1&ids=2"] {
+            let request = post("https://x.io/", &h, body);
+            let py = generate_code(&request, &raw(CodegenLang::Python));
+            assert!(py.contains(&format!("data = \"{body}\"\n")), "{py}");
+        }
+    }
+
+    #[test]
+    fn only_a_request_that_is_there_whole_is_sent_again() {
+        let row = |id: &str, method: &str, body: Option<&str>, h: &[(&str, &str)]| StoredRequest {
+            request_id: id.to_owned(),
+            method: method.to_owned(),
+            request_post_data: body.map(str::to_owned),
+            request_headers: Some(headers(h)),
+            ..StoredRequest::default()
+        };
+        let typed = [("content-type", "application/json")];
+        let check = |row: &StoredRequest| no_replay(row, CodegenLang::Python);
+        // A rule answered it: the capture never saw a body.
+        let held = format!("{HOOK_ID}4");
+        assert_eq!(
+            check(&row(&held, "POST", None, &typed)),
+            Some(NoReplay::BodyCut)
+        );
+        assert_eq!(check(&row(&held, "GET", None, &typed)), None);
+        // The fence held it, and the engine read that there is none.
+        let fenced = StoredRequest {
+            status: Some(204),
+            ..row(&held, "DELETE", None, &typed)
+        };
+        assert_eq!(check(&fenced), None);
+        // It went out: its length says whether the body is whole.
+        assert_eq!(check(&row("9", "DELETE", None, &typed)), None);
+        let long = [("content-length", "4")];
+        assert_eq!(
+            check(&row("9", "POST", Some("a"), &long)),
+            Some(NoReplay::BodyCut)
+        );
+        // Lost bytes, whatever the length says: F0 9F 98 41 is as long as its text here.
+        let whole = [("content-length", "4")];
+        for h in [&whole[..], &[("content-length", "2")], &[]] {
+            let lost = row("9", "POST", Some("\u{fffd}A"), h);
+            assert_eq!(check(&lost), Some(NoReplay::BodyNotText));
+        }
+    }
+
+    #[test]
+    fn python_asks_for_the_encodings_its_library_reads() {
+        let h = headers(&[
+            ("accept-encoding", "gzip, deflate, br, zstd"),
+            ("content-length", "1"),
+            ("content-type", "text/plain"),
+            (":authority", "x.io"),
+            ("x-tag", "1\n2"),
+        ]);
+        let py = generate_code(&post("https://x.io/", &h, "x"), &raw(CodegenLang::Python));
+        let kept = "s.headers.update({\n    \"content-type\": \"text/plain\",\n    \"x-tag\": \"1, 2\"\n})";
+        assert!(py.contains(kept), "{py}");
+    }
+
+    // ── the curl line in a real shell ───────────────────────────────────────
+
+    /// `ok`, compressed by gzip.
+    const GZIP_OK: &[u8] =
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\xcf\x06\x00\x47\xdd\xdc\x79\x02\x00\x00\x00";
+
+    /// Take one request and answer it with `ok`, compressed when curl asks for that. Gives
+    /// the lines of its head and its body.
+    fn take_one(listener: &std::net::TcpListener) -> (Vec<String>, String) {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let (mut arrived, mut chunk) = (Vec::new(), [0; 4096]);
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "curl hung up");
+            arrived.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&arrived);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let lines: Vec<String> = head.split("\r\n").map(str::to_owned).collect();
+            let lower: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+            let length = lower
+                .iter()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |length| length.parse().unwrap());
+            if body.len() < length {
+                continue;
+            }
+            let zipped = lower
+                .iter()
+                .any(|line| line.starts_with("accept-encoding: ") && line.contains("gzip"));
+            let (encoding, answer) = if zipped {
+                ("Content-Encoding: gzip\r\n", GZIP_OK)
+            } else {
+                ("", &b"ok"[..])
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(answer).unwrap();
+            return (lines, body.to_owned());
+        }
+    }
+
+    /// [`run_in`] for the two shells a line is pasted into.
+    fn run_in_shells(pairs: &[(&str, &str)], body: Option<&str>) -> Vec<(Vec<String>, String)> {
+        run_in(&["/bin/bash", "/bin/zsh"], pairs, body)
+    }
+
+    /// Run the curl line of a request in `shells`, as far as they are there, against a
+    /// local server. Gives what arrived from each. curl has to read the answer.
+    fn run_in(
+        shells: &[&str],
+        pairs: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Vec<(Vec<String>, String)> {
+        let shells = shells
+            .iter()
+            .filter(|shell| std::path::Path::new(shell).exists());
+        let mut arrived = Vec::new();
+        for shell in shells {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            let request_headers = headers(pairs);
+            let request = CodegenInput {
+                method: if body.is_some() { "POST" } else { "GET" },
+                url: &url,
+                request_headers: Some(&request_headers),
+                request_post_data: body,
+            };
+            let line = generate_code(&request, &raw(CodegenLang::Curl));
+            // What a paste changes: of all control characters only a line break may be there.
+            let changed = |c: char| c.is_control() && c != '\n';
+            assert!(!line.contains(changed), "{line}");
+            let server = std::thread::spawn(move || take_one(&listener));
+            // The settings of whoever runs the tests stay out of it: `-q` for curl, `-f` for
+            // zsh and `BASH_ENV` for bash.
+            let line = line.replacen("curl ", "curl -q -sS --max-time 20 ", 1);
+            let output = std::process::Command::new(shell)
+                .args([if shell.ends_with("zsh") { "-fc" } else { "-c" }, &line])
+                .env_remove("BASH_ENV")
+                .env("NO_PROXY", "*")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell}: {line}\n{output:?}");
+            assert_eq!(output.stdout, b"ok", "{shell}: {line}");
+            arrived.push(server.join().unwrap());
+        }
+        assert!(!arrived.is_empty(), "no shell to run the line in");
+        arrived
+    }
+
+    #[test]
+    fn curl_sends_an_upload_with_its_carriage_returns_from_a_shell() {
+        let body = "--b1\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\
+            it's !new $HOME `id` \\n 100%\u{85}\u{7f}\r\n--b1\r\n\
+            Content-Disposition: form-data; name=\"file\"; filename=\"a.csv\"\r\n\
+            Content-Type: text/csv\r\n\r\nid\tname\n1\t\u{d55c}!\n\r\n--b1--\r\n";
+        let kind = "multipart/form-data; boundary=b1";
+        for (head, sent) in run_in_shells(&[("content-type", kind)], Some(body)) {
+            assert_eq!(sent, body);
+            assert!(head.contains(&format!("content-type: {kind}")), "{head:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_of_several_lines_runs_in_a_shell_that_knows_only_plain_quotes() {
+        let body = "{\n  \"a\": \"it's !new $HOME\"\n}";
+        for (_, sent) in run_in(&["/bin/sh", "/bin/dash", "/bin/zsh"], &[], Some(body)) {
+            assert_eq!(sent, body);
+        }
+    }
+
+    #[test]
+    fn curl_sends_both_cookies_of_one_name_from_a_shell() {
+        let cookies = "sid=of-the-site; theme=dark; sid=of-the-app";
+        for (head, _) in run_in_shells(&[("cookie", cookies)], None) {
+            assert!(head.contains(&format!("Cookie: {cookies}")), "{head:?}");
+        }
+        // Both values are masked when the line is made to be shared.
+        let secrets = headers(&[("cookie", "sid=abcdef1234567890; sid=zyxwvu0987654321")]);
+        let shared = CodegenInput {
+            url: "https://x.io/",
+            request_headers: Some(&secrets),
+            ..CodegenInput::default()
+        };
+        assert_eq!(
+            generate_code(&shared, &opts(CodegenLang::Curl)),
+            "curl -X GET 'https://x.io/' \\\n  -b 'sid=abcd…7890 (16 chars); sid=zyxw…4321 (16 chars)'"
+        );
+    }
+
+    #[test]
+    fn curl_sends_an_empty_header_empty_from_a_shell() {
+        for (head, _) in run_in_shells(&[("x-empty", ""), ("accept", " "), ("x-full", "1")], None) {
+            for line in ["x-empty:", "accept:", "x-full: 1"] {
+                assert!(head.iter().any(|sent| sent == line), "{line} in {head:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn curl_asks_a_shell_for_encodings_it_can_read() {
+        let browser = "gzip, deflate, br, zstd";
+        for (head, _) in run_in_shells(&[("accept-encoding", browser)], None) {
+            let asked: Vec<&String> = head
+                .iter()
+                .filter(|line| line.to_lowercase().starts_with("accept-encoding:"))
+                .collect();
+            assert_eq!(asked.len(), 1, "{head:?}");
+            assert!(!asked[0].ends_with(browser), "{head:?}");
+        }
+        // Asked for as it is stored, as for a range of a file.
+        for (head, _) in run_in_shells(&[("accept-encoding", "identity")], None) {
+            assert!(
+                head.contains(&"accept-encoding: identity".to_owned()),
+                "{head:?}"
+            );
+        }
     }
 }

@@ -21,8 +21,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use net::request_interceptor::FIRST_URL_HEADER;
+use net::tap::PageBody;
 use rever_core::traffic::{self, RequestPatch};
-use rever_scope::{fence, ip_guard, match_replace};
+use rever_scope::{fence, ip_guard, match_replace, own_send};
 use rever_tools_api::tool::{BoxFuture, unsupported};
 use rever_tools_debug::intercept::{
     ContinueRequest, FulfillRequest, InterceptEngine, InterceptRule, InterceptState, Mode,
@@ -32,8 +34,9 @@ use servo::{WebResourceLoad, WebResourceResponse};
 
 use crate::bridge::{AppBrowser, Command};
 
-/// The requests a modify rule holds, by the id the tools name them with.
-pub type Held = Rc<RefCell<HashMap<String, WebResourceLoad>>>;
+/// The requests a modify rule holds, by the id the tools name them with, each with the
+/// request key of the tab that sent it.
+pub type Held = Rc<RefCell<HashMap<String, (Option<u64>, WebResourceLoad)>>>;
 
 /// How long a response waits for the agent before it is delivered unchanged: the
 /// network task that carries it waits with it.
@@ -84,6 +87,11 @@ pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
     let (for_headers, for_body) = (response_rule.clone(), response_rule);
     let (request_edits, held) = (edits.clone(), edits);
     net::tap::set_network_editors(net::tap::NetworkEditors {
+        // A beacon whose body is read and that is the user's goes out all the same.
+        wants_body: Box::new(|url, method, tab| {
+            tab.is_none_or(fence::is_scan_tab)
+                && fence::writes_to_own_site(method.as_str(), url.as_str())
+        }),
         request: Box::new(move |url, method, headers| {
             // A one-shot edit the agent queued for this exact request, if any.
             let mut waiting = locked(&request_edits.requests);
@@ -153,9 +161,7 @@ pub enum Decision {
     Fail,
 }
 
-/// How the id of a row starts that the request hook noted: the app answered or held the
-/// request itself. A request that went out has an id of the engine's.
-pub const HOOK_ID: &str = "servo-";
+pub use rever_core::traffic::HOOK_ID;
 
 /// Decides each request as Servo is about to send it: the first matching rule
 /// blocks it, answers it with the rule's body, or holds it for the agent.
@@ -172,7 +178,10 @@ pub fn on_load(
     note: impl Fn(RequestPatch),
 ) -> impl FnMut(Option<u64>, WebResourceLoad) {
     let mut next_id = 0u64;
-    move |tab, load| {
+    move |tab, mut load| {
+        // Notes of the engine for the app: the page sent no such headers.
+        load.request.headers.remove(FIRST_URL_HEADER);
+        let body = net::tap::take_body(&mut load.request.headers);
         let url = load.request.url.to_string();
         let resource_type = {
             let destination = format!("{:?}", load.request.destination);
@@ -198,21 +207,25 @@ pub fn on_load(
         // exploring scan holds the writes outside the scope too, and for the scan's
         // own requests WebSocket handshakes (their frames would never pass this
         // hook) and destructive paths.
+        let page = load.request.referrer_url.as_ref().map(|page| page.as_str());
         let sender = fence::Sender {
-            scan: tab.is_none_or(fence::is_scan_tab),
+            scan: fence::is_the_scans(tab, page),
             page_request: matches!(resource_type.as_str(), "Document" | "XHR" | "Other"),
             websocket: is_websocket_handshake(&load.request.headers),
         };
+        if resource_type == "Document" && tab.is_some_and(fence::is_scan_tab) {
+            fence::add_scan_page(&url);
+        }
         let method = load.request.method.as_str();
-        // The only names of a GraphQL operation there are here: the engine hands over no
-        // body with the request.
-        let operation = load.request.headers.get("x-apollo-operation-name");
-        let operation = operation.and_then(|name| name.to_str().ok());
         let reason = fence::hold_reason(method, &url)
             .or_else(|| fence::strict_hold_reason(&url, sender))
-            .or_else(|| fence::own_site_hold_reason(method, &url, operation, sender));
+            .or_else(|| own_site_hold(method, &url, &load.request.headers, body.as_ref(), sender))
+            // Its body is spent: whatever the rule says by now, it cannot be sent.
+            .or_else(|| {
+                matches!(body, Some(PageBody::Unreadable)).then_some(fence::FenceReason::Mutation)
+            });
         if let Some(reason) = reason {
-            fence::record_fence_block(load.request.method.as_str(), &url, reason);
+            fence::record_page_block(tab, load.request.method.as_str(), &url, reason);
             noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
@@ -231,7 +244,7 @@ pub fn on_load(
             && !fence::is_lab_host(&url)
             && let Some(reason) = ip_guard::block_reason(&url)
         {
-            fence::record_fence_block(load.request.method.as_str(), &url, reason);
+            fence::record_page_block(tab, load.request.method.as_str(), &url, reason);
             noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
@@ -240,14 +253,19 @@ pub fn on_load(
             };
             return answer(load, held_back);
         }
-        // Dropping the load lets the request go to the network.
-        let Some(rule) = state.matching_rule(&url) else {
-            return fence::note_own_write(load.request.method.as_str(), &url, sender);
-        };
-        match (rule.mode, rule.stage, rule.replace_body) {
-            (_, Stage::Response, _) | (Mode::Log, ..) => {
+        let goes = || {
+            let queries =
+                |bytes: &[u8]| own_send::is_graphql_query(&String::from_utf8_lossy(bytes));
+            if !matches!(&body, Some(PageBody::Read(bytes)) if queries(bytes)) {
                 fence::note_own_write(load.request.method.as_str(), &url, sender);
             }
+        };
+        // Dropping the load lets the request go to the network.
+        let Some(rule) = state.matching_rule(&url) else {
+            return goes();
+        };
+        match (rule.mode, rule.stage, rule.replace_body) {
+            (_, Stage::Response, _) | (Mode::Log, ..) => goes(),
             (Mode::Block, ..) => {
                 noted(None);
                 answer(load, Decision::Fail);
@@ -271,10 +289,29 @@ pub fn on_load(
                     method: load.request.method.to_string(),
                     resource_type,
                 });
-                held.borrow_mut().insert(request_id, load);
+                held.borrow_mut().insert(request_id, (tab, load));
             }
         }
     }
+}
+
+/// [`own_send::page_hold_reason`] with what the headers and the body of a request say.
+fn own_site_hold(
+    method: &str,
+    url: &str,
+    headers: &HeaderMap,
+    body: Option<&PageBody>,
+    sender: fence::Sender,
+) -> Option<fence::FenceReason> {
+    let pairs = headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
+    let text = match body {
+        Some(PageBody::Read(bytes)) => Some(String::from_utf8_lossy(bytes)),
+        _ => None,
+    };
+    let request = own_send::Outgoing::new(method, url, pairs, text.as_deref());
+    own_send::page_hold_reason(&request, sender)
 }
 
 /// The header that names the captured row of a request answered here. The engine
@@ -468,6 +505,42 @@ pub(crate) mod tests {
             map.insert(*name, HeaderValue::from_static(value));
         }
         map
+    }
+
+    #[test]
+    fn a_page_deletes_nothing_on_an_own_site_with_a_header_either() {
+        use fence::{FenceReason, OwnSiteScan};
+        let _serial = fence_serial();
+        let _own = crate::scan::own_hosts_for_test(&["notes.own-site.test"]);
+        let sender = fence::Sender {
+            scan: true,
+            page_request: true,
+            websocket: false,
+        };
+        let held = |pairs: &[(&'static str, &'static str)]| {
+            let url = "https://notes.own-site.test/notes/7";
+            let body = PageBody::Read(b"title=x".to_vec());
+            own_site_hold("POST", url, &headers(pairs), Some(&body), sender)
+        };
+        fence::set_own_site_scan(Some(OwnSiteScan::Forms(
+            "https://notes.own-site.test/".to_owned(),
+        )));
+        let answers = [
+            held(&[]),
+            held(&[("x-http-method-override", "PATCH")]),
+            held(&[("x-http-method-override", "delete")]),
+            held(&[("x-apollo-operation-name", "PlaceOrder")]),
+        ];
+        fence::set_own_site_scan(None);
+        assert_eq!(
+            answers,
+            [
+                None,
+                None,
+                Some(FenceReason::DestructivePath),
+                Some(FenceReason::Mutation)
+            ]
+        );
     }
 
     /// The page side of a held request's body stream: it answers the `n`th ask for a

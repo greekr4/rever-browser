@@ -6,17 +6,20 @@
 //! cannot be aimed at the wider internet without the host being marked an owned
 //! lab target.
 
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rever_scope::fence::{is_lab_host, is_loopback_host};
+use rever_scope::own_send::{Admitted, admit_raw};
 use rever_scope::scope::scan_block;
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
+use crate::send::{not_stopped, note_held};
 use crate::{pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -141,23 +144,17 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-/// Read `socket` until the reply is complete, the socket closes or `timeout`
-/// elapses, returning whatever arrived. A reply ends where its `Content-Length`
+/// Read `socket` until the reply is complete, the socket closes or its time is over,
+/// returning whatever arrived. A reply ends where its `Content-Length`
 /// says; one with no length (or chunked) is read to the close, and a short
 /// response that never sends FIN comes back at the timeout. With `head_only` the
 /// read ends at the blank line after the headers: a server on keep-alive holds
 /// the socket for a next request and a 101 upgrade carries frames after it, so
 /// there a wait for the close only runs to the timeout.
-fn read_reply(socket: &mut impl Read_, timeout: Duration, head_only: bool) -> Vec<u8> {
-    let deadline = std::time::Instant::now() + timeout;
+fn read_reply(socket: &mut impl Read, head_only: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        socket.set_read_timeout(Some(left));
         match socket.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
@@ -166,7 +163,7 @@ fn read_reply(socket: &mut impl Read_, timeout: Duration, head_only: bool) -> Ve
                     break;
                 }
             }
-            // A read timeout (WouldBlock/TimedOut) just ends the collection.
+            // The end of the time just ends the collection.
             Err(_) => break,
         }
     }
@@ -200,38 +197,55 @@ fn reply_complete(reply: &[u8], head_only: bool) -> bool {
     length.is_some_and(|length| reply.len() >= head_end + 4 + length)
 }
 
-/// A socket this module reads with a per-read timeout: a plain `TcpStream` or a
-/// rustls stream over one.
-trait Read_ {
-    fn set_read_timeout(&mut self, timeout: Option<Duration>);
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>;
+/// A socket with one end for all that goes over it, the TLS handshake too: a server that
+/// says nothing, or one byte now and then, holds a request no longer than that.
+struct Timed {
+    socket: TcpStream,
+    until: Instant,
 }
 
-impl Read_ for TcpStream {
-    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        let _ = TcpStream::set_read_timeout(self, timeout);
-    }
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(self, buffer)
+impl Timed {
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left).ok_or_else(time_over)
     }
 }
 
-struct TlsSocket<'a> {
-    tls: rustls::Stream<'a, rustls::ClientConnection, TcpStream>,
+fn time_over() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the server did not answer in time")
 }
 
-impl Read_ for TlsSocket<'_> {
-    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.tls.sock.set_read_timeout(timeout);
+/// A read or write that ran out of time says `WouldBlock`, and rustls can go on after that.
+fn ended(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => time_over(),
+        _ => error,
     }
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.tls.read(buffer)
+}
+
+// macOS refuses a time limit on a socket that the server closed, and that one never blocks:
+// so the error of setting it is left out.
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let _ = self.socket.set_read_timeout(Some(self.left()?));
+        self.socket.read(buffer).map_err(ended)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _ = self.socket.set_write_timeout(Some(self.left()?));
+        self.socket.write(bytes).map_err(ended)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
     }
 }
 
 /// Open a socket to `host:port`, write `payload` verbatim, and collect the raw
-/// response bytes. Public so probes that must control the `Cookie` header
-/// (idor/noauth) can replay over a raw socket — fetch forbids that header.
+/// response bytes, all of it within `timeout`. Public so probes that must control the
+/// `Cookie` header (idor/noauth) can replay over a raw socket: fetch forbids that header.
 pub fn send_raw_over_socket(
     host: &str,
     port: u16,
@@ -271,17 +285,40 @@ fn send_raw(
     timeout: Duration,
     head_only: bool,
 ) -> Result<Vec<u8>, String> {
-    within_scan(&format!("{host}:{port}"), tls)?;
+    let allowed = not_stopped().and_then(|()| within_scan(&format!("{host}:{port}"), tls));
+    let admitted = allowed.and_then(|()| {
+        if is_scans() {
+            admit_raw(host, port, tls, payload)
+        } else {
+            Ok(Admitted::default())
+        }
+    });
+    let admitted = admitted.inspect_err(|reason| note_held(reason))?;
+    let reply = exchange(host, port, payload, tls, timeout, head_only)?;
+    admitted.answered(parse_raw_response(&reply).status);
+    Ok(reply)
+}
+
+fn exchange(
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    tls: bool,
+    timeout: Duration,
+    head_only: bool,
+) -> Result<Vec<u8>, String> {
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .next()
         .ok_or_else(|| format!("could not resolve {host}"))?;
-    let mut socket = TcpStream::connect_timeout(&address, timeout).map_err(|e| e.to_string())?;
+    let until = Instant::now() + timeout;
+    let socket = TcpStream::connect_timeout(&address, timeout).map_err(|e| e.to_string())?;
+    let mut socket = Timed { socket, until };
     crate::send::count_send();
     if !tls {
         socket.write_all(payload).map_err(|e| e.to_string())?;
-        return Ok(read_reply(&mut socket, timeout, head_only));
+        return Ok(read_reply(&mut socket, head_only));
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -296,8 +333,7 @@ fn send_raw(
         rustls::ClientConnection::new(Arc::new(config), server_name).map_err(|e| e.to_string())?;
     let mut stream = rustls::Stream::new(&mut conn, &mut socket);
     stream.write_all(payload).map_err(|e| e.to_string())?;
-    let mut wrapped = TlsSocket { tls: stream };
-    Ok(read_reply(&mut wrapped, timeout, head_only))
+    Ok(read_reply(&mut stream, head_only))
 }
 
 pub struct RawHttp;
@@ -559,6 +595,79 @@ mod tests {
             let _ = std::io::Read::read(&mut socket, &mut request);
         });
         (port, handle)
+    }
+
+    /// A server that accepts and reads nothing. With `says` it sends that and then one byte
+    /// now and then. It holds the socket until the sender is dropped.
+    fn stalling_server(says: Option<&'static [u8]>) -> (u16, std::sync::mpsc::Sender<()>) {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold, held) = channel::<()>();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut next = says;
+            while held.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                let _ = socket.write_all(next.unwrap_or_default());
+                next = next.map(|_| b"\0".as_slice());
+            }
+        });
+        (port, hold)
+    }
+
+    #[test]
+    fn a_server_that_stalls_holds_a_request_no_longer_than_its_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(400);
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+        // The head of a TLS record of 16 KB with a part of the handshake.
+        const RECORD: &[u8] = &[0x16, 3, 3, 0x40, 0];
+        let _serial = crate::send::tests::serial();
+        let get = || b"GET / HTTP/1.1\r\n\r\n".to_vec();
+        // More than the buffers of both sockets hold.
+        let large = vec![b'a'; 32 * 1024 * 1024];
+        for (name, tls, says, payload) in [
+            ("no answer", false, None, get()),
+            ("no answer, and the request is not read", false, None, large),
+            ("an answer without an end", false, Some(HEAD), get()),
+            ("no TLS handshake", true, None, get()),
+            ("a TLS handshake without an end", true, Some(RECORD), get()),
+        ] {
+            // Each in a thread of its own: one that is held fails the test and ends with it.
+            let within = |what: &str, request: Box<dyn FnOnce() + Send>| {
+                let (done, ended) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    request();
+                    let _ = done.send(());
+                });
+                let ended = ended.recv_timeout(Duration::from_secs(5));
+                assert!(ended.is_ok(), "{what} was held: {name}");
+            };
+            let (port, hold) = stalling_server(says);
+            let body = String::from_utf8(payload.clone()).unwrap();
+            let raw = move || {
+                let _ = send_raw_over_socket("127.0.0.1", port, &payload, tls, TIMEOUT);
+            };
+            within("a raw request", Box::new(raw));
+            drop(hold);
+            // The other transport has a limit for the whole exchange as well.
+            let (port, hold) = stalling_server(says);
+            let scheme = if tls { "https" } else { "http" };
+            let spec = crate::RequestSpec {
+                method: "POST".to_owned(),
+                url: format!("{scheme}://127.0.0.1:{port}/"),
+                body: Some(body),
+                ..Default::default()
+            };
+            let sent = move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(crate::send(&spec, TIMEOUT));
+            };
+            within("a request", Box::new(sent));
+            drop(hold);
+        }
     }
 
     #[test]

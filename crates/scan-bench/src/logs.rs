@@ -19,6 +19,7 @@ pub const PHASES: &[&str] = &[
     "scope-add",
     "worker",
     "explore",
+    "second-round",
     "collect",
     "path-probe",
     "probe",
@@ -70,6 +71,9 @@ pub fn phase_of(prompt: &str) -> &'static str {
     if start(1000).contains("이 페이지가 부르는 API 엔드포인트를 드러내는 것이다")
     {
         "explore"
+    // The agents of its second round open the same way.
+    } else if start(300).contains("할 일은 하나다") {
+        "second-round"
     // A worker told its tab gets another first sentence than one that has to find it.
     } else if start(600).contains("여러 탭이 열려 있다") || start(600).contains("이 페이지다(URL")
     {
@@ -409,13 +413,19 @@ mod tests {
         assert_eq!(phase_of("scope_add({ hosts: [] }) 로"), "scope-add");
         assert_eq!(
             phase_of(
-                "탭 3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다. 모든 호출에 \"tab\":3 을 넣는다.\n- 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다."
+                "탭 t3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다. 모든 호출에 \"tab\":\"t3\" 을 넣는다.\n- 목적은 이 페이지가 부르는 API 엔드포인트를 드러내는 것이다."
             ),
             "explore"
         );
+        assert_eq!(
+            phase_of(
+                "탭 t3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다. 모든 호출에 \"tab\":\"t3\" 을 넣는다.\n- 할 일은 하나다: 이 페이지의 폼 하나를"
+            ),
+            "second-round"
+        );
         assert_eq!(phase_of("여러 탭이 열려 있다. browser_tabs"), "worker");
         assert_eq!(
-            phase_of("탭 3 이 이 페이지다(URL http://a.test/x)."),
+            phase_of("탭 t3 이 이 페이지다(URL http://a.test/x)."),
             "worker"
         );
         assert_eq!(phase_of("Red Team 단일 엔드포인트 활성 프로브"), "probe");

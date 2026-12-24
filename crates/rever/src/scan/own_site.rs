@@ -2,31 +2,36 @@
 //! before its start opens for that scan, and what the scan then sent there.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rever_core::address::normalize_address;
 use rever_core::traffic::{Headers, StoredRequest};
 use rever_scan_report::Table;
 use rever_scope::fence::{
-    self, OwnSiteScan, OwnWrite, is_loopback_host, is_read, is_verified_owned_host,
+    self, OwnSiteScan, OwnWrite, ToolWrite, is_loopback_host, is_read, is_verified_owned_host,
 };
+use rever_scope::own_send;
 use rever_scope::owned::owned_key;
-use rever_tools_probe::parse_parts;
 use rever_ui_kit::i18n::Lang;
 use serde_json::{Map, Value};
 
-use super::endpoints::captures_of;
-use super::prompts::{FORM_RULE, SEND_RULE, escalate_prompt, level_line};
+use super::endpoints::{captures_of, path_of};
+use super::novelty;
+use super::prompts::{
+    FORM_RULE, LEAD_FIELDS, LEAD_FILLS, LEAD_SEND_RULE, LEAD_VALUES, SEND_RULE, escalate_prompt,
+    level_line,
+};
 use super::{
     CapturedRequest, Job, LineKind, PROBE_CAP, ScanPurpose, ScanRun, holds_write_fence,
     orchestrator_intensity,
 };
 
-/// The most requests of one kind to one address the report lists. A page that reports to
-/// its own site every few seconds would fill the list otherwise.
-const SENT_PER_ADDRESS: usize = 20;
+/// The most requests of one kind to one address the report lists.
+const SENT_PER_ADDRESS: usize = fence::WRITES_PER_ADDRESS;
 /// The most requests the report lists.
 const SENT_ROWS: usize = 500;
+/// The most writes the log names that the checks leave out.
+const LEFT_OUT_LINES: usize = 20;
 /// The longest id of an answer the report shows.
 const ID_CHARS: usize = 64;
 
@@ -67,18 +72,26 @@ fn new_mark() -> String {
 
 impl ScanRun {
     /// The user said yes to the question about their own site, for this scan only. A Red
-    /// Team scan at its full level runs its active checks there, and an API scan sends
-    /// forms. On any other target a yes changes nothing here, and neither does one to an
-    /// API scan that does not explore: it sends no form.
+    /// Team scan runs its active checks there, and an API scan sends forms. On any other
+    /// target a yes changes nothing here, and neither does one to a scan that asks no
+    /// question: a Red Team scan below its full level and an API scan that does not explore.
     pub fn allow_own_site(&mut self) {
-        let sends_forms = self.purpose != ScanPurpose::ApiScan || self.explores();
-        if !is_own_site(&self.target) || !sends_forms {
+        let asked = match self.purpose {
+            ScanPurpose::RedTeam => self.intensity == "full",
+            ScanPurpose::ApiScan => self.explores(),
+        };
+        if !is_own_site(&self.target) || !asked {
             return;
         }
         self.own_mark = Some(new_mark());
-        if self.purpose == ScanPurpose::RedTeam && self.intensity == "full" {
+        if self.purpose == ScanPurpose::RedTeam {
             self.aggressive = true;
         }
+    }
+
+    /// Whether the user said yes to what this scan sends to their own site.
+    pub fn has_own_yes(&self) -> bool {
+        self.own_mark.is_some()
     }
 
     /// Whether the scan is of the user's own site and has no yes to change it.
@@ -86,8 +99,8 @@ impl ScanRun {
         self.own_mark.is_none() && is_own_site(&self.target)
     }
 
-    /// What the request hook lets an API scan do on the hosts the user proved: forms go to
-    /// the one the question was about, after a yes.
+    /// What the scan may do on the hosts the user proved: its writes go to the one the
+    /// question was about, after a yes.
     pub fn own_site_rule(&self) -> OwnSiteScan {
         match &self.own_mark {
             Some(_) => OwnSiteScan::Forms(normalize_address(&self.target)),
@@ -99,6 +112,28 @@ impl ScanRun {
     /// host they proved is none: the question did not name it.
     fn asked_about(&self, url: &str) -> bool {
         is_verified_owned_host(url) && self.own_site_rule().sends_to(url)
+    }
+
+    /// Whether `call` (`POST /api/orders`) is one that a yes to forms on the user's own
+    /// site does not cover: the request hook holds it, so no agent is sent to set it off.
+    /// A call whose method the script does not say is judged as a write.
+    pub(super) fn beyond_the_yes(&self, call: &str) -> bool {
+        let (method, path) = call.split_once(' ').unwrap_or(("POST", call));
+        let of_scan = fence::Sender {
+            scan: true,
+            page_request: true,
+            websocket: false,
+        };
+        let held = |url: url::Url| {
+            fence::beyond_a_yes(method, url.as_str()).is_some()
+                || !is_read(method) && fence::takes_many_operations(url.as_str())
+                // What the hook itself says: it holds the user's other hosts too.
+                || fence::own_site_hold_reason(method, url.as_str(), None, of_scan).is_some()
+        };
+        self.own_mark.is_some()
+            && url::Url::parse(&normalize_address(&self.target))
+                .and_then(|target| target.join(path))
+                .is_ok_and(held)
     }
 
     /// Whether the scan may do anything to its target: on loopback, never on a real site.
@@ -130,7 +165,9 @@ impl ScanRun {
     /// Whether the checks may send the write `request` again: a page of this scan sent it,
     /// and its operation is known and harmless.
     fn repeatable(&self, request: &CapturedRequest) -> bool {
-        self.has_tab(request.tab_id) && repeats_harmlessly(request)
+        let body = request.body.as_deref();
+        self.has_tab(request.tab_id)
+            && own_send::known_and_harmless(&request.url, request.server_action, body)
     }
 
     /// The `captured` requests the machine checks may start from. On the user's own site
@@ -147,6 +184,27 @@ impl ScanRun {
             .filter(|request| is_read(&request.method) || self.repeatable(request))
             .cloned()
             .collect()
+    }
+
+    /// Say which writes of this scan the checks leave out ([`Self::checks_at`]): the log
+    /// names them, and the report has their number.
+    pub(super) fn note_left_out(&mut self, captured: &[CapturedRequest]) {
+        let left_out: BTreeSet<String> = captured
+            .iter()
+            .filter(|request| {
+                !is_read(&request.method)
+                    && self.asked_about(&request.url)
+                    && self.has_tab(request.tab_id)
+                    && (fence::beyond_a_yes(&request.method, &request.url).is_some()
+                        || !self.repeatable(request))
+            })
+            .map(call_name)
+            .collect();
+        for call in left_out.iter().take(LEFT_OUT_LINES) {
+            let line = Lang::En.t("scan.log.ownLeftOut").replace("{call}", call);
+            self.log(LineKind::Phase, line, None);
+        }
+        self.cut("scan.cut.ownWrites", left_out.len(), 0);
     }
 
     /// The level a probe worker of `endpoint` works at.
@@ -182,14 +240,22 @@ impl ScanRun {
         proven
     }
 
-    /// An explore worker's `prompt` with the rules for forms this scan has.
+    /// The `prompt` of an explore worker, or of an agent of the second round, with the
+    /// rules for forms this scan has.
     pub(super) fn with_forms(&self, prompt: String) -> String {
-        match &self.own_mark {
-            Some(mark) => prompt
-                .replace(SEND_RULE, OWN_SEND_RULE)
-                .replace(FORM_RULE, &own_form_rule(mark)),
-            None => prompt,
-        }
+        let Some(mark) = &self.own_mark else {
+            return prompt;
+        };
+        let form_rule = own_form_rule(mark);
+        // A lead is what nobody sent, whatever was pressed on another page.
+        let lead_rule = OWN_SEND_RULE.replace(SENT_BEFORE, "");
+        prompt
+            .replace(SEND_RULE, OWN_SEND_RULE)
+            .replace(FORM_RULE, &form_rule)
+            .replace(LEAD_FIELDS, "빈 칸을")
+            .replace(LEAD_VALUES, "값은 아래의 폼 규칙대로 넣는다.")
+            .replace(LEAD_FILLS, "아래의 폼 규칙대로 채워 보낸다.")
+            .replace(LEAD_SEND_RULE, &format!("- {lead_rule}\n{form_rule}"))
     }
 
     /// The log line of a scan that sends forms.
@@ -221,18 +287,22 @@ impl ScanRun {
         tab.is_some_and(|tab| self.capture.lock().unwrap().tabs.contains(&tab))
     }
 
-    /// Take the writes the request hook let go to the user's own site since the last call.
-    /// The capture has a request only once its answer begins.
+    /// Take the writes the request hook let go to the user's own site since the last call,
+    /// and what the tools of a Red Team scan sent there. The capture has a request only once
+    /// its answer begins.
     pub fn take_own_writes(&mut self) {
         if self.own_mark.is_some() {
             self.sent.writes.extend(fence::take_own_writes());
+            (self.sent.by_tools, self.sent.by_tools_more) = fence::tool_writes();
         }
     }
 
     /// Keep `row` for the report when a page of this scan sent it to the user's own site
     /// and it may have changed something there.
     pub fn note_sent(&mut self, row: &StoredRequest) {
-        if row.started_at < self.since_ms || !self.asked_about(&row.url) || is_read(&row.method) {
+        let body = row.request_post_data.as_deref();
+        let reads = is_read(&row.method) || body.is_some_and(own_send::is_graphql_query);
+        if row.started_at < self.started_ms || !self.asked_about(&row.url) || reads {
             return;
         }
         let held = row.request_id.starts_with(crate::intercept::HOOK_ID);
@@ -240,7 +310,8 @@ impl ScanRun {
             self.log_once(Lang::En.t("scan.log.ownOperations").to_owned());
         }
         let of_scan = match row.tab_id {
-            Some(_) => self.has_tab(row.tab_id),
+            // A Red Team session also works in a tab of the user or one it opened.
+            Some(tab) => self.has_tab(row.tab_id) || fence::is_scan_tab(tab),
             // A beacon names no tab.
             None => self.sent.went_out(row),
         };
@@ -252,12 +323,14 @@ impl ScanRun {
     /// The report's part about what this scan sent to the user's own site: its heading
     /// and its tables. `None` for a scan that had no yes to send anything.
     pub(crate) fn sent_part(&self, lang: Lang) -> Option<(String, Vec<Table>)> {
-        let mark = self
-            .own_mark
-            .as_ref()
-            .filter(|_| self.purpose == ScanPurpose::ApiScan)?;
+        let mark = self.own_mark.as_ref()?;
+        let note = match self.purpose {
+            ScanPurpose::ApiScan => lang.t("apiScan.sent.note").replace("{mark}", mark),
+            // Its sessions write what each check needs, with no mark.
+            ScanPurpose::RedTeam => lang.t("redteam.sent.note").to_owned(),
+        };
         let heading = lang.t("apiScan.sent.heading").to_owned();
-        Some((heading, self.sent.tables(mark, lang)))
+        Some((heading, self.sent.tables(note, lang)))
     }
 
     /// [`Self::sent_part`] for the Markdown report. Empty without one.
@@ -273,6 +346,17 @@ impl ScanRun {
     }
 }
 
+/// A request as the log names it: `POST /graphql PlaceOrder`.
+fn call_name(request: &CapturedRequest) -> String {
+    let body = request.body.as_deref();
+    let body = body.and_then(|body| serde_json::from_str::<Value>(body).ok());
+    let operation = url::Url::parse(&request.url)
+        .map(|url| novelty::operation(&url, body.as_ref()))
+        .unwrap_or_default();
+    let name = format!("{} {} {operation}", request.method, path_of(&request.url));
+    name.trim_end().to_owned()
+}
+
 /// [`level_line`] for a host the user proved: the retries of a disposable target, and
 /// nothing that cannot be undone.
 const OWN_LEVEL: &str = "강도: redteam. 사용자가 소유를 증명한 실제 사이트다. 각 체크에서 직전 응답(에러 메시지·반사 형태·상태코드 차이)을 근거로 인코딩/문맥/페이로드를 바꿔 최대 5회까지 적응 재시도할 수 있다. 삭제와 덮어쓰기와 결제와 메시지 발송은 하지 않는다. 워드리스트·대량 열거·레이트리밋 재시도는 여전히 금지.";
@@ -280,12 +364,15 @@ const OWN_LEVEL: &str = "강도: redteam. 사용자가 소유를 증명한 실�
 /// [`escalate_prompt`] for a real site: the impact is shown by reading only.
 fn own_escalate_prompt(target: &str) -> String {
     format!(
-        "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 읽기만으로 증명한다. 타겟 {target} 은 사용자가 소유를 증명한 실제 사이트이고 일회성이 아니다. 먼저 finding_list(category:\"vuln\") 로 이 호스트의 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). SSTI 면 템플릿 산술과 설정 이름 읽기, SQLi 면 DB 버전 또는 데이터 한 행 읽기, BOLA 면 다른 테넌트 리소스 한 건 읽기, broken auth 면 인증 없이 보호 데이터 한 건 읽기까지만 한다. 파일 쓰기와 삭제와 덮어쓰기와 결제와 계정 변경과 메시지 발송은 하지 않는다. 다른 호스트로 요청하지 않는다. 읽은 개인정보와 비밀 값은 옮겨 적지 않고 필드 이름과 건수만 적는다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣어 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다."
+        "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 읽기만으로 증명한다. 타겟 {target} 은 사용자가 소유를 증명한 실제 사이트이고 일회성이 아니다. 먼저 finding_list(category:\"vuln\") 로 이 호스트의 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). SSTI 면 템플릿 산술과 설정 이름 읽기, SQLi 면 DB 버전 또는 데이터 한 행 읽기, BOLA 면 다른 테넌트 리소스 한 건 읽기, broken auth 면 인증 없이 보호 데이터 한 건 읽기까지만 한다. 파일 쓰기와 삭제와 덮어쓰기와 결제와 계정 변경과 메시지 발송은 하지 않는다. 다른 호스트로 요청하지 않는다. 읽은 개인정보와 비밀 값은 옮겨 적지 않고 필드 이름과 건수만 적는다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣고 제목은 원본 finding 의 제목을 글자 그대로 쓰고 증명한 것은 본문에 써서 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다."
     )
 }
 
 /// [`SEND_RULE`] for a scan that may send forms.
 const OWN_SEND_RULE: &str = "submit=true는 검색창에서만 쓴다. 폼은 끝까지 채운 뒤 그 폼의 단추를 눌러 한 번씩 보낸다. 사용자가 이 사이트에 폼을 보내도 된다고 했다. 머리말과 꼬리말처럼 여러 페이지에 똑같이 나오는 폼의 단추에 (pressed on ...) 표시가 있으면 이미 보낸 폼이니 다시 보내지 않는다. 메시지와 메일과 문의와 초대처럼 사람에게 가는 것은 보내지 않는다. 결제와 주문과 구매와 삭제와 탈퇴와 로그아웃은 누르지 않는다.";
+
+/// The part of [`OWN_SEND_RULE`] about a form that stands on several pages.
+const SENT_BEFORE: &str = " 머리말과 꼬리말처럼 여러 페이지에 똑같이 나오는 폼의 단추에 (pressed on ...) 표시가 있으면 이미 보낸 폼이니 다시 보내지 않는다.";
 
 /// [`FORM_RULE`] for a scan that may send forms: every new entry carries `mark`.
 fn own_form_rule(mark: &str) -> String {
@@ -295,7 +382,7 @@ fn own_form_rule(mark: &str) -> String {
     )
 }
 
-/// The requests of an API scan that reached the user's own site and may have changed it.
+/// The requests of a scan that reached the user's own site and may have changed it.
 #[derive(Default)]
 pub(super) struct Sent {
     rows: Vec<SentRequest>,
@@ -305,6 +392,10 @@ pub(super) struct Sent {
     writes: Vec<OwnWrite>,
     /// Those the capture has a row for, listed or not, by the id of the row.
     seen: BTreeMap<String, OwnWrite>,
+    /// What the tools of a Red Team scan sent past the hook and the capture.
+    by_tools: Vec<ToolWrite>,
+    /// How many more those sent than the fence keeps.
+    by_tools_more: usize,
 }
 
 #[derive(Clone)]
@@ -338,7 +429,8 @@ impl Sent {
         };
         let known = self.seen.insert(row.request_id.clone(), write).is_some();
         // What the user sent while they held the tab is not the scan's.
-        if known || row.user_held || is_graphql_query(row) {
+        let body = row.request_post_data.as_deref();
+        if known || row.user_held || body.is_some_and(own_send::is_graphql_query) {
             return;
         }
         self.list(SentRequest {
@@ -381,29 +473,31 @@ impl Sent {
         left
     }
 
-    /// The report's list with a line above and a line below it: the rows and the writes
-    /// without one.
-    fn tables(&self, mark: &str, lang: Lang) -> Vec<Table> {
+    /// The report's list with `note` above and a line below it: the rows, the writes without
+    /// one and those of the tools.
+    fn tables(&self, note: String, lang: Lang) -> Vec<Table> {
         let mut all = Self {
             rows: self.rows.clone(),
-            left_out: self.left_out,
+            left_out: self.left_out + self.by_tools_more,
             ..Self::default()
         };
-        for write in self.unanswered() {
+        let unanswered = self.unanswered().into_iter().map(|write| (write, None));
+        let by_tools = self.by_tools.iter().map(|sent| (&sent.write, sent.status));
+        for (write, status) in unanswered.chain(by_tools) {
             all.list(SentRequest {
                 id: String::new(),
                 kind: kind(&write.method, &write.url, ""),
                 method: write.method.clone(),
                 url: write.url.clone(),
                 at: write.ts,
-                status: None,
+                status,
                 created: None,
             });
         }
-        all.listed(mark, lang)
+        all.listed(note, lang)
     }
 
-    fn listed(&self, mark: &str, lang: Lang) -> Vec<Table> {
+    fn listed(&self, note: String, lang: Lang) -> Vec<Table> {
         let line = |caption: String| Table {
             caption,
             ..Table::default()
@@ -411,7 +505,7 @@ impl Sent {
         if self.rows.is_empty() {
             return vec![line(lang.t("apiScan.sent.none").to_owned())];
         }
-        let mut caption = lang.t("apiScan.sent.note").replace("{mark}", mark);
+        let mut caption = note;
         if self.left_out > 0 {
             let more = lang.t("apiScan.sent.more");
             caption.push(' ');
@@ -484,81 +578,6 @@ fn utc_seconds(at: u64) -> String {
     rever_core::time::to_iso_string(at)
         .and_then(|iso| iso.get(..19).map(|seconds| seconds.replace('T', " ")))
         .unwrap_or_default()
-}
-
-/// Whether the body of `row` is a GraphQL query, which only reads.
-fn is_graphql_query(row: &StoredRequest) -> bool {
-    row.request_post_data
-        .as_deref()
-        .filter(|body| body.contains("\"query\""))
-        .and_then(|body| serde_json::from_str::<Value>(body).ok())
-        .is_some_and(|body| only_reads(&body))
-}
-
-/// Whether a GraphQL call is a query and no mutation.
-fn only_reads(call: &Value) -> bool {
-    call.get("query")
-        .and_then(Value::as_str)
-        .map(str::trim_start)
-        .is_some_and(|text| {
-            (text.starts_with("query") || text.starts_with('{')) && !text.contains("mutation")
-        })
-}
-
-/// The fields of a body that name what the call does where no `jsonrpc` says so: JSON-RPC
-/// 1.0, a home-made RPC, WordPress (`action=`) and the method a Rails form means.
-const OPERATION_FIELDS: [&str; 3] = ["method", "action", "_method"];
-
-/// Whether the operation of a captured write is known and one a yes covers. Most addresses
-/// do one thing, which their own words tell ([`fence::beyond_a_yes`]). A GraphQL or an RPC
-/// call names it in the body, each of a batch. The id of a Next.js Server Action says
-/// nothing, and neither does a GraphQL call without its text (a persisted query): a
-/// mutation called `Save` can hold a `sendInvite`.
-fn repeats_harmlessly(request: &CapturedRequest) -> bool {
-    if request.server_action {
-        return false;
-    }
-    let one_operation = !fence::takes_many_operations(&request.url);
-    let body = request
-        .body
-        .as_deref()
-        .and_then(|body| serde_json::from_str::<Value>(body).ok());
-    let harmless = |call: &Value| {
-        let text = |field: &str| call.get(field).and_then(Value::as_str);
-        let named = if let Some(query) = text("query").filter(|text| text.contains('{')) {
-            format!("{} {query}", text("operationName").unwrap_or_default())
-        } else if ["/operationName", "/variables", "/extensions/persistedQuery"]
-            .iter()
-            .any(|field| call.pointer(field).is_some())
-        {
-            return false;
-        } else if call.get("jsonrpc").is_some() {
-            text("method").unwrap_or_default().to_owned()
-        } else {
-            return one_operation
-                && !OPERATION_FIELDS
-                    .iter()
-                    .filter_map(|field| text(field))
-                    .any(fence::operation_beyond_a_yes);
-        };
-        only_reads(call) || (!named.trim().is_empty() && !fence::operation_beyond_a_yes(&named))
-    };
-    match &body {
-        Some(Value::Array(batch)) if !batch.is_empty() => batch.iter().all(harmless),
-        Some(call) => harmless(call),
-        None => {
-            let form = request.body.as_deref().unwrap_or_default();
-            let beyond = |field: &str, name: &str| {
-                OPERATION_FIELDS.contains(&field) && fence::operation_beyond_a_yes(name)
-            };
-            one_operation
-                && !url::form_urlencoded::parse(form.as_bytes())
-                    .any(|(field, name)| beyond(&field, &name))
-                && !parse_parts(form)
-                    .iter()
-                    .any(|part| beyond(&part.name, &part.value))
-        }
-    }
 }
 
 /// The id the answer of `row` names: of its JSON object or of one directly in it, or the
@@ -662,6 +681,20 @@ mod tests {
         assert!(scan.escalation().contains("읽기만으로 증명한다"));
     }
 
+    // A finding about a missing limit or a cleartext password joins only one that says the
+    // same, so an impact with a title of its own became a second finding.
+    #[test]
+    fn every_escalation_asks_for_the_title_of_the_original_finding() {
+        for prompt in [
+            escalate_prompt(),
+            own_escalate_prompt(OWN),
+            super::super::prompts::SAVE_PROMPT.to_owned(),
+        ] {
+            assert!(prompt.contains("제목은 원본 finding 의 제목을 글자 그대로 쓰고"));
+            assert!(!prompt.contains("꼴로"));
+        }
+    }
+
     #[test]
     fn the_checks_repeat_no_order_and_nothing_the_user_sent() {
         let _own = own();
@@ -681,6 +714,10 @@ mod tests {
             sent(7, "api/orders"),
             sent(7, "api/invites"),
             sent(7, "api/notes/remove"),
+            CapturedRequest {
+                body: Some("_method=DELETE".to_owned()),
+                ..sent(7, "api/notes/7")
+            },
         ];
         let checked = |endpoint: &str| {
             let (method, path) = endpoint.split_once(' ').unwrap();
@@ -694,6 +731,8 @@ mod tests {
             "POST api/orders",
             "POST api/invites",
             "POST api/notes/remove",
+            // A form can ask for another method than its own.
+            "POST api/notes/7",
             "DELETE api/notes",
             "GET logout",
             "GET users/sign_out",
@@ -767,6 +806,8 @@ mod tests {
         let graphql = |text: &str| json!({ "query": text }).to_string();
         for body in [
             graphql("mutation CreateNote { createNote(title: \"x\") { id } }"),
+            // The usual answer of a mutation is no message to anybody.
+            graphql("mutation { createNote(orderBy: ID) { userErrors { message } } }"),
             graphql("query Orders { orders { id } }"),
         ] {
             assert!(repeated("graphql", Some(&body), false), "{body}");
@@ -844,6 +885,45 @@ mod tests {
                 assert_eq!(checks, repeats, "{body}");
             }
         }
+    }
+
+    #[test]
+    fn a_scan_says_which_writes_its_checks_leave_out() {
+        let _own = own();
+        let mut scan = ScanRun::new(OWN, 4, "full");
+        scan.allow_own_site();
+        scan.capture.lock().unwrap().tabs.insert(7);
+        let sent = |tab: u64, path: &str, body: &str| {
+            CapturedRequest::from(&StoredRequest {
+                tab_id: Some(tab),
+                request_post_data: Some(body.to_owned()),
+                ..post("a1", path)
+            })
+        };
+        let order = r#"{"operationName":"PlaceOrder"}"#;
+        let captured = [
+            sent(7, "api/notes", "{}"),
+            sent(7, "graphql", order),
+            sent(7, "graphql", order),
+            sent(7, "api/orders?id=1", "{}"),
+            // The user sent this one, so no check was ever about it.
+            sent(8, "api/invites", "{}"),
+        ];
+        let mut actions = Vec::new();
+        scan.enter_probes(&mut |_| Err("no model".to_owned()), &captured, &mut actions);
+        let lines = scan.log.iter().map(|line| line.text.as_str());
+        let named: Vec<&str> = lines.filter(|line| line.contains("Not checked")).collect();
+        assert_eq!(
+            named,
+            [
+                "Not checked: POST /api/orders. It could delete or order or reach people.",
+                "Not checked: POST /graphql PlaceOrder. It could delete or order or reach people.",
+            ]
+        );
+        assert_eq!(
+            scan.notes(Lang::En).last().map(String::as_str),
+            Some("Writes not checked: 2. They could delete or order or reach people.")
+        );
     }
 
     #[test]
@@ -967,7 +1047,7 @@ mod tests {
         scan.set_explore(true, true);
         scan.allow_own_site();
         scan.own_mark = Some("rever test 7f3a".to_owned());
-        scan.since_ms = 1_000;
+        scan.started_ms = 1_000;
         scan.capture.lock().unwrap().tabs.insert(7);
         scan
     }
@@ -1174,13 +1254,110 @@ mod tests {
     }
 
     #[test]
-    fn only_an_api_scan_with_a_yes_has_the_part() {
+    fn only_a_scan_with_a_yes_has_the_part() {
         let _own = own();
-        let mut red_team = ScanRun::new(OWN, 4, "full");
-        red_team.allow_own_site();
-        assert_eq!(red_team.sent_part(Lang::En), None);
-        assert_eq!(ScanRun::api_scan(OWN, 4).sent_part(Lang::En), None);
-        assert_eq!(ScanRun::api_scan(OWN, 4).sent_markdown(Lang::En), "");
+        for scan in [ScanRun::api_scan(OWN, 4), ScanRun::new(OWN, 4, "full")] {
+            assert_eq!(scan.sent_part(Lang::En), None);
+            assert_eq!(scan.sent_markdown(Lang::En), "");
+        }
+        // Below its full level a Red Team scan asks nothing, so it has no yes.
+        let mut recon = ScanRun::new(OWN, 4, "readonly");
+        recon.allow_own_site();
+        assert!(!recon.has_own_yes() && recon.sent_part(Lang::En).is_none());
+        assert_eq!(recon.own_site_rule(), OwnSiteScan::Held);
+    }
+
+    #[test]
+    fn a_red_team_report_counts_what_its_pages_and_its_tools_sent() {
+        let _serial = crate::intercept::fence_serial();
+        let _own = own();
+        let mut scan = ScanRun::new(OWN, 4, "full");
+        scan.allow_own_site();
+        scan.started_ms = 1_000;
+        scan.capture.lock().unwrap().tabs.insert(7);
+        fence::set_own_site_scan(Some(scan.own_site_rule()));
+        fence::judge_tools();
+        // A tab of the user the scan works in, and one it left alone.
+        fence::add_scan_tab(8);
+        scan.note_sent(&post("a1", "api/notes"));
+        for (tab, path) in [(8, "signup"), (9, "private")] {
+            scan.note_sent(&StoredRequest {
+                tab_id: Some(tab),
+                ..post(path, path)
+            });
+        }
+        let send = |method: &str, path: &str| {
+            let url = format!("{OWN}{path}");
+            own_send::admit(&own_send::Outgoing::new::<str>(method, url, [], None))
+        };
+        send("POST", "api/search").unwrap().answered(500);
+        send("PUT", "api/notes/7").unwrap();
+        send("GET", "api/notes").unwrap().answered(200);
+        assert!(send("POST", "api/orders").is_err());
+        scan.take_own_writes();
+        scan.take_own_writes();
+        fence::set_own_site_scan(None);
+        let mut sent: Vec<[String; 3]> = listed(&scan)
+            .into_iter()
+            .map(|row| [row[0].clone(), row[1].replace(OWN, ""), row[3].clone()])
+            .collect();
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                ["POST", "api/notes", "no answer"],
+                ["POST", "api/search", "500"],
+                ["POST", "signup", "no answer"],
+                ["PUT", "api/notes/7", "no answer"],
+            ]
+        );
+        // Its sessions write no mark, so the report promises none.
+        let markdown = scan.sent_markdown(Lang::En);
+        assert!(markdown.starts_with("\n## Sent to your site\n"));
+        assert!(markdown.contains("This scan and its checks sent these requests."));
+        assert!(!markdown.contains("rever test"), "{markdown}");
+    }
+
+    #[test]
+    fn what_the_user_sent_before_a_red_team_scan_is_not_in_its_report() {
+        let _serial = crate::intercept::fence_serial();
+        let _own = own();
+        let mut scan = ScanRun::new(OWN, 4, "full");
+        scan.allow_own_site();
+        fence::set_own_site_scan(Some(scan.own_site_rule()));
+        // The user ordered something in this tab, then a session of the scan works in it.
+        fence::add_scan_tab(8);
+        for (path, started_at) in [
+            ("api/orders", scan.started_ms - 1),
+            ("api/notes", scan.started_ms),
+        ] {
+            scan.note_sent(&StoredRequest {
+                tab_id: Some(8),
+                started_at,
+                ..post(path, path)
+            });
+        }
+        fence::set_own_site_scan(None);
+        let sent = listed(&scan);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0][1], format!("{OWN}api/notes"));
+    }
+
+    #[test]
+    fn a_red_team_scan_without_a_yes_says_that_writes_are_held() {
+        let _own = own();
+        let said = |target: &str, yes: bool| {
+            let mut scan = ScanRun::new(target, 4, "full");
+            if yes {
+                scan.allow_own_site();
+            }
+            let mut spawn = |_: &str| Err("no session in a test".to_owned());
+            scan.pump(&mut spawn, &[]);
+            let held = Lang::En.t("scan.log.writesHeld");
+            scan.log.iter().any(|line| line.text == held)
+        };
+        assert!(said(OWN, false));
+        assert!(!said(OWN, true) && !said(FOREIGN, false) && !said(LOOPBACK, false));
     }
 
     #[test]

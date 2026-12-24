@@ -13,7 +13,7 @@ use gpui::{
 use rever_api_export::capture::released_count;
 use rever_api_export::folder::Export;
 use rever_cli_spec::cli_spec::CliCommand;
-use rever_cli_spec::shelf::{SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
+use rever_cli_spec::shelf::{MAX_ENDPOINTS, SavedRequest, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::secret_scan::{is_sensitive_header, mask};
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
@@ -59,7 +59,11 @@ struct ColumnDrag(Border);
 enum Notice {
     NotSaved(String),
     NotExported(String),
-    Exported { endpoints: usize },
+    /// `dropped` is how often the shelf dropped an endpoint of the site.
+    Exported {
+        endpoints: usize,
+        dropped: u32,
+    },
 }
 
 /// The width of a column whose right border is dragged to `x`, measured from the
@@ -374,6 +378,7 @@ impl ClientPanel {
                 self.host.reveal(&bundle);
                 Notice::Exported {
                     endpoints: site.endpoints.len(),
+                    dropped: site.dropped,
                 }
             }
             Err(error) => Notice::NotExported(error.to_string()),
@@ -784,12 +789,18 @@ impl ClientPanel {
                 self.lang.t("client.notExported").replace("{error}", error),
                 theme.status_error,
             ),
-            Some(Notice::Exported { endpoints }) => (
-                self.lang
-                    .t("client.exported")
-                    .replace("{n}", &endpoints.to_string()),
-                theme.text_dim,
-            ),
+            Some(Notice::Exported { endpoints, dropped }) => {
+                let mut said = self.lang.t("client.exported").to_owned();
+                if *dropped > 0 {
+                    said.push(' ');
+                    said.push_str(self.lang.t("client.exportedDropped"));
+                }
+                let said = said
+                    .replace("{n}", &endpoints.to_string())
+                    .replace("{max}", &MAX_ENDPOINTS.to_string())
+                    .replace("{dropped}", &dropped.to_string());
+                (said, theme.text_dim)
+            }
             None => (String::new(), theme.text_dim),
         };
         div()
@@ -1609,8 +1620,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // The site's file does not read, so nothing is written over it.
-        std::fs::write(dir.join("https_api.test.json"), "{ not json").unwrap();
+        // A newer app wrote the site's file, so nothing is written over it.
+        std::fs::write(dir.join("https_api.test.json"), r#"{"version":99}"#).unwrap();
         let mut stage = open_with(
             cx,
             vec![users_call()],
@@ -1666,7 +1677,10 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["README.md", "api.curl.sh", "api.json"]);
+        assert_eq!(
+            names,
+            ["README.md", "api.curl.sh", "api.json", "openapi.json"]
+        );
         let bundle = ApiBundle::load(&folder.join("api.json")).expect("the bundle reads back");
         assert_eq!(command_names(&bundle), ["post-users", "get-orders"]);
     }
@@ -1730,7 +1744,32 @@ mod tests {
         );
         assert_eq!(stage.notice(), None);
         stage.click("client-export");
-        assert_eq!(stage.notice(), Some(Notice::Exported { endpoints: 2 }));
+        assert_eq!(
+            stage.notice(),
+            Some(Notice::Exported {
+                endpoints: 2,
+                dropped: 0
+            })
+        );
+    }
+
+    #[gpui::test]
+    fn export_says_that_the_shelf_dropped_an_endpoint(cx: &mut TestAppContext) {
+        let calls = (0..=MAX_ENDPOINTS)
+            .map(|n| {
+                let url = format!("https://api.test/row{n}");
+                answered(&n.to_string(), "GET", &url, "XHR")
+            })
+            .collect();
+        let mut stage = open_exporting(cx, calls, temp_dir("export-dropped"));
+        stage.click("client-export");
+        assert_eq!(
+            stage.notice(),
+            Some(Notice::Exported {
+                endpoints: MAX_ENDPOINTS,
+                dropped: 1
+            })
+        );
     }
 
     #[gpui::test]

@@ -194,7 +194,7 @@ impl ClientStore {
     fn new_messages<'a>(
         &mut self,
         rows: &'a [Arc<StoredRequest>],
-        mut frames: HashMap<&str, Vec<WsFrame>>,
+        mut frames: HashMap<&str, Vec<Arc<WsFrame>>>,
     ) -> Vec<(&'a StoredRequest, Messages)> {
         let mut known = std::mem::take(&mut self.messages);
         let mut news = Vec::new();
@@ -236,7 +236,7 @@ impl ClientStore {
                 return false;
             };
             let snapshot = traffic.live_snapshot();
-            let frames: Vec<(usize, Vec<WsFrame>)> = snapshot
+            let frames: Vec<(usize, Vec<Arc<WsFrame>>)> = snapshot
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| row.resource_type == "WebSocket")
@@ -697,8 +697,8 @@ pub(crate) mod tests {
     fn request_that_could_not_be_written_is_not_listed_as_saved() {
         let dir = temp_dir("save-fails");
         std::fs::create_dir_all(&dir).unwrap();
-        // The site's file does not read, so the store refuses to write over it.
-        std::fs::write(dir.join("https_api.test.json"), "{ not json").unwrap();
+        // A newer app wrote the site's file, so the store refuses to write over it.
+        std::fs::write(dir.join("https_api.test.json"), r#"{"version":99}"#).unwrap();
         let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
         assert!(
             store

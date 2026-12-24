@@ -7,16 +7,23 @@
 //! capture-not-send fence to the in-page fetch automatically; this tool only
 //! adds the up-front scope check, as the TypeScript's `repeaterSendRaw` did.
 
+use std::sync::{Mutex, PoisonError};
+
+use rever_scope::own_send::{Outgoing, refusal};
 use rever_scope::scope::{same_origin, scope_block_for_url};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
-use rever_tools_api::utils::{ToolResult, err, ok};
+use rever_tools_api::utils::{ResultStore, ToolResult, err, ok};
 use serde_json::{Value, json};
 
 use crate::request_spec::{RequestSpec, build_request_spec, parse_mods};
 use crate::{pretty, schema};
 
-/// Response body cap (first 64KB), as the TypeScript's `MAX_BODY_BYTES`.
+/// How much of a response body the Repeater panel and an answer of the tool show (first
+/// 64KB), as the TypeScript's `MAX_BODY_BYTES`.
 const MAX_BODY_BYTES: usize = 64 * 1024;
+/// How much of it the page hands to the tool, which keeps it for `tool_result_more`.
+const TOOL_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// In-page fetch timeout; below the engine's evaluate timeout so the
 /// AbortController fires first and frees the connection slot.
 const FETCH_TIMEOUT_MS: u64 = 15_000;
@@ -54,13 +61,18 @@ fn forbidden_fetch_header(name: &str) -> bool {
 /// `format!`-interpolated to avoid escaping the many `{}` in the JS body.
 /// Public so the repeater UI panel can send through the same engine path.
 pub fn build_eval_expression(spec: &RequestSpec) -> String {
-    build_eval_expression_with(spec, true)
+    build_eval_expression_with(spec, true, MAX_BODY_BYTES)
 }
 
 /// [`build_eval_expression`], with `follow_redirects` false for a send that must
 /// not follow a redirect anywhere: the page cannot see where one goes, so it
-/// returns an error instead of the redirect.
-pub fn build_eval_expression_with(spec: &RequestSpec, follow_redirects: bool) -> String {
+/// returns an error instead of the redirect. The page returns `max_body_bytes` of the
+/// response body at most.
+pub fn build_eval_expression_with(
+    spec: &RequestSpec,
+    follow_redirects: bool,
+    max_body_bytes: usize,
+) -> String {
     let headers: serde_json::Map<String, Value> = spec
         .headers
         .iter()
@@ -86,7 +98,7 @@ pub fn build_eval_expression_with(spec: &RequestSpec, follow_redirects: bool) ->
                 "'manual'"
             },
         )
-        .replace("__MAXBYTES__", &MAX_BODY_BYTES.to_string())
+        .replace("__MAXBYTES__", &max_body_bytes.to_string())
 }
 
 /// `JSON.stringify(s)`.
@@ -181,6 +193,68 @@ fn outside_spec(
     }
 }
 
+/// Why `modifications` cannot be sent as given: a name `def` does not list. It would be
+/// dropped, and `headers` for `setHeaders` then sends the captured credentials the caller
+/// meant to take out.
+fn unknown_modification(def: &ToolDef, modifications: &Value) -> Option<String> {
+    let given = match modifications {
+        Value::Null => return None,
+        Value::Object(given) => given,
+        _ => return Some("modifications must be an object, so nothing was sent.".to_owned()),
+    };
+    let known = def.input_schema["properties"]["modifications"]["properties"].as_object()?;
+    let unknown: Vec<String> = given
+        .keys()
+        .filter(|name| !known.contains_key(*name))
+        .map(|name| format!("{name:?}"))
+        .collect();
+    let known: Vec<&str> = known.keys().map(String::as_str).collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "modifications has no {}, so nothing was sent. It takes {}.",
+            unknown.join(", "),
+            known.join(", ")
+        )
+    })
+}
+
+/// Cut the body the page returned to its first [`MAX_BODY_BYTES`] and say how to read
+/// the rest: `keep` takes the whole body and returns its result id. Without `keep` the
+/// user had the tab of the request, so nothing of its answer is kept.
+fn shorten(response: &mut Value, keep: Option<impl FnOnce(String) -> String>) {
+    let Some(body) = response["body"].as_str() else {
+        return;
+    };
+    // The size as it came decides: other encodings take more room in UTF-8.
+    let came = response["bodyByteLength"].as_u64();
+    if came.is_some_and(|bytes| bytes <= MAX_BODY_BYTES as u64) || body.len() <= MAX_BODY_BYTES {
+        return;
+    }
+    let mut end = MAX_BODY_BYTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (shown, full) = (body[..end].to_owned(), body.to_owned());
+    let rest = match keep {
+        // Offsets of `tool_result_more` count UTF-16 units.
+        Some(keep) => format!(
+            "call tool_result_more with resultId={}, offset={}{}",
+            keep(full),
+            shown.encode_utf16().count(),
+            // The page cut it too: what is past that is not in Rever.
+            if response["bodyTruncated"] == true {
+                format!(". Only the first {TOOL_BODY_BYTES} bytes were kept")
+            } else {
+                String::new()
+            }
+        ),
+        None => "not kept: the user had the tab when this request was captured".to_owned(),
+    };
+    response["body"] = json!(shown);
+    response["bodyTruncated"] = json!(true);
+    response["rest"] = json!(rest);
+}
+
 pub struct RepeaterSend;
 
 impl Tool for RepeaterSend {
@@ -210,15 +284,18 @@ impl Tool for RepeaterSend {
     fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let request_id = args["requestId"].as_str();
+            if let Some(refusal) = unknown_modification(&self.def(), &args["modifications"]) {
+                return err(refusal);
+            }
             let mods = parse_mods(&args["modifications"]);
             let external = rever_tools_api::caller::is_external();
-            let (spec, carried) = {
-                let store = ctx
-                    .traffic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (spec, carried, held) = {
+                let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+                let held = request_id
+                    .and_then(|id| store.get(id))
+                    .is_some_and(|entry| entry.user_held);
                 match outside_spec(&store, request_id, mods.as_ref(), external) {
-                    Ok(built) => built,
+                    Ok((spec, carried)) => (spec, carried, held),
                     Err(error) => return err(error),
                 }
             };
@@ -226,11 +303,34 @@ impl Tool for RepeaterSend {
             if let Some(block) = scope_block_for_url(Some(&spec.url)) {
                 return err(block);
             }
+            // The request hook holds what the page may not send, but the page would read
+            // its 204 as an answer. It also counts what goes out.
+            let body = spec.body.as_deref();
+            let request = Outgoing::new(&spec.method, &spec.url, &spec.headers, body);
+            if is_scans()
+                && let Some(refusal) = refusal(&request)
+            {
+                return err(refusal);
+            }
             // The page cannot show where a redirect goes, so an outside caller's
             // capture follows none: its headers could reach another origin.
-            let expression = build_eval_expression_with(&spec, !(external && carried));
+            let expression =
+                build_eval_expression_with(&spec, !(external && carried), TOOL_BODY_BYTES);
             match ctx.browser.evaluate(&expression).await {
-                Ok(response) => ok(pretty(&response)),
+                Ok(mut response) => {
+                    // As replay_request does, and before the cut: what is kept to read on
+                    // is masked too.
+                    if external {
+                        rever_core::secret_scan::mask_urls_in(&mut response);
+                    }
+                    let results = ctx.state::<Mutex<ResultStore>>();
+                    let keep = |body| {
+                        let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
+                        results.park(body)
+                    };
+                    shorten(&mut response, (!held).then_some(keep));
+                    ok(pretty(&response))
+                }
                 Err(error) => ok(pretty(&json!({
                     "status": 0, "statusText": "", "headers": {}, "body": "",
                     "bodyTruncated": false, "bodyByteLength": 0, "timeMs": 0,
@@ -351,7 +451,7 @@ mod tests {
             spec.headers,
             Headers::from([("X-Mine".to_owned(), "1".to_owned())])
         );
-        let expression = build_eval_expression_with(&spec, !carried);
+        let expression = build_eval_expression_with(&spec, !carried, TOOL_BODY_BYTES);
         assert!(!expression.contains("fake-token") && !expression.contains("fake-pass"));
         assert!(expression.contains("redirect: 'follow'"));
     }
@@ -368,7 +468,7 @@ mod tests {
             spec.headers.get("Authorization").map(String::as_str),
             Some("Bearer fake-token")
         );
-        let expression = build_eval_expression_with(&spec, !carried);
+        let expression = build_eval_expression_with(&spec, !carried, TOOL_BODY_BYTES);
         assert!(expression.contains("redirect: 'manual'"), "{expression}");
         assert!(!expression.contains("__REDIRECT__"));
     }
@@ -381,6 +481,189 @@ mod tests {
         assert!(carried);
         assert_eq!(spec.body.as_deref(), Some("password=fake-pass"));
         assert!(build_eval_expression(&spec).contains("redirect: 'follow'"));
+    }
+
+    #[test]
+    fn the_panel_gets_64_kb_of_a_body_and_the_tool_more() {
+        let get = spec("GET", None, &[]);
+        assert!(build_eval_expression(&get).contains("total > 65536"));
+        let tool = build_eval_expression_with(&get, true, TOOL_BODY_BYTES);
+        assert!(tool.contains("total > 4194304") && !tool.contains("65536"));
+    }
+
+    /// Answers every script with one response, as the page's `fetch` would, and counts them.
+    struct Answers(Value, std::sync::atomic::AtomicUsize);
+
+    impl rever_tools_api::tool::Browser for Answers {
+        fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    /// The answer of a fresh send, or of a replay of `req-1` when `captured` says
+    /// whether the user held its tab, and the context that keeps the rest.
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn sent(response: Value, captured: Option<bool>) -> (Value, ToolContext) {
+        let _serial = crate::send::tests::serial();
+        const URL: &str = "https://allowed.test/x";
+        let ctx = ToolContext::new(
+            std::sync::Arc::default(),
+            std::sync::Arc::new(Answers(response, Default::default())),
+            std::env::temp_dir(),
+        );
+        let mut args = json!({ "modifications": { "url": URL } });
+        if let Some(held) = captured {
+            let patch = rever_core::traffic::RequestPatch {
+                request_id: "req-1".to_owned(),
+                url: Some(URL.to_owned()),
+                method: Some("GET".to_owned()),
+                user_held: Some(held),
+                ..Default::default()
+            };
+            ctx.traffic.lock().unwrap().upsert(patch, 1);
+            args = json!({ "requestId": "req-1" });
+        }
+        let result = RepeaterSend.call(&ctx, args).await;
+        let Some(rever_tools_api::utils::Content::Text { text }) = result.content.first() else {
+            panic!("no text");
+        };
+        (serde_json::from_str(text).unwrap(), ctx)
+    }
+
+    fn response(body: &str, total: usize) -> Value {
+        json!({
+            "status": 200, "body": body, "bodyByteLength": total,
+            "bodyTruncated": total > TOOL_BODY_BYTES,
+        })
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn an_unknown_modification_is_refused_and_nothing_is_sent() {
+        let _serial = crate::send::tests::serial();
+        let page = std::sync::Arc::new(Answers(response("ok", 2), Default::default()));
+        let sent = || page.1.load(std::sync::atomic::Ordering::SeqCst);
+        let store = std::sync::Arc::new(Mutex::new(login_store()));
+        let ctx = ToolContext::new(store, page.clone(), std::env::temp_dir());
+        let url = "https://allowed.test/x";
+        for (modifications, says) in [
+            // The name replay_request has for it: the captured token would go out.
+            (
+                json!({ "url": url, "headers": { "Authorization": "" } }),
+                "modifications has no \"headers\", so nothing was sent. It takes url, method, setHeaders, removeHeaders, body.",
+            ),
+            (json!({ "url": url, "a": 1, "b": 2 }), "\"a\", \"b\""),
+            (json!("{}"), "must be an object"),
+        ] {
+            let args = json!({ "requestId": "req-1", "modifications": modifications });
+            let result = RepeaterSend.call(&ctx, args).await;
+            let text = format!("{:?}", result.content);
+            assert!(result.is_error, "{text}");
+            assert!(text.replace("\\\"", "\"").contains(says), "{text}");
+        }
+        assert_eq!(sent(), 0);
+        for modifications in [
+            json!({ "url": url, "method": "GET", "setHeaders": {}, "removeHeaders": [], "body": null }),
+            json!({ "url": url }),
+        ] {
+            let args = json!({ "requestId": "req-1", "modifications": modifications });
+            assert!(!RepeaterSend.call(&ctx, args).await.is_error);
+        }
+        assert_eq!(sent(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cut_repeater_body_can_be_read_to_its_end() {
+        // Characters of three and four bytes: the cut lands inside one of them.
+        let long = "가😀".repeat(20_000);
+        let (answer, ctx) = sent(response(&long, long.len()), None).await;
+        let shown = answer["body"].as_str().unwrap();
+        assert!(shown.len() <= MAX_BODY_BYTES && shown.len() > MAX_BODY_BYTES - 4);
+        assert_eq!(answer["bodyTruncated"], true);
+        assert_eq!(answer["bodyByteLength"], long.len());
+        let offset = shown.encode_utf16().count();
+        assert_eq!(
+            answer["rest"],
+            format!("call tool_result_more with resultId=res_1, offset={offset}")
+        );
+        let store = ctx.state::<Mutex<ResultStore>>();
+        let rest = store
+            .lock()
+            .unwrap()
+            .get_result_slice("res_1", offset, Some(long.len()))
+            .unwrap();
+        assert!(!rest.more && format!("{shown}{}", rest.slice) == long);
+    }
+
+    /// An outside caller gets the body masked as replay_request shows it, in the answer and
+    /// in the rest that is kept. The app's own agents get it as it came.
+    #[tokio::test]
+    async fn an_outside_repeater_body_is_masked_to_its_end() {
+        let long = format!(
+            r#"{{"access_token":"fake-token-1","rows":"{}","password":"fake-pass-4"}}"#,
+            "x".repeat(MAX_BODY_BYTES)
+        );
+        for outside in [false, true] {
+            let read = async {
+                let (answer, ctx) = sent(response(&long, long.len()), None).await;
+                let shown = answer["body"].as_str().unwrap().to_owned();
+                let store = ctx.state::<Mutex<ResultStore>>();
+                let rest = store
+                    .lock()
+                    .unwrap()
+                    .get_result_slice("res_1", shown.len(), Some(long.len()))
+                    .unwrap();
+                shown + &rest.slice
+            };
+            let whole = if outside {
+                rever_tools_api::caller::as_external(read).await
+            } else {
+                read.await
+            };
+            assert!(whole.contains("\"access_token\":") && whole.contains("\"password\":"));
+            for secret in ["fake-token-1", "fake-pass-4"] {
+                assert_eq!(whole.contains(secret), !outside, "{secret} {outside}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeater_body_past_the_pages_own_cut_says_how_much_was_kept() {
+        let long = "x".repeat(TOOL_BODY_BYTES);
+        let (answer, _) = sent(response(&long, TOOL_BODY_BYTES + 9), None).await;
+        let rest = answer["rest"].as_str().unwrap();
+        assert!(
+            rest.ends_with("offset=65536. Only the first 4194304 bytes were kept"),
+            "{rest}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_or_held_repeater_answer_keeps_nothing() {
+        let (answer, _) = sent(response("ok", 2), None).await;
+        assert_eq!(answer, response("ok", 2));
+        // 50,000 bytes of EUC-KR are 75,000 in UTF-8.
+        let korean = response(&"가".repeat(25_000), 50_000);
+        assert_eq!(sent(korean.clone(), None).await.0, korean);
+        let long = "x".repeat(MAX_BODY_BYTES + 1);
+        for held in [true, false] {
+            let (answer, ctx) = sent(response(&long, long.len()), Some(held)).await;
+            assert_eq!(answer["body"].as_str().map(str::len), Some(MAX_BODY_BYTES));
+            assert_eq!(
+                answer["rest"].as_str().unwrap().starts_with("not kept"),
+                held
+            );
+            let store = ctx.state::<Mutex<ResultStore>>();
+            let kept = store.lock().unwrap().get_result_slice("res_1", 0, None);
+            assert_eq!(kept.is_none(), held);
+        }
     }
 
     #[test]

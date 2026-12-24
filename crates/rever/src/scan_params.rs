@@ -23,7 +23,7 @@ pub(crate) use rever_cli_spec::field_name::key_segment;
 use rever_cli_spec::field_name::{is_uuid, long_hex};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::{CallKind, call_kind, http_address};
-use rever_core::secret_scan::is_sensitive_field;
+use rever_core::secret_scan::{is_sensitive_field, is_sign_in_key};
 use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
@@ -83,8 +83,8 @@ const PRIVATE_WORDS: [&str; 34] = [
     "nonce",
 ];
 
-/// Request headers a table lists besides the endpoint's own: the rest are what any
-/// browser sends.
+/// Request headers a table lists besides the endpoint's own and the sign-in keys
+/// ([`is_sign_in_key`]): the rest are what any browser sends.
 const LISTED_HEADERS: [&str; 4] = ["authorization", "cookie", "content-type", "x-api-key"];
 
 /// Where a request carries a parameter, in the order a table lists them.
@@ -729,7 +729,10 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
         }
         for (name, value) in call.request_headers.iter().flatten() {
             let lower = name.to_ascii_lowercase();
-            if LISTED_HEADERS.contains(&lower.as_str()) || own_headers.contains(&lower) {
+            if LISTED_HEADERS.contains(&lower.as_str())
+                || own_headers.contains(&lower)
+                || is_sign_in_key(&lower)
+            {
                 let value = Value::String(value.clone());
                 sent.push((
                     Place::Header,
@@ -3106,6 +3109,33 @@ mod tests {
         );
         assert_eq!(ko[1].caption, "응답 필드 (상태 200)");
         assert_eq!(ko[1].head, ["필드", "타입"]);
+    }
+
+    /// The owner's decision of 2026-12-15 covers every sign-in header alike.
+    #[test]
+    fn the_sign_in_keys_are_listed_and_printed_as_one_group() {
+        let hosts = hosts(vec![structure("GET", "/api/me")]);
+        let mut row = call("GET", &format!("{BASE}/api/me"), None, 200, "{}");
+        let names = [
+            "Ocp-Apim-Subscription-Key",
+            "X-Functions-Key",
+            "X-Auth-Key",
+            "Access-Key",
+        ];
+        for name in names {
+            let headers = row.request_headers.as_mut().unwrap();
+            headers.insert(name.to_owned(), format!("made-up-value-of-{name}"));
+        }
+        let tables = endpoint_tables(&hosts, &[row], Lang::En);
+        let markdown = markdown(&hosts, &tables, &Vec::new(), Lang::En);
+        for name in names {
+            let lower = name.to_lowercase();
+            assert!(
+                markdown.contains(&format!("| `{lower}` | header |"))
+                    && markdown.contains(&format!("made-up-value-of-{name}")),
+                "{name}: {markdown}"
+            );
+        }
     }
 
     #[test]

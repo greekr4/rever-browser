@@ -51,6 +51,27 @@ pub enum PageEvent {
         domains: Vec<String>,
         count: u64,
     },
+    /// A file of the user could not be read. The app started without what is in it, and
+    /// the file is kept under this name.
+    Unreadable {
+        what: UserFile,
+        file: String,
+    },
+    /// What the user changed could not be written to the disk.
+    NotSaved {
+        error: String,
+    },
+}
+
+/// What a file in the app's data folder holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserFile {
+    /// Tabs, spaces, bookmarks, history, chats and settings: they share one file.
+    Settings,
+    Workflows,
+    Profiles,
+    Logins,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +178,18 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
             ),
             None,
         ),
+        PageEvent::Unreadable { what, file } => {
+            let key = match what {
+                UserFile::Settings => "toast.unreadableSettings",
+                UserFile::Workflows => "toast.unreadableWorkflows",
+                UserFile::Profiles => "toast.unreadableProfiles",
+                UserFile::Logins => "toast.unreadableLogins",
+            };
+            (fill(lang.t(key), &[("file", file)]), None)
+        }
+        PageEvent::NotSaved { error } => {
+            (fill(lang.t("toast.notSaved"), &[("error", error)]), None)
+        }
     }
 }
 
@@ -392,6 +425,34 @@ mod tests {
         assert_eq!(
             toast_content(Lang::Ko, &event).0,
             "에이전트가 Chrome에서 naver.com 및 daum.net 쿠키 14개를 가져왔습니다"
+        );
+    }
+
+    #[test]
+    fn unreadable_file_notice_says_what_is_missing_and_where_the_old_file_is() {
+        let file = "x.json.broken-1";
+        for (what, en, ko) in [
+            (UserFile::Settings, "tabs and settings", "탭과 설정"),
+            (UserFile::Workflows, "workflows", "워크플로"),
+            (UserFile::Profiles, "profiles", "프로필"),
+            (UserFile::Logins, "logins", "로그인"),
+        ] {
+            let event = PageEvent::Unreadable {
+                what,
+                file: file.into(),
+            };
+            for (lang, word) in [(Lang::En, en), (Lang::Ko, ko)] {
+                let (said, button) = toast_content(lang, &event);
+                assert!(said.contains(word) && said.contains(file), "{said}");
+                assert_eq!(button, None);
+            }
+        }
+        let event = PageEvent::NotSaved {
+            error: "No space left on device".into(),
+        };
+        assert_eq!(
+            toast_content(Lang::En, &event).0,
+            "Your changes could not be saved: No space left on device"
         );
     }
 

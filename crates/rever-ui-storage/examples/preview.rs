@@ -12,8 +12,7 @@ use gpui::{Context, Entity, Window, div, prelude::*, px};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_storage::cookies_panel::{
-    BrowserInfo, BrowserProfileInfo, CookieRow, CookiesPanel, DialogRecord, DialogSettings,
-    Persistence, Section,
+    BrowserInfo, BrowserProfileInfo, CookieRow, CookiesPanel, Section,
 };
 use rever_ui_storage::memory_host::{MemoryState, MemoryStorageHost};
 
@@ -43,9 +42,6 @@ fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 fn fixture(empty: bool) -> MemoryState {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
     let browser = |id: &str, name: &str, profiles: &[(&str, &str)]| BrowserInfo {
         id: id.into(),
         name: name.into(),
@@ -57,18 +53,8 @@ fn fixture(empty: bool) -> MemoryState {
             })
             .collect(),
     };
-    let dialog = |age: f64, kind: &str, message: &str| DialogRecord {
-        ts: now - age,
-        kind: kind.into(),
-        message: message.into(),
-        url: "https://github.com/settings".into(),
-    };
     let mut state = MemoryState {
         origin: Some("https://github.com".into()),
-        persistence: Persistence {
-            enabled: true,
-            snapshot_count: 3,
-        },
         browsers: vec![
             browser(
                 "chrome",
@@ -176,19 +162,6 @@ fn fixture(empty: bool) -> MemoryState {
         ("soft-nav:referrer", "https://github.com/greekr4"),
         ("stats:session-id", "5f1c2a9e-7b43-4d0c-9a52-0f6e1c3b8d77"),
     ]);
-    state.dialog = DialogSettings {
-        auto_dismiss: true,
-        history: vec![
-            dialog(95_000.0, "alert", "Your session has expired."),
-            dialog(
-                41_000.0,
-                "confirm",
-                "Leave site? Changes you made may not be saved.",
-            ),
-            dialog(8_000.0, "prompt", "Enter the repository name to confirm"),
-            dialog(2_000.0, "beforeunload", ""),
-        ],
-    };
     state
 }
 

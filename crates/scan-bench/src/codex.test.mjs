@@ -24,13 +24,13 @@ test("only_the_requested_codex_provider_model_and_effort_can_start", () => {
 
 const origin = "http://127.0.0.1:1234";
 test("only_same_tab_and_origin_are_accepted", () => {
-  const call = (tool, args) => callArgs({tool, args: JSON.stringify(args)}, 2, origin);
-  assert.deepEqual(call("browser_snapshot", {tab: 2}), ["browser_snapshot", '{"tab":2}']);
-  assert.equal(call("browser_snapshot", {tab: 3}), null);
-  assert.equal(call("browser_navigate", {tab: 2, url: origin + ".invalid"}), null);
-  assert.equal(call("browser_navigate", {tab: 2, url: origin + "/page"}).length, 2);
-  assert.equal(call("bad; command", {tab: 2}), null);
-  assert.equal(callArgs({tool: "browser_click", args: "bad"}, 2, origin), null);
+  const call = (tool, args) => callArgs({tool, args: JSON.stringify(args)}, "t2", origin);
+  assert.deepEqual(call("browser_snapshot", {tab: "t2"}), ["browser_snapshot", '{"tab":"t2"}']);
+  assert.equal(call("browser_snapshot", {tab: "t3"}), null);
+  assert.equal(call("browser_navigate", {tab: "t2", url: origin + ".invalid"}), null);
+  assert.equal(call("browser_navigate", {tab: "t2", url: origin + "/page"}).length, 2);
+  assert.equal(call("bad; command", {tab: "t2"}), null);
+  assert.equal(callArgs({tool: "browser_click", args: "bad"}, "t2", origin), null);
 });
 
 test("the_app_must_allow_this_exact_call", () => {

@@ -18,12 +18,12 @@ use crate::cli_spec::{
 use crate::messages::Messages;
 
 pub const SHELF_VERSION: u32 = 1;
-/// Sites past this count are dropped, least recently updated first.
+/// Sites past this count are dropped, least recently updated first, but for a shelf
+/// [without a cap](Shelf::uncapped).
 pub const MAX_SITES: usize = 50;
-/// Endpoints of one site past this count are dropped, least recently seen first.
+/// Endpoints of one site past this count are dropped, least recently seen first, but for a
+/// shelf [without a cap](Shelf::uncapped).
 pub const MAX_ENDPOINTS: usize = 200;
-/// The most commands one compile returns: the compiler's own ceiling.
-const COMPILE_LIMIT: i64 = 100;
 /// The compiler keeps this many top-level response keys per command.
 const MAX_POINTERS: usize = 12;
 
@@ -329,6 +329,14 @@ pub struct ShelfSite {
     pub saved: Vec<SavedRequest>,
     /// Epoch milliseconds.
     pub updated_at: u64,
+    /// How often an endpoint was dropped to stay within the cap of the shelf. One that was
+    /// called again and dropped again counts twice: the shelf does not remember which.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl ShelfSite {
@@ -344,6 +352,7 @@ impl ShelfSite {
             numbered_members: Default::default(),
             saved: Vec::new(),
             updated_at: now,
+            dropped: 0,
         }
     }
 
@@ -594,8 +603,13 @@ impl ShelfSite {
         }
     }
 
-    fn trim(&mut self) {
-        while self.endpoints.len() > MAX_ENDPOINTS {
+    fn count_dropped(&mut self, more: usize) {
+        let more = u32::try_from(more).unwrap_or(u32::MAX);
+        self.dropped = self.dropped.saturating_add(more);
+    }
+
+    fn trim(&mut self, max: usize) {
+        while self.endpoints.len() > max {
             let oldest = self
                 .endpoints
                 .iter()
@@ -603,6 +617,7 @@ impl ShelfSite {
                 .min_by_key(|(_, endpoint)| endpoint.last_seen)
                 .map_or(0, |(index, _)| index);
             let dropped = self.endpoints.remove(oldest);
+            self.count_dropped(1);
             self.numbered_members
                 .retain(|(name, ..)| *name != dropped.command.name);
         }
@@ -614,16 +629,40 @@ impl ShelfSite {
 pub struct ShelfChange {
     /// Base URLs of the sites that gained or updated an endpoint.
     pub changed: Vec<String>,
-    /// Base URLs of the sites dropped to stay within [`MAX_SITES`].
+    /// Base URLs of the sites dropped to stay within the cap of the shelf.
     pub removed: Vec<String>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shelf {
     sites: Vec<ShelfSite>,
+    /// The most sites it keeps, and the most endpoints of one site.
+    max_sites: usize,
+    max_endpoints: usize,
+}
+
+/// The shelf the app keeps: [`MAX_SITES`] sites of [`MAX_ENDPOINTS`] endpoints.
+impl Default for Shelf {
+    fn default() -> Self {
+        Self {
+            sites: Vec::new(),
+            max_sites: MAX_SITES,
+            max_endpoints: MAX_ENDPOINTS,
+        }
+    }
 }
 
 impl Shelf {
+    /// A shelf that keeps every site and every endpoint it takes in. It is for one capture
+    /// file, which is as long as it is: the app's own shelf grows with every session.
+    pub fn uncapped() -> Self {
+        Self {
+            sites: Vec::new(),
+            max_sites: usize::MAX,
+            max_endpoints: usize::MAX,
+        }
+    }
+
     /// A shelf read back from disk, each site [tidied](ShelfSite::tidy). A request id
     /// belongs to the session that captured it, so the ids of an earlier session are
     /// dropped.
@@ -635,7 +674,10 @@ impl Shelf {
         for endpoint in sites.iter_mut().flat_map(|site| &mut site.endpoints) {
             endpoint.command.evidence_request_ids.clear();
         }
-        Self { sites }
+        Self {
+            sites,
+            ..Self::default()
+        }
     }
 
     pub fn sites(&self) -> &[ShelfSite] {
@@ -775,11 +817,11 @@ impl Shelf {
             // The compiler keeps the calls of `base_url`'s origin and skips the rest.
             let options = CompileOptions {
                 base_url: Some(origin.clone()),
-                limit: Some(COMPILE_LIMIT),
                 ..CompileOptions::default()
             };
             // The compiler gives each call's shape, so no answer is parsed twice.
-            let Ok((data, shapes)) = compile_shaped(calls, &options) else {
+            let Ok((data, shapes, left_out)) = compile_shaped(calls, &options, self.max_endpoints)
+            else {
                 continue;
             };
             if data.commands.is_empty() {
@@ -797,12 +839,13 @@ impl Shelf {
                 site.absorb(command, &by_id, &shapes, now);
             }
             site.fold();
-            site.trim();
+            site.count_dropped(left_out.len());
+            site.trim(self.max_endpoints);
             site.updated_at = now;
             change.changed.push(origin);
         }
 
-        while self.sites.len() > MAX_SITES {
+        while self.sites.len() > self.max_sites {
             // A site with saved requests holds the user's work: it is never dropped.
             let oldest = self
                 .sites
@@ -1353,19 +1396,29 @@ mod tests {
     }
 
     #[test]
+    fn shelf_with_150_endpoints_compiles_150_commands() {
+        let mut shelf = Shelf::default();
+        let calls: Vec<CapturedCall> = (0..150)
+            .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/row{n}")))
+            .collect();
+        shelf.ingest(&calls, 1_000);
+        assert_eq!(shelf.sites()[0].endpoints.len(), 150);
+    }
+
+    #[test]
     fn endpoints_past_the_cap_drop_the_least_recently_seen() {
         let mut shelf = Shelf::default();
         let first: Vec<CapturedCall> = (0..MAX_ENDPOINTS)
             .map(|n| call(&format!("a{n}"), "GET", &format!("https://a.test/row{n}")))
             .collect();
-        // The compiler returns at most 100 commands for one compile.
-        for (round, batch) in first.chunks(100).enumerate() {
-            shelf.ingest(batch, 1_000 + round as u64);
-        }
+        shelf.ingest(&first, 1_000);
+        // The first one is seen again, so the second one is the oldest.
+        shelf.ingest(&[call("again", "GET", "https://a.test/row0")], 2_000);
         shelf.ingest(&[call("b", "GET", "https://a.test/newest")], 9_000);
         let site = &shelf.sites()[0];
         assert_eq!(site.endpoints.len(), MAX_ENDPOINTS);
-        assert!(!paths(site).contains(&"GET /row0".to_owned()));
+        assert!(!paths(site).contains(&"GET /row1".to_owned()));
+        assert!(paths(site).contains(&"GET /row0".to_owned()));
         assert!(paths(site).contains(&"GET /newest".to_owned()));
     }
 

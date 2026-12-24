@@ -8,6 +8,7 @@ use rever_core::traffic::{ListFilter, StoredRequest};
 use rever_tools_api::tool::{Browser, LoadState, SentRequest, TabInfo, ToolContext};
 use tokio::time::Instant;
 
+use crate::human_input::TabKey;
 use crate::{Tab, lock, now_ms};
 
 /// How often a wait tells the app that an agent still works in the tab.
@@ -93,10 +94,13 @@ impl Before {
         }
     }
 
-    /// The page of the tab at `index`, or of the selected tab, as it is now.
-    pub(crate) async fn now(browser: &dyn Browser, index: Option<usize>) -> Self {
+    /// The page of the tab named, or of the selected tab, as it is now.
+    pub(crate) async fn now(browser: &dyn Browser, tab: Option<TabKey>) -> Self {
         let tabs = browser.tabs().await.unwrap_or_default();
-        let index = index.or_else(|| tabs.iter().position(|tab| tab.active));
+        let index = match tab {
+            Some(tab) => tab.place_in(&tabs),
+            None => tabs.iter().position(|tab| tab.active),
+        };
         Self::of(browser, &tabs, index)
     }
 
@@ -142,11 +146,8 @@ impl Before {
 }
 
 /// What the engine knows of the page now: of the tab named, or of the selected one.
-pub(crate) async fn page_state(browser: &dyn Browser, index: Option<usize>) -> Option<LoadState> {
-    Before::now(browser, index)
-        .await
-        .page
-        .map(|(_, state)| state)
+pub(crate) async fn page_state(browser: &dyn Browser, tab: Option<TabKey>) -> Option<LoadState> {
+    Before::now(browser, tab).await.page.map(|(_, state)| state)
 }
 
 /// Why no page came.
@@ -199,7 +200,7 @@ impl<'a> Watch<'a> {
             Some(page) => page.clone(),
             // A tab that slept has its page only since the address was given.
             None if matches!(expect, Expect::Load) => {
-                let now = Before::now(ctx.browser.as_ref(), tab.map(|tab| tab.index)).await;
+                let now = Before::now(ctx.browser.as_ref(), tab.map(|tab| tab.key)).await;
                 (now.page?.0, LoadState::default())
             }
             None => return None,
@@ -404,6 +405,8 @@ impl<'a> Watch<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rever_core::traffic::RequestPatch;
     use rever_tools_api::tool::{Input, Tool};
     use serde_json::{Value, json};
@@ -414,6 +417,7 @@ mod tests {
         BrowserPressKey, BrowserScroll, BrowserSnapshot,
     };
     use crate::test_support::{FakeBrowser, call, context};
+    use crate::{Args, tab_target};
 
     type Chapter = (u64, LoadState, Value);
 
@@ -426,6 +430,30 @@ mod tests {
                 { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save" }, "backendDOMNodeId": 10 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn the_page_before_an_action_is_of_the_tab_named_when_one_in_front_closed() {
+        let (browser, ctx) = context(FakeBrowser {
+            tab_pages: (0..3).map(|_| Arc::new(FakeBrowser::new())).collect(),
+            ..FakeBrowser::new()
+        });
+        *browser.story.lock().unwrap() = vec![(0, idle(), page("one"))];
+        *browser.tabs.lock().unwrap() = [1, 12, 13]
+            .map(|number| TabInfo {
+                number,
+                id: 100 + u64::from(number),
+                ..TabInfo::default()
+            })
+            .into();
+        browser.close_after_lists(1, 1);
+        let tab = tab_target(&ctx, &Args(json!({ "tab": "t12" }))).await;
+        let tab = tab.unwrap().unwrap();
+        let before = Before::now(browser.as_ref(), Some(tab.key)).await;
+        assert_eq!(before.page.map(|(id, _)| id), Some(112));
+        // A tab that closed has no page, not the page of another tab.
+        let gone = Before::now(browser.as_ref(), Some(TabKey::Number(1))).await;
+        assert!(gone.page.is_none());
     }
 
     /// The first page, loaded.

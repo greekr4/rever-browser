@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use net::request_interceptor::FIRST_URL_HEADER;
 use rever_core::traffic::resource_type_of;
 use rever_tools_api::tool::{LoadState, SentRequest};
 use servo::{
@@ -190,12 +191,15 @@ impl PageLoads {
         });
     }
 
-    /// A request on its way out. The captured traffic has it only once it is answered.
+    /// A request on its way out. The captured traffic has it only once it is answered, and
+    /// then mostly under the address its redirects began at, so that one counts here.
     pub fn sent(&self, page: u64, request: &WebResourceRequest) {
         let kind = resource_type_of(&format!("{:?}", request.destination));
         let document = kind == "Document" && request.is_for_main_frame;
         if document || matches!(kind, "Document" | "Script" | "Stylesheet" | "XHR") {
-            let url = request.url.to_string();
+            let first = request.headers.get(FIRST_URL_HEADER);
+            let first = first.and_then(|first| first.to_str().ok());
+            let url = first.map_or_else(|| request.url.to_string(), str::to_owned);
             self.asked(page, url, document, kind == "XHR");
         }
     }

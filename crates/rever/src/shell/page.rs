@@ -79,6 +79,7 @@ impl Browser {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.find_escaped = false;
                 // An input method (Korean, Japanese, Chinese) builds its text from the
                 // keys: a key that types is left unhandled, so it reaches the input
                 // method, and what that composes comes back through the input handler.
@@ -93,6 +94,9 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if std::mem::take(&mut this.find_escaped) && event.keystroke.key == "escape" {
+                    return;
+                }
                 // The input handler sent the page both halves of what was typed.
                 if types_text(&event.keystroke) && input_method_active() {
                     return;
@@ -110,6 +114,7 @@ impl Browser {
             .flex()
             .flex_col()
             .child(page)
+            .child(self.find.clone())
             .children(self.select_list(theme, cx))
             .children(self.context_menu_list(theme, cx))
             .children(self.prompt_overlay(theme, cx))

@@ -906,7 +906,7 @@ mod tests {
             "{arms:?}"
         );
         assert!(arms[0].ends_with("/report.pdf"), "{arms:?}");
-        assert_eq!(arms[1], "arm:-:-:");
+        assert_eq!(arms[1], "arm:t3:https://a.test:");
         // The copy stays for the page to read.
         assert_eq!(copies(&ctx), 1);
     }
@@ -964,7 +964,10 @@ mod tests {
         *browser.evaluations.lock().unwrap() = [Err("page is gone".to_owned())].into();
         let result = upload(&ctx, "r1", &[&file], &home.guard()).await;
         assert_eq!(result, Err("page is gone".to_owned()));
-        assert_eq!(arms(&browser).last().map(String::as_str), Some("arm:-:-:"));
+        assert_eq!(
+            arms(&browser).last().map(String::as_str),
+            Some("arm:t3:https://a.test:")
+        );
         assert_eq!(copies(&ctx), 0);
     }
 
@@ -1152,11 +1155,11 @@ mod tests {
         let (browser, ctx, home) = page().await;
         let file = home.file("Downloads/report.pdf", "pdf");
         let args = json!({ "ref": "r1", "paths": [file] });
-        // In the app: today's path, no question, no binding.
+        // In the app: no question. The files are for the selected tab, in any frame of it.
         let _ = call(&BrowserFileUpload, &ctx, args.clone()).await;
         assert!(approvals(&browser).is_empty());
         assert!(
-            arms(&browser)[0].starts_with("arm:-:-:"),
+            arms(&browser)[0].starts_with("arm:t3:-:"),
             "{:?}",
             arms(&browser)
         );

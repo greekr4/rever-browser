@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use rever_tool_profile::risky_tools::{called_tool, is_own_cli};
 use rever_tools_redteam::findings::MachineFinding;
@@ -14,15 +15,6 @@ pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
         .iter()
         .find_map(|key| args?.get(*key)?.as_str())
         .map(str::to_owned)
-}
-
-/// The tab index a call names in its `tab` argument, as a number or as its text.
-pub(super) fn named_tab(args: Option<&Value>) -> Option<usize> {
-    match args?.get("tab")? {
-        Value::Number(n) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
 }
 
 /// A `revb` tool call, said as a line of terminal activity: what the scan is
@@ -86,8 +78,16 @@ pub(super) fn shell_summary(command: &str) -> String {
             let call = format!("revb call {}", name.take(1).collect::<String>());
             call.trim_end().to_owned()
         }
-        None => command.split_whitespace().collect::<Vec<_>>().join(" "),
+        None => command.to_owned(),
     };
+    one_line(&one)
+}
+
+/// `text` as one short line.
+fn one_line(text: &str) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    let one = words.join(" ");
     if one.chars().count() > 60 {
         format!("{}...", one.chars().take(57).collect::<String>())
     } else {
@@ -149,16 +149,24 @@ const SITE_CHECKS: [&str; 2] = ["jwt", "http_smuggling"];
 /// candidate the probe reported without one.
 /// `confirmed` means the probe actively proved impact (see `probe_confirmed`):
 /// the finding is persisted Confirmed, with no model session needed.
+/// `param` is the parameter the probe wrote into, when it takes one.
 pub(super) fn machine_finding(
     check: &'static str,
     method: &str,
     url: &str,
+    param: Option<&str>,
     evidence: &str,
     fired: bool,
     confirmed: bool,
 ) -> MachineFinding {
     let path = path_of(url);
     let summary: String = evidence.chars().take(400).collect();
+    // A form writes `user[name]` as `user%5Bname%5D`.
+    let param = param.map(|name| percent_decode_str(name).decode_utf8_lossy().into_owned());
+    let place = match param.as_deref().map(one_line) {
+        Some(name) if !name.is_empty() => format!(" in {name}"),
+        _ => String::new(),
+    };
     // A candidate keeps the rank its own finding rows gave it: an unconfirmed
     // report must not borrow the check's full severity.
     let worst = severity_of_check(check);
@@ -185,7 +193,7 @@ pub(super) fn machine_finding(
     };
     MachineFinding {
         url: url.to_owned(),
-        title: format!("Machine probe {state}: {check} ({method} {path})"),
+        title: format!("Machine probe {state}: {check}{place} ({method} {path})"),
         body: format!(
             "Deterministic machine probe {check} {}.\nTarget: {method} {url}\nEvidence: {summary}\n{close}",
             if fired {
@@ -199,6 +207,7 @@ pub(super) fn machine_finding(
         check: check.to_owned(),
         endpoint: (!SITE_CHECKS.contains(&check))
             .then(|| format!("{} {}", method.to_ascii_uppercase(), folded_path(url))),
+        param,
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
         confirmed,
         token_kind: None,
@@ -281,10 +290,37 @@ mod tests {
     fn a_machine_finding_names_its_endpoint_unless_it_is_about_the_site() {
         let at = |check| {
             let url = "http://a.test/hives/7?sort=1";
-            machine_finding(check, "get", url, "{}", true, false).endpoint
+            machine_finding(check, "get", url, None, "{}", true, false).endpoint
         };
         assert_eq!(at("sqli").as_deref(), Some("GET /hives/:id"));
         assert_eq!((at("jwt"), at("http_smuggling")), (None, None));
+    }
+
+    #[test]
+    fn machine_finding_names_its_parameter() {
+        let (long, cut) = ("n".repeat(200), format!(" in {}...", "n".repeat(57)));
+        for (param, place) in [
+            (Some("q"), " in q"),
+            // The field of a JSON body, and one a form encoded.
+            (Some("/user/name"), " in /user/name"),
+            (Some("user%5Bname%5D"), " in user[name]"),
+            // The site picks the name.
+            (Some("a\n## b\u{1b}c"), " in a ## b c"),
+            (Some("a%0A%0A# b"), " in a # b"),
+            (Some(&long), &cut),
+            (Some("\n"), ""),
+            (None, ""),
+        ] {
+            let url = "http://a.test/hives?q=1";
+            let found = machine_finding("sqli", "GET", url, param, "{}", true, false);
+            assert_eq!(
+                found.title,
+                format!("Machine probe fired: sqli{place} (GET /hives)")
+            );
+        }
+        // Two names with the same start are two parameters.
+        let whole = machine_finding("sqli", "GET", "/", Some(&long), "{}", true, false);
+        assert_eq!(whole.param, Some(long));
     }
 
     #[test]

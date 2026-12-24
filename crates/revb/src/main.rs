@@ -1,6 +1,7 @@
 mod flags;
 mod install;
 mod launch;
+mod md;
 mod result;
 mod upgrade;
 
@@ -27,7 +28,8 @@ const USAGE: &str = "revb: drive Rever Browser
                                  execute a JSON array of calls; --last prints
                                  only the final result or the failed step
   revb eval <file.js | ->        evaluate JavaScript in the current page
-  revb md <url>                  open a page and print Markdown
+  revb md <url>                  print a page as Markdown. Outside Rever it is read
+                                 in a tab of its own, which closes afterwards
   revb endpoint                  show socket path, version and pid
   revb install [--dry-run]       link ~/.local/bin/revb to this app's revb and
                                  write the rever skill for Claude Code and Codex
@@ -127,12 +129,27 @@ fn first_sentence(description: &str) -> String {
     }
 }
 
+/// One tool of the catalog. The app answers for a tool that is unknown or closed to this
+/// caller as it would for a call of it.
 fn find(client: &mut ControlClient, name: &str) -> Result<Value, String> {
-    client
-        .list_tools()?
-        .into_iter()
+    let catalog = client.request("__catalog", json!({"tool":name}))?;
+    // An app before 0.3.8 gives every tool, whatever the arguments.
+    let mut tools = catalog["tools"].as_array().into_iter().flatten();
+    tools
         .find(|tool| tool["name"] == name)
+        .cloned()
         .ok_or_else(|| format!("no tool named {name}. Run revb list for every tool."))
+}
+
+/// What `revb call <tool>` says about arguments it cannot read. The shell is the usual
+/// reason: without the single quotes it takes the double quotes out of the JSON.
+fn not_an_object(tool: &str, why: &str) -> String {
+    format!(
+        "the arguments of revb call must be one JSON object ({why}). Put it in single quotes, \
+         so the shell leaves its double quotes in: revb call browser_click '{{\"ref\":\"r12\"}}'. \
+         Flags work too: revb call browser_click --ref r12. \
+         revb describe {tool} shows what {tool} takes."
+    )
 }
 
 fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> {
@@ -156,7 +173,8 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
     let arg = args.first().map(String::as_str);
     let value = match cmd {
         "list" | "--list" | "skill" => {
-            let mut tools = client.list_tools()?;
+            let catalog = client.request("__catalog", Value::Null)?;
+            let mut tools = catalog["tools"].as_array().cloned().unwrap_or_default();
             tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             let mut lines = Vec::new();
             if cmd == "skill" {
@@ -175,6 +193,11 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                     format!("{name}\t{text}")
                 });
             }
+            if let Some(closed) = catalog["closed"].as_u64() {
+                lines.push(format!(
+                    "{closed} more tools are closed to agents outside Rever. Ask the user to do that step in Rever, or the agent inside it."
+                ));
+            }
             return Ok(lines.join("\n"));
         }
         "describe" => {
@@ -188,11 +211,16 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                 flags if flags[0].starts_with("--") => {
                     flags::parse(&find(&mut client, name)?["inputSchema"], flags)?
                 }
-                [raw] => serde_json::from_str(raw).map_err(|e| e.to_string())?,
-                _ => return Err("revb call takes one JSON object or --key value flags".into()),
+                [raw] => {
+                    serde_json::from_str(raw).map_err(|e| not_an_object(name, &e.to_string()))?
+                }
+                more => {
+                    let why = format!("the shell gave revb {} words", more.len());
+                    return Err(not_an_object(name, &why));
+                }
             };
             if !input.is_object() {
-                return Err("revb call takes a JSON object".into());
+                return Err(not_an_object(name, "this is other JSON"));
             }
             result::call(&mut client, name, input, &ep.token)?
         }
@@ -237,6 +265,10 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
         }
         "md" => {
             let url = arg.ok_or("usage: revb md <url>")?;
+            if !inside_app() {
+                let read = md::read(&mut client, url, &ep.token, md::LIMIT)?;
+                return Ok(format_value(&read));
+            }
             result::call(
                 &mut client,
                 "browser_navigate",

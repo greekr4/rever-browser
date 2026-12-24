@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Empty, Entity, Focusable, KeyDownEvent, SharedString, Subscription, Window, div,
+    App, Context, Empty, Entity, FocusHandle, Focusable, KeyDownEvent, Subscription, Window, div,
     prelude::*, px, rgba,
 };
 use rever_ui_kit::text_input::{SelectAll, Submitted, TextInput};
@@ -20,6 +20,10 @@ pub struct FindOptions {
     pub forward: bool,
     pub find_next: bool,
 }
+
+/// How many matches are counted and can be reached. A host that found more answers with a
+/// larger total and the bar shows `1,000+`.
+pub const COUNT_LIMIT: u32 = 1_000;
 
 /// The live match count: which match is selected, out of how many.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,11 +105,17 @@ impl FindState {
         tab_id
     }
 
-    /// A `found-in-page` event of tab `tab_id`. Only the active tab is listened to, and
-    /// only while the bar is open.
-    pub fn found(&mut self, active: Option<&str>, tab_id: &str, result: FindResult) {
+    /// A `found-in-page` event of tab `tab_id`, or `None` while a search for a new text is
+    /// under way and has no count. Only the active tab is listened to, and only while the
+    /// bar is open.
+    pub fn found(
+        &mut self,
+        active: Option<&str>,
+        tab_id: &str,
+        result: impl Into<Option<FindResult>>,
+    ) {
         if self.open && active == Some(tab_id) {
-            self.result = Some(result);
+            self.result = result.into();
         }
     }
 
@@ -119,13 +129,26 @@ impl FindState {
                 .is_some_and(|tab| !tab.is_empty() && active != Some(tab))
     }
 
-    /// The "3/12" next to the field; empty while there is no query.
+    /// The "3/12" next to the field; empty while there is no query or no answer to it.
     pub fn count_label(&self) -> String {
-        if self.query.is_empty() {
+        let Some(FindResult { active, total }) = self.result.filter(|_| !self.query.is_empty())
+        else {
             return String::new();
-        }
-        let (active, total) = self.result.map_or((0, 0), |r| (r.active, r.total));
-        format!("{active}/{total}")
+        };
+        let more = if total > COUNT_LIMIT { "+" } else { "" };
+        format!(
+            "{}/{}{more}",
+            grouped(active),
+            grouped(total.min(COUNT_LIMIT))
+        )
+    }
+}
+
+/// `1000` as `1,000`: no number here is longer than [`COUNT_LIMIT`].
+fn grouped(number: u32) -> String {
+    match number / 1_000 {
+        0 => number.to_string(),
+        thousands => format!("{thousands},{:03}", number % 1_000),
     }
 }
 
@@ -146,7 +169,7 @@ impl FindBar {
     pub fn new(host: Rc<dyn FindHost>, look: LookFn, cx: &mut Context<Self>) -> Self {
         // The placeholder is drawn by `render`, in the language of each render; the
         // field would keep the one it was made with.
-        let input = cx.new(|cx| TextInput::new("", cx));
+        let input = cx.new(|cx| TextInput::new("", cx).ellipsis());
         // The field tells of every change, cursor moves included: `onChange` is the text
         // differing from the query.
         let changed = cx.observe(&input, |this, input, cx| {
@@ -215,8 +238,13 @@ impl FindBar {
         }
     }
 
-    /// The host calls this for every `found-in-page` event of any tab.
-    pub fn found_in_page(&mut self, tab_id: &str, result: FindResult, cx: &mut Context<Self>) {
+    /// The host calls this for every `found-in-page` event of any tab ([`FindState::found`]).
+    pub fn found_in_page(
+        &mut self,
+        tab_id: &str,
+        result: impl Into<Option<FindResult>>,
+        cx: &mut Context<Self>,
+    ) {
         self.state.found(self.active_id.as_deref(), tab_id, result);
         cx.notify();
     }
@@ -239,13 +267,20 @@ impl FindBar {
     }
 
     /// Go to the next or the previous match of the current query.
-    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let query = self.state.query.clone();
         let options = FindOptions {
             forward,
             find_next: true,
         };
         self.do_find(&query, Some(options), cx);
+    }
+}
+
+/// The field's focus: the bar has no other.
+impl Focusable for FindBar {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
     }
 }
 
@@ -258,7 +293,8 @@ impl Render for FindBar {
             // Dispatched once this frame is drawn, when the field is there to take it.
             window.dispatch_action(Box::new(SelectAll), cx);
         }
-        let tokens = Tokens::resolve((self.look)(cx).theme_mode, window);
+        let look = (self.look)(cx);
+        let tokens = Tokens::resolve(look.theme_mode, window);
         let theme = tokens.theme;
 
         // `.toolbar-btn` on a plain `button`.
@@ -278,7 +314,7 @@ impl Render for FindBar {
                 .line_height(px(12.0))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .tooltip(tooltip(SharedString::new_static(title), &tokens))
+                .tooltip(tooltip(look.lang.t(title), &tokens))
                 .child(label)
         };
 
@@ -361,15 +397,15 @@ impl Render for FindBar {
                     .child(self.state.count_label()),
             )
             .child(
-                button("find-prev", "↑", "Previous match (Shift+Enter)")
+                button("find-prev", "↑", "find.previous")
                     .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
             )
             .child(
-                button("find-next", "↓", "Next match (Enter)")
+                button("find-next", "↓", "find.next")
                     .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
             )
             .child(
-                button("find-close", "✕", "Close (Esc)")
+                button("find-close", "✕", "find.close")
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .into_any_element()
@@ -533,8 +569,28 @@ mod tests {
         assert_eq!(state.count_label(), "");
         state.query = "rust".into();
         assert_eq!(state.count_label(), "3/12");
-        state.result = None;
+        state.result = Some(FindResult {
+            active: 0,
+            total: 0,
+        });
         assert_eq!(state.count_label(), "0/0");
+        // Nothing was answered yet: that is not "no match".
+        state.result = None;
+        assert_eq!(state.count_label(), "");
+    }
+
+    #[test]
+    fn count_label_says_when_there_are_more_matches_than_counted() {
+        let mut state = open_on("t1");
+        state.query = "e".into();
+        for (active, total, label) in [
+            (999, 1_000, "999/1,000"),
+            (1, 1_001, "1/1,000+"),
+            (1_000, 1_001, "1,000/1,000+"),
+        ] {
+            state.result = Some(FindResult { active, total });
+            assert_eq!(state.count_label(), label);
+        }
     }
 }
 
@@ -761,7 +817,7 @@ mod view_tests {
         let count = |bar: &Entity<FindBar>, cx: &mut VisualTestContext| {
             bar.read_with(cx, |bar, _| bar.state().count_label())
         };
-        assert_eq!(count(&bar, cx), "0/0");
+        assert_eq!(count(&bar, cx), "");
         bar.update(cx, |bar, cx| {
             bar.found_in_page(
                 "t2",
@@ -815,7 +871,7 @@ mod view_tests {
         assert_eq!(query(&bar, cx), "rust");
         // Opening alone searches nothing, and there is no count yet.
         assert_eq!(calls(&host), []);
-        assert_eq!(bar.read_with(cx, |bar, _| bar.state().count_label()), "0/0");
+        assert_eq!(bar.read_with(cx, |bar, _| bar.state().count_label()), "");
         // The old query is selected: typing replaces it.
         cx.simulate_input("g");
         cx.run_until_parked();
@@ -829,7 +885,7 @@ mod view_tests {
         bar.update(cx, |bar, cx| bar.set_query("rust", cx));
         cx.run_until_parked();
         assert_eq!(calls(&host), []);
-        assert_eq!(bar.read_with(cx, |bar, _| bar.state().count_label()), "0/0");
+        assert_eq!(bar.read_with(cx, |bar, _| bar.state().count_label()), "");
         // The field holds it: Enter searches for it, typing goes on from its end.
         cx.simulate_keystrokes("enter");
         assert_eq!(calls(&host), [find("t1", "rust", Some((true, true)))]);

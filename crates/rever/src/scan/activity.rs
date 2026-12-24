@@ -61,7 +61,7 @@ pub(super) struct Scene<'a> {
     pub at: u32,
     /// Tokens the scan spent so far.
     pub tokens: u64,
-    /// The agent of a tab index.
+    /// The agent of a tab, by the number of the tab.
     pub agent_of_tab: &'a dyn Fn(usize) -> Option<u32>,
     /// The agent of the event's `page`, for a `worker_start`.
     pub page_agent: Option<u32>,

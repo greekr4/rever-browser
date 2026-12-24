@@ -21,7 +21,7 @@ use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::{port_key, scope_key};
 use rever_tool_profile::risky_tools::own_cli_calls;
-use rever_tools_api::tool::ToolDef;
+use rever_tools_api::tool::{TabRef, ToolDef};
 use rever_tools_browser::explore_ledger::{PAGE_CAP, PageClaim, PageState, page_key as shape_of};
 use rever_tools_browser::explore_share::ExploreShare;
 use rever_tools_redteam::findings::{Finding, MachineFinding, merge_reported, reported};
@@ -29,6 +29,8 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
+use crate::scan_analysts::{Answers, add_calls, add_suspicions};
+use crate::scan_report::{scrub, seen_in};
 
 mod activity;
 mod checks;
@@ -36,18 +38,22 @@ mod endpoints;
 /// Measures the machine probes against the loopback vuln lab.
 #[cfg(test)]
 mod lab;
+mod leads;
 mod log;
 mod novelty;
 mod own_site;
 mod probes;
 mod prompts;
+mod roles;
 mod run_log;
+#[cfg(test)]
+mod second_round_tests;
 
 pub(crate) use activity::endpoint as activity_endpoint;
 pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
+pub(crate) use leads::NamedCall;
 pub use own_site::{asks_for_checks, explore_confirmed, is_own_site, is_real_site};
-pub(crate) use probes::{ProbeOutcomes, run_probes};
 #[cfg(test)]
 pub(crate) use run_log::Scratch;
 
@@ -56,25 +62,27 @@ use endpoints::{
     api_endpoints, calls_of, capture_note, connected_hosts, merge_query_endpoints, page_key,
     page_templates, parse_links, path_of, template_masks,
 };
+use leads::{Lead, SecondRound};
 use log::{
-    failed_checks, finding_saved, finding_title, machine_finding, named_tab, shell_summary,
-    short_tag, tool_action,
+    failed_checks, finding_saved, finding_title, machine_finding, shell_summary, short_tag,
+    tool_action,
 };
 use probes::{
-    BODY_FIELD_CAP, Probe, ProbePlan, body_fields, by_token_kind, probe_candidate, probe_confirmed,
-    probe_fired, probe_plan,
+    BODY_FIELD_CAP, Probe, ProbePlan, ProbeRun, body_fields, by_token_kind, probe_candidate,
+    probe_confirmed, probe_fired, probe_plan,
 };
 use prompts::{
     PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, explore_prompt,
-    path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
+    lead_prompt, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
 };
+pub(crate) use roles::Role;
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
 /// at once hit the model API's rate limits in the 2026-11-25 measurement and again on
 /// 2026-11-30 (180 retries in one scan, 11 probe sessions that never got a turn), so it
 /// starts at 4 and gets narrower while that happens, down to [`MIN_PARALLEL`].
 /// `REVER_SCAN_PARALLEL` sets the starting size, to measure one against another.
-static MAX_PARALLEL: LazyLock<usize> = LazyLock::new(|| PARALLEL_SET.unwrap_or(4));
+const MAX_PARALLEL: usize = 4;
 /// The pool size `REVER_SCAN_PARALLEL` sets, when it does.
 static PARALLEL_SET: LazyLock<Option<usize>> = LazyLock::new(|| {
     std::env::var("REVER_SCAN_PARALLEL")
@@ -136,7 +144,12 @@ const EXPLORE_IDLE: Duration = Duration::from_secs(3 * 60);
 /// Explore workers at once, one per agent tab. Each one paints its tab (about 120MB
 /// of GPU memory) and runs a CLI child next to it. Five is the owner's choice of
 /// 2026-12-14.
+///
+/// It is what a scan starts with when the user did not say how many run at once
+/// ([`ScanRun::set_agents`]). Their number has no upper bound.
 const EXPLORE_PARALLEL: usize = 5;
+/// What the empty field for the number of agents shows: [`EXPLORE_PARALLEL`].
+pub(crate) const AGENTS_PLACEHOLDER: &str = "5";
 /// Page actions in a row that found no new endpoint for the page
 /// ([`novelty::novelty_key`]) before its explore worker ends.
 pub const FRUITLESS_ACTIONS: u8 = 6;
@@ -201,7 +214,7 @@ struct ShapeRun {
 }
 /// The page budget a Red Team scan starts with when the dialog's field is empty. It
 /// probes each page with a model.
-pub(crate) const RED_TEAM_PAGES: u32 = 8;
+const RED_TEAM_PAGES: u32 = 8;
 /// The pages an API Scan without model workers watches when no limit was given. It
 /// opens a tab for each of them at once.
 const WATCH_PAGES: u32 = 16;
@@ -220,21 +233,15 @@ pub fn pages_placeholder(purpose: ScanPurpose) -> String {
     default_pages(purpose).map_or_else(|| "all".to_owned(), |pages| pages.to_string())
 }
 
-/// The page budget a Red Team scan of `target` starts with when the field is empty.
-/// A trusted host (loopback, a lab target, or a verified-owned host) has none, so
-/// the scan sweeps every page it finds, the same as a loopback scan; an external
-/// host keeps the bounded budget, unchanged from before.
-pub fn redteam_default_pages(target: &str) -> Option<u32> {
-    let address = rever_core::address::normalize_address(target);
-    if is_loopback_host(&address) || rever_scope::fence::is_lab_host(&address) {
-        None
-    } else {
-        Some(RED_TEAM_PAGES)
-    }
+/// The page budget a Red Team scan of `target` starts with when the field is empty:
+/// the same for every host. A trusted host has a limit too, because the scan opens a
+/// tab for each page at once.
+pub fn redteam_default_pages(_target: &str) -> Option<u32> {
+    default_pages(ScanPurpose::RedTeam)
 }
 
-/// The empty-field page placeholder for a Red Team scan of `target`: `all` for a
-/// trusted host, the page budget otherwise.
+/// The empty-field page placeholder for a Red Team scan of `target`: the page budget
+/// it starts with.
 pub fn redteam_pages_placeholder(target: &str) -> String {
     redteam_default_pages(target).map_or_else(|| "all".to_owned(), |pages| pages.to_string())
 }
@@ -382,6 +389,19 @@ impl Drop for LabHostsForTest {
         rever_scope::fence::clear_lab_hosts();
         rever_scope::fence::clear_owned_hosts();
     }
+}
+
+/// An exploring API scan that waits for two of its tabs: `load` is to load `page` and
+/// `read` is to give the links of its page.
+#[cfg(test)]
+pub(crate) fn waiting_for_tabs_for_test(load: usize, page: &str, read: usize) -> ScanRun {
+    let mut scan = ScanRun::api_scan(page, 5);
+    scan.set_explore(true, false);
+    scan.phase = Phase::Workers;
+    scan.slots = vec![load, read];
+    scan.loading.insert(load, page.to_owned());
+    scan.collecting.insert(read);
+    scan
 }
 
 /// A lab host off loopback for tests: a site no other test of this crate names.
@@ -589,7 +609,7 @@ struct AgentTab {
 pub struct ScanAgent {
     /// A1, A2 and on: given when the tab joined the scan and never given again.
     pub number: u32,
-    /// The tab's index in `browser_tabs`.
+    /// The tab's number.
     pub tab: usize,
     /// The page the tab was given last.
     pub page: String,
@@ -653,6 +673,8 @@ struct Job {
     attempts: u8,
     /// Tokens explore workers spent on this page, its retries included.
     tokens: u64,
+    /// The one thing the worker is there for, in an API scan's second round.
+    lead: Option<Lead>,
 }
 
 impl Job {
@@ -661,6 +683,7 @@ impl Job {
             url,
             attempts: 0,
             tokens: 0,
+            lead: None,
         }
     }
 }
@@ -990,8 +1013,7 @@ pub enum ScanAction {
     /// Write the report of what was found and hand it back with
     /// [`ScanRun::set_report`]; the app holds the findings.
     ExportReport,
-    /// Run these probes as they are and hand the outcomes back, in order, with
-    /// [`ScanRun::set_probe_outcomes`]; the app holds the tools.
+    /// Run these probes as they are with [`ScanRun::run_probes`]; the app holds the tools.
     RunProbes(Vec<Probe>),
     /// Persist these deterministic machine-probe hits as candidate findings now
     /// (the app holds the store), so a model worker cut off at its deadline cannot
@@ -999,10 +1021,13 @@ pub enum ScanAction {
     PersistFindings(Vec<MachineFinding>),
     /// The scan finished; close the tabs it opened for its pages.
     CloseScanTabs,
-    /// Read the links of the page in this tab (its index in `browser_tabs`) and hand
-    /// them back with [`ScanRun::links_collected`]. An API scan finds its pages this way.
+    /// Read the links of the page in the tab with this number and hand them back with
+    /// [`ScanRun::links_collected`]. An API scan finds its pages this way.
     CollectLinks(usize),
-    /// Load this page into the scan's tab at this index, which an explore worker left,
+    /// Read the site's scripts and hand the calls they name and no page made back with
+    /// [`ScanRun::analysts_ended`].
+    ReadSource,
+    /// Load this page into the scan's tab with this number, which an explore worker left,
     /// and report it with [`ScanRun::tab_opened`]. An exploring scan reuses its tabs
     /// instead of opening one per page.
     LoadInTab(usize, String),
@@ -1075,6 +1100,9 @@ pub struct ScanRun {
     /// Phases and workers that did not do what they were for, so a scan that
     /// quietly did nothing does not read as a clean one.
     pub warnings: u32,
+    /// Probes that failed or were refused, and sessions that did not start or were stopped
+    /// at their time cap.
+    pub missed: usize,
     /// A worker's `revb` call could not start (exit 127): every model session is
     /// blind, so the report says the scan is incomplete instead of reading clean.
     tools_unavailable: bool,
@@ -1085,7 +1113,8 @@ pub struct ScanRun {
     pause_until: Option<Instant>,
     /// The one-line tool signatures the app adds to every prompt ([`tool_cards`]).
     tool_cards: String,
-    /// Each page's tab index in `browser_tabs`, once the app opened the tab.
+    /// The number of each page's tab, once the app opened it. A tab keeps its number
+    /// (`t12` in `browser_tabs`) when one in front of it closes.
     tab_of: std::collections::HashMap<String, usize>,
     /// For each endpoint waiting for its probes: where its probes are in the list
     /// the app was given, and whether it has a check that needs a model whatever
@@ -1095,6 +1124,8 @@ pub struct ScanRun {
     probe_notes: std::collections::HashMap<String, String>,
     /// The check behind each probe the app was given, in the same order.
     probe_checks: Vec<&'static str>,
+    /// The parameter each of them writes into, when it takes one.
+    probe_params: Vec<Option<String>>,
     /// The kinds of token a session was already told about ([`by_token_kind`]).
     token_kinds: std::collections::HashSet<String>,
     /// Per endpoint the machine probed: the checks that fired in it (empty when none
@@ -1108,6 +1139,8 @@ pub struct ScanRun {
     models: Vec<(String, bool)>,
     /// The escalation was told that its time is almost over ([`Self::ask_to_save`]).
     told_to_save: bool,
+    /// The machine's probes: the thread that sends them and what it found.
+    probe_run: ProbeRun,
     /// The machine is running the probes and the hidden-path sweep still has to start.
     sweep_pending: bool,
     /// Machine-probe hits built in [`ScanRun::set_probe_outcomes`], waiting for the
@@ -1129,6 +1162,9 @@ pub struct ScanRun {
     /// Epoch milliseconds the API scan started at: a page call recorded before it may
     /// be a Red Team sweep's (`scan_report::api_shelf`). 0 for a Red Team scan.
     pub since_ms: u64,
+    /// Epoch milliseconds the scan started at, whatever its purpose: a finding of another
+    /// site that was stored before it is not of this scan.
+    pub started_ms: u64,
     pub log: Vec<ScanLine>,
     /// The scan view's activity log, written from the same events as the log file.
     pub activity: ActivityLog,
@@ -1206,7 +1242,10 @@ pub struct ScanRun {
     end_why: Option<String>,
     /// What the explore workers share: the app's own once it calls [`ScanRun::set_share`].
     share: Arc<ExploreShare>,
-    /// The tabs an exploring scan drives, at most [`EXPLORE_PARALLEL`]. A page waits
+    /// How many agents run at once, as the user set it. `None` takes the number each
+    /// phase starts with: [`EXPLORE_PARALLEL`] or [`MAX_PARALLEL`].
+    agents: Option<usize>,
+    /// The tabs an exploring scan drives, at most one per agent. A page waits
     /// for one of them to be free, or gets a new one while the scan holds fewer.
     slots: Vec<usize>,
     /// Scan tabs that went away (the user closed them). They still count toward the
@@ -1235,6 +1274,14 @@ pub struct ScanRun {
     passed: Vec<String>,
     /// What the explore bookkeeping asks of the app, handed over on the next pump.
     explore_actions: Vec<ScanAction>,
+    /// What the explorers left open, handed out again.
+    second: SecondRound,
+    /// What the scan's analysts found by reading ([`crate::scan_analysts`]).
+    pub(crate) analysis: rever_scan_report::Analysis,
+    /// The scripts the source analyst read.
+    pub(crate) scripts_read: std::collections::HashSet<String>,
+    /// The pieces of scripts it answered.
+    pub(crate) pieces_read: std::collections::HashSet<String>,
 }
 
 /// How the orchestrator spawns sessions: (prompt, label) → a live session.
@@ -1252,12 +1299,13 @@ pub fn orchestrator_intensity(level: &str) -> &'static str {
 }
 
 impl ScanRun {
-    pub fn new(target: &str, pages: u32, intensity: &str) -> Self {
+    /// `pages` is the most pages the scan takes, and `None` is no limit.
+    pub fn new(target: &str, pages: impl Into<Option<u32>>, intensity: &str) -> Self {
         let aggressive = is_loopback_host(target);
         Self {
             purpose: ScanPurpose::RedTeam,
             target: rever_core::address::normalize_address(target),
-            pages: Some(pages),
+            pages: pages.into(),
             intensity: intensity.to_owned(),
             aggressive,
             own_mark: None,
@@ -1271,20 +1319,24 @@ impl ScanRun {
             opened: Vec::new(),
             findings: 0,
             warnings: 0,
+            missed: 0,
             tools_unavailable: false,
-            parallel: *MAX_PARALLEL,
+            parallel: PARALLEL_SET.unwrap_or(MAX_PARALLEL),
+            agents: *PARALLEL_SET,
             pause_until: None,
             tool_cards: String::new(),
             tab_of: Default::default(),
             probe_plan: Vec::new(),
             probe_notes: Default::default(),
             probe_checks: Vec::new(),
+            probe_params: Vec::new(),
             token_kinds: Default::default(),
             probe_fired: Default::default(),
             cuts: Vec::new(),
             refusals: Vec::new(),
             models: Vec::new(),
             told_to_save: false,
+            probe_run: ProbeRun::default(),
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
             report: String::new(),
@@ -1297,6 +1349,7 @@ impl ScanRun {
             site_map_len: 0,
             site_calls: crate::scan_report::SiteCalls::default(),
             since_ms: 0,
+            started_ms: crate::app::now_ms(),
             log: Vec::new(),
             activity: ActivityLog::default(),
             tabs: Vec::new(),
@@ -1348,6 +1401,10 @@ impl ScanRun {
             explore_queued: 0,
             passed: Vec::new(),
             explore_actions: Vec::new(),
+            second: SecondRound::default(),
+            analysis: Default::default(),
+            scripts_read: Default::default(),
+            pieces_read: Default::default(),
         }
     }
 
@@ -1380,20 +1437,30 @@ impl ScanRun {
     pub fn set_explore(&mut self, on: bool, confirmed: bool) {
         self.explore =
             on && self.purpose == ScanPurpose::ApiScan && may_explore(&self.target, confirmed);
-        // An exploring scan starts with one worker per agent tab, any other at the
-        // probe workers' size, unless `REVER_SCAN_PARALLEL` set one. A rate limit
-        // halves it from there.
-        self.parallel = match *PARALLEL_SET {
-            Some(size) => size,
-            None if self.explore => EXPLORE_PARALLEL,
-            None => *MAX_PARALLEL,
-        };
+        // A rate limit halves it from here.
+        self.parallel = self.pool_size();
         // A scan without workers opens all its pages at once, so it keeps a limit. It
         // sends no form, so a yes to that ends with it.
         if !self.explore && self.purpose == ScanPurpose::ApiScan {
             self.pages = self.pages.or(Some(WATCH_PAGES));
             self.own_mark = None;
         }
+    }
+
+    /// Run `agents` agents of an API scan at once. `None` leaves the number to each phase.
+    /// `REVER_SCAN_PARALLEL` goes first, to measure one against another.
+    pub fn set_agents(&mut self, agents: Option<usize>) {
+        self.agents = PARALLEL_SET.or(agents).filter(|agents| *agents > 0);
+        self.parallel = self.pool_size();
+    }
+
+    /// The size the pool of this phase starts with.
+    fn pool_size(&self) -> usize {
+        self.agents.unwrap_or(if self.explore {
+            EXPLORE_PARALLEL
+        } else {
+            MAX_PARALLEL
+        })
     }
 
     /// How many links one read of the target's links may give: the page limit, or
@@ -1597,11 +1664,7 @@ impl ScanRun {
 
     /// How many workers run at once: one per agent at most.
     pub fn agent_slots(&self) -> usize {
-        if self.explore {
-            self.parallel.min(EXPLORE_PARALLEL)
-        } else {
-            self.parallel
-        }
+        self.parallel
     }
 
     /// The pages found so far while the scan reads its target's links, the target
@@ -1648,6 +1711,15 @@ impl ScanRun {
     /// The tab `turn` works in, when it has one.
     fn tab_of_turn(&self, turn: &Turn) -> Option<usize> {
         self.tab_of.get(turn.url.as_deref()?).copied()
+    }
+
+    /// The number of the scan's tab a call names, by its id or by its place now. For a
+    /// window of a page it is the number of the page's tab.
+    fn tab_number(&self, args: Option<&Value>) -> Option<usize> {
+        match TabRef::parse(args?.get("tab")).ok()?? {
+            TabRef::Number(number) => Some(self.share.worker_of(number as usize)),
+            TabRef::Index(place) => self.share.owner_of(place),
+        }
     }
 
     /// The agent of the tab `turn` works in.
@@ -1715,33 +1787,10 @@ impl ScanRun {
         // lands on another registrable domain queues none of its pages. Add the landed
         // site here (and to check_explore's left-site test) when that case matters.
         let site = self.site();
-        let mut found = 0;
-        for link in parse_links(text, &site, FRONTIER_LINKS) {
-            if self
-                .pages
-                .is_some_and(|max| self.explore_queued >= max as usize)
-            {
-                break;
-            }
-            let Some(shape) = shape_of(&link) else {
-                continue;
-            };
-            if self.left_out.contains(&shape)
-                || self.share.with(|ledger| ledger.page(&shape).is_none()) != Some(true)
-            {
-                continue;
-            }
-            if self.repeat_shape(&link) || self.parent_full(&link) {
-                continue;
-            }
-            // The ledger did not know the page, so a refusal means it is full.
-            if self.share.with(|ledger| ledger.add_page(&shape)) != Some(true) {
-                self.ledger_full(shape);
-                continue;
-            }
-            self.queue_page(link);
-            found += 1;
-        }
+        let found = parse_links(text, &site, FRONTIER_LINKS)
+            .into_iter()
+            .filter(|link| self.queue_new_page(link))
+            .count();
         if found > 0 {
             self.log(
                 LineKind::Phase,
@@ -1749,6 +1798,31 @@ impl ScanRun {
                 None,
             );
         }
+    }
+
+    /// Queue the page `link` when the scan does not know it and still takes pages.
+    fn queue_new_page(&mut self, link: &str) -> bool {
+        let full = |max: u32| self.explore_queued >= max as usize;
+        if self.pages.is_some_and(full) {
+            return false;
+        }
+        let Some(shape) = shape_of(link) else {
+            return false;
+        };
+        if self.left_out.contains(&shape)
+            || self.share.with(|ledger| ledger.page(&shape).is_none()) != Some(true)
+            || self.repeat_shape(link)
+            || self.parent_full(link)
+        {
+            return false;
+        }
+        // The ledger did not know the page, so a refusal means it is full.
+        if self.share.with(|ledger| ledger.add_page(&shape)) != Some(true) {
+            self.ledger_full(shape);
+            return false;
+        }
+        self.queue_page(link.to_owned());
+        true
     }
 
     /// Whether the parent of `url` ([`parent_shape`]) has its [`PAGES_PER_PARENT`]
@@ -1974,6 +2048,7 @@ impl ScanRun {
             .iter()
             .filter(|job| {
                 job.attempts == 0
+                    && job.lead.is_none()
                     && waiting(job)
                     && self
                         .repeat_groups(&job.url)
@@ -1982,7 +2057,8 @@ impl ScanRun {
             })
             .map(|job| job.url.clone())
             .collect();
-        self.queue.retain(|job| !out.contains(&job.url));
+        self.queue
+            .retain(|job| job.lead.is_some() || !out.contains(&job.url));
         // A typed page count still gets its pages: the frontier may queue others.
         self.explore_queued = self.explore_queued.saturating_sub(out.len());
         for url in out {
@@ -2097,7 +2173,7 @@ impl ScanRun {
                 .queue
                 .iter()
                 .enumerate()
-                .filter(|(at, job)| ready(job) && !fresh(*at))
+                .filter(|(at, job)| ready(job) && job.lead.is_none() && !fresh(*at))
                 .filter_map(|(_, job)| {
                     let template = templates.get(job.url.as_str())?;
                     let started = *self.started_count.get(template)?;
@@ -2199,6 +2275,7 @@ impl ScanRun {
                 continue;
             };
             if parent.is_empty()
+                || job.lead.is_some()
                 || page.origin() != target.origin()
                 || page.query().is_some()
                 || page.fragment().is_some()
@@ -2231,6 +2308,7 @@ impl ScanRun {
     /// needed while a page in the pool or the queue is on it, while it loads and
     /// while its links are read.
     fn fill_slots(&mut self, captured: &[CapturedRequest]) {
+        self.queue_leads();
         let mut checked = false;
         for slot in self.slots.clone() {
             let on_slot = |url: &String| self.tab_of.get(url) == Some(&slot);
@@ -2252,44 +2330,37 @@ impl ScanRun {
                 return;
             };
             let url = self.queue[at].url.clone();
-            self.start_page(&url);
+            if self.queue[at].lead.is_none() {
+                self.start_page(&url);
+            }
             self.loading.insert(slot, url.clone());
             self.explore_actions.push(ScanAction::LoadInTab(slot, url));
         }
         self.grow_slots();
+        // The jobs of the second round are queued after the last tab may have gone.
+        self.drop_pages_without_a_tab();
     }
 
     /// Open one more scan tab for the next waiting page while the scan holds fewer
     /// than it may: pages found after the first link read otherwise wait for the
     /// tabs it opened at the start. Tabs still opening and tabs the user closed
     /// count, and a rate limit lowers the cap. After one tab failed to open, no more
-    /// are grown, and none while [`Self::moved_at_work`].
+    /// are grown.
     fn grow_slots(&mut self) {
-        let cap = self.parallel.min(EXPLORE_PARALLEL);
+        let cap = self.agent_slots();
         let held = self.slots.len() + self.awaiting_tab.len() + self.retired_slots;
-        if self.stop || self.open_failed || held >= cap || self.moved_at_work() {
+        if self.stop || self.open_failed || held >= cap {
             return;
         }
         let Some(at) = self.next_page(self.without_a_tab()) else {
             return;
         };
         let url = self.queue[at].url.clone();
-        self.start_page(&url);
+        if self.queue[at].lead.is_none() {
+            self.start_page(&url);
+        }
         self.awaiting_tab.insert(url.clone());
         self.explore_actions.push(ScanAction::OpenTab(url));
-    }
-
-    /// Whether a page is explored in a tab that moved when one in front of it closed. Its
-    /// worker goes by the old place, and a tab that opens there would be the same worker to
-    /// the scan and to the ledger. So no tab opens until that page is done.
-    fn moved_at_work(&self) -> bool {
-        let in_queue = self.queue.iter().map(|job| &job.url);
-        self.pool
-            .iter()
-            .filter_map(|turn| turn.url.as_ref())
-            .chain(in_queue)
-            .filter_map(|url| self.tab_of.get(url))
-            .any(|tab| self.share.moved(*tab))
     }
 
     /// Whether a queued page has no tab yet: none holds it, loads it or is opening for it.
@@ -2317,6 +2388,12 @@ impl ScanRun {
             self.mark_tile(&url, TabStatus::Opening, 0);
             self.queue.push_back(Job::new(url));
         }
+    }
+
+    /// Whether a tab still has to load a page or to give its links: no scan ends before.
+    #[cfg(test)]
+    pub(crate) fn waits_for_a_tab(&self) -> bool {
+        !self.loading.is_empty() || !self.collecting.is_empty()
     }
 
     fn is_loading(&self, url: &str) -> bool {
@@ -2400,11 +2477,18 @@ impl ScanRun {
     }
 
     pub fn stop(&mut self) {
+        if self.phase == Phase::Probing && !self.stop {
+            self.log(
+                LineKind::Phase,
+                "Stop requested: the checks under way end first",
+                None,
+            );
+        }
         self.stop = true;
+        self.probe_run.stop();
     }
 
     /// Whether the scan was told to stop.
-    #[cfg(test)]
     pub fn stop_asked(&self) -> bool {
         self.stop
     }
@@ -2412,6 +2496,53 @@ impl ScanRun {
     /// A phase line from the app, e.g. how the report's summaries went.
     pub fn note(&mut self, text: impl Into<String>) {
         self.log(LineKind::Phase, text, None);
+    }
+
+    /// Take in what the analysts of the step `who` answered.
+    pub(crate) fn analysts_ended(&mut self, who: &'static str, mut answers: Answers) {
+        // A step that was stopped ends before it holds its calls against the traffic.
+        let seen = self.api_seen();
+        answers
+            .calls
+            .retain(|call| !seen_in(&seen, &call.method, &call.url));
+        // The report shows where each call stands.
+        for call in &mut answers.calls {
+            call.script = scrub(&call.script);
+        }
+        if answers.asked > 0 {
+            self.note(answers.log_line(who));
+        }
+        self.tokens_total += answers.tokens;
+        for model in answers.models {
+            if !self.models.iter().any(|(known, _)| *known == model) {
+                self.models.push((model, false));
+            }
+        }
+        let calls: Vec<String> = answers
+            .calls
+            .iter()
+            .map(|call| format!("{} {}", call.method, call.url))
+            .collect();
+        self.record(
+            "analysts",
+            json!({
+                "step": who,
+                "sessions": answers.asked,
+                "answered": answers.answered,
+                "dropped": answers.dropped,
+                "suspicions": answers.suspicions.len(),
+                "calls": calls,
+                "named": answers.named.iter().map(|named| &named.call).collect::<Vec<_>>(),
+                "tokens": answers.tokens,
+                "error": answers.failed,
+            }),
+        );
+        self.scripts_read.extend(answers.scripts);
+        self.pieces_read.extend(answers.pieces);
+        // A script whose sessions failed is read again in the next round.
+        add_suspicions(&mut self.analysis.suspicions, answers.suspicions);
+        add_calls(&mut self.analysis.calls, answers.calls);
+        self.source_read(answers.named);
     }
 
     /// Whether the process `pid` is the CLI of one of the scan's sessions, or one that CLI
@@ -2432,8 +2563,8 @@ impl ScanRun {
             .any(|turn| !turn.done && turn.url.as_deref() == Some(url))
     }
 
-    /// The app opened the page's tab: its index in `browser_tabs`. `None` when the tab
-    /// could not be opened, which drops the page from the scan.
+    /// The app opened the page's tab: its number. `None` when the tab could not be opened,
+    /// which drops the page from the scan.
     pub fn tab_opened(&mut self, url: &str, tab: Option<usize>) {
         self.awaiting_tab.remove(url);
         match tab {
@@ -2445,7 +2576,7 @@ impl ScanRun {
                 if self.phase == Phase::ApiDiscover && url == self.target {
                     self.start_reads = Some(StartReads::new(Instant::now()));
                 }
-                if self.explore && !self.slots.contains(&tab) && self.slots.len() < EXPLORE_PARALLEL
+                if self.explore && !self.slots.contains(&tab) && self.slots.len() < self.pool_size()
                 {
                     self.slots.push(tab);
                 }
@@ -2459,13 +2590,13 @@ impl ScanRun {
             None if self.is_loading(url) => {
                 // The page did not load (a bad URL, or the app did not answer): the
                 // page is dropped and its tab takes the next page.
-                self.queue.retain(|job| job.url != url);
+                self.drop_job(url);
                 self.loading.retain(|_, loading| loading != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("load tab", Some(format!("{url}: the page did not load")));
             }
             None => {
-                self.queue.retain(|job| job.url != url);
+                self.drop_job(url);
                 self.loading.retain(|_, loading| loading != url);
                 self.mark_tile(url, TabStatus::Failed, 0);
                 self.unanswered("open tab", Some(format!("{url}: the tab was not opened")));
@@ -2477,6 +2608,17 @@ impl ScanRun {
                     self.start_report();
                 }
             }
+        }
+    }
+
+    /// The page `url` did not open: its job leaves the queue.
+    fn drop_job(&mut self, url: &str) {
+        let (out, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|job| job.url == url);
+        self.queue = kept.into();
+        for lead in out.into_iter().filter_map(|job| job.lead) {
+            self.lead_failed(url, &lead);
         }
     }
 
@@ -2500,28 +2642,47 @@ impl ScanRun {
     }
 
     /// With every scan tab gone and none opening, a page that has no tab will never
-    /// get one: drop it, so the scan can end.
+    /// get one: drop it, so the scan can end. What a job of the second round was for is
+    /// open again.
     fn drop_pages_without_a_tab(&mut self) {
         if !self.explore || !self.slots.is_empty() || !self.awaiting_tab.is_empty() {
             return;
         }
-        let dropped: Vec<String> = self
-            .queue
-            .iter()
-            .filter(|job| !self.tab_of.contains_key(&job.url))
-            .map(|job| job.url.clone())
-            .collect();
-        self.queue.retain(|job| !dropped.contains(&job.url));
-        for url in &dropped {
-            self.mark_tile(url, TabStatus::Failed, 0);
+        let (kept, dropped): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|job| self.tab_of.contains_key(&job.url));
+        self.queue = kept.into();
+        for job in dropped {
+            self.mark_tile(&job.url, TabStatus::Failed, 0);
+            if let Some(lead) = job.lead {
+                self.lead_failed(&job.url, &lead);
+            }
         }
+    }
+
+    /// Run what [`ScanAction::RunProbes`] asks for on a thread, with the tools of the app.
+    /// `wake` is called when the thread is done: the next pump takes the outcomes.
+    pub fn run_probes(
+        &self,
+        probes: Vec<Probe>,
+        context: Arc<rever_tools_api::tool::ToolContext>,
+        registry: fn() -> rever_tools_api::tool::ToolRegistry,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        self.probe_run.start(probes, context, registry, wake);
+    }
+
+    /// Whether every scan tab is gone and no new one opens ([`Self::grow_slots`]).
+    fn no_tab_comes(&self) -> bool {
+        let none = self.slots.is_empty() && self.awaiting_tab.is_empty();
+        none && (self.open_failed || self.retired_slots >= self.agent_slots())
     }
 
     /// The app ran the probes ([`ScanAction::RunProbes`]): one outcome each, in the
     /// order they were given. An endpoint where one fired or reported a candidate
     /// gets a model probe and is told what the probe found. Where neither
     /// happened there is nothing left for a session to confirm.
-    pub fn set_probe_outcomes(&mut self, outcomes: Vec<Result<String, String>>) {
+    fn set_probe_outcomes(&mut self, outcomes: Vec<Result<String, String>>) {
         if self.phase != Phase::Probing {
             return;
         }
@@ -2576,7 +2737,8 @@ impl ScanRun {
                         .split_once(' ')
                         .unwrap_or(("GET", endpoint.as_str()));
                     let confirmed = hit && probe_confirmed(result);
-                    // The store keeps the first of a check and an endpoint, so hits go first.
+                    let param = self.probe_params.get(at).and_then(Option::as_deref);
+                    // The store keeps the first of a check and its place, so hits go first.
                     let at = if hit {
                         hits
                     } else {
@@ -2585,7 +2747,7 @@ impl ScanRun {
                     hits += usize::from(hit);
                     self.pending_machine_findings.insert(
                         at,
-                        machine_finding(check, method, url, result, hit, confirmed),
+                        machine_finding(check, method, url, param, result, hit, confirmed),
                     );
                 }
             }
@@ -2614,6 +2776,7 @@ impl ScanRun {
         self.queue
             .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
         let (refused, why) = (failed.len(), failed_checks(&failed));
+        self.missed += refused;
         self.trace(format!(
             "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed. {why}"
         ));
@@ -2638,7 +2801,7 @@ impl ScanRun {
         for (kind, tags, part) in by_token_kind(result) {
             let hit = probe_fired(&part) == Some(true);
             // Only what the check has proven is a hit, so that is confirmed.
-            let mut finding = machine_finding("jwt", method, url, &part, hit, hit);
+            let mut finding = machine_finding("jwt", method, url, None, &part, hit, hit);
             finding.tags.extend(tags);
             finding.token_kind = Some(kind.clone());
             self.pending_machine_findings.push(finding);
@@ -2741,6 +2904,7 @@ impl ScanRun {
     }
 
     fn log_line(&mut self, kind: LineKind, text: String, tab: Option<String>, agent: Option<u32>) {
+        self.missed += usize::from(kind == LineKind::Error);
         self.record(
             "log",
             json!({ "kind": format!("{kind:?}").to_lowercase(), "text": text, "tab": tab, "agent": agent }),
@@ -2811,7 +2975,7 @@ impl ScanRun {
                         turn.pending_calls.push(json!({
                             "worker": worker,
                             "tool": tool,
-                            "tab": field("tab"),
+                            "tab": self.tab_number(args.as_ref()),
                             "ref": field("ref"),
                             "args": args.as_ref().map(run_log::scrub_args),
                         }));
@@ -2837,8 +3001,7 @@ impl ScanRun {
                         let own = turn.url.as_ref().and_then(|url| self.tab_of.get(url));
                         let stray = calls.iter().any(|(tool, args)| {
                             tool.starts_with("browser_")
-                                && named_tab(args.as_ref()).map(|tab| self.share.owner_of(tab))
-                                    != own.copied()
+                                && self.tab_number(args.as_ref()) != own.copied()
                         });
                         if stray {
                             self.turn_log(
@@ -2867,8 +3030,10 @@ impl ScanRun {
                             turn.pace.found = found;
                             (turn.pace.fruitless, turn.pace.dry) = (0, 0);
                         }
-                        let limit = if turn.pace.fruitless >= FRUITLESS_ACTIONS {
-                            Some(FRUITLESS_ACTIONS)
+                        let lead = turn.job.as_ref().and_then(|job| job.lead.as_ref());
+                        let patience = lead.map_or(FRUITLESS_ACTIONS, Lead::patience);
+                        let limit = if turn.pace.fruitless >= patience {
+                            Some(patience)
                         } else {
                             Some(FORM_ACTIONS).filter(|limit| turn.pace.dry >= *limit)
                         };
@@ -3045,6 +3210,8 @@ impl ScanRun {
             }),
         );
         self.turn_log(turn, LineKind::Error, line);
+        // The reports have a note of its own for it, and the model may have gone on.
+        self.missed -= 1;
     }
 
     /// `model` answers in `turn` from here on.
@@ -3103,9 +3270,15 @@ impl ScanRun {
             .lines()
             .find_map(|line| line.strip_prefix("url: "))
             .map(str::trim);
+        if turn.job.as_ref().is_some_and(|job| job.lead.is_some()) {
+            // It is there for one thing only: a page it comes through that nobody knew
+            // waits for an explorer, as a page that a link leads to.
+            if let Some(url) = landed.filter(|url| port_key(url) == Some(self.site())) {
+                self.queue_new_page(url);
+            }
         // A press that took the worker to another page of the site makes it that
         // page's worker, so the queue does not hand the page to a second one.
-        if let Some(shape) = landed
+        } else if let Some(shape) = landed
             .filter(|url| scope_key(url) == site)
             .and_then(shape_of)
             && let Some(tab) = turn
@@ -3148,6 +3321,9 @@ impl ScanRun {
         if !self.running() || self.ui_shot_time.is_some() {
             return actions;
         }
+        if let Some(outcomes) = self.probe_run.take() {
+            self.set_probe_outcomes(outcomes);
+        }
         // 1. Drain everyone. Events route into `self`, so each drained turn
         // is taken out and put back.
         for turn in std::mem::take(&mut self.pool) {
@@ -3176,6 +3352,7 @@ impl ScanRun {
             self.drain_turn(&mut turn);
             self.ask_to_save(&mut turn);
             if let Some(secs) = turn.enforce_deadline() {
+                self.missed += 1;
                 eprintln!("[scan] turn stopped at its {secs}s cap");
                 self.record(
                     "cut",
@@ -3199,20 +3376,25 @@ impl ScanRun {
         }
 
         // 2. A stop request jumps to the report (keeping what was found);
-        //    never twice — the report phase owns the scan from then on.
-        if self.stop && self.phase != Phase::Report {
+        //    never twice — the report phase owns the scan from then on. While the
+        //    machine probes it waits for their last answer: the app gives back what limits
+        //    them when the scan ends.
+        if self.stop && !matches!(self.phase, Phase::Report | Phase::Probing) {
             // A scan cut short says how much it left.
-            let unstarted = self
+            let (leads, pages): (Vec<&Job>, Vec<&Job>) = self
                 .queue
                 .iter()
                 .filter(|job| job.attempts == 0 && job.tokens == 0)
-                .count();
-            if self.explore && unstarted > 0 {
-                self.log(
-                    LineKind::Phase,
-                    format!("{unstarted} page(s) were not started"),
-                    None,
-                );
+                .partition(|job| job.lead.is_some());
+            let (pages, leads) = (pages.len(), leads.len() + self.leads_waiting());
+            for (count, what) in [(pages, "page(s)"), (leads, "job(s) of the second look")] {
+                if self.explore && count > 0 {
+                    self.log(
+                        LineKind::Phase,
+                        format!("{count} {what} were not started"),
+                        None,
+                    );
+                }
             }
             self.end_why = Some(
                 self.stop_why
@@ -3261,6 +3443,9 @@ impl ScanRun {
         if self.phase == Phase::Auth && self.turn.is_none() && self.pool.is_empty() {
             if self.fenced() {
                 self.log(LineKind::Phase, Lang::En.t("scan.log.fenced"), None);
+            }
+            if self.holds_own_site() {
+                self.log(LineKind::Phase, Lang::En.t("scan.log.writesHeld"), None);
             }
             self.log(LineKind::Phase, "Auth bootstrap", None);
             self.trace("phase auth");
@@ -3393,13 +3578,17 @@ impl ScanRun {
                     .sum();
                 if self.pool.is_empty()
                     && self.queue.is_empty()
+                    && !self.leads_wait()
                     && self.loading.is_empty()
                     && self.collecting.is_empty()
                     && self.api_settled(Instant::now(), calls)
                 {
-                    self.end_why =
-                        Some("every page was done and the traffic went quiet".to_owned());
-                    self.start_report();
+                    // The scan ends when nothing new is open.
+                    if !self.explore || !self.second_round(&mut actions) {
+                        self.end_why =
+                            Some("every page was done and the traffic went quiet".to_owned());
+                        self.start_report();
+                    }
                 }
             }
             Phase::Workers => {
@@ -3518,6 +3707,11 @@ impl ScanRun {
                     || turn.pace.idle && turn.actions == 0;
                 if idle || result == "failed" {
                     self.failed_in_a_row = self.failed_in_a_row.saturating_add(1);
+                    if let Some(job) = &turn.job
+                        && let Some(lead) = &job.lead
+                    {
+                        self.lead_failed(&job.url, lead);
+                    }
                 } else if result != "retry" {
                     self.failed_in_a_row = 0;
                 }
@@ -3573,10 +3767,13 @@ impl ScanRun {
                 if self.explore && failed.is_none() && turn.actions > 0 {
                     self.explored_details.insert(path_of(url));
                 }
-                // A page that gets another worker keeps what its tab found so far.
+                // A page that gets another worker keeps what its tab found so far. A
+                // second look says nothing about how much its page has.
                 if self.explore && again.is_none() {
+                    let looked = turn.job.as_ref().is_some_and(|job| job.lead.is_some());
+                    let explored = failed.is_none() || turn.actions > 0;
                     self.pending_samples
-                        .push((url.clone(), failed.is_none() || turn.actions > 0));
+                        .push((url.clone(), explored && !looked));
                 }
                 if self.explore
                     && again.is_none()
@@ -3609,7 +3806,7 @@ impl ScanRun {
         let why = why.into();
         self.trace(&why);
         self.stop_why = Some(why);
-        self.stop = true;
+        self.stop();
     }
 
     /// After the model's API cut a worker off: a moment of quiet, and fewer workers
@@ -3617,7 +3814,8 @@ impl ScanRun {
     fn slow_down(&mut self, error: &str) {
         self.pause_until = Some(Instant::now() + API_BACKOFF);
         if is_rate_limited(error) {
-            self.parallel = (self.parallel / 2).max(MIN_PARALLEL);
+            // A user who runs one agent keeps one.
+            self.parallel = (self.parallel / 2).max(MIN_PARALLEL.min(self.parallel));
         }
     }
 
@@ -3648,6 +3846,12 @@ impl ScanRun {
             let url = &job.url;
             let tab = self.tab_of.get(url).copied();
             if self.explore
+                && let Some(tab) = tab
+            {
+                self.share.revisit(tab, job.lead.is_some());
+            }
+            if self.explore
+                && job.lead.is_none()
                 && let (Some(shape), Some(tab)) = (shape_of(url), tab)
                 && let Some(PageClaim::Taken(state)) = self.share.claim_page(tab, &shape)
             {
@@ -3663,10 +3867,11 @@ impl ScanRun {
                 self.mark_tile(url, TabStatus::Done, 0);
                 continue;
             }
+            let role = job.lead.as_ref().map_or(Role::Explorer, Lead::role);
             let limit = Some(if self.phase == Phase::ProbeWorkers {
                 PROBE_DEADLINE
             } else if self.explore {
-                EXPLORE_IDLE
+                role.limit()
             } else {
                 WORKER_DEADLINE
             });
@@ -3706,6 +3911,11 @@ impl ScanRun {
                     ),
                     Some(method.to_owned()),
                 )
+            } else if let Some(lead) = &job.lead {
+                let site = scope_key(&self.target).unwrap_or_default();
+                let tab = tab.unwrap_or_default();
+                let prompt = lead_prompt(tab, url, &site, self.explore_tools(), lead);
+                (self.with_forms(prompt), Some(short_tag(url)))
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
@@ -3733,12 +3943,15 @@ impl ScanRun {
             let mission = if self.phase == Phase::ProbeWorkers {
                 "probe"
             } else if self.explore {
-                "explore"
+                role.name()
             } else {
                 "page"
             };
             let page = job.url.clone();
             let id = self.begin_worker(mission, &page, label.as_deref());
+            if let Some(lead) = &job.lead {
+                self.log_lead(&worker_name(id), lead);
+            }
             match Turn::spawn_into(
                 &mut self.pool,
                 spawn,
@@ -3863,12 +4076,7 @@ impl ScanRun {
         // The target has its tab. The next pages get one each up to the pool's size:
         // a page of a template nobody started on before the sibling of one that has.
         let target = self.target.clone();
-        let tabs = if self.moved_at_work() {
-            1
-        } else {
-            self.agent_slots()
-        };
-        for _ in 1..tabs {
+        for _ in 1..self.agent_slots() {
             let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
             let other = |job: &Job| job.url != target && !awaiting.contains(&job.url);
             let Some(at) = self.next_page(other) else {
@@ -3919,8 +4127,13 @@ impl ScanRun {
 
     /// Update one tile of the tab grid (no-op for unknown URLs).
     fn mark_tile(&mut self, url: &str, status: TabStatus, findings: u32) {
+        let explored = self.second.explored.contains(url);
         if let Some(tile) = self.tabs.iter_mut().find(|tile| tile.url == url) {
-            tile.status = status;
+            tile.status = match status {
+                // How a second look ends does not make its page unexplored.
+                TabStatus::Failed | TabStatus::Skipped if explored => TabStatus::Done,
+                status => status,
+            };
             if status == TabStatus::Done {
                 tile.findings = findings;
             }
@@ -4037,6 +4250,7 @@ impl ScanRun {
         // 2026-11-30 sixteen sessions of four minutes each added two findings, and the
         // scan did not end inside thirty minutes.
         if machine {
+            self.note_left_out(captured);
             let captured = &*self.replayable(captured);
             let endpoints = self.queue_unproven(endpoints, captured);
             for endpoint in &endpoints {
@@ -4058,6 +4272,8 @@ impl ScanRun {
                 })
                 .collect();
             self.probe_checks = all.iter().map(|probe| probe.check).collect();
+            let params = all.iter().map(|probe| probe.args["param"].as_str());
+            self.probe_params = params.map(|param| param.map(str::to_owned)).collect();
             self.phase = Phase::Probing;
             self.sweep_pending = true;
             self.trace(format!("probes to run: {}", all.len()));
@@ -4101,13 +4317,24 @@ impl ScanRun {
     }
 
     /// What the reports of the scan say above its findings, a few sentences each: what
-    /// Claude refused, and what a cap left out.
+    /// Claude refused, what a cap left out, and how much of a Red Team scan did not run.
     pub fn notes(&self, lang: Lang) -> Vec<String> {
         let cuts = self
             .cuts
             .iter()
             .map(|&(key, left, cap)| cut_line(lang, key, left, cap));
-        self.refusal_notes(lang).into_iter().chain(cuts).collect()
+        let missed = match self.missed {
+            0 => None,
+            1 => Some("scan.missed.one"),
+            _ => Some("scan.missed.many"),
+        }
+        .filter(|_| self.purpose == ScanPurpose::RedTeam)
+        .map(|key| lang.t(key).replace("{n}", &self.missed.to_string()));
+        self.refusal_notes(lang)
+            .into_iter()
+            .chain(cuts)
+            .chain(missed)
+            .collect()
     }
 
     /// Start the endpoint probes that are queued, and the hidden-path sweep.
@@ -4175,6 +4402,7 @@ impl ScanRun {
         for line in skipped {
             self.log(LineKind::Phase, line, None);
         }
+        self.end_second_round();
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
@@ -4658,6 +4886,8 @@ fn refusal_line(lang: Lang, step: &str, refusal: &Refusal, times: usize) -> Stri
         "alt_tenant" => "scan.step.altTenant",
         "discovery" => "scan.step.discovery",
         "explore" => "scan.step.explore",
+        "form" => "scan.step.form",
+        "second_look" => "scan.step.secondLook",
         "probe" => "scan.step.probe",
         "path_sweep" => "scan.step.pathSweep",
         "escalate" => "scan.step.escalate",
@@ -4681,23 +4911,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn redteam_default_pages_is_all_for_a_trusted_host_and_bounded_otherwise() {
-        // Loopback has no cap.
-        assert_eq!(redteam_default_pages("http://localhost:8099/"), None);
-        assert_eq!(redteam_default_pages("127.0.0.1:3000"), None);
-        // An external host keeps the bounded budget.
-        assert_eq!(
-            redteam_default_pages("https://shop.example.com/"),
-            Some(RED_TEAM_PAGES)
-        );
-        assert_eq!(redteam_pages_placeholder("https://shop.example.com/"), "8");
-        // A lab target (and so a verified-owned host) has no cap, like loopback.
+    fn redteam_default_pages_is_the_same_for_every_host() {
         let _lab = lab_hosts_for_test(&["staging.example.com"]);
-        assert_eq!(redteam_default_pages("https://staging.example.com/"), None);
-        assert_eq!(
-            redteam_pages_placeholder("https://staging.example.com/"),
-            "all"
-        );
+        for target in [
+            "",
+            "http://localhost:8099/",
+            "127.0.0.1:3000",
+            "https://staging.example.com/",
+            "https://shop.example.com/",
+        ] {
+            assert_eq!(redteam_default_pages(target), Some(8), "{target}");
+            assert_eq!(redteam_pages_placeholder(target), "8", "{target}");
+        }
     }
 
     #[test]
@@ -6306,6 +6531,7 @@ mod tests {
             probes["why"],
             "sqli: the page is closed | bola (2 times): no alternate-tenant session"
         );
+        assert_eq!(scan.missed, 3);
     }
 
     /// A jwt_probe result with one candidate row of `tag` for a token of `kind`.
@@ -6417,7 +6643,7 @@ mod tests {
         assert_eq!(probe_fired(hint), Some(false));
         assert!(probe_candidate(hint));
         // The record keeps the start of the evidence, and the issues are named there.
-        let record = machine_finding("jwt", "GET", "http://a.test/me", proven, true, false);
+        let record = machine_finding("jwt", "GET", "http://a.test/me", None, proven, true, false);
         assert!(record.body.contains("secret recovered") && record.body.contains("no exp"));
     }
 
@@ -6542,6 +6768,57 @@ mod tests {
         // The endpoint still goes to a model probe and is told what the probe found.
         assert_eq!(queued(&scan), [(endpoint.to_owned(), 0)]);
         assert_eq!(scan.probe_fired[endpoint], ["csrf"]);
+    }
+
+    #[test]
+    fn two_weak_parameters_of_one_address_are_two_findings_in_both_reports() {
+        use rever_tools_api::tool::{NoBrowser, ToolContext};
+        use rever_tools_redteam::findings::{
+            export_findings, list_findings, persist_machine_findings,
+        };
+        let target = "http://127.0.0.1:8099/";
+        let captured = [CapturedRequest::from(&StoredRequest {
+            url: format!("{target}search?term=1&sort=2"),
+            method: "GET".to_owned(),
+            status: Some(200),
+            resource_type: "XHR".to_owned(),
+            ..StoredRequest::default()
+        })];
+        let mut scan = ScanRun::new(target, 4, "full");
+        scan.aggressive = true;
+        scan.phase = Phase::Workers;
+        let (_, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &captured);
+        let [ScanAction::RunProbes(probes)] = &actions[..] else {
+            panic!("{actions:?}");
+        };
+        let outcome = |probe: &Probe| match probe.check {
+            "sqli" => Ok(r#"{"sqli": true}"#.to_owned()),
+            _ => Ok("{}".to_owned()),
+        };
+        scan.set_probe_outcomes(probes.iter().map(outcome).collect());
+
+        let dir = Scratch::new("two-params");
+        let ctx = ToolContext::new(
+            Arc::default(),
+            Arc::new(NoBrowser),
+            dir.path().to_path_buf(),
+        );
+        let found = std::mem::take(&mut scan.pending_machine_findings);
+        assert_eq!(persist_machine_findings(&ctx, found), 2);
+        let markdown = export_findings(&ctx, Some(target), None, false).unwrap();
+        let html = rever_scan_report::render(&rever_scan_report::ReportInput {
+            findings: list_findings(&ctx),
+            findings_markdown: markdown.clone(),
+            ..Default::default()
+        });
+        for (report, fix) in [(markdown, "**Fix:** "), (html, "<strong>Fix:</strong> ")] {
+            for param in ["term", "sort"] {
+                let title = format!("Machine probe fired: sqli in {param} (GET /search)");
+                assert_eq!(report.matches(&title).count(), 1, "{title}: {report}");
+            }
+            assert_eq!(report.matches(fix).count(), 2, "{report}");
+        }
     }
 
     #[test]
@@ -7449,6 +7726,19 @@ mod tests {
     }
 
     #[test]
+    fn a_phase_at_its_cap_and_a_session_that_does_not_start_are_missed_checks() {
+        let mut scan = ScanRun::new("http://localhost:8099/", 4, "full");
+        scan.phase = Phase::AltTenant;
+        scan.turn = Some(turn_with(
+            Some(Duration::from_secs(60)),
+            Instant::now() - Duration::from_secs(61),
+        ));
+        // The next phase asks for a session.
+        scan.pump(&mut |_: &str| Err("no session".to_owned()), &[]);
+        assert_eq!((scan.missed, scan.warnings), (2, 0));
+    }
+
+    #[test]
     fn turn_over_deadline_drops_session_and_records_reason() {
         let started = Instant::now() - Duration::from_secs(61);
         let mut turn = turn_with(Some(Duration::from_secs(60)), started);
@@ -7783,6 +8073,28 @@ done
     }
 
     #[test]
+    fn a_red_team_report_says_how_many_checks_or_steps_did_not_run() {
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        assert!(scan.notes(Lang::En).is_empty());
+        for (missed, said, ko) in [
+            (1, "1 check or step did not run.", "단계가 1개"),
+            (31, "31 checks or steps did not run.", "단계가 31개"),
+        ] {
+            scan.missed = missed;
+            let safe = "No finding there does not mean that the place is safe.";
+            assert_eq!(scan.notes(Lang::En), [format!("{said} {safe}")]);
+            assert!(scan.notes(Lang::Ko)[0].contains(ko));
+        }
+        scan.set_report(Ok("# Findings".to_owned()), Lang::En);
+        let report = &scan.report;
+        assert_eq!(report.matches("31 checks or steps").count(), 1, "{report}");
+        // An API Scan runs no checks.
+        let mut api = ScanRun::api_scan("http://localhost:8099/", None);
+        api.missed = 2;
+        assert!(api.notes(Lang::En).is_empty());
+    }
+
+    #[test]
     fn the_clock_of_a_scan_stands_once_the_scan_ended() {
         for report in [
             Ok("# report".to_owned()),
@@ -7871,7 +8183,7 @@ done
         );
         assert_eq!(scan.tabs[0].status, TabStatus::Opening);
         assert_eq!(scan.warnings, 1);
-        assert_eq!(scan.parallel, *MAX_PARALLEL / 2);
+        assert_eq!(scan.parallel, MAX_PARALLEL / 2);
         assert!(scan.pause_until.is_some());
     }
 
@@ -7920,7 +8232,7 @@ done
             "Claude Code turn failed: max_turns",
         )];
         scan.reap_pool();
-        assert_eq!(scan.parallel, *MAX_PARALLEL);
+        assert_eq!(scan.parallel, MAX_PARALLEL);
         assert_eq!(queued(&scan).len(), 1);
     }
 
@@ -7992,9 +8304,10 @@ done
     fn a_worker_told_its_tab_does_not_look_for_it_and_makes_no_refused_calls() {
         let told = worker_prompt(Some(3), "http://a.test/x", false);
         assert!(
-            told.starts_with("탭 3 이 이 페이지다(URL http://a.test/x)."),
+            told.starts_with("탭 t3 이 이 페이지다(URL http://a.test/x)."),
             "{told}"
         );
+        assert!(told.contains(r#"list_requests({tab:"t3"})"#), "{told}");
         assert!(!told.contains("browser_tabs("));
         assert!(!told.contains("ui_crawl({"));
         let untold = worker_prompt(None, "http://a.test/x", false);
@@ -8040,7 +8353,7 @@ done
         assert!(asked.borrow().is_empty(), "the tab is not open yet");
         scan.tab_opened("http://a.test/one", Some(4));
         scan.pump_pool(&mut spawn, &[]);
-        assert!(asked.borrow()[0].starts_with("탭 4 이 이 페이지다"));
+        assert!(asked.borrow()[0].starts_with("탭 t4 이 이 페이지다"));
     }
 
     #[test]
@@ -8412,6 +8725,11 @@ mod api_scan_tests {
             scan
         }
 
+        /// The app's answer to [`ScanAction::ReadSource`] when the scripts name no call.
+        fn nothing_in_the_scripts(scan: &mut ScanRun) {
+            scan.analysts_ended("Source analyst", Default::default());
+        }
+
         /// What one model call reports before its tool call: `input` tokens in.
         fn usage(input: u64, output: u64) -> AgentEvent {
             AgentEvent::Usage(Usage {
@@ -8426,7 +8744,7 @@ mod api_scan_tests {
                 usage(1_000, 50),
                 AgentEvent::ToolCall(
                     "Bash".to_owned(),
-                    json!({ "command": format!("revb call {tool} '{{\"tab\":0,\"ref\":\"r1\"}}'") }),
+                    json!({ "command": format!("revb call {tool} '{{\"tab\":\"t0\",\"ref\":\"r1\"}}'") }),
                 ),
                 AgentEvent::ToolResult(
                     "Bash".to_owned(),
@@ -8598,6 +8916,8 @@ mod api_scan_tests {
             pump(&mut scan, &mut spawned);
             let waiting = scan.phase == Phase::Workers;
             scan.links_collected(0, "");
+            pump(&mut scan, &mut spawned);
+            nothing_in_the_scripts(&mut scan);
             pump(&mut scan, &mut spawned);
             assert_eq!((waiting, &scan.phase), (true, &Phase::Report));
         }
@@ -8797,25 +9117,35 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn no_tab_opens_while_a_worker_whose_tab_moved_is_at_work() {
+        fn a_tab_opens_while_a_worker_whose_tab_moved_is_at_work() {
             let mut scan = ScanRun::api_scan(LAB, 8);
             scan.set_explore(true, false);
             let mut spawned = 0;
             pump(&mut scan, &mut spawned);
             scan.tab_opened(LAB, Some(1));
             scan.share.start();
-            scan.share.add_worker(1);
+            scan.share.add_worker(1, 1);
             // The user closes the tab in front, so the next tab opens at place 1.
             scan.share.tab_closed(0);
             scan.set_links(&links(&[named("orders")]));
             let first = pump(&mut scan, &mut spawned);
-            scan.queue.retain(|job| job.url != LAB);
-            scan.pool.push(live_turn(LAB));
-            let second = pump(&mut scan, &mut spawned);
-            assert_eq!((opened(&first), opened(&second)), (vec![], vec![]));
-            scan.pool[0].done = true;
-            let after = pump(&mut scan, &mut spawned);
-            assert_eq!(opened(&after), [named("orders")]);
+            assert_eq!(opened(&first), [named("orders")]);
+            scan.share.add_worker(1, 6);
+            scan.tab_opened(&named("orders"), Some(6));
+            // Each worker goes on in its own tab, and no call of one is taken for the other's.
+            let cut = |scan: &mut ScanRun, page: &str, tab: Value| {
+                let mut turn = live_turn(page);
+                scan.apply_events(&mut turn, call_on_tab("browser_snapshot", tab));
+                turn.done
+            };
+            let orders = named("orders");
+            assert_eq!(
+                [json!("t1"), json!(0), json!("t6"), json!(1)].map(|tab| (
+                    cut(&mut scan, LAB, tab.clone()),
+                    cut(&mut scan, &orders, tab)
+                )),
+                [(false, true), (false, true), (true, false), (true, false)]
+            );
         }
 
         #[test]
@@ -8904,11 +9234,15 @@ mod api_scan_tests {
 
         #[test]
         fn a_worker_that_names_a_tab_not_its_own_is_cut() {
-            // The target's worker has tab 0.
+            // The target's worker has the tab t0, at place 2.
             let mut scan = sharing(8);
+            scan.share.add_worker(2, 0);
             let cut = [
-                ("browser_snapshot", json!(0)),
-                ("browser_click", json!(1)),
+                ("browser_snapshot", json!("t0")),
+                ("browser_snapshot", json!(2)),
+                ("browser_click", json!("t1")),
+                // A place no tab of the scan has.
+                ("browser_click", json!(0)),
                 ("browser_navigate", Value::Null),
                 ("list_requests", Value::Null),
             ]
@@ -8917,7 +9251,7 @@ mod api_scan_tests {
                 scan.apply_events(&mut turn, call_on_tab(tool, tab));
                 turn.done
             });
-            assert_eq!(cut, [false, true, true, false]);
+            assert_eq!(cut, [false, false, true, true, true, false]);
         }
 
         #[test]
@@ -8925,20 +9259,26 @@ mod api_scan_tests {
             // The target's worker has tab 0, another worker tab 1.
             let mut scan = sharing(8);
             for tab in [0, 1] {
-                scan.share.add_worker(tab);
+                scan.share.add_worker(tab, tab);
             }
-            scan.share.add_window(4, 0);
-            scan.share.add_window(5, 1);
-            let cut = |scan: &mut ScanRun, tab: usize| {
+            scan.share.add_window(4, 14, 0);
+            scan.share.add_window(5, 15, 1);
+            let cut = |scan: &mut ScanRun, tab: Value| {
                 let mut turn = live_turn(LAB);
-                scan.apply_events(&mut turn, call_on_tab("browser_snapshot", json!(tab)));
+                scan.apply_events(&mut turn, call_on_tab("browser_snapshot", tab));
                 turn.done
             };
-            assert_eq!([4, 5].map(|tab| cut(&mut scan, tab)), [false, true]);
+            let places = |scan: &mut ScanRun, at: [usize; 2]| at.map(|at| cut(scan, json!(at)));
+            assert_eq!(places(&mut scan, [4, 5]), [false, true]);
             // The user closes a tab in front of the windows: the other worker's window
             // has the place now that was this worker's.
             scan.share.tab_closed(2);
-            assert_eq!([3, 4].map(|tab| cut(&mut scan, tab)), [false, true]);
+            assert_eq!(places(&mut scan, [3, 4]), [false, true]);
+            // The number the worker was told is the window's wherever it is.
+            assert_eq!(
+                ["t14", "t15"].map(|tab| cut(&mut scan, json!(tab))),
+                [false, true]
+            );
         }
 
         #[test]
@@ -9078,11 +9418,11 @@ mod api_scan_tests {
             let asked = asked.borrow();
             assert_eq!(asked.len(), 1);
             assert!(
-                asked[0].starts_with("탭 0 이 이 페이지다(URL https://shop.example.test/)"),
+                asked[0].starts_with("탭 t0 이 이 페이지다(URL https://shop.example.test/)"),
                 "{}",
                 asked[0]
             );
-            assert!(asked[0].contains("\"tab\":0"), "{}", asked[0]);
+            assert!(asked[0].contains(r#""tab":"t0""#), "{}", asked[0]);
             assert!(!asked[0].contains("list_requests"), "{}", asked[0]);
             assert!(asked[0].contains("list_endpoints"), "{}", asked[0]);
         }
@@ -9113,7 +9453,7 @@ mod api_scan_tests {
             scan.pump(&mut spawn, &[]);
             let asked = asked.borrow();
             assert_eq!(asked.len(), 1);
-            assert!(asked[0].starts_with("탭 0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
+            assert!(asked[0].starts_with("탭 t0 이 이 페이지다(URL http://127.0.0.1:8099/)"));
             assert!(asked[0].contains("DONE <"));
             assert!(asked[0].contains("6 번 이어서 새 엔드포인트를 내지 못하면"));
             assert!(!asked[0].contains("12 번"));
@@ -9135,10 +9475,10 @@ mod api_scan_tests {
             // The words of the note as the tool server writes it for a scan's worker.
             let line = prompt
                 .lines()
-                .find(|line| line.contains("`[popup] tab N opened"))
+                .find(|line| line.contains("`[popup] tab tN opened"))
                 .unwrap();
-            assert!(line.contains(r#"browser_snapshot({"tab":N})"#), "{line}");
-            assert!(line.contains("탭 1 으로 돌아온다"), "{line}");
+            assert!(line.contains(r#"browser_snapshot({"tab":"tN"})"#), "{line}");
+            assert!(line.contains("탭 t1 으로 돌아온다"), "{line}");
         }
 
         #[test]
@@ -9161,7 +9501,7 @@ mod api_scan_tests {
         fn the_explore_prompt_reads_a_screen_in_full_once_when_controls_were_left_out() {
             let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             let notice = "more actionable element(s) below the fold";
-            let full = r#"browser_snapshot({"tab":1,"full":true})"#;
+            let full = r#"browser_snapshot({"tab":"t1","full":true})"#;
             let rule = prompt.lines().find(|line| line.contains(notice)).unwrap();
             // The rule waits for the words the snapshot writes, so they must stay the same.
             assert!(include_str!("../../../rever-snapshot/src/snapshot.rs").contains(notice));
@@ -9436,6 +9776,8 @@ mod api_scan_tests {
             scan.pool[0].done = true;
             pump(&mut scan, &mut spawned);
             scan.quiet = Some(Quiet::new(long_ago));
+            pump(&mut scan, &mut spawned);
+            nothing_in_the_scripts(&mut scan);
             pump(&mut scan, &mut spawned);
             assert_eq!(
                 (running, still, pump(&mut scan, &mut spawned)),
@@ -10744,7 +11086,7 @@ mod api_scan_tests {
             scan.set_explore(true, false);
             let exploring = scan.agent_slots();
             scan.set_explore(false, false);
-            assert_eq!((exploring, scan.parallel), (5, *MAX_PARALLEL));
+            assert_eq!((exploring, scan.parallel), (5, MAX_PARALLEL));
         }
 
         #[test]
@@ -11174,10 +11516,25 @@ mod api_scan_tests {
         }
 
         #[test]
-        fn an_exploring_scan_runs_at_most_its_explore_workers_at_once() {
-            let mut scan = sharing(8);
-            scan.parallel = 8;
-            assert_eq!(scan.agent_slots(), EXPLORE_PARALLEL);
+        fn the_users_number_of_agents_holds_without_a_cap() {
+            let mut scan = ScanRun::api_scan(LAB, None);
+            scan.set_agents(Some(40));
+            scan.set_explore(true, false);
+            assert_eq!(scan.agent_slots(), 40);
+        }
+
+        #[test]
+        fn a_red_team_scan_starts_with_the_agents_it_had() {
+            let scan = ScanRun::new(LAB, 8, "full");
+            assert_eq!(scan.agent_slots(), 4);
+        }
+
+        #[test]
+        fn a_rate_limit_never_adds_an_agent() {
+            let mut scan = ScanRun::api_scan(LAB, None);
+            scan.set_agents(Some(1));
+            scan.slow_down("429 rate limit");
+            assert_eq!(scan.agent_slots(), 1);
         }
 
         fn agent(number: u32, working: bool) -> ScanAgent {

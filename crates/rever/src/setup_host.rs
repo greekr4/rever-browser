@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gpui::{App, Task, WeakEntity, prelude::*};
 use rever_tools_api::tool::Browser as PageBrowser;
+use rever_ui_menus::page_event_toast::{PageEvent, UserFile};
 use rever_ui_setup::host::{
     AgentHealth, BrowserId, BrowserImportOptions, BrowserImportResult, BrowserInfo, BrowserProfile,
     KeyProvider, ProfileKind, SetupHost,
@@ -116,6 +117,23 @@ impl SetupBridge {
         }
     }
 
+    /// Tells the user that the list of profiles could not be read, and where it is.
+    fn tell_unreadable_profiles(&self, cx: &mut App) {
+        let Some(file) = self.profiles.borrow_mut().take_untold() else {
+            return;
+        };
+        let app = self.app.clone();
+        // The app may be the caller, and is not to be updated twice at once.
+        cx.defer(move |cx| {
+            let what = UserFile::Profiles;
+            let _ = app.update(cx, |app, cx| {
+                app.page_toast.update(cx, |toast, cx| {
+                    toast.page_event(PageEvent::Unreadable { what, file }, cx);
+                });
+            });
+        });
+    }
+
     /// The import offer waits for the guide to close: it looks again now.
     fn guide_closed(&self, cx: &mut App) {
         let _ = self.app.update(cx, |app, cx| app.setup_changed(cx));
@@ -194,7 +212,8 @@ impl SetupHost for SetupBridge {
         })
     }
 
-    fn list_profiles(&self, _: &mut App) -> Task<Result<Vec<BrowserProfile>, String>> {
+    fn list_profiles(&self, cx: &mut App) -> Task<Result<Vec<BrowserProfile>, String>> {
+        self.tell_unreadable_profiles(cx);
         Task::ready(Ok(self.profiles.borrow().list()))
     }
 
@@ -203,13 +222,14 @@ impl SetupHost for SetupBridge {
         name: String,
         kind: ProfileKind,
         source: Option<String>,
-        _: &mut App,
+        cx: &mut App,
     ) -> Task<Result<BrowserProfile, String>> {
         let imports = source.is_some();
         let created = self
             .profiles
             .borrow_mut()
             .create(&name, kind, source, now_ms());
+        self.tell_unreadable_profiles(cx);
         if let (Ok(profile), true) = (&created, imports) {
             self.importing.borrow_mut().insert(profile.id.clone());
         }

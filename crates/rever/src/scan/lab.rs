@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::{
     CapturedRequest, Probe, ScanAction, ScanRun, api_endpoints, probe_candidate, probe_fired,
-    probe_plan, run_probes,
+    probe_plan, probes::run_probes,
 };
 
 /// Where the lab listens. `REVER_LAB_PORT` names an instance server.py runs on
@@ -601,9 +601,15 @@ fn send(
     acquire_fence();
     let timings = Mutex::new(vec![(0u64, 0u64); probes.len()]);
     let started = Instant::now();
-    let outcomes = run_probes(&probes, &context, registry, |index, ms, sent| {
-        timings.lock().unwrap()[index] = (ms, sent);
-    });
+    let outcomes = run_probes(
+        &probes,
+        &context,
+        registry,
+        &Arc::default(),
+        |index, ms, sent| {
+            timings.lock().unwrap()[index] = (ms, sent);
+        },
+    );
     release_fence();
     clear_alt_session();
     clear_scope();

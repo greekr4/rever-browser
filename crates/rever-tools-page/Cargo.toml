@@ -17,9 +17,12 @@ regex = "1"
 # clear_site_data refuses a public suffix (com, co.kr) as an origin.
 psl = "2.1"
 url = "2"
+# The name of a download in `filename*=UTF-8''...`.
+percent-encoding = "2"
 uuid = { version = "1", features = ["v4"] }
 # wait_for_download polls on the tool runtime.
 tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
+rstest = "0.29"
 tokio = { version = "1", features = ["macros", "rt"] }

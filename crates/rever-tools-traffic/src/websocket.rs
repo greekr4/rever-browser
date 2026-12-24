@@ -7,11 +7,15 @@
 //! reads live sockets out of the page heap (Runtime.queryObjects) has no
 //! `Browser` counterpart, so ws_capture_list and ws_send by url report that.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rever_core::secret_scan::mask_body_secrets;
 use rever_core::traffic::ListFilter;
 use rever_tools_api::tool::{ToolContext, ToolDef};
-use rever_tools_api::utils::{ToolResult, ok};
+use rever_tools_api::utils::{Content, ToolResult, ok};
 use serde_json::{Value, json};
 
 use crate::args::{Args, MAX_SAFE_INTEGER, limit_prop, no_input, prop, schema};
@@ -69,7 +73,7 @@ tool!(
     GetWsFrames,
     ToolDef::new(
         "get_ws_frames",
-        "Return WebSocket frames for a given connection. Large payloads are truncated at 1KB.",
+        "Return WebSocket frames for a given connection. The payload of a binary frame (opcode 2) is base64. Large payloads are truncated at 1KB.",
         schema(
             json!({
                 "requestId": { "type": "string", "description": "requestId of the WebSocket connection" },
@@ -82,12 +86,24 @@ tool!(
     |ctx, args| get_ws_frames(ctx, &args)
 );
 
+/// A frame's payload for a caller outside the app. The bytes of a binary frame are read
+/// as text as well: base64 would carry a token between them past the mask.
+fn masked_payload(opcode: u8, payload: &str) -> Cow<'_, str> {
+    let bytes = (opcode == 2).then(|| BASE64.decode(payload).ok()).flatten();
+    if let Some(bytes) = bytes
+        && let Cow::Owned(_) = mask_body_secrets(&String::from_utf8_lossy(&bytes))
+    {
+        return "****".into();
+    }
+    mask_body_secrets(payload)
+}
+
 fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let request_id = args.required_str("requestId")?;
     let since = args.since()?;
     let limit = args.limit(500)?.unwrap_or(100);
     // Copied out: masking runs after the store is unlocked.
-    let (entry, newest) = {
+    let (entry, newest, dropped) = {
         let store = store(ctx);
         // Check the request exists first, so a wrong id gets a clear error
         // instead of an empty list.
@@ -103,7 +119,10 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             .iter()
             .map(|frame| (*frame).clone())
             .collect::<Vec<_>>();
-        (entry.clone(), newest)
+        // Said only with an answer that has every frame there is.
+        let whole = newest.len() == store.ws_frames(request_id, None).len();
+        let dropped = whole.then(|| store.ws_frames_dropped(request_id));
+        (entry.clone(), newest, dropped.unwrap_or_default())
     };
     let entry = &entry;
     let formatted: Vec<Value> = newest
@@ -121,7 +140,7 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             }
             // Masked before the cut: a cut-off JSON frame no longer parses.
             let payload = if rever_tools_api::caller::is_external() {
-                rever_core::secret_scan::mask_body_secrets(payload)
+                masked_payload(f.opcode, payload)
             } else {
                 payload.into()
             };
@@ -136,7 +155,14 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             Value::Object(frame)
         })
         .collect();
-    ok_pretty(&formatted)
+    let mut result = ok_pretty(&formatted)?;
+    if dropped > 0 {
+        // An empty list alone would read as a socket that never said anything.
+        result.content.push(Content::Text {
+            text: format!("Older frames of this socket dropped to save memory: {dropped}."),
+        });
+    }
+    Ok(result)
 }
 
 // ── From ws-capture.ts: the constructor wrapper ──────────────────────────────
@@ -482,6 +508,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_outside_caller_gets_no_secret_from_between_the_bytes_of_a_binary_frame() {
+        let ctx = socket_ctx();
+        let binary = |bytes: &[u8]| WsFrame {
+            opcode: 2,
+            ..frame(WsDirection::Sent, &BASE64.encode(bytes), 110)
+        };
+        let login = binary(b"\x10\xff{\"user\":\"kim\",\"password\":\"hunter2\"}\x00");
+        let move_to = binary(b"\x10\xff{\"x\":4,\"y\":7}\x00");
+        {
+            let mut store = lock(&ctx.traffic);
+            store.append_ws_frame("ws1", login.clone());
+            store.append_ws_frame("ws1", move_to.clone());
+        }
+        let args = json!({ "requestId": "ws1" });
+        let outside = rever_tools_api::caller::as_external;
+        let seen = outside(call_json(&GetWsFrames, &ctx, args.clone())).await;
+        assert_eq!(seen[0]["payload"], "****");
+        assert_eq!(seen[1]["payload"], move_to.payload_data);
+        // The app's own agents get the bytes.
+        let seen = call_json(&GetWsFrames, &ctx, args).await;
+        assert_eq!(seen[0]["payload"], login.payload_data);
+    }
+
+    #[tokio::test]
     async fn truncates_long_payload_at_1kb_and_writes_total_length() {
         let ctx = socket_ctx();
         {
@@ -537,6 +587,31 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn says_that_older_frames_were_dropped() {
+        use rever_tools_api::tool::Tool;
+        let ctx = socket_ctx();
+        for (n, size) in [(1, 5 * 1024 * 1024), (2, 10)] {
+            let payload = "x".repeat(size);
+            lock(&ctx.traffic).append_ws_frame("ws1", frame(WsDirection::Sent, &payload, n));
+        }
+        let texts = async |args: Value| -> Vec<String> {
+            let result = GetWsFrames.call(&ctx, args).await;
+            let texts = result.content.into_iter();
+            texts.map(|Content::Text { text }| text).collect()
+        };
+        assert_eq!(texts(json!({ "requestId": "ws1" })).await.len(), 1);
+        lock(&ctx.traffic).release_bodies();
+        let after = texts(json!({ "requestId": "ws1" })).await;
+        let note = "Older frames of this socket dropped to save memory: 1.";
+        assert_eq!(after[1..], [note]);
+        // Not with a part of the frames, which says nothing of the older ones.
+        assert_eq!(
+            texts(json!({ "requestId": "ws1", "since": 3 })).await.len(),
+            1
         );
     }
 

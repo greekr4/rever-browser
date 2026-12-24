@@ -23,4 +23,6 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "zstd"] }
 
 [dev-dependencies]
+# tool_result_more, which reads the rest of a body replay_request cut.
+rever-control = { path = "../rever-control" }
 tokio = { version = "1", features = ["macros", "rt"] }

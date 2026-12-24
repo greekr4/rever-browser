@@ -23,7 +23,7 @@ pub enum MarkKind {
 /// One action of a worker on its tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionMark {
-    /// The tab's `browser_tabs` index.
+    /// The tab's number.
     pub tab: usize,
     pub kind: MarkKind,
     /// The element's box and point in CSS pixels. Scrolls supply the viewport centre.
@@ -51,13 +51,14 @@ impl ActionMark {
     }
 }
 
-/// Watch a Red Team tab without adding it to the API exploration ledger.
+/// Watch a Red Team tab, by its number, without adding it to the API exploration ledger.
 pub fn watch_tab(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
     crate::gestures::snapshotter_for(ctx, Some(tab)).reset_scroll();
     crate::lock(&ctx.state::<ActionMarks>().watched).insert(tab);
 }
 
-/// The previous target belongs to the old document, even on a same-URL reload.
+/// The scan's tab with the number `tab` goes to another page. The previous target belongs
+/// to the old document, even on a same-URL reload.
 pub fn page_changed(ctx: &rever_tools_api::tool::ToolContext, tab: usize) {
     if ctx
         .state::<crate::explore_share::ExploreShare>()

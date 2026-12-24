@@ -36,15 +36,24 @@ pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
 }
 
 /// The snapshotter that holds the refs of `tab`. Without a tab it is the active
-/// tab's one. Refs are per tab so workers on different tabs do not overwrite them.
-/// shortcut: keyed by tab index so a tab closed mid-scan shifts later tabs onto
-/// stale refs. Key by `TabInfo.id` (the webview id) when that bites.
+/// tab's one. Refs are per tab ([`Tab::number`]) so workers on different tabs do not
+/// overwrite them, and a tab that moves keeps its own.
 pub(crate) fn snapshotter_for(ctx: &ToolContext, tab: Option<usize>) -> Arc<Snapshotter> {
-    let Some(index) = tab else {
+    let Some(number) = tab else {
         return snapshotter(ctx);
     };
-    let tabs = ctx.state::<Mutex<HashMap<usize, Arc<Snapshotter>>>>();
-    lock(&tabs).entry(index).or_default().clone()
+    lock(&ctx.state::<TabRefs>())
+        .entry(number)
+        .or_default()
+        .clone()
+}
+
+/// The refs of each tab, by its number.
+type TabRefs = Mutex<HashMap<usize, Arc<Snapshotter>>>;
+
+/// The tab `number` closed: its refs go.
+pub fn tab_closed(ctx: &ToolContext, number: usize) {
+    lock(&ctx.state::<TabRefs>()).remove(&number);
 }
 
 fn human(ctx: &ToolContext) -> Arc<HumanInput> {
@@ -92,7 +101,7 @@ pub(crate) async fn bounded<T>(
 }
 
 /// Resolve the tab a gesture acts in and take its locks ([`HumanInput::hold_tab`]).
-pub(crate) async fn hold_tab(ctx: &ToolContext, tab: Option<usize>) -> Result<TabHold, String> {
+pub(crate) async fn hold_tab(ctx: &ToolContext, tab: Option<TabKey>) -> Result<TabHold, String> {
     human(ctx).hold_tab(ctx.browser.as_ref(), tab).await
 }
 
@@ -157,8 +166,8 @@ pub(crate) async fn click_ref_in(
     tab: &Tab,
     r: &str,
 ) -> Result<(String, Before), String> {
-    let held = hold_tab(ctx, Some(tab.index)).await?;
-    let snapshotter = snapshotter_for(ctx, Some(tab.index));
+    let held = hold_tab(ctx, Some(tab.key)).await?;
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
     snapshotter
@@ -176,8 +185,8 @@ pub(crate) async fn type_ref_in(
     text: &str,
     submit: bool,
 ) -> Result<(String, Before), String> {
-    let held = hold_tab(ctx, Some(tab.index)).await?;
-    let snapshotter = snapshotter_for(ctx, Some(tab.index));
+    let held = hold_tab(ctx, Some(tab.key)).await?;
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
     let browser = tab.browser.as_ref();
@@ -209,24 +218,24 @@ async fn mark(
 ) {
     let marks = ctx.state::<ActionMarks>();
     let measured_at = std::time::Instant::now();
-    let watching = marks.watching(tab.index);
+    let watching = marks.watching(tab.number);
     let point = if watching {
         snapshotter
             .display_point_for_ref(tab.browser.as_ref(), r)
             .await
     } else if ctx
         .state::<crate::explore_share::ExploreShare>()
-        .is_worker(tab.index)
+        .is_worker(tab.number)
     {
         snapshotter.point_for_ref(tab.browser.as_ref(), r).await
     } else {
         return;
     };
     if let Ok(point) = point
-        && (!watching || marks.watching(tab.index))
+        && (!watching || marks.watching(tab.number))
     {
         marks.push(ActionMark {
-            tab: tab.index,
+            tab: tab.number,
             kind,
             point,
             at_ms: now_ms(),
@@ -726,8 +735,9 @@ pub(crate) struct Attached {
 /// A file input cannot be typed into — the browser owns its value, and clicking
 /// it opens a native picker no tool can answer. The TypeScript set the files
 /// with `DOM.setFileInputFiles`; here the files are handed to the engine, which
-/// gives them to the picker the click on the ref opens. With a `target` (tab number
-/// and origin) only a picker of that tab and origin gets them.
+/// gives them to the picker the click on the ref opens. Only a picker of one tab gets
+/// them: the one of `target` (tab number and origin, and then only from a document of
+/// that origin), or else the selected tab.
 pub(crate) async fn upload_to_ref(
     ctx: &ToolContext,
     r: &str,
@@ -746,19 +756,33 @@ pub(crate) async fn upload_to_ref(
             missing.join(", ")
         ));
     }
+    let (tab, origin) = match target {
+        Some((tab, origin)) => (tab, Some(origin)),
+        None => {
+            let tabs = ctx.browser.tabs().await?;
+            let selected = tabs.iter().find(|tab| tab.active);
+            (selected.ok_or("no tab is selected")?.number, None)
+        }
+    };
+    // The page of that tab, also when another one is selected while the picker is awaited.
+    let own = ctx.browser.for_tab_number(tab);
+    let own = own.as_ref().unwrap_or(&ctx.browser);
+    let target = (tab, origin);
     /// Tells the files of one upload from those of another at the same time.
     static UPLOAD: AtomicU64 = AtomicU64::new(1);
     let upload = UPLOAD.fetch_add(1, Ordering::Relaxed);
     let owned = paths.iter().map(|path| (*path).to_owned()).collect();
-    ctx.browser.arm_file_paths(upload, owned, target).await?;
+    ctx.browser
+        .arm_file_paths(upload, owned, target.clone())
+        .await?;
     // Files no picker asked for must not reach a later, unrelated one: taken back
     // on every way out, and by the guard when the call is dropped half way.
-    let mut disarm = Disarm(Some(ctx.browser.clone()), upload);
-    let attached = pick_files(ctx, r, paths).await;
+    let mut disarm = Disarm(Some(ctx.browser.clone()), upload, target.clone());
+    let attached = pick_files(ctx, own.as_ref(), r, paths).await;
     disarm.0 = None;
     // Only the app knows whether a picker took the files: a page can open one from an
     // input that is in no document, or empty its input as soon as it read them.
-    let taken = ctx.browser.arm_file_paths(upload, Vec::new(), None).await;
+    let taken = ctx.browser.arm_file_paths(upload, Vec::new(), target).await;
     let (before, inputs) = attached?;
     match taken {
         Ok(true) => {}
@@ -781,15 +805,15 @@ pub(crate) async fn upload_to_ref(
 }
 
 /// Takes back armed files when an upload call ends before it could.
-struct Disarm(Option<Arc<dyn Browser>>, u64);
+struct Disarm(Option<Arc<dyn Browser>>, u64, (u32, Option<String>));
 
 impl Drop for Disarm {
     fn drop(&mut self) {
         if let (Some(browser), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
         {
-            let upload = self.1;
+            let (upload, target) = (self.1, self.2.clone());
             runtime.spawn(async move {
-                let _ = browser.arm_file_paths(upload, Vec::new(), None).await;
+                let _ = browser.arm_file_paths(upload, Vec::new(), target).await;
             });
         }
     }
@@ -805,9 +829,11 @@ enum Inputs {
     WithoutFiles,
 }
 
-/// Click the ref. The page before that, and what the file inputs hold now.
+/// Click the ref. The page before that, and what the file inputs of `own`, the tab the
+/// files are for, hold now.
 async fn pick_files(
     ctx: &ToolContext,
+    own: &dyn Browser,
     r: &str,
     paths: &[&str],
 ) -> Result<(Before, Inputs), String> {
@@ -817,19 +843,18 @@ async fn pick_files(
         "JSON.stringify([...document.querySelectorAll('input[type=file]'), {}].filter((i) => i && i.files).map((i) => [...i.files].map((f) => [f.name, f.size, f.lastModified])))",
         ref_element(r)
     );
-    let before = ctx.browser.evaluate(&held).await?;
+    let before = own.evaluate(&held).await?;
     // The input itself is often hidden behind a styled button: when it cannot be
     // pointed at, it is clicked from script instead.
     let page = match click_ref(ctx, r, Pointer::Direct).await {
         Ok(page) => page,
         Err(_) => {
             let page = Before::now(ctx.browser.as_ref(), None).await;
-            ctx.browser
-                .evaluate(&format!(
-                    "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
-                    ref_element(r)
-                ))
-                .await?;
+            own.evaluate(&format!(
+                "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
+                ref_element(r)
+            ))
+            .await?;
             page
         }
     };
@@ -848,7 +873,7 @@ async fn pick_files(
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         // An error is a page on its way to the next one: an upload can lead there.
-        let now = ctx.browser.evaluate(&held).await.unwrap_or_default();
+        let now = own.evaluate(&held).await.unwrap_or_default();
         inputs = match shows(&now) {
             true if now != before => return Ok((page, Inputs::GotFiles)),
             true => Inputs::HoldThem,
@@ -910,7 +935,7 @@ pub(crate) async fn scroll_in(
     delta_y: f64,
     absolute_y: Option<f64>,
 ) -> Result<f64, String> {
-    let _held = hold_tab(ctx, Some(tab.index)).await?;
+    let _held = hold_tab(ctx, Some(tab.key)).await?;
     let call = match absolute_y {
         Some(y) => format!("scrollTo(0, {y})"),
         None => format!("scrollBy(0, {delta_y})"),
@@ -988,7 +1013,7 @@ pub(crate) async fn wait_for_settle_in(ctx: &ToolContext, opts: Settle, tab_id: 
 mod tests {
     use rever_core::traffic::RequestPatch;
     use rever_snapshot::snapshot::SnapshotOptions;
-    use rever_tools_api::tool::Input;
+    use rever_tools_api::tool::{Input, TabInfo};
     use serde_json::json;
 
     use rever_tools_api::tool::unsupported;
@@ -1471,7 +1496,7 @@ mod tests {
         let (outside, app, other_tab, ()) = tokio::join!(
             as_external(hold_tab(&ctx, None)),
             hold_tab(&ctx, None),
-            hold_tab(&ctx, Some(1)),
+            hold_tab(&ctx, Some(TabKey::Index(1))),
             async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 drop(first);
@@ -1561,16 +1586,16 @@ mod tests {
     async fn a_tab_lock_follows_the_tab_number() {
         let (browser, ctx) = context(FakeBrowser::new());
         set_tabs(&browser, &[4, 9, 7], 0);
-        let held = hold_tab(&ctx, Some(2)).await.unwrap();
+        let held = hold_tab(&ctx, Some(TabKey::Index(2))).await.unwrap();
         assert_eq!(held.key, Some(TabKey::Number(7)));
         // t9 closes: t7 moves to index 1 and t4 stays selected.
         set_tabs(&browser, &[4, 7], 0);
         assert_eq!(
-            hold_tab(&ctx, Some(1)).await.err(),
+            hold_tab(&ctx, Some(TabKey::Index(1))).await.err(),
             Some(crate::human_input::GESTURE_BUSY.to_owned())
         );
         drop(held);
-        assert!(hold_tab(&ctx, Some(1)).await.is_ok());
+        assert!(hold_tab(&ctx, Some(TabKey::Index(1))).await.is_ok());
     }
 
     /// A call with no tab and a call that names the selected tab by index wait on one
@@ -1582,15 +1607,18 @@ mod tests {
         let first = hold_tab(&ctx, None).await.unwrap();
         assert_eq!(first.key, Some(TabKey::Number(2)));
         assert_eq!(
-            hold_tab(&ctx, Some(1)).await.err(),
+            hold_tab(&ctx, Some(TabKey::Index(1))).await.err(),
             Some(crate::human_input::GESTURE_BUSY.to_owned())
         );
         assert_eq!(
-            hold_tab(&ctx, Some(0)).await.map(|held| held.key).ok(),
+            hold_tab(&ctx, Some(TabKey::Index(0)))
+                .await
+                .map(|held| held.key)
+                .ok(),
             Some(Some(TabKey::Number(1)))
         );
         drop(first);
-        assert!(hold_tab(&ctx, Some(1)).await.is_ok());
+        assert!(hold_tab(&ctx, Some(TabKey::Index(1))).await.is_ok());
     }
 
     /// Keys go to whichever tab is selected: an outside agent's typing stops when the
@@ -1743,7 +1771,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn file_upload_checks_ref_and_files_then_reports_unsupported() {
-        let (browser, ctx) = context(FakeBrowser::new());
+        let (browser, ctx) = context(one_tab(FakeBrowser::new()));
         assert_eq!(
             ended(upload_to_ref(&ctx, "r1", &[], None).await),
             Err("unknown ref \"r1\" — call browser_snapshot first".to_owned())
@@ -1774,10 +1802,21 @@ mod tests {
         assert!(browser.calls().is_empty());
     }
 
+    /// `browser` with one tab, the selected one.
+    fn one_tab(browser: FakeBrowser) -> FakeBrowser {
+        let tab = TabInfo {
+            active: true,
+            number: 3,
+            ..TabInfo::default()
+        };
+        *browser.tabs.lock().unwrap() = vec![tab];
+        browser
+    }
+
     /// What the upload tool answers for one file, with what the file inputs hold before
     /// and after the click.
     async fn upload_answer(browser: FakeBrowser, inputs: &[Result<Value, String>]) -> String {
-        let (browser, ctx) = context(browser);
+        let (browser, ctx) = context(one_tab(browser));
         snapshot(&browser, &ctx).await;
         *browser.evaluations.lock().unwrap() = inputs.iter().cloned().collect();
         let here = std::env::current_exe().unwrap();

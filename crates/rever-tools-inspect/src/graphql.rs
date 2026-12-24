@@ -5,6 +5,9 @@
 //! TypeError JavaScript threw. Those messages are reproduced here.
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use rever_scope::own_send::{Outgoing, refusal};
+use rever_scope::scope::{same_site, scope_block_for_url};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Map, Value, json};
@@ -234,10 +237,14 @@ fn describe_response(status: u16, text: &str) -> Result<ToolResult, String> {
     Ok(ok(json_stringify(&Value::Object(out), true)))
 }
 
-/// POSTs the introspection query the way Node's `fetch` did and returns the
+/// POSTs the introspection query `body` the way Node's `fetch` did and returns the
 /// status with the body decoded as UTF-8. Errors carry the message `fetch`
 /// rejected with.
-async fn post_query(url: &str, headers: &[(String, String)]) -> Result<(u16, String), String> {
+async fn post_query(
+    url: &str,
+    headers: &[(String, String)],
+    body: String,
+) -> Result<(u16, String), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| format!("Failed to parse URL from {url}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
@@ -257,19 +264,27 @@ async fn post_query(url: &str, headers: &[(String, String)]) -> Result<(u16, Str
         header_map.append(header_name, header_value);
     }
     let fetch_failed = |_| "fetch failed".to_owned();
-    // Node's fetch follows up to 20 redirects and ignores proxy environment variables.
+    // Up to 20 redirects as Node's fetch, and as `send()` on the site of `url` only.
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        let first = attempt.previous().first();
+        if attempt.previous().len() >= 20 {
+            attempt.error("too many redirects")
+        } else if first.is_some_and(|url| same_site(url.as_str(), attempt.url().as_str())) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    // Node's fetch ignores proxy environment variables.
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(20))
+        .redirect(redirects)
         .no_proxy()
         .build()
         .map_err(fetch_failed)?;
     let response = client
         .post(parsed)
         .headers(header_map)
-        .body(json_stringify(
-            &json!({ "query": INTROSPECTION_QUERY }),
-            false,
-        ))
+        .body(body)
         .send()
         .await
         .map_err(fetch_failed)?;
@@ -286,6 +301,14 @@ async fn post_query(url: &str, headers: &[(String, String)]) -> Result<(u16, Str
 async fn graphql_introspect(ctx: &ToolContext, args: &Value) -> ToolResult {
     let text = |name: &str| args.get(name).and_then(Value::as_str);
     let url = text("url").unwrap_or("");
+    let body = json_stringify(&json!({ "query": INTROSPECTION_QUERY }), false);
+    // The login of the captured request goes along, so this client goes only where the
+    // `send()` of the other tools does.
+    let request = Outgoing::new::<str>("POST", url, [], Some(&body));
+    let refused = || refusal(&request).filter(|_| is_scans());
+    if let Some(refused) = scope_block_for_url(Some(url)).or_else(refused) {
+        return err(refused);
+    }
     let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
     if let Some(request_id) = text("requestId").filter(|id| !id.is_empty()) {
         let store = traffic(ctx);
@@ -298,7 +321,7 @@ async fn graphql_introspect(ctx: &ToolContext, args: &Value) -> ToolResult {
             }
         }
     }
-    let answer = match post_query(url, &headers).await {
+    let answer = match post_query(url, &headers, body).await {
         Ok((status, body)) => describe_response(status, &body),
         Err(message) => Err(message),
     };
@@ -919,6 +942,40 @@ mod tests {
                 "Headers.append: \"a\nb\" is an invalid header value.".to_owned()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn the_login_goes_only_where_the_other_tools_may_send() {
+        use rever_scope::{fence, scope};
+
+        let ctx = ToolContext::for_tests();
+        let send = async |host: &str| {
+            let args = json!({ "url": format!("https://{host}/graphql") });
+            run(&GraphqlIntrospect, &ctx, args).await
+        };
+        // Loopback stays in scope for the tests that run beside this one.
+        scope::set_scope(&["127.0.0.1", "own-site.invalid"]);
+        let (failed, text) = send("elsewhere.invalid").await;
+        assert!(failed && text.starts_with("Out of scope"), "{text}");
+        // A query changes nothing, but without the yes a scan posts nothing there.
+        fence::set_owned_hosts(&["own-site.invalid"]);
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Held));
+        fence::judge_tools();
+        let held = send("own-site.invalid").await.1;
+        let outside = rever_tools_api::caller::as_external(send("own-site.invalid"));
+        let outside = outside.await.1;
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Forms(
+            "https://own-site.invalid/".to_owned(),
+        )));
+        fence::judge_tools();
+        let allowed = send("own-site.invalid").await.1;
+        fence::set_own_site_scan(None);
+        fence::clear_owned_hosts();
+        scope::clear_scope();
+        assert!(held.starts_with(rever_scope::own_send::NOT_SENT), "{held}");
+        assert_eq!(allowed, "fetch failed");
+        // It asks for the user and not for the scan.
+        assert_eq!(outside, "fetch failed");
     }
 
     #[tokio::test]

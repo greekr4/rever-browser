@@ -9,7 +9,7 @@
 //!                     interface) and DIR/state.json, then quit. Used by the port harness.
 //!   --ui-shot=DIR     offscreen, write preview PNGs of the chip bar, command palette
 //!                     and decoder in light and dark themes to DIR, then quit.
-//!   api list, api call, api export
+//!   api list, api call, api diff, api export
 //!                     run an API bundle and exit before any window opens.
 //!
 //! `app` holds the window's state, `panels` the panel crates' views and what they need
@@ -25,6 +25,7 @@ mod app;
 mod bridge;
 mod chat_agents;
 mod cookie_import_tool;
+mod copy_curl;
 mod debug;
 mod engine;
 mod intercept;
@@ -35,6 +36,7 @@ mod panels;
 mod permissions;
 mod profile_windows;
 mod scan;
+mod scan_analysts;
 mod scan_credentials;
 mod scan_params;
 mod scan_report;

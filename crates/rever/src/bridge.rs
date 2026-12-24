@@ -12,6 +12,7 @@ use rever_tools_api::tool::{
     BoxFuture, Browser, Cookie, DialogRecord, Input, LoadState, OriginStorage, PageInfo,
     PopupReceipt, TabInfo,
 };
+use rever_tools_page::downloads::DownloadRecord;
 use serde_json::Value;
 use servo::{
     Code, InputEvent, JSValue, Key, KeyState, KeyboardEvent, Location, Modifiers, MouseButton,
@@ -92,9 +93,9 @@ pub enum Command {
     SetCookie(String, Cookie, Answer<()>),
     /// Clear the web storage of one origin; answers the kinds that held data.
     ClearOriginStorage(String, OriginStorage, Answer<OriginStorage>),
-    /// Files of this upload for the next file picker, and the tab number and origin it
-    /// must have. Without files: whether a picker took those of the upload.
-    ArmFiles(u64, Vec<String>, Option<(u32, String)>, Answer<bool>),
+    /// Files of this upload for the next file picker of the tab with this number, and the
+    /// origin it must have. Without files: whether a picker took those of the upload.
+    ArmFiles(u64, Vec<String>, (u32, Option<String>), Answer<bool>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
         Option<Target>,
@@ -111,6 +112,8 @@ pub enum Command {
     ),
     /// A notice for the window's corner; nothing waits for it.
     Toast(rever_ui_menus::page_event_toast::PageEvent),
+    /// The file of a download came, saved or not.
+    DownloadEnded(DownloadRecord),
     /// A command a control client's tool call sent: the agent's, not the app's own.
     /// The id is set when the caller is outside the app or a process the app started (see
     /// `caller::sender`). `true`: the call acts on the page (see `caller::acting`), so even
@@ -193,7 +196,7 @@ impl Command {
             Command::Tabs(answer) => drop(answer.send(Err(error))),
             Command::Cookies(_, answer) => drop(answer.send(Err(error))),
             Command::ByAgent(command, ..) => command.refuse(error),
-            Command::Toast(_) => {}
+            Command::Toast(_) | Command::DownloadEnded(_) => {}
         }
     }
 }
@@ -230,6 +233,14 @@ impl AppBrowser {
     /// Show `event` in the window's corner.
     pub(crate) fn toast(&self, event: rever_ui_menus::page_event_toast::PageEvent) {
         let _ = self.commands.unbounded_send(Command::Toast(event));
+        let _ = self.wake.unbounded_send(());
+    }
+
+    /// The file of a download came. The window decides whether the user hears of it.
+    pub(crate) fn download_ended(&self, download: DownloadRecord) {
+        let _ = self
+            .commands
+            .unbounded_send(Command::DownloadEnded(download));
         let _ = self.wake.unbounded_send(());
     }
 
@@ -371,9 +382,9 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::SelectTab(index, answer))
     }
 
-    fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
+    fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<u32, String>> {
         let opened = self.ask(|answer| Command::OpenTab(url.to_owned(), false, answer));
-        Box::pin(async move { opened.await.map(|(index, _)| index) })
+        Box::pin(async move { opened.await.map(|(_, id)| id.0) })
     }
 
     fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
@@ -460,7 +471,7 @@ impl Browser for AppBrowser {
         &self,
         upload: u64,
         paths: Vec<String>,
-        target: Option<(u32, String)>,
+        target: (u32, Option<String>),
     ) -> BoxFuture<'_, Result<bool, String>> {
         self.ask(|answer| Command::ArmFiles(upload, paths, target, answer))
     }
@@ -727,7 +738,10 @@ mod tests {
             )),
             "no"
         );
-        assert_eq!(refused(|a| Command::ArmFiles(1, Vec::new(), None, a)), "no");
+        assert_eq!(
+            refused(|a| Command::ArmFiles(1, Vec::new(), (1, None), a)),
+            "no"
+        );
         assert_eq!(
             refused(|a| Command::ClearOriginStorage(
                 "https://a.test".into(),
@@ -757,6 +771,17 @@ mod tests {
         let (browser, mut queue) = handle();
         drop(browser.reload());
         assert!(matches!(queue.try_recv(), Ok(Command::Reload(_))));
+    }
+
+    #[tokio::test]
+    async fn a_new_tab_is_answered_by_its_number_and_not_its_place() {
+        let (browser, mut queue) = handle();
+        let opened = browser.open_tab("https://a.test/");
+        let Ok(Command::OpenTab(_, false, answer)) = queue.try_recv() else {
+            panic!("no tab was asked for");
+        };
+        answer.send(Ok((3, crate::engine::TabId(9)))).unwrap();
+        assert_eq!(opened.await, Ok(9));
     }
 
     #[tokio::test]

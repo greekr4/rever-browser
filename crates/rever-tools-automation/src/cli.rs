@@ -2,14 +2,14 @@
 //! and run a site CLI built from captured requests.
 
 use rever_cli_spec::cli_spec::{
-    CliData, CliExtract, CompileOptions, Record, cli_run_example, describe_cli, export_curl,
-    parse_extract,
+    CliData, CliExtract, CompileOptions, DEFAULT_COMMANDS, Record, cli_run_example, describe_cli,
+    export_curl, parse_extract,
 };
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde_json::{Map, Value, json};
 
 use crate::args::text;
-use crate::cli_exec::{ArmAction, CliRun, arm_cli, compile_captured, execute_cli};
+use crate::cli_exec::{ArmAction, CliRun, arm_cli, compile_captured_counted, execute_cli};
 use crate::js::js_trim;
 use crate::store::ask;
 use crate::{pretty, schema};
@@ -165,7 +165,7 @@ tool!(
             limit: None,
             names: string_record(args.get("names")),
         };
-        let mut data = compile_captured(ctx, &ids, &opts)?;
+        let (mut data, left_out) = compile_captured_counted(ctx, &ids, &opts)?;
         if data.commands.is_empty() {
             return Err("no commands from those request ids".to_owned());
         }
@@ -180,11 +180,15 @@ tool!(
             (_, [only]) => only.name.clone(),
             _ => data.site.clone(),
         };
-        Ok(pretty(&ask(
-            ctx,
-            "cli:save",
-            json!({ "name": name, "data": data }),
-        )?))
+        let mut saved = ask(ctx, "cli:save", json!({ "name": name, "data": data }))?;
+        if !left_out.is_empty() {
+            saved["note"] = json!(format!(
+                "{} endpoint(s) of those request ids are not in this CLI. One CLI holds {DEFAULT_COMMANDS}, and those with a JSON answer come first. Pass leftOutRequestIds to cli_compile for another CLI with the rest.",
+                left_out.len()
+            ));
+            saved["leftOutRequestIds"] = json!(left_out.concat());
+        }
+        Ok(pretty(&saved))
     }
 );
 
@@ -361,7 +365,8 @@ mod tests {
     use crate::cli_exec::SendResponse;
     use crate::lock;
     use crate::test_support::{
-        FakeBrowser, FakeSender, TestContext, call, call_json, capture_shop, context, context_on,
+        FakeBrowser, FakeSender, TestContext, call, call_json, capture, capture_shop, context,
+        context_on,
     };
 
     /// Compiles the shop's four captured calls and returns the CLI's id.
@@ -442,6 +447,43 @@ mod tests {
         .await;
         assert_eq!(two["name"], two["site"]);
         assert_eq!(two["commands"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_compile_past_twenty_commands_says_which_requests_it_left_out() {
+        let ctx = context();
+        let ids: Vec<String> = (0..23).map(|n| format!("n{n}")).collect();
+        for id in &ids {
+            capture(
+                &ctx,
+                id,
+                "GET",
+                &format!("https://shop.test/row-{id}"),
+                |_| {},
+            );
+        }
+        // The same endpoint with a flag that no other call of it has.
+        capture(
+            &ctx,
+            "more",
+            "GET",
+            "https://shop.test/row-n21?page=2",
+            |_| {},
+        );
+        let ids: Vec<&str> = ids.iter().map(String::as_str).chain(["more"]).collect();
+        let saved = call_json(&CliCompile, &ctx, json!({ "requestIds": ids })).await;
+        assert_eq!(saved["commands"].as_array().unwrap().len(), 20);
+        assert_eq!(
+            saved["leftOutRequestIds"],
+            json!(["n20", "n21", "more", "n22"])
+        );
+        let note = saved["note"].as_str().unwrap();
+        assert!(note.starts_with("3 endpoint(s) of those request ids are not in this CLI."));
+        // They make a CLI of their own, which leaves nothing out.
+        let rest = json!({ "requestIds": saved["leftOutRequestIds"] });
+        let rest = call_json(&CliCompile, &ctx, rest).await;
+        assert_eq!(rest["commands"].as_array().unwrap().len(), 3);
+        assert!(rest.get("note").is_none() && rest.get("leftOutRequestIds").is_none());
     }
 
     #[tokio::test]
@@ -712,7 +754,11 @@ mod tests {
         let script = call(&CliExport, &ctx, json!({ "id": id })).await.unwrap();
         assert_eq!(script, export_curl(&saved_cli(&ctx, &id).unwrap()));
         assert!(script.starts_with("# shop-test https://shop.test\n# writes: off\n"));
-        assert!(script.contains("curl -sS -A \"$UA\" -X GET \"$BASE/api/items/$flag_id0\""));
+        assert!(
+            script.contains(
+                r#"curl -sS -A "$UA" -X GET "$BASE/api/items/$(url_encode "$flag_id0")""#
+            )
+        );
         // Captured values never leave: not the search term, not the token.
         assert!(!script.contains("shoes") && !script.contains("tok1") && !script.contains("tok2"));
         assert_eq!(

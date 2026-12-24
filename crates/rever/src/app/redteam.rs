@@ -6,7 +6,9 @@ use gpui::{
     App, AppContext, Bounds, Context, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px,
     size,
 };
+use rever_core::address::normalize_address;
 use rever_core::traffic::ListFilter;
+use rever_tools_api::tool::ToolContext;
 use rever_ui_chat::model_picker::ModelPickerProps;
 use rever_ui_state::constants::AcpAgentId;
 
@@ -20,6 +22,8 @@ use super::chat::model_names;
 use super::{
     Browser, SCAN_SPACE, SCAN_TAB_LANG, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry,
 };
+
+mod history;
 
 #[derive(Clone, Copy)]
 pub(super) enum TargetSource {
@@ -181,11 +185,58 @@ fn red_team_input(
     )
 }
 
+/// The address a scan of what stands in the target `field` runs on. Without a scheme
+/// `localhost:3000` is no loopback host for the fence and no site for the stored findings.
+fn typed_target(field: &super::Entity<super::TextInput>, cx: &App) -> String {
+    normalize_address(field.read(cx).text())
+}
+
+/// A new Red Team scan of `target`. Findings persist per site, which cannot tell two apps
+/// on the same origin apart, so those of this site go first ([`history::start`]).
+/// (The TS also cleared the target host's cookies; the Rust auth bootstrap registers a
+/// throwaway account anyway, so v1 leaves cookies alone.)
+fn red_team_scan(
+    ctx: &ToolContext,
+    target: &str,
+    pages: Option<u32>,
+    intensity: &str,
+    answer: Option<bool>,
+) -> crate::scan::ScanRun {
+    history::start(ctx, target, now_ms());
+    let mut scan = crate::scan::ScanRun::new(
+        target,
+        pages,
+        // "redteam" is the setup page's name for the orchestrator's "full".
+        crate::scan::orchestrator_intensity(intensity),
+    );
+    if answer == Some(true) {
+        scan.allow_own_site();
+    }
+    scan
+}
+
+/// [`red_team_scan`] that holds its rules in `slot` from here on ([`ScanHold::take`]): what
+/// is left for the app is to show it and to pump it.
+fn begin_red_team_scan(
+    slot: &mut Option<ScanHold>,
+    allow: &ToolAllow,
+    ctx: &ToolContext,
+    target: &str,
+    pages: Option<u32>,
+    intensity: &str,
+    answer: Option<bool>,
+) -> crate::scan::ScanRun {
+    let mut scan = red_team_scan(ctx, target, pages, intensity, answer);
+    ScanHold::take(slot, &mut scan, allow);
+    scan
+}
+
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
-/// What a scan holds while it runs and gives back when it ends. A Red Team scan holds its
-/// scope alone, and an API scan that only watches a local target not even that.
+/// What a scan holds while it runs and gives back when it ends: its rule for the hosts the
+/// user proved and its scope. A Red Team scan holds nothing else, and an API scan that only
+/// watches a local target leaves the scope alone too.
 pub struct ScanHold {
     /// The scope the scan replaced. `None` when it left the scope alone.
     scope: Option<Vec<String>>,
@@ -201,21 +252,22 @@ pub struct ScanHold {
 }
 
 impl ScanHold {
-    /// Take what `scan` holds while it runs, before its first pump fills the queue: the
-    /// rule of an API scan for the hosts the user proved, whatever its target is, the
-    /// target's site in the scope (the only one while a real site is explored and in a Red
-    /// Team scan), the write fence of a public target, and for an exploring scan the strict
-    /// fence and its tools in `allow`. No tool call widens that scope while the scan runs.
-    /// A hold still in `slot` from an earlier scan is given back first. A scan whose fences
-    /// are not in place afterwards does not explore.
+    /// Take what `scan` holds while it runs, before its first pump fills the queue: its
+    /// rule for the hosts the user proved, whatever its target is (the tools of a Red Team
+    /// scan are held to it too), the target's site in the scope (the only one while a real
+    /// site is explored and in a Red Team scan), the write fence of a public target, and
+    /// for an exploring scan the strict fence and its tools in `allow`. No tool call widens
+    /// that scope while the scan runs. A hold still in `slot` from an earlier scan is given
+    /// back first. A scan whose fences are not in place afterwards does not explore.
     fn take(slot: &mut Option<Self>, scan: &mut crate::scan::ScanRun, allow: &ToolAllow) {
         if let Some(stale) = slot.take() {
             stale.release(allow);
         }
         let (fence, explore) = (scan.holds_fence(), scan.explores());
         let red_team = scan.purpose() == ScanPurpose::RedTeam;
-        if !red_team {
-            rever_scope::fence::set_own_site_scan(Some(scan.own_site_rule()));
+        rever_scope::fence::set_own_site_scan(Some(scan.own_site_rule()));
+        if red_team {
+            rever_scope::fence::judge_tools();
         }
         let mut hold = Self {
             scope: None,
@@ -355,10 +407,11 @@ impl Browser {
             Some("api" | "apiScan" | "api_scan") => ScanPurpose::ApiScan,
             _ => ScanPurpose::RedTeam,
         };
-        // A Red Team launch without pages takes 20 on an external host, and no cap
-        // ("all") on a trusted one (loopback, lab, or verified-owned). An API Scan
-        // has no limit either way.
-        let trusted = crate::scan::redteam_default_pages(&url).is_none();
+        // A Red Team launch without pages takes 20 on an external host, and leaves the
+        // field empty on a trusted one (loopback, lab, or verified-owned): the scan
+        // starts with the budget the field shows. An API Scan has no limit either way.
+        let trusted = rever_scope::fence::trust_tier(&rever_core::address::normalize_address(&url))
+            != rever_scope::fence::TrustTier::External;
         let pages = match purpose {
             ScanPurpose::RedTeam if trusted => pages,
             ScanPurpose::RedTeam => pages.or(Some(20)),
@@ -413,6 +466,7 @@ impl Browser {
             &self.views.redteam_target,
             cx,
         );
+        self.refresh_pages_placeholder(cx);
         self.queue_scan_tab(cx);
     }
 
@@ -441,6 +495,7 @@ impl Browser {
             &self.views.redteam_target,
             cx,
         ) {
+            self.refresh_pages_placeholder(cx);
             cx.notify();
         }
     }
@@ -452,7 +507,7 @@ impl Browser {
     pub(crate) fn scan_target_edited(&mut self, cx: &mut Context<Self>) {
         self.scan_target
             .edited(self.views.redteam_target.read(cx).text());
-        // The page budget and the trust badge depend on the target's host.
+        // The field shows the page budget this target starts with.
         self.refresh_pages_placeholder(cx);
         cx.notify();
     }
@@ -464,11 +519,11 @@ impl Browser {
         self.redteam_notice = None;
         self.scan_explore = true;
         self.redteam_intensity = "redteam";
-        self.set_scan_purpose(ScanPurpose::default(), cx);
-        self.redteam_pages = crate::scan::default_pages(self.redteam_purpose);
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text("", cx));
+        self.set_scan_purpose(ScanPurpose::default(), cx);
+        self.redteam_pages = crate::scan::default_pages(self.redteam_purpose);
         self.views
             .redteam_pages
             .update(cx, |input, cx| input.set_text("", cx));
@@ -517,6 +572,11 @@ impl Browser {
         self.refresh_pages_placeholder(cx);
     }
 
+    /// How many agents of an API scan the user wants at once. `None` for an empty field.
+    fn typed_agents(&self, cx: &Context<Self>) -> Option<usize> {
+        self.views.scan_agents.read(cx).text().trim().parse().ok()
+    }
+
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
         self.start_scan(None, cx);
     }
@@ -524,7 +584,7 @@ impl Browser {
     /// [`Self::start_redteam`] with the user's `answer` to the question about the target,
     /// which only this scan gets. `None` when nobody was asked.
     fn start_scan(&mut self, answer: Option<bool>, cx: &mut Context<Self>) {
-        let target = self.views.redteam_target.read(cx).text().trim().to_owned();
+        let target = typed_target(&self.views.redteam_target, cx);
         self.scan_target.ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
         if target.is_empty() || self.agent_busy || self.redteam_running {
@@ -563,15 +623,6 @@ impl Browser {
         if !self.can_limit_scan(&target, cx) || !self.set_scan_cli_env(cx) {
             return;
         }
-        // Fresh-scan guarantee: findings persist per site, which cannot tell two
-        // apps on the same origin apart — drop this site's old findings first.
-        // (The TS also cleared the target host's cookies; the Rust auth bootstrap
-        // registers a throwaway account anyway, so v1 leaves cookies alone.)
-        let cleared =
-            rever_tools_redteam::findings::clear_findings_for_site(&self.tool_context, &target);
-        if cleared > 0 {
-            eprintln!("[scan] dropped {cleared} old finding(s) for this site");
-        }
         crate::agent::REDTEAM_SCAN.store(true, Ordering::Relaxed);
         // A Red Team scan signs in with an account of its own.
         self.scan_start_tab = None;
@@ -579,26 +630,21 @@ impl Browser {
         self.scan_tab_ids.clear();
         self.scan_slot_ids.clear();
         self.ws_probed.clear();
-        let mut scan = crate::scan::ScanRun::new(
+        let mut scan = begin_red_team_scan(
+            &mut self.scan_fence,
+            &crate::agent::SCAN_TOOL_ALLOW,
+            &self.tool_context,
             &target,
-            pages.unwrap_or(crate::scan::RED_TEAM_PAGES),
-            // "redteam" is the setup page's name for the orchestrator's "full".
-            crate::scan::orchestrator_intensity(self.redteam_intensity),
+            pages,
+            self.redteam_intensity,
+            answer,
         );
-        if answer == Some(true) {
-            scan.allow_own_site();
-        }
         // Every session calls the tools through `revb`, so it gets their signatures
         // up front instead of spending turns on looking them up. GLM sessions go
         // without: the cards cost every request input tokens on a metered plan.
         if self.redteam_agent != AcpAgentId::Glm {
             scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
         }
-        ScanHold::take(
-            &mut self.scan_fence,
-            &mut scan,
-            &crate::agent::SCAN_TOOL_ALLOW,
-        );
         self.scan = Some(scan);
         self.run_scan(cx);
     }
@@ -645,6 +691,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
+        scan.set_agents(self.typed_agents(cx));
         scan.set_explore(explore, crate::scan::explore_confirmed(target, answer));
         if answer == Some(true) {
             scan.allow_own_site();
@@ -840,11 +887,7 @@ impl Browser {
         &self,
         scan: &crate::scan::ScanRun,
     ) -> Vec<rever_tools_redteam::findings::Finding> {
-        rever_tools_redteam::findings::scan_findings(
-            &self.tool_context,
-            scan.target(),
-            scan.since_ms,
-        )
+        history::findings(&self.tool_context, scan)
     }
 
     /// The HTML report shares the API tables already built for Markdown.
@@ -883,6 +926,7 @@ impl Browser {
             let snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
             let rows = crate::scan_report::source_rows(target, &snapshot, &scan.site_calls);
             drop(snapshot);
+            input.analysis = scan.analysis.clone();
             input.source = Some(crate::scan_report::api_source(
                 target,
                 &rows,
@@ -923,6 +967,7 @@ impl Browser {
             severity: severity.to_owned(),
             check: format!("ui-shot-{severity}"),
             endpoint: None,
+            param: None,
             tags: Vec::new(),
             confirmed,
             token_kind: None,
@@ -994,9 +1039,8 @@ impl Browser {
     /// Ask the running scan to stop; its next pump jumps to the report.
     pub fn stop_redteam(&mut self, cx: &mut Context<Self>) {
         if let Some(scan) = self.scan.as_mut() {
-            // An API scan's summary step is skipped, or ended with what it has.
-            self.scan_summary.stop(scan.since_ms);
-            scan.stop();
+            let sessions = [&mut self.scan_source, &mut self.scan_analysts];
+            super::stop_scan(scan, &mut self.scan_summary, sessions);
         }
         self.pump_scan(cx);
     }
@@ -1005,20 +1049,12 @@ impl Browser {
     /// actions it returns (open/close its tabs), and finish it cleanly.
     pub(super) fn pump_scan(&mut self, cx: &mut Context<Self>) {
         self.refresh_scan_agents();
-        // Probes the app ran are handed to the scan before it is pumped.
-        let outcomes = self
-            .probe_outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(outcomes) = outcomes
-            && let Some(scan) = self.scan.as_mut()
-        {
-            scan.set_probe_outcomes(outcomes);
-        }
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        if let Some(answers) = self.scan_source.take(scan.since_ms) {
+            scan.analysts_ended("Source analyst", answers);
+        }
         // The target's links are read once its page loaded, not at a fixed time.
         if let Some(slot) = scan.start_tab_unloaded() {
             let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
@@ -1077,8 +1113,10 @@ impl Browser {
             };
             scan.refresh_site_endpoints(scope_changed || !arrivals.is_empty());
             named = scan.note_endpoints(&arrivals);
-            // Calls new to the scan count for the page that sent them (page shapes).
-            if scan.explores() {
+            // Calls new to the scan count for the page that sent them (page shapes), and
+            // those that changed something on the user's own site for the report.
+            let explores = scan.explores();
+            if explores || scan.has_own_yes() {
                 let mut slots: std::collections::HashMap<u64, usize> = self
                     .scan_slot_ids
                     .iter()
@@ -1089,8 +1127,7 @@ impl Browser {
                     .tool_context
                     .state::<rever_tools_browser::explore_share::ExploreShare>();
                 for (index, tab) in self.tabs.iter().enumerate() {
-                    let slot = share.owner_of(index);
-                    if slot != index
+                    if let Some(slot) = share.owner_of(index)
                         && let Some(key) = self.engine.webview_u64(tab.id)
                     {
                         slots.insert(key, slot);
@@ -1105,8 +1142,10 @@ impl Browser {
                 scan.take_own_writes();
                 // Oldest first: the order the calls were sent in.
                 for request in calls.into_iter().rev() {
-                    let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
-                    scan.call_answered(slot, request);
+                    if explores {
+                        let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
+                        scan.call_answered(slot, request);
+                    }
                     scan.note_own_host(request.tab_id, &request.url);
                     scan.note_sent(request);
                 }
@@ -1193,11 +1232,15 @@ impl Browser {
                 None => {
                     let findings = self.scan_findings(&scan);
                     scan.findings_stored(&findings);
-                    Ok(rever_tools_redteam::findings::export_scan_findings(
+                    let since = history::since_last_scan(&self.tool_context, &scan, &findings);
+                    history::end(&self.tool_context, &scan, now_ms());
+                    let findings = rever_tools_redteam::findings::export_scan_findings(
                         &self.tool_context,
                         scan.target(),
                         findings,
-                    ))
+                    );
+                    // The HTML report shows this one too.
+                    Ok(since + &findings + &scan.sent_markdown(self.lang))
                 }
                 // An API scan's Markdown report is its map.
                 Some((hosts, tables, credentials, input)) => {
@@ -1214,9 +1257,10 @@ impl Browser {
                         self.lang,
                     );
                     let sent = scan.sent_markdown(self.lang);
-                    let map = map + &sent;
+                    let suspected = crate::scan_analysts::markdown(&scan.analysis);
+                    let parts = crate::scan_params::markdown(hosts, tables, credentials, self.lang);
                     Ok(crate::scan_credentials::with_notice(
-                        map + &crate::scan_params::markdown(hosts, tables, credentials, self.lang),
+                        map + &sent + &suspected + &parts,
                         credentials,
                         self.lang,
                     ))
@@ -1241,7 +1285,7 @@ impl Browser {
             match action {
                 crate::scan::ScanAction::OpenTab(url) => {
                     // A background tab, opened through the same command the tools
-                    // use. Its index goes back to the scan, which tells the page's
+                    // use. Its number goes back to the scan, which tells the page's
                     // worker instead of the worker spending a turn looking for it.
                     let (answer, opened) = oneshot::channel();
                     let _ = self.tool_tx.unbounded_send(bridge::Command::OpenTab(
@@ -1277,23 +1321,29 @@ impl Browser {
                 // The probes are tool calls; a thread runs them and the outcomes
                 // wake the scan.
                 crate::scan::ScanAction::RunProbes(probes) => {
-                    let context = self.tool_context.clone();
-                    let outcomes = self.probe_outcomes.clone();
                     let wake = self.wake.clone();
-                    std::thread::spawn(move || {
-                        let ran =
-                            crate::scan::run_probes(&probes, &context, tool_registry, |_, _, _| ());
-                        *outcomes
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ran);
-                        let _ = wake.unbounded_send(());
-                    });
+                    scan.run_probes(
+                        probes,
+                        self.tool_context.clone(),
+                        tool_registry,
+                        move || {
+                            let _ = wake.unbounded_send(());
+                        },
+                    );
                 }
                 // Closing needs the window (image teardown); the wake loop
                 // picks the flag up right after this pump.
-                crate::scan::ScanAction::CloseScanTabs => self.close_scan_tabs = true,
-                crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
-                crate::scan::ScanAction::LoadInTab(tab, url) => self.load_scan_tab(tab, url, cx),
+                crate::scan::ScanAction::CloseScanTabs => {
+                    self.close_scan_tabs = true;
+                    let _ = self.wake.unbounded_send(());
+                }
+                crate::scan::ScanAction::CollectLinks(tab) => {
+                    self.collect_scan_links(&mut scan, tab, cx);
+                }
+                crate::scan::ScanAction::ReadSource => self.read_scan_source(&scan),
+                crate::scan::ScanAction::LoadInTab(tab, url) => {
+                    self.load_scan_tab(&mut scan, tab, url, cx);
+                }
             }
         }
         let was_running = self.redteam_running;
@@ -1336,7 +1386,11 @@ impl Browser {
         let finished_with_html = finished && scan.html_input.is_some();
         if !scan.running() {
             crate::agent::REDTEAM_SCAN.store(false, Ordering::Relaxed);
-            self.release_scan_fence();
+            // A page still open could send what was held back: the wake loop closes the
+            // scan's tabs first.
+            if !self.close_scan_tabs {
+                self.release_scan_fence();
+            }
         }
         self.scan = Some(scan);
         if finished_with_html {
@@ -1353,7 +1407,7 @@ impl Browser {
     }
 
     /// Let go of what the scan held and put the scope back as it was.
-    fn release_scan_fence(&mut self) {
+    pub(super) fn release_scan_fence(&mut self) {
         // No mark outlives its scan.
         self.scan_marks.clear();
         let Some(hold) = self.scan_fence.take() else {
@@ -1367,15 +1421,17 @@ impl Browser {
     }
 
     /// Load the page into a scan tab an explore worker left and tell the scan, as an
-    /// opened tab is told. The tab is named by its id, so a tab that closed or moved
-    /// meanwhile is never loaded, and only that tab can be the scan's again.
-    fn load_scan_tab(&mut self, slot: usize, url: String, cx: &mut Context<Self>) {
+    /// opened tab is told. The tab is named by its id, so no other tab is loaded when it
+    /// closed or moved meanwhile, and only that tab can be the scan's again.
+    fn load_scan_tab(
+        &mut self,
+        scan: &mut crate::scan::ScanRun,
+        slot: usize,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
         let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-        let Some(id) = slot_tab(&ids, &self.scan_slot_ids, slot) else {
-            if let Some(scan) = self.scan.as_mut() {
-                scan.tab_lost(&url);
-            }
-            self.pump_scan(cx);
+        let Some(id) = asked_tab(&ids, &self.scan_slot_ids, scan, slot, Some(&url)) else {
             return;
         };
         let (answer, loaded) = oneshot::channel();
@@ -1394,9 +1450,9 @@ impl Browser {
         .detach();
     }
 
-    /// The scan tab `id` at `slot` loaded the page `url`, or did not. Nothing is
-    /// enrolled here: the tab was the scan's before, and a tab that is not the scan's
-    /// at `slot` any more retires the slot.
+    /// The scan tab `id`, the scan's `slot`, loaded the page `url`, or did not. Nothing is
+    /// enrolled here: the tab was the scan's before, and a tab that closed retires the
+    /// slot.
     fn scan_tab_loaded(
         &mut self,
         url: &str,
@@ -1422,27 +1478,20 @@ impl Browser {
 
     /// Read the links of the page in the scan's tab once it had a moment to settle, and
     /// hand them to the scan. A page that answers nothing leaves the scan its target.
-    /// The tab is named by its id: one that closed or moved meanwhile gives no links.
+    /// The tab is named by its id: one that closed meanwhile gives no links.
     /// A read of the target before the scan starts goes at once: the scan waited for
     /// the page to load and reads it again until its links settle.
-    fn collect_scan_links(&mut self, tab: usize, cx: &mut Context<Self>) {
+    fn collect_scan_links(
+        &mut self,
+        scan: &mut crate::scan::ScanRun,
+        tab: usize,
+        cx: &mut Context<Self>,
+    ) {
         let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-        let Some(id) = slot_tab(&ids, &self.scan_slot_ids, tab) else {
-            if let Some(scan) = self.scan.as_mut() {
-                scan.links_collected(tab, "");
-            }
-            self.pump_scan(cx);
+        let Some(id) = asked_tab(&ids, &self.scan_slot_ids, scan, tab, None) else {
             return;
         };
-        let settle = if self
-            .scan
-            .as_ref()
-            .is_some_and(crate::scan::ScanRun::reads_start_links)
-        {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(2500)
-        };
+        let settle = links_settle(scan);
         let commands = self.tool_tx.clone();
         let wake = self.wake.clone();
         cx.spawn(async move |this, cx| {
@@ -1494,6 +1543,11 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
+            // A scan that ends early does not wait for the scripts.
+            self.scan_source.stop();
+            if let Some(answers) = self.scan_source.take(since) {
+                scan.analysts_ended("Source analyst", answers);
+            }
             // Freeze the map and the references together. No body copies or
             // parsing under the traffic lock.
             let (live, kept, tabs) = {
@@ -1529,7 +1583,31 @@ impl Browser {
                 &hosts,
                 since,
             );
+            let masked = crate::scan_summary::credential_names(&input.endpoints, &captured);
             let items = crate::scan_summary::report_items(&mut input.endpoints, &captured);
+            if !self.scan_summary.stopped(since) {
+                let mut questions = crate::scan_analysts::api_questions(&items, self.lang);
+                questions.extend(crate::scan_analysts::server_questions(
+                    crate::scan_analysts::server_answers(
+                        &target,
+                        &input.endpoints,
+                        &captured,
+                        &masked,
+                    ),
+                    self.lang,
+                ));
+                let (agents, model, wake) =
+                    (scan.agent_slots(), self.text_model(), self.wake.clone());
+                self.scan_analysts.start(
+                    since,
+                    move |stop, answers| {
+                        crate::scan_analysts::ask(questions, agents, &model, stop, answers);
+                    },
+                    move || {
+                        let _ = wake.unbounded_send(());
+                    },
+                );
+            }
             input
                 .endpoints
                 .extend(self.api_framework_rows(scan, &hosts, cx));
@@ -1551,14 +1629,6 @@ impl Browser {
             if (!items.is_empty() || !reused.is_empty()) && !self.scan_summary.stopped(since) {
                 scan.note(crate::scan_summary::start_line(total, now, reused.len()));
             }
-            // The scan's own model, through the same CLI its workers ran on, in a
-            // session without tools: the endpoint lines are the site's text.
-            let scratch = data_dir().join("agent-scratch");
-            let model = self
-                .redteam_model
-                .as_ref()
-                .map(|(id, _)| id.clone())
-                .filter(|model| model != "default");
             let label = Some(
                 self.redteam_model
                     .as_ref()
@@ -1568,18 +1638,7 @@ impl Browser {
                         |(_, name)| name.clone(),
                     ),
             );
-            let env = self.redteam_cli_env.clone();
-            let agent = crate::scan_summary::AgentModel {
-                spawn: move |wake: crate::scan_summary::Wake| {
-                    crate::agent::AgentSession::spawn_text(
-                        &scratch,
-                        model.as_deref(),
-                        &env,
-                        move || wake(),
-                    )
-                    .map(|session| Box::new(session) as Box<dyn crate::agent::ChatAgent>)
-                },
-            };
+            let agent = self.text_model()();
             let wake = self.wake.clone();
             self.scan_summary
                 .start(since, label, items, reused, agent, move || {
@@ -1589,10 +1648,94 @@ impl Browser {
         let Some(outcome) = self.scan_summary.outcome(since) else {
             return false;
         };
+        // The analysts work beside the summaries. The report waits for both.
+        if self.scan_analysts.started(since) {
+            let Some(answers) = self.scan_analysts.take(since) else {
+                return false;
+            };
+            scan.analysts_ended("Analysts", answers);
+        }
         if outcome.asked > 0 {
             scan.note(outcome.log_line());
         }
         true
+    }
+
+    /// Starts the scan's own model for a session without tools, through the same CLI its
+    /// workers run on: what such a session reads is the site's text.
+    fn text_model(&self) -> impl Fn() -> crate::scan_summary::TextModel + Send + Sync + use<> {
+        let scratch = data_dir().join("agent-scratch");
+        let model = self
+            .redteam_model
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .filter(|model| model != "default");
+        let env = self.redteam_cli_env.clone();
+        move || {
+            let (scratch, model, env) = (scratch.clone(), model.clone(), env.clone());
+            crate::scan_summary::AgentModel {
+                spawn: Box::new(move |wake: crate::scan_summary::Wake| {
+                    crate::agent::AgentSession::spawn_text(
+                        &scratch,
+                        model.as_deref(),
+                        &env,
+                        move || wake(),
+                    )
+                    .map(|session| Box::new(session) as Box<dyn crate::agent::ChatAgent>)
+                }),
+            }
+        }
+    }
+
+    /// Read the scripts the scan's pages loaded, on a thread: which calls they name that
+    /// no page made ([`crate::scan_analysts::read_scripts`]).
+    fn read_scan_source(&mut self, scan: &crate::scan::ScanRun) {
+        // The rows are copied out first, so the network tap does not wait on the
+        // traffic lock.
+        let mut snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
+        // The script files are code whoever loaded them. What a page of the user's own tabs
+        // holds and where the user went is not the scan's.
+        let tabs = scan.capture.lock().unwrap().tabs.clone();
+        let of_scan = |row: &rever_core::traffic::StoredRequest| {
+            crate::scan_params::scan_row(row, scan.since_ms, &tabs)
+        };
+        snapshot.retain(|row| !row.url.contains("#inline-script-") || of_scan(row));
+        let referer = |row: &rever_core::traffic::StoredRequest| {
+            let headers = row.request_headers.as_ref()?;
+            let (_, page) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("referer"))?;
+            Some((row.url.clone(), page.clone()))
+        };
+        // The newest row comes first, and of two the map keeps the last.
+        let loaded_by = snapshot
+            .iter()
+            .rev()
+            .filter(|row| row.resource_type == "Script" && of_scan(row))
+            .filter_map(|row| referer(row))
+            .collect();
+        crate::scan_analysts::drop_older_scripts(&mut snapshot);
+        let scripts = crate::scan_analysts::Scripts {
+            target: scan.target().to_owned(),
+            rows: crate::scan_report::source_rows(scan.target(), &snapshot, &scan.site_calls),
+            loaded_by,
+            seen: scan.api_seen(),
+            calls: scan.site_calls.clone(),
+            read: scan.scripts_read.clone(),
+            pieces: scan.pieces_read.clone(),
+        };
+        drop(snapshot);
+        let (agents, lang, model) = (scan.agent_slots(), self.lang, self.text_model());
+        let wake = self.wake.clone();
+        self.scan_source.start(
+            scan.since_ms,
+            move |stop, answers| {
+                crate::scan_analysts::read_scripts(&scripts, agents, lang, &model, stop, answers);
+            },
+            move || {
+                let _ = wake.unbounded_send(());
+            },
+        );
     }
 
     /// The summaries the API scan `scan` ended with. None before its step ended.
@@ -1830,21 +1973,21 @@ impl Browser {
         let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
         let opened = opened_tab(&ids, opened);
         if let Ok((tab, id)) = opened {
-            self.scan_slot_ids.insert(tab, id);
+            self.scan_slot_ids.insert(slot_of(id), id);
             if self
                 .scan
                 .as_ref()
                 .is_some_and(|scan| scan.running() && scan.purpose() == ScanPurpose::RedTeam)
             {
-                rever_tools_browser::action_marks::watch_tab(&self.tool_context, tab);
+                rever_tools_browser::action_marks::watch_tab(&self.tool_context, slot_of(id));
             } else {
                 self.tool_context
                     .state::<rever_tools_browser::explore_share::ExploreShare>()
-                    .add_worker(tab);
+                    .add_worker(tab, slot_of(id));
             }
         }
         if let Some(scan) = self.scan.as_mut() {
-            scan.tab_opened(url, opened.as_ref().ok().map(|&(tab, _)| tab));
+            scan.tab_opened(url, opened.as_ref().ok().map(|&(_, id)| slot_of(id)));
         }
         if let Ok((_, id)) = opened {
             self.scan_probe_websockets(id, cx);
@@ -1952,16 +2095,50 @@ pub(super) fn scan_picker_props(browser: &WeakEntity<Browser>, cx: &App) -> Mode
     }
 }
 
-/// The scan's tab at `slot`: the tab the scan was given at that index (`given`), when
-/// it is still there among `tabs`. A tab that closed, or moved because a tab before
-/// it closed, has none, so a page never loads into a tab that is not the scan's.
+/// What the scan and its ledger call the tab `id`: its number, never its place in the tab
+/// strip. A tab that opens where another one was gets a number of its own.
+pub(super) fn slot_of(id: TabId) -> usize {
+    id.0 as usize
+}
+
+/// The scan's tab `slot` ([`slot_of`]), one of the tabs the scan was `given`, while it is
+/// open: a tab in front of it may have closed since. A page never loads into a tab that
+/// is not the scan's.
 pub(super) fn slot_tab(
     tabs: &[TabId],
     given: &std::collections::HashMap<usize, TabId>,
     slot: usize,
 ) -> Option<TabId> {
-    let id = given.get(&slot)?;
-    (tabs.get(slot) == Some(id)).then_some(*id)
+    given.get(&slot).copied().filter(|id| tabs.contains(id))
+}
+
+/// [`slot_tab`] for a tab that `scan` asks to `load` a page into, or to read the links of.
+/// It waits for the answer, so a tab that closed is told to it here: while its actions run
+/// the scan is in the hands of [`Browser::pump_scan`] and not in [`Browser::scan`]. The
+/// next pump goes on with it.
+fn asked_tab(
+    tabs: &[TabId],
+    given: &std::collections::HashMap<usize, TabId>,
+    scan: &mut crate::scan::ScanRun,
+    slot: usize,
+    load: Option<&str>,
+) -> Option<TabId> {
+    let id = slot_tab(tabs, given, slot);
+    match load {
+        _ if id.is_some() => {}
+        Some(url) => scan.tab_lost(url),
+        None => scan.links_collected(slot, ""),
+    }
+    id
+}
+
+/// How long a page has to settle before `scan` reads its links.
+fn links_settle(scan: &crate::scan::ScanRun) -> Duration {
+    if scan.reads_start_links() {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(2500)
+    }
 }
 
 /// Where the tab `id` is among `tabs`, or [`bridge::TAB_GONE`] when it closed.
@@ -2002,14 +2179,14 @@ pub(super) fn public_guard(
 
 /// Whether agents' page commands keep to the tabs of `scan`: while it explores with
 /// model workers, on any host. A loopback or lab host has no fence, and a worker
-/// whose tab index moved would act in the owner's signed in tab there.
+/// that names a tab by an old index would act in the owner's signed in tab there.
 pub(super) fn keeps_to_scan_tabs(scan: &crate::scan::ScanRun) -> bool {
     scan.running() && scan.explores()
 }
 
 /// Why an exploring scan refuses an agent's command that acts on `reach`: a page
-/// command must name one of the scan's tabs (`scan_tabs`) by its index among `tabs`,
-/// checked when it runs, so a tab that moved is never taken for another.
+/// command must name one of the scan's tabs (`scan_tabs`), whose place among `tabs` is
+/// looked up when it runs, so a tab that moved is never taken for another.
 pub(super) fn public_refusal(
     reach: bridge::Reach,
     tabs: &[TabId],
@@ -2029,12 +2206,12 @@ pub(super) fn public_refusal(
     }
     let own: Vec<String> = (0..tabs.len())
         .filter(|index| scan(*index))
-        .map(|index| index.to_string())
+        .map(|index| format!("t{}", tabs[index].0))
         .collect();
     Some(format!(
         "While this scan explores, a page tool may act only on one of the scan's own \
-        tabs. A scan worker passes \"tab\" with the index from its instructions \
-        (the scan's tabs are now at {}). Any other caller waits for the scan to end \
+        tabs. A scan worker passes \"tab\" with the id from its instructions \
+        (the scan's tabs are now {}). Any other caller waits for the scan to end \
         and does not retry.",
         own.join(", ")
     ))
@@ -2058,11 +2235,11 @@ enum Loaded {
     Opened,
     /// The page did not load (a bad URL, or the app did not answer); the tab stays.
     Failed,
-    /// The tab closed or left its slot: the slot is retired.
+    /// The tab closed: the slot is retired.
     Lost,
 }
 
-/// The load of a page in the scan tab `id` at `slot` answered `loaded`.
+/// The load of a page in the scan tab `id`, the scan's `slot`, answered `loaded`.
 fn load_outcome(
     tabs: &[TabId],
     given: &std::collections::HashMap<usize, TabId>,
@@ -2222,7 +2399,7 @@ impl Browser {
     }
 
     /// Set the Pages placeholder to the budget the current target and purpose start
-    /// with: `all` for a trusted Red Team target, the number otherwise.
+    /// with: a number for a Red Team scan, `all` for an API Scan.
     pub(super) fn refresh_pages_placeholder(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         let placeholder = match self.redteam_purpose {
@@ -2284,7 +2461,7 @@ mod slot_tests {
             Reach::Switch,
         ] {
             let error = refused(reach).unwrap_or_default();
-            assert!(error.contains("now at 1, 3"), "{reach:?}: {error}");
+            assert!(error.contains("now t11, t13"), "{reach:?}: {error}");
         }
         // The owner closed tab 0: the scan's tab 11 is at index 0 now, and index 1 is
         // the owner's tab 12.
@@ -2296,9 +2473,9 @@ mod slot_tests {
         );
     }
 
-    /// A worker is told its tab by index. When the owner closes a tab before the
-    /// scan's, the last worker's index is past the end, which the app would take for
-    /// the owner's active tab: on a loopback or lab host too it is refused.
+    /// A worker can name a tab by its index. When the owner closes a tab before the
+    /// scan's, that index is past the end, which the app would take for the owner's active
+    /// tab: on a loopback or lab host too it is refused.
     #[test]
     fn a_loopback_exploration_refuses_an_index_past_the_last_tab() {
         use bridge::Reach;
@@ -2309,7 +2486,7 @@ mod slot_tests {
         // The owner's tab 10 is shown. The scan's tab 11 was at index 2 and is at 1.
         let (tabs, own) = ([TabId(10), TabId(11)], [TabId(11)]);
         let error = public_refusal(Reach::Index(Some(2)), &tabs, 0, &own).unwrap_or_default();
-        assert!(error.contains("now at 1"), "{error}");
+        assert!(error.contains("now t11"), "{error}");
         assert!(!error.contains("public"), "{error}");
         // A caller that is no worker is not sent to a scan tab.
         assert!(error.contains("waits for the scan to end"), "{error}");
@@ -2419,24 +2596,63 @@ mod slot_tests {
     }
 
     #[test]
-    fn a_scan_tab_still_at_its_index_is_loaded() {
-        let given = [(1, TabId(7))].into();
-        assert_eq!(slot_tab(&[TabId(5), TabId(7)], &given, 1), Some(TabId(7)));
+    fn a_scan_tab_is_loaded_wherever_it_is_now() {
+        let given = [(7, TabId(7))].into();
+        for tabs in [&[TabId(5), TabId(7)][..], &[TabId(7), TabId(8)]] {
+            assert_eq!(slot_tab(tabs, &given, 7), Some(TabId(7)));
+        }
     }
 
     #[test]
     fn a_scan_tab_that_closed_is_not_loaded() {
-        let given = [(1, TabId(7))].into();
-        assert_eq!(slot_tab(&[TabId(5)], &given, 1), None);
+        let given = [(7, TabId(7))].into();
+        assert_eq!(slot_tab(&[TabId(5)], &given, 7), None);
     }
 
     #[test]
-    fn the_owner_tab_shifted_into_a_scan_index_is_not_loaded() {
-        // Tab 5 at index 0 and the scan's tab 9 closed: the scan's tab 7 moved to
-        // index 0 and the owner's tab 8 sits at index 1.
-        let given = [(1, TabId(7)), (2, TabId(9))].into();
+    fn a_scan_that_asks_for_a_closed_tab_is_told_and_waits_no_more() {
+        let given = [(7, TabId(7)), (8, TabId(8))].into();
+        let page = "http://127.0.0.1:8205/orders";
+        // One tab was to load a page and the other to give its links. The owner closed both.
+        let mut scan = crate::scan::waiting_for_tabs_for_test(7, page, 8);
         assert_eq!(
-            [1, 2].map(|slot| slot_tab(&[TabId(7), TabId(8)], &given, slot)),
+            asked_tab(&[TabId(5)], &given, &mut scan, 7, Some(page)),
+            None
+        );
+        assert!(scan.waits_for_a_tab(), "tab 8 is still to answer");
+        assert_eq!(asked_tab(&[TabId(5)], &given, &mut scan, 8, None), None);
+        assert!(!scan.waits_for_a_tab());
+
+        // A tab that is open answers later.
+        let mut scan = crate::scan::waiting_for_tabs_for_test(7, page, 8);
+        let open = [TabId(7), TabId(8)];
+        assert_eq!(
+            asked_tab(&open, &given, &mut scan, 7, Some(page)),
+            Some(TabId(7))
+        );
+        assert_eq!(asked_tab(&open, &given, &mut scan, 8, None), Some(TabId(8)));
+        assert!(scan.waits_for_a_tab());
+    }
+
+    #[test]
+    fn the_links_of_the_target_are_read_at_once_and_those_of_a_later_page_after_a_moment() {
+        let page = "http://127.0.0.1:8205/orders";
+        let later = crate::scan::waiting_for_tabs_for_test(7, page, 8);
+        let mut start = crate::scan::ScanRun::api_scan("http://127.0.0.1:8205/", 5);
+        start.pump(&mut |_| Err("no session in a test".to_owned()), &[]);
+        assert_eq!(
+            [&start, &later].map(links_settle),
+            [Duration::ZERO, Duration::from_millis(2500)]
+        );
+    }
+
+    #[test]
+    fn a_tab_that_is_not_the_scans_is_not_loaded() {
+        // The owner's tab 1 is at the place the scan's tab 7 had.
+        let given = [(7, TabId(7))].into();
+        let tabs = [TabId(7), TabId(1)];
+        assert_eq!(
+            [0, 1].map(|slot| slot_tab(&tabs, &given, slot)),
             [None, None]
         );
     }
@@ -2455,22 +2671,28 @@ mod slot_tests {
     }
 
     #[test]
-    fn a_tab_that_slid_into_the_slot_while_loading_is_not_the_scans() {
+    fn a_scan_tab_that_moved_or_closed_while_it_loaded() {
         // The scan's tab 7 at index 1 loaded and then index 0 closed: the owner's
         // tab 8 now sits at index 1.
-        let given = [(1, TabId(7))].into();
+        let given = [(7, TabId(7))].into();
         assert_eq!(
-            load_outcome(&[TabId(7), TabId(8)], &given, 1, TabId(7), &Ok(())),
-            Loaded::Lost
+            [&[TabId(7), TabId(8)][..], &[TabId(5), TabId(8)]].map(|tabs| load_outcome(
+                tabs,
+                &given,
+                7,
+                TabId(7),
+                &Ok(())
+            )),
+            [Loaded::Opened, Loaded::Lost]
         );
     }
 
     #[test]
     fn a_load_answered_for_a_closed_tab_retires_the_slot() {
-        let given = [(1, TabId(7))].into();
+        let given = [(7, TabId(7))].into();
         let gone = Err(bridge::TAB_GONE.to_owned());
         assert_eq!(
-            load_outcome(&[TabId(5), TabId(7)], &given, 1, TabId(7), &gone),
+            load_outcome(&[TabId(5), TabId(7)], &given, 7, TabId(7), &gone),
             Loaded::Lost
         );
     }
@@ -2502,13 +2724,13 @@ mod slot_tests {
 
     #[test]
     fn a_bad_url_keeps_the_scan_tab() {
-        let given = [(1, TabId(7))].into();
+        let given = [(7, TabId(7))].into();
         let bad = Err("invalid URL: relative URL without a base".to_owned());
         assert_eq!(
             [Ok(()), bad].map(|loaded| load_outcome(
                 &[TabId(5), TabId(7)],
                 &given,
-                1,
+                7,
                 TabId(7),
                 &loaded
             )),
@@ -2521,7 +2743,7 @@ mod slot_tests {
 mod hold_tests {
     use super::*;
     use crate::scan::{EXPLORE_TOOLS, EXPLORE_TOOLS_PUBLIC, ScanRun};
-    use rever_scope::fence::{is_fence_active, is_strict_fence_active};
+    use rever_scope::fence::{OwnSiteScan, is_fence_active, is_strict_fence_active};
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         crate::intercept::fence_serial()
@@ -2564,13 +2786,20 @@ mod hold_tests {
         let hold = slot.take().unwrap();
         // The hosts that the target's pages call come in while it runs.
         let grows = !hold.exact_scope;
-        // The rule for the hosts of the user is one of an API scan.
-        let own_site = rever_scope::fence::own_site_scan();
+        // Its rule for the hosts the user proved holds its tools too, also off such a host.
+        let own_site = || {
+            use rever_scope::fence::{judges_tools, own_site_scan};
+            (own_site_scan(), judges_tools())
+        };
+        let own_during = own_site();
         hold.release(&allow);
+        let own_after = own_site();
         let after = rever_scope::scope::get_scope().domains;
         rever_scope::scope::clear_scope();
         assert_eq!(during, ["localhost:8099"]);
-        assert_eq!((held, grows, own_site), ((false, false, None), true, None));
+        assert_eq!((held, grows), ((false, false, None), true));
+        assert_eq!(own_during, (Some(OwnSiteScan::Held), true));
+        assert_eq!(own_after, (None, false));
         assert_eq!(after, ["before.example"]);
     }
 
@@ -2923,6 +3152,64 @@ mod hold_tests {
         assert_eq!(after, ["before.example"]);
     }
 
+    /// What a Red Team scan of `target` that starts with `answer` holds: whether a write of
+    /// a page and one of a tool are held, to the own site, to its orders, to the other host
+    /// of the user, to a foreign host and to loopback.
+    fn red_team_writes(target: &str, answer: Option<bool>) -> ([bool; 5], [bool; 5]) {
+        use rever_scope::own_send::{Outgoing, refusal};
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let dir = crate::scan::Scratch::new("red-team-writes");
+        let ctx = start_tests::context(&dir);
+        // As Start begins it, with the setup page's name for the intensity.
+        begin_red_team_scan(&mut slot, &allow, &ctx, target, Some(5), "redteam", answer);
+        let urls = [
+            OWN,
+            "https://notes.own-site.test/api/orders",
+            OWN_API,
+            "https://pay.example.com/",
+            "http://127.0.0.1:8099/",
+        ];
+        let tool = |url: &str| refusal(&Outgoing::new::<str>("POST", url, [], None)).is_some();
+        let held = (urls.map(|url| holds_write(url, true)), urls.map(tool));
+        assert!(
+            !holds_write(OWN, false),
+            "the owner saves in a tab of theirs"
+        );
+        // It has no fence and no tool list, as before.
+        assert_eq!(
+            (
+                is_fence_active(),
+                is_strict_fence_active(),
+                *lock_allow(&allow)
+            ),
+            (false, false, None)
+        );
+        slot.take().unwrap().release(&allow);
+        assert!(!tool(OWN) && !holds_write(OWN, true));
+        held
+    }
+
+    #[test]
+    fn a_red_team_scan_writes_to_an_own_site_by_the_same_list_with_pages_and_tools() {
+        let _serial = serial();
+        let _own = own_hosts();
+        rever_scope::scope::set_scope(&["before.example"]);
+        let yes = [false, true, true, false, false];
+        let no = [true, true, true, false, false];
+        assert_eq!(red_team_writes(OWN, Some(true)), (yes, yes));
+        assert_eq!(red_team_writes(OWN, Some(false)), (no, no));
+        // The lab mark an agent can set opens nothing.
+        rever_scope::fence::set_lab_hosts(&[OWN]);
+        assert_eq!(red_team_writes(OWN, None), (no, no));
+        // Nor does a scan of another target.
+        for target in ["https://shop.example.test/", "http://127.0.0.1:8099/"] {
+            assert_eq!(red_team_writes(target, Some(true)), (no, no), "{target}");
+        }
+        let after = rever_scope::scope::get_scope().domains;
+        rever_scope::scope::clear_scope();
+        assert_eq!(after, ["before.example"]);
+    }
+
     #[test]
     fn a_yes_leaves_the_workers_on_the_site_with_six_tools() {
         let _serial = serial();
@@ -2961,5 +3248,95 @@ mod hold_tests {
         let _serial = serial();
         let allow = ToolAllow::new(Some(EXPLORE_TOOLS_PUBLIC));
         assert!(!ScanHold::in_place(true, &allow));
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use rever_tools_api::tool::NoBrowser;
+    use rever_tools_redteam::findings::{MachineFinding, list_findings, persist_machine_findings};
+    use rever_ui_kit::text_input::TextInput;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::scan::{ScanRun, Scratch};
+
+    pub(super) fn context(dir: &Scratch) -> ToolContext {
+        ToolContext::new(Arc::default(), Arc::new(NoBrowser), dir.path().to_owned())
+    }
+
+    /// The scan that Start begins with `typed` in the target field.
+    pub(super) fn started(ctx: &ToolContext, typed: &str) -> ScanRun {
+        let target = TestAppContext::single().update(|cx| {
+            let field = cx.new(|cx| TextInput::new("", cx));
+            field.update(cx, |input, cx| input.set_text(typed, cx));
+            typed_target(&field, cx)
+        });
+        let pages = crate::scan::redteam_default_pages(&target);
+        red_team_scan(ctx, &target, pages, "redteam", None)
+    }
+
+    /// A machine check of the scan that runs fires at `url`.
+    pub(super) fn fires(ctx: &ToolContext, check: &str, url: &str) {
+        let path = url::Url::parse(url).unwrap().path().to_owned();
+        let hit = MachineFinding {
+            url: url.to_owned(),
+            title: format!("Machine probe fired: {check} (GET {path})"),
+            body: format!("Target: GET {url}"),
+            category: "vuln".to_owned(),
+            severity: "high".to_owned(),
+            check: check.to_owned(),
+            endpoint: Some(format!("GET {path}")),
+            param: None,
+            tags: vec!["machine-probe".to_owned(), check.to_owned()],
+            confirmed: true,
+            token_kind: None,
+        };
+        persist_machine_findings(ctx, vec![hit]);
+    }
+
+    #[rstest]
+    #[case("localhost:3000", "8")]
+    #[case("shop.example.test", "8")]
+    fn the_scan_runs_with_the_page_number_of_the_setup_page(
+        #[case] typed: &str,
+        #[case] shown: &str,
+    ) {
+        let dir = Scratch::new(&format!("pages-{}", typed.replace(':', "-")));
+        assert_eq!(crate::scan::redteam_pages_placeholder(typed), shown);
+        let scan = started(&context(&dir), typed);
+        let runs = scan.pages().map_or("all".to_owned(), |n| n.to_string());
+        assert_eq!(runs, shown);
+    }
+
+    #[rstest]
+    #[case("localhost:3000")]
+    #[case("127.0.0.1:8099")]
+    fn target_without_scheme_clears_old_findings(#[case] typed: &str) {
+        let dir = Scratch::new(&format!("clears-{}", typed.replace(':', "-")));
+        let ctx = context(&dir);
+        fires(&ctx, "sqli", &format!("http://{typed}/search?q=1"));
+        fires(&ctx, "sqli", "http://localhost:4000/search?q=1");
+        started(&ctx, typed);
+        let left: Vec<String> = list_findings(&ctx)
+            .iter()
+            .map(|f| f.text("origin").to_owned())
+            .collect();
+        assert_eq!(left, ["localhost:4000"]);
+    }
+
+    #[rstest]
+    #[case("localhost:3000")]
+    #[case("127.0.0.1:8099")]
+    fn target_without_scheme_is_not_fenced(#[case] typed: &str) {
+        let dir = Scratch::new(&format!("fence-{}", typed.replace(':', "-")));
+        let scan = started(&context(&dir), typed);
+        assert_eq!(
+            (scan.fenced(), scan.target()),
+            (false, format!("http://{typed}").as_str())
+        );
     }
 }

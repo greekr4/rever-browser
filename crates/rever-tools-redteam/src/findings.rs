@@ -10,12 +10,14 @@
 //! key order the Electron app wrote.
 
 use std::cmp::Ordering;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Captures, Regex};
 use rever_analysis::token_decode::{jwts_in, token_kind};
+use rever_core::kept_file;
 use rever_scope::findings_dedupe::{
     DedupableFinding, MergeResult, endpoint_key_of, is_scan_noise, is_token_claim, merge_duplicates,
 };
@@ -24,12 +26,13 @@ use rever_scope::findings_scope::{
 };
 use rever_scope::scope::{get_scope, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
-use rever_tools_api::utils::{ToolResult, err, ok};
+use rever_tools_api::utils::{Content, ToolResult, err, ok};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::args::{strings, text, validate};
+use crate::fix_hints::fix_hint;
 use crate::robots::RobotsNotes;
 use crate::weakness::{self, Claim, Place};
 use crate::{pretty, schema};
@@ -251,6 +254,10 @@ pub struct FindingStore(Mutex<StoreState>);
 struct StoreState {
     loaded: bool,
     findings: Vec<Finding>,
+    /// The file is there and could not be read. It gets another name before the first save.
+    unreadable: bool,
+    /// That name, until a tool has told it.
+    untold: Option<String>,
 }
 
 /// JSON.stringify writes half of a surrogate pair as an escape (`\ud800`) and
@@ -289,27 +296,19 @@ fn without_lone_surrogates(text: &str) -> String {
     out
 }
 
-fn load(path: &Path) -> Vec<Finding> {
-    let mut findings: Vec<Finding> = Vec::new();
-    if !path.exists() {
-        return findings;
-    }
+/// A missing file has no findings. One that is there and cannot be read is an error, or the
+/// next save would take its place.
+fn load(path: &Path) -> Result<Vec<Finding>, String> {
     // Lossy, like Node's 'utf8' decoding: a stray byte must not empty the store.
-    let parsed = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            serde_json::from_str::<Vec<Value>>(&text)
-                .or_else(|_| serde_json::from_str(&without_lone_surrogates(&text)))
-                .map_err(|e| e.to_string())
-        });
-    let entries = match parsed {
-        Ok(entries) => entries,
-        Err(error) => {
-            eprintln!("[findings] load failed: {error}");
-            return findings;
-        }
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
     };
+    let entries = serde_json::from_str::<Vec<Value>>(&text)
+        .or_else(|_| serde_json::from_str(&without_lone_surrogates(&text)))
+        .map_err(|e| e.to_string())?;
+    let mut findings: Vec<Finding> = Vec::new();
     for entry in entries {
         let Value::Object(mut f) = entry else {
             continue;
@@ -339,49 +338,95 @@ fn load(path: &Path) -> Vec<Finding> {
             None => findings.push(Finding(f)),
         }
     }
-    findings
+    Ok(findings)
 }
 
-fn save(path: &Path, findings: &[Finding]) {
-    let written = serde_json::to_string_pretty(findings)
-        .map_err(|e| e.to_string())
-        .and_then(|text| {
-            // Electron's userData folder always exists; a fresh data_dir may not.
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+impl StoreState {
+    fn load(&mut self, path: &Path) {
+        self.loaded = true;
+        match load(path) {
+            Ok(findings) => self.findings = findings,
+            Err(error) => {
+                eprintln!("[findings] load failed: {error}");
+                self.unreadable = true;
             }
-            // Write-then-rename so a crash or kill mid-write can never truncate the
-            // store and lose every finding already persisted; rename is atomic on
-            // the same filesystem. Callers are serialized by the store mutex, so
-            // the unique temp name only guards against a stray leftover.
-            let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
-            std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                e.to_string()
-            })
-        });
-    if let Err(error) = written {
-        eprintln!("[findings] save failed: {error}");
+        }
+    }
+
+    fn save(&mut self, path: &Path) -> Result<(), String> {
+        if self.unreadable
+            && let Ok(findings) = load(path)
+        {
+            // Somebody repaired it, or took it away, in the meantime.
+            self.findings.splice(0..0, findings);
+            self.unreadable = false;
+        }
+        self.write(path)
+            .inspect_err(|error| eprintln!("[findings] save failed: {error}"))
+    }
+
+    fn write(&mut self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&self.findings).map_err(|e| e.to_string())?;
+        let saved = kept_file::save(path, text.as_bytes(), self.unreadable);
+        if let Some(name) = saved.map_err(|e| e.to_string())? {
+            eprintln!("[findings] the unreadable {STORE_FILE} is now {name}");
+            self.untold = Some(name);
+        }
+        self.unreadable = false;
+        Ok(())
     }
 }
 
-/// Runs `f` on the loaded store, one caller at a time. `f` returns its result
-/// and whether the store changed; a changed store is written back before the
-/// next caller gets in.
-fn with_store<R>(ctx: &ToolContext, f: impl FnOnce(&mut Vec<Finding>) -> (R, bool)) -> R {
+/// Runs `f` on the loaded store and its path, one caller at a time.
+fn with_state<R>(ctx: &ToolContext, f: impl FnOnce(&mut StoreState, &Path) -> R) -> R {
     let path = ctx.data_dir.join(STORE_FILE);
     let store = ctx.state::<FindingStore>();
     let mut state = store.0.lock().unwrap_or_else(PoisonError::into_inner);
     if !state.loaded {
-        state.loaded = true;
-        state.findings = load(&path);
+        state.load(&path);
     }
-    let (result, changed) = f(&mut state.findings);
-    if changed {
-        save(&path, &state.findings);
-    }
-    result
+    f(&mut state, &path)
+}
+
+/// Runs `f` on the findings. It returns its result and whether the store changed; a changed
+/// store is written back before the next caller gets in.
+fn with_store<R>(ctx: &ToolContext, f: impl FnOnce(&mut Vec<Finding>) -> (R, bool)) -> R {
+    with_state(ctx, |state, path| {
+        let (result, changed) = f(&mut state.findings);
+        if changed {
+            // Logged there. The findings stay in memory for the next save.
+            let _ = state.save(path);
+        }
+        result
+    })
+}
+
+/// [`with_store`] for a tool: its answer also says what went wrong with the file.
+fn answer_from_store(
+    ctx: &ToolContext,
+    f: impl FnOnce(&mut Vec<Finding>) -> (ToolResult, bool),
+) -> ToolResult {
+    with_state(ctx, |state, path| {
+        let (mut answer, changed) = f(&mut state.findings);
+        if !changed {
+            return answer;
+        }
+        // Without the words "not saved": a scan takes them for a finding that was refused.
+        let note = if let Err(error) = state.save(path) {
+            answer.is_error = true;
+            format!(
+                "not written to disk: {error}. Rever keeps its findings in memory until it quits, and the next change tries again, so do not repeat this call. Tell the user."
+            )
+        } else if let Some(name) = state.untold.take() {
+            format!(
+                "{STORE_FILE} could not be read. It is now {name} in the same folder and a new list was started: what was in the old one is only in {name}. Tell the user."
+            )
+        } else {
+            return answer;
+        };
+        answer.content.push(Content::Text { text: note });
+        answer
+    })
 }
 
 /// Newest first; findings of the same millisecond keep their stored order.
@@ -423,13 +468,16 @@ pub struct MachineFinding {
     /// The finding category (`vuln` for the machine vulnerability probes).
     pub category: String,
     pub severity: String,
-    /// The machine check id that fired. With the origin, the category and the endpoint
-    /// it is the idempotency key, so the same firing is never stored twice.
+    /// The machine check id that fired. With the origin, the category, the endpoint and
+    /// the parameter it is the idempotency key, so the same firing is never stored twice.
     pub check: String,
     /// The endpoint it fired on, `METHOD /path` with ids folded, so the same check on a
     /// second endpoint is a finding of its own. `None` for a check whose finding is
     /// about the whole site.
     pub endpoint: Option<String>,
+    /// The parameter that is weak: its name, or the JSON pointer of a body field. `None`
+    /// for a check that looks at the whole request.
+    pub param: Option<String>,
     pub tags: Vec<String>,
     /// The probe actively proved impact (not just an offline signal), so the
     /// finding is persisted `confirmed` and shows in the report's Confirmed
@@ -477,10 +525,16 @@ fn weakness_finding<'a>(findings: &'a mut [Finding], new: &Finding) -> Option<&'
     let site = canonical_origin_key(new.origin())?;
     let claim_of = |f: &Finding| f.open().then(|| Claim::of(&f.view())).flatten();
     let claim = claim_of(new)?;
+    // What a machine check wrote into. A row of the same check is about another parameter
+    // when it names another one or none, see `same_check`.
+    let (check, checked) = (new.text("machineCheck"), new.text("param"));
+    let another = |f: &Finding| {
+        !checked.is_empty() && f.text("machineCheck") == check && f.text("param") != checked
+    };
     let fitting: Vec<(usize, Claim)> = findings
         .iter()
         .enumerate()
-        .filter(|(_, f)| canonical_origin_key(f.origin()).as_ref() == Some(&site))
+        .filter(|(_, f)| canonical_origin_key(f.origin()).as_ref() == Some(&site) && !another(f))
         .filter_map(|(at, f)| Some((at, claim_of(f)?)))
         .filter(|(_, stored)| stored.fits(&claim))
         .collect();
@@ -492,18 +546,22 @@ fn weakness_finding<'a>(findings: &'a mut [Finding], new: &Finding) -> Option<&'
     let clear = |(_, one): &&&(usize, Claim)| among.iter().all(|(_, other)| other.fits(one));
     let (at, stored) = among.iter().find(clear)?;
     let row = findings.get_mut(*at)?;
-    if let Some(named) = stored.param.clone().or(claim.param) {
+    let checked = Some(checked.to_owned()).filter(|name| !name.is_empty());
+    if let Some(named) = checked.or(stored.param.clone()).or(claim.param) {
         // From here on another parameter is another finding, whichever title leads.
         row.0.insert("param".into(), json!(named));
     }
     Some(row)
 }
 
-/// Whether `f` is from the same machine check at the same endpoint of the same site.
+/// Whether `f` is from the same machine check at the same endpoint of the same site, and about
+/// the same parameter when the check has one.
 fn same_check(f: &Finding, new: &Finding) -> bool {
     let origin = canonical_origin_key(new.origin());
     f.text("machineCheck") == new.text("machineCheck")
         && f.text("category") == new.text("category")
+        // A check without one can have a row that a session gave a parameter.
+        && (new.text("param").is_empty() || f.text("param") == new.text("param"))
         && canonical_origin_key(f.origin()) == origin
         // Two rows with no origin are not one site: a legacy origin-less
         // row once swallowed every later site's firing of the same check.
@@ -549,18 +607,22 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
     let said = format!("{}\n{}", first.text("title"), first.text("body"));
     let mut body = first.text("body").to_owned();
     let news = !said.contains(second.text("title")) || !said.contains(second.text("body"));
+    let claimed = match second.text("claimedSeverity") {
+        "" => String::new(),
+        claimed => format!(", recorded as {claimed}"),
+    };
+    let stands = format!(
+        "Also on this {what} ({}{claimed}, {})",
+        second.text("severity"),
+        second.text("status")
+    );
+    // The same text can claim more than the one that leads. That is said once.
+    let more = second.claimed_rank() > first.claimed_rank() && !body.contains(&stands);
     if news {
-        let claimed = match second.text("claimedSeverity") {
-            "" => String::new(),
-            claimed => format!(", recorded as {claimed}"),
-        };
-        body = format!(
-            "{body}\n\nAlso on this {what} ({}{claimed}, {}): {}\n{}",
-            second.text("severity"),
-            second.text("status"),
-            second.text("title"),
-            second.text("body")
-        );
+        let (title, text) = (second.text("title"), second.text("body"));
+        body = format!("{body}\n\n{stands}: {title}\n{text}");
+    } else if more {
+        body = format!("{body}\n\n{stands}: its text is above");
     }
     // A row has one command. The other one goes with its text.
     let (kept, other) = (first.text("reproCommand"), second.text("reproCommand"));
@@ -569,7 +631,7 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
         && !["", kept].contains(&other)
         && !format!("{body}\n").contains(&format!("{line}\n"))
     {
-        body = format!("{body}{}{line}", if news { "" } else { "\n" });
+        body = format!("{body}{}{line}", if news || more { "" } else { "\n" });
     }
     let union = |key: &str, more: Option<&str>| {
         let mut all = row.list(key);
@@ -626,7 +688,7 @@ fn cited_token_kind<'a>(ctx: &ToolContext, cited: impl Iterator<Item = &'a str>)
 /// Persist machine-probe findings idempotently (status `confirmed` when the probe
 /// actively proved impact, else `candidate`), reusing the
 /// same atomic-rename store as `finding_add`. Identity is (canonical origin,
-/// category, check, endpoint): the same check firing again on the same endpoint (whatever
+/// category, check, endpoint, parameter): the same check firing again on the same one (whatever
 /// the loopback spelling) adds no row, so re-running a scan or persisting twice in
 /// one run never duplicates. It says that the finding is still there, and a hit that
 /// proves more than the stored one leads it. A hit about a weakness that a session
@@ -659,6 +721,9 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             f.insert("machineCheck".into(), json!(item.check));
             if let Some(endpoint) = &item.endpoint {
                 f.insert("machineEndpoint".into(), json!(mask_pii(endpoint)));
+            }
+            if let Some(param) = &item.param {
+                f.insert("param".into(), json!(mask_pii(param)));
             }
             f.insert("tags".into(), json!(item.tags));
             let origin = canonical_origin_key(origin_of(Some(&item.url)).as_deref());
@@ -771,6 +836,32 @@ fn missing_proof(f: &DedupableFinding) -> &'static str {
     }
 }
 
+/// How to repair the kind of weakness `f` is: by its machine check, or else by the kind its
+/// title and tags name. Of several kinds it is the one of the first tag. `None` when there
+/// is no text for them: the text of another tag is about another weakness.
+fn fix_of(f: &DedupableFinding) -> Option<&'static str> {
+    // A session writes `open-redirect`, and `xss_stored` is an `xss`.
+    let text = |id: &str| {
+        let id = id.to_ascii_lowercase().replace('-', "_");
+        match id.as_str() {
+            "smuggling" => fix_hint("http_smuggling"),
+            "cswsh" => fix_hint("websocket"),
+            _ => fix_hint(&id).or_else(|| fix_hint(id.split('_').next()?)),
+        }
+    };
+    let check = f.extra.get("machineCheck").and_then(Value::as_str);
+    if let Some(fix) = check.and_then(text) {
+        return Some(fix);
+    }
+    let kinds = weakness::kinds(f);
+    let fixes: Vec<_> = kinds.iter().filter_map(|kind| text(kind)).collect();
+    if kinds.len() == 1 {
+        return fixes.first().copied();
+    }
+    let mut tags = f.tags.iter().filter_map(|tag| text(tag));
+    tags.find(|fix| kinds.is_empty() || fixes.contains(fix))
+}
+
 fn render_detail(f: &DedupableFinding, robots: &RobotsNotes, lines: &mut Vec<String>) {
     // Backstop: findings stored before masking (or imported) are masked here too.
     lines.push(format!("### {}", mask_pii(&f.title)));
@@ -793,6 +884,10 @@ fn render_detail(f: &DedupableFinding, robots: &RobotsNotes, lines: &mut Vec<Str
     lines.push(String::new());
     lines.push(js_trim(&mask_pii(&f.body)).to_owned());
     lines.push(String::new());
+    if let Some(fix) = fix_of(f) {
+        lines.push(format!("**Fix:** {fix}"));
+        lines.push(String::new());
+    }
     let claimed = f.extra.get("claimedSeverity").and_then(Value::as_str);
     if let Some(claimed) = claimed.filter(|_| !["validated", "confirmed"].contains(&&*f.status)) {
         lines.push(format!(
@@ -1042,7 +1137,7 @@ impl Tool for FindingAdd {
             let origin = finding_origin(ctx, url, cited.clone()).await;
             let kind = cited_token_kind(ctx, cited).map(|kind| mask_pii(&kind));
 
-            with_store(ctx, |findings| {
+            answer_from_store(ctx, |findings| {
                 // Duplicate gate: parallel tab workers each see the same public endpoint
                 // and would otherwise record it once per tab. Point the caller at the
                 // existing finding instead of storing another copy.
@@ -1117,7 +1212,7 @@ impl Tool for FindingAdd {
                 let shown = new.text("severity").to_owned();
                 if shown != severity {
                     let lowered = format!(
-                        "severity lowered from '{severity}' to '{shown}': it is not proven yet. When you prove it, call finding_add again with the same `METHOD /path` and tags, status 'validated' and ≥2 evidenceIds: it joins this finding and its severity counts."
+                        "severity lowered from '{severity}' to '{shown}': it is not proven yet. When you prove it, call finding_add again with the same title and tags, status 'validated' and ≥2 evidenceIds: its severity counts then, and the answer says whether it joined this finding."
                     );
                     warning = Some(match warning {
                         Some(downgraded) => format!("{downgraded} {lowered}"),
@@ -1160,7 +1255,8 @@ impl Tool for FindingAdd {
                         row.text("severity"),
                         row.text("status")
                     );
-                    if let Some(warning) = warning.filter(|_| !row.settled()) {
+                    let more = new.claimed_rank() > row.claimed_rank();
+                    if let Some(warning) = warning.filter(|_| more || !row.settled()) {
                         told = format!("{told}\n{warning}");
                     }
                     return (ok(told), true);
@@ -1356,7 +1452,7 @@ impl Tool for FindingRemove {
                 return refusal;
             }
             let id = text(&args, "id").unwrap_or_default();
-            with_store(ctx, |findings| {
+            answer_from_store(ctx, |findings| {
                 let before = findings.len();
                 findings.retain(|f| f.0.get("id").and_then(Value::as_str) != Some(id));
                 if findings.len() == before {
@@ -1648,7 +1744,7 @@ mod tests {
   "severity": "medium",
   "status": "candidate",
   "evidenceCount": 1,
-  "warning": "status downgraded to 'candidate': 'validated' needs ≥2 independent evidence items, got 1. Add more evidenceIds (best: 1 static + 1 dynamic) or record it as residual risk. severity lowered from 'high' to 'medium': it is not proven yet. When you prove it, call finding_add again with the same `METHOD /path` and tags, status 'validated' and ≥2 evidenceIds: it joins this finding and its severity counts."
+  "warning": "status downgraded to 'candidate': 'validated' needs ≥2 independent evidence items, got 1. Add more evidenceIds (best: 1 static + 1 dynamic) or record it as residual risk. severity lowered from 'high' to 'medium': it is not proven yet. When you prove it, call finding_add again with the same title and tags, status 'validated' and ≥2 evidenceIds: its severity counts then, and the answer says whether it joined this finding."
 }"#
         );
         page.go(None);
@@ -2051,6 +2147,7 @@ mod tests {
             severity: "medium".to_owned(),
             check: "websocket".to_owned(),
             endpoint: Some("GET /_next/webpack-hmr".to_owned()),
+            param: None,
             tags: vec!["machine-probe".to_owned(), "websocket".to_owned()],
             confirmed: false,
             token_kind: None,
@@ -2073,6 +2170,7 @@ mod tests {
             severity: "critical".to_owned(),
             check: "sqli".to_owned(),
             endpoint: Some("GET /api".to_owned()),
+            param: None,
             tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
             confirmed: false,
             token_kind: None,
@@ -2131,6 +2229,7 @@ mod tests {
             severity: "medium".to_owned(),
             check: "jwt".to_owned(),
             endpoint: None,
+            param: None,
             tags: ["machine-probe", "jwt", issue].map(str::to_owned).to_vec(),
             confirmed: false,
             token_kind: token_kind(token),
@@ -2328,6 +2427,7 @@ mod tests {
             severity: "high".to_owned(),
             check: "csrf".to_owned(),
             endpoint: Some("POST /account/update".to_owned()),
+            param: None,
             tags: vec!["machine-probe".to_owned(), "csrf".to_owned()],
             confirmed: true,
             token_kind: None,
@@ -2371,6 +2471,7 @@ mod tests {
             severity: severity.to_owned(),
             check: check.to_owned(),
             endpoint: Some(endpoint.to_owned()),
+            param: None,
             tags: vec!["machine-probe".to_owned(), check.to_owned()],
             confirmed,
             token_kind: None,
@@ -2807,6 +2908,271 @@ mod tests {
         assert_eq!(persist_machine_findings(&ctx, vec![elsewhere]), 1);
     }
 
+    /// [`hit`] of the sqli check for one parameter of `endpoint`.
+    fn hit_in(param: &str, endpoint: &str) -> MachineFinding {
+        MachineFinding {
+            title: format!("Machine probe fired: sqli in {param} ({endpoint})"),
+            param: Some(param.to_owned()),
+            ..hit("sqli", endpoint, "critical", false)
+        }
+    }
+
+    /// The parameter of each stored finding.
+    fn params(ctx: &ToolContext) -> Vec<String> {
+        let mut params: Vec<String> = list_findings(ctx)
+            .iter()
+            .map(|f| f.text("param").to_owned())
+            .collect();
+        params.sort();
+        params
+    }
+
+    #[tokio::test]
+    async fn two_parameters_of_one_address_are_two_findings() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        // The query and the JSON body of one request can have a field of the same name.
+        let hits = || ["name", "sort", "/name"].map(|param| hit_in(param, "POST /search"));
+        assert_eq!(persist_machine_findings(&ctx, hits().to_vec()), 3);
+        assert_eq!(persist_machine_findings(&dir.ctx(None), hits().to_vec()), 0);
+        assert_eq!(params(&dir.ctx(None)), ["/name", "name", "sort"]);
+        let report = export_findings(&ctx, Some("http://127.0.0.1:8099/"), None, false).unwrap();
+        assert!(report.contains("**0 confirmed · 3 to verify"), "{report}");
+        for param in ["name", "sort", "/name"] {
+            let title = format!("### Machine probe fired: sqli in {param} (POST /search)");
+            assert_eq!(report.matches(&title).count(), 1, "{report}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_parameter_updates_its_finding() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let hits = ["q", "sort"].map(|param| hit_in(param, "GET /search"));
+        persist_machine_findings(&ctx, hits.to_vec());
+        // What was only fired is proven later, in one of the two.
+        let proven = MachineFinding {
+            confirmed: true,
+            ..hit_in("sort", "GET /search")
+        };
+        assert_eq!(persist_machine_findings(&ctx, vec![proven]), 0);
+        let standing = list_findings(&ctx).into_iter().map(|f| {
+            let of = |key: &str| f.text(key).to_owned();
+            (of("param"), of("status"))
+        });
+        let mut standing: Vec<(String, String)> = standing.collect();
+        standing.sort();
+        let expected = [("q", "candidate"), ("sort", "confirmed")];
+        assert_eq!(
+            standing,
+            expected.map(|(param, status)| (param.to_owned(), status.to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_row_without_a_parameter_takes_only_a_hit_without_one() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        persist_machine_findings(&ctx, vec![hit("sqli", "GET /search", "critical", false)]);
+        let again = hit("sqli", "GET /search", "critical", false);
+        assert_eq!(persist_machine_findings(&ctx, vec![again]), 0);
+        let named = || vec![hit_in("q", "GET /search")];
+        assert_eq!(persist_machine_findings(&ctx, named()), 1);
+        assert_eq!(persist_machine_findings(&ctx, named()), 0);
+        assert_eq!(params(&ctx), ["", "q"]);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_risk_in_one_parameter_hides_no_hit_in_another() {
+        let dir = TempDir::new();
+        persist_machine_findings(&dir.ctx(None), vec![hit_in("q", "GET /search")]);
+        let mut row = list_findings(&dir.ctx(None)).remove(0);
+        row.0.insert("status".into(), json!("accepted_risk"));
+        let text = serde_json::to_string(&[row]).unwrap();
+        std::fs::write(dir.path().join(STORE_FILE), text).unwrap();
+        let ctx = dir.ctx(None);
+        for (param, added) in [("q", 0), ("sort", 1), ("sort", 0)] {
+            let hits = vec![hit_in(param, "GET /search")];
+            assert_eq!(persist_machine_findings(&ctx, hits), added, "{param}");
+        }
+    }
+
+    // A session that repeats what a check found names the parameter in its own way.
+    #[tokio::test]
+    async fn a_session_and_a_check_about_one_parameter_are_one_finding() {
+        for (title, param, one) in [
+            ("GET /search: SQL injection", "q", true),
+            ("GET /search?q=1&page=2: SQL injection", "q", true),
+            ("GET /search: SQL injection in name", "/user/name", true),
+            ("GET /search `user.name` field: SQLi", "/user/name", true),
+            ("GET /search: SQL injection in name", "/names/0/name", true),
+            // The name of a field is no second weakness.
+            ("GET /search: SQL injection", "csrf_token", true),
+            ("GET /search?sort=: SQL injection", "q", false),
+            ("GET /search: SQL injection in name", "/user/city", false),
+            ("GET /search: SQL injection in name", "filter[name]", false),
+        ] {
+            for machine_first in [true, false] {
+                let dir = TempDir::new();
+                let ctx = dir.ctx(None);
+                let machine = || vec![hit_in(param, "GET /search")];
+                if machine_first {
+                    persist_machine_findings(&ctx, machine());
+                }
+                let session = (title, "sqli", "http://127.0.0.1:8099/search");
+                session_adds(&ctx, session, "high", "validated").await;
+                persist_machine_findings(&ctx, machine());
+                let rows = if one { 1 } else { 2 };
+                assert_eq!(list_findings(&ctx).len(), rows, "{title} / {param}");
+                assert!(params(&ctx).contains(&param.to_owned()), "{title}");
+                // Another parameter is another finding, whoever wrote the first one.
+                let other = hit_in("other", "GET /search");
+                assert_eq!(persist_machine_findings(&ctx, vec![other]), 1, "{title}");
+                assert_eq!(persist_machine_findings(&ctx, machine()), 0, "{title}");
+            }
+        }
+    }
+
+    // Both rows fit it, so it stays alone. The report made it one with either of them, kept
+    // one text and called the parameter of that one proven.
+    #[tokio::test]
+    async fn the_report_keeps_a_proof_that_does_not_say_which_of_two_parameters_it_is_about() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let body = |param: &str| "machine text ".repeat(if param == "q" { 60 } else { 1 });
+        let hits = ["q", "sort"].map(|param| MachineFinding {
+            body: format!(
+                "Target: GET http://127.0.0.1:8099/search?q=1&sort=2\n{}",
+                body(param)
+            ),
+            ..hit_in(param, "GET /search")
+        });
+        persist_machine_findings(&ctx, hits.to_vec());
+        let proof = json!({
+            "title": "GET /search: SQL injection", "category": "vuln", "severity": "critical",
+            "body": "http://127.0.0.1:8099/search?sort=2 reads the users table", "tags": ["sqli"],
+            "status": "validated", "evidenceIds": ["r-1", "r-2"],
+            "url": "http://127.0.0.1:8099/search"
+        });
+        assert!(!call(&FindingAdd, &ctx, proof).await.0);
+        let report = export_findings(&ctx, Some("http://127.0.0.1:8099/"), None, false).unwrap();
+        assert!(report.contains("**1 confirmed · 2 to verify"), "{report}");
+        for part in ["reads the users table", "sqli in q (", "sqli in sort ("] {
+            assert!(report.contains(part), "{part}: {report}");
+        }
+        let (confirmed, _) = report.split_once("## Needs verification").unwrap();
+        assert!(!confirmed.contains("Machine probe"), "{report}");
+    }
+
+    // `cors` and `csp` also name what is wrong with a whole host, and the report keeps one
+    // finding of that per host.
+    #[tokio::test]
+    async fn a_parameter_that_is_named_like_a_weakness_loses_no_finding() {
+        for param in ["cors", "csp", "max_frames", "csrf_token"] {
+            let dir = TempDir::new();
+            let ctx = dir.ctx(None);
+            let mut hits = vec![hit("cors", "GET /profile", "high", true)];
+            hits[0].body = "Target: GET http://127.0.0.1:8099/profile".to_owned();
+            for endpoint in ["GET /render", "GET /preview"] {
+                let path = endpoint.trim_start_matches("GET ");
+                hits.push(MachineFinding {
+                    title: format!("Machine probe fired: xss in {param} ({endpoint})"),
+                    body: format!("Target: GET http://127.0.0.1:8099{path}?{param}=1"),
+                    param: Some(param.to_owned()),
+                    ..hit("xss", endpoint, "medium", false)
+                });
+            }
+            assert_eq!(persist_machine_findings(&ctx, hits), 3);
+            let site = Some("http://127.0.0.1:8099/");
+            let report = export_findings(&ctx, site, None, false).unwrap();
+            assert!(report.contains("**1 confirmed · 2 to verify"), "{report}");
+        }
+    }
+
+    // A session can file what a check found under another category.
+    #[tokio::test]
+    async fn a_check_finds_its_row_after_a_session_led_it() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let machine = || vec![hit_in("q", "GET /login")];
+        persist_machine_findings(&ctx, machine());
+        let args = json!({
+            "title": "GET /login?q=: SQL injection", "body": "seen", "category": "auth",
+            "severity": "critical", "status": "validated", "tags": ["sqli"],
+            "evidenceIds": ["r-1", "r-2"], "url": "http://127.0.0.1:8099/login"
+        });
+        assert!(!call(&FindingAdd, &ctx, args).await.0);
+        assert_eq!(persist_machine_findings(&ctx, machine()), 0);
+        assert_eq!(list_findings(&ctx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_report_says_once_how_to_repair_a_known_kind() {
+        let row = |title: &str, check: Option<&str>, tags: &[&str]| {
+            let mut row = json!({
+                "id": title, "title": title, "severity": "medium", "category": "vuln",
+                "body": "b", "evidenceIds": [], "status": "candidate", "tags": tags,
+                "origin": "localhost:8099", "createdAt": 5
+            });
+            if let Some(check) = check {
+                row["machineCheck"] = json!(check);
+            }
+            row
+        };
+        let fix = |id: &str| format!("\nb\n\n**Fix:** {}\n", fix_hint(id).unwrap());
+        for (row, expected) in [
+            // The check knows better than the tags.
+            (row("a", Some("sqli"), &["xss", "sqli"]), fix("sqli")),
+            (row("a", None, &["rce", "ssti", "xss"]), fix("ssti")),
+            (row("a", None, &["Open-Redirect"]), fix("open_redirect")),
+            (row("a", Some("ui-shot"), &["cors"]), fix("cors")),
+            // The title says it, whatever comes first in the tags or is missing there.
+            (
+                row(
+                    "GET /a: SQL injection without a session",
+                    None,
+                    &["broken-auth", "sqli"],
+                ),
+                fix("sqli"),
+            ),
+            (row("GET /a: SSRF", None, &["impact"]), fix("ssrf")),
+            (row("POST /a: stored XSS", None, &[]), fix("xss")),
+            (row("a", None, &["impact"]), "\nb\n".to_owned()),
+            // A kind without a text gets none, and not the one of another weakness.
+            (
+                row(
+                    "POST /login: no rate limit on password attempts",
+                    None,
+                    &["broken-auth", "rate-limit"],
+                ),
+                "\nb\n".to_owned(),
+            ),
+            (
+                row(
+                    "POST /login: no rate limit and user enumeration",
+                    None,
+                    &["broken-auth"],
+                ),
+                "\nb\n".to_owned(),
+            ),
+            (
+                row("GET /orders/7: IDOR", None, &["jwt", "idor"]),
+                fix("idor"),
+            ),
+            // These two have a text under another name.
+            (row("a", None, &["smuggling"]), fix("http_smuggling")),
+            (row("a", None, &["cswsh"]), fix("websocket")),
+        ] {
+            let dir = TempDir::new();
+            std::fs::write(dir.path().join(STORE_FILE), json!([row]).to_string()).unwrap();
+            let site = Some("http://127.0.0.1:8099/");
+            let report = export_findings(&dir.ctx(None), site, None, false).unwrap();
+            assert!(report.contains(&expected), "{report}");
+            let fixes = usize::from(expected.contains("Fix"));
+            assert_eq!(report.matches("**Fix:**").count(), fixes, "{report}");
+        }
+    }
+
     #[tokio::test]
     async fn a_check_about_the_whole_site_is_stored_once_wherever_it_fires() {
         let dir = TempDir::new();
@@ -2928,6 +3294,70 @@ mod tests {
         assert!(all[0].text("body").contains(note), "{:?}", all[0]);
     }
 
+    // The note once hung on new text, so the severity of a shorter report was lost.
+    #[tokio::test]
+    async fn the_same_text_that_claims_more_than_what_is_proven_leaves_a_note() {
+        const PLANTS: &str = "http://127.0.0.1:8099/plants";
+        let proof = ("an error of the database", "medium", "validated");
+        let claim = ("an error", "critical", "candidate");
+        let less = ("an error", "low", "candidate");
+        for order in [[proof, claim, claim, less], [claim, proof, claim, less]] {
+            let dir = TempDir::new();
+            let ctx = dir.ctx(None);
+            for (body, severity, status) in order {
+                let args = json!({
+                    "title": "GET /plants?a=: SQL injection", "body": body, "category": "vuln",
+                    "severity": severity, "status": status, "tags": ["sqli"], "url": PLANTS,
+                    "evidenceIds": ["r-1", "r-2"]
+                });
+                let (_, told) = call(&FindingAdd, &ctx, args).await;
+                let warned = told.contains("severity lowered from 'critical' to 'medium'");
+                assert_eq!(warned, severity == "critical", "{told}");
+            }
+            let all = list_findings(&ctx);
+            let [row] = all.as_slice() else {
+                panic!("{all:?}");
+            };
+            assert_eq!(
+                (row.text("severity"), row.text("status")),
+                ("medium", "validated")
+            );
+            assert_eq!(
+                row.text("body"),
+                "an error of the database\n\nAlso on this weakness (medium, recorded as critical, candidate): its text is above"
+            );
+        }
+    }
+
+    // The warning named the path and the tags, and a vague kind joins only by its title.
+    #[tokio::test]
+    async fn who_does_what_the_warning_says_gets_one_finding() {
+        const GATE: &str = "http://127.0.0.1:8099/gate";
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let claim = ("POST /gate: pass code sent in cleartext", "cleartext", GATE);
+        let told = session_adds(&ctx, claim, "high", "candidate").await;
+        assert!(told.contains("with the same title and tags"), "{told}");
+        let told = session_adds(&ctx, claim, "high", "validated").await;
+        assert!(told.contains("now high, validated"), "{told}");
+        assert_eq!(list_findings(&ctx).len(), 1);
+
+        // More words can be another weakness, and a kind nobody knows joins none.
+        let longer = (
+            "POST /gate: pass code sent in cleartext to the log",
+            "cleartext",
+            GATE,
+        );
+        let unknown = ("POST /gate: the door opens twice", "door", GATE);
+        for claim in [longer, unknown, unknown] {
+            let told = session_adds(&ctx, claim, "high", "candidate").await;
+            assert!(!told.starts_with("added to finding"), "{told}");
+            // Who removes a finding by this text can hit one that others share.
+            assert!(!told.contains("finding_remove"), "{told}");
+        }
+        assert_eq!(list_findings(&ctx).len(), 4);
+    }
+
     #[tokio::test]
     async fn a_finding_seen_again_belongs_to_the_scan_that_saw_it() {
         let _serial = isolated();
@@ -3018,6 +3448,100 @@ mod tests {
         let dir = TempDir::new();
         std::fs::write(dir.path().join(STORE_FILE), [b'[', 0xff, b']']).unwrap();
         assert!(list_findings(&dir.ctx(None)).is_empty());
+    }
+
+    /// Calls a tool and returns whether it failed, and all it said.
+    async fn answer(tool: &impl Tool, ctx: &ToolContext, args: Value) -> (bool, String) {
+        let result = tool.call(ctx, args).await;
+        let said = result.content.iter().map(|Content::Text { text }| &**text);
+        (result.is_error, said.collect::<Vec<_>>().join("\n"))
+    }
+
+    fn files(dir: &TempDir) -> Vec<String> {
+        let entries = std::fs::read_dir(dir.path()).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
+    }
+
+    // The next save once wrote over every finding of a file with one broken line.
+    #[tokio::test]
+    async fn a_broken_store_gets_another_name_before_the_first_save() {
+        const BROKEN: &str = r#"[{"id":"a","title":"kept""#;
+        let note = json!({ "title": "t", "body": "b" });
+        for scan_first in [false, true] {
+            let dir = TempDir::new();
+            std::fs::write(dir.path().join(STORE_FILE), BROKEN).unwrap();
+            let ctx = dir.ctx(None);
+            // What changes nothing leaves the file alone.
+            assert!(list_findings(&ctx).is_empty());
+            assert_eq!(clear_findings_for_site(&ctx, "http://127.0.0.1:8099/"), 0);
+            assert!(call(&FindingRemove, &ctx, json!({ "id": "a" })).await.0);
+            assert_eq!((files(&dir).len(), disk(&dir)), (1, BROKEN.to_owned()));
+
+            if scan_first {
+                persist_machine_findings(&ctx, vec![hit("xss", "GET /search", "medium", false)]);
+            }
+            let (failed, told) = answer(&FindingAdd, &ctx, note.clone()).await;
+            let names = files(&dir);
+            let [store, aside] = names.as_slice() else {
+                panic!("{names:?}");
+            };
+            assert_eq!(store, STORE_FILE);
+            assert!(aside.starts_with("findings.json.broken-"), "{aside}");
+            let kept = std::fs::read_to_string(dir.path().join(aside)).unwrap();
+            assert_eq!(kept, BROKEN);
+            assert!(!failed && told.contains(aside), "{told}");
+            // The scan counts no finding whose answer has these words.
+            assert!(!told.contains("not saved"), "{told}");
+            let stored = parsed(&disk(&dir)).as_array().unwrap().len();
+            assert_eq!(stored, 1 + usize::from(scan_first));
+
+            // It is said once, and the good file is written as always.
+            let (_, told) = answer(&FindingAdd, &ctx, note.clone()).await;
+            assert!(!told.contains("broken"), "{told}");
+            assert_eq!(files(&dir).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_store_gets_read_again_when_somebody_repaired_it() {
+        let dir = TempDir::new();
+        let store = dir.path().join(STORE_FILE);
+        std::fs::write(&store, "[{").unwrap();
+        let ctx = dir.ctx(None);
+        assert!(list_findings(&ctx).is_empty());
+        std::fs::write(&store, r#"[{"id":"a","title":"kept"}]"#).unwrap();
+        let (failed, told) = answer(&FindingAdd, &ctx, json!({ "title": "t", "body": "b" })).await;
+        assert!(!failed && !told.contains("broken"), "{told}");
+        let stored = parsed(&disk(&dir));
+        assert_eq!(
+            (&stored[0]["title"], &stored[1]["title"]),
+            (&json!("kept"), &json!("t"))
+        );
+        assert_eq!(files(&dir), [STORE_FILE]);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_is_not_on_disk_is_an_error_and_goes_with_the_next_save() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        assert!(list_findings(&ctx).is_empty());
+        // Nothing can be written where the folder was.
+        std::fs::remove_dir(dir.path()).unwrap();
+        std::fs::write(dir.path(), "").unwrap();
+        let first = json!({ "title": "first", "body": "b" });
+        let (failed, told) = answer(&FindingAdd, &ctx, first).await;
+        assert!(failed && told.contains("not written to disk"), "{told}");
+        assert!(!told.contains("not saved"), "{told}");
+        assert_eq!(list_findings(&ctx).len(), 1);
+
+        std::fs::remove_file(dir.path()).unwrap();
+        let second = json!({ "title": "second", "body": "b" });
+        assert!(!answer(&FindingAdd, &ctx, second).await.0);
+        assert_eq!(parsed(&disk(&dir)).as_array().unwrap().len(), 2);
+        assert_eq!(files(&dir), [STORE_FILE]);
     }
 
     #[tokio::test]

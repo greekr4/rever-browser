@@ -21,10 +21,6 @@ pub(crate) struct Tokens {
     pub border_3: Rgba,
     /// `--status-ok`
     pub status_ok: Rgba,
-    /// `--status-info`
-    pub status_info: Rgba,
-    /// `--status-magenta`
-    pub status_magenta: Rgba,
     /// `--chip-danger-bg`
     pub chip_danger_bg: Rgba,
     /// `--shadow`
@@ -41,8 +37,6 @@ impl Tokens {
                 surface: rgb(0x1a1a1a),
                 border_3: rgb(0x444444),
                 status_ok: rgb(0x6ee7b7),
-                status_info: rgb(0x74b9ff),
-                status_magenta: rgb(0xf0abfc),
                 chip_danger_bg: rgb(0x3a1f1f),
                 shadow: rgba(0x00000066),
             }
@@ -52,8 +46,6 @@ impl Tokens {
                 surface: rgb(0xffffff),
                 border_3: rgb(0xbcc0c6),
                 status_ok: rgb(0x1f7a34),
-                status_info: rgb(0x1a5fb4),
-                status_magenta: rgb(0x9c27b0),
                 chip_danger_bg: rgb(0xfbeaea),
                 shadow: rgba(0x00000029),
             }

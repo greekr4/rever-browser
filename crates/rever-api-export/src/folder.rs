@@ -1,4 +1,4 @@
-//! The bundle folder holds `api.json`, a curl script, a CLI guide,
+//! The bundle folder holds `api.json`, a curl script, an OpenAPI document, a CLI guide,
 //! and optionally a private sign-in file. [`Export::of_site`] and
 //! [`Export::of_bundle`] build every file as text and write nothing.
 //! [`Export::write`] is the only IO.
@@ -8,17 +8,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rever_cli_spec::cli_spec::{CliData, Record, command_flag_names, export_curl, single_quoted};
-use rever_cli_spec::shelf::ShelfSite;
+use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfSite};
 use rever_core::time::to_iso_string;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::bundle::{ApiBundle, Auth, AuthMode, USER_AGENT};
+use crate::bundle::{ApiBundle, Auth, AuthMode, SentWith, USER_AGENT, credentials_sent};
+use crate::openapi::openapi;
 
 /// The name of each file of the folder.
 pub const API_JSON: &str = "api.json";
 pub const API_CURL_SH: &str = "api.curl.sh";
+pub const OPENAPI_JSON: &str = "openapi.json";
 pub const README_MD: &str = "README.md";
+/// The `api.json` that was in the folder before an export wrote another one.
+pub const API_PREVIOUS_JSON: &str = "api.previous.json";
 /// The sign-in file, written only when the user includes their sign-in.
 pub const SECRETS_JSON: &str = "secrets.json";
 /// Where a runner keeps the token of the sign-in call it made, beside the bundle.
@@ -46,11 +50,14 @@ pub struct WriteError {
 pub struct ExportFiles {
     pub api_json: String,
     pub api_curl_sh: String,
+    pub openapi_json: String,
     pub readme: String,
     /// The line that lists the commands and their flags.
     pub list_command: String,
     /// A line that calls the first endpoint from a terminal.
     pub call_command: String,
+    /// The line that compares the older `api.json` of the folder with this one.
+    pub diff_command: String,
 }
 
 /// One export: the folder it goes to and what it holds.
@@ -105,6 +112,17 @@ pub fn released_note(released: usize) -> String {
     )
 }
 
+/// What an export says of a site whose shelf dropped endpoints to stay within the number
+/// the app keeps: nothing when it dropped none.
+pub fn dropped_note(dropped: u32) -> String {
+    if dropped == 0 {
+        return String::new();
+    }
+    format!(
+        "The app keeps {MAX_ENDPOINTS} endpoints of a site. It dropped one {dropped} time(s) to stay within that, so this export does not have every endpoint the app saw."
+    )
+}
+
 impl Export {
     /// Say in the README that `released` calls of the site lost their body to memory
     /// pressure ([`released_note`]). Nothing changes when there were none.
@@ -153,11 +171,19 @@ impl Export {
                 .headers
                 .insert("user-agent".to_owned(), USER_AGENT.to_owned());
         }
+        // `openapi.json` names the headers of the sign-in, also of one that goes to a file.
+        let mut named = bundle.clone();
+        if let Some(sign_in) = &sign_in {
+            let filed = Auth::from_env(credentials_sent([(None, &sign_in.headers)]));
+            let env = named.auth.env.get_or_insert_default();
+            env.extend(filed.env.into_iter().flatten());
+        }
+        let openapi_json = pretty(&openapi(&named));
         let secrets = sign_in.map(|sign_in| {
             bundle.auth = Auth {
                 mode: AuthMode::File,
-                env: None,
                 file: Some(SECRETS_JSON.to_owned()),
+                ..Auth::default()
             };
             SecretText(pretty(&json!({
                 "origin": bundle.base_url,
@@ -174,11 +200,18 @@ impl Export {
             single_quoted(&api_json.to_string_lossy())
         );
         let call_command = call_command(&bundle, &api_json, rever);
+        let diff_command = format!(
+            "{} api diff {} {}",
+            single_quoted(&rever.to_string_lossy()),
+            single_quoted(&dir.join(API_PREVIOUS_JSON).to_string_lossy()),
+            single_quoted(&api_json.to_string_lossy())
+        );
         Self {
             dir,
             files: ExportFiles {
                 api_json: pretty(&bundle),
                 api_curl_sh: curl_script(&bundle),
+                openapi_json,
                 readme: readme(
                     &bundle,
                     &day,
@@ -189,6 +222,7 @@ impl Export {
                 ),
                 list_command,
                 call_command,
+                diff_command,
             },
             secrets,
             keeps_sign_in,
@@ -196,14 +230,23 @@ impl Export {
     }
 
     /// Writes the CLI files into the folder. An export of the same site on the same
-    /// day replaces them, and any other file of the folder is left as it is.
+    /// day replaces them, and any other file of the folder is left as it is. An older
+    /// `api.json` that says something else is kept as `api.previous.json`, and the
+    /// README then shows how to compare the two.
     ///
     /// # Errors
     ///
     /// [`WriteError`] names the folder or the file that stopped the export.
     pub fn write(&self) -> Result<(), WriteError> {
         fs::create_dir_all(&self.dir).map_err(|error| failed(&self.dir, error))?;
-        for (name, text) in self.files.entries() {
+        let older = self.dir.join(API_PREVIOUS_JSON);
+        self.keep_older(&older)
+            .map_err(|error| failed(&older, error))?;
+        let mut files = self.files.clone();
+        if is_file(&older) {
+            files.readme.push_str(&compare_note(&files.diff_command));
+        }
+        for (name, text) in files.entries() {
             let path = self.dir.join(name);
             write_public(&path, text).map_err(|error| failed(&path, error))?;
         }
@@ -232,6 +275,24 @@ impl Export {
         Ok(())
     }
 
+    /// Keeps the `api.json` of the folder as `older` when it is not what this export
+    /// writes, in place of the one kept before. One that only counts other calls is not
+    /// kept: one more click on the site would push out the export from before a release.
+    /// It is copied, so an export that fails after this leaves an `api.json` in the
+    /// folder. A link is not kept: the export replaces it and not what it points to.
+    fn keep_older(&self, older: &Path) -> io::Result<()> {
+        let there = self.api_json();
+        if !is_file(&there) {
+            return Ok(());
+        }
+        match fs::read(&there) {
+            Ok(text) if uncounted(&text) == uncounted(self.files.api_json.as_bytes()) => Ok(()),
+            Ok(_) => replace(older, |fresh| fs::copy(&there, fresh).map(|_| ())),
+            // A file nobody may read cannot be copied, and it does not stop the export.
+            Err(_) => fs::rename(&there, older),
+        }
+    }
+
     /// The path to the exported bundle.
     pub fn api_json(&self) -> PathBuf {
         self.dir.join(API_JSON)
@@ -240,10 +301,11 @@ impl Export {
 
 impl ExportFiles {
     /// The files by the names they have in the folder.
-    pub fn entries(&self) -> [(&'static str, &str); 3] {
+    pub fn entries(&self) -> [(&'static str, &str); 4] {
         [
             (API_JSON, self.api_json.as_str()),
             (API_CURL_SH, self.api_curl_sh.as_str()),
+            (OPENAPI_JSON, self.openapi_json.as_str()),
             (README_MD, self.readme.as_str()),
         ]
     }
@@ -260,32 +322,71 @@ fn write_public(path: &Path, text: &str) -> io::Result<()> {
     write_new(path, text, 0o644)
 }
 
-/// Writes `text` into a new file of `mode` beside `path`, which then takes the
-/// place of `path`: a link at `path` is replaced, and the file it points to is
-/// never written.
+/// Writes `text` into a file of `mode` that takes the place of `path` ([`replace`]).
 #[cfg(unix)]
 fn write_new(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    replace(path, |fresh| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(fresh)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+    })
+}
+
+#[cfg(not(unix))]
+fn write_new(path: &Path, text: &str, _mode: u32) -> io::Result<()> {
+    fs::write(path, text)
+}
+
+/// The bundle in `api_json` without what one more call changes: how often each endpoint was
+/// called, how many messages went over it, how many endpoints the app dropped, and whether
+/// every signed-in call had a header. `None` when it is no JSON.
+fn uncounted(api_json: &[u8]) -> Option<Value> {
+    let mut bundle: Value = serde_json::from_slice(api_json).ok()?;
+    if let Some(fields) = bundle.as_object_mut() {
+        fields.remove("droppedEndpoints");
+    }
+    if let Some(auth) = bundle.get_mut("auth").and_then(Value::as_object_mut) {
+        auth.remove("sent");
+    }
+    let endpoints = bundle.get_mut("endpoints").and_then(Value::as_array_mut);
+    for endpoint in endpoints.into_iter().flatten() {
+        let Some(calls) = endpoint.get_mut("calls").map(Value::take) else {
+            continue;
+        };
+        // The description of a command says the number once more.
+        if let Some(Value::String(desc)) = endpoint.pointer_mut("/command/desc") {
+            *desc = desc.replacen(&format!(" {calls} time(s)"), "", 1);
+        }
+        for count in ["/command/messages/sent", "/command/messages/received"] {
+            if let Some(count) = endpoint.pointer_mut(count) {
+                *count = Value::Null;
+            }
+        }
+    }
+    Some(bundle)
+}
+
+/// Has `make` write a new file beside `path`, which then takes the place of `path`: a
+/// link at `path` is replaced, and the file it points to is never written.
+fn replace(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let fresh = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
     let _ = fs::remove_file(&fresh);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&fresh)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .and_then(|()| fs::rename(&fresh, path));
+    let written = make(&fresh).and_then(|()| fs::rename(&fresh, path));
     if written.is_err() {
         let _ = fs::remove_file(&fresh);
     }
     written
 }
 
-#[cfg(not(unix))]
-fn write_new(path: &Path, text: &str, _mode: u32) -> io::Result<()> {
-    fs::write(path, text)
+/// Whether `path` is a file itself, and not a link to one.
+fn is_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn failed(path: &Path, error: io::Error) -> WriteError {
@@ -382,6 +483,46 @@ fn and(names: &[String]) -> String {
     names.join(" and ")
 }
 
+/// What the README says of the headers of the sign-in: which the calls need, as far as the
+/// capture tells. All of them are to be set where it does not know it of each, as in a
+/// bundle of an older rever.
+fn what_is_enough(auth: &Auth) -> String {
+    let named = |with: SentWith| -> Vec<String> {
+        let headers = auth.sent_with(with).into_iter();
+        headers.map(|header| format!("`{header}`")).collect()
+    };
+    let (every, part) = (named(SentWith::Every), named(SentWith::Part));
+    const SET_ALL: &str = "Set them before you call. A call that needs the sign-in is refused with 401 or 403 until they are set.";
+    if every.len() + part.len() != auth.env.iter().flatten().count() {
+        return format!(" {SET_ALL}");
+    }
+    if part.is_empty() {
+        let had = match every.len() {
+            1 => "it",
+            _ => "all of them",
+        };
+        return format!(" Every signed-in call of the capture had {had}. {SET_ALL}");
+    }
+    let had = match every.is_empty() {
+        true => "None of them went with every signed-in call of the capture".to_owned(),
+        false => format!(
+            "Every signed-in call of the capture had {}, and only some had {}",
+            and(&every),
+            and(&part)
+        ),
+    };
+    format!(
+        " {had}, so a part of them is enough for the other calls. `rever api call` sends the ones that are set and names each one that is not. A call that needs one of those is refused with 401 or 403."
+    )
+}
+
+/// What the README of a folder with an older `api.json` says of it.
+fn compare_note(diff_command: &str) -> String {
+    format!(
+        "\n## What changed\n\n`{API_PREVIOUS_JSON}` is the `{API_JSON}` this folder had before. Compare the two:\n\n```sh\n{diff_command}\n```\n\nIt lists the endpoints that are new, changed or no longer in the export, and ends with exit code 1 when there are any. The app adds to what it saw before, so a flag that is gone or has another type shows only between the exports of two HAR files. The next export that differs in more than how many calls and endpoints the app counted takes the place of `{API_PREVIOUS_JSON}`: copy a file you want to compare with later.\n"
+    )
+}
+
 /// `README.md`: what the folder holds and how to use it.
 fn readme(
     bundle: &ApiBundle,
@@ -392,6 +533,10 @@ fn readme(
     call: &str,
 ) -> String {
     let endpoints = bundle.endpoints.len();
+    let dropped = match dropped_note(bundle.dropped_endpoints) {
+        note if note.is_empty() => note,
+        note => format!(" {note}"),
+    };
     let not_carried = format!(
         "No sign-in and no captured value is in this folder. `{API_JSON}` holds names and kinds only, so the folder can be shared."
     );
@@ -417,9 +562,10 @@ fn readme(
         AuthMode::Env => (
             not_carried,
             format!(
-                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}. Set them before you call. A call that needs the sign-in is refused with 401 or 403 until they are set.",
+                "The site sent the headers {} with its sign-in. `{API_JSON}` names one environment variable for each: {}.{}",
                 and(&headers),
-                and(&variables)
+                and(&variables),
+                what_is_enough(&bundle.auth)
             ),
             String::new(),
         ),
@@ -485,7 +631,7 @@ A call that needs the sign-in is refused with 401 or 403 until it is set."#
         r#"# The API of {title}
 
 Rever Browser wrote this folder on {day} (UTC) from the API calls it saw pages make to {base}.
-Endpoints: {endpoints}.
+Endpoints: {endpoints}.{dropped}
 
 {carried}
 
@@ -500,6 +646,7 @@ List commands and flags, then adapt the example to the command you want.
 
 `{API_JSON}` describes the commands. `{API_CURL_SH}` shows curl examples.
 Review each line individually because the script includes writes.
+`{OPENAPI_JSON}` describes the same API as OpenAPI 3.1. Import it into Postman, Insomnia or another API tool.
 {listed_only}
 {signing_in}## Turn writes on
 
@@ -857,6 +1004,7 @@ mod tests {
             for text in [
                 "Endpoints: 2.",
                 "`api.curl.sh`",
+                "`openapi.json` describes the same API as OpenAPI 3.1. Import it into Postman, Insomnia",
                 &files.list_command,
                 &files.call_command,
             ] {
@@ -866,6 +1014,25 @@ mod tests {
                     files.readme
                 );
             }
+        }
+
+        #[test]
+        fn readme_and_api_json_say_that_the_app_dropped_endpoints() {
+            let mut shelf = Shelf::default();
+            for (now, range) in [(1_000, 0..200), (2_000, 200..203)] {
+                let calls: Vec<CapturedCall> = range
+                    .map(|n| call(&format!("r{n}"), "GET", &format!("https://a.test/entry{n}")))
+                    .collect();
+                shelf.ingest(&calls, now);
+            }
+            let files = export(&shelf.sites()[0], Path::new(ROOT)).files;
+            let said = "Endpoints: 200. The app keeps 200 endpoints of a site. It dropped one 3 time(s) to stay within that,";
+            assert!(files.readme.contains(said), "{}", files.readme);
+            assert!(files.api_json.contains("\"droppedEndpoints\": 3"));
+
+            let files = export(&shelf_site(), Path::new(ROOT)).files;
+            assert!(!files.readme.contains("It dropped one"));
+            assert!(!files.api_json.contains("droppedEndpoints"));
         }
 
         #[test]
@@ -899,7 +1066,7 @@ mod tests {
                 .expect("writes");
             assert_eq!(
                 listed(&scratch.path().join(FOLDER)),
-                ["README.md", "api.curl.sh", "api.json"]
+                ["README.md", "api.curl.sh", "api.json", "openapi.json"]
             );
         }
 
@@ -936,6 +1103,178 @@ mod tests {
             assert_eq!(
                 (names(&bundle), bundle.writes, sign_in.exists()),
                 (vec!["get-entry0", "get-entry1"], false, true)
+            );
+        }
+
+        #[test]
+        fn a_second_export_keeps_the_older_api_json() {
+            let scratch = Scratch::new("folder-older");
+            let dir = scratch.path().join(FOLDER);
+            let read = |name: &str| fs::read_to_string(dir.join(name)).expect("reads");
+            let [first, second, third] =
+                [1, 2, 3].map(|count| export(&site_of(count), scratch.path()));
+
+            first.write().expect("writes");
+            assert!(!read(README_MD).contains("api diff"));
+
+            second.write().expect("writes again");
+            assert_eq!(
+                (read(API_JSON), read(API_PREVIOUS_JSON)),
+                (second.files.api_json.clone(), first.files.api_json.clone())
+            );
+            let compare = format!(
+                "'{REVER}' api diff '{0}/api.previous.json' '{0}/api.json'",
+                dir.display()
+            );
+            assert!(read(README_MD).contains(&compare), "{}", read(README_MD));
+
+            // The same export again has nothing newer to keep, and the older one stays.
+            second.write().expect("writes the same");
+            assert_eq!(read(API_PREVIOUS_JSON), first.files.api_json);
+            assert!(read(README_MD).contains(&compare));
+
+            // Only one older file is kept.
+            third.write().expect("writes a third time");
+            assert_eq!(read(API_PREVIOUS_JSON), second.files.api_json);
+            assert_eq!(
+                listed(&dir),
+                [
+                    "README.md",
+                    "api.curl.sh",
+                    "api.json",
+                    "api.previous.json",
+                    "openapi.json"
+                ]
+            );
+        }
+
+        #[test]
+        fn one_more_call_does_not_push_out_the_older_api_json() {
+            let scratch = Scratch::new("folder-one-more-call");
+            let dir = scratch.path().join(FOLDER);
+            let read = |name: &str| fs::read_to_string(dir.join(name)).expect("reads");
+            let mut shelf = Shelf::default();
+            let mut socket = call("1", "GET", "https://a.test/live");
+            socket.kind = CallKind::WebSocket;
+            shelf.ingest(&[socket], 1_000);
+            // One more call of `path`, and as many messages over the socket so far.
+            let mut exported = |id: &str, path: &str, sent: usize| {
+                shelf.ingest(&[call(id, "GET", &format!("https://a.test{path}"))], 2_000);
+                let messages = Messages {
+                    sent,
+                    ..Messages::default()
+                };
+                shelf.note_messages("GET", "wss://a.test/live", None, messages);
+                export(&shelf.sites()[0], scratch.path())
+            };
+
+            let before = exported("2", "/items", 1);
+            before.write().expect("writes");
+            // Nothing but the counts differs, so there is nothing to compare with yet.
+            let clicked = exported("3", "/items", 2);
+            assert_ne!(clicked.files.api_json, before.files.api_json);
+            clicked.write().expect("writes after a click");
+            assert!(!dir.join(API_PREVIOUS_JSON).exists());
+
+            exported("4", "/orders", 2).write().expect("writes a route");
+            assert_eq!(read(API_PREVIOUS_JSON), clicked.files.api_json);
+
+            let last = exported("5", "/orders", 9);
+            last.write().expect("writes after one more click");
+            assert_eq!(
+                (read(API_JSON), read(API_PREVIOUS_JSON)),
+                (last.files.api_json, clicked.files.api_json)
+            );
+            assert!(read(README_MD).contains("api diff"));
+        }
+
+        #[test]
+        fn a_header_some_calls_lack_and_a_dropped_endpoint_do_not_push_out_the_older_api_json() {
+            let scratch = Scratch::new("folder-sent-and-dropped");
+            let exported = |auth: serde_json::Value, dropped: u32| {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(crate::test_support::BUNDLE).expect("JSON");
+                value["auth"] = auth;
+                value["droppedEndpoints"] = json!(dropped);
+                let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+                let export = Export::of_bundle(bundle, DAY, scratch.path(), Path::new(REVER), None);
+                export.write().expect("writes");
+                export
+            };
+            let cookie = json!({ "cookie": "REVER_API_COOKIE" });
+            let kept =
+                |export: &Export| fs::read_to_string(export.dir.join(API_PREVIOUS_JSON)).ok();
+
+            // The first one is of an older rever, which wrote neither.
+            exported(json!({ "mode": "env", "env": cookie }), 0);
+            for with in ["every", "some"] {
+                let sent = json!({ "mode": "env", "env": cookie, "sent": { "cookie": with } });
+                assert_eq!(kept(&exported(sent.clone(), 0)), None, "{with}");
+                assert_eq!(kept(&exported(sent, 3)), None, "{with}");
+            }
+            let last = fs::read_to_string(
+                exported(
+                    json!({ "mode": "env", "env": cookie, "sent": { "cookie": "some" } }),
+                    4,
+                )
+                .api_json(),
+            )
+            .expect("reads");
+            // Another header of the sign-in is a difference.
+            let two = json!({ "cookie": "REVER_API_COOKIE", "x-jwt": "REVER_API_X_JWT" });
+            let other = exported(json!({ "mode": "env", "env": two }), 4);
+            assert_eq!(kept(&other), Some(last));
+        }
+
+        #[test]
+        fn an_edit_beside_another_number_of_calls_is_kept() {
+            let scratch = Scratch::new("folder-edit");
+            let mut shelf = Shelf::default();
+            let mut exported = |id: &str| {
+                shelf.ingest(&[call(id, "GET", "https://a.test/items")], 1_000);
+                export(&shelf.sites()[0], scratch.path())
+            };
+            let first = exported("1");
+            first.write().expect("writes");
+            let edited = first
+                .files
+                .api_json
+                .replace("\"writes\": false", "\"writes\": true");
+            assert_ne!(edited, first.files.api_json);
+            fs::write(first.api_json(), &edited).expect("edits");
+            exported("2").write().expect("writes again");
+            assert_eq!(
+                fs::read_to_string(first.dir.join(API_PREVIOUS_JSON)).expect("it is kept"),
+                edited
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_older_api_json_nobody_may_read_does_not_stop_the_export() {
+            use std::os::unix::fs::PermissionsExt;
+            let scratch = Scratch::new("folder-unreadable");
+            export(&site_of(1), scratch.path()).write().expect("writes");
+            let api_json = scratch.path().join(FOLDER).join(API_JSON);
+            fs::set_permissions(&api_json, fs::Permissions::from_mode(0o000)).expect("closes it");
+            let second = export(&site_of(2), scratch.path());
+            second.write().expect("writes again");
+            assert_eq!(
+                fs::read_to_string(&api_json).expect("the new one reads"),
+                second.files.api_json
+            );
+            assert!(api_json.with_file_name(API_PREVIOUS_JSON).exists());
+        }
+
+        #[test]
+        fn an_equal_export_keeps_no_copy() {
+            let scratch = Scratch::new("folder-equal");
+            let export = export(&shelf_site(), scratch.path());
+            export.write().expect("writes");
+            export.write().expect("writes again");
+            assert_eq!(
+                listed(&export.dir),
+                ["README.md", "api.curl.sh", "api.json", "openapi.json"]
             );
         }
 
@@ -1107,16 +1446,26 @@ mod tests {
             fs::create_dir_all(&dir).expect("makes the folder");
             let elsewhere = scratch.path().join("elsewhere.txt");
             fs::write(&elsewhere, "kept").expect("writes");
-            let names = [API_JSON, API_CURL_SH, README_MD, GITIGNORE];
+            let names = [
+                API_JSON,
+                API_CURL_SH,
+                OPENAPI_JSON,
+                README_MD,
+                API_PREVIOUS_JSON,
+                GITIGNORE,
+            ];
             for name in names {
                 std::os::unix::fs::symlink(&elsewhere, dir.join(name)).expect("links");
             }
             // A sign-in file is there, so the export writes the `.gitignore` too.
             fs::write(dir.join(SIGN_IN_JSON), "{}").expect("writes");
 
-            export(&shelf_site(), scratch.path())
-                .write()
-                .expect("writes");
+            // A link at `api.json` is no older export, so the first one keeps none. The
+            // second one does, where a link still is.
+            export(&site_of(1), scratch.path()).write().expect("writes");
+            let readme = fs::read_to_string(dir.join(README_MD)).expect("reads");
+            assert!(!readme.contains("api diff"), "{readme}");
+            export(&site_of(2), scratch.path()).write().expect("writes");
 
             assert_eq!(fs::read_to_string(&elsewhere).expect("reads"), "kept");
             for name in names {
@@ -1182,6 +1531,41 @@ mod tests {
             );
         }
 
+        #[test]
+        fn openapi_json_names_the_headers_of_a_sign_in_that_goes_to_a_file() {
+            let schemes = |files: &ExportFiles| {
+                let document: Value =
+                    serde_json::from_str(&files.openapi_json).expect("it is JSON");
+                assert!(!files.openapi_json.contains("SECRET"));
+                document["components"]["securitySchemes"].clone()
+            };
+            // The capture of this site names no sign-in: the cookie comes from the tab.
+            let files = signed(Path::new(ROOT)).files;
+            assert_eq!(schemes(&files)["cookie"]["name"], "cookie");
+            // Each credential header of the file is named, and a csrf header is none.
+            let mut headers = Record::new();
+            for name in ["x-auth-key", "x-csrf-token"] {
+                headers.insert(name.to_owned(), "SECRET".to_owned());
+            }
+            let files = Export::of_bundle(
+                ApiBundle::from_site(&shelf_site(), &Record::new()),
+                DAY,
+                Path::new(ROOT),
+                Path::new(REVER),
+                Some(SignIn {
+                    headers,
+                    captured_at: DAY,
+                }),
+            )
+            .files;
+            let named = schemes(&files);
+            assert_eq!(named["x-auth-key"]["name"], "x-auth-key");
+            assert!(named["x-csrf-token"].is_null(), "{named}");
+            // Without a sign-in there is nothing to name.
+            let files = export(&shelf_site(), Path::new(ROOT)).files;
+            assert!(schemes(&files).is_null());
+        }
+
         #[cfg(unix)]
         #[test]
         fn the_sign_in_file_is_readable_by_its_owner_only() {
@@ -1234,8 +1618,63 @@ mod tests {
                 .expect("writes");
             assert_eq!(
                 listed(&scratch.path().join(FOLDER)),
-                ["README.md", "api.curl.sh", "api.json"]
+                ["README.md", "api.curl.sh", "api.json", "openapi.json"]
             );
+        }
+
+        #[test]
+        fn readme_says_when_a_part_of_the_sign_in_is_enough() {
+            let readme = |sent: serde_json::Value| {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(crate::test_support::BUNDLE).expect("JSON");
+                value["auth"]["sent"] = sent;
+                let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+                let export =
+                    Export::of_bundle(bundle, DAY, Path::new(ROOT), Path::new(REVER), None);
+                assert!(ApiBundle::from_json(&export.files.api_json).is_ok());
+                export.files.readme
+            };
+            let all = "Set them before you call.";
+            let part = "so a part of them is enough for the other calls.";
+            for (sent, says, never) in [
+                (
+                    json!({ "cookie": "every", "authorization": "some" }),
+                    "Every signed-in call of the capture had `cookie`, and only some had `authorization`, so a part",
+                    all,
+                ),
+                (
+                    json!({ "cookie": "some", "authorization": "some" }),
+                    "None of them went with every signed-in call of the capture, so a part",
+                    all,
+                ),
+                (
+                    json!({ "cookie": "every", "authorization": "every" }),
+                    "Every signed-in call of the capture had all of them. Set them before you call.",
+                    part,
+                ),
+                // Nothing is known of one of them, or of both as in a bundle of an older rever.
+                (
+                    json!({ "authorization": "some" }),
+                    "`REVER_API_AUTHORIZATION`. Set them before you call.",
+                    part,
+                ),
+                (
+                    json!({ "cookie": "every" }),
+                    "`REVER_API_AUTHORIZATION`. Set them before you call.",
+                    part,
+                ),
+                (
+                    json!({}),
+                    "`REVER_API_AUTHORIZATION`. Set them before you call.",
+                    part,
+                ),
+            ] {
+                let readme = readme(sent);
+                assert!(
+                    readme.contains(says) && !readme.contains(never),
+                    "{says}\n\n{readme}"
+                );
+            }
         }
 
         #[test]

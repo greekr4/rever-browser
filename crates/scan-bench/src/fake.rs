@@ -91,7 +91,7 @@ mod tests {
     fn workers_report_no_findings() {
         assert_eq!(answer("여러 탭이 열려 있다. browser_tabs"), "0");
         assert_eq!(
-            answer("탭 3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다."),
+            answer("탭 t3 이 이 페이지다(URL http://a.test/x). 그 탭만 다룬다."),
             "0"
         );
         assert_eq!(answer("Red Team 단일 엔드포인트 활성 프로브"), "0");

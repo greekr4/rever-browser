@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use rever_cli_spec::cli_spec::{
     CapturedCall, CliCommand, CliData, CliEffect, CliExtract, CompileOptions, ExtractSpec,
-    OUTCOME_UNKNOWN, Record, build_cli_request, build_extract_expression, compile_cli,
+    OUTCOME_UNKNOWN, Record, build_cli_request, build_extract_expression, compile_counted,
     parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets,
 };
 use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::{ListFilter, site_call};
 use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
+use rever_scope::own_send::{Admitted, Outgoing, admit};
 use rever_scope::scope::{get_scope, scope_block_for_url};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, ToolContext, unsupported};
 use serde::Serialize;
 use serde_json::{Number, Value};
@@ -63,6 +65,15 @@ pub fn compile_captured(
     ids: &[String],
     opts: &CompileOptions,
 ) -> Result<CliData, String> {
+    compile_captured_counted(ctx, ids, opts).map(|(data, _)| data)
+}
+
+/// [`compile_captured`], and the request ids of each endpoint that did not fit into the CLI.
+pub(crate) fn compile_captured_counted(
+    ctx: &ToolContext,
+    ids: &[String],
+    opts: &CompileOptions,
+) -> Result<(CliData, Vec<Vec<String>>), String> {
     let traffic = lock(&ctx.traffic);
     let mut calls: Vec<CapturedCall> = Vec::new();
     for id in ids {
@@ -88,7 +99,7 @@ pub fn compile_captured(
         });
     }
     drop(traffic);
-    compile_cli(&calls, opts)
+    compile_counted(&calls, opts)
 }
 
 #[derive(Clone, Copy)]
@@ -312,8 +323,18 @@ impl RequestSender for ReqwestSender {
                     ..SendResponse::default()
                 });
             }
+            let admitted = if is_scans() {
+                let body = request.body.as_deref();
+                let (method, headers) = (&request.method, &request.headers);
+                admit(&Outgoing::new(method, &request.url, headers, body))?
+            } else {
+                Admitted::default()
+            };
             let limit = Duration::from_millis(FETCH_TIMEOUT_MS);
             let sent = tokio::time::timeout(limit, fetch(request)).await;
+            if let Ok(Ok(response)) = &sent {
+                admitted.answered(response.status);
+            }
             Ok(match sent {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => SendResponse {
@@ -538,7 +559,10 @@ async fn execute_extract(ctx: &ToolContext, effect: CliEffect, spec: &ExtractSpe
 #[cfg(test)]
 mod tests {
     use rever_cli_spec::cli_spec::{CliExtractField, WRITES_DISABLED};
-    use rever_scope::fence::{acquire_fence, get_fence_blocks, release_fence};
+    use rever_scope::fence::{
+        OwnSiteScan, acquire_fence, clear_owned_hosts, get_fence_blocks, judge_tools,
+        release_fence, set_own_site_scan, set_owned_hosts,
+    };
     use rever_scope::scope::{clear_scope, set_scope};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1276,5 +1300,18 @@ mod tests {
                 .iter()
                 .any(|block| block.method == "POST" && block.url == "https://shop.test/api/items")
         );
+
+        // A write the running Red Team scan may not send. An outside agent's is not its.
+        request.url = "https://own-site.invalid/api/items".to_owned();
+        set_owned_hosts(&["own-site.invalid"]);
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        let refused = ReqwestSender.send(&ctx, &request).await;
+        let outside = ReqwestSender.send(&ctx, &request);
+        let outside = rever_tools_api::caller::as_external(outside).await;
+        set_own_site_scan(None);
+        clear_owned_hosts();
+        assert!(refused.unwrap_err().starts_with("Not sent, because "));
+        assert!(outside.is_ok(), "it left, and the host has no address");
     }
 }

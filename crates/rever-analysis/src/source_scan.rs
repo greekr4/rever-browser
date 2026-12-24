@@ -125,6 +125,12 @@ thread_local! {
     static END: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+/// Gives this thread's walk a full budget and no clock, for a caller that reads a text once.
+pub(crate) fn refill() {
+    LEFT.set(STEPS);
+    END.set(None);
+}
+
 /// Takes `steps` from the pass. False when it has none left.
 fn spend(steps: usize) -> bool {
     let had = LEFT.get();
@@ -210,12 +216,12 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     comment_path: re(r"/[A-Za-z0-9_][\w./-]*"),
 });
 
-fn is_word(byte: u8) -> bool {
+pub(crate) fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
 }
 
 /// The word that `text` ends with, white space after it left out.
-fn last_word(text: &str) -> &str {
+pub(crate) fn last_word(text: &str) -> &str {
     let text = text.trim_end();
     let word = text.bytes().rev().take_while(|c| is_word(*c)).count();
     &text[text.len() - word..]
@@ -224,13 +230,19 @@ fn last_word(text: &str) -> &str {
 /// Where the string or the regex literal that opens at `at` ends. None when its line
 /// ends first, or a regex is too long to be one.
 fn literal_end(text: &[u8], at: usize) -> Option<usize> {
+    literal_within(text, at, SPAN / 8)
+}
+
+/// [`literal_end`] for a regex of up to `longest` bytes.
+pub(crate) fn literal_within(text: &[u8], at: usize, longest: usize) -> Option<usize> {
     let regex = text[at] == b'/';
     let (mut class, mut i) = (false, at + 1);
     let end = loop {
         match text.get(i) {
             None | Some(b'\n') => break None,
-            Some(_) if regex && i > at + SPAN / 8 => break None,
-            Some(b'\\') => i += 1,
+            Some(_) if regex && i - at > longest => break None,
+            // A line that ends in a backslash goes on, also one that ends in CR LF.
+            Some(b'\\') => i += 1 + usize::from(text[i + 1..].starts_with(b"\r\n")),
             Some(b'[') if regex => class = true,
             Some(b']') => class = false,
             Some(c) if *c == text[at] && !class => break Some(i + 1),
@@ -244,7 +256,7 @@ fn literal_end(text: &[u8], at: usize) -> Option<usize> {
 
 /// Where the template literal that opens at `at` ends, the code and the templates inside
 /// its `${}` included.
-fn template_end(text: &[u8], at: usize) -> usize {
+pub(crate) fn template_end(text: &[u8], at: usize) -> usize {
     let (mut open, mut i) = (vec![b'`'], at + 1);
     while let (Some(&inside), Some(&c)) = (open.last(), text.get(i)) {
         i += 1;
@@ -265,7 +277,7 @@ fn template_end(text: &[u8], at: usize) -> usize {
 }
 
 /// Where the text of a template that goes on at `i` ends, and whether a `${` ends it.
-fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
+pub(crate) fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
     while let Some(c) = text.get(i) {
         i += 1;
         match c {
@@ -281,15 +293,15 @@ fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
 /// Walks JavaScript token by token, white space left out: a comment, a string, a template,
 /// a regex, a word or one other byte. Linear and without recursion, since a captured
 /// script is untrusted input.
-struct Tokens<'a> {
+pub(crate) struct Tokens<'a> {
     text: &'a str,
-    at: usize,
+    pub(crate) at: usize,
     /// The last token can end a value, so a `/` after it divides.
-    value: bool,
+    pub(crate) value: bool,
 }
 
 impl<'a> Tokens<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         let (at, value) = (0, false);
         Self { text, at, value }
     }
@@ -629,6 +641,48 @@ impl<'a> Source<'a> {
         let text = &self.body[part.clone()];
         text.match_indices(name).filter_map(meaning).collect()
     }
+
+    /// See [`Uses::find`].
+    fn uses(&self, name: Range<usize>) -> Vec<usize> {
+        /// Bytes on each side of the name.
+        const NEAR: usize = 20_000;
+        let (body, at) = (self.body, name.start);
+        let part = body.floor_char_boundary(at.saturating_sub(NEAR))
+            ..body.floor_char_boundary(body.len().min(name.end + NEAR));
+        let name = &body[name];
+        let own = || {
+            let bound = self.bound(name, part.clone());
+            let declares = |b: &usize| bound.iter().any(|(block, set, _)| block == b && !set);
+            self.around(at).find(declares)
+        };
+        let function = |b: &usize| self.blocks[*b].kind == Kind::Function;
+        let before = body[..at].trim_end();
+        let block = match last_word(before) {
+            "let" | "const" => Some(self.block(at)),
+            // The next one of a list that can begin with any of the three.
+            _ if before.ends_with(',') => Some(self.block(at)),
+            "var" => None,
+            _ => own(),
+        };
+        let block = block.or_else(|| self.around(at).find(function));
+        let scope = Scope {
+            script: 0,
+            block: block.unwrap_or(0),
+        };
+        let means = |use_at: &usize| {
+            let (before, after) = (&body[..*use_at], &body[use_at + name.len()..]);
+            !before
+                .as_bytes()
+                .last()
+                .is_some_and(|c| *c == b'.' || is_word(*c))
+                && !after.as_bytes().first().is_some_and(|c| is_word(*c))
+                && scope.means(name, (0, *use_at), std::slice::from_ref(self), |_| false)
+        };
+        let all = body[part.clone()].match_indices(name);
+        all.map(|(use_at, _)| part.start + use_at)
+            .filter(means)
+            .collect()
+    }
 }
 
 /// `text` goes on with `=`, not with `==` or `=>`.
@@ -762,6 +816,85 @@ impl Constants {
             .filter(|(scope, _)| scope.means(name, (script, at), sources, |_| true))
             .min_by_key(|(scope, _)| (scope.script != script, size(scope)))
             .map(|(_, url)| url.clone())
+    }
+}
+
+/// Where the names of one script are used, for a caller with a walk of its own: looking them
+/// up takes nothing from the steps of that walk.
+pub(crate) struct Uses<'a> {
+    body: &'a str,
+    source: Option<Source<'a>>,
+    constants: Option<Constants>,
+    left: usize,
+}
+
+impl<'a> Uses<'a> {
+    pub(crate) fn of(body: &'a str) -> Self {
+        Self {
+            body,
+            source: None,
+            constants: None,
+            left: STEPS / 4,
+        }
+    }
+
+    /// Whether `name` is a constant at `at` that holds an address.
+    pub(crate) fn is_an_address(&mut self, name: &str, at: usize) -> bool {
+        let kept = LEFT.replace(self.left);
+        let source = self
+            .source
+            .get_or_insert_with(|| Source::new("", self.body));
+        let sources = std::slice::from_ref(source);
+        let constants = self
+            .constants
+            .get_or_insert_with(|| Constants::new(sources));
+        let found = constants.get(name, 0, at, sources).is_some();
+        self.left = LEFT.replace(kept);
+        found && self.left > 0
+    }
+
+    /// The places near `name` that mean the variable it is, where a value is given to it.
+    /// None when the steps are used up: then nothing is certain.
+    pub(crate) fn find(&mut self, name: Range<usize>) -> Vec<usize> {
+        let kept = LEFT.replace(self.left);
+        let source = self
+            .source
+            .get_or_insert_with(|| Source::new("", self.body));
+        let found = source.uses(name);
+        self.left = LEFT.replace(kept);
+        if self.left == 0 { Vec::new() } else { found }
+    }
+}
+
+/// The constants of `scripts` that are the start of addresses: `BASE = '/shop/ajax/'`.
+pub(crate) struct Bases<'a> {
+    sources: Vec<Source<'a>>,
+    constants: Constants,
+}
+
+impl<'a> Bases<'a> {
+    pub(crate) fn new(scripts: &[(&'a str, &'a str)]) -> Self {
+        refill();
+        let sources: Vec<Source> = scripts
+            .iter()
+            .map(|&(url, body)| Source::new(url, body))
+            .collect();
+        let constants = Constants::new(&sources);
+        Self { sources, constants }
+    }
+
+    /// The base that `name` means at `at` of the script number `script`.
+    pub(crate) fn get(&self, name: &str, (script, at): (usize, usize)) -> Option<String> {
+        let value = self.constants.get(name, script, at, &self.sources);
+        value.filter(|value| value.ends_with('/'))
+    }
+
+    /// The bases that the script number `script` names itself, each with its value.
+    pub(crate) fn of(&self, script: usize) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.constants.0.iter();
+        all.flat_map(|(name, known)| known.iter().map(move |(scope, value)| (name, scope, value)))
+            .filter(move |(_, scope, value)| scope.script == script && value.ends_with('/'))
+            .map(|(name, _, value)| (name.as_str(), value.as_str()))
     }
 }
 

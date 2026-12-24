@@ -19,7 +19,10 @@ pub use raw_http::{
 pub use request_spec::{
     Mods, RequestSpec, build_request_spec, client_owned, replay_spec, restore_marker,
 };
-pub use send::{SendOutcome, send, send_verified, send_verified_same_origin, sent_on_this_thread};
+pub use send::{
+    STOPPED, SendOutcome, send, send_verified, send_verified_same_origin, sent_on_this_thread,
+    stop_on, take_held,
+};
 
 /// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {

@@ -27,6 +27,7 @@ use rever_tool_profile::risky_tools::{
     asks_for_more_than_the_line, is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
     revb_words,
 };
+use rever_tools_api::tool::TabRef;
 use serde_json::{Value, json};
 
 pub(crate) const SESSION_ID: &str = "rever";
@@ -142,7 +143,7 @@ fn public_call_refusal(command: &str) -> Option<&'static str> {
         let Some(args) = args.and_then(Value::as_object) else {
             return false;
         };
-        let tab = args.get("tab").is_some_and(|tab| tab.as_u64().is_some());
+        let tab = matches!(TabRef::parse(args.get("tab")), Ok(Some(_)));
         let wide = tool == "list_endpoints"
             && (args.contains_key("host") || args.get("all").is_some_and(|all| all != false));
         tab && !wide
@@ -156,7 +157,7 @@ fn public_call_refusal(command: &str) -> Option<&'static str> {
 /// What a public exploration's worker is told when a call does not name its tab.
 pub const PUBLIC_DENIAL: &str = "Not allowed while this scan explores a public site. \
     Every call names your own tab in one JSON argument, for example \
-    revb call browser_snapshot '{\"tab\":3}' with the tab index from your instructions. \
+    revb call browser_snapshot '{\"tab\":\"t3\"}' with the tab id from your instructions. \
     list_endpoints takes only \"tab\" and \"limit\": no \"all\" and no \"host\".";
 
 /// The denial for a call a public exploration refuses ([`public_call_refusal`]), when
@@ -470,6 +471,8 @@ impl AgentSession {
         let args = claude_cli_scan_args(model);
         let mut session = Self::start(cwd, &args, &scan_env(env), wake, false)?;
         session.scan_worker = true;
+        // Before its first prompt, so before its first call.
+        rever_tools_api::caller::add_scan_session(session.pid());
         Ok(session)
     }
 
@@ -1075,6 +1078,7 @@ mod tests {
             "revb call list_endpoints '{\"tab\":2,\"a\":\"'\\\",\\\"host\\\":\\\"bank'\"}'",
             "revb call list_endpoints '{\"tab\":2,\"all\":false,\"all\":true}'",
             "revb call browser_snapshot '{\"tab\":2,\"tab\":null}'",
+            "revb call browser_snapshot '{\"tab\":\"shop\"}'",
             "revb call list_endpoints '{}'",
         ] {
             assert!(!allow_list_allows(refused, public), "{refused}");
@@ -1087,6 +1091,7 @@ mod tests {
         for allowed in [
             "revb call browser_click '{\"tab\":2,\"ref\":\"r3\"}'",
             "revb call list_endpoints '{\"tab\":2,\"limit\":20}'",
+            "revb call browser_snapshot '{\"tab\":\"t12\"}'",
             "revb call browser_type '{\"tab\":2,\"ref\":\"r3\",\"text\":\"it'\\''s\"}'",
         ] {
             assert!(allow_list_allows(allowed, public), "{allowed}");

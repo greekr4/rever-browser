@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -299,14 +301,60 @@ pub fn probe_plan(endpoint: &str, captured: &[CapturedRequest]) -> (Vec<Probe>, 
     (probes, needs_model_probe(method, url))
 }
 
+/// The probes of one scan while the app runs them: a thread sends them, and the scan takes
+/// what it found. Every scan has its own, so the outcomes of one never reach another.
+#[derive(Default)]
+pub(super) struct ProbeRun {
+    stop: Arc<AtomicBool>,
+    outcomes: Arc<Mutex<Option<ProbeOutcomes>>>,
+}
+
+impl ProbeRun {
+    /// Run `probes` on a thread. `wake` is called when it sends nothing any more.
+    pub(super) fn start(
+        &self,
+        probes: Vec<Probe>,
+        context: Arc<rever_tools_api::tool::ToolContext>,
+        registry: fn() -> rever_tools_api::tool::ToolRegistry,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        let (stop, outcomes) = (self.stop.clone(), self.outcomes.clone());
+        std::thread::spawn(move || {
+            // The scan waits for this thread also when it was stopped, so it always answers.
+            let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                run_probes(&probes, &context, registry, &stop, |_, _, _| ())
+            }))
+            .unwrap_or_else(|_| {
+                vec![Err("the checks ended on an internal error".to_owned()); probes.len()]
+            });
+            *outcomes.lock().unwrap_or_else(PoisonError::into_inner) = Some(ran);
+            wake();
+        });
+    }
+
+    /// No further request goes out. The outcomes come once the last one is answered.
+    pub(super) fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// The outcomes, once, when the thread is done.
+    pub(super) fn take(&self) -> Option<ProbeOutcomes> {
+        let mut outcomes = self.outcomes.lock().unwrap_or_else(PoisonError::into_inner);
+        outcomes.take()
+    }
+}
+
 /// Runs the probes as tool calls, four at a time: a probe mostly waits on its
 /// socket. `done` hears of each probe as it ends, with its index in `probes`, how
 /// long it took and how many requests it sent. The outcomes come back in the
-/// order given.
+/// order given. A check that found nothing while a request of it was held did not look
+/// at all of what it is for, so its outcome is the reason and not a clean result. Once
+/// `stop` is set no request goes out: the checks left and those cut short did not run.
 pub fn run_probes(
     probes: &[Probe],
     context: &Arc<rever_tools_api::tool::ToolContext>,
     registry: fn() -> rever_tools_api::tool::ToolRegistry,
+    stop: &Arc<AtomicBool>,
     done: impl Fn(usize, u64, u64) + Sync,
 ) -> ProbeOutcomes {
     let registry = registry();
@@ -317,13 +365,29 @@ pub fn run_probes(
         for (at, (piece, piece_slots)) in pieces.enumerate() {
             let (registry, context, done) = (&registry, context, &done);
             scope.spawn(move || {
+                rever_tools_http::stop_on(stop.clone());
                 for (offset, (probe, slot)) in piece.iter().zip(piece_slots.iter_mut()).enumerate()
                 {
+                    if stop.load(Ordering::Relaxed) {
+                        *slot = Some(Err(rever_tools_http::STOPPED.to_owned()));
+                        continue;
+                    }
                     let started = Instant::now();
                     let sent = rever_tools_http::sent_on_this_thread();
+                    rever_tools_http::take_held();
                     let outcome = match registry.find(probe.tool) {
                         Some(tool) => run_probe(&tool, context, probe.args.clone()),
                         None => Err(format!("no tool named {}", probe.tool)),
+                    };
+                    let outcome = match (outcome, rever_tools_http::take_held()) {
+                        // Also a hit: a check compares answers, and one of them is missing.
+                        (_, Some(held)) if held == rever_tools_http::STOPPED => Err(held),
+                        (Ok(result), Some(held))
+                            if probe_fired(&result) != Some(true) && !probe_candidate(&result) =>
+                        {
+                            Err(held)
+                        }
+                        (outcome, _) => outcome,
                     };
                     done(
                         at * piece_len + offset,
@@ -474,7 +538,175 @@ pub fn probe_confirmed(result: &str) -> bool {
 mod tests {
     use super::super::checks::MACHINE_CHECKS;
     use super::super::log::machine_finding;
+    use super::super::{Phase, ScanAction, ScanRun};
     use super::*;
+    use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
+    use rever_tools_api::utils::{ToolResult, ok};
+
+    #[test]
+    fn a_check_whose_requests_were_held_is_missed_and_not_clean() {
+        use rever_core::traffic::{RequestPatch, TrafficStore};
+        use rever_scope::fence::{OwnSiteScan, judge_tools, set_own_site_scan};
+        use std::sync::Mutex;
+
+        let _serial = crate::intercept::fence_serial();
+        let _own = super::super::own_hosts_for_test(&["notes.own-site.test"]);
+        let mut store = TrafficStore::default();
+        let json = [("Content-Type".to_owned(), "application/json".to_owned())];
+        let request = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some("https://notes.own-site.test/api/orders".to_owned()),
+            method: Some("POST".to_owned()),
+            request_headers: Some(json.into()),
+            request_post_data: Some(r#"{"q":"shoes"}"#.to_owned()),
+            ..Default::default()
+        };
+        store.upsert(request, 1);
+        let context = Arc::new(rever_tools_api::tool::ToolContext::new(
+            Arc::new(Mutex::new(store)),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            std::env::temp_dir(),
+        ));
+        let tools = [
+            "payload_probe",
+            "crlf_test",
+            "ssti_probe",
+            "sqli_probe",
+            "nosqli_probe",
+            "cmd_probe",
+        ];
+        let probes = tools.map(|tool| Probe {
+            endpoint: "POST https://notes.own-site.test/api/orders".to_owned(),
+            tool,
+            args: json!({ "requestId": "r", "param": "q" }),
+            check: "sqli",
+            severity: "high",
+        });
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_probe::register(&mut registry);
+            registry
+        };
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        let outcomes = run_probes(
+            &probes,
+            &context,
+            registry,
+            &Arc::default(),
+            |_, _, sent| assert_eq!(sent, 0),
+        );
+        set_own_site_scan(None);
+        for (tool, outcome) in tools.iter().zip(outcomes) {
+            let missed = outcome.expect_err(tool);
+            assert!(
+                missed.starts_with(rever_scope::own_send::NOT_SENT),
+                "{tool}: {missed}"
+            );
+        }
+    }
+
+    /// A check that sends two requests and says it hit when their answers differ.
+    struct TwoRequests;
+
+    impl Tool for TwoRequests {
+        fn def(&self) -> ToolDef {
+            ToolDef::new("sqli_probe", "Compares.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                let request = rever_tools_http::RequestSpec {
+                    url: args["url"].as_str().unwrap().to_owned(),
+                    method: "GET".to_owned(),
+                    ..Default::default()
+                };
+                let limit = std::time::Duration::from_secs(20);
+                let first = rever_tools_http::send(&request, limit).await.status;
+                let second = rever_tools_http::send(&request, limit).await.status;
+                ok(json!({ "sqli": first != second }).to_string())
+            })
+        }
+    }
+
+    /// A check that reads the captured call and sends nothing.
+    struct NoRequest;
+
+    impl Tool for NoRequest {
+        fn def(&self) -> ToolDef {
+            ToolDef::new("jwt_probe", "Reads.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async { ok(r#"{"vulnerable": false}"#) })
+        }
+    }
+
+    /// The scan holds its limits for as long as it runs, so it may not end before the last
+    /// check has sent.
+    #[test]
+    fn a_stopped_scan_sends_no_further_request_and_ends_after_its_checks() {
+        use std::io::{Read as _, Write as _};
+
+        let _serial = crate::intercept::fence_serial();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let endpoint = format!("GET {url}");
+        // Two for each of the four threads.
+        let probes = Vec::from_iter((0..8).map(|at| Probe {
+            endpoint: endpoint.clone(),
+            tool: ["sqli_probe", "jwt_probe"][at % 2],
+            args: json!({ "url": url }),
+            check: "sqli",
+            severity: "high",
+        }));
+        let mut scan = ScanRun::new(&url, 1, "full");
+        scan.probe_checks = vec!["sqli"; 8];
+        scan.probe_plan = vec![ProbePlan {
+            endpoint,
+            indices: (0..8).collect(),
+            judged: false,
+        }];
+        scan.phase = Phase::Probing;
+        let context = ToolContext::new(
+            Arc::default(),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            std::env::temp_dir(),
+        );
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            registry.register(TwoRequests);
+            registry.register(NoRequest);
+            registry
+        };
+        let (wake, woken) = std::sync::mpsc::channel();
+        scan.run_probes(probes, Arc::new(context), registry, move || {
+            wake.send(()).unwrap();
+        });
+        let pump = |scan: &mut ScanRun| scan.pump(&mut |_| Err("no session".to_owned()), &[]);
+
+        // Every thread waits for the answer to its first request when the user stops.
+        let waiting = Vec::from_iter((0..4).map(|_| server.accept().unwrap().0));
+        scan.stop();
+        assert_eq!((pump(&mut scan), pump(&mut scan)), (vec![], vec![]));
+        assert!(scan.running());
+
+        for mut socket in waiting {
+            let _ = socket.read(&mut [0; 1024]).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(answer).unwrap();
+        }
+        woken
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        server.set_nonblocking(true).unwrap();
+        assert!(server.accept().is_err(), "a request came after the stop");
+        // No hit from a check that has one of its two answers, and all eight count as not run.
+        let mut actions = pump(&mut scan);
+        actions.extend(pump(&mut scan));
+        assert_eq!(actions, [ScanAction::ExportReport]);
+        assert_eq!(scan.missed, 8);
+    }
 
     /// What each check answers when it has proven something and when it has not: whether the
     /// record is confirmed, and with which severity it goes to the store.
@@ -661,7 +893,7 @@ mod tests {
             let confirmed = probe_confirmed(result);
             let fired = probe_fired(result) == Some(true);
             let url = "http://127.0.0.1:8099/a";
-            let record = machine_finding(check, "GET", url, result, fired, confirmed);
+            let record = machine_finding(check, "GET", url, None, result, fired, confirmed);
             assert_eq!(
                 (confirmed, &*record.severity),
                 expected,

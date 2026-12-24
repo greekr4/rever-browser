@@ -511,9 +511,9 @@ impl Browser {
                 if next == ControlState::UserTookOver {
                     self.dialog_answer = None;
                 }
-                // Files an agent armed never reach a picker once the user holds a tab.
+                // Files an agent armed never reach a picker of a tab the user holds.
                 if next.user_has_it() {
-                    self.upload_arm = None;
+                    super::upload_arm::disarm(&mut self.upload_arms, id.0);
                 }
                 tab.control.state = Some(next);
                 if let Some(outcome) = outcome {
@@ -571,7 +571,7 @@ impl Browser {
         if takes_over(tab, || self.agent_on(tab)) {
             self.tabs[self.active].control.state = Some(ControlState::UserTookOver);
             self.dialog_answer = None;
-            self.upload_arm = None;
+            super::upload_arm::disarm(&mut self.upload_arms, self.tabs[self.active].id.0);
             self.sync_held_tabs();
             cx.notify();
         }
@@ -614,7 +614,7 @@ impl Browser {
         }
         // An answer armed before the hand-off would answer the user's dialog.
         self.dialog_answer = None;
-        self.upload_arm = None;
+        super::upload_arm::disarm(&mut self.upload_arms, id.0);
         self.sync_held_tabs();
         cx.notify();
         Ok(())
@@ -1566,14 +1566,14 @@ mod tests {
         let downloads = context.state::<rever_tools_page::downloads::DownloadState>();
         // Nothing is written to the Downloads folder.
         downloads.set_ask_where_to_save(true);
-        downloads.record(
-            "https://bank.test/s",
-            "MARKERF.pdf",
-            "application/pdf",
-            b"",
-            1,
-            true,
-        );
+        let statement = rever_tools_page::downloads::Incoming {
+            url: "https://bank.test/s",
+            filename: "MARKERF.pdf",
+            mime: "application/pdf",
+            user_held: true,
+            tab: None,
+        };
+        downloads.record(&statement, b"", 1);
         let outside = ServerOptions {
             trusted_root: None,
             page: Arc::new(HeldTabPage),

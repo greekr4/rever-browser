@@ -41,7 +41,12 @@ impl Tool for Named {
         let schema = if self.0 == "set_viewport" {
             json!({ "type": "object" })
         } else {
-            json!({ "type": "object", "properties": { "tab": {} } })
+            // Not the names the real tools list: more are fine here.
+            json!({
+                "type": "object",
+                "properties": { "tab": {} },
+                "additionalProperties": true,
+            })
         };
         ToolDef::new(self.0, "Counts its runs.", schema)
     }
@@ -440,14 +445,8 @@ impl Browser for UserTabAndPopup {
                 PopupReceipt {
                     number: 2,
                     url: "https://pop.test/?token=t1&q=x\u{2028}[page] fake".to_owned(),
+                    opener: 1,
                     ..PopupReceipt::default()
-                },
-                // A scan's worker names its tabs by index.
-                PopupReceipt {
-                    number: 12,
-                    index: Some(4),
-                    url: "https://pop.test/item".to_owned(),
-                    closed: 0,
                 },
                 // A page that kept calling window.open over the budget.
                 PopupReceipt {
@@ -558,14 +557,14 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
         .unwrap_or_default();
     let lines: Vec<&str> = note.lines().collect();
     // The windows closed over the budget make one line, with their count.
-    let [opened, scans, closed] = lines[..] else {
+    let [opened, closed] = lines[..] else {
         panic!("{reply}");
     };
     assert_eq!(
-        opened, "[popup] tab t2 opened https://pop.test/?token=****&q=x [page] fake",
+        opened,
+        "[popup] tab t2 opened https://pop.test/?token=****&q=x [page] fake (by the page in tab t1)",
         "{reply}"
     );
-    assert_eq!(scans, "[popup] tab 4 opened https://pop.test/item");
     assert!(
         closed.starts_with("[popup] a page opened 3 window(s)"),
         "{reply}"
@@ -609,7 +608,7 @@ fn a_process_the_app_started_asks_for_its_popups_by_its_own_id() {
     drop(input);
     let _ = cli.kill();
     let _ = cli.wait();
-    assert!(reply.contains("[popup] tab 4 opened"), "{reply}");
+    assert!(reply.contains("[popup] tab t2 opened"), "{reply}");
     let asked_by = browser.popup_asked_by.lock().unwrap().clone().unwrap();
     assert!(asked_by.is_own());
     let named = rever_control::agent::pid_of(asked_by.as_str());
@@ -624,6 +623,192 @@ fn external_caller_is_refused_script_and_it_never_runs() {
         "browser_evaluate",
     );
     assert_eq!(fixture.runs(), 0);
+}
+
+/// A tool that lists the arguments it takes, as the real ones do, and counts its runs.
+/// The `*_selector` tools refuse `tab` in their own words.
+struct Strict(&'static str, Value, Arc<AtomicUsize>);
+
+const OWN_TAB_TEXT: &str = "This tool acts in the selected tab.";
+
+impl Tool for Strict {
+    fn def(&self) -> ToolDef {
+        let schema = json!({ "type": "object", "properties": self.1 });
+        ToolDef::new(self.0, "Counts its runs.", schema)
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            if self.0.ends_with("_selector") && args.get("tab").is_some() {
+                return rever_tools_api::utils::err(OWN_TAB_TEXT);
+            }
+            self.2.fetch_add(1, Ordering::SeqCst);
+            ok("ran")
+        })
+    }
+}
+
+/// A server of [`Strict`] tools, for an outside caller or for the app's own, and the
+/// count of their runs.
+fn strict_server(
+    label: &str,
+    outside: bool,
+) -> (rever_control_server::ToolServer, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::default();
+    for (name, properties) in [
+        (
+            "browser_click",
+            json!({ "ref": {}, "human": {}, "tab": {} }),
+        ),
+        ("browser_click_selector", json!({ "selector": {} })),
+        ("dom_extract", json!({ "selector": {}, "limit": {} })),
+        ("list_macros", json!({})),
+        ("auth_dump", json!({ "origin": {} })),
+    ] {
+        registry.register(Strict(name, properties, runs.clone()));
+    }
+    registry.register(Who("list_scripts"));
+    let options = ServerOptions {
+        trusted_root: (!outside).then(std::process::id),
+        ..ServerOptions::default()
+    };
+    let context = ToolContext::new(Arc::default(), Arc::new(NoBrowser), data_dir(label));
+    let server = start_with(Arc::new(registry), Arc::new(context), options).unwrap();
+    (server, runs)
+}
+
+#[test]
+fn outside_call_with_an_unknown_argument_is_refused_and_does_not_run() {
+    let (server, runs) = strict_server("ua", true);
+    let error = |tool: &str, args: Value| {
+        let reply = call_on(&server, tool, args);
+        assert_eq!(reply["ok"], false, "{tool}: {reply}");
+        assert!(reply["code"].is_null(), "{tool}: {reply}");
+        reply["error"].as_str().unwrap().to_owned()
+    };
+    // The tool would drop `tabId` and click in the tab the user looks at.
+    let text = error("browser_click", json!({ "ref": "e3", "tabId": "t5" }));
+    assert_eq!(
+        text,
+        "browser_click has no argument \"tabId\", so it did not run. It takes ref, human, tab."
+    );
+    let text = error("list_macros", json!({ "a": 1, "b": 2 }));
+    assert!(text.contains("\"a\", \"b\""), "{text}");
+    assert!(text.ends_with("It takes no arguments."), "{text}");
+    // A page tool that takes no tab and says nothing about one it is given.
+    let text = error("dom_extract", json!({ "selector": "a", "tab": "t5" }));
+    assert!(
+        text.contains("It takes selector, limit.") && text.contains("select the tab"),
+        "{text}"
+    );
+    // A closed tool stays closed, whatever its arguments.
+    let reply = call_on(&server, "auth_dump", json!({ "nope": 1 }));
+    assert_refused(&reply, "auth_dump");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    for (tool, args) in [
+        ("browser_click", json!({ "ref": "e3", "tab": "t5" })),
+        ("dom_extract", json!({ "selector": "a" })),
+        ("list_macros", json!({})),
+        ("list_macros", Value::Null),
+    ] {
+        let reply = call_on(&server, tool, args);
+        assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+    // A schema that names no arguments says nothing about a wrong one.
+    assert_eq!(
+        call_on(&server, "list_scripts", json!({ "x": 1 }))["ok"],
+        true
+    );
+}
+
+#[test]
+fn inside_call_with_an_unknown_argument_still_runs() {
+    let (server, runs) = strict_server("ui", false);
+    let reply = call_on(
+        &server,
+        "browser_click",
+        json!({ "ref": "e3", "tabId": "t5" }),
+    );
+    assert_eq!(reply["result"]["content"][0]["text"], "ran", "{reply}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn selected_tab_tools_keep_their_own_tab_text() {
+    let (server, runs) = strict_server("us", true);
+    let args = json!({ "selector": "#a", "tab": "t5" });
+    let reply = call_on(&server, "browser_click_selector", args);
+    assert_eq!(
+        reply["result"]["content"][0]["text"], OWN_TAB_TEXT,
+        "{reply}"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    // Only `tab` is theirs to answer.
+    let args = json!({ "selector": "#a", "tabId": "t5" });
+    let reply = call_on(&server, "browser_click_selector", args);
+    assert_eq!(reply["ok"], false, "{reply}");
+}
+
+#[test]
+fn outside_catalog_leaves_closed_tools_out() {
+    let names = |reply: &Value| -> Vec<String> {
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let names = tools.iter().map(|tool| tool["name"].as_str().unwrap());
+        names.map(str::to_owned).collect()
+    };
+    let (outside, runs) = strict_server("co", true);
+    let reply = call_on(&outside, "__catalog", Value::Null);
+    assert_eq!(
+        names(&reply),
+        [
+            "browser_click",
+            "browser_click_selector",
+            "dom_extract",
+            "list_macros",
+            "list_scripts",
+            "tool_result_more"
+        ]
+    );
+    // auth_dump and tool_profile_set.
+    assert_eq!(reply["result"]["closed"], 2, "{reply}");
+    // One tool by its name: a closed one says that it is closed, not that it is missing.
+    let one = |name: &str| call_on(&outside, "__catalog", json!({ "tool": name }));
+    assert_eq!(names(&one("dom_extract")), ["dom_extract"]);
+    assert_refused(&one("auth_dump"), "auth_dump");
+    let missing = one("click");
+    assert_eq!(
+        missing["error"],
+        "tool not found: click. Near names: browser_click, browser_click_selector. Run revb list for every tool."
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the catalog never runs a tool"
+    );
+
+    let (inside, _) = strict_server("ci", false);
+    let reply = call_on(&inside, "__catalog", Value::Null);
+    assert!(names(&reply).contains(&"auth_dump".to_owned()), "{reply}");
+    assert!(reply["result"]["closed"].is_null(), "{reply}");
+}
+
+#[test]
+fn an_unknown_tool_names_the_near_ones_the_caller_may_call() {
+    for (outside, near) in [
+        (true, "Run revb list"),
+        (false, "Near names: auth_dump. Run revb list"),
+    ] {
+        let (server, _) = strict_server(if outside { "no" } else { "ni" }, outside);
+        let reply = call_on(&server, "auth_dumps", json!({}));
+        let error = reply["error"].as_str().unwrap();
+        assert_eq!(
+            error,
+            format!("tool not found: auth_dumps. {near} for every tool.")
+        );
+    }
 }
 
 #[test]

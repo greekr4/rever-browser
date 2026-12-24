@@ -486,6 +486,13 @@ fn api_report_ends_with_the_cli_export_and_has_no_findings() {
     let html = render(&api_input(shop_rows()));
     assert!(html.contains("<section id=\"cli\">\n<h2>CLI export</h2>"));
     assert!(html.contains("rever api list api.json"));
+    // A card for each file of the export.
+    for file in ["api.json", "api.curl.sh", "openapi.json", "secrets.json"] {
+        assert!(
+            html.contains(&format!("<div class=\"export\"><b>{file}</b>")),
+            "{file}"
+        );
+    }
     assert!(!html.contains("id=\"findings\""));
     assert!(!html.contains("Findings"));
 }

@@ -104,6 +104,8 @@ function (command, arg) {
   const TEXT_INPUTS = new Set(['text', 'search', 'tel', 'url', 'email', 'password', 'number'])
 
   const inputType = (el) => String(el.type || 'text').toLowerCase()
+  // Nobody can type into it, also when a fieldset around it is disabled.
+  const keepsText = (el) => el.readOnly === true || el.matches(':disabled')
 
   // A field an outside agent may neither type into nor read: 'password', 'otp',
   // 'card', or '' for any other element. Keep in step with SECRET_KIND_JS in
@@ -312,6 +314,9 @@ function (command, arg) {
     const group = tag === 'FIELDSET' || tag === 'OPTGROUP'
     if ((!group && el.matches && el.matches(':disabled')) || attr(el, 'aria-disabled') === 'true') {
       props.push({ name: 'disabled', value: { value: true } })
+    }
+    if (el.readOnly === true || attr(el, 'aria-readonly') === 'true') {
+      props.push({ name: 'readonly', value: { value: true } })
     }
     if (role === 'heading') {
       const level = parseInt(attr(el, 'aria-level'), 10) || (/^H[1-6]$/.test(tag) ? Number(tag[1]) : 2)
@@ -1300,7 +1305,7 @@ function (command, arg) {
     if (!field && !leaf.isContentEditable) {
       return { error: 'the element is a <' + tag.toLowerCase() + '>, not a text field or editor' }
     }
-    if (field && (leaf.readOnly || leaf.disabled)) return { error: 'the field is read only' }
+    if (field && keepsText(leaf)) return { error: 'the field is read only' }
     const view = viewOf(leaf)
     // True when a handler of the page called preventDefault: the page took the text.
     const fire = (Kind, type, init) => {
@@ -1465,6 +1470,7 @@ function (command, arg) {
         return { ok: true }
       }
       case 'setValue': {
+        if (keepsText(el)) return { error: 'the field is read only' }
         const view = viewOf(el)
         const fire = (type) => el.dispatchEvent(new view.Event(type, { bubbles: true }))
         if (tag === 'INPUT' || tag === 'TEXTAREA') {

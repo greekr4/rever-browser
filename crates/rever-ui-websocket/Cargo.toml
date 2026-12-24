@@ -13,6 +13,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `new URL()` for the connection labels.
 url = "2"
+# The text of a binary frame, which is kept as base64.
+base64 = "0.22"
 # Cursor movement by grapheme in the composer, as the kit's text field does.
 unicode-segmentation = "1"
 

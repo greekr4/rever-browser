@@ -3,11 +3,11 @@
 //! store's state in.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use rever_core::kept_file;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -20,6 +20,10 @@ pub trait Storage {
     /// previous value is then still in place.
     fn set(&self, key: &str, value: &str) -> io::Result<()>;
     fn remove(&self, key: &str) -> io::Result<()>;
+    /// The name that a save gave to the old file because it could not be read. Told once.
+    fn take_set_aside(&self) -> Option<String> {
+        None
+    }
 }
 
 // A panic while the lock was held must not make every later read panic too.
@@ -56,81 +60,82 @@ impl Storage for MemoryStorage {
 }
 
 /// Storage kept in one JSON file: an object mapping each key to its string
-/// value. Every change rewrites the file through a temporary file and a
-/// rename, so a crash mid-write leaves the previous file intact.
+/// value. Every change replaces the whole file ([`kept_file::save`]).
 // shortcut: one process owns the file (no locking, no re-read), upgrade if a
 // second process ever writes it.
 #[derive(Debug)]
 pub struct FileStorage {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, String>>,
+    content: Mutex<Content>,
+}
+
+#[derive(Debug)]
+struct Content {
+    entries: BTreeMap<String, String>,
+    /// The file is there and could not be read: the first save gives it another name.
+    unreadable: bool,
+    /// That name, until somebody asked for it.
+    set_aside: Option<String>,
 }
 
 impl FileStorage {
-    /// Opens the file, starting empty when it does not exist yet. A file that
-    /// exists but is not a JSON object of strings is an error rather than an
-    /// empty store, because the first write would otherwise replace it.
-    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+    /// Opens the file, starting empty when it does not exist yet or is not a JSON
+    /// object of strings. Opening changes nothing on the disk.
+    pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let entries = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
-        Ok(Self {
-            path,
-            entries: Mutex::new(entries),
-        })
+        let read = kept_file::read_json(&path)
+            .inspect_err(|error| eprintln!("rever: {}: {error}", path.display()));
+        let content = Mutex::new(Content {
+            unreadable: read.is_err(),
+            entries: read.ok().flatten().unwrap_or_default(),
+            set_aside: None,
+        });
+        Self { path, content }
     }
 
-    fn write(&self, entries: &BTreeMap<String, String>) -> io::Result<()> {
-        let name = self.path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "storage path has no file name")
-        })?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+    fn write(&self, content: &mut Content) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&content.entries)?;
+        if let Some(aside) = kept_file::save(&self.path, &bytes, content.unreadable)? {
+            content.set_aside = Some(aside);
         }
-        // Same directory as the target, so the rename stays on one filesystem.
-        let mut tmp_name = name.to_owned();
-        tmp_name.push(".tmp");
-        let tmp = self.path.with_file_name(tmp_name);
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(serde_json::to_string(entries)?.as_bytes())?;
-        // No fsync: on macOS it is a full flush of the disk cache (about 4ms on the main
-        // thread per write). The rename still never leaves a half-written file.
-        fs::rename(&tmp, &self.path)
+        content.unreadable = false;
+        Ok(())
     }
 }
 
 impl Storage for FileStorage {
     fn get(&self, key: &str) -> Option<String> {
-        lock(&self.entries).get(key).cloned()
+        lock(&self.content).entries.get(key).cloned()
     }
 
     fn set(&self, key: &str, value: &str) -> io::Result<()> {
-        let mut entries = lock(&self.entries);
-        let previous = entries.insert(key.to_owned(), value.to_owned());
-        let written = self.write(&entries);
+        let mut content = lock(&self.content);
+        let previous = content.entries.insert(key.to_owned(), value.to_owned());
+        let written = self.write(&mut content);
         if written.is_err() {
             // Keep memory and file in agreement: the value was not stored.
             match previous {
-                Some(old) => entries.insert(key.to_owned(), old),
-                None => entries.remove(key),
+                Some(old) => content.entries.insert(key.to_owned(), old),
+                None => content.entries.remove(key),
             };
         }
         written
     }
 
     fn remove(&self, key: &str) -> io::Result<()> {
-        let mut entries = lock(&self.entries);
-        let Some(previous) = entries.remove(key) else {
+        let mut content = lock(&self.content);
+        let Some(previous) = content.entries.remove(key) else {
             return Ok(());
         };
-        let written = self.write(&entries);
+        let written = self.write(&mut content);
         if written.is_err() {
-            entries.insert(key.to_owned(), previous);
+            content.entries.insert(key.to_owned(), previous);
         }
         written
+    }
+
+    fn take_set_aside(&self) -> Option<String> {
+        lock(&self.content).set_aside.take()
     }
 }
 
@@ -196,6 +201,8 @@ pub(crate) fn list_field<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     // A fresh directory per test under the system temp dir; no tempfile crate.
@@ -221,7 +228,7 @@ mod tests {
     fn file_storage_keeps_all_keys_in_one_json_file_and_restores_on_reopen() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("nested").join("storage.json");
-        let storage = FileStorage::open(&path).unwrap();
+        let storage = FileStorage::open(&path);
         storage.set("rev:notify", "off").unwrap();
         storage.set("rev:tabs", "{\"tabs\":[]}").unwrap();
 
@@ -230,26 +237,41 @@ mod tests {
             on_disk,
             serde_json::json!({ "rev:notify": "off", "rev:tabs": "{\"tabs\":[]}" })
         );
-        // The temporary file is renamed over the target, not left behind.
-        assert!(!path.with_file_name("storage.json.tmp").exists());
-
-        let reopened = FileStorage::open(&path).unwrap();
+        let reopened = FileStorage::open(&path);
         assert_eq!(reopened.get("rev:notify").as_deref(), Some("off"));
         reopened.remove("rev:notify").unwrap();
-        assert_eq!(FileStorage::open(&path).unwrap().get("rev:notify"), None);
+        assert_eq!(FileStorage::open(&path).get("rev:notify"), None);
+        assert_eq!(reopened.take_set_aside(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn file_storage_errors_instead_of_overwriting_broken_file_with_empty() {
+    fn a_broken_file_gets_another_name_before_the_first_save() {
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
-        for broken in ["not json", "[1,2]", "{\"a\":1}"] {
+        for broken in ["not json", "[1,2]", "{\"a\":1}", "{\"rev:tabs\":\"[1"] {
             fs::write(&path, broken).unwrap();
-            assert!(FileStorage::open(&path).is_err(), "{broken}");
+            let storage = FileStorage::open(&path);
+            // Neither opening nor a removal of nothing touches it.
+            assert_eq!(storage.get("a"), None);
+            storage.remove("a").unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+            assert_eq!(storage.take_set_aside(), None);
+
+            storage.set("b", "2").unwrap();
+            let aside = storage.take_set_aside().unwrap();
+            assert!(aside.starts_with("storage.json.broken-"), "{aside}");
+            assert_eq!(fs::read_to_string(dir.join(&aside)).unwrap(), broken);
+            // The new file is written as always from now on.
+            storage.set("c", "3").unwrap();
+            assert_eq!(storage.take_set_aside(), None);
+            let reopened = FileStorage::open(&path);
+            assert_eq!(reopened.get("b").as_deref(), Some("2"));
+            assert_eq!(reopened.get("c").as_deref(), Some("3"));
         }
+        // One of each broken file and the good one.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -258,16 +280,17 @@ mod tests {
         let dir = temp_dir("write-fail");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
-        let storage = FileStorage::open(&path).unwrap();
+        let storage = FileStorage::open(&path);
         storage.set("a", "1").unwrap();
-        // A directory where the temporary file should go makes the write fail.
-        fs::create_dir_all(dir.join("storage.json.tmp")).unwrap();
+        // Nothing can be written where the folder was.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, "").unwrap();
         assert!(storage.set("a", "2").is_err());
         assert!(storage.set("b", "3").is_err());
         assert!(storage.remove("a").is_err());
         assert_eq!(storage.get("a").as_deref(), Some("1"));
         assert_eq!(storage.get("b"), None);
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_file(&dir).unwrap();
     }
 
     #[test]

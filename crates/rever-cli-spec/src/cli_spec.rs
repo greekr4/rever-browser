@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 use rever_core::call_kind::CallKind;
+use rever_core::secret_scan::is_sign_in_key;
 use rever_core::traffic::asks_for_a_file;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -708,6 +709,12 @@ pub fn secret_field(key: &str) -> bool {
     SECRET_WORDS.iter().any(|word| lower.ends_with(word))
 }
 
+/// Whether the value of the header `name` is a secret: it signs a request in, or it is a
+/// token of one page. The exports and the log of a scan ask this one function.
+pub fn secret_header(name: &str) -> bool {
+    secret_field(name) || is_sign_in_key(name)
+}
+
 pub fn static_asset(path: &str) -> bool {
     let lower = path.to_lowercase();
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
@@ -777,10 +784,13 @@ pub fn run_gate(effect: CliEffect, writes: bool) -> Option<&'static str> {
     (effect != CliEffect::Read && !writes).then_some(WRITES_DISABLED)
 }
 
+/// The commands a compile returns when the caller sets no limit.
+pub const DEFAULT_COMMANDS: usize = 20;
+
 fn limit_of(limit: Option<i64>) -> usize {
     limit
         .filter(|limit| (1..=100).contains(limit))
-        .map_or(20, |limit| limit as usize)
+        .map_or(DEFAULT_COMMANDS, |limit| limit as usize)
 }
 
 /// Every run of characters outside `a-z0-9` becomes one dash; one dash is then
@@ -1297,7 +1307,7 @@ fn header_name(name: &str) -> Option<String> {
         && (1..=80).contains(&lower.len())
         && lower
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
     kept.then_some(lower)
 }
 
@@ -1628,17 +1638,29 @@ pub(crate) fn path_params(template: &str) -> Record<CliParam> {
 /// Err is the message of the error the TypeScript throws: `baseUrl`, or the
 /// origin the site name would come from, is not a URL.
 pub fn compile_cli(calls: &[CapturedCall], opts: &CompileOptions) -> Result<CliData, String> {
-    compile_shaped(calls, opts).map(|(data, _)| data)
+    compile_counted(calls, opts).map(|(data, _)| data)
 }
 
-/// [`compile_cli`], and the shape ([`fold_shape`]) of each compiled call that has one, by
-/// request id: each answer is parsed for it once, and the shelf takes it from here.
+/// [`compile_cli`], and the request ids of each command that its limit left out.
+pub fn compile_counted(
+    calls: &[CapturedCall],
+    opts: &CompileOptions,
+) -> Result<(CliData, Vec<Vec<String>>), String> {
+    compile_shaped(calls, opts, limit_of(opts.limit)).map(|(data, _, left_out)| (data, left_out))
+}
+
+/// What a compile gives: the CLI, the shape ([`fold_shape`]) of each compiled call that has
+/// one by request id, and the request ids of each command past the limit.
+type Compiled = (CliData, HashMap<String, String>, Vec<Vec<String>>);
+
+/// [`compile_cli`] with all it knows. Each answer is parsed for its shape once, and the
+/// shelf takes it from here. `limit` is the most commands it returns, whatever `opts` says.
 pub(crate) fn compile_shaped(
     calls: &[CapturedCall],
     opts: &CompileOptions,
-) -> Result<(CliData, HashMap<String, String>), String> {
+    limit: usize,
+) -> Result<Compiled, String> {
     const INVALID_URL: &str = "Invalid URL";
-    let limit = limit_of(opts.limit);
     let origin_filter = match non_empty(&opts.base_url) {
         Some(base_url) => Some(
             Url::parse(base_url)
@@ -1743,13 +1765,15 @@ pub(crate) fn compile_shaped(
     }
 
     let mut clusters: Vec<Cluster> = groups.into_values().collect();
+    let mut left_out = Vec::new();
     if clusters.len() > limit {
         clusters.sort_by(|a, b| {
             b.is_json
                 .cmp(&a.is_json)
                 .then(a.first_index.cmp(&b.first_index))
         });
-        clusters.truncate(limit);
+        let past = clusters.split_off(limit).into_iter();
+        left_out.extend(past.map(|cluster| cluster.ids));
     } else {
         clusters.sort_by_key(|cluster| cluster.first_index);
     }
@@ -1848,7 +1872,7 @@ pub(crate) fn compile_shaped(
         commands,
         writes: false,
     };
-    Ok((data, by_id))
+    Ok((data, by_id, left_out))
 }
 
 pub(crate) fn json_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
@@ -2110,12 +2134,53 @@ fn shell_variable(name: &str) -> String {
     format!("flag_{cut}")
 }
 
-/// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as
-/// the shell variable of its name (see [`shell_variable`]), in braces when a letter,
-/// a digit, `_` or `:` follows (zsh reads `$name:s` as a change to the value), and the
-/// rest as text. The variable is made from the name before anything is escaped, so no
-/// text of a capture becomes an expansion.
-fn curl_path(path: &str) -> String {
+/// The `sh` variable of each flag of `command` by the name of the flag: [`shell_variable`],
+/// and with `_2`, `_3` and on where a flag of another name has it already, so `user-id` and
+/// `user_id` hold a value each. The flags of the URL come first and keep the plain name.
+fn shell_variables(command: &CliCommand) -> Record<String> {
+    let mut variables: Record<String> = Record::new();
+    let of_url = command.params.keys().chain(command.query.keys());
+    for name in of_url
+        .map(String::as_str)
+        .chain(command_flag_names(command))
+    {
+        if variables.contains_key(name) {
+            continue;
+        }
+        let first = shell_variable(name);
+        let mut variable = first.clone();
+        let mut n = 1;
+        while variables.values().any(|taken| *taken == variable) {
+            n += 1;
+            variable = format!("{first}_{n}");
+        }
+        variables.insert(name.to_owned(), variable);
+    }
+    variables
+}
+
+/// The function a curl line fills its URL with: a value byte by byte, where a letter, a
+/// digit, `-`, `.`, `_` and `~` stay and every other byte is percent-encoded. It needs `od`
+/// and `awk` alone, and `sh`, `bash`, `zsh` and `dash` read it. The value is an argument and
+/// the text `od` reads, so nothing of it runs.
+const URL_ENCODE: &str = r#"url_encode() { printf %s "${1-}" | od -An -v -tu1 | awk '{for(i=1;i<=NF;i++)printf(($i>47&&$i<58||$i>64&&$i<91||$i>96&&$i<123||$i==45||$i==46||$i==95||$i==126)?"%c":"%%%02X",$i+0)}'; }"#;
+
+/// Text of the URL itself for the inside of its double quotes. An interactive `bash` or
+/// `zsh` reads a `!` there as a command of its history, so it is percent-encoded.
+fn url_text(text: &str) -> String {
+    double_quote_safe(text).replace('!', "%21")
+}
+
+/// The value of `variable` for the inside of the double-quoted URL of a curl line.
+fn url_value(variable: &str) -> String {
+    format!("$(url_encode \"${variable}\")")
+}
+
+/// `path` for the inside of the double-quoted URL of a curl line: each `{name}` as the
+/// [encoded](url_value) value of its shell variable (see [`shell_variables`]), and the rest
+/// as text. The variable is made from the name before anything is escaped, so no text of a
+/// capture becomes an expansion.
+fn curl_path(path: &str, variables: &Record<String>) -> String {
     let path = encode_controls(path);
     let mut quoted = String::with_capacity(path.len());
     let mut rest = 0;
@@ -2123,17 +2188,16 @@ fn curl_path(path: &str) -> String {
         let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
             continue;
         };
-        quoted.push_str(&double_quote_safe(&path[rest..whole.start()]));
-        let variable = shell_variable(name.as_str());
-        let joined = path[whole.end()..]
-            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
-        match joined {
-            true => quoted.push_str(&format!("${{{variable}}}")),
-            false => quoted.push_str(&format!("${variable}")),
-        }
+        quoted.push_str(&url_text(&path[rest..whole.start()]));
+        // A name that is no flag of the command, as a secret one, has its plain variable.
+        let variable = variables
+            .get(name.as_str())
+            .cloned()
+            .unwrap_or_else(|| shell_variable(name.as_str()));
+        quoted.push_str(&url_value(&variable));
         rest = whole.end();
     }
-    quoted.push_str(&double_quote_safe(&path[rest..]));
+    quoted.push_str(&url_text(&path[rest..]));
     quoted
 }
 
@@ -2179,6 +2243,34 @@ fn double_quote_safe(text: &str) -> String {
     safe
 }
 
+/// The text `literal` and then the value of `variable`, as one `sh` word: the text in single
+/// quotes and the variable in double quotes beside it, since a shell replaces no variable
+/// inside single quotes. Neither the text nor the value is run.
+fn before_variable(literal: &str, variable: &str) -> String {
+    format!("{}\"${variable}\"", single_quoted(literal))
+}
+
+/// The JSON object of `fields` as one `sh` word. A text value stands in the quotes of its
+/// JSON text, every other flag takes a complete JSON value.
+fn json_word(fields: &Record<CliParam>, variables: &Record<String>) -> String {
+    let mut word = String::new();
+    let mut literal = String::from("{");
+    for (at, (name, param)) in fields.iter().enumerate() {
+        let comma = if at == 0 { "" } else { "," };
+        let quote = match param.kind {
+            CliParamKind::String => "\"",
+            _ => "",
+        };
+        // The name as JSON writes it: a quote or a line break in it is escaped.
+        let key = Value::from(name.as_str());
+        literal.push_str(&format!("{comma}{key}:{quote}"));
+        word.push_str(&before_variable(&literal, &variables[name]));
+        quote.clone_into(&mut literal);
+    }
+    literal.push('}');
+    word + &single_quoted(&literal)
+}
+
 pub fn export_curl(data: &CliData) -> String {
     let mut lines = vec![
         comment_safe(&format!("# {} {}", data.site, data.base_url)),
@@ -2187,44 +2279,61 @@ pub fn export_curl(data: &CliData) -> String {
             .to_owned(),
         "# UA is your client's User-Agent, e.g. \"my-tool/1.0 (you@example.com)\". Some APIs require one."
             .to_owned(),
-        String::new(),
     ];
-    let form_pairs = |fields: &Record<CliParam>| {
-        fields
-            .keys()
-            .map(|name| format!("{}=${}", encode_uri_component(name), shell_variable(name)))
-            .collect::<Vec<_>>()
-            .join("&")
-    };
+    let mut json_params = data.commands.iter().filter_map(json_fields).flatten();
+    if json_params.any(|(_, param)| param.kind == CliParamKind::String) {
+        lines.push(
+            r#"# Escape the value of a JSON text field: \" for a double quote, \\ for a backslash, \n for a line break."#
+                .to_owned(),
+        );
+    }
+    let in_url =
+        |command: &CliCommand| !command.query.is_empty() || PLACEHOLDER_RE.is_match(&command.path);
+    if data.commands.iter().any(in_url) {
+        lines.push(
+            "# url_encode writes a value into the URL, so give each value as it is. Define it first, like BASE and UA."
+                .to_owned(),
+        );
+        lines.push(URL_ENCODE.to_owned());
+    }
+    lines.push(String::new());
     for command in data
         .commands
         .iter()
         .filter(|command| is_http_method(&command.method))
     {
-        let path = curl_path(&command.path);
-        let query = form_pairs(&command.query);
+        let variables = shell_variables(command);
+        let path = curl_path(&command.path, &variables);
+        let query = command
+            .query
+            .keys()
+            .map(|name| {
+                format!(
+                    "{}={}",
+                    url_text(&encode_uri_component(name)),
+                    url_value(&variables[name])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
         let question = if query.is_empty() { "" } else { "?" };
         let url = format!("$BASE{path}{question}{query}");
         let json = json_fields(command).filter(|fields| !fields.is_empty());
         let form = form_fields(command).filter(|fields| !fields.is_empty());
         let extra = if let Some(json) = json {
-            let pairs: Vec<String> = json
-                .iter()
-                .map(|(name, param)| match param.kind {
-                    // Non-string fields take a complete JSON value.
-                    CliParamKind::Int
-                    | CliParamKind::Bool
-                    | CliParamKind::Array
-                    | CliParamKind::Object => format!("\"{name}\":${name}"),
-                    CliParamKind::String => format!("\"{name}\":\"${name}\""),
-                })
-                .collect();
             format!(
                 " -H 'content-type: application/json' --data {}",
-                single_quoted(&format!("{{{}}}", pairs.join(",")))
+                json_word(json, &variables)
             )
         } else if let Some(form) = form {
-            format!(" --data {}", single_quoted(&form_pairs(form)))
+            // curl encodes each value, so a `&` or a `+` in one stays part of it.
+            form.keys()
+                .map(|name| {
+                    let field = format!("{}=", encode_uri_component(name));
+                    let word = before_variable(&field, &variables[name]);
+                    format!(" --data-urlencode {word}")
+                })
+                .collect()
         } else {
             String::new()
         };
@@ -2232,14 +2341,14 @@ pub fn export_curl(data: &CliData) -> String {
         let headers: String = command
             .fixed_headers
             .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
+            .map(|(name, value)| single_quoted(&format!("{name}: {value}")))
             .chain(
                 command
                     .headers
                     .keys()
-                    .map(|name| format!("{name}: ${name}")),
+                    .map(|name| before_variable(&format!("{name}: "), &variables[name])),
             )
-            .map(|line| format!(" -H {}", single_quoted(&line)))
+            .map(|word| format!(" -H {word}"))
             .collect();
         lines.push(comment_safe(&format!(
             "# {}  {} {}  {}",
@@ -2273,8 +2382,13 @@ pub fn export_curl(data: &CliData) -> String {
         } else {
             ""
         };
+        // Without the function the URL would lack its values and still be sent.
+        let guard = match in_url(command) {
+            true => "url_encode && ",
+            false => "",
+        };
         lines.push(format!(
-            "curl -sS{unbuffered} -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
+            "{guard}curl -sS{unbuffered} -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
             command.method
         ));
         lines.push(String::new());
@@ -2744,6 +2858,8 @@ pub fn build_extract_expression(spec: &ExtractSpec) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use proptest::prelude::*;
     use rstest::rstest;
     use serde_json::json;
@@ -2961,9 +3077,9 @@ mod tests {
         assert_eq!(json.get("authorization"), flag);
         assert_eq!(command.session_headers, ["x-csrf-token"]);
         let exported = export_curl(&data);
-        assert!(exported.contains("$title"));
-        assert!(exported.contains("$pass"));
-        assert!(exported.contains("$csrf_token"));
+        assert!(exported.contains("$flag_title"));
+        assert!(exported.contains("$flag_pass"));
+        assert!(exported.contains("$flag_csrf_token"));
         assert!(!exported.contains("hunter2"));
         assert!(!exported.contains("secret-value"));
         assert!(!exported.contains("Cookie"));
@@ -3095,7 +3211,7 @@ mod tests {
             "{curl}"
         );
         assert!(
-            curl.contains(" -H 'x-requested-with: $x-requested-with'"),
+            curl.contains(r#" -H 'x-requested-with: '"$flag_x_requested_with""#),
             "{curl}"
         );
         assert!(
@@ -3111,6 +3227,38 @@ mod tests {
         saved["fixedHeaders"] = json!({ "x-requested-with": "other" });
         let loaded: CliCommand = serde_json::from_value(saved).expect("loads");
         assert!(loaded.fixed_headers.is_empty());
+    }
+
+    #[test]
+    fn a_csrf_header_with_an_underscore_is_a_session_header_too() {
+        let data = compile(&[CapturedCall {
+            request_headers: Some(strings([
+                ("csrf_token", "t1"),
+                ("X_XSRF_TOKEN", "t2"),
+                ("X-CSRF-Token", "t3"),
+                ("csrf`id`", "t4"),
+            ])),
+            ..post("post", "https://shop.example/api/items", "{}")
+        }]);
+        assert_eq!(
+            data.commands[0].session_headers,
+            ["csrf_token", "x-csrf-token", "x_xsrf_token"]
+        );
+    }
+
+    #[test]
+    fn a_compile_past_its_limit_names_the_requests_of_each_command_it_left_out() {
+        let mut calls: Vec<CapturedCall> = (0..23)
+            .map(|n| call(&format!("r{n}"), &format!("https://shop.example/row{n}")))
+            .collect();
+        calls.push(call("again", "https://shop.example/row21?page=2"));
+        let (data, left_out) =
+            compile_counted(&calls, &CompileOptions::default()).expect("compiles");
+        assert_eq!(data.commands.len(), DEFAULT_COMMANDS);
+        assert_eq!(left_out, [vec!["r20"], vec!["r21", "again"], vec!["r22"]]);
+        let (_, none) =
+            compile_counted(&calls[..20], &CompileOptions::default()).expect("compiles");
+        assert!(none.is_empty());
     }
 
     #[test]
@@ -3232,7 +3380,7 @@ mod tests {
             "{script}"
         );
         assert!(
-            script.contains(r#"--data '{"a'\''b $(id)":"$a'\''b $(id)"}'"#),
+            script.contains(r#"--data '{"a'\''b $(id)":"'"$flag_a_b___id_"'"}'"#),
             "{script}"
         );
     }
@@ -3253,7 +3401,7 @@ mod tests {
         let script = export_curl(&data);
         assert!(
             script.contains(
-                r#""$BASE/api/items?a%24(id)%60id%60=$flag_a__id__id_&page-size=$flag_page_size""#
+                r#""$BASE/api/items?a%24(id)%60id%60=$(url_encode "$flag_a__id__id_")&page-size=$(url_encode "$flag_page_size")""#
             ),
             "{script}"
         );
@@ -3298,11 +3446,11 @@ mod tests {
         };
         let script = export_curl(&data);
         for url in [
-            r#""$BASE/a/$flag__touch_pwned_paren_/x""#,
-            r#""$BASE/b/$flag__touch_pwned_tick_""#,
-            r#""$BASE/c/$flag_a_touch_pwned_semi""#,
-            r#""$BASE/d/$flag__id_""#,
-            r#""$BASE/e/${flag_id}x/$flag_id0""#,
+            r#""$BASE/a/$(url_encode "$flag__touch_pwned_paren_")/x""#,
+            r#""$BASE/b/$(url_encode "$flag__touch_pwned_tick_")""#,
+            r#""$BASE/c/$(url_encode "$flag_a_touch_pwned_semi")""#,
+            r#""$BASE/d/$(url_encode "$flag__id_")""#,
+            r#""$BASE/e/$(url_encode "$flag_id")x/$(url_encode "$flag_id0")""#,
         ] {
             assert!(script.contains(url), "{url} is missing in:\n{script}");
         }
@@ -3344,12 +3492,19 @@ mod tests {
             ..shop()
         };
         let script = export_curl(&data);
-        assert!(
-            script.contains(
-                r#""$BASE/api/items?-=$flag_2d&_=$flag_5f&1=$flag_1&PATH=$flag_PATH&HOME=$flag_HOME&IFS=$flag_IFS&BASE=$flag_BASE""#
-            ),
-            "{script}"
-        );
+        let query = [
+            ("-", "flag_2d"),
+            ("_", "flag_5f"),
+            ("1", "flag_1"),
+            ("PATH", "flag_PATH"),
+            ("HOME", "flag_HOME"),
+            ("IFS", "flag_IFS"),
+            ("BASE", "flag_BASE"),
+        ]
+        .map(|(name, variable)| format!("{name}=$(url_encode \"${variable}\")"))
+        .join("&");
+        let url = format!("\"$BASE/api/items?{query}\"");
+        assert!(script.contains(&url), "{url} is missing in:\n{script}");
 
         let dir = std::env::temp_dir().join(format!("rever-cli-spec-vars-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3374,6 +3529,278 @@ mod tests {
                 |line| line == "https://shop.example/api/items?-=&_=&1=&PATH=&HOME=&IFS=&BASE="
             ),
             "{args}"
+        );
+    }
+
+    /// [`curl_arguments_in`] of `sh`, which every machine has.
+    fn curl_arguments(script: &str, variables: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+        curl_arguments_in("sh", script, variables).expect("sh runs")
+    }
+
+    /// What `shell` hands to `curl` for `script` with `variables` set, an argument per line,
+    /// and the names of the files in the folder it ran in. `None` when the machine has no
+    /// such shell.
+    fn curl_arguments_in(
+        shell: &str,
+        script: &str,
+        variables: &[(&str, &str)],
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rever-cli-spec-sent-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("makes the folder");
+        std::fs::write(dir.join("api.curl.sh"), script).expect("writes");
+        // A `curl` of the shell's own stands in for the real one: nothing is sent.
+        let ran = std::process::Command::new(shell)
+            .args(["-c", r#"curl() { printf '%s\n' "$@"; }; . ./api.curl.sh"#])
+            .env("BASE", "https://shop.example")
+            .envs(variables.iter().copied())
+            .current_dir(&dir)
+            .output();
+        let files = std::fs::read_dir(&dir)
+            .expect("reads the folder")
+            .map(|entry| entry.expect("an entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let ran = ran.ok()?;
+        assert!(ran.status.success(), "{shell}: {script}");
+        let sent = String::from_utf8(ran.stdout).expect("text");
+        Some((sent.lines().map(str::to_owned).collect(), files))
+    }
+
+    #[test]
+    fn a_path_or_query_value_is_encoded_by_the_line_in_every_shell() {
+        let command = CliCommand {
+            params: record([("id0", param(CliParamKind::String, true))]),
+            query: record([
+                ("q", optional(CliParamKind::String)),
+                ("empty", optional(CliParamKind::String)),
+            ]),
+            ..command("get-item", "GET", "/items/{id0}.json")
+        };
+        let script = export_curl(&CliData {
+            commands: vec![command],
+            ..shop()
+        });
+        let variables = [
+            ("flag_id0", "a b/c?d#1"),
+            (
+                "flag_q",
+                "x & y=z+100% it's \"q\" $(touch x) `touch y` \\ [1] {2} -_.~ \u{e9}",
+            ),
+        ];
+        let url = "https://shop.example/items/a%20b%2Fc%3Fd%231.json?q=x%20%26%20y%3Dz%2B100%25%20it%27s%20%22q%22%20%24%28touch%20x%29%20%60touch%20y%60%20%5C%20%5B1%5D%20%7B2%7D%20-_.~%20%C3%A9&empty=";
+        let mut ran = 0;
+        for shell in ["sh", "bash", "zsh", "dash"] {
+            let Some((sent, files)) = curl_arguments_in(shell, &script, &variables) else {
+                continue;
+            };
+            ran += 1;
+            assert!(
+                sent.iter().any(|sent| sent == url),
+                "{shell}: {sent:#?}\n{script}"
+            );
+            assert_eq!(files, ["api.curl.sh"], "{shell}");
+        }
+        assert!(ran > 0);
+    }
+
+    /// An interactive `bash` or `zsh` puts an earlier command in place of a `!` that stands
+    /// in double quotes, or refuses the line.
+    #[test]
+    fn a_mark_that_recalls_a_command_is_encoded_in_the_url() {
+        let command = CliCommand {
+            query: record([("a!b", optional(CliParamKind::String))]),
+            ..command("get-batch", "GET", "/api/items!batch/{id0}!x")
+        };
+        let script = export_curl(&CliData {
+            commands: vec![command],
+            ..shop()
+        });
+        let line = script.lines().find(|line| line.contains("curl -sS"));
+        assert!(!line.expect("a curl line").contains('!'), "{script}");
+        let (sent, _) = curl_arguments(&script, &[("flag_id0", "7"), ("flag_a_b", "1!")]);
+        let url = "https://shop.example/api/items%21batch/7%21x?a%21b=1%21";
+        assert!(sent.iter().any(|sent| sent == url), "{sent:?}");
+    }
+
+    #[test]
+    fn a_line_with_a_value_in_its_url_runs_in_a_strict_shell() {
+        let command = CliCommand {
+            params: record([("id0", param(CliParamKind::String, true))]),
+            ..command("get-item", "GET", "/items/{id0}")
+        };
+        let script = export_curl(&CliData {
+            commands: vec![command],
+            ..shop()
+        });
+        let script = format!("set -euo pipefail\nUA=test\n{script}");
+        for shell in ["bash", "zsh"] {
+            let variables = [("flag_id0", "7")];
+            if let Some((sent, _)) = curl_arguments_in(shell, &script, &variables) {
+                let url = "https://shop.example/items/7";
+                assert!(sent.iter().any(|sent| sent == url), "{shell}: {sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_run_without_the_encoding_sends_nothing() {
+        let command = CliCommand {
+            params: record([("id0", param(CliParamKind::String, true))]),
+            ..command("delete-item", "DELETE", "/items/{id0}")
+        };
+        let script = export_curl(&CliData {
+            commands: vec![command],
+            ..shop()
+        });
+        let line = script.lines().find(|line| line.contains("curl -sS"));
+        // The line alone, as somebody copies it into a new shell.
+        let script = format!("{}\n:", line.expect("a curl line"));
+        let (sent, _) = curl_arguments(&script, &[("flag_id0", "7")]);
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[test]
+    fn a_script_without_a_value_in_a_url_defines_no_encoding() {
+        let script = export_curl(&CliData {
+            commands: vec![command("get-items", "GET", "/items")],
+            ..shop()
+        });
+        assert!(!script.contains("url_encode"), "{script}");
+    }
+
+    #[rstest]
+    #[case::json(
+        CliCommand {
+            body: Some(CliBody {
+                json: Some(record([
+                    ("a'b $(touch z)", optional(CliParamKind::String)),
+                    ("say \"hi\"", optional(CliParamKind::Bool)),
+                    ("PATH", optional(CliParamKind::Array)),
+                ])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        },
+        &[
+            ("flag_a_b___touch_z_", "it's $(touch x) `touch y` & 50% \\\\"),
+            ("flag_say__hi_", "true"),
+            ("flag_PATH", r#"["a b",1]"#),
+        ],
+        &[r#"{"a'b $(touch z)":"it's $(touch x) `touch y` & 50% \\","say \"hi\"":true,"PATH":["a b",1]}"#],
+    )]
+    #[case::form(
+        CliCommand {
+            body: Some(CliBody {
+                json: None,
+                form: Some(record([
+                    ("user name", optional(CliParamKind::String)),
+                    ("a'$(touch z)", optional(CliParamKind::String)),
+                ])),
+            }),
+            ..command("post-login", "POST", "/login")
+        },
+        &[
+            ("flag_user_name", "it's $(touch x) `touch y` & 50% \"\\"),
+            ("flag_a___touch_z_", "2"),
+        ],
+        &[
+            r#"user%20name=it's $(touch x) `touch y` & 50% "\"#,
+            "a'%24(touch%20z)=2",
+        ],
+    )]
+    #[case::header(
+        CliCommand {
+            headers: record([("x-tenant", optional(CliParamKind::String))]),
+            ..command("get-items", "GET", "/items")
+        },
+        &[("flag_x_tenant", "it's $(touch x) `touch y` & 50% \"\\")],
+        &[r#"x-tenant: it's $(touch x) `touch y` & 50% "\"#],
+    )]
+    fn an_exported_line_sends_the_value_of_each_variable_and_runs_nothing(
+        #[case] command: CliCommand,
+        #[case] variables: &[(&str, &str)],
+        #[case] expected: &[&str],
+    ) {
+        let data = CliData {
+            commands: vec![command],
+            ..shop()
+        };
+        let script = export_curl(&data);
+        let (sent, files) = curl_arguments(&script, variables);
+        for argument in expected {
+            assert!(
+                sent.iter().any(|sent| sent == argument),
+                "{argument} is not in {sent:#?} of:\n{script}"
+            );
+        }
+        assert_eq!(files, ["api.curl.sh"], "{script}");
+    }
+
+    #[test]
+    fn two_names_of_one_command_never_share_a_variable() {
+        let flag = optional(CliParamKind::String);
+        let command = CliCommand {
+            query: record([("user-id", flag), ("x_page", flag)]),
+            headers: record([("x-page", flag)]),
+            body: Some(CliBody {
+                json: Some(record([
+                    ("user_id", flag),
+                    ("\u{00fc}1", flag),
+                    ("\u{00e4}1", flag),
+                    ("user-id", flag),
+                ])),
+                form: None,
+            }),
+            ..command("post-items", "POST", "/items")
+        };
+        let script = export_curl(&CliData {
+            commands: vec![command],
+            ..shop()
+        });
+        let (sent, _) = curl_arguments(
+            &script,
+            &[
+                ("flag_x_page", "1"),
+                ("flag_x_page_2", "2"),
+                ("flag_user_id", "a"),
+                ("flag_user_id_2", "b"),
+                ("flag__1", "c"),
+                ("flag__1_2", "d"),
+            ],
+        );
+        let body = "{\"user_id\":\"b\",\"\u{00fc}1\":\"c\",\"\u{00e4}1\":\"d\",\"user-id\":\"a\"}";
+        let url = "https://shop.example/items?user-id=a&x_page=1";
+        for argument in [url, "x-page: 2", body] {
+            assert!(sent.iter().any(|sent| sent == argument), "{sent:#?}");
+        }
+    }
+
+    #[test]
+    fn only_a_script_with_a_json_text_field_says_how_to_escape_one() {
+        let of = |kind| {
+            let command = CliCommand {
+                body: Some(CliBody {
+                    json: Some(record([("n", optional(kind))])),
+                    form: None,
+                }),
+                ..command("post-items", "POST", "/items")
+            };
+            export_curl(&CliData {
+                commands: vec![command],
+                ..shop()
+            })
+            .contains("# Escape the value of a JSON text field")
+        };
+        assert_eq!(
+            (of(CliParamKind::String), of(CliParamKind::Int)),
+            (true, false)
         );
     }
 
@@ -3409,7 +3836,7 @@ mod tests {
             describe_cli(&data, None).lines().nth(6),
             Some("  --idempotency-key string header")
         );
-        assert!(export_curl(&data).contains("-H 'idempotency-key: $idempotency-key'"));
+        assert!(export_curl(&data).contains(r#"-H 'idempotency-key: '"$flag_idempotency_key""#));
         let example: Value =
             serde_json::from_str(&cli_run_example("r1", &data.commands[0], &Record::new()))
                 .expect("JSON");
@@ -4353,7 +4780,10 @@ mod tests {
         };
         assert_eq!(captured_flag_values(command, &[source])["id0"], "red-one");
         let curl = export_curl(&data);
-        assert!(curl.contains("/files/${flag_id0}:state\""), "{curl}");
+        assert!(
+            curl.contains(r#"/files/$(url_encode "$flag_id0"):state""#),
+            "{curl}"
+        );
     }
 
     #[test]
@@ -4384,12 +4814,12 @@ mod tests {
         let urls = ["tool01", "tool02", "tool15"]
             .map(|name| format!("https://t.test/v1/tools/{name}/run"));
         let calls: Vec<_> = urls.iter().map(|url| tool_call(url, url, &big)).collect();
-        let (data, shapes) = compile_shaped(&calls, &CompileOptions::default()).unwrap();
+        let (data, shapes, _) = compile_shaped(&calls, &CompileOptions::default(), 20).unwrap();
         assert_eq!(data.commands.len(), 3);
         assert!(shapes.is_empty());
         // Under the cap the same answers give one shape each.
         let calls: Vec<_> = urls.iter().map(|url| tool_call(url, url, RUN)).collect();
-        let (data, shapes) = compile_shaped(&calls, &CompileOptions::default()).unwrap();
+        let (data, shapes, _) = compile_shaped(&calls, &CompileOptions::default(), 20).unwrap();
         assert_eq!(data.commands.len(), 1);
         assert_eq!(shapes.len(), 3);
     }
@@ -4726,6 +5156,7 @@ mod tests {
                 ("X-CSRF-Token", "v"),
                 ("Cookie", "c"),
                 ("X_CSRF", "v"),
+                ("X.CSRF", "v"),
                 (&longest, "v"),
                 (&too_long, "v"),
                 ("Accept", "*/*"),
@@ -4734,7 +5165,7 @@ mod tests {
         }]);
         assert_eq!(
             data.commands[0].session_headers,
-            [&longest, "x-csrf-token", "x-xsrf"]
+            [&longest, "x-csrf-token", "x-xsrf", "x_csrf"]
         );
     }
 
@@ -5146,15 +5577,18 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "# writes: on",
             "# BASE is the site origin. Flags are placeholders. Captured secrets are not included.",
             "# UA is your client's User-Agent, e.g. \"my-tool/1.0 (you@example.com)\". Some APIs require one.",
+            r#"# Escape the value of a JSON text field: \" for a double quote, \\ for a backslash, \n for a line break."#,
+            "# url_encode writes a value into the URL, so give each value as it is. Define it first, like BASE and UA.",
+            URL_ENCODE,
             "",
             "# get-orders-id0  GET /orders/{id0}  read",
-            "curl -sS -A \"$UA\" -X GET \"$BASE/orders/$flag_id0?page=$flag_page&a%20b=$flag_a_b\"",
+            r#"url_encode && curl -sS -A "$UA" -X GET "$BASE/orders/$(url_encode "$flag_id0")?page=$(url_encode "$flag_page")&a%20b=$(url_encode "$flag_a_b")""#,
             "",
             "# post-items  POST /items  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/items\" -H 'content-type: application/json' --data '{\"title\":\"$title\",\"n\":$n}'",
+            r#"curl -sS -A "$UA" -X POST "$BASE/items" -H 'content-type: application/json' --data '{"title":"'"$flag_title"'","n":'"$flag_n"'}'"#,
             "",
             "# post-login  POST /login  write",
-            "curl -sS -A \"$UA\" -X POST \"$BASE/login\" --data 'user%20name=$flag_user_name&ok=$flag_ok'",
+            r#"curl -sS -A "$UA" -X POST "$BASE/login" --data-urlencode 'user%20name='"$flag_user_name" --data-urlencode 'ok='"$flag_ok""#,
             "",
             "# get-search  GET /search  read",
             "# reads 3: title, link",
@@ -5182,10 +5616,9 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             commands: vec![command],
             ..shop()
         };
-        assert!(
-            export_curl(&data)
-                .contains("--data '{\"qty\":$qty,\"gift\":$gift,\"note\":\"$note\"}'")
-        );
+        assert!(export_curl(&data).contains(
+            r#"--data '{"qty":'"$flag_qty"',"gift":'"$flag_gift"',"note":"'"$flag_note"'"}'"#
+        ));
     }
 
     fn built(url: &str, method: &str, body: Option<&str>) -> Result<BuiltCliRequest, String> {

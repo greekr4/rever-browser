@@ -63,6 +63,29 @@ pub(crate) fn bundle() -> ApiBundle {
     ApiBundle::from_json(BUNDLE).expect("the fixture is a bundle")
 }
 
+/// One endpoint of a bundle: `name` calls `method` and `path`, was seen once and takes
+/// no flag. A test sets what else it needs.
+pub(crate) fn endpoint(name: &str, method: &str, path: &str) -> Value {
+    json!({
+        "command": {
+            "name": name, "desc": "", "method": method, "path": path, "effect": "read",
+            "evidenceRequestIds": [], "params": {}, "query": {}, "sessionHeaders": [],
+            "responsePointers": []
+        },
+        "tag": "items", "calls": 1, "lastStatus": 200
+    })
+}
+
+/// The bundle of `base_url` with `endpoints`.
+pub(crate) fn bundle_with(base_url: &str, endpoints: Vec<Value>) -> ApiBundle {
+    let text = json!({
+        "version": 1, "kind": "rever-api", "site": "a-test", "title": "a.test",
+        "baseUrl": base_url, "endpoints": endpoints,
+    })
+    .to_string();
+    ApiBundle::from_json(&text).expect("a bundle")
+}
+
 /// A fresh folder per test under the system temp dir, named after what the test is
 /// of; no tempfile crate. It goes when the test ends.
 pub(crate) struct Scratch {

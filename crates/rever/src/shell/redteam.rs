@@ -518,9 +518,12 @@ impl Browser {
         let verify_card = self.trust_verify.clone().map(|v| self.verify_card(&v, cx));
         let verified_list = self.verified_hosts_list(cx);
         let top = {
+            // The panel can be narrow beside the chat: the target keeps its room and the
+            // rest goes to a second line.
             let target_row =
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(
@@ -531,16 +534,37 @@ impl Browser {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.0))
                             .overflow_hidden()
                             .child(self.views.redteam_target.clone()),
                     )
                     .child(
                         div()
-                            .text_color(rgb(CRT_DIM))
-                            .child(lang.t("scan.bar.pages")),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(CRT_DIM))
+                                    .child(lang.t("scan.bar.pages")),
+                            )
+                            .child(div().w(px(54.0)).child(self.views.redteam_pages.clone())),
                     )
-                    .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
+                    // A Red Team scan has its own number of agents.
+                    .when(api, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(CRT_DIM))
+                                        .child(lang.t("scan.bar.agents")),
+                                )
+                                .child(div().w(px(36.0)).child(self.views.scan_agents.clone())),
+                        )
+                    })
                     .child(
                         div()
                             .id("redteam-start")

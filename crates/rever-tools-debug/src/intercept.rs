@@ -22,9 +22,11 @@ use rever_formats::intercept_match::{
     CompiledRule, HasUrlPattern, compile_rules, find_matching_rule,
 };
 use rever_scope::fence::is_verified_owned_host;
+use rever_scope::own_send::{Admitted, Outgoing, admit};
 use rever_scope::scope::{same_origin, same_site, scope_block_for_url};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, ToolDef, ToolRegistry, unsupported};
-use rever_tools_api::utils::merge_replay_headers;
+use rever_tools_api::utils::{ResultStore, merge_replay_headers};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -615,6 +617,9 @@ tool!(
         // An outside caller that aims a capture at another origin sends only what it
         // gave: the captured headers and body would reach a host of its choosing.
         let carry = !external || same_origin(url, &entry.url);
+        if carry && overrides.body.is_none() {
+            entry.check_body_is_whole()?;
+        }
         // This request does not go through the browser, so enforce scope here
         // too — the override URL would otherwise also receive the page's cookies.
         if let Some(block) = scope_block_for_url(Some(url)) {
@@ -661,15 +666,31 @@ tool!(
             .as_deref()
             .or(entry.request_post_data.as_deref().filter(|_| carry))
             .unwrap_or("");
+        let admitted = if is_scans() {
+            admit(&Outgoing::new(sent_method, url, &headers, Some(sent_body)))?
+        } else {
+            Admitted::default()
+        };
         let response = node_fetch(url, sent_method, &headers, sent_body, external).await?;
-        let body = utf16_prefix(&response.body, 10_000);
+        admitted.answered(response.status);
+        let body_chars = response.body.encode_utf16().count();
+        let kept = utf16_prefix(&response.body, REPLAY_KEPT_CHARS);
+        // `pretty` masks the body it prints for an outside caller. The rest is read
+        // through another tool, so it has to be masked before the cut.
+        let full = if external && body_chars > REPLAY_BODY_CHARS {
+            rever_core::secret_scan::mask_body_secrets(kept)
+        } else {
+            kept.into()
+        };
+        let body = utf16_prefix(&full, REPLAY_BODY_CHARS);
+        let truncated = body.len() < full.len();
         // The echo masks secrets for an outside caller, as get_request shows the body.
         let shown_body = if external {
             rever_core::secret_scan::mask_body_secrets(sent_body)
         } else {
             sent_body.into()
         };
-        Ok(pretty(&json!({
+        let mut answer = json!({
             "status": response.status,
             "statusText": response.status_text,
             "credentialsSent": credentials_sent,
@@ -678,10 +699,35 @@ tool!(
             "sent": { "method": sent_method, "body": utf16_prefix(&shown_body, 200) },
             "headers": response.headers,
             "body": body,
-            "truncated": body.len() < response.body.len()
-        })))
+            "bodyChars": body_chars,
+            "truncated": truncated
+        });
+        if truncated {
+            // Never the whole body in the answer, and no footer that revb follows by
+            // itself: the caller asks for the rest when it needs it.
+            answer["rest"] = json!(if entry.user_held {
+                "not kept: the user had the tab when this request was captured".to_owned()
+            } else {
+                let offset = body.encode_utf16().count();
+                let id = lock(&ctx.state::<Mutex<ResultStore>>()).park(full.into_owned());
+                let past = if kept.len() < response.body.len() {
+                    format!(". Only the first {REPLAY_KEPT_CHARS} characters were kept")
+                } else {
+                    String::new()
+                };
+                format!("call tool_result_more with resultId={id}, offset={offset}{past}")
+            });
+        }
+        Ok(pretty(&answer))
     }
 );
+
+/// How much of a response body `replay_request` prints, in UTF-16 units as the offsets
+/// of `tool_result_more` are.
+const REPLAY_BODY_CHARS: usize = 10_000;
+/// How much of it is kept for `tool_result_more`. The store holds 20,000,000 characters
+/// for every caller together, and one body must not push out all the others.
+const REPLAY_KEPT_CHARS: usize = 4_000_000;
 
 /// `text.slice(0, max_units)`: the limit counts UTF-16 code units.
 // shortcut: a limit that lands inside a surrogate pair drops the whole character,
@@ -899,7 +945,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{MutexGuard, PoisonError};
 
-    use rever_core::traffic::RequestPatch;
+    use rever_core::traffic::{MAX_IMPORTED_BODY_BYTES, RequestPatch, StoredRequest};
     use rever_scope::scope::{clear_scope, set_scope};
     use rever_tools_api::tool::{Browser, Cookie, ToolContext};
 
@@ -1529,6 +1575,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_request_sends_no_write_a_red_team_scan_may_not_send() {
+        use rever_scope::fence::{
+            OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
+            tool_writes,
+        };
+        let _scope = scope_guard();
+        set_owned_hosts(&["own-site.invalid"]);
+        let yes = OwnSiteScan::Forms("https://own-site.invalid/".to_owned());
+        let (_, context) = cookie_context(&[]);
+        capture(&context, "req-1", "https://own-site.invalid/notes", "POST");
+        let replay = |overrides: Value| {
+            let args = json!({ "requestId": "req-1", "overrides": overrides });
+            call(&ReplayRequest, &context, args)
+        };
+        let delete = || replay(json!({ "method": "DELETE" }));
+        set_own_site_scan(Some(yes));
+        judge_tools();
+        let deleted = delete().await;
+        let ordered = replay(json!({ "url": "https://own-site.invalid/orders" })).await;
+        let hidden = replay(json!({ "body": "_method=DELETE" })).await;
+        let saved = replay(json!({})).await;
+        let outside = rever_tools_api::caller::as_external(delete()).await;
+        let kept = tool_writes().0;
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        let without_a_yes = replay(json!({})).await;
+        set_own_site_scan(None);
+        clear_owned_hosts();
+        for refused in [deleted, ordered, hidden, without_a_yes] {
+            let refused = refused.unwrap_err();
+            assert!(refused.starts_with("Not sent, because "), "{refused}");
+        }
+        // These two left: the host has no address.
+        assert_eq!(saved, Err("fetch failed".to_owned()));
+        assert_eq!(outside, Err("fetch failed".to_owned()));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].write.url, "https://own-site.invalid/notes");
+    }
+
+    #[tokio::test]
+    async fn replay_request_does_not_send_a_request_whose_body_was_left_out() {
+        let _scope = scope_guard();
+        let ctx = ToolContext::for_tests();
+        let row = |id: &str, bytes: usize| StoredRequest {
+            request_id: id.to_owned(),
+            // Nobody listens there: what is sent fails with another error.
+            url: "http://127.0.0.1:1/upload".to_owned(),
+            method: "POST".to_owned(),
+            request_post_data: Some("x".repeat(bytes)),
+            ..StoredRequest::default()
+        };
+        let rows = vec![row("har:a:0", MAX_IMPORTED_BODY_BYTES), row("har:a:1", 1)];
+        lock(&ctx.traffic).import_requests(rows);
+        let left_out = json!({ "requestId": "har:a:1" });
+        let error = call(&ReplayRequest, &ctx, left_out).await.unwrap_err();
+        assert!(error.contains("har:a:1 was not kept whole"), "{error}");
+        let given = json!({ "requestId": "har:a:1", "overrides": { "body": "y" } });
+        let error = call(&ReplayRequest, &ctx, given).await.unwrap_err();
+        assert!(!error.contains("kept whole"), "{error}");
+    }
+
+    #[tokio::test]
     async fn replay_request_resends_captured_request_with_page_cookies() {
         let _scope = scope_guard();
         let response = http_response(
@@ -1563,7 +1671,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{{\n  \"status\": 201,\n  \"statusText\": \"Created\",\n  \"credentialsSent\": [\n    \"cookie\",\n    \"authorization\"\n  ],\n  \"sent\": {{\n    \"method\": \"POST\",\n    \"body\": {}\n  }},\n  \"headers\": {{\n    \"connection\": \"close\",\n    \"content-length\": \"11\",\n    \"content-type\": \"application/json\",\n    \"set-cookie\": \"b=2\",\n    \"x-dup\": \"1, 2\"\n  }},\n  \"body\": \"{{\\\"ok\\\":true}}\",\n  \"truncated\": false\n}}",
+                "{{\n  \"status\": 201,\n  \"statusText\": \"Created\",\n  \"credentialsSent\": [\n    \"cookie\",\n    \"authorization\"\n  ],\n  \"sent\": {{\n    \"method\": \"POST\",\n    \"body\": {}\n  }},\n  \"headers\": {{\n    \"connection\": \"close\",\n    \"content-length\": \"11\",\n    \"content-type\": \"application/json\",\n    \"set-cookie\": \"b=2\",\n    \"x-dup\": \"1, 2\"\n  }},\n  \"body\": \"{{\\\"ok\\\":true}}\",\n  \"bodyChars\": 11,\n  \"truncated\": false\n}}",
                 // Only the first 200 characters of what was sent are echoed.
                 json!(&sent_body[..200])
             )
@@ -1915,6 +2023,125 @@ mod tests {
         assert_eq!(result["statusText"], json!("Not Found"));
         assert_eq!(result["body"], json!("b".repeat(10_000)));
         assert_eq!(result["truncated"], json!(false));
+        assert_eq!(result["bodyChars"], json!(10_000));
+        assert!(result.get("rest").is_none(), "{result}");
+    }
+
+    /// The answer `rest` names, read page by page through the tool it names.
+    async fn read_rest(context: &ToolContext, rest: &str) -> String {
+        let (id, offset) = rest
+            .strip_prefix("call tool_result_more with resultId=")
+            .and_then(|rest| rest.split_once(", offset="))
+            .expect(rest);
+        let mut offset: u64 = offset.parse().expect(rest);
+        let mut read = String::new();
+        loop {
+            let args = json!({ "resultId": id, "offset": offset, "limit": 7_001 });
+            let page = call(&rever_control::paging::ToolResultMore, context, args)
+                .await
+                .unwrap();
+            let (text, footer) = page.rsplit_once("\n\n[").unwrap();
+            read.push_str(text);
+            let Some((_, next)) = footer.split_once("offset=") else {
+                assert!(footer.starts_with("end of result: "), "{footer}");
+                return read;
+            };
+            offset = next.split_once(' ').unwrap().0.parse().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_replay_body_can_be_read_to_its_end() {
+        let _scope = scope_guard();
+        // Characters of one to four bytes. The cut and the pages land inside a pair.
+        let long = format!("a{}", "가😀é\n".repeat(6_000));
+        for outside in [false, true] {
+            let (origin, _request) = serve_once(http_response("200 OK", &[], long.as_bytes()));
+            let context = ToolContext::for_tests();
+            capture(&context, "req-1", &format!("{origin}/big"), "GET");
+            let whole = async {
+                let args = json!({ "requestId": "req-1" });
+                let result = call_json(&ReplayRequest, &context, args).await;
+                assert_eq!(result["truncated"], json!(true));
+                assert_eq!(result["bodyChars"], json!(long.encode_utf16().count()));
+                let shown = result["body"].as_str().unwrap().to_owned();
+                assert!(shown.encode_utf16().count() <= 10_000);
+                shown + &read_rest(&context, result["rest"].as_str().unwrap()).await
+            };
+            let whole = if outside {
+                rever_tools_api::caller::as_external(whole).await
+            } else {
+                whole.await
+            };
+            assert!(whole == long, "outside: {outside}");
+        }
+    }
+
+    /// The answer masks the body for an outside caller, so what it reads on has to be
+    /// masked too: the secret here is past the cut.
+    #[tokio::test]
+    async fn the_rest_of_an_outside_replay_body_is_masked_as_the_answer_is() {
+        let _scope = scope_guard();
+        let long = format!(
+            r#"{{"rows":"{}","password":"fake-pass-3"}}"#,
+            "x".repeat(12_000)
+        );
+        for outside in [false, true] {
+            let (origin, _request) = serve_once(http_response("200 OK", &[], long.as_bytes()));
+            let context = ToolContext::for_tests();
+            capture(&context, "req-1", &format!("{origin}/me"), "GET");
+            let rest = async {
+                let args = json!({ "requestId": "req-1" });
+                let result = call_json(&ReplayRequest, &context, args).await;
+                read_rest(&context, result["rest"].as_str().unwrap()).await
+            };
+            let rest = if outside {
+                rever_tools_api::caller::as_external(rest).await
+            } else {
+                rest.await
+            };
+            assert!(rest.contains("\"password\":"), "{rest}");
+            assert_eq!(rest.contains("fake-pass-3"), !outside, "{rest}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_huge_replay_body_is_kept_up_to_a_limit_and_says_so() {
+        let _scope = scope_guard();
+        let huge = "b".repeat(REPLAY_KEPT_CHARS + 5);
+        let (origin, _request) = serve_once(http_response("200 OK", &[], huge.as_bytes()));
+        let context = ToolContext::for_tests();
+        capture(&context, "req-1", &format!("{origin}/huge"), "GET");
+        let result = call_json(&ReplayRequest, &context, json!({ "requestId": "req-1" })).await;
+        assert_eq!(result["bodyChars"], json!(REPLAY_KEPT_CHARS + 5));
+        assert_eq!(
+            result["rest"],
+            json!(
+                "call tool_result_more with resultId=res_1, offset=10000. Only the first 4000000 characters were kept"
+            )
+        );
+        let store = context.state::<Mutex<ResultStore>>();
+        let page = lock(&store).get_result_slice("res_1", 0, Some(1)).unwrap();
+        assert_eq!(page.total, REPLAY_KEPT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn the_body_of_a_request_the_user_held_is_not_kept() {
+        let _scope = scope_guard();
+        let long = "b".repeat(10_001);
+        let (origin, _request) = serve_once(http_response("200 OK", &[], long.as_bytes()));
+        let context = ToolContext::for_tests();
+        let mut patch = capture(&context, "req-1", &format!("{origin}/held"), "GET");
+        patch.user_held = Some(true);
+        lock(&context.traffic).upsert(patch, 1);
+        let result = call_json(&ReplayRequest, &context, json!({ "requestId": "req-1" })).await;
+        assert_eq!(result["truncated"], json!(true));
+        assert!(
+            result["rest"].as_str().unwrap().starts_with("not kept"),
+            "{result}"
+        );
+        let store = context.state::<Mutex<ResultStore>>();
+        assert!(lock(&store).get_result_slice("res_1", 0, None).is_none());
     }
 
     #[tokio::test]

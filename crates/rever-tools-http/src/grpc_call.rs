@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Deserialize;
@@ -122,15 +124,19 @@ pub fn unframe_message(buffer: &[u8]) -> Vec<u8> {
 }
 
 /// Pull length-delimited (wire type 2) field values out of a protobuf buffer as
-/// UTF-8, a loose decode so the caller can read string reply fields.
+/// UTF-8, a loose decode so the caller can read string reply fields. The server chooses
+/// these bytes: a length past the end, or none at all, gives the rest of the buffer.
 pub fn extract_string_fields(buffer: &[u8]) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     let mut i = 0;
-    let read_varint = |i: &mut usize| -> u64 {
+    // `None` for a varint of more than the ten bytes a u64 takes.
+    let read_varint = |i: &mut usize| -> Option<u64> {
         let mut result = 0u64;
         let mut shift = 0;
-        while *i < buffer.len() {
-            let byte = buffer[*i];
+        while let Some(&byte) = buffer.get(*i) {
+            if shift > 63 {
+                return None;
+            }
             *i += 1;
             result |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
@@ -138,20 +144,26 @@ pub fn extract_string_fields(buffer: &[u8]) -> BTreeMap<u64, String> {
             }
             shift += 7;
         }
-        result
+        Some(result)
     };
     while i < buffer.len() {
-        let key = read_varint(&mut i);
+        let Some(key) = read_varint(&mut i) else {
+            break;
+        };
         let field = key >> 3;
         match key & 0x7 {
             2 => {
-                let len = read_varint(&mut i) as usize;
-                let end = (i + len).min(buffer.len());
-                out.insert(field, String::from_utf8_lossy(&buffer[i..end]).into_owned());
+                let end = read_varint(&mut i)
+                    .and_then(|len| i.checked_add(usize::try_from(len).ok()?))
+                    .map_or(buffer.len(), |end| end.min(buffer.len()));
+                let text = buffer.get(i..end).unwrap_or_default();
+                out.insert(field, String::from_utf8_lossy(text).into_owned());
                 i = end;
             }
             0 => {
-                read_varint(&mut i);
+                if read_varint(&mut i).is_none() {
+                    break;
+                }
             }
             5 => i += 4,
             1 => i += 8,
@@ -356,11 +368,24 @@ impl Tool for GrpcCall {
             };
             let tls = args["tls"].as_bool().unwrap_or(false);
             let timeout = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(8000));
+            let scheme = if tls { "https" } else { "http" };
+            let url = format!("{scheme}://{target}{path}");
+            // A call that reads is a POST on the wire too: its name tells.
+            let method = if reads(&path) { "GET" } else { "POST" };
+            let admitted = if is_scans() {
+                match admit(&Outgoing::new::<str>(method, url, [], None)) {
+                    Ok(admitted) => admitted,
+                    Err(refusal) => return err(refusal),
+                }
+            } else {
+                Admitted::default()
+            };
             let reply = match send_grpc(&target, &path, frame_message(&message), tls, timeout).await
             {
                 Ok(reply) => reply,
                 Err(error) => return err(error),
             };
+            admitted.answered(reply.http_status);
             let decoded = unframe_message(&reply.data);
             let reply_fields: serde_json::Map<String, Value> = extract_string_fields(&decoded)
                 .into_iter()
@@ -377,9 +402,45 @@ impl Tool for GrpcCall {
     }
 }
 
+/// Whether the method `path` (`/package.Service/Method`) names only reads, by the names
+/// that the guides for such services give a read. `GetOrCreate` writes.
+fn reads(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let verbs = ["Get", "List", "Watch"];
+    let Some(rest) = verbs.iter().find_map(|verb| name.strip_prefix(verb)) else {
+        return false;
+    };
+    let word = |text: &str| text.starts_with(|c: char| c.is_ascii_uppercase());
+    let also = |and: &str| rest.split(and).skip(1).any(word);
+    !rest.starts_with(|c: char| c.is_ascii_lowercase()) && !also("Or") && !also("And")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_method_that_gets_lists_or_watches_reads() {
+        for path in [
+            "/shop.v1.Orders/GetOrder",
+            "/a.B/ListNotes",
+            "/a.B/Watch",
+            "/a.B/Get",
+        ] {
+            assert!(reads(path), "{path}");
+        }
+        for path in [
+            "/a.B/CreateNote",
+            "/a.B/GetOrCreateNote",
+            "/a.B/GetAndLock",
+            "/a.B/Getaway",
+            "/List.Notes/Save",
+            "/a.B/ListNotes/",
+            "",
+        ] {
+            assert!(!reads(path), "{path}");
+        }
+    }
 
     fn field(number: u64, kind: FieldType, value: Value) -> ProtoField {
         ProtoField {
@@ -514,6 +575,46 @@ mod tests {
         assert_eq!((reply.http_status, reply.grpc_status.as_str()), (200, "0"));
         let fields = extract_string_fields(&unframe_message(&reply.data));
         assert_eq!(fields.get(&1).map(String::as_str), Some("ping"));
+    }
+
+    #[test]
+    fn grpc_length_past_the_buffer_does_not_panic() {
+        // Field 1 with the length u64::MAX, which no index can be added to.
+        let max = [
+            0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert_eq!(
+            extract_string_fields(&max),
+            BTreeMap::from([(1, String::new())])
+        );
+        // The rest comes back as it does for a length just past the end.
+        for head in [&max[..], &[0x0a, 0x09][..]] {
+            let reply = [head, b"left"].concat();
+            assert_eq!(
+                extract_string_fields(&reply),
+                BTreeMap::from([(1, "left".to_owned())])
+            );
+        }
+    }
+
+    #[test]
+    fn grpc_varint_that_never_ends_does_not_panic() {
+        // As a length: ten bytes are read and the rest is the field.
+        let length = [&[0x0a_u8][..], &[0xff; 10], b"left"].concat();
+        assert_eq!(
+            extract_string_fields(&length),
+            BTreeMap::from([(1, "left".to_owned())])
+        );
+        // As a key, and as the value of an int field: what came before it stays.
+        let key = [0xff_u8; 12];
+        let value = [&[0x10_u8][..], &[0x80; 12]].concat();
+        for bad in [&key[..], &value[..]] {
+            let reply = [&[0x0a, 0x02, b'o', b'k'][..], bad].concat();
+            assert_eq!(
+                extract_string_fields(&reply),
+                BTreeMap::from([(1, "ok".to_owned())])
+            );
+        }
     }
 
     #[test]

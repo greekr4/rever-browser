@@ -416,3 +416,21 @@ fn render_checklist(picked: Vec<&VulnCheck>) -> String {
         lines.join("\n")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use rever_tools_redteam::fix_hints::fix_hint;
+
+    use super::*;
+
+    #[test]
+    fn every_check_has_a_fix_hint() {
+        let missing: Vec<&str> = CHECKS
+            .iter()
+            .map(|check| check.id)
+            .filter(|id| fix_hint(id).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(fix_hint("machine-probe"), None);
+    }
+}

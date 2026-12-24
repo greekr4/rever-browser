@@ -11,18 +11,19 @@
 //! import it (step sequences belong to the WS Repeater panel).
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, ListAlignment,
-    ListOffset, ListState, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px,
+    AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, FollowMode,
+    ListAlignment, ListState, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px,
     relative, rgb,
 };
-use rever_core::traffic::{
-    ListFilter, MAX_WS_FRAMES_PER_REQUEST, TrafficStore, WsDirection, WsFrame,
-};
+use rever_core::traffic::{ListFilter, TrafficStore, WsDirection, WsFrame};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::tail_list;
 use rever_ui_kit::text_input::Submitted;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
@@ -119,7 +120,7 @@ pub fn list_connections(store: &TrafficStore) -> Vec<WsConnection> {
 }
 
 /// The `ws:frames` handler: the newest [`FRAMES_LIMIT`] frames at or after `since`.
-pub fn frames_since(store: &TrafficStore, request_id: &str, since: u64) -> Vec<WsFrame> {
+pub fn frames_since(store: &TrafficStore, request_id: &str, since: u64) -> Vec<Arc<WsFrame>> {
     let frames = store.ws_frames(request_id, Some(since));
     let skip = frames.len().saturating_sub(FRAMES_LIMIT);
     frames.into_iter().skip(skip).cloned().collect()
@@ -159,12 +160,45 @@ pub fn display_payload(payload: &str) -> Cow<'_, str> {
     Cow::Borrowed(payload)
 }
 
+/// How much of a binary payload is read as text, in base64: whole groups of four, and more
+/// than [`display_payload`] shows of a text with three bytes to a UTF-16 unit.
+const TEXT_PREVIEW: usize = 4 * (PAYLOAD_PREVIEW_UNITS + 1);
+
+/// A frame as its row shows it. A binary one is base64, and shows the text it stands for
+/// when it is text: many sites send their JSON as bytes.
+fn frame_text(opcode: u8, payload: &str) -> Cow<'_, str> {
+    if opcode == OPCODE_BINARY
+        && let Some(text) = binary_text(payload)
+    {
+        return Cow::Owned(display_payload(&text).into_owned());
+    }
+    display_payload(payload)
+}
+
+fn binary_text(payload: &str) -> Option<String> {
+    let head = payload.get(..payload.len().min(TEXT_PREVIEW))?;
+    let mut bytes = STANDARD.decode(head).ok()?;
+    if let Err(error) = std::str::from_utf8(&bytes) {
+        // A character the cut went through.
+        if error.error_len().is_some() || head.len() == payload.len() {
+            return None;
+        }
+        bytes.truncate(error.valid_up_to());
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let readable = |char: char| !char.is_control() || matches!(char, '\n' | '\r' | '\t');
+    text.chars().all(readable).then_some(text)
+}
+
 /// The component's state and the rules that change it, without any interface.
 #[derive(Default)]
 pub struct PanelState {
     connections: Vec<WsConnection>,
     selected_id: Option<String>,
-    frames: Vec<WsFrame>,
+    /// The store has the frames, this only knows them: one the store drops is gone.
+    frames: Vec<Weak<WsFrame>>,
+    /// How many of the first frames went since the list element was told.
+    gone: usize,
     /// The next poll asks for frames at or after this timestamp.
     frame_last_ts: u64,
     /// Counts the times `frames` was emptied, so a list view can tell "restarted" from "grew".
@@ -183,8 +217,9 @@ impl PanelState {
         self.selected_id.as_deref()
     }
 
-    pub fn frames(&self) -> &[WsFrame] {
-        &self.frames
+    /// The frames the store still has.
+    pub fn frames(&self) -> Vec<Arc<WsFrame>> {
+        self.frames.iter().filter_map(Weak::upgrade).collect()
     }
 
     pub fn frames_generation(&self) -> u64 {
@@ -207,8 +242,9 @@ impl PanelState {
         let generation = self.frames_generation;
         let changed = self.set_connections(list_connections(store));
         let appended = self.poll_frames(store) > 0;
+        let gone = self.let_go();
         (
-            changed || appended || generation != self.frames_generation,
+            changed || appended || gone || generation != self.frames_generation,
             appended,
         )
     }
@@ -247,7 +283,8 @@ impl PanelState {
         }
         self.selected_id = id;
         // The component's frame effect returns early without a selection, before it
-        // empties the list: frames of a vanished connection stay on screen.
+        // empties the list: frames of a vanished connection stay on screen for as long as
+        // the store has them.
         if self.selected_id.is_some() {
             self.frame_last_ts = 0;
             self.frames.clear();
@@ -270,12 +307,18 @@ impl PanelState {
             // A timestamp at the top of the range must not overflow the cursor.
             self.frame_last_ts = last.timestamp.saturating_add(1);
         }
-        let count = next.len();
-        self.frames.extend(next);
-        // As many as the store keeps: a busy socket grew this copy without end.
-        let over = self.frames.len().saturating_sub(MAX_WS_FRAMES_PER_REQUEST);
-        self.frames.drain(..over);
-        count
+        self.frames.extend(next.iter().map(Arc::downgrade));
+        next.len()
+    }
+
+    /// Let go of the frames the store has dropped; true when any went. The store drops the
+    /// oldest first, so all before a dropped one went too, also one a tool is just reading.
+    fn let_go(&mut self) -> bool {
+        let dropped = |frame: &Weak<WsFrame>| frame.strong_count() == 0;
+        let gone = self.frames.iter().rposition(dropped).map_or(0, |at| at + 1);
+        self.frames.drain(..gone);
+        self.gone += gone;
+        gone > 0
     }
 
     pub fn selected_url(&self) -> Option<&str> {
@@ -498,6 +541,18 @@ fn ghost_button(
         .child(glyph)
 }
 
+/// Whether the composer still holds the base64 of the binary frame that was `before`, and
+/// not a text the user put in its place: one typed or pasted over all of it starts and
+/// ends differently, or has characters base64 does not know.
+fn still_edits(before: &str, text: &str) -> bool {
+    let base64 = |byte: u8| byte.is_ascii_alphanumeric() || b"+/=\r\n".contains(&byte);
+    let (old, new) = (before.as_bytes(), text.as_bytes());
+    before == text
+        || (!new.is_empty()
+            && (old.first() == new.first() || old.last() == new.last())
+            && new.iter().copied().all(base64))
+}
+
 pub struct WebSocketPanel {
     store: Arc<Mutex<TrafficStore>>,
     host: Arc<dyn WsHost>,
@@ -505,6 +560,9 @@ pub struct WebSocketPanel {
     theme_mode: ThemeMode,
     state: PanelState,
     composer: Entity<TextArea>,
+    /// The composer holds a binary frame to edit: base64, which goes out as bytes. Its
+    /// text as last seen, `None` for a text of the user's own.
+    edits_binary: Option<String>,
     frame_list: ListState,
     /// The `frames_generation` the list element was last told about.
     listed_generation: u64,
@@ -524,7 +582,16 @@ impl WebSocketPanel {
         cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx))
             .detach();
         // The send button is enabled by the composer's text.
-        cx.observe(&composer, |_, _, cx| cx.notify()).detach();
+        cx.observe(&composer, |this, composer, cx| {
+            let text = composer.read(cx).text();
+            this.edits_binary = this
+                .edits_binary
+                .take()
+                .filter(|before| still_edits(before, text))
+                .map(|_| text.to_owned());
+            cx.notify();
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -564,6 +631,7 @@ impl WebSocketPanel {
             theme_mode,
             state: PanelState::default(),
             composer,
+            edits_binary: None,
             frame_list: ListState::new(0, ListAlignment::Top, px(200.0)),
             listed_generation: 0,
         };
@@ -574,8 +642,7 @@ impl WebSocketPanel {
     /// Re-read connections and frames from the traffic store. The panel does this every
     /// second on its own; the host may call it as soon as it records traffic.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (changed, appended) = self.state.refresh(&lock(&self.store));
-        self.sync_frame_list(appended);
+        let (changed, _) = self.state.refresh(&lock(&self.store));
         if changed {
             cx.notify();
         }
@@ -583,39 +650,34 @@ impl WebSocketPanel {
 
     /// Put `text` in the composer, as the edit button of a frame does.
     pub fn set_payload(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.edits_binary = None;
         self.composer
             .update(cx, |composer, cx| composer.set_text(text, cx));
     }
 
-    /// Tell the list element how `frames` changed; new frames pull it to the bottom.
-    fn sync_frame_list(&mut self, appended: bool) {
-        let count = self.state.frames().len();
-        let listed = self.frame_list.item_count();
+    /// Tell the list element how `frames` changed. The frames of another connection start at
+    /// their end.
+    fn sync_frame_list(&mut self) {
+        self.state.let_go();
         if self.listed_generation != self.state.frames_generation() {
             self.listed_generation = self.state.frames_generation();
-            self.frame_list.reset(count);
-        } else if count > listed {
-            self.frame_list.splice(listed..listed, count - listed);
+            tail_list::restart(&self.frame_list);
         }
-        if appended {
-            // Past the last item: the list fills the view upward from the end.
-            self.frame_list.scroll_to(ListOffset {
-                item_ix: count,
-                offset_in_item: px(0.0),
-            });
-        }
+        let gone = std::mem::take(&mut self.state.gone);
+        tail_list::sync(&self.frame_list, gone, self.state.frames.len());
     }
 
     fn select(&mut self, request_id: &str, cx: &mut Context<Self>) {
         self.state.select(request_id);
-        let appended = self.state.poll_frames(&lock(&self.store)) > 0;
-        self.sync_frame_list(appended);
+        self.state.poll_frames(&lock(&self.store));
         cx.notify();
     }
 
     fn send_on(&mut self, url: String, payload: String, as_binary: bool, cx: &mut Context<Self>) {
         let request = self.state.begin_send(&url, payload, as_binary);
         let host = self.host.clone();
+        // Whoever sends wants to see it and what comes back.
+        self.frame_list.set_follow_mode(FollowMode::Tail);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -628,9 +690,9 @@ impl WebSocketPanel {
                     .finish_send(&url, &outcome, this.lang, &lock(&this.store));
                 // Moving to the reopened connection reads its frames at once, as a
                 // click does; otherwise the next poll shows what was sent.
-                let appended = generation != this.state.frames_generation()
-                    && this.state.poll_frames(&lock(&this.store)) > 0;
-                this.sync_frame_list(appended);
+                if generation != this.state.frames_generation() {
+                    this.state.poll_frames(&lock(&this.store));
+                }
                 cx.notify();
             });
         })
@@ -643,16 +705,17 @@ impl WebSocketPanel {
             return;
         }
         if let Some(url) = self.state.selected_url().map(str::to_owned) {
-            self.send_on(url, payload, false, cx);
+            self.send_on(url, payload, self.edits_binary.is_some(), cx);
         }
     }
 
     /// Resend: the same content again, through the socket of the connection it travelled on.
-    fn resend(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// By the frame of the row and not by its number, which moves when older frames go.
+    fn resend(&mut self, frame: &Weak<WsFrame>, cx: &mut Context<Self>) {
         let Some(url) = self.state.selected_url().map(str::to_owned) else {
             return;
         };
-        let Some(frame) = self.state.frames().get(index) else {
+        let Some(frame) = frame.upgrade() else {
             return;
         };
         let (payload, as_binary) = (frame.payload_data.clone(), frame.opcode == OPCODE_BINARY);
@@ -660,11 +723,12 @@ impl WebSocketPanel {
     }
 
     /// Tamper: lift the payload into the composer and focus it — edit, then Send.
-    fn edit_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(frame) = self.state.frames().get(index) else {
+    fn edit_frame(&mut self, frame: &Weak<WsFrame>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = frame.upgrade() else {
             return;
         };
         let payload = frame.payload_data.clone();
+        self.edits_binary = (frame.opcode == OPCODE_BINARY).then(|| payload.clone());
         self.composer.update(cx, |composer, cx| {
             composer.set_text(payload, cx);
             composer.focus(window, cx);
@@ -780,9 +844,14 @@ impl WebSocketPanel {
     }
 
     fn frame_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(frame) = self.state.frames().get(index) else {
+        let resent = self.state.frames.get(index).cloned().unwrap_or_default();
+        let Some(frame) = resent.upgrade() else {
             return div().into_any_element();
         };
+        let edited = resent.clone();
+        // By the frame: a press and its release are one click only on the same frame, and its
+        // number moves when older ones go in between.
+        let id = Arc::as_ptr(&frame) as usize;
         let lang = self.lang;
         let colors = ExtraColors::of(theme);
         let sent = frame.direction == WsDirection::Sent;
@@ -815,9 +884,19 @@ impl WebSocketPanel {
                     .min_w_0()
                     .text_color(theme.text)
                     .child(SharedString::from(
-                        display_payload(&frame.payload_data).into_owned(),
+                        frame_text(frame.opcode, &frame.payload_data).into_owned(),
                     )),
             )
+            .when(frame.opcode == OPCODE_BINARY, |row| {
+                row.child(
+                    div()
+                        .debug_selector(move || format!("ws-is-binary-{index}"))
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_dim)
+                        .child("binary"),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -825,29 +904,24 @@ impl WebSocketPanel {
                     .gap(px(2.0))
                     .child(
                         ghost_button(
-                            ("ws-resend", index),
+                            ("ws-resend", id),
                             "↻",
                             lang.t("panel.wsSender.resend"),
                             theme,
                         )
                         .debug_selector(move || format!("ws-resend-{index}"))
                         .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.resend(index, cx)),
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.resend(&resent, cx)
+                            }),
                         ),
                     )
                     .child(
-                        ghost_button(
-                            ("ws-edit", index),
-                            "✎",
-                            lang.t("panel.wsSender.edit"),
-                            theme,
-                        )
-                        .debug_selector(move || format!("ws-edit-{index}"))
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.edit_frame(index, window, cx)
-                            },
-                        )),
+                        ghost_button(("ws-edit", id), "✎", lang.t("panel.wsSender.edit"), theme)
+                            .debug_selector(move || format!("ws-edit-{index}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.edit_frame(&edited, window, cx)
+                            })),
                     ),
             )
             .into_any_element()
@@ -862,7 +936,7 @@ impl WebSocketPanel {
             .flex()
             .flex_col()
             .font_family(MONO)
-            .when(self.state.frames().is_empty() && selected, |area| {
+            .when(self.state.frames.is_empty() && selected, |area| {
                 area.child(empty(lang.t("panel.noFrames"), theme))
             })
             .when(!selected, |area| {
@@ -931,6 +1005,23 @@ impl WebSocketPanel {
                     .flex_col()
                     .flex_none()
                     .justify_end()
+                    .items_center()
+                    // What is sent is not what is read here. A click sends it as text.
+                    .when(self.edits_binary.is_some(), |column| {
+                        column.child(
+                            div()
+                                .id("ws-binary")
+                                .debug_selector(|| "ws-binary".into())
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(theme.text)
+                                .child("base64 \u{d7}")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.edits_binary = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(send),
             )
     }
@@ -938,6 +1029,7 @@ impl WebSocketPanel {
 
 impl Render for WebSocketPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_frame_list();
         let theme = self.theme(window);
         div()
             .size_full()
@@ -964,7 +1056,9 @@ impl Render for WebSocketPanel {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{
+        Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
+    };
     use rever_core::traffic::RequestPatch;
 
     use super::*;
@@ -1015,12 +1109,9 @@ mod tests {
         }
     }
 
-    fn payloads(state: &PanelState) -> Vec<&str> {
-        state
-            .frames()
-            .iter()
-            .map(|frame| frame.payload_data.as_str())
-            .collect()
+    fn payloads(state: &PanelState) -> Vec<String> {
+        let frames = state.frames().into_iter();
+        frames.map(|frame| frame.payload_data.clone()).collect()
     }
 
     // ── connLabel ───────────────────────────────────────────────────────────
@@ -1208,7 +1299,7 @@ mod tests {
         let texts = |since| -> Vec<String> {
             frames_since(&store, "1", since)
                 .into_iter()
-                .map(|frame| frame.payload_data)
+                .map(|frame| frame.payload_data.clone())
                 .collect()
         };
         assert_eq!(texts(0), ["100", "200", "300"]);
@@ -1278,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn all_connections_gone_clears_selection_but_frames_stay_on_screen() {
+    fn frames_of_a_vanished_connection_stay_until_the_store_drops_them() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
         frame(&mut store, "a", WsDirection::Received, "hello", 5);
@@ -1287,15 +1378,54 @@ mod tests {
         assert_eq!(payloads(&state), ["hello"]);
         let generation = state.frames_generation();
 
-        store.clear();
-        let (changed, appended) = state.refresh(&store);
-        assert!(changed);
-        assert!(!appended);
+        // Newer requests push the connection out of the list, not out of the store.
+        for index in 0..LIST_LIMIT {
+            let id = format!("r{index}");
+            request(&mut store, &id, "https://x.example/", "Fetch", 6);
+        }
+        assert_eq!(state.refresh(&store), (true, false));
         assert_eq!(state.selected_id(), None);
         assert_eq!(state.selected_url(), None);
-        // 원본의 프레임 effect 는 선택이 없으면 비우기 전에 돌아간다.
         assert_eq!(payloads(&state), ["hello"]);
         assert_eq!(state.frames_generation(), generation);
+
+        store.clear();
+        assert_eq!(state.refresh(&store), (true, false));
+        assert!(state.frames.is_empty());
+        assert_eq!(state.refresh(&store), (false, false));
+    }
+
+    #[test]
+    fn a_frame_is_in_memory_once_and_goes_when_the_store_drops_it() {
+        const MB: usize = 1024 * 1024;
+        let mut store = TrafficStore::default();
+        socket(&mut store, "a", "wss://a.example/", 1);
+        let mut state = PanelState::default();
+        for ts in 1..=40 {
+            frame(&mut store, "a", WsDirection::Received, &"x".repeat(MB), ts);
+            state.refresh(&store);
+        }
+        let held = store.ws_frames("a", None);
+        let shown = state.frames();
+        assert!(shown.iter().eq(held.iter().copied()));
+        assert!(shown.iter().zip(held).all(|(a, b)| Arc::ptr_eq(a, b)));
+        drop(shown);
+        // Nobody asks the panel here, as when it is hidden: the memory is free all the same.
+        let newest = state.frames.last().unwrap().clone();
+        store.release_bodies();
+        assert_eq!(state.frames().len(), 4);
+        store.clear();
+        assert!(newest.upgrade().is_none());
+        // One that somebody still reads goes too, with those after it.
+        socket(&mut store, "a", "wss://a.example/", 1);
+        frame(&mut store, "a", WsDirection::Received, "loaded", 50);
+        frame(&mut store, "a", WsDirection::Received, "after", 51);
+        state.refresh(&store);
+        let loaded = state.frames()[0].clone();
+        store.clear();
+        state.refresh(&store);
+        assert!(state.frames.is_empty());
+        assert_eq!(loaded.payload_data, "loaded");
     }
 
     // ── selection + frame poll ──────────────────────────────────────────────
@@ -1354,7 +1484,7 @@ mod tests {
         let mut state = PanelState::default();
         state.refresh(&store);
         assert_eq!(state.frames().len(), 100);
-        assert_eq!(payloads(&state).first(), Some(&"31"));
+        assert_eq!(payloads(&state)[0], "31");
     }
 
     #[test]
@@ -1683,12 +1813,7 @@ mod tests {
     }
 
     fn shown(panel: &Entity<WebSocketPanel>, cx: &mut VisualTestContext) -> Vec<String> {
-        panel.read_with(cx, |panel, _| {
-            payloads(&panel.state)
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        })
+        panel.read_with(cx, |panel, _| payloads(&panel.state))
     }
 
     #[gpui::test]
@@ -1851,6 +1976,27 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_binary_frame_shows_its_text_where_it_is_text() {
+        let binary = |bytes: &[u8]| {
+            let payload = STANDARD.encode(bytes);
+            (frame_text(2, &payload).into_owned(), payload)
+        };
+        let json = "{\"op\":\"\u{d55c}\"}\n";
+        assert_eq!(binary(json.as_bytes()).0, json);
+        // Bytes and a character that was cut stay base64, and so does a text that is some.
+        for bytes in [&[1, 2, 3][..], &[0x7b, 0xed][..]] {
+            let (shown, payload) = binary(bytes);
+            assert_eq!(shown, payload);
+        }
+        assert_eq!(frame_text(1, "dGV4dA=="), "dGV4dA==");
+        // As much of a long one as of any other, wherever the cut goes through.
+        for start in ["", "a", "ab"] {
+            let long = format!("{start}{}", "\u{d55c}".repeat(4000));
+            assert_eq!(binary(long.as_bytes()).0, display_payload(&long));
+        }
+    }
+
     #[gpui::test]
     fn resend_button_resends_frame_with_its_binary_flag(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
@@ -1866,6 +2012,8 @@ mod tests {
         );
         let (panel, cx) = open_panel(cx, &store, &page);
         assert_eq!(shown(&panel, cx), ["from-b", "AQID"]);
+        assert!(cx.debug_bounds("ws-is-binary-1").is_some());
+        assert!(cx.debug_bounds("ws-is-binary-0").is_none());
         click(cx, "ws-resend-1");
         click(cx, "ws-resend-0");
         let sent = page.sent();
@@ -1884,6 +2032,68 @@ mod tests {
         );
         // 재전송은 작성란을 건드리지 않는다.
         assert_eq!(composer_text(&panel, cx), "");
+    }
+
+    #[gpui::test]
+    fn edited_binary_frame_goes_out_as_bytes_until_another_text_takes_its_place(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let binary = WsFrame {
+            direction: WsDirection::Sent,
+            opcode: 2,
+            payload_data: "AQID".into(),
+            timestamp: 30,
+            mask: None,
+        };
+        store.lock().unwrap().append_ws_frame("b", binary);
+        let (panel, cx) = open_panel(cx, &store, &page);
+        let sent = |page: &FakePage| {
+            let sent = page.sent();
+            let last = sent.last().unwrap();
+            (last.payload.clone(), last.as_binary)
+        };
+        click(cx, "ws-edit-1");
+        assert!(
+            cx.debug_bounds("ws-binary").is_some(),
+            "nothing says base64"
+        );
+        // An edit passes through text that is no whole base64.
+        cx.simulate_input("BAUG");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&page), ("AQIDBAUG".to_owned(), true));
+        cx.simulate_keystrokes("backspace backspace backspace backspace enter");
+        assert_eq!(sent(&page), ("AQID".to_owned(), true));
+        // Typed over the selection: `ping` is base64 too, and would be three other bytes.
+        cx.simulate_keystrokes("cmd-a p i n g enter");
+        assert_eq!(sent(&page), ("ping".to_owned(), false));
+        assert!(cx.debug_bounds("ws-binary").is_none(), "still says base64");
+        for pasted in ["pong", "{\"op\":1}", "A text"] {
+            click(cx, "ws-edit-1");
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.to_owned()));
+            cx.simulate_keystrokes("cmd-a cmd-v enter");
+            assert_eq!(sent(&page), (pasted.to_owned(), false));
+        }
+        click(cx, "ws-edit-1");
+        cx.simulate_keystrokes("cmd-a backspace");
+        cx.simulate_input("Ab");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&page), ("Ab".to_owned(), false));
+        // A text that begins like the frame cannot be told from an edit: the mark says so,
+        // and a click takes it off.
+        click(cx, "ws-edit-1");
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("Also");
+        click(cx, "ws-binary");
+        assert!(cx.debug_bounds("ws-binary").is_none());
+        click(cx, "ws-send");
+        assert_eq!(sent(&page), ("Also".to_owned(), false));
+        assert_eq!(composer_text(&panel, cx), "Also");
+        // A text frame after a binary one is text.
+        click(cx, "ws-edit-1");
+        click(cx, "ws-edit-0");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&page), ("from-b".to_owned(), false));
     }
 
     #[gpui::test]
@@ -1984,6 +2194,142 @@ mod tests {
         });
     }
 
+    /// Log frames on socket "b", one for each number, and tell the panel, as the host does.
+    fn tick(
+        numbers: std::ops::Range<u64>,
+        store: &Mutex<TrafficStore>,
+        panel: &Entity<WebSocketPanel>,
+        cx: &mut VisualTestContext,
+    ) {
+        for n in numbers {
+            let mut store = store.lock().unwrap();
+            let text = format!("tick-{n}");
+            frame(&mut store, "b", WsDirection::Received, &text, 100 + n);
+        }
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        cx.run_until_parked();
+    }
+
+    /// The frame at the top of the view, and how much of its row is scrolled out.
+    fn top(panel: &Entity<WebSocketPanel>, cx: &mut VisualTestContext) -> (String, Pixels) {
+        let frames = shown(panel, cx);
+        let top = panel.read_with(cx, |panel, _| panel.frame_list.logical_scroll_top());
+        (frames[top.item_ix].clone(), top.offset_in_item)
+    }
+
+    fn at_end(panel: &Entity<WebSocketPanel>, cx: &mut VisualTestContext) -> bool {
+        panel.read_with(cx, |panel, _| tail_list::at_end(&panel.frame_list))
+    }
+
+    /// Turn the wheel over the frames: up for more than zero.
+    fn wheel(cx: &mut VisualTestContext, y: f32) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(600.0), px(200.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(y))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_reader_keeps_the_frame_when_older_ones_go(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        for start in (0..2000).step_by(100) {
+            tick(start..start + 100, &store, &panel, cx);
+        }
+        assert!(at_end(&panel, cx));
+        wheel(cx, 110.0);
+        let reading = top(&panel, cx);
+        tick(2000..2050, &store, &panel, cx);
+        assert_eq!(shown(&panel, cx).first().unwrap(), "tick-50");
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.frame_list.item_count()),
+            2000
+        );
+        assert_eq!(top(&panel, cx), reading);
+        // Back at the end, the view follows again.
+        for _ in 0..20 {
+            wheel(cx, -150.0);
+        }
+        tick(2050..2060, &store, &panel, cx);
+        assert!(at_end(&panel, cx));
+    }
+
+    #[gpui::test]
+    fn a_reader_keeps_the_frame_when_the_store_runs_low_on_memory(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        for n in 0..100 {
+            let text = format!("{n} {}", "x".repeat(100 * 1024));
+            let mut store = store.lock().unwrap();
+            frame(&mut store, "b", WsDirection::Received, &text, 100 + n);
+        }
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        cx.run_until_parked();
+        wheel(cx, 110.0);
+        let reading = top(&panel, cx);
+        store.lock().unwrap().release_bodies();
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(shown(&panel, cx).len(), 40);
+        assert!(top(&panel, cx) == reading);
+    }
+
+    #[gpui::test]
+    fn a_click_is_for_the_frame_that_was_pressed_when_older_ones_go(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        // From the 34th on, each new frame takes the place of the oldest one.
+        let add = |n: u64, cx: &mut VisualTestContext| {
+            let text = format!("{n} {}", "x".repeat(1024 * 1024));
+            let mut capture = store.lock().unwrap();
+            frame(&mut capture, "b", WsDirection::Received, &text, 100 + n);
+            drop(capture);
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+            cx.run_until_parked();
+        };
+        for n in 0..40 {
+            add(n, cx);
+        }
+        // Press the button of the row `up` rows above the last one, a frame comes, release.
+        let press = |up: usize, cx: &mut VisualTestContext| {
+            let rows = panel.read_with(cx, |panel, _| panel.frame_list.item_count());
+            let selector: &'static str = format!("ws-resend-{}", rows - 1 - up).leak();
+            let at = cx.debug_bounds(selector).unwrap().center();
+            let (button, none) = (gpui::MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_down(at, button, none);
+            let n = 100 + page.sent().len() as u64 + up as u64;
+            add(n, cx);
+            cx.simulate_mouse_up(at, button, none);
+            cx.run_until_parked();
+        };
+        // At the end the new frame moved under the pointer: that is no click on it.
+        press(0, cx);
+        assert!(page.sent().is_empty());
+        // A reader's rows stay in place, so the frame pressed is the one that is sent.
+        wheel(cx, 300.0);
+        let last = shown(&panel, cx);
+        let pressed = last[last.len() - 1 - 8].clone();
+        press(8, cx);
+        assert_eq!(page.sent().len(), 1);
+        assert!(page.sent()[0].payload == pressed);
+    }
+
+    #[gpui::test]
+    fn sending_brings_a_reader_back_to_the_end(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        tick(0..100, &store, &panel, cx);
+        wheel(cx, 110.0);
+        assert!(!at_end(&panel, cx));
+        focus_composer(&panel, cx);
+        cx.simulate_input("ping");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(page.sent().len(), 1);
+        assert!(at_end(&panel, cx));
+    }
+
     #[gpui::test]
     fn rechecks_live_sockets_every_2_seconds_keeping_old_list_on_error(cx: &mut TestAppContext) {
         let (store, page) = (two_sockets(), FakePage::with_open(&[]));
@@ -2052,8 +2398,8 @@ mod tests {
             assert!(panel.state.connections().is_empty());
             assert_eq!(panel.state.selected_id(), None);
             assert_eq!(panel.state.live_label_key(), None);
-            // 선택이 사라져도 원본처럼 마지막 프레임은 목록에 남는다.
-            assert_eq!(panel.frame_list.item_count(), 1);
+            // The store dropped its frames, so they are gone here too.
+            assert_eq!(panel.frame_list.item_count(), 0);
         });
     }
 

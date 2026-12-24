@@ -8,6 +8,7 @@ mod client;
 pub(crate) mod collaborator;
 pub(crate) mod comparer;
 pub(crate) mod decoder;
+pub(crate) mod find;
 pub(crate) mod intruder;
 pub(crate) mod match_replace;
 mod page;

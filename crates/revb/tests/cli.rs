@@ -334,6 +334,222 @@ fn accepts_files_and_stdin_and_stops_on_failure() {
     );
 }
 
+/// A running app that is not above revb, so revb takes itself for an outside agent. It
+/// opens t5 for it and answers `browser_snapshot` with `page`.
+struct OutsideApp {
+    dir: TempDir,
+    _server: socket::ControlServer,
+    /// Stands in for the app's process.
+    process: std::process::Child,
+    calls: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+}
+
+impl Drop for OutsideApp {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl OutsideApp {
+    fn new(page: Value) -> Self {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let process = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let endpoint = json!({"socket": path, "token": SECRET, "version": env!("CARGO_PKG_VERSION"), "pid": process.id()});
+        std::fs::write(
+            dir.path().join("control-endpoint.json"),
+            endpoint.to_string(),
+        )
+        .unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let answer = move |call: socket::Call, _: Access| {
+            let args = call.args;
+            log.lock().unwrap().push((call.tool.clone(), args.clone()));
+            let text = |text: String| json!({"content":[{"type":"text","text":text}]});
+            let refused = |tool: &str| {
+                Reply::refused(
+                    "approval_required",
+                    rever_tool_profile::external_access::refusal_message(tool),
+                )
+            };
+            Reply::result(match (call.tool.as_str(), args["action"].as_str()) {
+                ("__catalog", _) if args["tool"] == "auth_dump" => return refused("auth_dump"),
+                ("__catalog", _) => json!({"version": "0", "closed": 104, "tools": [
+                    {"name":"echo","description":"Echo.","inputSchema":{"properties":{"tab":{}}}}
+                ]}),
+                ("browser_tabs", Some("open")) if args["url"] == "https://seventh.test/" => {
+                    json!({"isError":true,"content":[{"type":"text","text":"You already have 6 tabs open."}]})
+                }
+                ("browser_tabs", Some("open")) => text(format!(
+                    "opened background tab t5: {}\n0 * t1 user https://mail.test/ Mail\n1   t5 agent",
+                    args["url"].as_str().unwrap()
+                )),
+                ("browser_tabs", Some("close")) => text("closed tab t5".to_owned()),
+                ("browser_wait_for", _) => text(json!({"ready":true}).to_string()),
+                ("browser_snapshot", _) => page.clone(),
+                _ => return Reply::error("unexpected call"),
+            })
+        };
+        let _server = socket::serve(&path, SECRET, None, Arc::new(answer)).unwrap();
+        Self {
+            dir,
+            _server,
+            process,
+            calls,
+        }
+    }
+
+    /// `revb md <url>`: exit status, stdout, stderr and the calls it made.
+    fn md(&self, url: &str) -> (i32, String, String, Vec<(String, Value)>) {
+        self.calls.lock().unwrap().clear();
+        let env = [("REVER_NO_LAUNCH", "1")];
+        let (code, out, err) = run_code(&self.dir, &["md", url], "", &env);
+        (code, out, err, self.calls.lock().unwrap().clone())
+    }
+}
+
+fn page_with(title: &str, markdown: &str) -> Value {
+    json!({"content":[{"type":"text","text": format!(
+        "url: https://example.com/home\ntitle: {title}\n\n- text\n\n--- page markdown ---\n{markdown}\n"
+    )}]})
+}
+
+fn closed_t5() -> (String, Value) {
+    (
+        "browser_tabs".to_owned(),
+        json!({"action":"close","tab":"t5"}),
+    )
+}
+
+#[test]
+fn md_reads_an_own_tab_and_closes_it() {
+    let mut page = page_with("Example Domain", "# Example\n\nText");
+    let note = json!({"type":"text","text":"[popup] tab t6 opened https://pop.test/ (by the page in tab t5)"});
+    page["content"].as_array_mut().unwrap().push(note);
+    let app = OutsideApp::new(page);
+    let (code, out, err, calls) = app.md("https://example.com");
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.starts_with(
+            "# Example\n\nText\n\n[popup] the page opened a window (https://pop.test/)."
+        ),
+        "{out}"
+    );
+    assert!(
+        err.contains("url: https://example.com/home\n") && err.contains("title: Example Domain\n"),
+        "{err}"
+    );
+    let open = json!({"action":"open","url":"https://example.com"});
+    assert_eq!(calls.first(), Some(&("browser_tabs".to_owned(), open)));
+    // The window its page opened goes with it.
+    let close = |tab: &str| json!({"action":"close","tab":tab});
+    let closed: Vec<&Value> = calls
+        .iter()
+        .map(|(_, args)| args)
+        .filter(|a| a["action"] == "close")
+        .collect();
+    assert!(
+        closed.contains(&&close("t5")) && closed.contains(&&close("t6")),
+        "{closed:?}"
+    );
+    // Every other call names the new tab: one without it works on the user's.
+    assert!(calls.len() > 3, "{calls:?}");
+    for (tool, args) in calls[1..]
+        .iter()
+        .filter(|(_, args)| args["action"] != "close")
+    {
+        assert_eq!(args["tab"], "t5", "{tool} {args}");
+        assert_ne!(tool, "browser_navigate");
+    }
+}
+
+#[test]
+fn md_fails_when_the_page_does_not_load() {
+    let app = OutsideApp::new(page_with(
+        "Error loading page",
+        "Could not load the requested page: ConnectionFailure",
+    ));
+    let (code, out, err, calls) = app.md("https://down.test/");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(
+        err.contains("https://down.test/ did not load: Could not load the requested page"),
+        "{err}"
+    );
+    assert_eq!(calls.last(), Some(&closed_t5()));
+}
+
+#[test]
+fn md_closes_its_tab_after_an_error() {
+    let app = OutsideApp::new(
+        json!({"isError":true,"content":[{"type":"text","text":"the page does not answer"}]}),
+    );
+    let (code, out, err, calls) = app.md("https://example.com");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("revb: the page does not answer"), "{err}");
+    assert_eq!(calls.last(), Some(&closed_t5()));
+}
+
+#[test]
+fn md_gives_the_apps_answer_on_when_it_gets_no_tab() {
+    let app = OutsideApp::new(page_with("", ""));
+    let (code, out, err, calls) = app.md("https://seventh.test/");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert_eq!(err, "revb: You already have 6 tabs open.\n");
+    assert_eq!(calls.len(), 1, "no other tab is read instead: {calls:?}");
+}
+
+#[test]
+fn the_outside_catalog_counts_closed_tools_and_describe_says_one_is_closed() {
+    let app = OutsideApp::new(Value::Null);
+    let env = [("REVER_NO_LAUNCH", "1")];
+    let (_, out, _) = run_code(&app.dir, &["list"], "", &env);
+    assert!(
+        out.starts_with("echo\tEcho.\n104 more tools are closed to agents outside Rever."),
+        "{out}"
+    );
+    // The same for its flags, which need the schema.
+    for args in [
+        &["describe", "auth_dump"][..],
+        &["call", "auth_dump", "--origin", "x"],
+    ] {
+        let (code, out, err) = run_code(&app.dir, args, "", &env);
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert!(
+            err.contains("auth_dump is not open to outside agents."),
+            "{err}"
+        );
+    }
+    let (code, _, err) = run_code(&app.dir, &["describe", "nope"], "", &env);
+    assert_eq!(code, 1);
+    assert!(err.contains("no tool named nope. Run revb list"), "{err}");
+}
+
+#[test]
+fn broken_json_says_how_to_write_the_object() {
+    let (dir, _server) = fixture();
+    for args in [
+        // What is left of '{"tab": 2}' without the single quotes.
+        &["{tab:", "2}"][..],
+        &["{tab:2}"],
+        &["[1]"],
+        &["2"],
+    ] {
+        let args = [&["call", "echo"][..], args].concat();
+        let (out, err) = run(&dir, &args, "", false);
+        assert_eq!(out, "", "{args:?}");
+        for part in [
+            "must be one JSON object",
+            r#"browser_click '{"ref":"r12"}'"#,
+            "the shell",
+            "revb describe echo",
+        ] {
+            assert!(err.contains(part), "{args:?}: {err}");
+        }
+    }
+}
+
 #[test]
 fn preserves_text_and_formats_json_scalars() {
     let (dir, _server) = fixture();

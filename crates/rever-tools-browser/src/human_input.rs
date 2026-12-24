@@ -112,6 +112,14 @@ impl TabKey {
             _ => Self::Index(index),
         }
     }
+
+    /// Where the tab is in `tabs`, a list read later. `None` once it closed.
+    pub(crate) fn place_in(self, tabs: &[TabInfo]) -> Option<usize> {
+        match self {
+            Self::Number(number) => tabs.iter().position(|tab| tab.number == number),
+            Self::Index(index) => (index < tabs.len()).then_some(index),
+        }
+    }
 }
 
 /// The selected tab's key, or `None` when the backend cannot list tabs.
@@ -245,11 +253,15 @@ impl HumanInput {
     pub(crate) async fn hold_tab(
         &self,
         browser: &dyn Browser,
-        tab: Option<usize>,
+        tab: Option<TabKey>,
     ) -> Result<TabHold, String> {
         let mut tabs = browser.tabs().await.unwrap_or_default();
-        let selected = |tabs: &[TabInfo]| tabs.iter().position(|tab| tab.active);
-        let input = if tab.is_none() || tab == selected(&tabs) {
+        // The tab may have moved since the call resolved it, and while the call waits.
+        let place = |tabs: &[TabInfo]| match tab {
+            Some(tab) => tab.place_in(tabs),
+            None => tabs.iter().position(|tab| tab.active),
+        };
+        let input = if tab.is_none() || place(&tabs).is_some_and(|index| tabs[index].active) {
             let input = self.wait(Lane::Input).await?;
             // The selected tab could change while this call waited.
             tabs = browser.tabs().await.unwrap_or_default();
@@ -257,8 +269,8 @@ impl HumanInput {
         } else {
             None
         };
-        let index = tab.or(selected(&tabs));
-        let key = index.map(|index| TabKey::at(&tabs, index));
+        let index = place(&tabs);
+        let key = index.map(|index| TabKey::at(&tabs, index)).or(tab);
         let tab = match key {
             Some(key) => Some(self.wait(Lane::Tab(key)).await?),
             None => None,
@@ -580,7 +592,7 @@ impl HumanInput {
         key: &str,
         modifiers: &[&str],
         repeat: Option<f64>,
-        tab: Option<usize>,
+        tab: Option<TabKey>,
     ) -> Result<Before, String> {
         // The user's clipboard stays out of an outside agent's reach both ways.
         if is_external() && clipboard_chord(key, modifiers) {

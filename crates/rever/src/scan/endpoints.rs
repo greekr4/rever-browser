@@ -55,7 +55,8 @@ fn is_non_page_asset(url: &str) -> bool {
 fn json_array(text: &str) -> Option<Vec<Value>> {
     let start = text.find('[')?;
     let end = text.rfind(']')?;
-    let array: Vec<Value> = serde_json::from_str(&text[start..=end]).ok()?;
+    // The last `]` can stand before the first `[`.
+    let array: Vec<Value> = serde_json::from_str(text.get(start..=end)?).ok()?;
     Some(array)
 }
 
@@ -676,6 +677,12 @@ mod tests {
     use rever_core::traffic::StoredRequest;
 
     use super::*;
+
+    #[test]
+    fn json_array_with_brackets_in_the_wrong_order_is_none() {
+        assert_eq!(json_array("see the list] pages: ["), None);
+        assert_eq!(json_array("pages: [1] end"), Some(vec![Value::from(1)]));
+    }
 
     #[test]
     fn every_kind_of_call_is_probed_and_no_static_file() {

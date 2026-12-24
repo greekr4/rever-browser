@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_analysis::har_build::to_headers;
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
-use rever_core::traffic::{ListFilter, StoredRequest};
+use rever_core::traffic::{ListFilter, MAX_IMPORTED_BODY_BYTES, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde::Serialize;
@@ -453,7 +453,7 @@ fn import_har(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let range = times().min().zip(times().max());
     let imported = result.entries.len();
 
-    store(ctx).import_requests(result.entries);
+    let left_out = store(ctx).import_requests(result.entries);
 
     let time_range = match range {
         Some((first, last)) => json!([
@@ -462,7 +462,7 @@ fn import_har(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         ]),
         None => Value::Null,
     };
-    ok_pretty(&json!({
+    let mut reply = json!({
         "importId": import_id,
         "creator": result.creator,
         "imported": imported,
@@ -476,7 +476,15 @@ fn import_har(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             "Only what the HAR recorded: bodies the exporter dropped or truncated stay missing.",
             "grep_scripts / list_scripts search live capture only; get_request-based tools (resolve_source, request_diff, export_client) work on imports."
         ]
-    }))
+    });
+    if left_out > 0 {
+        let limit = MAX_IMPORTED_BODY_BYTES / (1024 * 1024);
+        let note = format!(
+            "{left_out} (all imports together keep {limit} MB of bodies: this one had its turn first, in the order of the file)"
+        );
+        set(&mut reply, "bodiesLeftOut", note);
+    }
+    ok_pretty(&reply)
 }
 
 #[cfg(test)]
@@ -1215,6 +1223,35 @@ mod tests {
             !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()),
             "{id}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_import_says_how_many_bodies_were_left_out() {
+        let ctx = ToolContext::for_tests();
+        lock(&ctx.traffic).import_requests(vec![StoredRequest {
+            request_id: "har:old:0".to_owned(),
+            request_post_data: Some("x".repeat(MAX_IMPORTED_BODY_BYTES)),
+            ..StoredRequest::default()
+        }]);
+        let file = TempFile::new(
+            "new.har",
+            br#"{"log":{"entries":[{"request":{"url":"https://a.test/","postData":{"text":"a=1"}}}]}}"#,
+        );
+        let out = call_json(
+            &ImportHar,
+            &ctx,
+            json!({ "path": file.path(), "label": "n" }),
+        )
+        .await;
+        let note = out["bodiesLeftOut"].as_str().unwrap();
+        assert!(
+            note.starts_with("1 (all imports together keep 128 MB"),
+            "{note}"
+        );
+        let store = lock(&ctx.traffic);
+        let body = |id| store.get(id).unwrap().request_post_data.clone();
+        assert_eq!(body("har:n:0").as_deref(), Some("a=1"));
+        assert_eq!(body("har:old:0"), None);
     }
 
     #[tokio::test]

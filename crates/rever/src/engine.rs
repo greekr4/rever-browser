@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 
 use dpi::PhysicalSize;
 use image::RgbaImage;
+use rever_core::kept_file;
 use servo::{
     ConsoleLogLevel, CookieSource, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize,
-    EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, InputEventId, InputEventResult,
-    JSValue, JavaScriptEvaluationError, Notification, PermissionFeature, PermissionRequest,
-    PrefValue, RenderingContext, Servo, ServoBuilder, ServoDelegate, SoftwareRenderingContext,
-    Theme, UserContentManager, UserScript, WebDriverCommandMsg, WebDriverFrameId,
-    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebResourceLoad, WebView, WebViewBuilder,
-    WebViewDelegate, WebViewId,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent, InputEvent, InputEventId,
+    InputEventResult, JSValue, JavaScriptEvaluationError, Key, KeyState, Modifiers, Notification,
+    PermissionFeature, PermissionRequest, PrefValue, RenderingContext, Servo, ServoBuilder,
+    ServoDelegate, SoftwareRenderingContext, Theme, UserContentManager, UserScript,
+    WebDriverCommandMsg, WebDriverFrameId, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel;
 use servo_base::id::BrowsingContextId;
@@ -205,6 +206,61 @@ type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
 /// such control, so `None` means the input method is composing somewhere the engine
 /// cannot (a contenteditable editing host), and preedit text must not be inserted.
 type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
+
+/// Whether a page holds text somebody typed, which is lost with the page. Shared by the
+/// page, which sees the input, and its delegate, which hears of the page.
+#[derive(Default)]
+struct Typing {
+    /// The text field of this page that has the focus. [`ImeControl`] is one for all tabs:
+    /// a field in another tab takes its place, while the one here keeps the focus.
+    field: Cell<Option<EmbedderControlId>>,
+    /// Text went into a field of the document shown.
+    typed: Cell<bool>,
+    /// The document before this one held typed text. Servo keeps it for going back.
+    left: Cell<bool>,
+    /// Where the document shown is in the history of the tab.
+    at: Cell<usize>,
+}
+
+impl Typing {
+    fn input(&self, event: &InputEvent) {
+        if counts_as_typing(event, self.field.get().is_some()) {
+            self.typed.set(true);
+        }
+    }
+
+    /// Another document is shown: what was typed stays in the one before it.
+    fn started(&self) {
+        self.left.set(self.typed.take());
+    }
+
+    /// Going back may show the kept document with its text again, which no start reports.
+    /// One that was not kept starts, and has no text then.
+    fn history(&self, at: usize) {
+        if at < self.at.replace(at) && self.left.get() {
+            self.typed.set(true);
+        }
+    }
+}
+
+/// Whether `event` puts text into the focused field of a page: a character key that is no
+/// shortcut, or what an input method composes.
+fn counts_as_typing(event: &InputEvent, in_text_field: bool) -> bool {
+    in_text_field
+        && match event {
+            InputEvent::Keyboard(key) => {
+                let key = &key.event;
+                key.state == KeyState::Down
+                    && matches!(key.key, Key::Character(_))
+                    && !key
+                        .modifiers
+                        .intersects(Modifiers::CONTROL | Modifiers::META)
+            }
+            InputEvent::Ime(ImeEvent::Composition(composed)) => !composed.data.is_empty(),
+            _ => false,
+        }
+}
+
 /// Decides each HTTP request before it is sent; dropping the load sends it.
 /// The app's request hook: the requesting tab's [`webview_key`] (`None` for a load
 /// no tab sent, such as a beacon) and the load.
@@ -232,6 +288,7 @@ struct Delegate {
     page_loads: PageLoads,
     notifications: Rc<Cell<bool>>,
     ime_control: ImeControl,
+    typing: Rc<Typing>,
 }
 
 impl Delegate {
@@ -262,6 +319,7 @@ impl WebViewDelegate for Delegate {
         let Some(scripts) = parent.user_content_manager() else {
             return;
         };
+        let typing = Rc::<Typing>::default();
         let webview = request
             .builder(context.clone())
             .user_content_manager(scripts.clone())
@@ -277,6 +335,7 @@ impl WebViewDelegate for Delegate {
                 page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
+                typing: typing.clone(),
             }))
             .build();
         // A scan tab's window is the scan's from its first request on: the app hears of
@@ -294,6 +353,7 @@ impl WebViewDelegate for Delegate {
             framed: ShownFrames::default(),
             frames,
             input_at: Cell::new(None),
+            typing,
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -321,6 +381,7 @@ impl WebViewDelegate for Delegate {
         // elsewhere (a contenteditable, which shows no such control) is handled differently.
         if let EmbedderControl::InputMethod(ref ime) = control {
             self.ime_control.set(Some(ime.id()));
+            self.typing.field.set(Some(ime.id()));
         }
         // Dropping a control answers it with "dismissed", so it is kept for the app.
         self.controls.borrow_mut().push((self.tab, control));
@@ -328,8 +389,10 @@ impl WebViewDelegate for Delegate {
 
     fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
         // The focused text control was blurred: later composition is in a contenteditable.
-        if self.ime_control.get() == Some(id) {
-            self.ime_control.set(None);
+        for focused in [&*self.ime_control, &self.typing.field] {
+            if focused.get() == Some(id) {
+                focused.set(None);
+            }
         }
     }
 
@@ -345,6 +408,7 @@ impl WebViewDelegate for Delegate {
     fn notify_load_status_changed(&self, webview: WebView, status: servo::LoadStatus) {
         self.page_loads.status(webview_key(webview.id()), status);
         if matches!(status, servo::LoadStatus::Started) {
+            self.typing.started();
             self.push(EngineEvent::LoadStarted(self.tab));
         }
     }
@@ -362,6 +426,10 @@ impl WebViewDelegate for Delegate {
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         self.page_loads.shows(webview_key(webview.id()), &url);
         self.push(EngineEvent::Url(self.tab, url.into()));
+    }
+
+    fn notify_history_changed(&self, _: WebView, _: Vec<Url>, at: usize) {
+        self.typing.history(at);
     }
 
     // Only the notification permission is answered here; any other request is dropped,
@@ -621,6 +689,7 @@ struct Page {
     frames: Rc<PageFrames>,
     /// When the page last got input, of the user or of an agent.
     input_at: Cell<Option<std::time::Instant>>,
+    typing: Rc<Typing>,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
@@ -692,6 +761,84 @@ pub struct Engine {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Servo's memory report, left here by its reply until the next pump.
     memory: Arc<Mutex<Option<MemoryReport>>>,
+    /// The last field, so it goes after Servo has ended and written the files.
+    logins: LoginCopies,
+}
+
+/// What Servo keeps the user logged in with, and where a copy of it waits while it is
+/// written. Servo writes these in place when it ends, so a full disk or a forced quit in
+/// that moment leaves half a file.
+fn login_files(profile_dir: &std::path::Path) -> [(std::path::PathBuf, std::path::PathBuf); 2] {
+    ["cookie_jar.json", "auth_cache.json"].map(|name| {
+        let copy = profile_dir.join(format!("{name}.before-quit"));
+        (profile_dir.join(name), copy)
+    })
+}
+
+/// Whether the file holds JSON. False without a file.
+fn is_whole(file: &std::path::Path) -> bool {
+    matches!(
+        kept_file::read_json::<serde::de::IgnoredAny>(file),
+        Ok(Some(_))
+    )
+}
+
+/// To be called before Servo reads the login files in `profile_dir`: it takes a broken one
+/// for empty and writes over it at the next quit. A broken file gets another name, and the
+/// copy from before the last quit takes its place. Returns the new names of the files that
+/// have no such copy.
+pub fn keep_unreadable_logins(profile_dir: &std::path::Path) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (file, copy) in login_files(profile_dir) {
+        if is_whole(&file) {
+            let _ = std::fs::remove_file(copy);
+            continue;
+        }
+        let aside = match kept_file::set_aside(&file) {
+            Ok(aside) => aside,
+            Err(error) => {
+                eprintln!("rever: {}: {error}", file.display());
+                continue;
+            }
+        };
+        // Also without a broken file: the app may have ended after it got its new name.
+        let restored = is_whole(&copy) && std::fs::rename(&copy, &file).is_ok();
+        if let Some(aside) = &aside {
+            eprintln!("rever: a login file is now {aside}, restored: {restored}");
+        }
+        lost.extend(aside.filter(|_| !restored));
+    }
+    lost
+}
+
+/// The copies of the login files, there only while Servo ends.
+struct LoginCopies(std::path::PathBuf);
+
+impl LoginCopies {
+    fn make(&self) {
+        for (file, copy) in login_files(&self.0) {
+            // Without a file there is nothing to lose yet.
+            let _ = std::fs::copy(file, copy);
+        }
+    }
+}
+
+impl Drop for LoginCopies {
+    fn drop(&mut self) {
+        for (file, copy) in login_files(&self.0) {
+            let on_disk = || std::fs::File::open(&file).and_then(|file| file.sync_all());
+            if is_whole(&file) && on_disk().is_ok() {
+                let _ = std::fs::remove_file(copy);
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Servo is a field, so it ends after this.
+        self.logins.make();
+    }
 }
 
 impl Engine {
@@ -709,6 +856,7 @@ impl Engine {
         // Servo's TLS stack needs a process-wide crypto provider; GPUI may have installed one already.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let _ = std::fs::create_dir_all(&profile_dir);
+        let logins = LoginCopies(profile_dir.clone());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let proxy = crate::profile_windows::engine_proxy().unwrap_or_default();
         // `mask-image` parses only with this on; icon sets (Wikipedia's among them) draw
@@ -782,6 +930,7 @@ impl Engine {
             dark: false,
             wake,
             memory: Arc::default(),
+            logins,
         }
     }
 
@@ -836,6 +985,7 @@ impl Engine {
             rever_inject::visualizer::VISUALIZER_INIT_SCRIPT.to_owned(),
             None,
         )));
+        let typing = Rc::<Typing>::default();
         let mut builder = WebViewBuilder::new(&self.servo, context.clone());
         // Asked of Servo before the page: no script of it runs ahead of the copy.
         if let Some(source) = session_of.and_then(|tab| self.page(tab)) {
@@ -856,6 +1006,7 @@ impl Engine {
                 page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
                 ime_control: self.ime_control.clone(),
+                typing: typing.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
@@ -870,6 +1021,7 @@ impl Engine {
             framed: ShownFrames::default(),
             frames,
             input_at: Cell::new(None),
+            typing,
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -971,6 +1123,23 @@ impl Engine {
         Some(webview_key(self.page(id)?.webview.id()))
     }
 
+    /// Make the tab one of the running scan's: the request hook judges what it sends
+    /// ([`rever_scope::fence::is_scan_tab`]). `worker` is the session that acts there.
+    pub fn enrol_scan_tab(&self, id: TabId, worker: Option<&rever_tools_api::caller::AgentId>) {
+        let Some(page) = self.page(id) else {
+            return;
+        };
+        let key = webview_key(page.webview.id());
+        rever_scope::fence::add_scan_tab(key);
+        if let Some(worker) = worker {
+            rever_scope::fence::add_worker_tab(worker.as_str(), key);
+        }
+        // A page it shows already: the hook sees the later ones.
+        if let Some(url) = page.webview.url() {
+            rever_scope::fence::add_scan_page(url.as_str());
+        }
+    }
+
     /// Whether the tab's page finished loading, or its load was stopped. A tab that is
     /// gone has not.
     pub fn loaded(&self, id: TabId) -> bool {
@@ -980,6 +1149,21 @@ impl Engine {
                 servo::LoadStatus::Complete | servo::LoadStatus::Stopped
             )
         })
+    }
+
+    /// Whether somebody typed text into a field of the document the tab shows: closing
+    /// the page would lose it.
+    pub fn typed(&self, id: TabId) -> bool {
+        self.page(id).is_some_and(|page| page.typing.typed.get())
+    }
+
+    /// The tab whose page has this [`webview_key`].
+    pub fn tab_of(&self, key: u64) -> Option<TabId> {
+        let page = self
+            .pages
+            .iter()
+            .find(|page| webview_key(page.webview.id()) == key)?;
+        Some(page.id)
     }
 
     fn page(&self, id: TabId) -> Option<&Page> {
@@ -1314,6 +1498,8 @@ impl Engine {
     pub fn reload(&self, id: TabId) {
         if let Some(page) = self.page(id) {
             self.page_loads.reloads(webview_key(page.webview.id()));
+            // Servo does not report the next document as started then.
+            page.typing.typed.set(false);
             page.webview.reload();
         }
     }
@@ -1517,6 +1703,7 @@ impl Engine {
     pub fn input(&self, id: TabId, event: InputEvent) {
         if let Some(page) = self.page(id) {
             page.input_at.set(Some(std::time::Instant::now()));
+            page.typing.input(&event);
             page.frames.set_slow(false);
             page.webview.notify_input_event(event);
         }
@@ -1529,6 +1716,7 @@ impl Engine {
             let sent = events
                 .into_iter()
                 .map(|event| {
+                    page.typing.input(&event);
                     let press = matches!(&event, InputEvent::MouseButton(button)
                         if button.action == servo::MouseButtonAction::Down);
                     (page.webview.notify_input_event(event), press)
@@ -1584,7 +1772,7 @@ fn favicon_rgba(image: &servo::Image) -> Option<RgbaImage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rever_core::traffic::StoredRequest;
 
     use super::*;
@@ -1598,6 +1786,78 @@ mod tests {
         let mut even = vec![3, 4, 1, 2];
         flip_rows(&mut even, 2);
         assert_eq!(even, [1, 2, 3, 4]);
+    }
+
+    // Servo once read half a cookie jar as an empty one and wrote over it at the next quit.
+    #[test]
+    fn unreadable_login_files_get_another_name_before_servo_reads_them() {
+        let dir = std::env::temp_dir().join(format!("rever-login-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(keep_unreadable_logins(&dir).is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (jar, auth) = (dir.join("cookie_jar.json"), dir.join("auth_cache.json"));
+        std::fs::write(&jar, r#"{"version":1,"cookies_map":{"a.test":[{"coo"#).unwrap();
+        std::fs::write(&auth, r#"{"version":1,"entries":{}}"#).unwrap();
+
+        let asides = keep_unreadable_logins(&dir);
+        let [aside] = asides.as_slice() else {
+            panic!("{asides:?}");
+        };
+        assert!(aside.starts_with("cookie_jar.json.broken-"), "{aside}");
+        let kept = std::fs::read_to_string(dir.join(aside)).unwrap();
+        assert!(kept.ends_with(r#"[{"coo"#));
+        assert!(!jar.exists() && auth.exists());
+        assert!(keep_unreadable_logins(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_quit_that_leaves_half_a_login_file_costs_no_logins() {
+        let dir = std::env::temp_dir().join(format!("rever-login-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("cookie_jar.json");
+        let names = || {
+            let entries = std::fs::read_dir(&dir).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = names.collect();
+            names.sort();
+            names
+        };
+        let quit = |written: &str| {
+            let copies = LoginCopies(dir.clone());
+            copies.make();
+            std::fs::write(&jar, written).unwrap();
+        };
+        std::fs::write(&jar, r#"{"jar":1}"#).unwrap();
+        quit(r#"{"jar":2}"#);
+        assert_eq!(names(), ["cookie_jar.json"]);
+
+        quit(r#"{"jar":"#);
+        assert_eq!(names(), ["cookie_jar.json", "cookie_jar.json.before-quit"]);
+        // The user has the logins, so there is nothing to tell. The broken file stays.
+        assert!(keep_unreadable_logins(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(&jar).unwrap(), r#"{"jar":2}"#);
+        let [_, aside]: [String; 2] = names().try_into().unwrap();
+        assert!(aside.starts_with("cookie_jar.json.broken-"), "{aside}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(aside)).unwrap(),
+            r#"{"jar":"#
+        );
+
+        // The app ended before the copy was in its place.
+        std::fs::rename(&jar, dir.join("cookie_jar.json.before-quit")).unwrap();
+        assert!(keep_unreadable_logins(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(&jar).unwrap(), r#"{"jar":2}"#);
+        assert_eq!(names().len(), 2);
+
+        // The app was killed before Servo wrote: the file is the newer or the same one.
+        LoginCopies(dir.clone()).make();
+        assert_eq!(names().len(), 2);
+        std::fs::copy(&jar, dir.join("cookie_jar.json.before-quit")).unwrap();
+        assert!(keep_unreadable_logins(&dir).is_empty());
+        assert_eq!(names().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1625,6 +1885,62 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["opened", "address", "first", "icon", "second"]);
+    }
+
+    fn key_event(state: KeyState, key: Key, held: Modifiers) -> InputEvent {
+        InputEvent::Keyboard(servo::KeyboardEvent::new_without_event(
+            state,
+            key,
+            servo::Code::Unidentified,
+            servo::Location::Standard,
+            held,
+            false,
+            false,
+        ))
+    }
+
+    #[test]
+    fn only_text_that_goes_into_a_field_counts_as_typing() {
+        let letter = || Key::Character("c".to_owned());
+        let down = |held| key_event(KeyState::Down, letter(), held);
+        let composes = |state, data: &str| {
+            InputEvent::Ime(ImeEvent::Composition(servo::CompositionEvent {
+                state,
+                data: data.to_owned(),
+            }))
+        };
+        let arrow = Key::Named(servo::NamedKey::ArrowLeft);
+        for (what, event, counts) in [
+            ("a letter", down(Modifiers::empty()), true),
+            ("Shift and a letter", down(Modifiers::SHIFT), true),
+            ("a letter with an accent", down(Modifiers::ALT), true),
+            ("Cmd+C", down(Modifiers::META), false),
+            ("Ctrl+C", down(Modifiers::CONTROL), false),
+            (
+                "a key let go",
+                key_event(KeyState::Up, letter(), Modifiers::empty()),
+                false,
+            ),
+            (
+                "an arrow key",
+                key_event(KeyState::Down, arrow, Modifiers::empty()),
+                false,
+            ),
+            (
+                "text of an input method",
+                composes(servo::CompositionState::Update, "\u{d558}"),
+                true,
+            ),
+            (
+                "an input method that starts",
+                composes(servo::CompositionState::Start, ""),
+                false,
+            ),
+        ] {
+            assert_eq!(counts_as_typing(&event, true), counts, "{what}");
+            // Without a field a letter is a shortcut of the page.
+            assert!(!counts_as_typing(&event, false), "{what}, no field");
+        }
     }
 
     #[test]
@@ -1717,12 +2033,12 @@ mod tests {
 
     /// Pages as the app runs them, but without a window: Servo is pumped and every
     /// frame it reports is painted. Servo starts once in a process, so one test owns this.
-    struct Headless {
+    pub(crate) struct Headless {
         engine: Engine,
         /// The page the frames and the scripts are of: the one opened last.
         tab: TabId,
         /// The last frame Servo reported, which is what the window would show.
-        shown: Option<RgbaImage>,
+        pub(crate) shown: Option<RgbaImage>,
         cursor_events: usize,
         /// Files for the next file picker, and whether one took the last ones.
         armed: Vec<std::path::PathBuf>,
@@ -1755,7 +2071,7 @@ mod tests {
             }
         }
 
-        fn open(&mut self, html: &str) {
+        pub(crate) fn open(&mut self, html: &str) {
             let file = self.dir.0.join(format!("page{}.html", self.tab.0));
             std::fs::write(&file, html).unwrap();
             let url = Url::from_file_path(&file).unwrap();
@@ -1764,7 +2080,7 @@ mod tests {
         }
 
         /// Pump until `done`, for ten seconds at most. True when `done`.
-        fn spin(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+        pub(crate) fn spin(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
             let started = std::time::Instant::now();
             while !done(self) {
                 if started.elapsed() > std::time::Duration::from_secs(10) {
@@ -1859,6 +2175,11 @@ mod tests {
                     self.engine.back(self.tab);
                     let _ = answer.send(Ok(()));
                 }
+                Command::Cookies(url, answer) => {
+                    let cookies = self.engine.cookies(Url::parse(&url).unwrap());
+                    let cookies = cookies.iter().map(crate::bridge::from_engine_cookie);
+                    let _ = answer.send(Ok(cookies.collect()));
+                }
                 Command::Viewport(answer) => {
                     let size = self.engine.size(self.tab).unwrap_or_default();
                     let _ = answer.send(Ok((size.width, size.height)));
@@ -1880,7 +2201,7 @@ mod tests {
             }
         }
 
-        fn evaluate(&mut self, script: &str) -> String {
+        pub(crate) fn evaluate(&mut self, script: &str) -> String {
             let answer = Rc::new(RefCell::new(None));
             let slot = answer.clone();
             self.engine
@@ -2148,6 +2469,92 @@ mod tests {
         }
         let site = csp_site("");
         assert_eq!(run_page_tools(page, &site), expected("ran"), "no CSP");
+    }
+
+    /// Text typed into a field marks its tab and no other one, until the tab shows
+    /// another document.
+    fn a_new_page_clears_the_typed_mark(page: &mut Headless) {
+        let site = Url::parse(&csp_site("")).unwrap();
+        let open = |page: &mut Headless| {
+            let size = PhysicalSize::new(400, 300);
+            page.tab = page.engine.open(site.clone(), size).unwrap();
+            assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+            page.tab
+        };
+        let letter = || {
+            [KeyState::Down, KeyState::Up]
+                .map(|state| key_event(state, Key::Character("a".into()), Modifiers::empty()))
+        };
+        // The page takes a key with its next frame. Without a field in use it is a shortcut,
+        // and has to be over before a field gets the focus, or it goes there.
+        let press_shortcut = |page: &mut Headless| {
+            page.engine.tool_input(page.tab, letter().into());
+            let handled = |page: &Headless| {
+                let key = page.engine.webview_u64(page.tab)?;
+                Some(!page.engine.page_loads.get(key)?.input_waits)
+            };
+            assert!(page.spin(|page| handled(page) == Some(true)), "key lost");
+        };
+        let type_letter = |page: &mut Headless| {
+            for event in letter() {
+                page.engine.input(page.tab, event);
+            }
+        };
+        let field_focused = |page: &Headless| {
+            let shown = page.engine.page(page.tab);
+            shown.is_some_and(|shown| shown.typing.field.get().is_some())
+        };
+        let focus = |page: &mut Headless| {
+            page.evaluate("document.getElementById('q').focus()");
+            assert!(page.spin(field_focused), "no field took the focus");
+        };
+        const VALUE: &str = "document.getElementById('q').value";
+
+        let first = open(page);
+        press_shortcut(page);
+        assert!(!page.engine.typed(first));
+        focus(page);
+        assert!(!page.engine.typed(first));
+
+        // Another tab has a field in use for a while. The one here keeps the focus.
+        let second = open(page);
+        press_shortcut(page);
+        assert!(!page.engine.typed(second), "a field of another tab counted");
+        focus(page);
+        page.evaluate("document.activeElement.blur()");
+        assert!(
+            page.spin(|page| !field_focused(page)),
+            "the field kept the focus"
+        );
+        page.tab = first;
+        type_letter(page);
+        assert!(page.engine.typed(first));
+        assert!(!page.engine.typed(second));
+        answers(page, VALUE, "a").unwrap();
+        page.engine.close(second);
+        assert!(!page.engine.typed(second));
+
+        // Another address, and later the same page again: only one is reported as a start.
+        page.engine.load(first, site.join("/next").unwrap());
+        assert!(
+            page.spin(|page| !page.engine.typed(first)),
+            "the next page has text of the one before it"
+        );
+        let next = "document.readyState + location.pathname";
+        answers(page, next, "complete/next").unwrap();
+        assert!(!page.engine.typed(first));
+        // Back to the page that was left: Servo kept it, and the text in it.
+        page.engine.back(first);
+        answers(page, VALUE, "a").unwrap();
+        assert!(
+            page.spin(|page| page.engine.typed(first)),
+            "the text that came back is not known"
+        );
+        page.engine.reload(first);
+        assert!(!page.engine.typed(first));
+        answers(page, VALUE, "").unwrap();
+        assert!(!page.engine.typed(first));
+        page.engine.close(first);
     }
 
     /// A tab that has just opened has no document for a script yet. That answers as
@@ -2795,6 +3202,10 @@ mod tests {
         an_animation_shorter_than_a_frame_keeps_moving(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_server_action_is_a_call_of_its_own_sent_and_held(&mut page);
+        a_form_that_deletes_is_held_in_a_tab_of_the_scan(&mut page);
+        a_redirect_is_judged_by_the_address_it_leads_to(&mut page);
+        a_page_write_is_judged_by_what_it_carries(&mut page);
+        a_tab_is_the_scans_once_a_session_of_it_acts_there(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
@@ -2808,8 +3219,10 @@ mod tests {
         a_page_that_cannot_wait_is_loaded_again_on_the_way_back(&mut page);
         a_page_left_for_good_is_closed(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
+        the_storage_panel_reads_and_changes_the_page(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
+        a_new_page_clears_the_typed_mark(&mut page);
         the_first_gesture_in_a_page_enters_its_target_and_nothing_else(&mut page);
         a_scrolled_page_shows_the_text_on_the_screen(&mut page);
         an_upload_is_seen_where_no_input_of_the_page_holds_the_file(&mut page);
@@ -2818,11 +3231,28 @@ mod tests {
         a_script_before_the_first_document_is_tried_again(&mut page);
         a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
         a_texture_upload_reads_only_its_bytes_from_the_offset(&mut page);
+        crate::shell::find::tests::finds_text_on_a_page(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(crate::intercept::tests::held_body_reads());
+        the_login_files_are_written_when_the_engine_ends(page);
+    }
+
+    fn the_login_files_are_written_when_the_engine_ends(page: Headless) {
+        use std::os::unix::fs::PermissionsExt;
+        let Headless { engine, dir, .. } = page;
+        let profile = dir.0.join("profile");
+        let jar = profile.join("cookie_jar.json");
+        std::fs::write(&jar, "{}").unwrap();
+        std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(engine);
+        assert_ne!(std::fs::read_to_string(&jar).unwrap(), "{}");
+        let mode = std::fs::metadata(&jar).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Servo has ended by then, so the copy is not needed any more.
+        assert!(!profile.join("cookie_jar.json.before-quit").exists());
     }
 
     /// A site whose `/db` page opens an IndexedDB database and then says `open` in
@@ -3600,7 +4030,7 @@ mod tests {
     }
 
     /// What the page's first script left in `window.first`.
-    fn first_read(page: &mut Headless) -> String {
+    pub(crate) fn first_read(page: &mut Headless) -> String {
         let mut read = String::new();
         let started = std::time::Instant::now();
         while started.elapsed() < std::time::Duration::from_secs(10) {
@@ -3669,6 +4099,30 @@ mod tests {
         assert_eq!(page.evaluate(READ), r#"Ok(String("v v"))"#);
         for (tab, _) in tabs {
             page.engine.close(tab);
+        }
+    }
+
+    /// The storage panel's scripts on a page that has a storage and on one that has none.
+    fn the_storage_panel_reads_and_changes_the_page(page: &mut Headless) {
+        use crate::storage_host::tests::{use_a_real_page, use_a_written_popup};
+        let bare = "data:text/html,<script>window.first = 'set'</script>".to_owned();
+        for (url, stores) in [(format!("{}/set", storage_site()), true), (bare, false)] {
+            let address = Url::parse(&url).unwrap();
+            let tab = page.engine.open(address, PhysicalSize::new(400, 300));
+            page.tab = tab.unwrap();
+            assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+            page.through_bridge(|browser| use_a_real_page(browser, stores));
+            if stores {
+                let opener = page.tab;
+                page.evaluate("window.open('').document.write('<p>popup'); 1");
+                let popup = |page: &Headless| page.engine.pages.last().map(|page| page.id);
+                assert!(page.spin(|page| popup(page) != Some(opener)), "no popup");
+                page.tab = popup(page).unwrap();
+                page.through_bridge(|browser| use_a_written_popup(browser, url));
+                page.engine.close(page.tab);
+                page.tab = opener;
+            }
+            page.engine.close(page.tab);
         }
     }
 
@@ -4200,6 +4654,531 @@ mod tests {
             assert_eq!(sent.get("next-action").map(String::as_str), Some("7f3a"));
             assert_eq!(row.request_id.starts_with(crate::intercept::HOOK_ID), held);
         }
+    }
+
+    /// Forms as Rails and Laravel write them, and a link that its script sends as a form.
+    const FORMS_PAGE: &str = "<!doctype html>\
+        <form method=post action=/items/1><input type=hidden name=_method value=delete>\
+        <button id=one>x</button></form>\
+        <form method=post action='/items/2?from=list' id=two><input name=action value=x>\
+        <input type=hidden name=_method value=DELETE></form>\
+        <form method=post action=/items/3><input name=title value=a><button id=three>x</button>\
+        <button id=four name=_method value=delete formaction=/items/4>x</button></form>\
+        <form method=post action=/items/5 id=five><input type=hidden name=_method value=patch>\
+        </form><a id=six data-method=delete href=/items/6>x</a>\
+        <script>document.addEventListener('click', function (event) {\
+        const link = event.target.closest('a[data-method]'); if (!link) return;\
+        event.preventDefault(); const form = document.createElement('form');\
+        form.method = 'post'; form.action = link.href;\
+        form.innerHTML = '<input name=_method value=' + link.dataset.method + '><input type=submit>';\
+        document.body.appendChild(form); form.lastChild.click(); });\
+        window.at = function (id) { return document.getElementById(id) };\
+        const root = document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });\
+        root.innerHTML = '<form method=post action=/items/11><input name=_method value=delete></form>';\
+        </script>";
+
+    /// The hook knows what a form or a call of a scan's page carries, and holds what deletes.
+    fn a_form_that_deletes_is_held_in_a_tab_of_the_scan(page: &mut Headless) {
+        use rever_scope::fence;
+        use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
+        let _serial = crate::intercept::fence_serial();
+        let _own = crate::scan::own_hosts_for_test(&["forms.test"]);
+        crate::intercept::install_editors(Arc::default(), Arc::default());
+        // The hosts never resolve: a rule answers what the fence lets go.
+        let rules = Arc::new(InterceptState::default());
+        let rule = |site: &str| InterceptRule {
+            id: site.to_owned(),
+            url_pattern: format!("{site}*"),
+            mode: Mode::Modify,
+            stage: Stage::Request,
+            modify_headers: Some(vec![("content-type".to_owned(), "text/html".to_owned())]),
+            replace_body: Some(FORMS_PAGE.to_owned()),
+        };
+        rules.set_rules(vec![rule("http://forms.test/"), rule("http://user.test/")]);
+        let posts = Rc::new(RefCell::new(Vec::new()));
+        let noted = posts.clone();
+        page.engine.on_resource_load(crate::intercept::on_load(
+            rules.clone(),
+            crate::intercept::Held::default(),
+            move |patch| {
+                if patch.method.as_deref() == Some("POST") {
+                    let went = patch.status == Some(200);
+                    noted
+                        .borrow_mut()
+                        .push((patch.url.unwrap_or_default(), went));
+                }
+            },
+        ));
+        let yes = fence::OwnSiteScan::Forms("http://forms.test/".to_owned());
+        fence::set_own_site_scan(Some(yes.clone()));
+        let size = PhysicalSize::new(400, 300);
+        let start = Url::parse("http://forms.test/start").unwrap();
+        page.tab = page.engine.open(start, size).unwrap();
+        page.shown = None;
+        page.engine.enrol_scan_tab(page.tab, None);
+        let cases = [
+            ("at('one').click()", "1", false),
+            ("at('two').submit()", "2?from=list", false),
+            ("at('three').click()", "3", true),
+            ("at('four').click()", "4", false),
+            ("at('five').requestSubmit()", "5", true),
+            ("at('six').click()", "6", false),
+            (
+                "fetch('/items/7', { method: 'POST', body: new URLSearchParams('_method=delete') })",
+                "7",
+                false,
+            ),
+            (
+                "const x = new XMLHttpRequest(); x.open('POST', '/items/8'); x.send('a=1&_method=delete')",
+                "8",
+                false,
+            ),
+            (
+                "fetch('/items/9', { method: 'POST', body: '{\"_method\": \"DELETE\"}' })",
+                "9",
+                false,
+            ),
+            (
+                "fetch('/items/10', { method: 'POST', body: 'a=1' })",
+                "10",
+                true,
+            ),
+            ("root.querySelector('form').submit()", "11", false),
+            (
+                "fetch(new Request('/items/12', { method: 'POST', body: '_method=delete' }))",
+                "12",
+                false,
+            ),
+            (
+                "navigator.sendBeacon('/items/13', '_method=delete')",
+                "13",
+                false,
+            ),
+            (
+                "fetch('/items/14', { method: 'POST', body: new URLSearchParams('action=delete&id=1') })",
+                "14",
+                false,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let mut round = 0;
+        let mut press = |page: &mut Headless, script: &str, path: &str, goes: bool| {
+            posts.borrow_mut().clear();
+            // A new document each time.
+            round += 1;
+            let again = Url::parse(&format!("http://forms.test/list?round={round}")).unwrap();
+            let ready = format!("String(location.href === '{again}' && !!window.at)");
+            page.engine.load(page.tab, again);
+            wrong.extend(answers(page, &ready, "true").err());
+            page.evaluate(&format!("{script}; 1"));
+            page.spin(|_| !posts.borrow().is_empty());
+            let want = (format!("http://forms.test/items/{path}"), goes);
+            if *posts.borrow() != [want] {
+                wrong.push(format!("{script}: {:?}", posts.borrow()));
+            }
+        };
+        for (script, path, goes) in cases {
+            press(page, script, path, goes);
+        }
+        // The scan is over.
+        fence::set_own_site_scan(None);
+        press(page, "at('one').click()", "1", true);
+        // Next to a Red Team scan the user's own tab goes on: a beacon names no tab.
+        fence::set_own_site_scan(Some(yes));
+        fence::judge_tools();
+        page.engine.enrol_scan_tab(page.tab, None);
+        let start = Url::parse("http://user.test/").unwrap();
+        let own = page.engine.open(start, size).unwrap();
+        for (tab, path, goes) in [(page.tab, "15", false), (own, "16", true)] {
+            page.tab = tab;
+            wrong.extend(answers(page, "String(!!window.at)", "true").err());
+            posts.borrow_mut().clear();
+            let address = format!("http://forms.test/items/{path}");
+            page.evaluate(&format!(
+                "navigator.sendBeacon('{address}', '_method=delete'); 1"
+            ));
+            page.spin(|_| !posts.borrow().is_empty());
+            if *posts.borrow() != [(address, goes)] {
+                wrong.push(format!("beacon {path}: {:?}", posts.borrow()));
+            }
+            page.engine.close(tab);
+        }
+        fence::set_own_site_scan(None);
+        page.engine.on_resource_load(|_, _| {});
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What reached [`plain_site`]: `METHOD path` and the body.
+    type Hits = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// The head and the body of the request on `stream`.
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read;
+        let wait = std::time::Duration::from_secs(2);
+        stream.set_read_timeout(Some(wait)).unwrap();
+        let (mut request, mut part) = (Vec::new(), [0; 65536]);
+        loop {
+            let read = stream.read(&mut part).unwrap_or(0);
+            request.extend_from_slice(&part[..read]);
+            let text = String::from_utf8_lossy(&request);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let lower = head.to_ascii_lowercase();
+            let length = lower.lines().find_map(|line| {
+                let length = line.strip_prefix("content-length:")?;
+                length.trim().parse::<usize>().ok()
+            });
+            let whole = if lower.contains("transfer-encoding: chunked") {
+                body.ends_with("0\r\n\r\n")
+            } else {
+                text.contains("\r\n\r\n") && body.len() >= length.unwrap_or(0)
+            };
+            if read == 0 || whole {
+                return (head.to_owned(), body.to_owned());
+            }
+        }
+    }
+
+    /// A small site on this computer under a name no rule takes for this computer. It sends
+    /// a post on with its method and its body, and one page on to the sign-out.
+    fn plain_site() -> (String, Hits) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Hits::default();
+        let seen = hits.clone();
+        let answer = move |mut stream: std::net::TcpStream| {
+            let (head, body) = read_request(&mut stream);
+            let mut line = head.split(' ');
+            let (Some(method), Some(address)) = (line.next(), line.next()) else {
+                return;
+            };
+            seen.lock()
+                .unwrap()
+                .push((format!("{method} {address}"), body));
+            let (path, kind) = address.split_once('?').unwrap_or((address, ""));
+            let head = match path {
+                "/notes" => format!("307 Moved\r\nLocation: /orders?{kind}"),
+                "/leave" => format!("302 Found\r\nLocation: /logout?{kind}"),
+                "/drafts" => format!("307 Moved\r\nLocation: /drafts/new?{kind}"),
+                _ => "200 OK\r\nContent-Type: text/html".to_owned(),
+            };
+            let page = "<!doctype html><title>made-up</title>";
+            let answer = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        };
+        std::thread::spawn(move || {
+            // A thread each: Servo may open a connection it sends nothing on.
+            for stream in listener.incoming().flatten() {
+                let answer = answer.clone();
+                std::thread::spawn(move || answer(stream));
+            }
+        });
+        (format!("http://[::ffff:7f00:1]:{port}/"), hits)
+    }
+
+    /// Start a scan with the user's yes on [`plain_site`], with a page of it in the scan's
+    /// tab and the app's hook on what that sends. The key of the tab, the site and what
+    /// reached it.
+    fn scan_of_a_plain_site(
+        page: &mut Headless,
+    ) -> (u64, String, Hits, crate::scan::LabHostsForTest) {
+        use rever_scope::fence;
+        let (site, hits) = plain_site();
+        let own = rever_scope::owned::owned_key(&site).unwrap();
+        let own = crate::scan::own_hosts_for_test(&[&own]);
+        crate::intercept::install_editors(Arc::default(), Arc::default());
+        page.engine.on_resource_load(crate::intercept::on_load(
+            Arc::default(),
+            crate::intercept::Held::default(),
+            |_| {},
+        ));
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Forms(site.clone())));
+        SEEN.lock().unwrap().clear();
+        page.tab = page
+            .engine
+            .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        page.shown = None;
+        let key = page.engine.webview_u64(page.tab).unwrap();
+        fence::add_scan_tab(key);
+        wait_for_load(page, key);
+        (key, site, hits, own)
+    }
+
+    fn wait_for_load(page: &mut Headless, key: u64) {
+        let loaded = |page: &Headless| {
+            let state = page.engine.page_loads.get(key);
+            state.is_some_and(|state| !state.loading)
+        };
+        assert!(page.spin(loaded), "the page did not load");
+    }
+
+    /// Method and reason of the block of `url`.
+    fn block_of(url: &str) -> Option<(String, rever_scope::fence::FenceReason)> {
+        let blocks = rever_scope::fence::get_fence_blocks();
+        let block = blocks.into_iter().find(|block| block.url == url);
+        block.map(|block| (block.method, block.reason))
+    }
+
+    /// Submit a form of the page's own with the hidden `fields`.
+    fn submit(page: &mut Headless, path: &str, kind: &str, fields: &[(&str, &str)]) {
+        let inputs: String = fields
+            .iter()
+            .map(|(name, value)| format!("<input name={name} value={value}>"))
+            .collect();
+        page.evaluate(&format!(
+            "document.body.innerHTML = '<form method=post enctype=\"{kind}\" \
+            action=\"{path}\">{inputs}</form>'; document.forms[0].submit(); 1"
+        ));
+    }
+
+    /// The hook knows what a write of a scan's page carries before it goes out: what deletes
+    /// or cannot be read stays here, and a sign-in, a file and a search arrive whole.
+    fn a_page_write_is_judged_by_what_it_carries(page: &mut Headless) {
+        use rever_scope::fence;
+        const URLENCODED: &str = "application/x-www-form-urlencoded";
+        const MULTIPART: &str = "multipart/form-data";
+        let _serial = crate::intercept::fence_serial();
+        let (key, site, hits, own) = scan_of_a_plain_site(page);
+        let came = |line: &str| {
+            let hits = hits.lock().unwrap();
+            let hit = hits.iter().find(|(hit, _)| hit == line);
+            hit.map(|(_, body)| body.clone())
+        };
+        page.evaluate(
+            "const post = (path, body, headers) => fetch(path, { method: 'POST', body, headers, \
+              duplex: 'half' }).catch(function () {});\
+            const form = new FormData(); form.append('title', 'made-up');\
+            const gone = new FormData(); gone.append('_method', 'delete');\
+            const deletes = JSON.stringify({ query: 'mutation { deleteAccount }' });\
+            post('/login?call', new URLSearchParams({ user: 'made-up', password: 'x' }));\
+            post('/files', new Blob(['made-up '.repeat(300000)]));\
+            post('/titles', form);\
+            post('/graphql', JSON.stringify({ query: '{ notes { id } }' }));\
+            post('/notes/7', '_method=DELETE');\
+            post('/notes/8', gone);\
+            post('/api/query', deletes);\
+            post('/graphql?named', deletes, { 'x-apollo-operation-name': 'Save' });\
+            post('/endless', new ReadableStream({ start() {} }));\
+            const xhr = new XMLHttpRequest(); xhr.open('POST', '/blocking', false);\
+            xhr.send('made-up'); 1",
+        );
+        let sent = ["/login?call", "/files", "/titles", "/graphql", "/blocking"];
+        let held = [
+            "notes/7",
+            "notes/8",
+            "api/query",
+            "graphql?named",
+            "endless",
+        ];
+        let calls = page.spin(|_| {
+            sent.iter()
+                .all(|path| came(&format!("POST {path}")).is_some())
+                && held
+                    .iter()
+                    .all(|path| block_of(&format!("{site}{path}")).is_some())
+        });
+        submit(page, "/notes/9", URLENCODED, &[("_method", "delete")]);
+        submit(
+            page,
+            "/notes/10",
+            MULTIPART,
+            &[("a", "b"), ("_method", "DELETE")],
+        );
+        let forms = page.spin(|_| {
+            ["notes/9", "notes/10"]
+                .iter()
+                .all(|path| block_of(&format!("{site}{path}")).is_some())
+        });
+        let kinds = [("/login?plain", URLENCODED), ("/login?parts", MULTIPART)];
+        let signed_in = kinds.map(|(path, kind)| {
+            submit(page, path, kind, &[("user", "made-up"), ("password", "x")]);
+            let there = page.spin(|_| came(&format!("POST {path}")).is_some());
+            wait_for_load(page, key);
+            (there, page.evaluate("location.search"))
+        });
+        let bodies = [sent.as_slice(), &["/login?plain", "/login?parts"]]
+            .concat()
+            .into_iter()
+            .map(|path| came(&format!("POST {path}")).unwrap_or_default())
+            .collect::<Vec<_>>();
+        fence::set_own_site_scan(None);
+        drop(own);
+        page.engine.on_resource_load(|_, _| {});
+        let lines: Vec<String> = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.0.clone())
+            .collect();
+        assert!(
+            calls && forms,
+            "{lines:#?} {:#?}",
+            fence::get_fence_blocks()
+        );
+        for path in [held.as_slice(), &["notes/9", "notes/10"]].concat() {
+            assert!(!lines.contains(&format!("POST /{path}")), "{path} went out");
+            let post = Some(("POST".to_owned(), fence::FenceReason::Mutation));
+            assert_eq!(block_of(&format!("{site}{path}")), post);
+        }
+        assert_eq!(
+            signed_in,
+            ["plain", "parts"].map(|kind| (true, format!("Ok(String(\"?{kind}\"))")))
+        );
+        assert_eq!(bodies[0], "user=made-up&password=x");
+        assert_eq!(bodies[1].matches("made-up ").count(), 300_000);
+        assert!(bodies[2].contains("name=\"title\"\r\n\r\nmade-up"));
+        assert_eq!(bodies[3], r#"{"query":"{ notes { id } }"}"#);
+        assert_eq!(bodies[4], "made-up");
+        assert_eq!(bodies[5], "user=made-up&password=x");
+        assert!(bodies[6].contains("name=\"user\"\r\n\r\nmade-up"));
+        // What was held is a row with its body, as any held request.
+        let rows = SEEN.lock().unwrap();
+        let row = rows.iter().find(|row| row.url == format!("{site}notes/7"));
+        let row = row.unwrap();
+        assert_eq!(row.request_post_data.as_deref(), Some("_method=DELETE"));
+        for row in rows.iter() {
+            let headers = row.request_headers.as_ref().unwrap();
+            let ours = headers.keys().find(|name| name.starts_with("x-rever"));
+            assert_eq!(ours, None, "{row:?}");
+        }
+        drop(rows);
+        page.engine.close(page.tab);
+    }
+
+    /// The user's own tab stays theirs next to a Red Team scan, also when the agent of the
+    /// chat acts in it, until a session of the scan does. That session hears what was held.
+    fn a_tab_is_the_scans_once_a_session_of_it_acts_there(page: &mut Headless) {
+        use crate::app::tab_control::WorkTabs;
+        use crate::bridge::{Command, Target};
+        use rever_scope::{fence, own_send::held_since};
+        use rever_tools_api::caller::{AgentId, add_scan_session};
+        let _serial = crate::intercept::fence_serial();
+        let (_, site, hits, own) = scan_of_a_plain_site(page);
+        // Its tab is the user's in a scan that starts now.
+        fence::set_own_site_scan(None);
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Held));
+        fence::judge_tools();
+        add_scan_session(900_021);
+        let session = AgentId::own("pid:900021:7");
+        let chat = AgentId::own("pid:900022:7");
+        let script = {
+            let (answer, _) = futures::channel::oneshot::channel();
+            let target = Some(Target::Index(0));
+            Command::EvaluateIn(target, None, "post()".to_owned(), answer)
+        };
+        let posts = |page: &mut Headless, path: &str| {
+            page.evaluate(&format!(
+                "fetch('/{path}', {{ method: 'POST', body: 'x' }}).catch(function () {{}}); 1"
+            ));
+            let (line, url) = (format!("POST /{path}"), format!("{site}{path}"));
+            let came = || hits.lock().unwrap().iter().any(|hit| hit.0 == line);
+            page.spin(|_| came() || block_of(&url).is_some());
+            (came(), block_of(&url).is_some())
+        };
+        let works = |page: &Headless, agent: &AgentId| {
+            let mut tabs = WorkTabs::default();
+            tabs.works_in(&page.engine, page.tab, &script, Some(agent));
+            tabs.enrol(&page.engine);
+        };
+        let users = posts(page, "users");
+        works(page, &chat);
+        let chats = posts(page, "chats");
+        works(page, &session);
+        let sessions = posts(page, "sessions");
+        let heard = [&session, &chat].map(|agent| held_since(0, agent.as_str()).len());
+        // A tab it opens is the scan's from its first page on.
+        let old = page.tab;
+        page.tab = page
+            .engine
+            .open(Url::parse(&site).unwrap(), PhysicalSize::new(400, 300))
+            .unwrap();
+        page.shown = None;
+        let mut tabs = WorkTabs::default();
+        tabs.opened(page.tab, Some(&session));
+        tabs.enrol(&page.engine);
+        let key = page.engine.webview_u64(page.tab).unwrap();
+        wait_for_load(page, key);
+        let opened = posts(page, "opened");
+        fence::set_own_site_scan(None);
+        drop(own);
+        page.engine.on_resource_load(|_, _| {});
+        page.engine.close(old);
+        page.engine.close(page.tab);
+        let (went, held) = ((true, false), (false, true));
+        assert_eq!([users, chats, sessions, opened], [went, went, held, held]);
+        assert_eq!(heard, [1, 0]);
+    }
+
+    /// The hook sees where a redirect leads, for a call of a page and for the page itself: a
+    /// post that is sent on to the orders and a read that leads to the sign-out end there.
+    /// One with nothing against it arrives as before.
+    fn a_redirect_is_judged_by_the_address_it_leads_to(page: &mut Headless) {
+        use rever_scope::fence;
+        const FORM: &str = "application/x-www-form-urlencoded";
+        let _serial = crate::intercept::fence_serial();
+        let (key, site, hits, own) = scan_of_a_plain_site(page);
+        let came = |line: &str, body: &str| {
+            let hits = hits.lock().unwrap();
+            hits.iter().any(|hit| hit.0 == line && hit.1 == body)
+        };
+        let held = |path: &str| block_of(&format!("{site}{path}"));
+        page.evaluate(
+            "fetch('/notes?call', { method: 'POST', body: 'made-up' }).catch(function () {});\
+            fetch('/leave?call').catch(function () {});\
+            fetch('/drafts?call', { method: 'POST', body: 'made-up' }).catch(function () {}); 1",
+        );
+        let calls = page.spin(|_| {
+            came("POST /drafts/new?call", "made-up")
+                && held("orders?call").is_some()
+                && held("logout?call").is_some()
+        });
+        submit(page, "/notes?page", FORM, &[("a", "made-up")]);
+        let posted = page.spin(|_| held("orders?page").is_some());
+        page.evaluate("location.href = '/leave?page'; 1");
+        let left = page.spin(|_| held("logout?page").is_some());
+        let asked = page.engine.page_loads.get(key).unwrap().asked;
+        submit(page, "/drafts?page", FORM, &[("a", "made-up")]);
+        let moved = page.spin(|_| came("POST /drafts/new?page", "a=made-up"));
+        wait_for_load(page, key);
+        let shows = page.evaluate("location.href");
+        let asked = page.engine.page_loads.get(key).unwrap().asked - asked;
+        let blocks = ["call", "page"].map(|kind| {
+            let orders = held(&format!("orders?{kind}"));
+            (orders, held(&format!("logout?{kind}")))
+        });
+        let rows = SEEN.lock().unwrap().clone();
+        fence::set_own_site_scan(None);
+        drop(own);
+        page.engine.on_resource_load(|_, _| {});
+        let lines = hits.lock().unwrap().clone();
+        assert!(calls && posted && left && moved, "{blocks:?} {lines:#?}");
+        let order = Some(("POST".to_owned(), fence::FenceReason::Mutation));
+        let sign_out = Some(("GET".to_owned(), fence::FenceReason::AuthInvalidation));
+        assert_eq!(blocks, [(); 2].map(|()| (order.clone(), sign_out.clone())));
+        for (line, _) in &lines {
+            let went_through = line.contains("/orders") || line.contains("/logout");
+            assert!(!went_through, "{lines:#?}");
+        }
+        // The first address was asked for, with what it was sent.
+        assert!(came("POST /notes?call", "made-up") && came("POST /notes?page", "a=made-up"));
+        for kind in ["call", "page"] {
+            assert!(came(&format!("GET /leave?{kind}"), ""));
+            // The held row is the one of the address that was not reached.
+            let url = format!("{site}orders?{kind}");
+            let row = rows.iter().find(|row| row.url == url).unwrap();
+            let body = row.request_post_data.as_deref().unwrap_or_default();
+            assert!(row.request_id.starts_with(crate::intercept::HOOK_ID));
+            assert!(row.method == "POST" && body.contains("made-up"), "{row:?}");
+            assert_eq!(row.status, Some(204));
+        }
+        assert_eq!(shows, format!("Ok(String(\"{site}drafts/new?page\"))"));
+        // Both addresses of the last page were the page's own, which a tool waits for.
+        assert_eq!(asked, 2);
+        page.engine.close(page.tab);
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {
