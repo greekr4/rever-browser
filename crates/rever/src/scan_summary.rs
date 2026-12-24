@@ -316,6 +316,8 @@ fn shape(value: &Value, depth: usize, masked: &HashSet<String>) -> String {
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) tokens: u64,
+    /// The model that wrote it, when the session named it.
+    pub(crate) model: Option<String>,
 }
 
 /// The model that writes the summaries. The app's is [`AgentModel`]; tests use fakes.
@@ -448,6 +450,13 @@ pub(crate) fn summarize(
             }
         };
         out.tokens += answer.tokens;
+        if let Some(name) = answer.model {
+            match &mut out.model {
+                Some(names) if names.split(" and ").any(|known| known == name) => {}
+                Some(names) => *names += &format!(" and {name}"),
+                None => out.model = Some(name),
+            }
+        }
         last = answer.tokens;
         match parse(&answer.text, batch.len()) {
             Ok(found) => {
@@ -611,7 +620,7 @@ where
             let _ = tx.send(());
         }))?;
         session.send(prompt)?;
-        let (mut text, mut tokens) = (String::new(), 0);
+        let (mut text, mut tokens, mut model) = (String::new(), 0, None);
         loop {
             // Returning drops the session, which ends the CLI's process.
             if stop.load(Ordering::Relaxed) {
@@ -621,7 +630,14 @@ where
                 match event {
                     AgentEvent::Text(piece) => text.push_str(&piece),
                     AgentEvent::Usage(usage) => tokens += usage.total(),
-                    AgentEvent::Done => return Ok(Answer { text, tokens }),
+                    AgentEvent::Model(name) => model = Some(name),
+                    AgentEvent::Done => {
+                        return Ok(Answer {
+                            text,
+                            tokens,
+                            model,
+                        });
+                    }
                     AgentEvent::Failed(why) => return Err(why),
                     AgentEvent::ToolCall(name, _) => {
                         return Err(format!("the model tried to run the tool {name}"));
@@ -649,7 +665,7 @@ pub(crate) struct Job {
     scan: Option<u64>,
     /// The scan the user stopped, by its start time.
     stopped: Option<u64>,
-    /// The model's name for the report's header.
+    /// The model that was picked, for the report's header when no answer named its own.
     model: Option<String>,
     /// Turned on to end the model call at once, which ends its process.
     stop: Arc<AtomicBool>,
@@ -806,7 +822,7 @@ impl Job {
         let mut outcome = lock(&self.result).clone()?;
         outcome.summaries.extend(self.reused.clone());
         Some(Outcome {
-            model: self.model.clone(),
+            model: outcome.model.or_else(|| self.model.clone()),
             reused: self.reused.len(),
             ..outcome
         })
@@ -857,6 +873,7 @@ mod tests {
             (self.answer)(prompt).map(|text| Answer {
                 text,
                 tokens: self.tokens,
+                model: None,
             })
         }
     }
@@ -1559,6 +1576,7 @@ mod tests {
         let mut model = agent(vec![
             vec![AgentEvent::Text("[{\"id\":1,".to_owned())],
             vec![
+                AgentEvent::Model("made-up-model".to_owned()),
                 AgentEvent::Text("\"purpose\":\"x\"}]".to_owned()),
                 AgentEvent::Usage(usage),
                 AgentEvent::Done,
@@ -1571,6 +1589,7 @@ mod tests {
             (answer.text.as_str(), answer.tokens),
             ("[{\"id\":1,\"purpose\":\"x\"}]", 170)
         );
+        assert_eq!(answer.model.as_deref(), Some("made-up-model"));
     }
 
     #[test]
@@ -1670,6 +1689,10 @@ mod tests {
         let outcome = job.outcome(7).expect("an outcome");
         assert!(outcome.summaries.is_empty() && outcome.failed.is_some());
         assert_eq!(outcome.model.as_deref(), Some("made-up-model"));
+        // The picked name is only a stand-in for the one an answer came with.
+        lock(&job.result).as_mut().unwrap().model = Some("the-real-model".to_owned());
+        let model = job.outcome(7).and_then(|outcome| outcome.model);
+        assert_eq!(model.as_deref(), Some("the-real-model"));
     }
 
     #[test]
@@ -1693,6 +1716,40 @@ mod tests {
             (outcome.bound, outcome.left_out),
             (Some(Bound::Tokens(120_000)), 80)
         );
+    }
+
+    #[test]
+    fn every_model_that_wrote_summaries_is_named_once() {
+        struct TakenOver(usize);
+        impl Model for TakenOver {
+            fn ask(
+                &mut self,
+                prompt: &str,
+                _within: Duration,
+                _stop: &AtomicBool,
+            ) -> Result<Answer, String> {
+                let model = ["model-a", "model-a", "model-b", "model-b"][self.0];
+                self.0 += 1;
+                answer_all(prompt).map(|text| Answer {
+                    text,
+                    tokens: 10,
+                    model: Some(model.to_owned()),
+                })
+            }
+        }
+        let rows: Vec<EndpointRow> = (0..160)
+            .map(|i| row("GET", &format!("/api/r{i}"), false))
+            .collect();
+        let outcome = summarize(
+            Lang::En,
+            OLD_LIMITS,
+            &items(&rows, &[]),
+            &mut TakenOver(0),
+            &AtomicBool::new(false),
+            &mut |_| (),
+        );
+        assert_eq!(outcome.calls, 4);
+        assert_eq!(outcome.model.as_deref(), Some("model-a and model-b"));
     }
 
     #[test]
@@ -1776,7 +1833,11 @@ mod tests {
         ) -> Result<Answer, String> {
             self.calls += 1;
             if self.calls == 1 {
-                return answer_all(prompt).map(|text| Answer { text, tokens: 10 });
+                return answer_all(prompt).map(|text| Answer {
+                    text,
+                    tokens: 10,
+                    model: None,
+                });
             }
             let _ = self.entered.send(());
             while !stop.load(Ordering::Relaxed) {

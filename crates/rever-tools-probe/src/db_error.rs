@@ -107,14 +107,15 @@ pub fn captured_answer(store: &TrafficStore, request_id: &str) -> String {
 }
 
 /// When an error of a database comes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Comes {
     Never,
     /// Each time with the breaker and not without it: the value is part of the query.
     WithBreaker,
     /// With any other text too, and not in the captured answer: the value has no quotes
-    /// around it, or its type is checked.
-    WithAnyText,
+    /// around it, or its type is checked. Or the captured answer was not kept, or the page
+    /// that finds nothing names the database. With that other text and its answer.
+    WithAnyText(String, Box<SendOutcome>),
 }
 
 /// When an error that `signature` knows comes. `captured` is the answer the call got when
@@ -129,7 +130,7 @@ pub async fn when(
     spec: impl Fn(&str) -> Result<RequestSpec, String>,
     results: &mut Vec<Value>,
 ) -> Result<Comes, String> {
-    let mut asked = |context: &str, out: SendOutcome| {
+    let mut asked = |context: &str, out: &SendOutcome| {
         results.push(json!({
             "context": context,
             "status": out.status,
@@ -138,21 +139,22 @@ pub async fn when(
         signs(signature, &out.body)
     };
     let out = send(&spec(&format!("{nonce}{breaker}"))?, timeout).await;
-    let mut found = asked("error", out);
+    let mut found = asked("error", &out);
     let shown = signs(signature, captured);
     found.retain(|sign| !shown.contains(sign));
     if found.is_empty() {
         return Ok(Comes::Never);
     }
     // New texts, so that a stored value cannot fail as one that is there already.
-    let out = send(&spec(&random_nonce())?, timeout).await;
-    let without = asked("control", out);
+    let other = random_nonce();
+    let out = send(&spec(&other)?, timeout).await;
+    let without = asked("control", &out);
     found.retain(|sign| !without.contains(sign));
     if found.is_empty() {
-        return Ok(Comes::WithAnyText);
+        return Ok(Comes::WithAnyText(other, Box::new(out)));
     }
     let out = send(&spec(&format!("{}{breaker}", random_nonce()))?, timeout).await;
-    let again = asked("error", out);
+    let again = asked("error", &out);
     Ok(if found.iter().any(|sign| again.contains(sign)) {
         Comes::WithBreaker
     } else {

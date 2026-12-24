@@ -1,5 +1,7 @@
 //! Who made the running tool call. The control server marks calls from
 //! processes outside the app; a tool that hands out secrets masks them then.
+//! A call from a process the app started itself (a scan's worker) names that
+//! process and stays a call of the app's own.
 
 use std::sync::Arc;
 
@@ -11,13 +13,17 @@ tokio::task_local! {
 
 /// Which outside agent made a call, as revb derived it for its agent session (see
 /// `rever_control::agent`). Not a secret and not an authentication: another local
-/// agent could send the same id. Pages never see it.
+/// agent could send the same id. Pages never see it. Only the id of a process of the
+/// app's own ([`AgentId::own`]) comes from the kernel and not from the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AgentId(Arc<str>);
 
 impl AgentId {
     /// The one agent every caller that sends no id shares (an older revb).
     pub const LEGACY: &str = "legacy";
+
+    /// Starts the id of a process of the app's own. No id off the wire holds a `/`.
+    pub const OWN: &str = "own/";
 
     pub fn legacy() -> Self {
         Self(Arc::from(Self::LEGACY))
@@ -35,6 +41,18 @@ impl AgentId {
         .map_or_else(Self::legacy, |raw| Self(Arc::from(raw)))
     }
 
+    /// The id of a process the app started itself, `process` being what the control
+    /// socket read of it (`pid:42:7`). No caller can send one, whatever pid it names:
+    /// [`AgentId::from_wire`] refuses it.
+    pub fn own(process: &str) -> Self {
+        Self(Arc::from(format!("{}{process}", Self::OWN)))
+    }
+
+    /// Whether this names a process of the app's own ([`AgentId::own`]).
+    pub fn is_own(&self) -> bool {
+        self.0.starts_with(Self::OWN)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -48,6 +66,18 @@ pub async fn as_external<T>(call: impl Future<Output = T>) -> T {
 /// Run `call` as a call from outside the app, by `agent`.
 pub async fn as_external_agent<T>(agent: AgentId, call: impl Future<Output = T>) -> T {
     EXTERNAL.scope(true, AGENT.scope(agent, call)).await
+}
+
+/// Run `call` as one from `agent`, a process the app started itself ([`AgentId::own`]).
+/// It is no call from outside: it may do and see all the app's own callers may.
+pub async fn as_own_agent<T>(agent: AgentId, call: impl Future<Output = T>) -> T {
+    AGENT.scope(agent, call).await
+}
+
+/// Who sent the running call: the outside [`agent`], or the process of the app's own.
+/// `None` for the app itself (a macro, a workflow).
+pub fn sender() -> Option<AgentId> {
+    agent().or_else(|| AGENT.try_with(Clone::clone).ok())
 }
 
 /// The outside agent the running call came from; `None` for the app's own callers.
@@ -99,6 +129,20 @@ mod tests {
             Some(AgentId::legacy())
         );
         assert_eq!(agent(), None);
+    }
+
+    #[tokio::test]
+    async fn a_process_of_the_apps_own_is_named_and_is_not_outside() {
+        let own = AgentId::own("pid:42:7");
+        let seen = as_own_agent(own.clone(), async { (is_external(), agent(), sender()) }).await;
+        assert_eq!(seen, (false, None, Some(own.clone())));
+        // An outside caller is its own sender, and cannot send the id of such a process.
+        let outside = AgentId::from_wire(Some("pid:42:7"));
+        let seen = as_external_agent(outside.clone(), async { sender() }).await;
+        assert_eq!(seen, Some(outside.clone()));
+        assert_eq!((own.is_own(), outside.is_own()), (true, false));
+        assert_eq!(AgentId::from_wire(Some(own.as_str())), AgentId::legacy());
+        assert_eq!(sender(), None);
     }
 
     #[tokio::test]

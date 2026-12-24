@@ -7,6 +7,7 @@ use rever_ui_kit::theme::Theme;
 
 use super::{icon, icon_button, text_tip};
 use crate::app::{Browser, is_web_url};
+use crate::engine::Engine;
 
 impl Browser {
     pub(super) fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -73,15 +74,21 @@ impl Browser {
             .flex_none()
             .items_center()
             .gap(px(2.0))
-            .child(icon_button("back", "back", 32.0, theme).on_click(
-                cx.listener(|this, _: &ClickEvent, _, _| this.engine.back(this.active_id())),
-            ))
-            .child(icon_button("forward", "forward", 32.0, theme).on_click(
-                cx.listener(|this, _: &ClickEvent, _, _| this.engine.forward(this.active_id())),
-            ))
-            .child(icon_button("reload", "reload", 32.0, theme).on_click(
-                cx.listener(|this, _: &ClickEvent, _, _| this.engine.reload(this.active_id())),
-            ))
+            .child(
+                icon_button("back", "back", 32.0, theme).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.step_page(Engine::back, window, cx),
+                )),
+            )
+            .child(
+                icon_button("forward", "forward", 32.0, theme).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.step_page(Engine::forward, window, cx),
+                )),
+            )
+            .child(
+                icon_button("reload", "reload", 32.0, theme).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.step_page(Engine::reload, window, cx),
+                )),
+            )
     }
 
     /// `.omnibox`: the address field, with room on the right for the star inside the pill.

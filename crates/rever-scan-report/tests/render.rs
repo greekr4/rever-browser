@@ -1,7 +1,7 @@
 use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParam, CliParamKind, Record};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
-use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, render};
+use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, Table, render};
 use rever_tools_redteam::findings::Finding;
 use serde_json::json;
 
@@ -40,6 +40,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             kind: CallKind::Call,
             messages: None,
             also_called: false,
+            also_scripted: false,
             multipart: false,
         },
         tag: "api".to_owned(),
@@ -91,12 +92,14 @@ fn shop_rows() -> Vec<EndpointRow> {
 fn input(endpoints: Vec<EndpointRow>, markdown: &str) -> ReportInput {
     ReportInput {
         meta: ReportMeta {
+            version: "9.8.7".to_owned(),
             target: "127.0.0.1:8780".to_owned(),
             generated_at: "2026-12-09 15:42".to_owned(),
             intensity: "Red Team".to_owned(),
             pages: 8,
             duration_secs: 1574,
             fenced: false,
+            model: None,
             summary_model: None,
         },
         endpoints,
@@ -119,6 +122,32 @@ fn finding(fields: serde_json::Value) -> Finding {
         serde_json::Value::Object(map) => Finding(map),
         _ => unreachable!("a finding fixture is an object"),
     }
+}
+
+#[test]
+fn what_an_api_scan_sent_is_a_list_between_two_lines() {
+    let line = |caption: &str| Table {
+        caption: caption.to_owned(),
+        ..Table::default()
+    };
+    let list = Table {
+        head: vec!["Method".to_owned(), "Address".to_owned()],
+        rows: vec![vec![
+            "POST".to_owned(),
+            "https://own.example.com/a".to_owned(),
+        ]],
+        ..Table::default()
+    };
+    let mut report = api_input(Vec::new());
+    report.sent = Some(("Sent".to_owned(), vec![line("above"), list, line("below")]));
+    let html = render(&report);
+    let (_, part) = html.split_once("<section id=\"sent\">").unwrap();
+    let at = |text: &str| {
+        part.find(text)
+            .unwrap_or_else(|| panic!("no {text}: {part}"))
+    };
+    assert!(at("<p class=\"pnote\">above</p>") < at("<td>POST</td>"));
+    assert!(at("<td>POST</td>") < at("<p class=\"pnote\">below</p>"));
 }
 
 #[test]
@@ -177,6 +206,17 @@ fn endpoint_text_and_summary_are_escaped() {
     assert!(!html.contains("<b>x"));
     assert!(!html.contains("<i>t"));
     assert!(html.contains("a &amp; b"));
+}
+
+/// The map of a Red Team scan also has the calls of a page that was open before it.
+#[test]
+fn a_red_team_report_says_what_the_scan_worked_on() {
+    let html = render(&input(shop_rows(), ""));
+    let worked_on = "The report lists 9 endpoints of 1 host. The pages called them 27 times, \
+                     before the scan or during it.";
+    assert!(html.contains(worked_on), "{html}");
+    let footer = html.split_once("<footer>").unwrap().1;
+    assert!(!footer.contains("called during the scan"), "{footer}");
 }
 
 #[test]
@@ -247,6 +287,39 @@ fn overview_counts_findings_by_report_bucket() {
     assert!(html.contains("<b>1</b><span>Recon</span>"));
 }
 
+/// The Markdown report joins the records of one weakness, so the tiles and the marks
+/// count them once too.
+#[test]
+fn a_finding_recorded_twice_counts_once() {
+    let record = |title: &str, url: &str| {
+        finding(json!({
+            "title": title, "severity": "high", "category": "vuln", "status": "validated",
+            "requestId": "r1", "url": format!("http://127.0.0.1:8780{url}"),
+        }))
+    };
+    let mut report = input(shop_rows(), "");
+    report.findings = vec![
+        record("Cart takes any price", "/api/cart"),
+        record("The price of the cart is not checked", "/api/cart"),
+        record(
+            "The order takes the price of the cart",
+            "/api/order/42/cancel",
+        ),
+    ];
+    report.findings_markdown = "**1 confirmed · 0 to verify · 0 recon** _(2 duplicate reports \
+                                merged)_\n\n## Confirmed (1)\n\n**Proof**: 1 confirmed\n"
+        .to_owned();
+    let html = render(&report);
+    assert!(html.contains("<b>1</b><span>Confirmed</span>"), "{html}");
+    assert!(html.contains(" 2 records repeat a finding and are not counted."));
+    // The list does not count them a second time.
+    assert!(!html.contains("to verify ·"), "{html}");
+    assert!(html.contains("<strong>Proof</strong>: 1 confirmed"));
+    // GET and POST of the cart, and the endpoint only the third record names.
+    assert_eq!(html.matches(">1 finding</span>").count(), 3);
+    assert_eq!(html.matches(" findings</span>").count(), 0);
+}
+
 #[test]
 fn a_finding_on_an_endpoint_url_badges_its_card_and_row() {
     let mut report = input(shop_rows(), "");
@@ -254,7 +327,7 @@ fn a_finding_on_an_endpoint_url_badges_its_card_and_row() {
         "title": "Cancel without CSRF",
         "severity": "high",
         "category": "vuln",
-        "status": "candidate",
+        "status": "validated",
         "url": "http://127.0.0.1:8780/api/order/42/cancel?x=1",
     }))];
     let html = render(&report);
@@ -415,6 +488,18 @@ fn api_report_ends_with_the_cli_export_and_has_no_findings() {
     assert!(html.contains("rever api list api.json"));
     assert!(!html.contains("id=\"findings\""));
     assert!(!html.contains("Findings"));
+}
+
+#[test]
+fn the_header_names_the_version_and_the_model_that_answered() {
+    let mut input = input(shop_rows(), "");
+    let html = render(&input);
+    assert!(html.contains("<span>Rever 9.8.7</span>"), "{html}");
+    // A scan that asked no model names none.
+    assert!(!html.contains("<span>Model"));
+    input.meta.model = Some("model-a and model-b after a refusal".to_owned());
+    let html = render(&input);
+    assert!(html.contains("<span>Model model-a and model-b after a refusal</span>"));
 }
 
 #[test]

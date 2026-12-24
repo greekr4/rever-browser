@@ -29,8 +29,8 @@ mod toolbar;
 use std::borrow::Cow;
 
 use gpui::{
-    AnyElement, AnyView, App, AssetSource, Context, Div, Rgba, SharedString, Stateful, Window, div,
-    prelude::*, px, svg,
+    AnyElement, AnyView, App, AssetSource, Context, Div, Focusable, Rgba, SharedString, Stateful,
+    Window, div, prelude::*, px, svg,
 };
 use rever_ui_kit::theme::Theme;
 
@@ -285,6 +285,15 @@ impl Render for Browser {
         }
         if window.focused(cx).is_none() {
             window.focus(&self.root_focus, cx);
+        }
+        // The user left the address bar: it catches up with a page that went elsewhere
+        // while they were in it. A change of the focus draws the window.
+        if !self.views.address.focus_handle(cx).is_focused(window)
+            && let Some(address) = self.address_bar.left()
+        {
+            self.views
+                .address
+                .update(cx, |input, cx| input.set_text(address, cx));
         }
         // Pages follow the app (a dark app asks them for their dark scheme) unless the
         // menu's page theme says otherwise.

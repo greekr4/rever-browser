@@ -68,7 +68,10 @@ impl Browser {
             }
             Err(error) => eprintln!("rever: scope was not saved: {error}"),
         }
-        Self::apply_scope(rules);
+        match self.scan_fence.as_mut() {
+            Some(hold) => hold.owner_saved(rules),
+            None => Self::apply_scope(rules),
+        }
         self.scope_editor = None;
         cx.notify();
     }

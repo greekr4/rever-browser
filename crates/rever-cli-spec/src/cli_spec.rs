@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 use rever_core::call_kind::CallKind;
+use rever_core::traffic::asks_for_a_file;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -137,6 +138,10 @@ pub struct CliCommand {
     /// its address before it opens the socket there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub also_called: bool,
+    /// The site's router fetched the path as a page, and a script sent it too. The query
+    /// names tell only the first of it, and the effect was judged on both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub also_scripted: bool,
     /// A call sent a multipart form. Its fields are not kept here, so none can be built.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multipart: bool,
@@ -178,6 +183,11 @@ impl CliCommand {
     /// Whether a request to it gets an answer that ends.
     pub fn answers(&self) -> bool {
         !self.kind.is_open_ended() || self.also_called
+    }
+
+    /// Whether the query names and the path are those of a page the router fetches.
+    pub(crate) fn routed(&self) -> bool {
+        routed(&self.path, self.query.keys().map(String::as_str))
     }
 
     /// Whether a multipart form is the only body it was seen to take: no field of a JSON
@@ -615,6 +625,46 @@ const ID_PAGE_WORDS: &[&str] = &["create", "edit", "update"];
 // save: `/posts/{id0}/save` keeps the object, while `/drafts/save` is the form.
 const PLAIN_PAGE_WORDS: &[&str] = &["add", "save"];
 
+/// The [`CHANGES`] words that name a form page only when the site's router fetched the
+/// path as a page ([`routed`]). The act needs what no page load carries: a name and a
+/// password, a new value, a file, a payment. A script's own GET of such a path can act:
+/// `fetch('/api/cart/checkout')` orders the cart of the session.
+const ROUTED_PAGE_WORDS: &[&str] = &["login", "signin", "change", "upload", "checkout"];
+
+/// The query names that tell a page the router fetched nothing to do, in lower case and
+/// without separators: the router's own mark (`_rsc`), and the address to go back to.
+const PAGE_QUERY: &[&str] = &[
+    "rsc",
+    "next",
+    "continue",
+    "redirect",
+    "redirectto",
+    "redirecturi",
+    "redirecturl",
+    "returnto",
+    "returnurl",
+    "callbackurl",
+];
+
+/// The names in a query as it was sent.
+fn query_keys(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split('&')
+        .map(|pair| pair.split_once('=').map_or(pair, |(key, _)| key))
+}
+
+fn page_query(key: &str) -> bool {
+    let key = key.replace(['_', '-'], "").to_ascii_lowercase();
+    PAGE_QUERY.contains(&key.as_str())
+}
+
+/// Whether a Next.js router fetches `path` as a page: the data of one, or any path with
+/// the mark (`_rsc`) it sets on every page it loads. A page load the browser does itself
+/// is no call, so these are the page loads a scan sees.
+fn routed<'a>(path: &str, mut query: impl Iterator<Item = &'a str>) -> bool {
+    path.starts_with("/_next/data/") || query.any(|key| key == "_rsc")
+}
+
 /// Sign-out and mark-as-read spellings that split into more than one word.
 const CHANGE_PHRASES: &[&str] = &[
     "sign-out",
@@ -662,6 +712,13 @@ pub fn static_asset(path: &str) -> bool {
     let lower = path.to_lowercase();
     STATIC_EXT.iter().any(|ext| lower.ends_with(ext))
         || STATIC_PATHS.iter().any(|part| lower.contains(part))
+}
+
+/// Whether a call to `path` only fetched a static file. One that does more at the address
+/// of a file ([`asks_for_a_file`]) did not. Dev tooling is static whatever it is sent.
+pub(crate) fn fetched_asset(method: &str, path: &str, url: &str) -> bool {
+    let tooling = |part: &&str| path.to_lowercase().contains(part);
+    static_asset(path) && (asks_for_a_file(method, url) || STATIC_PATHS.iter().any(tooling))
 }
 
 /// A JSONP data request looks like a script load. Recognize one callback name
@@ -1303,6 +1360,8 @@ struct Cluster {
     session_headers: BTreeSet<String>,
     pointers: Vec<String>,
     raw_for_effect: String,
+    /// A call that was no page load of the site's router ([`routed`]) was seen.
+    scripted: bool,
     /// Query keys seen carrying a path parameter's value, and keys seen with any other
     /// value. Next.js sends a dynamic route segment as a query key too.
     path_copies: BTreeSet<String>,
@@ -1339,9 +1398,12 @@ fn add_kinds<K: AsRef<str>>(
 
 /// Whether a GET's path names a page that shows a form: its last segment is a page
 /// word (`create`, `create.json`), no other segment holds a [`CHANGES`] word, and the
-/// call has no query. A [`PLAIN_PAGE_WORDS`] word also needs no path parameter before
-/// it. `/cart/add/{id0}`, `/cart/{id0}/add` and `/wishlist/add?id=1` act.
-fn page_path(path: &str, has_query: bool) -> bool {
+/// call has no `query` name. A [`PLAIN_PAGE_WORDS`] word also needs no path parameter
+/// before it. `/cart/add/{id0}`, `/cart/{id0}/add` and `/wishlist/add?id=1` act.
+/// A page the router fetched can also end in a [`ROUTED_PAGE_WORDS`] word and have the
+/// [`PAGE_QUERY`] names.
+fn page_path(path: &str, query: &[&str], routed: bool) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
     let (head, last) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = last.split('.').next().unwrap_or(last).to_ascii_lowercase();
     let stem = stem.as_str();
@@ -1349,23 +1411,25 @@ fn page_path(path: &str, has_query: bool) -> bool {
     let own = head
         .strip_prefix("/_next/data/")
         .map_or(head, |rest| rest.split_once('/').map_or("", |(_, own)| own));
-    let page =
-        ID_PAGE_WORDS.contains(&stem) || (PLAIN_PAGE_WORDS.contains(&stem) && !own.contains('{'));
-    !has_query && page && !dangerous_intent(head)
+    let plain = PLAIN_PAGE_WORDS.contains(&stem) || (routed && ROUTED_PAGE_WORDS.contains(&stem));
+    let page = ID_PAGE_WORDS.contains(&stem) || (plain && !own.contains('{'));
+    let bare = query.iter().all(|key| routed && page_query(key));
+    bare && page && !dangerous_intent(head)
 }
 
 /// The method decides first. A HEAD or OPTIONS call never acts. A GET is a write for
 /// a GraphQL mutation or a [`CHANGES`] word, unless its path is a [`page_path`]: a
 /// false write only asks before it runs, a false read runs it. Any other method but
-/// POST, PUT, PATCH and DELETE is judged on the words alone.
-fn effect_for(method: &str, template: &str, name: &str, raw: &str, has_query: bool) -> CliEffect {
+/// POST, PUT, PATCH and DELETE is judged on the words alone. `page` is whether the path
+/// is one.
+fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -> CliEffect {
     let upper = method.to_uppercase();
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET" => {
             let acts = MUTATION_RE.is_match(raw)
                 || dangerous_intent(raw)
-                || (dangerous_intent(template) && !page_path(template, has_query));
+                || (dangerous_intent(template) && !page);
             if acts {
                 CliEffect::Write
             } else {
@@ -1386,12 +1450,13 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str, has_query: bo
 
 /// The effect of a command an older compiler stored, under [`effect_for`]'s rule. The
 /// older rule made a GET a write for a [`page_path`] too; such a write is a read again.
-/// `has_query` is whether the record keeps a query name: a call with a query is never
-/// a page path, so a write a query value caused stays a write.
-pub fn stored_effect(method: &str, path: &str, has_query: bool, effect: CliEffect) -> CliEffect {
+/// `query` is the query names the record keeps: a call with one is no page path but for
+/// the names a router's page has, so a write a query value caused stays a write.
+pub fn stored_effect(method: &str, path: &str, query: &[&str], effect: CliEffect) -> CliEffect {
+    let routed = routed(path, query.iter().copied());
     match method.to_uppercase().as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
-        "GET" if effect == CliEffect::Write && page_path(path, has_query) => CliEffect::Read,
+        "GET" if effect == CliEffect::Write && page_path(path, query, routed) => CliEffect::Read,
         _ => effect,
     }
 }
@@ -1492,9 +1557,16 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     let post = call.request_post_data.as_deref().unwrap_or("");
     let search = url.query().filter(|query| !query.is_empty());
     cluster.raw_for_effect.push('\n');
-    if let Some(query) = search {
-        cluster.raw_for_effect.push('?');
-        cluster.raw_for_effect.push_str(query);
+    let query = search.unwrap_or_default();
+    let routed = routed(&cluster.template, query_keys(query));
+    cluster.scripted |= !routed;
+    // Where a page goes back to (`/login?next=/cart/add`) is no act of the page.
+    let page = routed && page_path(&cluster.template, &[], routed);
+    for pair in query.split('&') {
+        if !(page && query_keys(pair).all(page_query)) {
+            cluster.raw_for_effect.push('&');
+            cluster.raw_for_effect.push_str(pair);
+        }
     }
     cluster.raw_for_effect.push('\n');
     cluster.raw_for_effect.push_str(post);
@@ -1602,7 +1674,7 @@ pub(crate) fn compile_shaped(
                 ));
         // A form, a file, a stream or a socket was told by its request and answer: the
         // type and the name of its address say nothing more.
-        if call.kind.is_call() && (dropped || static_asset(&path)) {
+        if call.kind.is_call() && (dropped || fetched_asset(&call.method, &path, &call.url)) {
             continue;
         }
         let method = if call.method.is_empty() {
@@ -1718,6 +1790,9 @@ pub(crate) fn compile_shaped(
             name.push_str("-x");
         }
         used.insert(name.clone());
+        let query: Vec<&str> = cluster.query.keys().map(String::as_str).collect();
+        let page = page_path(&cluster.template, &query, !cluster.scripted);
+        let also_scripted = cluster.scripted && routed(&cluster.template, query.into_iter());
         let params = path_params(&cluster.template);
         let json = to_params(&cluster.json_body, false);
         let form = to_params(&cluster.form_body, false);
@@ -1742,11 +1817,12 @@ pub(crate) fn compile_shaped(
                 &cluster.template,
                 &derived,
                 &cluster.raw_for_effect,
-                !cluster.query.is_empty(),
+                page,
             ),
             method: cluster.method,
             path: cluster.template,
             also_called: cluster.kind.is_open_ended() && cluster.answers,
+            also_scripted,
             multipart: cluster.multipart,
             kind: cluster.kind,
             messages: None,
@@ -2748,6 +2824,7 @@ mod tests {
             kind: CallKind::Call,
             messages: None,
             also_called: false,
+            also_scripted: false,
             multipart: false,
         }
     }
@@ -4740,6 +4817,16 @@ mod tests {
             ("GET", "/posts/123/edit"),
             ("GET", "/projects/123/tasks/create"),
             ("GET", "/users/123/update"),
+            // Pages a Next.js router fetched, with its mark or as data.
+            ("GET", "/login?_rsc=1a2b3"),
+            ("GET", "/login/?_rsc=1a2b3"),
+            ("GET", "/account/signin?_rsc=1a2b3"),
+            ("GET", "/password/change?_rsc=1a2b3"),
+            ("GET", "/photos/upload?_rsc=1a2b3"),
+            ("GET", "/checkout?_rsc=1a2b3"),
+            ("GET", "/portfolio/create?_rsc=1a2b3"),
+            ("GET", "/login?next=%2Fcart%2Fadd&_rsc=1a2b3"),
+            ("GET", "/_next/data/Xk3P9aQ2bZ7mN1vR4tY8w/login.json"),
             ("HEAD", "/users/delete"),
             ("OPTIONS", "/api/save?query=mutation+x"),
         ] {
@@ -4793,6 +4880,19 @@ mod tests {
             // The page words read only in the path: in the query they name an action.
             "/x?action=create",
             "/x?query=mutation+x",
+            // A script's own GET can act on what the session holds.
+            "/login",
+            "/api/cart/checkout",
+            "/api/plan/change",
+            // An act that goes back somewhere afterwards.
+            "/login?next=/home",
+            "/cart/save?redirect=/cart",
+            "/wishlist/add?returnUrl=/p/9",
+            // The router's mark does not make an act a page.
+            "/logout?_rsc=1a2b3",
+            "/users/delete?_rsc=1a2b3",
+            "/login?code=1a2b3&_rsc=1a2b3",
+            "/users/123/login?_rsc=1a2b3",
         ] {
             assert_eq!(judged("GET", path), CliEffect::Write, "{path}");
         }
@@ -4804,40 +4904,50 @@ mod tests {
     fn a_stored_read_method_write_is_judged_again_by_the_method() {
         let (read, write) = (CliEffect::Read, CliEffect::Write);
         let page = "/_next/data/b1/portfolio/create.json";
-        assert_eq!(stored_effect("GET", page, false, write), read);
+        assert_eq!(stored_effect("GET", page, &[], write), read);
+        assert_eq!(stored_effect("GET", "/portfolio/create", &[], write), read);
+        assert_eq!(stored_effect("HEAD", "/x", &[], write), read);
+        assert_eq!(stored_effect("GET", "/users/delete", &[], write), write);
         assert_eq!(
-            stored_effect("GET", "/portfolio/create", false, write),
-            read
-        );
-        assert_eq!(stored_effect("HEAD", "/x", false, write), read);
-        assert_eq!(stored_effect("GET", "/users/delete", false, write), write);
-        assert_eq!(
-            stored_effect("GET", "/subscription/cancel", false, write),
+            stored_effect("GET", "/subscription/cancel", &[], write),
             write
         );
         assert_eq!(
-            stored_effect("GET", "/_next/data/b1/logout.json", false, write),
+            stored_effect("GET", "/_next/data/b1/logout.json", &[], write),
             write
         );
         // No word in the path: a query value or a mutation made it a write.
-        assert_eq!(stored_effect("GET", "/search", false, write), write);
+        assert_eq!(stored_effect("GET", "/search", &[], write), write);
         assert_eq!(
-            stored_effect("POST", "/portfolio/create", false, write),
+            stored_effect("POST", "/portfolio/create", &[], write),
             write
         );
-        assert_eq!(stored_effect("GET", "/x", false, read), read);
+        assert_eq!(stored_effect("GET", "/x", &[], read), read);
         // A query name kept on the record: the write may have come from the query.
-        assert_eq!(stored_effect("GET", "/profile/update", true, write), write);
-        assert_eq!(stored_effect("GET", "/profile/update", false, write), read);
-        // A page word reads only as the last segment.
-        assert_eq!(stored_effect("GET", "/cart/add/{id0}", false, write), write);
-        assert_eq!(stored_effect("GET", "/cart/{id0}/add", false, write), write);
         assert_eq!(
-            stored_effect("GET", "/posts/{id0}/edit", false, write),
+            stored_effect("GET", "/profile/update", &["email"], write),
+            write
+        );
+        assert_eq!(stored_effect("GET", "/profile/update", &[], write), read);
+        // A page word reads only as the last segment.
+        assert_eq!(stored_effect("GET", "/cart/add/{id0}", &[], write), write);
+        assert_eq!(stored_effect("GET", "/cart/{id0}/add", &[], write), write);
+        assert_eq!(stored_effect("GET", "/posts/{id0}/edit", &[], write), read);
+        // The router's mark says that the record is of a page.
+        assert_eq!(stored_effect("GET", "/login", &["_rsc"], write), read);
+        assert_eq!(
+            stored_effect("GET", "/login", &["_rsc", "next"], write),
             read
         );
+        assert_eq!(
+            stored_effect("GET", "/login", &["_rsc", "code"], write),
+            write
+        );
+        assert_eq!(stored_effect("GET", "/login", &["next"], write), write);
+        assert_eq!(stored_effect("GET", "/login", &[], write), write);
+        assert_eq!(stored_effect("GET", "/logout", &["_rsc"], write), write);
         let next = "/_next/data/{id0}/portfolio/create.json";
-        assert_eq!(stored_effect("GET", next, false, write), read);
+        assert_eq!(stored_effect("GET", next, &[], write), read);
     }
 
     #[test]

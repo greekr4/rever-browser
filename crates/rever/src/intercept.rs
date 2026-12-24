@@ -153,6 +153,10 @@ pub enum Decision {
     Fail,
 }
 
+/// How the id of a row starts that the request hook noted: the app answered or held the
+/// request itself. A request that went out has an id of the engine's.
+pub const HOOK_ID: &str = "servo-";
+
 /// Decides each request as Servo is about to send it: the first matching rule
 /// blocks it, answers it with the rule's body, or holds it for the agent.
 ///
@@ -175,7 +179,7 @@ pub fn on_load(
             traffic::resource_type_of(&destination).to_owned()
         };
         next_id += 1;
-        let request_id = format!("servo-{next_id}");
+        let request_id = format!("{HOOK_ID}{next_id}");
         let noted = |status: Option<u16>| {
             note(answered_patch(
                 &request_id,
@@ -199,8 +203,14 @@ pub fn on_load(
             page_request: matches!(resource_type.as_str(), "Document" | "XHR" | "Other"),
             websocket: is_websocket_handshake(&load.request.headers),
         };
-        let reason = fence::hold_reason(load.request.method.as_str(), &url)
-            .or_else(|| fence::strict_hold_reason(&url, sender));
+        let method = load.request.method.as_str();
+        // The only names of a GraphQL operation there are here: the engine hands over no
+        // body with the request.
+        let operation = load.request.headers.get("x-apollo-operation-name");
+        let operation = operation.and_then(|name| name.to_str().ok());
+        let reason = fence::hold_reason(method, &url)
+            .or_else(|| fence::strict_hold_reason(&url, sender))
+            .or_else(|| fence::own_site_hold_reason(method, &url, operation, sender));
         if let Some(reason) = reason {
             fence::record_fence_block(load.request.method.as_str(), &url, reason);
             noted(None);
@@ -232,10 +242,12 @@ pub fn on_load(
         }
         // Dropping the load lets the request go to the network.
         let Some(rule) = state.matching_rule(&url) else {
-            return;
+            return fence::note_own_write(load.request.method.as_str(), &url, sender);
         };
         match (rule.mode, rule.stage, rule.replace_body) {
-            (_, Stage::Response, _) | (Mode::Log, ..) => {}
+            (_, Stage::Response, _) | (Mode::Log, ..) => {
+                fence::note_own_write(load.request.method.as_str(), &url, sender);
+            }
             (Mode::Block, ..) => {
                 noted(None);
                 answer(load, Decision::Fail);

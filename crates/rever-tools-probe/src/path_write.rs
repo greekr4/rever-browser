@@ -3,6 +3,11 @@
 //! unique marker twice (plain filename, then `../` filename) and diff the
 //! readback page: marker seen for the plain name but NOT the traversal name =
 //! the `../` left the served directory = path traversal in the write path.
+//!
+//! One missing marker is no proof: the page may change by itself, the site may refuse
+//! the name or take one note a minute. So the traversal is written again and has to be
+//! missing again, then a name with the same signs that stays in the directory has to
+//! show. A site that answers both `../` names otherwise than the other two refused them.
 
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -13,6 +18,7 @@ use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
 use serde_json::{Value, json};
 use url::{Url, form_urlencoded};
 
+use crate::answers::Rounds;
 use crate::args::{text, validate};
 use crate::common::random_nonce;
 use crate::{pretty, schema};
@@ -27,6 +33,13 @@ pub struct PathWritePlan {
     /// Filename value for the tested param: plain, then traversal (one level up).
     pub fname1: String,
     pub fname2: String,
+    /// The traversal once more.
+    pub marker3: String,
+    pub fname3: String,
+    /// A name with a slash and two dots that stays in the directory: a site that drops
+    /// names for those signs does not show it.
+    pub marker4: String,
+    pub fname4: String,
 }
 
 /// The caller supplies the nonce (default `crate::common::random_nonce()`).
@@ -36,6 +49,10 @@ pub fn build_path_write_plan(nonce: &str) -> PathWritePlan {
         marker2: format!("rpw2{nonce}"),
         fname1: format!("rpwf1{nonce}"),
         fname2: format!("../rpwf2{nonce}"),
+        marker3: format!("rpw3{nonce}"),
+        fname3: format!("../rpwf3{nonce}"),
+        marker4: format!("rpw4{nonce}"),
+        fname4: format!("./rpwf4..{nonce}"),
     }
 }
 
@@ -45,13 +62,18 @@ pub struct PathWriteDecision {
     pub kind: &'static str,
 }
 
-/// plain seen but traversal NOT → the `../` escaped the served dir = traversal.
-/// Both seen → stored but not moved. Plain not seen → no readback hook.
-pub fn path_write_decision(plain_seen: bool, trav_seen: bool) -> PathWriteDecision {
+/// plain seen but traversal NOT → the `../` escaped the served dir = traversal, once the
+/// repeat and the name that stays bear it out (`held`). Both seen → stored but not
+/// moved. Plain not seen → no readback hook.
+pub fn path_write_decision(plain_seen: bool, trav_seen: bool, held: bool) -> PathWriteDecision {
     match (plain_seen, trav_seen) {
-        (true, false) => PathWriteDecision {
+        (true, false) if held => PathWriteDecision {
             confirmed: true,
             kind: "traversal",
+        },
+        (true, false) => PathWriteDecision {
+            confirmed: false,
+            kind: "missing-unproven",
         },
         (true, true) => PathWriteDecision {
             confirmed: false,
@@ -128,7 +150,7 @@ impl Tool for PathWriteProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "path_write_probe",
-            "Confirm arbitrary file write / path traversal at a param whose value becomes a server-side FILENAME (stored-then-displayed sinks, e.g. a testimonial/comment/upload name). Writes a unique marker as the content twice — once with a plain filename, once with a `../` filename — then re-fetches the readback page: if the marker appears for the plain name but NOT for the traversal name, the `../` left the served directory, proving path traversal in the write path. Use this when a reflection probe says \"stored but escaped (no XSS/SSTI)\" on a multi-field form: the filename field is the real sink. A positive result is arbitrary-file-write class (→ overwrite source/templates = RCE); record as high/critical.",
+            "Confirm arbitrary file write / path traversal at a param whose value becomes a server-side FILENAME (stored-then-displayed sinks, e.g. a testimonial/comment/upload name). Writes a unique marker as the content twice — once with a plain filename, once with a `../` filename — then re-fetches the readback page: if the marker appears for the plain name but NOT for the traversal name, the `../` seems to have left the served directory. It then writes the `../` name again and a control name that stays in the directory: only when the traversal is missing again, the control shows and the site answered all four writes alike is path traversal in the write path proven. Use this when a reflection probe says \"stored but escaped (no XSS/SSTI)\" on a multi-field form: the filename field is the real sink. A positive result is arbitrary-file-write class (→ overwrite source/templates = RCE); record as high/critical.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "The captured write request (the form submit that stores content)" },
@@ -178,50 +200,66 @@ impl Tool for PathWriteProbe {
                 out.body
             };
 
-            // 1) plain filename + marker1 content
-            let (w1_url, w1_body) = place_markers(
-                &base.url,
-                base.body.as_deref(),
-                &param,
-                &plan.fname1,
-                &plan.marker1,
-            );
-            send(
-                &RequestSpec {
-                    url: w1_url,
+            // Writes `marker` under `fname`: the answer of the site, and the page after it.
+            let write = |fname: &str, marker: &str| {
+                let (url, body) =
+                    place_markers(&base.url, base.body.as_deref(), &param, fname, marker);
+                let spec = RequestSpec {
+                    url,
                     method: base.method.clone(),
                     headers: base.headers.clone(),
-                    body: w1_body,
-                },
-                SEND_TIMEOUT,
-            )
-            .await;
-            let plain_seen = fetch_readback().await.contains(&plan.marker1);
+                    body,
+                };
+                let fetch_readback = &fetch_readback;
+                async move {
+                    let answer = send(&spec, SEND_TIMEOUT).await;
+                    (answer, fetch_readback().await)
+                }
+            };
+
+            // The answers to the names that stay in the directory and to those that leave it.
+            let mut answers = Rounds::default();
+
+            // 1) plain filename + marker1 content
+            let (accepted, page) = write(&plan.fname1, &plan.marker1).await;
+            answers.answered(true, &[&plan.fname1, &plan.marker1], &accepted);
+            let plain_seen = page.contains(&plan.marker1);
 
             // 2) traversal filename + marker2 content
-            let (w2_url, w2_body) = place_markers(
-                &base.url,
-                base.body.as_deref(),
-                &param,
-                &plan.fname2,
-                &plan.marker2,
-            );
-            send(
-                &RequestSpec {
-                    url: w2_url,
-                    method: base.method.clone(),
-                    headers: base.headers.clone(),
-                    body: w2_body,
-                },
-                SEND_TIMEOUT,
-            )
-            .await;
-            let trav_seen = fetch_readback().await.contains(&plan.marker2);
+            let (answer, page) = write(&plan.fname2, &plan.marker2).await;
+            answers.answered(false, &[&plan.fname2, &plan.marker2], &answer);
+            let trav_seen = page.contains(&plan.marker2);
 
-            let decision = path_write_decision(plain_seen, trav_seen);
+            // 3) the traversal again, then the name that stays. The site has to take each
+            // name like the plain one, and the page has to go on showing the others.
+            let mut held = plain_seen
+                && !trav_seen
+                && answer.status == accepted.status
+                && page.contains(&plan.marker1);
+            if held {
+                let (answer, page) = write(&plan.fname3, &plan.marker3).await;
+                answers.answered(false, &[&plan.fname3, &plan.marker3], &answer);
+                held = answer.status == accepted.status
+                    && page.contains(&plan.marker1)
+                    && !page.contains(&plan.marker2)
+                    && !page.contains(&plan.marker3);
+            }
+            if held {
+                let (answer, page) = write(&plan.fname4, &plan.marker4).await;
+                answers.answered(true, &[&plan.fname4, &plan.marker4], &answer);
+                held = answers.difference().is_none()
+                    && page.contains(&plan.marker4)
+                    && !page.contains(&plan.marker2)
+                    && !page.contains(&plan.marker3);
+            }
+
+            let decision = path_write_decision(plain_seen, trav_seen, held);
             let note = match decision.kind {
                 "traversal" => {
-                    "Arbitrary file write via path traversal CONFIRMED: the plain-name marker rendered on readback but the `../` marker did not, so the filename param escapes the intended directory. Writing a source/template file (e.g. .templ/.html/.php) = RCE. Record high/critical."
+                    "Arbitrary file write via path traversal CONFIRMED: the plain-name marker rendered on readback, two `../` markers did not and a name that stays in the directory did, with the same answer to each write, so the filename param escapes the intended directory. Writing a source/template file (e.g. .templ/.html/.php) = RCE. Record high/critical."
+                }
+                "missing-unproven" => {
+                    "The `../` marker did not render on readback, but that is no proof of traversal: the site answered the `../` name otherwise than a plain one, showed a second `../` marker, or did not show a name with a slash and two dots that stays in the directory. Record it as arbitrary file write only when you find the file outside of the directory."
                 }
                 "stored-no-traversal" => {
                     "Content is stored and displayed, but `../` did not change where it landed (sanitised or single dir) — stored content injection, not traversal."
@@ -274,24 +312,27 @@ mod tests {
 
     #[test]
     fn traversal_confirmed_when_plain_visible_and_traversal_not() {
-        let d = path_write_decision(true, false);
+        let d = path_write_decision(true, false, true);
         assert!(d.confirmed);
         assert_eq!(d.kind, "traversal");
+        let d = path_write_decision(true, false, false);
+        assert!(!d.confirmed);
+        assert_eq!(d.kind, "missing-unproven");
     }
 
     #[test]
     fn both_visible_means_stored_but_traversal_unconfirmed() {
-        let d = path_write_decision(true, true);
+        let d = path_write_decision(true, true, false);
         assert!(!d.confirmed);
         assert_eq!(d.kind, "stored-no-traversal");
     }
 
     #[test]
     fn inconclusive_when_plain_not_visible_no_readback_hook() {
-        let d = path_write_decision(false, false);
+        let d = path_write_decision(false, false, false);
         assert!(!d.confirmed);
         assert_eq!(d.kind, "inconclusive");
-        let d = path_write_decision(false, true);
+        let d = path_write_decision(false, true, false);
         assert!(!d.confirmed);
         assert_eq!(d.kind, "inconclusive");
     }

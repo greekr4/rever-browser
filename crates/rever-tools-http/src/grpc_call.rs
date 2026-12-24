@@ -177,6 +177,7 @@ async fn send_grpc(
     tls: bool,
     timeout: Duration,
 ) -> Result<GrpcReply, String> {
+    crate::raw_http::within_scan(target, tls)?;
     let call = async {
         let tcp = tokio::net::TcpStream::connect(target)
             .await

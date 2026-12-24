@@ -12,7 +12,7 @@ use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
     CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_shaped, fold_values, observed, path_params, slugify, static_asset, stored_effect,
+    compile_shaped, fetched_asset, fold_values, observed, path_params, slugify, stored_effect,
     template_of,
 };
 use crate::messages::Messages;
@@ -103,6 +103,7 @@ impl ShelfEndpoint {
                 kind,
                 messages: None,
                 also_called: false,
+                also_scripted: false,
                 multipart: false,
                 params: path_params(&path),
                 path,
@@ -213,6 +214,8 @@ impl ShelfEndpoint {
 
     fn merge(&mut self, newer: CliCommand) {
         let answers = self.command.answers() || newer.answers();
+        let scripted = |command: &CliCommand| command.also_scripted || !command.routed();
+        let scripted = scripted(&self.command) || scripted(&newer);
         if let Some(messages) = newer.messages {
             self.note_messages(messages);
         }
@@ -221,6 +224,7 @@ impl ShelfEndpoint {
         command.also_called = command.kind.is_open_ended() && answers;
         command.multipart |= newer.multipart;
         union(&mut command.query, newer.query);
+        command.also_scripted = scripted && command.routed();
         union(&mut command.headers, newer.headers);
         for (name, value) in newer.fixed_headers {
             command.fixed_headers.entry(name).or_insert(value);
@@ -505,7 +509,14 @@ impl ShelfSite {
         for mut endpoint in std::mem::take(&mut self.endpoints) {
             let original = endpoint.command.name.clone();
             let command = &mut endpoint.command;
-            if command.kind.is_call() && static_asset(&command.path) {
+            // A record has only the names of its query. The compiler took a file address
+            // for the values it saw there, so one with a query is kept.
+            let query = if command.query.is_empty() {
+                ""
+            } else {
+                "?value"
+            };
+            if command.kind.is_call() && fetched_asset(&command.method, &command.path, query) {
                 continue;
             }
             let form = command.body.as_mut().and_then(|body| body.form.as_mut());
@@ -515,12 +526,12 @@ impl ShelfSite {
                     command.body = command.body.take().filter(|body| body.json.is_some());
                 }
             }
-            command.effect = stored_effect(
-                &command.method,
-                &command.path,
-                !command.query.is_empty(),
-                command.effect,
-            );
+            // The record does not say more of the script's own call, so what was judged stays.
+            if !command.also_scripted {
+                let query: Vec<&str> = command.query.keys().map(String::as_str).collect();
+                command.effect =
+                    stored_effect(&command.method, &command.path, &query, command.effect);
+            }
             let path = template_of(&command.path);
             if path != command.path {
                 command.name = slugify(&command.method, &path);
@@ -1070,6 +1081,31 @@ mod tests {
     }
 
     #[test]
+    fn a_file_address_that_does_work_is_an_endpoint_and_stays_one() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(
+            &[
+                call(
+                    "1",
+                    "GET",
+                    "https://a.test/thumb.jpg?url=https://b.test/a.jpg",
+                ),
+                call("2", "DELETE", "https://a.test/files/7.png"),
+                call("3", "GET", "https://a.test/logo.png?v=3"),
+                call("4", "GET", "https://a.test/pic.png?v=https://b.test/a.png"),
+            ],
+            1_000,
+        );
+        let mut found = paths(&shelf.sites()[0]);
+        found.sort();
+        let kept = ["DELETE /files/{id0}.png", "GET /pic.png", "GET /thumb.jpg"];
+        assert_eq!(found, kept);
+        let mut reloaded = paths(&Shelf::from_saved(shelf.sites().to_vec()).sites()[0]);
+        reloaded.sort();
+        assert_eq!(reloaded, found);
+    }
+
+    #[test]
     fn json_endpoints_are_kept() {
         let mut shelf = Shelf::default();
         shelf.ingest(&[call("1", "GET", "https://a.test/data/list.json")], 1_000);
@@ -1562,6 +1598,8 @@ mod tests {
             &[
                 call("1", "GET", "https://a.test/portfolio/create"),
                 call("2", "GET", "https://a.test/users/delete"),
+                call("3", "GET", "https://a.test/login?_rsc=1a2b3"),
+                call("4", "GET", "https://a.test/login/device?code=1a2b3"),
             ],
             1_000,
         );
@@ -1575,6 +1613,43 @@ mod tests {
             .iter()
             .map(|e| e.command.effect)
             .collect();
-        assert_eq!(effects, [CliEffect::Read, CliEffect::Write]);
+        let (read, write) = (CliEffect::Read, CliEffect::Write);
+        assert_eq!(effects, [read, write, read, write]);
+    }
+
+    #[test]
+    fn a_write_of_a_page_a_script_sent_too_is_a_write_after_a_reload() {
+        let page = call("1", "GET", "https://a.test/login?_rsc=1a2b3");
+        for own in ["https://a.test/login", "https://a.test/login?next=/home"] {
+            let own = call("2", "GET", own);
+            let (page, own) = (|| page.clone(), || own.clone());
+            for captures in [
+                vec![vec![page(), own()]],
+                vec![vec![page()], vec![own()]],
+                vec![vec![own()], vec![page()]],
+                // The router comes back to the page later.
+                vec![vec![page(), own()], vec![page()]],
+            ] {
+                let mut shelf = Shelf::default();
+                for calls in &captures {
+                    shelf.ingest(calls, 1_000);
+                    // As the app writes the site and reads it at its next start.
+                    let saved = serde_json::to_string(shelf.sites()).unwrap();
+                    shelf = Shelf::from_saved(serde_json::from_str(&saved).unwrap());
+                }
+                let login = &shelf.sites()[0].endpoints[0].command;
+                assert_eq!(login.effect, CliEffect::Write, "{captures:?}");
+            }
+        }
+        // Only the router fetched it: no word of a script in the file, as in an old one.
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[page], 1_000);
+        let saved = serde_json::to_string(shelf.sites()).unwrap();
+        assert!(!saved.contains("alsoScripted"), "{saved}");
+        let old = saved.replace(r#""effect":"read""#, r#""effect":"write""#);
+        assert_ne!(old, saved);
+        let shelf = Shelf::from_saved(serde_json::from_str(&old).unwrap());
+        let login = &shelf.sites()[0].endpoints[0].command;
+        assert_eq!(login.effect, CliEffect::Read);
     }
 }

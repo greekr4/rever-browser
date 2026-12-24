@@ -124,7 +124,7 @@ impl Tool for NosqliProbe {
             .await
             {
                 Ok(Comes::WithBreaker) => contexts.push("error"),
-                Ok(Comes::Never | Comes::WithAnyText) => {}
+                Ok(Comes::Never | Comes::WithAnyText(..)) => {}
                 Err(error) => return err(error),
             }
 

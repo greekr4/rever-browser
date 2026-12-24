@@ -17,8 +17,22 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug)]
 struct Asked {
     method: String,
+    path: String,
+    /// The header lines.
+    head: String,
     cookie: String,
     body: String,
+}
+
+impl Asked {
+    /// The values of the header `name`.
+    fn all(&self, name: &str) -> Vec<&str> {
+        let lines = self.head.lines().filter_map(|line| line.split_once(": "));
+        lines
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+            .collect()
+    }
 }
 
 fn read_request(socket: &mut TcpStream) -> Option<Asked> {
@@ -41,6 +55,8 @@ fn read_request(socket: &mut TcpStream) -> Option<Asked> {
                     .find(|(name, _)| name.eq_ignore_ascii_case("cookie"));
                 return Some(Asked {
                     method: words.next()?.to_owned(),
+                    path: words.next()?.to_owned(),
+                    head: head.to_owned(),
                     cookie: cookie.map_or(String::new(), |(_, value)| value.to_owned()),
                     body: body.to_owned(),
                 });
@@ -61,7 +77,8 @@ struct Site {
 }
 
 impl Site {
-    /// Every call is answered in a thread of its own, as the calls of a burst need it.
+    /// Every call is answered in a thread of its own, as the calls of a burst need it. An
+    /// answer may start with header lines of its own and an empty one.
     fn new(answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -76,10 +93,11 @@ impl Site {
                         return;
                     };
                     log.lock().unwrap().push(asked.clone());
-                    let (status, body) = answer(&asked);
+                    let (status, text) = answer(&asked);
+                    let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("X: y", &text));
                     let _ = write!(
                         socket,
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                 });
@@ -380,6 +398,47 @@ async fn a_page_that_names_its_database_anyway_does_not_hide_a_blind_injection()
     assert_eq!(seen.len(), 7);
 }
 
+#[tokio::test]
+async fn a_database_that_only_some_pages_name_does_not_hide_a_blind_injection() {
+    let args = json!({ "requestId": "r", "param": "id" });
+    let footer = |id: &str| format!("{}<footer>Runs on MySQL</footer>", quoted_lookup(id));
+    let not_found = |id: &str| match quoted_lookup(id) {
+        "<h1>Not found</h1>" => "<h1>Not found</h1><p>MySQL has no such row</p>".to_owned(),
+        found => found.to_owned(),
+    };
+    // The answer of the captured call was not kept, or it is no page of that kind.
+    type Page = fn(&str) -> String;
+    let pages: [(Page, &str); 2] = [(footer, ""), (not_found, "<h1>Mug</h1>")];
+    for (page, kept) in pages {
+        let site = Site::new(move |asked| (200, page(field(asked, "id").as_str().unwrap())));
+        site.captured("r", "POST /product", Some(r#"{"id":"5"}"#), kept);
+        let result = site.check("sqli_probe", args.clone()).await;
+        assert_eq!(result["sqli"], true, "{result}");
+        assert_eq!(result["contexts"], json!(["boolean"]));
+        assert_eq!(site.sent(), 9);
+    }
+
+    // A number that is checked before the query: both ways show nothing. The clock takes
+    // the request that the second way would need.
+    for (clock, sent) in [(false, 6), (true, 5)] {
+        let calls = AtomicUsize::new(0);
+        let site = Site::new(move |asked| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let id = field(asked, "id");
+            let error = match id.as_str().unwrap().parse::<u64>() {
+                Ok(_) => "",
+                Err(_) => "PostgresError: invalid input syntax for type integer",
+            };
+            let at = if clock { call } else { 0 };
+            (200, json!({ "error": error, "at": at }).to_string())
+        });
+        site.captured("r", "POST /product", Some(r#"{"id":"5"}"#), "{}");
+        let result = site.check("sqli_probe", args.clone()).await;
+        assert_eq!(result["sqli"], false, "{result}");
+        assert_eq!(site.sent(), sent, "{result}");
+    }
+}
+
 // ── access: a denial has to be one ───────────────────────────────────────────
 
 /// A site that takes a call and answers `body(call, who)`: with a 200 whoever asks.
@@ -562,4 +621,427 @@ async fn a_call_that_only_shows_its_form_again_is_not_sent() {
             .unwrap()
             .contains("Nothing was sent")
     );
+}
+
+// ── files and fetches: a page that changes by itself proves nothing ──────────
+
+/// How a guest book answers the nth note under a name, and whether it shows.
+type Takes = fn(usize, &str) -> (u16, &'static str, bool);
+
+/// A guest book that keeps each note in a file of the name it is given and shows the
+/// notes of its folder.
+fn guest_book(takes: Takes) -> Site {
+    let (written, shown) = (AtomicUsize::new(0), Mutex::new(String::new()));
+    let site = Site::new(move |asked| {
+        let url = url::Url::parse(&format!("http://book.test{}", asked.path)).unwrap();
+        let field = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let (Some(name), Some(note)) = (field("name"), field("note")) else {
+            return (200, shown.lock().unwrap().clone());
+        };
+        let (status, words, shows) = takes(written.fetch_add(1, Ordering::SeqCst) + 1, &name);
+        if shows {
+            *shown.lock().unwrap() += &format!("<li>{note}</li>");
+        }
+        (status, format!("<p>{words}</p><i>{name}</i>"))
+    });
+    site.captured("note", "GET /book?name=kim&note=hello", None, "thanks");
+    site
+}
+
+#[tokio::test]
+async fn a_note_that_is_missing_once_is_no_file_outside_of_the_folder() {
+    const OK: &str = "thanks";
+    let args = json!({ "requestId": "note", "param": "name" });
+    let folder = guest_book(|_, name| (200, OK, !name.starts_with("../")));
+    let out = folder.check("path_write_probe", args.clone()).await;
+    assert_eq!(out["arbitraryWrite"], true, "{out}");
+
+    let quiet: [Takes; 6] = [
+        // Drops a name with a slash, or with two dots, and says nothing.
+        |_, name| (200, OK, !name.contains('/')),
+        |_, name| (200, OK, !name.contains("..")),
+        // Refuses the traversal, by the status or in words.
+        |_, name| match name.starts_with("../") {
+            true => (400, OK, false),
+            false => (200, OK, true),
+        },
+        |_, name| match name.starts_with("../") {
+            true => (200, "invalid name", false),
+            false => (200, OK, true),
+        },
+        // Takes one note, or every other one.
+        |nth, _| (200, OK, nth == 1),
+        |nth, _| (200, OK, nth % 2 == 1),
+    ];
+    for (at, takes) in quiet.into_iter().enumerate() {
+        let out = guest_book(takes)
+            .check("path_write_probe", args.clone())
+            .await;
+        assert_eq!(out["arbitraryWrite"], false, "{at}: {out}");
+        assert_eq!(out["plainSeen"], true, "{at}: {out}");
+    }
+}
+
+/// A link preview. `answers` gets the number of the call and the address to fetch.
+fn preview_site(answers: fn(usize, &str) -> u16) -> Site {
+    let calls = AtomicUsize::new(0);
+    let site = Site::new(move |asked| {
+        let nth = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let address = field(asked, "url");
+        let status = answers(nth, address.as_str().unwrap_or_default());
+        (status, "{\"title\":\"\"}".to_owned())
+    });
+    let body = r#"{"url":"https://news.test/1"}"#;
+    site.captured(
+        "preview",
+        "POST /preview",
+        Some(body),
+        "{\"title\":\"News\"}",
+    );
+    site
+}
+
+#[tokio::test]
+async fn an_outside_address_that_failed_once_does_not_make_the_inside_one_a_fetch() {
+    let args = json!({ "requestId": "preview" });
+    let fetching = preview_site(|_, address| match address.contains("127.0.0.1") {
+        true => 200,
+        false => 502,
+    });
+    let out = fetching.check("ssrf_probe", args.clone()).await;
+    assert_eq!(out["vulnerable"], true, "{out}");
+    assert_eq!(fetching.sent(), 4);
+
+    let quiet: [fn(usize, &str) -> u16; 2] = [
+        // Down for the first call, or for every other one.
+        |nth, _| if nth == 1 { 503 } else { 200 },
+        |nth, _| if nth % 2 == 1 { 503 } else { 200 },
+    ];
+    for answers in quiet {
+        let out = preview_site(answers)
+            .check("ssrf_probe", args.clone())
+            .await;
+        assert_eq!(out["vulnerable"], false, "{out}");
+    }
+}
+
+// ── grants: an ended session turns every origin away ─────────────────────────
+
+const PARTNER: &str = "https://partner.test";
+
+/// A page with a reset link and a socket that let an origin in. A `strict` site lets in its
+/// partner alone and links to its own host, the other one takes the origin and the host it
+/// is sent. Without a session (`alive`) nobody gets anything.
+fn granting_site(alive: bool, strict: bool) -> Site {
+    let link = |host: &str| format!("<a href=\"http://{host}/reset?token=a1b2c3\">reset</a>");
+    let port = Arc::new(AtomicUsize::new(0));
+    let own_port = port.clone();
+    let site = Site::new(move |asked| {
+        let upgrade = !asked.all("upgrade").is_empty();
+        if !alive {
+            return (
+                if upgrade { 403 } else { 200 },
+                "<h1>Sign in</h1>".to_owned(),
+            );
+        }
+        let hosts = asked.all("host");
+        let [host] = hosts[..] else {
+            return (400, String::new());
+        };
+        let page = match strict {
+            true => link(&format!("127.0.0.1:{}", own_port.load(Ordering::SeqCst))),
+            false => link(host),
+        };
+        let origin = asked.all("origin").concat();
+        if strict && origin != PARTNER {
+            return (if upgrade { 403 } else { 200 }, page);
+        }
+        let grant = format!("Access-Control-Allow-Origin: {origin}\r\n\r\n{page}");
+        (if upgrade { 101 } else { 200 }, grant)
+    });
+    port.store(site.port.into(), Ordering::SeqCst);
+    let own = format!("127.0.0.1:{}", site.port);
+    for (id, scheme, status) in [("page", "http", 200), ("socket", "ws", 101)] {
+        site.captured(id, "GET /page", None, &link(&own));
+        let headers = |all: &[(&str, &str)]| {
+            let all = all.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            Some(all.collect())
+        };
+        let patch = RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(format!("{scheme}://{own}/page")),
+            status: Some(status),
+            request_headers: headers(&[("Origin", PARTNER), ("Cookie", "sid=1")]),
+            response_headers: headers(&[("Access-Control-Allow-Origin", PARTNER)]),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+    }
+    site
+}
+
+#[tokio::test]
+async fn an_ended_session_is_no_refusal_of_an_origin_or_a_host() {
+    for (alive, strict, expected) in [
+        (true, false, Some("validated")),
+        (true, true, None),
+        (false, true, Some("candidate")),
+    ] {
+        for (tool, id) in [
+            ("cors_probe", "page"),
+            ("websocket_probe", "socket"),
+            ("host_header_probe", "page"),
+        ] {
+            let site = granting_site(alive, strict);
+            let out = site.check(tool, json!({ "requestId": id })).await;
+            let rows = out["findings"].as_array().unwrap();
+            // The capture alone shows that the cookie went over ws://.
+            let rows = rows.iter().filter(|row| row["tag"] != "ws_cleartext");
+            let found: Vec<&str> = rows.filter_map(|row| row["status"].as_str()).collect();
+            assert_eq!(found, expected.as_slice(), "{tool} {alive} {strict}: {out}");
+        }
+    }
+}
+
+// ── a redirect out of the site ───────────────────────────────────────────────
+
+/// A site that sends every call away to `to` with `status`, and the calls the checks take.
+fn leaving_site(status: u16, to: String) -> Site {
+    let site = Site::new(move |asked| {
+        let origin = asked
+            .all("origin")
+            .first()
+            .copied()
+            .unwrap_or("*")
+            .to_owned();
+        // A search repeats what was asked, as many redirects do in the link they show.
+        let echo = if asked.path.starts_with("/search") {
+            asked.body.as_str()
+        } else {
+            ""
+        };
+        let grant = format!(
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true"
+        );
+        (
+            status,
+            format!("Location: {to}\r\n{grant}\r\nCache-Control: public, max-age=60\r\n\r\n{echo}"),
+        )
+    });
+    let form = "application/x-www-form-urlencoded";
+    let upload = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nx\r\n--B--\r\n";
+    for (id, call, kind, body) in [
+        (
+            "json",
+            "POST /search",
+            "application/json",
+            Some(r#"{"q":"a"}"#),
+        ),
+        ("form", "POST /account", form, Some("name=a&content=b")),
+        (
+            "upload",
+            "POST /upload",
+            "multipart/form-data; boundary=B",
+            Some(upload),
+        ),
+        ("xml", "POST /xml", "application/xml", Some("<a>b</a>")),
+        (
+            "graphql",
+            "POST /graphql",
+            "application/json",
+            Some(r#"{"query":"{ me { id } }"}"#),
+        ),
+        (
+            "page",
+            "GET /page?q=a&next=%2Fhome&url=http%3A%2F%2Ffiles.example%2Fa.png",
+            "text/html",
+            None,
+        ),
+    ] {
+        site.captured(id, call, body, "ok");
+        let headers = |all: &[(&str, &str)]| {
+            let all = all.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            Some(all.collect())
+        };
+        let patch = RequestPatch {
+            request_id: id.to_owned(),
+            request_headers: headers(&[
+                ("Content-Type", kind),
+                ("Origin", PARTNER),
+                ("Cookie", "sid=1"),
+            ]),
+            response_headers: headers(&[("Access-Control-Allow-Origin", PARTNER)]),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+    }
+    site
+}
+
+#[tokio::test]
+async fn no_check_goes_to_the_host_a_redirect_names_or_calls_it_a_hit() {
+    let mut wrong = Vec::new();
+    for status in [302, 307] {
+        for (tool, id, param) in [
+            ("sqli_probe", "json", Some("q")),
+            ("nosqli_probe", "json", Some("q")),
+            ("ssti_probe", "json", Some("q")),
+            ("cmd_probe", "json", Some("q")),
+            ("payload_probe", "json", Some("q")),
+            ("crlf_test", "json", Some("q")),
+            ("lfi_probe", "json", Some("q")),
+            ("path_write_probe", "form", Some("name")),
+            ("race_probe", "form", None),
+            ("csrf_probe", "form", None),
+            ("file_upload_probe", "upload", None),
+            ("xxe_probe", "xml", None),
+            ("graphql_probe", "graphql", None),
+            ("cors_probe", "page", None),
+            ("cache_poison_probe", "page", None),
+            ("open_redirect_probe", "page", Some("next")),
+            ("ssrf_probe", "page", Some("url")),
+            ("host_header_probe", "page", None),
+            ("noauth_probe", "page", None),
+        ] {
+            let elsewhere = Site::new(|asked| (200, format!("{} {}", asked.path, asked.body)));
+            let away = format!("http://127.0.0.1:{}/away", elsewhere.port);
+            let site = leaving_site(status, away);
+            let mut args = json!({ "requestId": id });
+            if let Some(param) = param {
+                args["param"] = json!(param);
+            }
+            let out = site.check(tool, args).await;
+            assert!(site.sent() > 0, "{tool} {status}: {out}");
+            if tool == "race_probe" {
+                // Nothing shows what the calls did, so a person looks.
+                assert_eq!(out["findings"][0]["status"], "candidate", "{out}");
+                assert_eq!(out["findings"][0]["severity"], "low", "{out}");
+                assert!(seen_by_a_scan(&out).contains("/away"), "{out}");
+            }
+            // What the scan takes for a hit, and the row that this check has for one.
+            let hit = out.as_object().is_some_and(|all| {
+                let said = all.iter().filter(|(_, value)| **value == json!(true));
+                said.map(|(key, _)| key.as_str())
+                    .any(|key| !["ok", "sent", "fired"].contains(&key))
+            });
+            let shown = out["reflections"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["reflectedRaw"] == true));
+            if elsewhere.sent() > 0 || hit || shown {
+                wrong.push((tool, status, elsewhere.sent(), hit || shown));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "check, status, sent away, hit: {wrong:?}");
+}
+
+#[tokio::test]
+async fn a_redirect_out_of_the_site_still_shows_what_the_site_did() {
+    let elsewhere = Site::new(|_| (200, "ok".to_owned()));
+    let away = format!("http://127.0.0.1:{}", elsewhere.port);
+
+    // A login that ends on the page of another host.
+    let to = away.clone();
+    let login = Site::new(move |asked| {
+        let page = match condition_of(field(asked, "q").as_str().unwrap()) {
+            Some(true) => "home",
+            _ => "login",
+        };
+        (302, format!("Location: {to}/{page}?from=app\r\n\r\n"))
+    });
+    // The value is written into the address as it is.
+    let to = away.clone();
+    let header = Site::new(move |asked| {
+        let next = field(asked, "q").as_str().unwrap().to_owned();
+        (302, format!("Location: {to}/{next}\r\n\r\n"))
+    });
+    // The address takes the host a header names, and a cache keeps the first answer.
+    let kept = Mutex::new(std::collections::HashMap::<String, String>::new());
+    let cache = Site::new(move |asked| {
+        let host = asked
+            .all("x-forwarded-host")
+            .first()
+            .copied()
+            .unwrap_or("app.example")
+            .to_owned();
+        let mut kept = kept.lock().unwrap();
+        let answer = kept.entry(asked.path.clone()).or_insert_with(|| {
+            format!("Location: http://{host}/home\r\nCache-Control: public, max-age=60\r\n\r\n")
+        });
+        (302, answer.clone())
+    });
+    for (tool, site, call, hit) in [
+        ("sqli_probe", &login, "POST /login", "sqli"),
+        ("crlf_test", &header, "POST /go", "vulnerable"),
+        ("cache_poison_probe", &cache, "GET /start", "vulnerable"),
+    ] {
+        let body = call.starts_with("POST").then_some(r#"{"q":"a"}"#);
+        site.captured("r", call, body, "{}");
+        let mut args = json!({ "requestId": "r" });
+        if body.is_some() {
+            args["param"] = json!("q");
+        }
+        let out = site.check(tool, args).await;
+        assert_eq!(out[hit], true, "{tool}: {out}");
+        assert_eq!(elsewhere.sent(), 0, "{tool}");
+    }
+}
+
+/// The part of a result that a scan writes into its finding.
+fn seen_by_a_scan(out: &Value) -> String {
+    let text = serde_json::to_string_pretty(out).unwrap();
+    text.chars().take(400).collect()
+}
+
+/// The answer names the file on the site, or on another host in its body or in the
+/// redirect that it is.
+#[tokio::test]
+async fn an_uploaded_file_is_read_back_from_the_site_and_from_no_other_host() {
+    for (own, status) in [(true, 200), (false, 200), (false, 302)] {
+        let elsewhere = Site::new(|_| (200, "ok".to_owned()));
+        let other = format!("http://127.0.0.1:{}", elsewhere.port);
+        let stored = Mutex::new(String::new());
+        let site = Site::new(move |asked| {
+            let mut stored = stored.lock().unwrap();
+            if asked.method == "GET" {
+                return (200, format!("X: y\r\n\r\n{stored}"));
+            }
+            stored.clone_from(&asked.body);
+            let name = asked.body.split_once("filename=\"").unwrap().1;
+            let name = name.split('"').next().unwrap();
+            let host = if own { "" } else { other.as_str() };
+            let address = format!("{host}/files/{name}");
+            if status == 302 {
+                return (302, format!("Location: {address}\r\n\r\n"));
+            }
+            (200, json!({ "url": address }).to_string())
+        });
+        let upload = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nx\r\n--B--\r\n";
+        site.captured("r", "POST /upload", Some(upload), "{}");
+        let kind = (
+            "Content-Type".to_owned(),
+            "multipart/form-data; boundary=B".to_owned(),
+        );
+        let patch = RequestPatch {
+            request_id: "r".to_owned(),
+            request_headers: Some([kind].into_iter().collect()),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+        let out = site
+            .check("file_upload_probe", json!({ "requestId": "r" }))
+            .await;
+        assert_eq!(out["vulnerable"], own, "{out}");
+        assert_eq!(elsewhere.sent(), 0, "{out}");
+        if !own {
+            assert_eq!(out["findings"][0]["status"], "candidate", "{out}");
+            assert_eq!(out["findings"][0]["severity"], "low", "{out}");
+            let address = format!("http://127.0.0.1:{}/files/", elsewhere.port);
+            assert!(seen_by_a_scan(&out).contains(&address), "{out}");
+        }
+    }
 }

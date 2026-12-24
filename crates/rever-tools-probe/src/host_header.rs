@@ -9,8 +9,10 @@
 //!    captured request over a raw socket with `X-Forwarded-Host: evil.example`,
 //!    and a `Host: evil.example` variant, then check whether the attacker host is
 //!    reflected into a `Location`, an absolute link, or a reset-style URL.
-//!    Reflection into a security-relevant URL is a high candidate (reset-link
-//!    poisoning); a generic reflection is a medium candidate.
+//!    Reflection into a security-relevant URL is the weakness (reset-link
+//!    poisoning, high); a generic one is a medium candidate, as it still needs a
+//!    cache or a mail to reach another user. The site's own host in its own links
+//!    (stage 1) is a candidate too, until stage 2 shows it does not follow the request.
 //!
 //! Grounded in the public Host-header literature (password-reset poisoning class;
 //! PortSwigger unkeyed `X-Forwarded-Host` cache poisoning), not invented payloads.
@@ -181,15 +183,16 @@ struct ActiveReply {
     header: &'static str,
     status: u16,
     reflection: Reflection,
+    /// The links still go to the host of the capture, so they do not follow the header.
+    own_links: bool,
 }
 
-/// One raw replay that injects `EVIL_HOST` through `inject_header`; when
-/// `override_host` is set it also replaces the `Host` header with `EVIL_HOST`.
+/// One raw replay with `EVIL_HOST` in `inject_header`, `Host` or a forwarded one.
 fn inject_and_replay(
     base: &RequestSpec,
     u: &Url,
     inject_header: &'static str,
-    override_host: bool,
+    own_host: &str,
 ) -> Option<ActiveReply> {
     let real_host = u.host_str().unwrap_or("");
     let port = u
@@ -207,15 +210,13 @@ fn inject_and_replay(
         .iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            !(DROP.contains(&lower.as_str()) || (override_host && lower == "host"))
+            !(DROP.contains(&lower.as_str()) || lower == inject_header.to_ascii_lowercase())
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if override_host {
-        // Prepended, so build_raw_request sees a Host and emits ours, not the real one.
-        headers.insert(0, ("Host".to_owned(), EVIL_HOST.to_owned()));
-    }
-    headers.push((inject_header.to_owned(), EVIL_HOST.to_owned()));
+    // Once: a server turns away a request with two Hosts. build_raw_request adds the real
+    // one only when there is none.
+    headers.insert(0, (inject_header.to_owned(), EVIL_HOST.to_owned()));
 
     let payload = build_raw_request(
         &base.method,
@@ -224,14 +225,13 @@ fn inject_and_replay(
         base.body.as_deref(),
         &format!("{real_host}:{port}"),
     );
-    // Latin-1 encode, as raw_http does: each char 0..=255 is one byte.
-    let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
-    let raw = send_raw_over_socket(real_host, port, &bytes, tls, RAW_TIMEOUT).ok()?;
+    let raw = send_raw_over_socket(real_host, port, payload.as_bytes(), tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
     Some(ActiveReply {
         header: inject_header,
         status: parsed.status,
         reflection: detect_reflection(&parsed.body, &parsed.headers, EVIL_HOST),
+        own_links: detect_reflection(&parsed.body, &parsed.headers, own_host).reflects_url(),
     })
 }
 
@@ -241,6 +241,8 @@ struct Finding {
     header: String,
     stage: &'static str,
     severity: &'static str,
+    /// `false` only for the attacker host in a reset-style URL.
+    candidate: bool,
     note: String,
 }
 
@@ -256,7 +258,9 @@ fn where_of(reflection: &Reflection) -> &'static str {
 }
 
 /// Build the deduplicated findings from the offline reflection and the active
-/// replies. Offline is recorded under the header the request actually carried.
+/// replies. Offline is recorded under the header the request actually carried, and
+/// only when no active reply says what that header does: a page with links to its own
+/// host is most pages.
 fn findings_of(request_header: &str, offline: &Reflection, active: &[ActiveReply]) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let mut push = |header: String, stage: &'static str, reflection: &Reflection| {
@@ -275,16 +279,19 @@ fn findings_of(request_header: &str, offline: &Reflection, active: &[ActiveReply
             header: header.clone(),
             stage,
             severity: reflection.severity(),
+            candidate: stage == "offline" || !reflection.security_relevant,
             note: format!("Reflected into {} {kind}: {header}", where_of(reflection)),
         });
     };
-    if offline.reflects_url() {
-        push(request_header.to_owned(), "offline", offline);
-    }
     for reply in active {
-        if reply.reflection.reflects_url() {
-            push(reply.header.to_owned(), "active", &reply.reflection);
-        }
+        push(reply.header.to_owned(), "active", &reply.reflection);
+    }
+    // An error or a login page has no such links to tell by, so it leaves the candidate.
+    let ignored = active
+        .iter()
+        .any(|reply| reply.header == request_header && reply.own_links);
+    if !ignored {
+        push(request_header.to_owned(), "offline", offline);
     }
     out
 }
@@ -295,7 +302,7 @@ impl Tool for HostHeaderProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "host_header_probe",
-            "Confirm Host header injection / password-reset poisoning / routing abuse at an auth or reset endpoint. Offline: reads the captured response and reports whether the request host (X-Forwarded-Host, else Host, else the URL host) is reflected into a Location header, an absolute link in the body, or a password-reset-style URL. Active (gated to loopback / lab hosts): resends the captured request over a raw socket with X-Forwarded-Host: evil.example and a Host: evil.example variant, then checks whether the attacker host comes back in a Location, an absolute link, or a reset-style URL — reflection into a security-relevant URL is a high candidate (reset-link poisoning), a generic reflection is medium. Returns a top-level `vulnerable` boolean. Use on login / reset / forgot-password / account / verify endpoints or any response that already reflects the Host.",
+            "Confirm Host header injection / password-reset poisoning / routing abuse at an auth or reset endpoint. Offline: reads the captured response and reports whether the request host (X-Forwarded-Host, else Host, else the URL host) is reflected into a Location header, an absolute link in the body, or a password-reset-style URL. Active (gated to loopback / lab hosts): resends the captured request over a raw socket with X-Forwarded-Host: evil.example and a Host: evil.example variant, then checks whether the attacker host comes back in a Location, an absolute link, or a reset-style URL — reflection into a security-relevant URL is the finding (reset-link poisoning, high), a generic reflection is a medium candidate. Returns a top-level `vulnerable` boolean, false for candidates. Use on login / reset / forgot-password / account / verify endpoints or any response that already reflects the Host.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request to an auth / reset endpoint, or one whose response reflects the Host" },
@@ -315,7 +322,7 @@ impl Tool for HostHeaderProbe {
             let want_active = args.get("active").and_then(Value::as_bool).unwrap_or(true);
 
             // Offline: the captured request host and the captured response.
-            let (base, offline, request_header) = {
+            let (base, host, offline, request_header) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
                 let base = match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
@@ -341,7 +348,7 @@ impl Tool for HostHeaderProbe {
                     }
                     None => Reflection::default(),
                 };
-                (base, offline, request_header)
+                (base, host, offline, request_header)
             };
 
             let Ok(u) = Url::parse(&base.url) else {
@@ -353,15 +360,11 @@ impl Tool for HostHeaderProbe {
             let mut active_note = String::new();
             if want_active {
                 if is_loopback_host(&base.url) || is_lab_host(&base.url) {
-                    for (inject_header, override_host) in
-                        [("X-Forwarded-Host", false), ("Host", true)]
-                    {
-                        if let Some(reply) =
-                            inject_and_replay(&base, &u, inject_header, override_host)
-                        {
-                            active.push(reply);
-                        }
-                    }
+                    active.extend(
+                        ["X-Forwarded-Host", "Host"]
+                            .into_iter()
+                            .filter_map(|header| inject_and_replay(&base, &u, header, &host)),
+                    );
                 } else {
                     let host = u.host_str().unwrap_or("");
                     active_note = format!(
@@ -371,12 +374,12 @@ impl Tool for HostHeaderProbe {
             }
 
             let findings = findings_of(request_header, &offline, &active);
-            let vulnerable = !findings.is_empty();
+            let vulnerable = findings.iter().any(|finding| !finding.candidate);
 
             ok(pretty(&json!({
                 "vulnerable": vulnerable,
                 "findingsCount": findings.len(),
-                "requestHost": request_host(&base.headers, &base.url),
+                "requestHost": host,
                 "offline": {
                     "header": request_header,
                     "reflectedIntoLocation": offline.location,
@@ -393,7 +396,7 @@ impl Tool for HostHeaderProbe {
                         "reflectedIntoLocation": reply.reflection.location,
                         "reflectedIntoBodyUrl": reply.reflection.body_url,
                         "securityRelevant": reply.reflection.security_relevant,
-                        "confirmed": reply.reflection.reflects_url(),
+                        "confirmed": reply.reflection.reflects_url() && reply.reflection.security_relevant,
                         "severity": reply.reflection.severity(),
                     }))
                     .collect::<Vec<_>>(),
@@ -404,6 +407,7 @@ impl Tool for HostHeaderProbe {
                         "header": finding.header,
                         "stage": finding.stage,
                         "severity": finding.severity,
+                        "status": if finding.candidate { "candidate" } else { "validated" },
                         "note": finding.note,
                     }))
                     .collect::<Vec<_>>(),
@@ -517,40 +521,63 @@ mod tests {
         assert!(!r.reflects_url());
     }
 
-    #[test]
-    fn findings_dedup_by_header_and_keep_the_offline_one() {
-        let offline = Reflection {
-            location: true,
-            security_relevant: true,
+    fn reply(header: &'static str, own_links: bool, reflection: Reflection) -> ActiveReply {
+        ActiveReply {
+            header,
+            status: 200,
+            reflection,
+            own_links,
+        }
+    }
+
+    fn link(security_relevant: bool) -> Reflection {
+        Reflection {
+            body_url: true,
+            security_relevant,
             ..Reflection::default()
-        };
-        let active = vec![
-            ActiveReply {
-                header: "X-Forwarded-Host",
-                status: 200,
-                reflection: Reflection {
-                    body_url: true,
-                    ..Reflection::default()
-                },
-            },
-            // A duplicate header (Host) that also reflected: still one row per header.
-            ActiveReply {
-                header: "Host",
-                status: 200,
-                reflection: Reflection {
-                    location: true,
-                    ..Reflection::default()
-                },
-            },
+        }
+    }
+
+    /// One row per header. The attacker host in a reset link is the weakness, in any
+    /// other link a candidate, and the active reply speaks for its header.
+    #[test]
+    fn findings_dedup_by_header_and_keep_the_active_one() {
+        let active = [
+            reply("X-Forwarded-Host", false, link(true)),
+            reply("Host", false, link(false)),
         ];
-        let findings = findings_of("Host", &offline, &active);
-        // offline Host + active X-Forwarded-Host + active Host deduped against offline Host.
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].header, "Host");
-        assert_eq!(findings[0].stage, "offline");
-        assert_eq!(findings[0].severity, "high");
-        assert_eq!(findings[1].header, "X-Forwarded-Host");
-        assert_eq!(findings[1].stage, "active");
+        let rows: Vec<_> = findings_of("Host", &link(true), &active)
+            .into_iter()
+            .map(|row| (row.header, row.stage, row.severity, row.candidate))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("X-Forwarded-Host".to_owned(), "active", "high", false),
+                ("Host".to_owned(), "active", "medium", true),
+            ]
+        );
+    }
+
+    /// A page that links to its own host is a candidate at most, and none once an
+    /// attacker host was sent and the links did not follow it.
+    #[test]
+    fn own_links_are_a_candidate_until_the_page_ignored_an_attacker_host() {
+        let own = link(true);
+        for (active, rows) in [
+            (vec![], 1),
+            (vec![reply("Host", true, Reflection::default())], 0),
+            // A login page, and the answer to another header.
+            (vec![reply("Host", false, Reflection::default())], 1),
+            (
+                vec![reply("X-Forwarded-Host", true, Reflection::default())],
+                1,
+            ),
+        ] {
+            let findings = findings_of("Host", &own, &active);
+            assert_eq!(findings.len(), rows);
+            assert!(findings.iter().all(|row| row.candidate));
+        }
     }
 
     #[test]

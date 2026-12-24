@@ -12,7 +12,7 @@ use rever_scope::scope::{scope_off_warning, site_of};
 use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, READ_TOOLS, external_may_call, refusal_message,
 };
-use rever_tools_api::caller::{AgentId, as_action, as_external_agent};
+use rever_tools_api::caller::{AgentId, as_action, as_external_agent, as_own_agent};
 use rever_tools_api::handoff::{
     ControlState, HELD_REQUEST_REFUSAL, HIDING_TOOLS, PAGE_READS, held_refusal, names_held_request,
 };
@@ -112,6 +112,18 @@ pub fn in_tool_call() -> bool {
     TOOL_CALL.try_with(|_| ()).is_ok()
 }
 
+/// Run `call` as its caller's: an outside agent's, or that of the app's own process
+/// `agent` names. With none it is the app itself.
+async fn as_caller<T>(access: Access, agent: Option<AgentId>, call: impl Future<Output = T>) -> T {
+    match (access, agent) {
+        (Access::ReadOnly, agent) => {
+            as_external_agent(agent.unwrap_or_else(AgentId::legacy), call).await
+        }
+        (Access::Full, Some(agent)) => as_own_agent(agent, call).await,
+        (Access::Full, None) => call.await,
+    }
+}
+
 /// Marks the agent busy for as long as it lives, also when the call panics.
 struct AgentBusy(Arc<dyn PageEvents>);
 
@@ -205,17 +217,18 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     res
 }
 
-/// Tell an outside agent about windows its actions opened. Each became a tab of the
-/// agent's, so the note gives the id to read it by or to close it with. The app hands
-/// each one out once, to the agent whose action opened it, so a popup that opened
-/// after an earlier call ended is told at that agent's next call.
+/// Tell an outside agent or a scan's worker about windows its actions opened. Each
+/// became a tab of the agent's, so the note gives the id to read it by or to close it
+/// with. The app hands each one out once, to the agent whose action opened it, so a
+/// popup that opened after an earlier call ended is told at that agent's next call.
+/// Which of its own processes is a scan's worker the app knows: any other gets none.
 async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolResult {
     let Ok(popups) = browser.take_popups().await else {
         return res;
     };
     let mut lines: Vec<String> = popups
         .iter()
-        .filter(|popup| !popup.closed)
+        .filter(|popup| popup.closed == 0)
         .map(|popup| {
             let url = if popup.url.is_empty() {
                 "a page that is still loading".to_owned()
@@ -223,11 +236,14 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
                 // Credential values in the address stay in the app.
                 one_line(&rever_core::secret_scan::mask_url_secrets(&popup.url))
             };
-            format!("[popup] tab t{} opened {url}", popup.number)
+            match popup.index {
+                Some(index) => format!("[popup] tab {index} opened {url}"),
+                None => format!("[popup] tab t{} opened {url}", popup.number),
+            }
         })
         .collect();
     // One line however often a page called window.open.
-    let closed = popups.iter().filter(|popup| popup.closed).count();
+    let closed: usize = popups.iter().map(|popup| popup.closed).sum();
     if closed > 0 {
         lines.push(format!(
             "[popup] a page opened {closed} window(s), and they were closed at once: agents \
@@ -351,7 +367,7 @@ impl Shared {
         name: &str,
         args: Value,
         access: Access,
-        agent: AgentId,
+        agent: Option<AgentId>,
     ) -> ToolResult {
         let non_browser = !name.starts_with("browser_");
         if non_browser {
@@ -388,10 +404,10 @@ impl Shared {
         let call = self.runtime.spawn(async move {
             let _busy = AgentBusy::enter(page);
             let call = as_tool_call(tool.call(&context, args));
-            match access {
-                Access::Full => call.await,
-                Access::ReadOnly if reads => as_external_agent(caller, call).await,
-                Access::ReadOnly => as_external_agent(caller, as_action(call)).await,
+            if reads {
+                as_caller(access, caller, call).await
+            } else {
+                as_caller(access, caller, as_action(call)).await
             }
         });
         match call.await {
@@ -404,10 +420,13 @@ impl Shared {
                     let outside = access == Access::ReadOnly;
                     with_page_notes(res, since, name, self.page.as_ref(), outside)
                 };
-                let res = if access == Access::ReadOnly && !hand_off {
+                let res = if agent.is_some() && !hand_off {
                     let browser = self.context.browser.as_ref();
-                    as_external_agent(agent, async {
-                        let res = with_dialog_notes(res, since, browser).await;
+                    as_caller(access, agent, async {
+                        let res = match access {
+                            Access::ReadOnly => with_dialog_notes(res, since, browser).await,
+                            Access::Full => res,
+                        };
                         with_popup_notes(res, browser).await
                     })
                     .await
@@ -610,7 +629,10 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
             }
         }
         let inner = shared.clone();
-        let agent = AgentId::from_wire(call.agent.as_deref());
+        let agent = match access {
+            Access::ReadOnly => Some(AgentId::from_wire(call.agent.as_deref())),
+            Access::Full => call.agent.as_deref().map(AgentId::own),
+        };
         // A socket thread is not a runtime thread, so blocking here is safe.
         let result = runtime.block_on(async move {
             // A request captured while the user held its tab: only the tools that

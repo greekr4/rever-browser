@@ -17,13 +17,16 @@ use rever_analysis::source_scan::SourceFindings;
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
-use rever_scope::findings_dedupe::is_scan_noise;
-use rever_tools_redteam::findings::{Finding, ReportBucket, report_bucket};
-use serde_json::Value;
+use rever_scope::findings_dedupe::DedupableFinding;
+use rever_tools_redteam::findings::{
+    Finding, ReportBucket, merge_reported, report_bucket, reported,
+};
 
 /// What the header shows about the scan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReportMeta {
+    /// The version of Rever that ran the scan, e.g. `0.3.7`.
+    pub version: String,
     /// The scanned origin, e.g. `127.0.0.1:8780`.
     pub target: String,
     /// Already formatted by the caller, e.g. `2026-12-09 15:42`.
@@ -32,6 +35,8 @@ pub struct ReportMeta {
     pub pages: usize,
     pub duration_secs: u64,
     pub fenced: bool,
+    /// The model or models that answered in the scan, when one did.
+    pub model: Option<String>,
     /// The model that wrote the summaries, when one did.
     pub summary_model: Option<String>,
 }
@@ -121,6 +126,9 @@ pub struct ReportInput {
     pub credentials: Option<CredentialsPart>,
     /// One sentence shown at the top, under the header: the report holds live credentials.
     pub notice: Option<String>,
+    /// What an API scan sent to the user's own site: the heading and the tables of a part
+    /// before the Credentials. A Red Team report ignores it.
+    pub sent: Option<(String, Vec<Table>)>,
 }
 
 /// The findings that point at one endpoint.
@@ -136,15 +144,13 @@ const NO_ENDPOINTS: &str = "No API endpoint was seen during the scan.";
 
 /// The whole report as one HTML document.
 pub fn render(input: &ReportInput) -> String {
-    let findings: Vec<&Finding> = input
-        .findings
-        .iter()
-        .filter(|f| !is_scan_noise(f.text("status"), &tags(f)))
-        .collect();
+    let records = reported(&input.findings);
+    // Each weakness once, as the Markdown report lists and counts it.
+    let findings = merge_reported(records.clone()).merged;
     let badges: Vec<Badge> = input
         .endpoints
         .iter()
-        .map(|ep| badge(ep, &findings))
+        .map(|ep| badge(ep, &findings, &records))
         .collect();
     let target = esc(&input.meta.target);
     let name = report_name(input.kind);
@@ -170,7 +176,8 @@ pub fn render(input: &ReportInput) -> String {
         out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(notice)));
     }
     framework_switch(&mut out, input);
-    overview(&mut out, input, &findings);
+    let repeats = records.len() - findings.len();
+    overview(&mut out, input, &findings, repeats);
     out.push_str(
         "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
          Path branches in the middle. One row per endpoint on the right. A thicker line means \
@@ -188,6 +195,9 @@ pub fn render(input: &ReportInput) -> String {
     match input.kind {
         ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown),
         ReportKind::ApiScan => {
+            if let Some((heading, tables)) = &input.sent {
+                sent_section(&mut out, heading, tables);
+            }
             if let Some(part) = &input.credentials {
                 credentials_section(&mut out, part);
             }
@@ -199,6 +209,18 @@ pub fn render(input: &ReportInput) -> String {
     }
     footer(&mut out, input, source.is_some());
     out
+}
+
+/// What an API scan sent to the user's own site.
+fn sent_section(out: &mut String, heading: &str, tables: &[Table]) {
+    out.push_str(&format!(
+        "<section id=\"sent\">\n<h2>{}</h2>\n",
+        esc(heading)
+    ));
+    for table in tables {
+        param_table(out, table);
+    }
+    out.push_str("</section>\n");
 }
 
 /// An API scan's Credentials part: one heading and table per host.
@@ -216,22 +238,34 @@ fn credentials_section(out: &mut String, part: &CredentialsPart) {
     out.push_str("</section>\n");
 }
 
-/// The last section of a Red Team report: the Markdown findings as the scan wrote them.
+/// The last section of a Red Team report: the Markdown findings as the scan wrote them,
+/// without their line of counts, which the overview has.
 fn findings_section(out: &mut String, markdown: &str) {
     out.push_str(
         "<section id=\"findings\" class=\"findings\">\n<h2>Security findings</h2>\n\
          <p class=\"note\">This part is the Markdown report the scan already writes. \
-         It is rendered here unchanged in content.</p>\n<div class=\"md\">\n",
+         Its counts are in the overview.</p>\n<div class=\"md\">\n",
     );
     if markdown.trim().is_empty() {
         out.push_str("<p>No findings were recorded.</p>\n");
     } else {
-        out.push_str(&markdown::to_html(markdown));
+        let counts = |line: &str| {
+            line.starts_with("**") && line.contains(" confirmed · ") && line.contains(" recon**")
+        };
+        let list: String = markdown
+            .split_inclusive('\n')
+            .filter(|line| !counts(line))
+            .collect();
+        out.push_str(&markdown::to_html(&list));
     }
     out.push_str("</div>\n</section>\n");
 }
 
 fn footer(out: &mut String, input: &ReportInput, source: bool) {
+    let when = match input.kind {
+        ReportKind::RedTeam => "before the scan or during it",
+        ReportKind::ApiScan => "during the scan",
+    };
     let findings = match input.kind {
         ReportKind::RedTeam => " Findings come from the scan store.",
         ReportKind::ApiScan if source => {
@@ -256,7 +290,7 @@ fn footer(out: &mut String, input: &ReportInput, source: bool) {
     };
     out.push_str(&format!(
         "<footer>\n<p>Generated by rever. The API map and the endpoint table come from what the \
-         pages called during the scan.{findings}{summaries} {}</p>\n</footer>\n</div>\n</body>\n</html>\n",
+         pages called {when}.{findings}{summaries} {}</p>\n</footer>\n</div>\n</body>\n</html>\n",
         esc(notice)
     ));
 }
@@ -290,13 +324,17 @@ fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
     };
     out.push_str(&format!(
         "<header class=\"top\">\n<h1>{} <span class=\"mono\">{}</span></h1>\n\
-         <div class=\"meta\"><span>Generated {}</span><span>{kind_line}</span>\
+         <div class=\"meta\"><span>Rever {}</span><span>Generated {}</span><span>{kind_line}</span>\
          <span>Pages {}</span><span>Duration {duration}</span><span>Safety fence {fence}</span>",
         report_name(kind),
         esc(&meta.target),
+        esc(&meta.version),
         esc(&meta.generated_at),
         meta.pages,
     ));
+    if let Some(model) = &meta.model {
+        out.push_str(&format!("<span>Model {}</span>", esc(model)));
+    }
     if let Some(model) = &meta.summary_model {
         out.push_str(&format!("<span>Summaries by {}</span>", esc(model)));
     }
@@ -326,7 +364,8 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
     ));
 }
 
-fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
+/// `repeats` is how many records of the store say the same as one of `findings`.
+fn overview(out: &mut String, input: &ReportInput, findings: &[DedupableFinding], repeats: usize) {
     let shown: Vec<EndpointRow> = input
         .endpoints
         .iter()
@@ -338,12 +377,10 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
     let mut hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();
-    let (note, middle): (&str, Vec<(String, &str)>) = match input.kind {
+    let host_count = format!("{} {}", hosts.len(), plural(hosts.len(), "host", "hosts"));
+    let (note, middle): (String, Vec<(String, &str)>) = match input.kind {
         ReportKind::RedTeam => {
             let (mut confirmed, mut candidate, mut recon) = (0, 0, 0);
-            // shortcut: counts skip the duplicate-endpoint merge the Markdown report does, so
-            // recon can read higher than its section; share the merged list if that ever
-            // confuses anyone.
             for f in findings {
                 match bucket(f) {
                     ReportBucket::Confirmed => confirmed += 1,
@@ -351,8 +388,19 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
                     ReportBucket::Recon => recon += 1,
                 }
             }
+            let repeats = match repeats {
+                0 => String::new(),
+                1 => " 1 record repeats a finding and is not counted.".to_owned(),
+                n => format!(" {n} records repeat a finding and are not counted."),
+            };
             (
-                " Findings are split the way the Markdown report splits them.",
+                format!(
+                    "The report lists {} {} of {host_count}. The pages called them {calls} {}, \
+                     before the scan or during it.{repeats}",
+                    eps.len(),
+                    plural(eps.len(), "endpoint", "endpoints"),
+                    plural(calls, "time", "times"),
+                ),
                 vec![
                     (confirmed.to_string(), "Confirmed"),
                     (candidate.to_string(), "To verify"),
@@ -363,18 +411,18 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[&Finding]) {
         ReportKind::ApiScan => {
             let (reads, writes) = export::effect_counts(eps);
             (
-                "",
+                format!(
+                    "The site made {calls} API {} to {host_count}.",
+                    plural(calls, "call", "calls")
+                ),
                 vec![(reads.to_string(), "Reads"), (writes.to_string(), "Writes")],
             )
         }
     };
     let summarized = eps.iter().filter(|e| e.summary.is_some()).count();
     out.push_str(&format!(
-        "<section id=\"overview\">\n<h2>Overview</h2>\n<p class=\"note\">The site made {calls} \
-         API {} to {} {}.{note}</p>\n<div class=\"tiles\">\n",
-        plural(calls, "call", "calls"),
-        hosts.len(),
-        plural(hosts.len(), "host", "hosts"),
+        "<section id=\"overview\">\n<h2>Overview</h2>\n<p class=\"note\">{note}</p>\n\
+         <div class=\"tiles\">\n"
     ));
     let mut tiles = vec![
         (eps.len().to_string(), "Endpoints"),
@@ -596,17 +644,8 @@ pub(crate) fn flag_chips(c: &CliCommand) -> Vec<String> {
         .collect()
 }
 
-fn tags(f: &Finding) -> Vec<&str> {
-    let items = f.0.get("tags").and_then(Value::as_array);
-    items
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect()
-}
-
-fn bucket(f: &Finding) -> ReportBucket {
-    report_bucket(f.text("category"), f.text("severity"), f.text("status"))
+fn bucket(f: &DedupableFinding) -> ReportBucket {
+    report_bucket(&f.category, &f.severity, &f.status)
 }
 
 /// The severity as a fixed class name, so a stored value never reaches the markup.
@@ -621,14 +660,21 @@ fn severity_class(severity: &str) -> Option<(&'static str, u8)> {
     })
 }
 
-fn badge(ep: &EndpointRow, findings: &[&Finding]) -> Badge {
-    let mut out = Badge::default();
+/// The mark of `ep`: the `findings` that name it. One of the `records` behind them can
+/// name another address than the finding it joined, and its endpoint keeps a mark.
+fn badge(ep: &EndpointRow, findings: &[DedupableFinding], records: &[DedupableFinding]) -> Badge {
+    let issues = |list: &[DedupableFinding]| {
+        list.iter()
+            .filter(|f| points_at(f, ep) && bucket(f) != ReportBucket::Recon)
+            .count()
+    };
+    let mut out = Badge {
+        issues: issues(findings).max(issues(records).min(1)),
+        severity: None,
+    };
     let mut worst = 0;
-    for f in findings.iter().filter(|f| points_at(f, ep)) {
-        if bucket(f) != ReportBucket::Recon {
-            out.issues += 1;
-        }
-        if let Some((class, rank)) = severity_class(f.text("severity"))
+    for f in records.iter().filter(|f| points_at(f, ep)) {
+        if let Some((class, rank)) = severity_class(&f.severity)
             && rank > worst
         {
             worst = rank;
@@ -639,12 +685,13 @@ fn badge(ep: &EndpointRow, findings: &[&Finding]) -> Badge {
 }
 
 /// Whether a finding's `url` (and `method`, when it has one) names this endpoint.
-fn points_at(f: &Finding, ep: &EndpointRow) -> bool {
-    let method = f.text("method");
+fn points_at(f: &DedupableFinding, ep: &EndpointRow) -> bool {
+    let text = |key: &str| f.extra.get(key).and_then(|it| it.as_str()).unwrap_or("");
+    let method = text("method");
     if !method.is_empty() && !method.eq_ignore_ascii_case(&ep.method) {
         return false;
     }
-    let url = f.text("url");
+    let url = text("url");
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };
@@ -774,6 +821,7 @@ figure.map { margin:0; border:1px solid var(--line); border-radius:8px; padding:
 .ptable caption { text-align:left; color:var(--dim); padding:0 0 4px; }
 .ptable th, .ptable td { text-align:left; padding:3px 10px 3px 0; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:top; }
 #credentials .ptable td:nth-child(3), .ep .ptable td:nth-child(5) { white-space:normal; overflow-wrap:anywhere; min-width:16em; }
+#sent .ptable td:nth-child(2) { white-space:normal; overflow-wrap:anywhere; min-width:10em; }
 .pnote { margin:4px 0 0; color:var(--dim); font-size:12.5px; }
 .summary .purpose { margin:0; }
 .summary .detail { margin:2px 0 0; color:var(--dim); font-size:12.5px; }

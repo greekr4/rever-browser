@@ -76,8 +76,8 @@ pub enum Command {
     WaitForUser(u32, Answer<UserOutcome>),
     /// An approval on the pill of the tab with this number, for at most the duration.
     AskApproval(u32, ApprovalDetail, std::time::Duration, Answer<Approval>),
-    /// The popups of this outside agent's actions not reported yet; each is handed out
-    /// once. `None` takes every agent's.
+    /// The popups of this agent's actions not reported yet; each is handed out once.
+    /// `None` takes every agent's, a process of the app's own that works for no scan none.
     TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
     /// The last dialogs; an outside agent's id leaves out those of other agents' tabs.
@@ -92,8 +92,9 @@ pub enum Command {
     SetCookie(String, Cookie, Answer<()>),
     /// Clear the web storage of one origin; answers the kinds that held data.
     ClearOriginStorage(String, OriginStorage, Answer<OriginStorage>),
-    /// Files for the next file picker, and the tab number and origin it must have.
-    ArmFiles(Vec<String>, Option<(u32, String)>, Answer<()>),
+    /// Files of this upload for the next file picker, and the tab number and origin it
+    /// must have. Without files: whether a picker took those of the upload.
+    ArmFiles(u64, Vec<String>, Option<(u32, String)>, Answer<bool>),
     /// Evaluate in a frame's document (`None`: the tab's own), whatever its origin.
     EvaluateIn(
         Option<Target>,
@@ -111,8 +112,9 @@ pub enum Command {
     /// A notice for the window's corner; nothing waits for it.
     Toast(rever_ui_menus::page_event_toast::PageEvent),
     /// A command a control client's tool call sent: the agent's, not the app's own.
-    /// The id is set when the caller is outside the app (see `caller::agent`). `true`:
-    /// the call acts on the page (see `caller::acting`), so even a script drives its tab.
+    /// The id is set when the caller is outside the app or a process the app started (see
+    /// `caller::sender`). `true`: the call acts on the page (see `caller::acting`), so even
+    /// a script drives its tab.
     ByAgent(Box<Command>, Option<AgentId>, bool),
 }
 
@@ -173,7 +175,6 @@ impl Command {
             | Command::SelectTab(_, answer)
             | Command::CloseTab(_, answer)
             | Command::HandOff(_, _, answer)
-            | Command::ArmFiles(_, _, answer)
             | Command::RemoveInitScript(_, answer)
             | Command::Decide(_, _, answer)
             | Command::DropKeptPages(answer)
@@ -181,6 +182,7 @@ impl Command {
             | Command::ClearDialogs(answer)
             | Command::SetDialogAutoDismiss(_, answer)
             | Command::SetCookie(_, _, answer) => drop(answer.send(Err(error))),
+            Command::ArmFiles(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::WaitForUser(_, answer) => drop(answer.send(Err(error))),
             Command::AskApproval(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::ClearOriginStorage(_, _, answer) => drop(answer.send(Err(error))),
@@ -240,7 +242,7 @@ impl AppBrowser {
         let command = if rever_control_server::in_tool_call() {
             Command::ByAgent(
                 Box::new(command),
-                rever_tools_api::caller::agent(),
+                rever_tools_api::caller::sender(),
                 rever_tools_api::caller::acting(),
             )
         } else {
@@ -396,7 +398,7 @@ impl Browser for AppBrowser {
     }
 
     fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
-        let agent = rever_tools_api::caller::agent();
+        let agent = rever_tools_api::caller::sender();
         self.ask(|answer| Command::TakePopups(agent, answer))
     }
 
@@ -456,10 +458,11 @@ impl Browser for AppBrowser {
 
     fn arm_file_paths(
         &self,
+        upload: u64,
         paths: Vec<String>,
         target: Option<(u32, String)>,
-    ) -> BoxFuture<'_, Result<(), String>> {
-        self.ask(|answer| Command::ArmFiles(paths, target, answer))
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        self.ask(|answer| Command::ArmFiles(upload, paths, target, answer))
     }
 
     fn add_init_script<'a>(&'a self, source: &'a str) -> BoxFuture<'a, Result<String, String>> {
@@ -724,7 +727,7 @@ mod tests {
             )),
             "no"
         );
-        assert_eq!(refused(|a| Command::ArmFiles(Vec::new(), None, a)), "no");
+        assert_eq!(refused(|a| Command::ArmFiles(1, Vec::new(), None, a)), "no");
         assert_eq!(
             refused(|a| Command::ClearOriginStorage(
                 "https://a.test".into(),

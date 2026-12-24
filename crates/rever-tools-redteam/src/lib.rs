@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 mod args;
+mod weakness;
 
 pub mod findings;
 pub mod robots;
@@ -61,7 +62,7 @@ pub(crate) mod testing {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
     use rever_scope::fence::clear_lab_hosts;
-    use rever_scope::scope::clear_scope;
+    use rever_scope::scope::end_scan_scope;
     use rever_tools_api::tool::{
         BoxFuture, Browser, PageInfo, TabInfo, Tool, ToolContext, unsupported,
     };
@@ -132,7 +133,7 @@ pub(crate) mod testing {
 
     impl Drop for Isolated {
         fn drop(&mut self) {
-            clear_scope();
+            end_scan_scope::<&str>(&[]);
             clear_lab_hosts();
         }
     }
@@ -140,7 +141,7 @@ pub(crate) mod testing {
     pub fn isolated() -> Isolated {
         static SERIAL: Mutex<()> = Mutex::new(());
         let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        clear_scope();
+        end_scan_scope::<&str>(&[]);
         clear_lab_hosts();
         Isolated(guard)
     }
@@ -183,7 +184,11 @@ pub(crate) mod testing {
     }
 
     /// Calls a tool and returns (is_error, text).
-    pub async fn call(tool: &impl Tool, ctx: &ToolContext, args: Value) -> (bool, String) {
+    pub async fn call(
+        tool: &(impl Tool + ?Sized),
+        ctx: &ToolContext,
+        args: Value,
+    ) -> (bool, String) {
         let result = tool.call(ctx, args).await;
         (result.is_error, text_of(&result).to_owned())
     }

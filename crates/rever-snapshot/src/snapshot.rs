@@ -445,6 +445,8 @@ struct Walk<'s> {
     /// `None` is the page's own tree, `Some(i)` the tree of frame `i`.
     scope: Option<usize>,
     ancestor_control: bool,
+    /// The element is off the screen itself and stands only for what it holds.
+    off_screen: bool,
     level: usize,
 }
 
@@ -469,8 +471,11 @@ impl<'a> Outline<'a> {
         if at.level > MAX_WALK_DEPTH || !self.visited.insert((at.scope, key.as_str())) {
             return;
         }
+        // Text and the marker of a list item have no box: they are where their element is.
+        if at.off_screen && n.backend_dom_node_id.is_none() {
+            return;
+        }
         let role = n.role();
-        let name = n.name();
 
         // Layout gate. A node with no layout entry is left alone — absence of
         // data must never be read as "invisible", or whole pages would vanish.
@@ -486,12 +491,18 @@ impl<'a> Outline<'a> {
         if self.prune
             && let Some(lay) = lay
             && !lay.zero_size
-            && (!lay.rendered || lay.occluded || !lay.in_viewport)
+            && (!lay.rendered || lay.occluded || !lay.in_viewport && !lay.holds_visible)
         {
             return;
         }
+        // Off the screen itself, a box stays only as the frame around the visible one it
+        // holds: at most a line with its role. Its name, its text and a ref would tell
+        // of what is not on the screen, and the tally counts it as off-screen.
+        let frame_only = self.prune && lay.is_some_and(|lay| !lay.zero_size && !lay.in_viewport);
+        let lay = lay.filter(|_| !frame_only);
+        let name = if frame_only { String::new() } else { n.name() };
 
-        let actionable = ACTIONABLE_ROLES.contains(&role.as_str());
+        let actionable = !frame_only && ACTIONABLE_ROLES.contains(&role.as_str());
         // A click signal with no interactive ARIA role — the `<div onClick>`
         // case. Only the outermost such node in a chain gets a ref, so a button
         // wrapped in three pointer-cursor divs still yields exactly one.
@@ -525,7 +536,10 @@ impl<'a> Outline<'a> {
                 || (!claimable
                     && (role.is_empty() || n.ignored || (skip_role && name.is_empty()))));
 
-        if !skip {
+        if frame_only && !skip {
+            self.lines
+                .push(format!("{}- {role}", "  ".repeat(at.depth)));
+        } else if !skip {
             self.line(n, scope, &role, &name, lay, claimable, at.depth);
         }
         let next_depth = at.depth + usize::from(!skip);
@@ -536,7 +550,11 @@ impl<'a> Outline<'a> {
             parent_name: if skip { at.parent_name } else { &name },
             ancestor_claimed: claimed,
             scope: at.scope,
-            ancestor_control: at.ancestor_control || LABEL_ONLY_SUBTREE.contains(&role.as_str()),
+            ancestor_control: at.ancestor_control
+                || !frame_only && LABEL_ONLY_SUBTREE.contains(&role.as_str()),
+            // An element without a box of its own (`display: contents`) is where its
+            // parent is.
+            off_screen: frame_only || at.off_screen && lay.is_none(),
             level: at.level + 1,
         };
         for child in &n.child_ids {
@@ -568,6 +586,7 @@ impl<'a> Outline<'a> {
                 parent_name: &name,
                 scope: Some(index),
                 ancestor_control: false,
+                off_screen: false,
                 ..below
             };
             self.walk(&frame.root_node_id, inside);
@@ -716,6 +735,7 @@ fn build(
         ancestor_claimed: false,
         scope: None,
         ancestor_control: false,
+        off_screen: false,
         level: 0,
     };
 
@@ -2403,6 +2423,54 @@ mod tests {
     }
 
     #[test]
+    fn a_box_off_the_screen_is_a_bare_frame_around_the_visible_one_it_holds() {
+        let mut page = Page::new();
+        page.scroll_y = 4000.0;
+        // A badge fixed to the window, in a link at the top of the page.
+        page.el(2, 3, "link", "Cart 3", [0.0, 0.0, 100.0, 40.0]);
+        page.text(3, "Cart");
+        page.el(3, 4, "generic", "", [900.0, 4008.0, 40.0, 20.0]);
+        page.text(4, "3");
+        // A list item with a marker, and a box that only the click scan knows.
+        page.el(2, 5, "listitem", "", [0.0, 100.0, 300.0, 40.0]);
+        let marker = json!({
+            "nodeId": "m1", "role": { "value": "ListMarker" }, "name": { "value": "1." }
+        });
+        page.attach(5, "m1".to_owned(), marker);
+        page.el(5, 6, "generic", "", [0.0, 100.0, 300.0, 40.0]);
+        page.text(6, "Help");
+        page.el(6, 7, "button", "Chat", [900.0, 4700.0, 80.0, 40.0]);
+        page.click_paths = vec!["1.0"];
+
+        let result = snap_once(&page);
+
+        assert_eq!(
+            result.tree,
+            lines(&[
+                "- RootWebArea \"Test page\"",
+                "  - link",
+                "    - text \"3\"",
+                "  - listitem",
+                "    - button \"Chat\" [ref=r1]",
+                "- [1 more actionable element(s) above the fold — nearest ~3960px up]",
+            ])
+        );
+        // With `full` nothing is cut, and each has its name and its ref.
+        let browser = FakeBrowser::with_captures([page.payload()]);
+        let full = snap(&snapshotter(), &browser, true);
+        assert!(
+            full.tree.contains("- link \"Cart 3\" [ref=r1]"),
+            "{}",
+            full.tree
+        );
+        assert!(
+            full.tree.contains("clickable \"Help\" [ref=r2]"),
+            "{}",
+            full.tree
+        );
+    }
+
+    #[test]
     fn click_targets_missing_from_a11y_tree_are_written_at_the_end() {
         let mut page = Page::new();
         page.el(2, 3, "button", "Save", [0.0, 0.0, 100.0, 40.0]);
@@ -3387,6 +3455,7 @@ mod tests {
             zero_size: false,
             scrollable_by: 0.0,
             in_viewport: false,
+            holds_visible: false,
             occluded: false,
             clickable: false,
             node_index: 0,
@@ -3636,6 +3705,30 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Some(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    /// The text lines of an outline.
+    fn texts(tree: &str) -> Vec<&str> {
+        tree.lines()
+            .map(|line| line.trim_start_matches([' ', '-']))
+            .filter(|line| line.starts_with("text "))
+            .collect()
+    }
+
+    #[test]
+    fn a_scrolled_article_shows_the_text_on_the_screen_and_no_other() {
+        let Some(run) = run_harness() else { return };
+        // No control is on the screen, so the page is read a second time.
+        let article = &run["scrolledArticle"];
+        let browser = FakeBrowser::with_captures([article.clone(), article.clone()]);
+
+        let result = snap(&snapshotter(), &browser, false);
+
+        let on_screen: Vec<String> = (40..48)
+            .map(|i| format!("text \"Paragraph {i}\""))
+            .collect();
+        assert_eq!(texts(&result.tree), on_screen, "{}", result.tree);
+        assert_eq!(result.stats.offscreen, 1);
     }
 
     #[test]

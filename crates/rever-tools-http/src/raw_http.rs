@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rever_scope::fence::{is_lab_host, is_loopback_host};
+use rever_scope::scope::scan_block;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -255,6 +256,13 @@ pub fn send_raw_until_headers(
     send_raw(host, port, payload, tls, timeout, true)
 }
 
+/// Refuses `target` (`host:port`) while a scan runs that may not go there. A raw socket
+/// asks for no scope otherwise: its callers ask for a host of the user.
+pub(crate) fn within_scan(target: &str, tls: bool) -> Result<(), String> {
+    let scheme = if tls { "https" } else { "http" };
+    scan_block(&format!("{scheme}://{target}/")).map_or(Ok(()), Err)
+}
+
 fn send_raw(
     host: &str,
     port: u16,
@@ -263,6 +271,7 @@ fn send_raw(
     timeout: Duration,
     head_only: bool,
 ) -> Result<Vec<u8>, String> {
+    within_scan(&format!("{host}:{port}"), tls)?;
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
@@ -349,8 +358,15 @@ impl Tool for RawHttp {
                     &format!("{host}:{port}"),
                 ),
             };
-            // Latin-1 encode the payload: each char 0..=255 is one byte.
-            let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
+            // Latin-1, each char 0..=255 one byte, so any byte can be written. Only the
+            // `body` field goes out as the text that its length counts.
+            let text = match (args["raw"].as_str(), args["body"].as_str()) {
+                (None, Some(body)) => body,
+                _ => "",
+            };
+            let head = &payload[..payload.len() - text.len()];
+            let mut bytes: Vec<u8> = head.chars().map(|c| c as u8).collect();
+            bytes.extend_from_slice(text.as_bytes());
             let result = match send_raw_over_socket(&host, port, &bytes, tls, timeout) {
                 Ok(result) => result,
                 Err(error) => return err(error),
@@ -483,6 +499,50 @@ mod tests {
         let no_content = b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n";
         assert!(reply_complete(no_content, false));
         assert!(!reply_complete(b"HTTP/1.1 200 OK\r\n", true));
+    }
+
+    /// The length counts bytes: a body outside of ASCII goes out whole, and `raw`
+    /// still writes one byte per character.
+    #[tokio::test]
+    async fn a_built_request_sends_as_many_bytes_as_its_length_says() {
+        let context = ToolContext::for_tests();
+        for (args, expected) in [
+            (
+                json!({ "method": "POST", "path": "/\u{a0}", "body": "\u{ac00}\u{e9}" }),
+                "\u{ac00}\u{e9}".as_bytes(),
+            ),
+            (
+                json!({ "raw": "POST /\u{a0} HTTP/1.1\r\nContent-Length: 1\r\n\r\n\u{e9}" }),
+                b"\xe9".as_slice(),
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                TcpStream::set_read_timeout(&socket, Some(Duration::from_millis(500))).unwrap();
+                let mut request = Vec::new();
+                // The request holds no end of its own, so read until it falls silent.
+                let _ = socket.read_to_end(&mut request);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                request
+            });
+            let mut args = args;
+            args["host"] = json!("127.0.0.1");
+            args["port"] = json!(port);
+            assert!(!RawHttp.call(&context, args).await.is_error);
+            let request = server.join().unwrap();
+            let end = request.windows(4).position(|at| at == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&request[..end]).into_owned();
+            let body = &request[end + 4..];
+            assert_eq!(body, expected);
+            // One byte of the path stays one.
+            assert!(request.starts_with(b"POST /\xa0 HTTP/1.1\r\n"), "{head}");
+            assert!(
+                head.contains(&format!("Content-Length: {}", body.len())),
+                "{head}"
+            );
+        }
     }
 
     /// A server that answers at once and then holds the socket open, as one on

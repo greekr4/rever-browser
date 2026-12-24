@@ -433,6 +433,26 @@ out.otpInMaskedCapture = masked.includes('123456')
 out.otpMaskedAsDots = masked.includes('••••••')
 globalThis.document = doc
 
+// ---- a long article, scrolled -----------------------------------------------
+
+// html and body are one screen high and body clips sideways, which the window takes
+// over from it: the text runs far past both boxes and stays on the screen.
+const articleWin = makeView({ scrollX: 0, scrollY: 4000, location: { href: 'https://shop.test/article' } })
+const paragraphs = Array.from({ length: 100 }, (_, i) =>
+  el('p', { rect: [0, i * 100 - 4000, 1000, 100] }, 'Paragraph ' + i))
+globalThis.window = articleWin
+globalThis.document = makeDocument('Article', 'https://shop.test/article', articleWin,
+  el('html', { rect: [0, -4000, 1000, 800] },
+    el('body', {
+      rect: [0, -4000, 1000, 800], style: { overflowX: 'hidden', overflowY: 'auto' },
+      props: { scrollWidth: 1000, scrollHeight: 10000, clientWidth: 1000, clientHeight: 800 }
+    },
+      el('a', { attrs: { href: '/' }, rect: [0, -4000, 60, 20] }, 'Home'),
+      el('main', { rect: [0, -4000, 1000, 10000] }, ...paragraphs))))
+out.scrolledArticle = script('capture', limits)
+globalThis.window = win
+globalThis.document = doc
+
 // ---- one selector grammar ---------------------------------------------------
 
 const save = el('button', { attrs: { id: 'save' }, rect: [0, 0, 100, 20] }, 'Save')

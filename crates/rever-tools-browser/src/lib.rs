@@ -684,6 +684,10 @@ pub(crate) mod test_support {
         /// Takes armed files, recorded as `arm:t<number>:<origin>:<paths>` (`-` for no
         /// target); without it arming files is unsupported, as in an engine without pickers.
         pub accepts_files: bool,
+        /// No picker opens, so none takes the armed files.
+        pub opens_no_picker: bool,
+        /// The upload that armed files last.
+        pub armed: Mutex<Option<u64>>,
         /// What the engine reports and what the page is, each from a time on: ms after
         /// the first input or navigation. The first entry also holds before it. Empty:
         /// an engine that does not report loads.
@@ -925,9 +929,10 @@ pub(crate) mod test_support {
 
         fn arm_file_paths(
             &self,
+            upload: u64,
             paths: Vec<String>,
             target: Option<(u32, String)>,
-        ) -> BoxFuture<'_, Result<(), String>> {
+        ) -> BoxFuture<'_, Result<bool, String>> {
             Box::pin(async move {
                 if !self.accepts_files {
                     return Err(rever_tools_api::tool::unsupported(
@@ -938,7 +943,13 @@ pub(crate) mod test_support {
                     (format!("t{n}"), o)
                 });
                 self.record(format!("arm:{tab}:{origin}:{}", paths.join(",")));
-                Ok(())
+                // The upload that asks is told only of the files it armed itself.
+                let mut armed = self.armed.lock().unwrap();
+                if !paths.is_empty() {
+                    *armed = Some(upload);
+                    return Ok(false);
+                }
+                Ok(*armed == Some(upload) && !self.opens_no_picker)
             })
         }
 

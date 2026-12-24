@@ -9,6 +9,7 @@ use rever_ui_kit::text_input::SelectAll;
 use rever_ui_markdown::CopySelection;
 
 use crate::app::Browser;
+use crate::engine::Engine;
 
 actions!(
     browser,
@@ -176,9 +177,15 @@ impl Browser {
                 window.focus(&this.views.address.focus_handle(cx), cx);
                 window.dispatch_action(Box::new(SelectAll), cx);
             }))
-            .on_action(cx.listener(|this, _: &Reload, _, _| this.engine.reload(this.active_id())))
-            .on_action(cx.listener(|this, _: &Back, _, _| this.engine.back(this.active_id())))
-            .on_action(cx.listener(|this, _: &Forward, _, _| this.engine.forward(this.active_id())))
+            .on_action(cx.listener(|this, _: &Reload, window, cx| {
+                this.step_page(Engine::reload, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &Back, window, cx| this.step_page(Engine::back, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Forward, window, cx| {
+                this.step_page(Engine::forward, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Bookmark, _, cx| this.toggle_bookmark(cx)))
             .on_action(
                 cx.listener(|this, _: &ZoomIn, _, _| {
@@ -194,11 +201,11 @@ impl Browser {
             // The mouse's thumb buttons, and a two-finger swipe, anywhere in the window.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _, _, _| this.engine.back(this.active_id())),
+                cx.listener(|this, _, window, cx| this.step_page(Engine::back, window, cx)),
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _, _, _| this.engine.forward(this.active_id())),
+                cx.listener(|this, _, window, cx| this.step_page(Engine::forward, window, cx)),
             )
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|this, _: &ToggleMemory, _, cx| this.toggle_show_memory(cx)))

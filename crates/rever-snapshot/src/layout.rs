@@ -31,8 +31,11 @@ pub struct NodeLayout {
     /// whole pages — GitHub and Coupang returned a bare RootWebArea because one
     /// `0,0,1137x0` wrapper sat above everything.
     pub zero_size: bool,
-    /// true when the box intersects the current viewport
     pub in_viewport: bool,
+    /// true when the box or one inside it shows in the current viewport. A box can end
+    /// above what it holds: with `html, body { height: 100% }` the root of a scrolled
+    /// page is one screen high and off the screen with the whole text in it.
+    pub holds_visible: bool,
     /// true when a later-painted box fully covers it (modal overlays, drawers)
     pub occluded: bool,
     /// true when the in-page scan found a click signal the accessibility tree
@@ -219,6 +222,9 @@ pub struct SnapshotLayout {
     pub paint_orders: Option<Vec<f64>>,
     pub scroll_rects: Option<Vec<Vec<f64>>>,
     pub client_rects: Option<Vec<Vec<f64>>>,
+    /// Nodes whose overflow the window took over (`html` or `body`): the window clips
+    /// what they hold, their own box does not.
+    pub window_overflow: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -302,7 +308,9 @@ fn build_clip_rects(
         };
         let ox = style_at(layout, strings, row, STYLE_OVERFLOW_X);
         let oy = style_at(layout, strings, row, STYLE_OVERFLOW_Y);
-        if !CLIPPING_OVERFLOW.contains(&ox) && !CLIPPING_OVERFLOW.contains(&oy) {
+        if !CLIPPING_OVERFLOW.contains(&ox) && !CLIPPING_OVERFLOW.contains(&oy)
+            || layout.window_overflow.contains(&node_index)
+        {
             continue;
         }
         if let Ok(node_index) = usize::try_from(node_index) {
@@ -352,6 +360,30 @@ fn build_clip_rects(
         }
     }
     clip_by_node_index
+}
+
+/// Set `holds_visible`. `entries` are the boxes of the one document `parent_index`
+/// describes.
+fn mark_holders(entries: &mut [NodeLayout], parent_index: &[i64]) {
+    let mut shows = vec![false; parent_index.len()];
+    for entry in entries.iter() {
+        if let Some(shows) = shows.get_mut(entry.node_index) {
+            *shows = entry.in_viewport && entry.rendered && !entry.zero_size;
+        }
+    }
+    // A parent stands before its children in the table, so one pass from the end
+    // carries the mark all the way up.
+    for (node, &parent) in parent_index.iter().enumerate().rev() {
+        if shows[node]
+            && let Some(parent) = usize::try_from(parent).ok()
+            && let Some(parent) = shows.get_mut(parent)
+        {
+            *parent = true;
+        }
+    }
+    for entry in entries {
+        entry.holds_visible = shows.get(entry.node_index).is_some_and(|&shows| shows);
+    }
 }
 
 fn contains(outer: &NodeLayout, inner: &NodeLayout) -> bool {
@@ -468,6 +500,7 @@ pub fn build_page_layout(
         let layout = &doc.layout;
         let clip_by_node_index = build_clip_rects(doc, &snap.strings, viewport);
         let style = |row, slot| style_at(layout, &snap.strings, row, slot);
+        let first = entries.len();
 
         for (row, &node_index) in layout.node_index.iter().enumerate() {
             let Ok(node_index) = usize::try_from(node_index) else {
@@ -517,6 +550,7 @@ pub fn build_page_layout(
                 rendered,
                 zero_size,
                 in_viewport: false,
+                holds_visible: false,
                 occluded: false,
                 clickable: clickable_backend_ids.contains(&backend_id),
                 node_index,
@@ -544,6 +578,9 @@ pub fn build_page_layout(
                 order.push(backend_id);
             }
             entries.push(entry);
+        }
+        if let Some(parent_index) = &doc.nodes.parent_index {
+            mark_holders(&mut entries[first..], parent_index);
         }
     }
 
@@ -1191,6 +1228,65 @@ mod tests {
         let layout = build_page_layout(&no_clip, VIEWPORT, None).unwrap();
 
         assert!(layout.get(904).unwrap().in_viewport);
+    }
+
+    /// A window scrolled 4000px down a page whose root box is one screen high, as
+    /// `html, body { height: 100% }` makes it, with the text running past it.
+    fn scrolled_past_the_root_box(root_overflow_y: i64, paragraph_visibility: i64) -> PageLayout {
+        let snap = capture(json!({
+            "strings": ["visible", "hidden", "1", "0", "auto"],
+            "documents": [{
+                "nodes": {
+                    "backendNodeId": [900, 901, 902, 903, 904, 905],
+                    "parentIndex": [-1, 0, 1, 2, 2, 1],
+                    "nodeType": [9, 1, 1, 1, 1, 1]
+                },
+                "layout": {
+                    // Node 2, between the body and the paragraphs, has no row.
+                    "nodeIndex": [1, 3, 4, 5],
+                    "bounds": [
+                        [0, 0, 1000, 800],
+                        [0, 1000, 1000, 100],
+                        [0, 4100, 1000, 100],
+                        [0, 700, 1000, 100]
+                    ],
+                    "styles": [
+                        [0, 2, -1, root_overflow_y],
+                        [0, 2, -1, -1],
+                        [paragraph_visibility, 2, -1, -1],
+                        [0, 2, -1, -1]
+                    ]
+                }
+            }]
+        }));
+        let scrolled = Viewport {
+            y: 4000.0,
+            ..VIEWPORT
+        };
+        build_page_layout(&snap, scrolled, None).unwrap()
+    }
+
+    #[test]
+    fn box_off_the_screen_is_marked_when_it_holds_a_visible_one() {
+        let layout = scrolled_past_the_root_box(-1, 0);
+        let marks = |id| {
+            let lay = layout.get(id).unwrap();
+            (lay.in_viewport, lay.holds_visible)
+        };
+
+        assert_eq!(marks(904), (true, true));
+        assert_eq!(marks(901), (false, true));
+        // What is off the screen itself and holds nothing on it.
+        assert_eq!([marks(903), marks(905)], [(false, false); 2]);
+    }
+
+    #[test]
+    fn box_off_the_screen_is_not_marked_when_what_it_holds_is_clipped_or_hidden() {
+        let clipped = scrolled_past_the_root_box(4, 0);
+        let hidden = scrolled_past_the_root_box(-1, 1);
+
+        assert!(!clipped.get(901).unwrap().holds_visible);
+        assert!(!hidden.get(901).unwrap().holds_visible);
     }
 
     // --- 스크롤 가능 컨테이너 ---

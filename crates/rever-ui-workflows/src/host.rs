@@ -8,6 +8,7 @@
 
 use gpui::{AnyView, App, Task};
 use rever_cli_spec::cli_spec::{CliCommand, CliData, CliRunBody, Record};
+use rever_core::call_kind::CallKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -153,8 +154,9 @@ pub struct TrafficCall {
     pub request_id: String,
     pub method: String,
     pub url: String,
-    /// CDP's resource type: "XHR", "Fetch", "Document", …
-    pub resource_type: String,
+    /// What kind of call it is, `None` for a page and its files
+    /// ([`rever_core::traffic::site_call`]).
+    pub kind: Option<CallKind>,
 }
 
 /// Called for each progress message of a run, on the main thread. A host may call it

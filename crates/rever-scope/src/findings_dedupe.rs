@@ -151,6 +151,10 @@ static VULN_CLASS_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new
         ("jwt", r"\bjwt\b|token.?forge|\bjws\b|alg.?confusion|python_jwt|jwcrypto"),
         ("auth", r"broken.?auth|auth.?bypass|unauth"),
         ("secret", r"\bsecret\b|api.?key|credential|token.?leak"),
+        (
+            "session",
+            r"after.{0,10}log.?out|log.?out 후에|로그아웃.?(?:후|뒤|해도|이후)|session.?(?:invalidation|revocation)",
+        ),
     ]
     .into_iter()
     // JavaScript's `.` also refuses \r, U+2028 and U+2029, not only \n, and it
@@ -263,22 +267,32 @@ fn js_length(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// Whether somebody proved the weakness of `f`. A note proves none.
+fn proven(f: &DedupableFinding) -> bool {
+    matches!(f.status.as_str(), "validated" | "confirmed") && f.severity != "info"
+}
+
 /// Merge findings that share a key (endpoint inventory: host+path; vuln claims:
 /// class+endpoint+param): the longest body becomes the primary, evidence/tags
-/// union, highest severity wins, earliest createdAt keeps. Everything else
-/// passes through untouched. Order is preserved (first occurrence position).
+/// union, the severity is the one of the proven side and else the highest, earliest
+/// createdAt keeps. Everything else passes through untouched. Order is preserved
+/// (first occurrence position).
 fn absorb_finding(prev: DedupableFinding, f: DedupableFinding) -> DedupableFinding {
     let (mut primary, absorbed) = if js_length(&f.body) > js_length(&prev.body) {
         (f, prev)
     } else {
         (prev, f)
     };
-    // An unknown severity on either side falls to the absorbed one, as the
-    // `undefined >= n` comparison does.
-    let primary_outranks = matches!(
-        (severity_rank(&primary.severity), severity_rank(&absorbed.severity)),
-        (Some(p), Some(a)) if p >= a
-    );
+    let primary_outranks = match (proven(&primary), proven(&absorbed)) {
+        (true, false) => true,
+        (false, true) => false,
+        // An unknown severity on either side falls to the absorbed one, as the
+        // `undefined >= n` comparison does.
+        _ => matches!(
+            (severity_rank(&primary.severity), severity_rank(&absorbed.severity)),
+            (Some(p), Some(a)) if p >= a
+        ),
+    };
     let tags = union(primary.tags.iter().chain(&absorbed.tags));
     let mut evidence_ids = union(
         primary
@@ -293,10 +307,12 @@ fn absorb_finding(prev: DedupableFinding, f: DedupableFinding) -> DedupableFindi
     primary.tags = tags;
     primary.evidence_ids = evidence_ids;
     primary.created_at = primary.created_at.min(absorbed.created_at);
-    if absorbed.status == "validated" {
-        primary.status = absorbed.status;
-    }
     if !primary_outranks {
+        // The status goes with the severity: a proven note does not prove what the other
+        // one only guesses.
+        if !proven(&primary) {
+            primary.status = absorbed.status;
+        }
         primary.severity = absorbed.severity;
     }
     primary
@@ -313,43 +329,91 @@ fn class_conflict(a: &DedupableFinding, b: &DedupableFinding) -> bool {
     matches!((vuln_class_of(a), vuln_class_of(b)), (Some(ca), Some(cb)) if ca != cb)
 }
 
+/// Whether one of the two is proven and the other one claims more. As one finding the
+/// claim would be gone.
+fn claims_more(a: &DedupableFinding, b: &DedupableFinding) -> bool {
+    let (proof, claim) = match (proven(a), proven(b)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return false,
+    };
+    severity_rank(&claim.severity) > severity_rank(&proof.severity)
+}
+
 pub fn merge_duplicate_endpoints(list: Vec<DedupableFinding>) -> MergeResult {
+    merge_duplicates(list, |_, _, _| false)
+}
+
+/// [`merge_duplicate_endpoints`] that keeps two apart when `differ` knows that they are
+/// about two weaknesses. It is told whether a request is all that they share.
+pub fn merge_duplicates(
+    list: Vec<DedupableFinding>,
+    differ: impl Fn(&DedupableFinding, &DedupableFinding, bool) -> bool,
+) -> MergeResult {
     let total = list.len();
     let mut reps: Vec<DedupableFinding> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
-    let mut by_evidence: HashMap<String, usize> = HashMap::new(); // requestId/evidenceId → rep index
+    // The findings behind each rep. It shows the fields of one of them, and a new one must
+    // not differ from any.
+    let mut behind: Vec<Vec<DedupableFinding>> = Vec::new();
+    // Findings that `differ` keeps apart can share a key or a request.
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_evidence: HashMap<String, Vec<usize>> = HashMap::new(); // requestId/evidenceId → rep indices
 
     for f in list {
-        let mut found = dedup_key_of(&f).and_then(|key| by_key.get(&key).copied());
+        // What is wrong with the whole host has no endpoint of its own.
+        let host_wide = vuln_class_of(&f).is_some_and(|class| HOST_WIDE_CLASSES.contains(&class));
+        let apart = |at: usize, by_request: bool| {
+            let accepted = |f: &DedupableFinding| f.status == "accepted_risk";
+            let Some((rep, all)) = reps.get(at).zip(behind.get(at)) else {
+                return true;
+            };
+            f.category != "endpoint"
+                && (accepted(rep) != accepted(&f)
+                    || if host_wide && !by_request {
+                        claims_more(rep, &f)
+                    } else {
+                        all.iter().any(|one| differ(one, &f, by_request))
+                    })
+        };
+        let mut found = dedup_key_of(&f).and_then(|key| {
+            let known = by_key.get(&key)?;
+            known.iter().rev().copied().find(|&at| !apart(at, false))
+        });
         // Fallback: a vuln-like finding sharing a request/evidence id with an earlier
         // one is the same claim restated — unless they are distinctly classed.
         if found.is_none() && f.category != "endpoint" {
             found = evidence_ids_of(&f).find_map(|e| {
-                by_evidence
-                    .get(e)
-                    .copied()
-                    .filter(|&cand| reps.get(cand).is_some_and(|rep| !class_conflict(rep, &f)))
+                by_evidence.get(e)?.iter().copied().find(|&cand| {
+                    let rep = reps.get(cand);
+                    rep.is_some_and(|rep| !class_conflict(rep, &f)) && !apart(cand, true)
+                })
             });
         }
-        let idx = match found.and_then(|i| reps.get_mut(i).map(|slot| (i, slot))) {
-            Some((i, slot)) => {
+        let idx = found.unwrap_or(reps.len());
+        match reps.get_mut(idx).zip(behind.get_mut(idx)) {
+            Some((slot, all)) => {
+                all.push(f.clone());
                 *slot = absorb_finding(std::mem::take(slot), f);
-                i
             }
             None => {
+                behind.push(vec![f.clone()]);
                 reps.push(f);
-                reps.len() - 1
             }
-        };
+        }
         let Some(rep) = reps.get(idx) else { continue };
         if let Some(key) = dedup_key_of(rep) {
-            by_key.insert(key, idx);
+            let known = by_key.entry(key).or_default();
+            known.retain(|&at| at != idx);
+            known.push(idx);
         }
         // Evidence index is the fallback signal for vuln-like findings only; endpoint
         // inventory already dedups by host+path and must not absorb a vuln.
         if rep.category != "endpoint" {
             for e in evidence_ids_of(rep) {
-                by_evidence.entry(e.clone()).or_insert(idx);
+                let known = by_evidence.entry(e.clone()).or_default();
+                if !known.contains(&idx) {
+                    known.push(idx);
+                }
             }
         }
     }
@@ -387,11 +451,21 @@ mod tests {
         };
         assert!(claim("alg none is accepted: auth bypass", &["jwt"]));
         assert!(claim("Weak secret", &["jwt_weak_secret"]));
+        assert!(claim("POST /logout: JWT RS/HS key confusion", &["jwt"]));
         for (title, tags) in [
             ("JWT in a header", &["auth"][..]),
             ("BOLA on /orders with any token", &["jwt"]),
             ("Orders readable by another user", &["jwt", "idor"]),
             ("Served without a token", &["broken_auth", "jwt"]),
+            (
+                "POST /logout 후에도 출입증이 그대로 통함",
+                &["session", "jwt"],
+            ),
+            ("Token works after logout", &["jwt"]),
+            (
+                "POST /logout: token still works",
+                &["session-invalidation", "jwt"],
+            ),
         ] {
             assert!(!claim(title, tags), "{title}");
         }
@@ -643,6 +717,96 @@ mod tests {
         assert_eq!(only.severity, "high");
         assert_eq!(only.status, "validated");
         assert_eq!(sorted(&only.evidence_ids), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn the_proven_side_decides_the_severity_of_a_merge() {
+        let claim = |body: &str, severity: &str, status: &str| DedupableFinding {
+            severity: severity.into(),
+            status: status.into(),
+            ..vuln("Reflected XSS: GET http://h/?format= unescaped", body)
+        };
+        let guess = || claim("a guess", "critical", "candidate");
+        let longer = || claim("a guess with the longer text", "critical", "candidate");
+        for (list, expected) in [
+            (
+                vec![guess(), claim("proven", "low", "confirmed")],
+                ("low", "confirmed"),
+            ),
+            (
+                vec![claim("proven", "low", "validated"), longer()],
+                ("low", "validated"),
+            ),
+            // A note without a severity proves none, whichever text is the longer one.
+            (
+                vec![longer(), claim("note", "info", "validated")],
+                ("critical", "candidate"),
+            ),
+            (
+                vec![guess(), claim("a longer note", "info", "validated")],
+                ("critical", "candidate"),
+            ),
+            (
+                vec![
+                    claim("a", "high", "confirmed"),
+                    claim("bb", "low", "validated"),
+                ],
+                ("high", "validated"),
+            ),
+        ] {
+            let merged = merge_duplicate_endpoints(list).merged;
+            assert_eq!(merged.len(), 1);
+            assert_eq!((&*merged[0].severity, &*merged[0].status), expected);
+        }
+    }
+
+    /// Three findings with one key: two of them are one weakness, or `any` can be either of
+    /// the others.
+    #[test]
+    fn a_finding_is_compared_with_every_one_that_has_its_key() {
+        let apart = |a: &DedupableFinding, b: &DedupableFinding, _: bool| {
+            let of = |f: &DedupableFinding| f.id.clone();
+            of(a) != "any" && of(b) != "any" && of(a) != of(b)
+        };
+        for (ids, rows) in [
+            (["one", "two", "one"], 2),
+            (["one", "one", "two"], 2),
+            // The rep shows the fields of `any`, and the group is about `one`.
+            (["any", "one", "two"], 2),
+        ] {
+            for shared in ["GET http://h/p", "seen"] {
+                let of = |id: &&str| DedupableFinding {
+                    id: (*id).into(),
+                    evidence_ids: vec!["r-1".into()],
+                    ..vuln("Reflected XSS", shared)
+                };
+                let merged = merge_duplicates(ids.iter().map(of).collect(), apart).merged;
+                assert_eq!(merged.len(), rows, "{ids:?} {shared}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_never_hides_a_higher_claim_or_takes_in_an_accepted_risk() {
+        let claim = |title: &str, severity: &str, status: &str| DedupableFinding {
+            severity: severity.into(),
+            status: status.into(),
+            ..vuln(title, "GET http://h/a")
+        };
+        // CORS is about the whole host: these two are at two endpoints.
+        let public = || claim("CORS: GET http://h/a", "low", "validated");
+        let account = |severity: &str| claim("CORS: GET http://h/me", severity, "candidate");
+        let xss = |status: &str| claim("Reflected XSS: GET http://h/?q=", "low", status);
+        for (list, rows) in [
+            (vec![public(), account("medium")], 2),
+            (vec![account("medium"), public()], 2),
+            (vec![public(), account("low")], 1),
+            (vec![xss("accepted_risk"), xss("candidate")], 2),
+            (vec![xss("accepted_risk"), xss("accepted_risk")], 1),
+        ] {
+            let merged = merge_duplicate_endpoints(list.clone()).merged;
+            assert_eq!(merged.len(), rows, "{list:?}");
+        }
     }
 
     #[test]

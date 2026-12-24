@@ -6,7 +6,7 @@
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, KeyDownEvent,
-    ScrollEvent, div, prelude::*, px, relative, rgb,
+    ScrollEvent, SharedString, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
@@ -147,9 +147,9 @@ fn setup_column() -> Div {
 /// The intensity an API scan of `target` works at, for its Risk row. Model workers
 /// click and type on a loopback target, or on a public or lab one the user said yes
 /// to for the scan on screen (`yes`) ("probe"). Any other target is only opened and
-/// watched ("readonly").
+/// watched ("readonly"). The user's own site is explored whatever the answer is.
 fn api_scan_intensity(target: &str, yes: bool) -> &'static str {
-    if crate::scan::may_explore(target, yes) {
+    if crate::scan::may_explore(target, yes || crate::scan::is_own_site(target)) {
         "probe"
     } else {
         "readonly"
@@ -164,6 +164,45 @@ fn ask_keys(target: &str) -> (&'static str, &'static str) {
     } else {
         ("scan.ask.lab", "scan.ask.exploreLab")
     }
+}
+
+/// The locale keys of the whole question: the lines of [`ask_keys`] and what the yes and
+/// the no are called. The user's own site has a question for each kind of scan.
+fn question_keys(purpose: ScanPurpose, target: &str) -> [&'static str; 4] {
+    if !crate::scan::is_own_site(target) {
+        let (host, explore) = ask_keys(target);
+        return [host, explore, "scan.ask.yes", "scan.ask.no"];
+    }
+    match purpose {
+        ScanPurpose::RedTeam => [
+            "scan.ask.own",
+            "scan.ask.ownChecks",
+            "scan.ask.ownChecksYes",
+            "scan.ask.ownChecksNo",
+        ],
+        ScanPurpose::ApiScan => [
+            "scan.ask.own",
+            "scan.ask.ownForms",
+            "scan.ask.ownFormsYes",
+            "scan.ask.ownFormsNo",
+        ],
+    }
+}
+
+/// The host the question names, with its port when the address has one: a yes counts for
+/// that host and port only ([`crate::scan::ScanRun::allow_own_site`]).
+fn asked_host(asked: &str) -> String {
+    let address = rever_core::address::normalize_address(asked);
+    rever_scope::owned::owned_key(&address).unwrap_or_else(|| asked.to_owned())
+}
+
+/// A line of the question beside its prompt sign. It wraps in the box.
+fn question_text(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .text_color(rgb(CRT_FG))
+        .child(text.into())
 }
 
 impl Browser {
@@ -450,7 +489,9 @@ impl Browser {
             let target = self.views.redteam_target.read(cx).text().trim().to_owned();
             // The scan on screen explored this public target: the user said yes to it.
             let yes = scan.is_some_and(|scan| {
-                scan.purpose() == ScanPurpose::ApiScan && scan.explores() && scan.target() == target
+                scan.purpose() == ScanPurpose::ApiScan
+                    && scan.explores()
+                    && scan.target() == rever_core::address::normalize_address(&target)
             });
             api_scan_intensity(&target, yes)
         } else {
@@ -779,13 +820,12 @@ impl Browser {
         });
 
         // A public or lab target off loopback asks once before its API scan, as prompt
-        // lines in the log box: y explores, n or Enter keeps the watch only scan.
+        // lines in the log box: y explores, n or Enter keeps the watch only scan. The
+        // user's own site asks before both kinds of scan ([`question_keys`]).
         let ask_section: Option<AnyElement> = ask.map(|asked| {
-            let host = url::Url::parse(&rever_core::address::normalize_address(asked))
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_else(|| asked.to_owned());
-            let (host_key, explore_key) = ask_keys(asked);
+            let host = asked_host(asked);
+            let [host_key, explore_key, yes_key, no_key] =
+                question_keys(self.redteam_purpose, asked);
             let line = |glyph: &'static str| {
                 div()
                     .flex()
@@ -833,27 +873,21 @@ impl Browser {
                 .bg(rgb(CRT_PANEL))
                 .text_size(px(11.0))
                 .child(
-                    line("»").child(
-                        div()
-                            .text_color(rgb(CRT_FG))
-                            .child(lang.t(host_key).replace("{host}", &host)),
-                    ),
+                    line("»")
+                        .items_start()
+                        .child(question_text(lang.t(host_key).replace("{host}", &host))),
                 )
                 .child(
-                    line("$").items_start().child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(CRT_FG))
-                            .line_height(relative(1.4))
-                            .child(lang.t(explore_key)),
-                    ),
+                    line("$")
+                        .items_start()
+                        .child(question_text(lang.t(explore_key))),
                 )
                 .child(
                     line("$")
                         .child(key("scan-ask-yes", "y", true))
-                        .child(lang.t("scan.ask.yes"))
+                        .child(lang.t(yes_key))
                         .child(key("scan-ask-no", "n", false))
-                        .child(lang.t("scan.ask.no"))
+                        .child(lang.t(no_key))
                         .child(caret),
                 )
                 .into_any_element()
@@ -1230,6 +1264,62 @@ mod tests {
                 ("scan.ask.public", "scan.ask.explore")
             )
         );
+    }
+
+    #[test]
+    fn an_own_site_has_a_question_for_each_kind_of_scan() {
+        let _own = crate::scan::own_hosts_for_test(&["notes.own-site.test"]);
+        let (own, foreign) = ("https://notes.own-site.test/", "https://shop.example.com/");
+        let says = |purpose| question_keys(purpose, own).map(|key| SCAN_TAB_LANG.t(key));
+        let checks = says(ScanPurpose::RedTeam);
+        assert!(checks[1].starts_with("Run the machine checks too?"));
+        assert_eq!(checks[2..], ["run the checks", "skip the checks"]);
+        let forms = says(ScanPurpose::ApiScan);
+        assert!(forms[1].starts_with("Submit forms too? This creates real entries on the site."));
+        assert_eq!(forms[2..], ["submit forms", "explore and hold writes"]);
+        // It is explored whatever the answer is.
+        assert_eq!(api_scan_intensity(own, false), "probe");
+        // A foreign site is asked about as before.
+        assert_eq!(
+            question_keys(ScanPurpose::ApiScan, foreign),
+            [
+                "scan.ask.public",
+                "scan.ask.explore",
+                "scan.ask.yes",
+                "scan.ask.no"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_question_names_the_port_its_yes_counts_for() {
+        for (target, host) in [
+            ("https://notes.own-site.test/", "notes.own-site.test"),
+            ("notes.own-site.test:8443/a", "notes.own-site.test:8443"),
+            ("https://notes.own-site.test:443/", "notes.own-site.test"),
+        ] {
+            assert_eq!(asked_host(target), host, "{target}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_question_wraps_in_its_box(cx: &mut TestAppContext) {
+        struct Question;
+        impl Render for Question {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = question_text(SCAN_TAB_LANG.t("scan.ask.ownChecks"));
+                div()
+                    .w(px(400.0))
+                    .text_size(px(11.0))
+                    .flex()
+                    .child(text.debug_selector(|| "question".to_owned()))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Question);
+        cx.run_until_parked();
+        let size = cx.debug_bounds("question").unwrap().size;
+        assert_eq!(f32::from(size.width), 400.0);
+        assert!(f32::from(size.height) > 30.0, "{size:?}");
     }
 
     #[test]

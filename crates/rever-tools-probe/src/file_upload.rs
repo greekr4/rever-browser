@@ -26,6 +26,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use rever_core::traffic::Headers;
+use rever_scope::scope::same_site;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{RequestSpec, build_request_spec, restore_marker, send};
@@ -351,6 +352,9 @@ pub struct VariantOutcome {
     pub accepted: bool,
     /// The stored file was fetched back and served our marker.
     pub reachable: bool,
+    /// The address on another host that the answer names for the file. It was not fetched:
+    /// that host is not under test.
+    pub elsewhere: Option<String>,
 }
 
 impl VariantOutcome {
@@ -412,6 +416,8 @@ pub fn stored_url_from_response(response_body: &str, origin: &str, needle: &str)
     if needle.is_empty() {
         return None;
     }
+    // JSON may write a slash as `\/`.
+    let response_body = &response_body.replace("\\/", "/");
     let at = response_body.find(needle)?;
     let is_boundary = |c: char| {
         c.is_whitespace()
@@ -427,6 +433,9 @@ pub fn stored_url_from_response(response_body: &str, origin: &str, needle: &str)
     let token = &response_body[start..end];
     if token.starts_with("http://") || token.starts_with("https://") {
         return Some(token.to_owned());
+    }
+    if token.starts_with("//") {
+        return Some(format!("{}:{token}", origin.split(':').next()?));
     }
     if token.starts_with('/') {
         return Some(format!("{}{token}", origin.trim_end_matches('/')));
@@ -563,9 +572,15 @@ impl Tool for FileUploadProbe {
 
             let findings = dedup_by_endpoint(findings);
             let vulnerable = !findings.is_empty();
+            let kept_elsewhere = outcomes
+                .iter()
+                .find_map(|outcome| Some((outcome, outcome.elsewhere.as_deref()?)))
+                .filter(|_| !vulnerable);
 
-            ok(pretty(&json!({
+            let mut result = json!({
                 "vulnerable": vulnerable,
+                // In front: a scan writes down the start of the result only.
+                "storedElsewhere": kept_elsewhere.map(|(_, address)| address),
                 "findingsCount": findings.len(),
                 "endpoint": endpoint,
                 "offline": {
@@ -585,6 +600,7 @@ impl Tool for FileUploadProbe {
                         "risk": o.risk.label(),
                         "accepted": o.accepted,
                         "reachable": o.reachable,
+                        "storedElsewhere": o.elsewhere,
                         "confirmed": o.confirmed(),
                         "severity": o.risk.severity(),
                     }))
@@ -598,7 +614,21 @@ impl Tool for FileUploadProbe {
                         "note": f.note,
                     }))
                     .collect::<Vec<_>>(),
-            })))
+            });
+            if let Some((outcome, address)) = kept_elsewhere {
+                result["findings"] = json!([{
+                    "title": format!("The site names an uploaded file of a dangerous type on another host: {address}"),
+                    "status": "candidate",
+                    "severity": "low",
+                    "variant": outcome.label,
+                    "note": format!(
+                        "The answer to {} ({}) names this address. That host is not under test, so the file was not fetched. Look by hand whether it is there and is served as a page or run.",
+                        outcome.filename,
+                        outcome.risk.label()
+                    ),
+                }]);
+            }
+            ok(pretty(&result))
         })
     }
 }
@@ -660,10 +690,26 @@ async fn send_variant(
     )
     .await;
     let accepted = (200..300).contains(&out.status);
+    // The answer names the file in its body, or in the address that it sends the reader to.
+    let answer = if accepted {
+        Some(out.body.as_str())
+    } else {
+        out.redirect()
+    };
+    let (stored, elsewhere) = answer
+        .and_then(|answer| {
+            stored_url_from_response(answer, origin, &variant.filename)
+                .or_else(|| stored_url_from_response(answer, origin, marker))
+        })
+        .map_or((None, None), |stored_url| {
+            if same_site(&base.url, &stored_url) {
+                (Some(stored_url), None)
+            } else {
+                (None, Some(stored_url))
+            }
+        });
     let reachable = if accepted {
-        match stored_url_from_response(&out.body, origin, &variant.filename)
-            .or_else(|| stored_url_from_response(&out.body, origin, marker))
-        {
+        match stored {
             Some(stored_url) => {
                 let fetched = send(
                     &RequestSpec {
@@ -688,6 +734,7 @@ async fn send_variant(
         risk: variant.risk,
         accepted,
         reachable,
+        elsewhere,
     }
 }
 
@@ -867,6 +914,7 @@ mod tests {
             risk: UploadRisk::Executable,
             accepted: true,
             reachable: true,
+            elsewhere: None,
         };
         assert!(base.confirmed());
         assert!(
@@ -935,6 +983,20 @@ mod tests {
             stored_url_from_response(body, "https://a.test", "shABCz.php").as_deref(),
             Some("https://a.test/uploads/shABCz.php")
         );
+    }
+
+    #[test]
+    fn stored_url_on_another_host_is_read_in_each_way_to_write_it() {
+        for body in [
+            r#"{"url":"https:\/\/cdn.test\/u\/shABCz.php"}"#,
+            r#"<img src="//cdn.test/u/shABCz.php">"#,
+        ] {
+            assert_eq!(
+                stored_url_from_response(body, "https://a.test", "shABCz.php").as_deref(),
+                Some("https://cdn.test/u/shABCz.php"),
+                "{body}"
+            );
+        }
     }
 
     #[test]

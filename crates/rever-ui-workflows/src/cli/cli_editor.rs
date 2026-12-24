@@ -16,6 +16,7 @@ use rever_cli_spec::cli_spec::{
     attach_extract, captured_flag_values, cli_run_example, command_flag_names, export_curl,
     run_json_body,
 };
+use rever_core::call_kind::CallKind;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::ThemeMode;
@@ -33,8 +34,6 @@ use crate::ui::{
     input_box, new_input, text,
 };
 
-/// The resource types that count as API calls.
-const API_TYPES: [&str; 2] = ["XHR", "Fetch"];
 /// How many recent API calls the request list offers.
 pub const MAX_CALLS: usize = 40;
 /// How long the Copy button reads "Copied".
@@ -69,12 +68,13 @@ pub fn as_cli(data: &Value) -> CliData {
     }
 }
 
-/// The newest API calls first, at most [`MAX_CALLS`]. `traffic` is in capture order.
+/// The newest API calls first, at most [`MAX_CALLS`]. `traffic` is in capture order. A
+/// command runs one HTTP request, so a WebSocket is no choice.
 pub fn recent_api_calls(traffic: &[TrafficCall]) -> Vec<&TrafficCall> {
     traffic
         .iter()
         .rev()
-        .filter(|entry| API_TYPES.contains(&entry.resource_type.as_str()))
+        .filter(|entry| entry.kind.is_some_and(|kind| kind != CallKind::WebSocket))
         .take(MAX_CALLS)
         .collect()
 }
@@ -831,12 +831,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn call(id: &str, kind: &str) -> TrafficCall {
+    fn call(id: &str, kind: Option<CallKind>) -> TrafficCall {
         TrafficCall {
             request_id: id.into(),
             method: "GET".into(),
             url: format!("https://a.test/{id}"),
-            resource_type: kind.into(),
+            kind,
         }
     }
 
@@ -904,25 +904,26 @@ mod tests {
     #[test]
     fn shows_only_recent_api_calls_newest_first() {
         let traffic = [
-            call("1", "XHR"),
-            call("2", "Document"),
-            call("3", "Fetch"),
-            call("4", "Script"),
-            call("5", "XHR"),
+            call("1", Some(CallKind::Call)),
+            call("2", None),
+            call("3", Some(CallKind::Form)),
+            call("4", Some(CallKind::WebSocket)),
+            call("5", Some(CallKind::Download)),
+            call("6", Some(CallKind::EventStream)),
         ];
         let ids: Vec<&str> = recent_api_calls(&traffic)
             .iter()
             .map(|entry| entry.request_id.as_str())
             .collect();
-        assert_eq!(ids, ["5", "3", "1"]);
+        assert_eq!(ids, ["6", "5", "3", "1"]);
         assert!(recent_api_calls(&[]).is_empty());
-        // 종류 이름은 대소문자까지 같아야 한다.
-        assert!(recent_api_calls(&[call("1", "xhr"), call("2", "fetch")]).is_empty());
     }
 
     #[test]
     fn shows_at_most_forty_requests() {
-        let traffic: Vec<TrafficCall> = (0..60).map(|n| call(&n.to_string(), "XHR")).collect();
+        let traffic: Vec<TrafficCall> = (0..60)
+            .map(|n| call(&n.to_string(), Some(CallKind::Call)))
+            .collect();
         let calls = recent_api_calls(&traffic);
         assert_eq!(calls.len(), MAX_CALLS);
         assert_eq!(calls[0].request_id, "59");
@@ -1096,7 +1097,7 @@ mod view_tests {
                 request_id: id.to_string(),
                 method: method.to_string(),
                 url: url.to_string(),
-                resource_type: kind.to_string(),
+                kind: matches!(*kind, "XHR" | "Fetch").then_some(CallKind::Call),
             })
             .collect();
         host

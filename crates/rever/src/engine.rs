@@ -110,8 +110,8 @@ pub enum EngineEvent {
     /// The page closed itself with `window.close()`.
     Closed(TabId),
     Title(TabId, String),
-    /// The page's icon, as RGBA.
-    Favicon(TabId, RgbaImage),
+    /// The page's icon, as RGBA. `None`: the page that loads now has none so far.
+    Favicon(TabId, Option<RgbaImage>),
     Url(TabId, String),
     /// The pointer is over something that asks for another cursor ([`Engine::cursor`]).
     Cursor,
@@ -338,9 +338,8 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_favicon_changed(&self, webview: WebView) {
-        if let Some(icon) = webview.favicon().and_then(|image| favicon_rgba(&image)) {
-            self.push(EngineEvent::Favicon(self.tab, icon));
-        }
+        let icon = webview.favicon().and_then(|image| favicon_rgba(&image));
+        self.push(EngineEvent::Favicon(self.tab, icon));
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: servo::LoadStatus) {
@@ -1319,6 +1318,12 @@ impl Engine {
         }
     }
 
+    /// Whether the page has an icon.
+    pub fn has_icon(&self, id: TabId) -> bool {
+        self.page(id)
+            .is_some_and(|page| page.webview.favicon().is_some())
+    }
+
     /// The cursor the page asks for under the pointer (`cursor: pointer`, text, ...).
     pub fn cursor(&self, id: TabId) -> servo::Cursor {
         self.page(id)
@@ -1580,6 +1585,8 @@ fn favicon_rgba(image: &servo::Image) -> Option<RgbaImage> {
 
 #[cfg(test)]
 mod tests {
+    use rever_core::traffic::StoredRequest;
+
     use super::*;
 
     #[test]
@@ -1602,7 +1609,7 @@ mod tests {
                 id: tab,
                 opener: TabId(0),
             },
-            EngineEvent::Favicon(tab, RgbaImage::new(1, 1)),
+            EngineEvent::Favicon(tab, None),
             EngineEvent::Url(tab, "https://a.test/".to_owned()),
             EngineEvent::Title(tab, "second".to_owned()),
         ];
@@ -1717,6 +1724,9 @@ mod tests {
         /// The last frame Servo reported, which is what the window would show.
         shown: Option<RgbaImage>,
         cursor_events: usize,
+        /// Files for the next file picker, and whether one took the last ones.
+        armed: Vec<std::path::PathBuf>,
+        taken: bool,
         // Dropped after the engine, which writes its profile while it shuts down.
         dir: TempDir,
     }
@@ -1739,6 +1749,8 @@ mod tests {
                 tab: TabId(0),
                 shown: None,
                 cursor_events: 0,
+                armed: Vec::new(),
+                taken: false,
                 dir: TempDir(dir),
             }
         }
@@ -1771,6 +1783,15 @@ mod tests {
                     }
                     EngineEvent::Cursor => self.cursor_events += 1,
                     _ => {}
+                }
+            }
+            if !self.armed.is_empty() {
+                for (_, control) in self.engine.take_controls() {
+                    if let EmbedderControl::FilePicker(mut picker) = control {
+                        picker.select(&std::mem::take(&mut self.armed));
+                        picker.submit();
+                        self.taken = true;
+                    }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1850,6 +1871,10 @@ mod tests {
                         ..Default::default()
                     };
                     let _ = answer.send(Ok(vec![tab]));
+                }
+                Command::ArmFiles(_, paths, _, answer) => {
+                    self.armed = paths.into_iter().map(Into::into).collect();
+                    let _ = answer.send(Ok(std::mem::take(&mut self.taken)));
                 }
                 other => other.refuse("not served by this test".to_owned()),
             }
@@ -2308,6 +2333,100 @@ mod tests {
         }
     }
 
+    /// After a scroll the snapshot shows the text on the screen and no other, also when
+    /// the boxes of `html` and `body` are one screen high and scrolled off it.
+    fn a_scrolled_page_shows_the_text_on_the_screen(page: &mut Headless) {
+        let wrong: Vec<String> = [
+            "",
+            "html, body { height: 100%; }",
+            "html, body { height: 100%; } body { overflow-x: hidden; }",
+            "html { height: 100%; overflow-y: scroll; } body { height: 100%; }",
+        ]
+        .into_iter()
+        .filter_map(|style| {
+            let text: String = (0..60).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+            page.open(&format!(
+                "<!doctype html><title>Long</title><style>body, p {{ margin: 0; }}\
+                p {{ height: 100px; }} {style}</style><a href='#'>Top<span \
+                style='position: fixed; top: 0'>Badge</span></a><main>{text}</main>"
+            ));
+            assert!(page.spin(|page| page.shown.is_some()), "never painted");
+            let tree = page.through_bridge(|browser| async move {
+                let mut registry = rever_tools_api::tool::ToolRegistry::default();
+                rever_tools_browser::register(&mut registry);
+                let ctx = rever_tools_api::tool::ToolContext::new(
+                    Arc::default(),
+                    browser.clone(),
+                    std::env::temp_dir(),
+                );
+                browser.evaluate("scrollTo(0, 3050)").await.unwrap();
+                let tool = registry.find("browser_snapshot").unwrap();
+                let result = tool.call(&ctx, serde_json::json!({})).await;
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                text.clone()
+            });
+            page.engine.close(page.tab);
+            let shown: Vec<usize> = (0..60)
+                .filter(|i| tree.contains(&format!("\"Paragraph {i}\"")))
+                .collect();
+            // The window is 300px high and stands in the paragraph 30.
+            let right = [30, 31, 32].iter().all(|i| shown.contains(i)) && shown.len() <= 5;
+            // Of the link at the top only the badge it holds is on the screen.
+            let right = right && tree.contains("text \"Badge\"") && !tree.contains("Top");
+            (!right).then(|| format!("[{style}] {shown:?}\n{tree}"))
+        })
+        .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// The upload tool says what became of the file: an input of the page holds it, or
+    /// the page took it through an input it keeps out of the document, or no picker opened.
+    fn an_upload_is_seen_where_no_input_of_the_page_holds_the_file(page: &mut Headless) {
+        page.open(
+            "<!doctype html><title>Upload</title><input type=file aria-label=Kept>\
+            <button onclick=\"const input = document.createElement('input');\
+            input.type = 'file'; input.onchange = () => window.sent = input.files[0].name;\
+            input.click()\">Send</button><button>Nothing</button><div id=host></div>\
+            <script>host.attachShadow({ mode: 'open' }).innerHTML =\
+            '<input type=file aria-label=Inner>';</script>",
+        );
+        assert!(page.spin(|page| page.shown.is_some()), "never painted");
+        let file = page.dir.0.join("report.txt");
+        std::fs::write(&file, "text").unwrap();
+        let (said, sent) = page.through_bridge(move |browser| async move {
+            use serde_json::json;
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(
+                Arc::default(),
+                browser.clone(),
+                std::env::temp_dir(),
+            );
+            let call = async |name: &str, args: serde_json::Value| {
+                let result = registry.find(name).unwrap().call(&ctx, args).await;
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                text.clone()
+            };
+            let mut said = Vec::new();
+            for control in ["\"Send\"", "\"Kept\"", "\"Inner\"", "\"Nothing\""] {
+                let snapshot = call("browser_snapshot", json!({})).await;
+                let args = json!({ "ref": ref_of(&snapshot, control), "paths": [&file] });
+                let answer = call("browser_file_upload", args).await;
+                said.push(answer.lines().next().unwrap_or_default().to_owned());
+            }
+            (said, browser.evaluate("window.sent").await)
+        });
+        page.engine.close(page.tab);
+        assert_eq!(sent, Ok("report.txt".into()), "{said:?}");
+        assert!(said[0].contains("took 1 file(s)"), "{said:?}");
+        assert!(said[1].starts_with("attached 1 file(s)"), "{said:?}");
+        assert!(said[2].starts_with("attached 1 file(s)"), "{said:?}");
+        assert!(
+            said[3].contains("no file picker took the files"),
+            "{said:?}"
+        );
+    }
+
     /// Every action answers with the page it led to, never with the one it left, and an
     /// action that leads nowhere does not wait for a page.
     fn actions_answer_with_the_page_they_led_to(page: &mut Headless) {
@@ -2675,6 +2794,7 @@ mod tests {
         a_slowed_page_ticks_less_until_input(&mut page);
         an_animation_shorter_than_a_frame_keeps_moving(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
+        a_server_action_is_a_call_of_its_own_sent_and_held(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
@@ -2691,6 +2811,8 @@ mod tests {
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
         page_tools_run_under_a_strict_csp(&mut page);
         the_first_gesture_in_a_page_enters_its_target_and_nothing_else(&mut page);
+        a_scrolled_page_shows_the_text_on_the_screen(&mut page);
+        an_upload_is_seen_where_no_input_of_the_page_holds_the_file(&mut page);
         actions_answer_with_the_page_they_led_to(&mut page);
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         a_script_before_the_first_document_is_tried_again(&mut page);
@@ -3733,38 +3855,41 @@ mod tests {
         static ANSWERED: Mutex<Vec<(String, u16, Vec<u8>)>> = Mutex::new(Vec::new());
         // Each answer's id and whether its headers still carry the held id.
         static ANSWER_ID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-        net::tap::set_network_tap(|event| match event {
-            net::tap::NetworkTapEvent::Request {
-                id,
-                body,
-                body_truncated,
-                ..
-            } => {
-                TAPPED.lock().unwrap().push((id, body, body_truncated));
+        net::tap::set_network_tap(|event| {
+            keep_row(&event);
+            match event {
+                net::tap::NetworkTapEvent::Request {
+                    id,
+                    body,
+                    body_truncated,
+                    ..
+                } => {
+                    TAPPED.lock().unwrap().push((id, body, body_truncated));
+                }
+                net::tap::NetworkTapEvent::Response {
+                    id,
+                    status,
+                    headers,
+                    body,
+                    ..
+                } => {
+                    ANSWER_ID.lock().unwrap().push((
+                        id.clone(),
+                        headers.contains_key(net::request_interceptor::HELD_ID_HEADER),
+                    ));
+                    // The body was tapped first: a call is taken in once it has a status.
+                    let first = TAPPED
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(tapped, ..)| *tapped == id);
+                    ANSWERED
+                        .lock()
+                        .unwrap()
+                        .push((id, if first { status } else { 0 }, body));
+                }
+                _ => {}
             }
-            net::tap::NetworkTapEvent::Response {
-                id,
-                status,
-                headers,
-                body,
-                ..
-            } => {
-                ANSWER_ID.lock().unwrap().push((
-                    id.clone(),
-                    headers.contains_key(net::request_interceptor::HELD_ID_HEADER),
-                ));
-                // The body was tapped first: a call is taken in once it has a status.
-                let first = TAPPED
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(tapped, ..)| *tapped == id);
-                ANSWERED
-                    .lock()
-                    .unwrap()
-                    .push((id, if first { status } else { 0 }, body));
-            }
-            _ => {}
         });
         let notes = Rc::new(RefCell::new(Vec::new()));
         let noted = notes.clone();
@@ -3918,6 +4043,163 @@ mod tests {
         assert_eq!(status, Some(200));
         assert_eq!(answer_of(&file), None);
         assert_eq!(tapped(&file), None);
+    }
+
+    /// The rows [`keep_row`] made of what the engine taps.
+    static SEEN: Mutex<Vec<StoredRequest>> = Mutex::new(Vec::new());
+
+    /// Keep a tapped request in [`SEEN`] as a row of the traffic store. The first tap a
+    /// process sets stays its only one, so the tests that read a tap share it.
+    fn keep_row(event: &net::tap::NetworkTapEvent) {
+        match event {
+            net::tap::NetworkTapEvent::Request {
+                id,
+                url,
+                method,
+                headers,
+                body,
+                destination,
+                webview_id,
+                ..
+            } => SEEN.lock().unwrap().push(StoredRequest {
+                request_id: id.clone(),
+                url: url.to_string(),
+                method: method.to_string(),
+                resource_type: rever_core::traffic::resource_type_of(destination).to_owned(),
+                request_headers: Some(
+                    headers
+                        .iter()
+                        .map(|(name, value)| {
+                            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                            (name.to_string(), value)
+                        })
+                        .collect(),
+                ),
+                request_post_data: Some(String::from_utf8_lossy(body).into_owned()),
+                tab_id: *webview_id,
+                ..StoredRequest::default()
+            }),
+            net::tap::NetworkTapEvent::Response { id, status, .. } => {
+                let mut seen = SEEN.lock().unwrap();
+                if let Some(row) = seen.iter_mut().find(|row| row.request_id == *id) {
+                    row.status = Some(*status);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The page of a Next.js Server Action: it reads itself again as a component and
+    /// posts to its own address with the action's id in a header.
+    const ACTION_PAGE: &str = "<!doctype html><script>\
+        fetch('/notes/new?_rsc=1', { headers: { rsc: '1' } }).catch(function () {});\
+        fetch(location.href, { method: 'POST', headers: { 'next-action': '7f3a', \
+        accept: 'text/x-component', 'content-type': 'text/plain;charset=UTF-8' }, \
+        body: JSON.stringify(['made-up']) }).catch(function () {});</script>";
+
+    /// A small site on this computer that answers `/notes/new` with [`ACTION_PAGE`] and
+    /// its Server Action as Next.js does.
+    fn action_site() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let answer = |mut stream: std::net::TcpStream| {
+            let mut request = Vec::new();
+            let mut part = [0; 4096];
+            // A post is read to the end of its body.
+            loop {
+                let read = stream.read(&mut part).unwrap_or(0);
+                request.extend_from_slice(&part[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if read == 0 || !text.starts_with("POST ") || text.contains("[\"made-up\"]") {
+                    break;
+                }
+            }
+            let (kind, body) = if request.starts_with(b"POST ") {
+                ("text/x-component", "0:{\"a\":\"$@1\"}\n1:{\"id\":42}\n")
+            } else {
+                ("text/html", ACTION_PAGE)
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        };
+        std::thread::spawn(move || {
+            // A thread each: Servo may open a connection it sends nothing on.
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || answer(stream));
+            }
+        });
+        format!("http://{address}/notes/new")
+    }
+
+    /// A Server Action is a row of the API map beside what reads its page: sent to a site
+    /// on this computer, and held for a public host.
+    fn a_server_action_is_a_call_of_its_own_sent_and_held(page: &mut Headless) {
+        use rever_scope::fence;
+        use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
+        let _serial = crate::intercept::fence_serial();
+        // A public host that never resolves: a rule answers its page, and the fence holds
+        // what the page posts before any rule is asked.
+        let public = "http://actions.test/notes/new";
+        let rules = Arc::new(InterceptState::default());
+        rules.set_rules(vec![InterceptRule {
+            id: "page".to_owned(),
+            url_pattern: "http://actions.test/*".to_owned(),
+            mode: Mode::Modify,
+            stage: Stage::Request,
+            modify_headers: Some(vec![("content-type".to_owned(), "text/html".to_owned())]),
+            replace_body: Some(ACTION_PAGE.to_owned()),
+        }]);
+        page.engine.on_resource_load(crate::intercept::on_load(
+            rules.clone(),
+            crate::intercept::Held::default(),
+            |_| {},
+        ));
+        fence::acquire_strict_fence();
+        let mut found = Vec::new();
+        for address in [action_site(), public.to_owned()] {
+            SEEN.lock().unwrap().clear();
+            let url = Url::parse(&address).unwrap();
+            page.tab = page.engine.open(url, PhysicalSize::new(400, 300)).unwrap();
+            page.shown = None;
+            fence::add_scan_tab(page.engine.webview_u64(page.tab).unwrap());
+            page.spin(|_| {
+                let seen = SEEN.lock().unwrap();
+                seen.iter()
+                    .any(|row| row.method == "POST" && row.status.is_some())
+            });
+            let rows = SEEN.lock().unwrap().clone();
+            let mut map = rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
+            for row in rows
+                .iter()
+                .filter(|row| rever_api_export::capture::is_api_call(row))
+            {
+                map.observe(&crate::scan_params::map_row(row), &mut Vec::new());
+            }
+            let action = crate::scan_report::api_seen(map.sorted(), 0)
+                .into_iter()
+                .find(|ep| ep.method == "POST" && ep.path == "/notes/new")
+                .map(|ep| (ep.count, ep.statuses));
+            found.push((address, action, rows));
+        }
+        fence::release_strict_fence();
+        rules.set_rules(Vec::new());
+        page.engine.on_resource_load(|_, _| {});
+        for ((address, action, rows), (status, held)) in
+            found.into_iter().zip([(200, false), (204, true)])
+        {
+            assert_eq!(action, Some((1, vec![status])), "{address}: {rows:?}");
+            let row = rows.iter().find(|row| row.method == "POST").unwrap();
+            assert_eq!(row.url, address);
+            assert_eq!(row.request_post_data.as_deref(), Some("[\"made-up\"]"));
+            let sent = row.request_headers.as_ref().unwrap();
+            assert_eq!(sent.get("next-action").map(String::as_str), Some("7f3a"));
+            assert_eq!(row.request_id.starts_with(crate::intercept::HOOK_ID), held);
+        }
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {

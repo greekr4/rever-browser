@@ -15,11 +15,14 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, TRAILER, TRANSFER_ENCODING,
+};
 use rever_formats::intercept_match::{
     CompiledRule, HasUrlPattern, compile_rules, find_matching_rule,
 };
-use rever_scope::scope::{same_origin, scope_block_for_url};
+use rever_scope::fence::is_verified_owned_host;
+use rever_scope::scope::{same_origin, same_site, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::merge_replay_headers;
 use serde::de::DeserializeOwned;
@@ -599,9 +602,14 @@ tool!(
         let overrides: ReplayOverrides = arg(args, "overrides").unwrap_or_default();
         // Copied out: the store's lock is not held while the request is in flight.
         let entry = lock(&ctx.traffic).get(request_id).cloned();
-        let Some(entry) = entry else {
+        let Some(mut entry) = entry else {
             return Err(format!("unknown requestId: {request_id}"));
         };
+        // A captured body is stored as text, so neither that text nor a new body is in
+        // the encoding the capture names. One given in the overrides is sent.
+        if let Some(captured) = entry.request_headers.as_mut() {
+            captured.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
+        }
         let url = overrides.url.as_deref().unwrap_or(&entry.url);
         let external = rever_tools_api::caller::is_external();
         // An outside caller that aims a capture at another origin sends only what it
@@ -708,7 +716,9 @@ fn is_token(text: &str) -> bool {
 /// Sends a request the way Node's `fetch(url, { method, headers, body })` does,
 /// and fails with the message `fetch` rejects with: the agent reads that text.
 /// `same_origin_redirects`: stop at a redirect to another origin and return it, so
-/// the headers of an outside caller's replay never follow it there.
+/// the headers of an outside caller's replay never follow it there. A redirect out of
+/// the scope, which a scan sets to its site, is returned to every caller. So is one that
+/// leaves a proven host, by the rule the checks have ([`same_site`]).
 async fn node_fetch(
     url: &str,
     method: &str,
@@ -770,13 +780,10 @@ async fn node_fetch(
     if !body.is_empty() && is_get_or_head {
         return Err("Request with GET/HEAD method cannot have body.".to_owned());
     }
-    // The client writes content-length itself. fetch refuses a captured one that
-    // contradicts the body; sending it would produce a malformed request.
-    if let Some(length) = header_map.remove(CONTENT_LENGTH) {
-        let declared = length.to_str().ok().and_then(|l| l.parse::<usize>().ok());
-        if !body.is_empty() && declared != Some(body.len()) {
-            return Err(fetch_failed());
-        }
+    // The client frames the body itself. A captured value is about the captured body
+    // and would contradict one that was changed.
+    for name in [CONTENT_LENGTH, TRANSFER_ENCODING, TRAILER] {
+        header_map.remove(name);
     }
     // What Node's fetch sends on its own; a server or WAF may key on them.
     let accept_encoding = match parsed.scheme() {
@@ -800,23 +807,22 @@ async fn node_fetch(
             .or_insert(HeaderValue::from_static("text/plain;charset=UTF-8"));
     }
 
-    let redirects = if same_origin_redirects {
-        reqwest::redirect::Policy::custom(|attempt| {
-            let origin = attempt.previous().first().map(reqwest::Url::origin);
-            if attempt.previous().len() >= 20 {
-                attempt.error("too many redirects")
-            } else if origin.is_some_and(|origin| origin != attempt.url().origin()) {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        })
-    } else {
-        reqwest::redirect::Policy::limited(20)
-    };
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        let next = attempt.url();
+        let leaves = attempt.previous().first().is_some_and(|first| {
+            (same_origin_redirects && first.origin() != next.origin())
+                || (is_verified_owned_host(first.as_str())
+                    && !same_site(first.as_str(), next.as_str()))
+        });
+        if leaves || scope_block_for_url(Some(next.as_str())).is_some() {
+            attempt.stop()
+        } else {
+            // Node's fetch follows up to 20.
+            reqwest::redirect::Policy::limited(20).redirect(attempt)
+        }
+    });
     let client = reqwest::Client::builder()
-        // Node's fetch follows up to 20 redirects, ignores the proxy environment
-        // variables and speaks HTTP/1.1.
+        // Node's fetch ignores the proxy environment variables and speaks HTTP/1.1.
         .redirect(redirects)
         .no_proxy()
         .http1_only()
@@ -1544,7 +1550,7 @@ mod tests {
             ("Authorization".to_owned(), "Bearer t".to_owned()),
             ("Content-Type".to_owned(), "application/json".to_owned()),
             ("Cookie".to_owned(), "stale=1".to_owned()),
-            // Matches the body: accepted, and written again by the client.
+            // Written again by the client.
             ("content-length".to_owned(), "280".to_owned()),
         ]));
         patch.request_post_data = Some("{\"n\":1}".repeat(40));
@@ -1629,6 +1635,90 @@ mod tests {
         // A string body without a content type is sent as text.
         assert!(head.contains(&"content-type: text/plain;charset=utf-8".to_owned()));
         assert_eq!(body, "payload");
+    }
+
+    /// The length, the chunking and the compression a capture names are about its own
+    /// body. A changed body goes out with a length of its own.
+    #[tokio::test]
+    async fn replay_request_frames_a_changed_body_by_itself() {
+        let _scope = scope_guard();
+        for given_encoding in [None, Some("identity")] {
+            let (origin, request) = serve_once(http_response("200 OK", &[], b"ok"));
+            let context = ToolContext::for_tests();
+            let mut patch = capture(&context, "req-1", &format!("{origin}/items"), "POST");
+            patch.request_headers = Some(
+                [
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", "280"),
+                    ("Content-Encoding", "gzip"),
+                    ("Transfer-Encoding", "chunked"),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+            );
+            patch.request_post_data = Some("{\"n\":1}".repeat(40));
+            lock(&context.traffic).upsert(patch, 1);
+
+            // Longer in bytes than in characters.
+            let sent = "{\"name\":\"\u{ac00}\u{e9}\"}";
+            let mut overrides = json!({ "body": sent });
+            if let Some(encoding) = given_encoding {
+                overrides["headers"] = json!({ "content-encoding": encoding });
+            }
+            let args = json!({ "requestId": "req-1", "overrides": overrides });
+            let result = call_json(&ReplayRequest, &context, args).await;
+            assert_eq!(result["status"], json!(200));
+
+            let (head, body) = split_request(&request.recv().unwrap());
+            let value = |name: &str| {
+                head.iter()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            };
+            assert_eq!(body, sent);
+            assert_eq!(value("content-length"), Some("16"), "{head:?}");
+            assert_eq!(value("transfer-encoding"), None);
+            assert_eq!(value("content-encoding"), given_encoding);
+            assert_eq!(value("content-type"), Some("application/json"));
+        }
+    }
+
+    /// A scan sets the scope to its site. A redirect out of it is shown and not
+    /// followed, one inside of it is followed, and without a scope every one is. Proven is
+    /// one host: a redirect that leaves it is shown too, with a scope or without one.
+    #[tokio::test]
+    async fn replay_request_shows_a_redirect_out_of_the_scope() {
+        let _scope = scope_guard();
+        for (scope_has, proven, status) in [
+            (1, 0, 302),
+            (2, 0, 200),
+            (0, 0, 200),
+            (0, 1, 302),
+            (2, 1, 302),
+        ] {
+            let (elsewhere, reached) = serve_once(http_response("200 OK", &[], b"landed"));
+            let location = format!("Location: {elsewhere}/next");
+            let (origin, request) = serve_once(http_response("302 Found", &[&location], b""));
+            let context = ToolContext::for_tests();
+            capture(&context, "req-1", &format!("{origin}/go"), "GET");
+            let hosts = [&origin, &elsewhere].map(|url| url.trim_start_matches("http://"));
+            clear_scope();
+            set_scope(&hosts[..scope_has]);
+            rever_scope::fence::set_owned_hosts(&hosts[..proven]);
+
+            let result = call_json(&ReplayRequest, &context, json!({ "requestId": "req-1" })).await;
+            rever_scope::fence::clear_owned_hosts();
+            assert!(request.recv().is_ok());
+            assert_eq!(result["status"], json!(status), "{scope_has} {proven}");
+            let followed = reached.recv_timeout(std::time::Duration::from_millis(300));
+            assert_eq!(followed.is_ok(), status == 200, "{scope_has} {proven}");
+            if status == 302 {
+                assert_eq!(
+                    result["headers"]["location"],
+                    json!(format!("{elsewhere}/next"))
+                );
+            }
+        }
+        clear_scope();
     }
 
     /// An outside agent may replay a captured login, but the echo of what was sent
@@ -1949,17 +2039,8 @@ mod tests {
                 "Cannot convert argument to a ByteString because the character at index 1 has a value of 54620 which is greater than 255."
             )
         );
-        // A content-length that contradicts the body, an unknown scheme and a
-        // refused connection all surface as fetch's one transport error.
-        assert_eq!(
-            replay(
-                url,
-                "POST",
-                json!({ "body": "abc", "headers": { "content-length": "10" } })
-            )
-            .await,
-            err("fetch failed")
-        );
+        // An unknown scheme and a refused connection surface as fetch's one
+        // transport error.
         assert_eq!(
             replay("ftp://a.test/x", "GET", json!({})).await,
             err("fetch failed")

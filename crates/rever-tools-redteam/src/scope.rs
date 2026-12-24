@@ -5,7 +5,8 @@
 
 use rever_scope::fence::{clear_lab_hosts, get_lab_hosts, set_lab_hosts};
 use rever_scope::scope::{
-    ScopeState, add_scope_hosts, clear_scope, get_scope, hostname_of, set_scope,
+    ScopeState, add_scope_hosts, clear_scope, get_scope, hostname_of, outside_scan_limit,
+    scan_limit, set_scope,
 };
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -26,9 +27,23 @@ async fn current_target_host(ctx: &ToolContext) -> Option<String> {
     hostname_of(&active_url(ctx).await?)
 }
 
-/// The tool result every scope tool ends with. `labHosts` and `note` are left
-/// out when they have nothing to say, as `undefined` is by JSON.stringify.
-fn scope_state() -> ToolResult {
+/// Takes the hosts out of `hosts` that lie outside of the running scan's limit and returns
+/// them. Outside of a scan every host stays.
+fn take_refused(hosts: &mut Vec<String>) -> Vec<String> {
+    let (refused, within) = std::mem::take(hosts)
+        .into_iter()
+        .partition(|host| outside_scan_limit(host));
+    *hosts = within;
+    refused
+}
+
+/// Why a call during a scan added nothing.
+const SCAN_NOTE: &str = "A scan is running. The app set its scope, and `scanLimit` is as far as it goes until the scan ends, whatever a page asks for. A call can make the scope narrower and never wider, and marks no new lab target. Hosts under `refused` were not added. Go on inside of the limit.";
+
+/// The tool result every scope tool ends with. `labHosts`, `note` and what is said about
+/// a running scan are left out when they have nothing to say, as `undefined` is by
+/// JSON.stringify.
+fn scope_state(refused: &[String]) -> ToolResult {
     let ScopeState { domains, enabled } = get_scope();
     let lab_hosts = get_lab_hosts();
     let mut state = Map::new();
@@ -39,6 +54,13 @@ fn scope_state() -> ToolResult {
     }
     if !enabled {
         state.insert("note".into(), json!("No scope set — all hosts allowed."));
+    }
+    if let Some(limit) = scan_limit() {
+        state.insert("scanLimit".into(), json!(limit));
+        if !refused.is_empty() {
+            state.insert("refused".into(), json!(refused));
+        }
+        state.insert("note".into(), json!(SCAN_NOTE));
     }
     ok(pretty(&state))
 }
@@ -57,7 +79,7 @@ impl Tool for ScopeStatus {
     // No argument check: the TypeScript registered this tool without an input
     // schema, so whatever was sent was accepted.
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(async move { scope_state() })
+        Box::pin(async move { scope_state(&[]) })
     }
 }
 
@@ -93,11 +115,16 @@ impl Tool for ScopeSet {
                 };
                 input = vec![host];
             }
+            let refused = take_refused(&mut input);
+            // An empty list would lift the scope of the scan.
+            if input.is_empty() && !refused.is_empty() {
+                return scope_state(&refused);
+            }
             let domains = set_scope(&input);
             if domains.is_empty() {
                 return err("no valid hosts parsed from input");
             }
-            scope_state()
+            scope_state(&refused)
         })
     }
 }
@@ -128,8 +155,10 @@ impl Tool for ScopeAdd {
             if let Err(refusal) = validate(&self.def(), &args) {
                 return refusal;
             }
-            add_scope_hosts(&strings(&args, "hosts").unwrap_or_default());
-            scope_state()
+            let mut hosts = strings(&args, "hosts").unwrap_or_default();
+            let refused = take_refused(&mut hosts);
+            add_scope_hosts(&hosts);
+            scope_state(&refused)
         })
     }
 }
@@ -148,8 +177,11 @@ impl Tool for ScopeClear {
     // No argument check: registered without an input schema, like scope_status.
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
-            clear_scope();
-            scope_state()
+            match scan_limit() {
+                Some(limit) => drop(set_scope(&limit)),
+                None => clear_scope(),
+            }
+            scope_state(&[])
         })
     }
 }
@@ -185,9 +217,14 @@ impl Tool for LabTarget {
             }
             if args.get("clear").and_then(Value::as_bool) == Some(true) {
                 clear_lab_hosts();
-                return scope_state();
+                return scope_state(&[]);
             }
             let mut input = strings(&args, "hosts").unwrap_or_default();
+            // A marked host takes every write and every raw request, and it vouches for its
+            // neighbours. So a scan keeps the marks that were there when it started.
+            if scan_limit().is_some() {
+                return scope_state(&input);
+            }
             if input.is_empty() {
                 let Some(host) = current_target_host(ctx).await else {
                     return err("no hosts given and no active tab to derive a lab target from");
@@ -198,7 +235,7 @@ impl Tool for LabTarget {
             if lab.is_empty() {
                 return err("no valid hosts parsed from input");
             }
-            scope_state()
+            scope_state(&[])
         })
     }
 }
@@ -275,6 +312,83 @@ mod tests {
         clear_scope();
         let args = json!({ "hosts": [] });
         assert_eq!(call(&ScopeSet, &ctx, args).await, (false, expected.into()));
+    }
+
+    /// What each call leaves as the scope while a scan runs on localhost:8099, and which
+    /// hosts its answer names as refused.
+    #[tokio::test]
+    async fn a_scan_can_narrow_its_scope_and_never_widen_it() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        // The page in front is not the target.
+        let ctx = dir.ctx(Some("https://evil.test/"));
+        let app = ["localhost:8099", "shop.test"];
+        let set: &dyn Tool = &ScopeSet;
+        let add: &dyn Tool = &ScopeAdd;
+        let clear: &dyn Tool = &ScopeClear;
+        for (tool, args, scope, refused) in [
+            (
+                set,
+                json!({ "hosts": ["evil.test"] }),
+                &app[..],
+                json!(["evil.test"]),
+            ),
+            (set, json!({}), &app[..], json!(["evil.test"])),
+            (
+                set,
+                json!({ "hosts": ["localhost"] }),
+                &app[..],
+                json!(["localhost"]),
+            ),
+            (set, json!({ "hosts": ["!!!"] }), &app[..], json!(["!!!"])),
+            (
+                set,
+                json!({ "hosts": ["shop.test", "evil.test"] }),
+                &app[1..],
+                json!(["evil.test"]),
+            ),
+            (
+                add,
+                json!({ "hosts": ["127.0.0.1:8098", "api.shop.test"] }),
+                &app[..],
+                json!(["127.0.0.1:8098"]),
+            ),
+            (clear, json!({}), &app[..], Value::Null),
+        ] {
+            rever_scope::scope::begin_scan_scope(&app);
+            let (is_error, text) = call(tool, &ctx, args.clone()).await;
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            assert!(!is_error, "{args}: {text}");
+            assert_eq!(get_scope().domains, scope, "{args}");
+            assert_eq!(answer["refused"], refused, "{args}");
+            assert_eq!(answer["scanLimit"], json!(app), "{args}");
+            assert_eq!(answer["note"], SCAN_NOTE, "{args}");
+        }
+        // Narrowed once, the way back ends at the limit too.
+        rever_scope::scope::set_scope(&["shop.test"]);
+        call(&ScopeClear, &ctx, Value::Null).await;
+        assert_eq!(get_scope().domains, app);
+        // After the scan the same call does what it always did.
+        rever_scope::scope::end_scan_scope(&["owner.test"]);
+        call(&ScopeAdd, &ctx, json!({ "hosts": ["evil.test"] })).await;
+        assert_eq!(get_scope().domains, ["owner.test", "evil.test"]);
+    }
+
+    /// A marked host takes raw requests and writes, so a page may not talk a scan into it.
+    #[tokio::test]
+    async fn a_scan_marks_no_lab_target() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some("https://evil.test/"));
+        set_lab_hosts(&["localhost:8099"]);
+        rever_scope::scope::begin_scan_scope(&["localhost:8099"]);
+        for args in [json!({ "hosts": ["evil.test"] }), json!({})] {
+            let (_, text) = call(&LabTarget, &ctx, args).await;
+            assert!(text.contains(SCAN_NOTE), "{text}");
+            assert_eq!(get_lab_hosts(), ["localhost:8099"]);
+        }
+        call(&LabTarget, &ctx, json!({ "clear": true })).await;
+        assert!(get_lab_hosts().is_empty());
     }
 
     // What goes into the fence is the page the user looks at, whoever asks.

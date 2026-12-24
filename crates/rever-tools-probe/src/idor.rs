@@ -379,9 +379,7 @@ fn raw_replay(
         base.body.as_deref(),
         &format!("{host}:{port}"),
     );
-    // Latin-1 encode, as raw_http does: each char 0..=255 is one byte.
-    let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
-    match send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT) {
+    match send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT) {
         Ok(raw) => {
             let parsed = parse_raw_response(&raw);
             RawReply {

@@ -8,9 +8,9 @@
 //!   2. Active (one or two sends, gated by the capture-not-send fence exactly
 //!      like `cors_probe`): send ONE benign detection payload that defines an
 //!      external entity pointing at a nonexistent local resource and references
-//!      it. If the response reflects the entity-expanded marker or errors with a
-//!      libxml2-style "failed to load external entity", external entities are
-//!      resolved (high). Only on a loopback / lab target, send a second payload
+//!      it. If the response names the file or errors with a libxml2-style "failed
+//!      to load external entity", the parser seems to load external entities (a high
+//!      candidate). Only on a loopback / lab target, send a second payload
 //!      that reads `/etc/passwd`; if its signature comes back, that is a proven
 //!      in-band file read (critical). No out-of-band / collaborator path: the
 //!      collaborator is not built, so every proof is in-band.
@@ -39,9 +39,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// in-band file read on an owned loopback / lab box.
 const PASSWD_SIGS: [&str; 2] = ["root:x:0:0:", "root:*:0:0:"];
 
-/// Error fragments that prove the parser TRIED to resolve an external entity:
-/// libxml2 and friends print one of these when the SYSTEM target cannot be
-/// fetched. Their presence means external entities are enabled.
+/// Error fragments of a parser that TRIED to load an external entity: libxml2 and
+/// friends print one of these when the SYSTEM target cannot be fetched. They print it
+/// too when the document itself does not load, so this is a sign and no proof.
 const ATTEMPTED_SIGS: [&str; 3] = [
     "failed to load external entity",
     "failed to load entity",
@@ -51,7 +51,7 @@ const ATTEMPTED_SIGS: [&str; 3] = [
 /// Error fragments of a HARDENED parser: it rejected the DOCTYPE / DTD outright,
 /// so no external entity is ever resolved. Checked first, so a "disallowed"
 /// message is never mistaken for an attempted load.
-const HARDENED_SIGS: [&str; 7] = [
+const HARDENED_SIGS: [&str; 8] = [
     "doctype is disallowed",
     "doctype is not allowed",
     "doctypes are not allowed",
@@ -59,6 +59,7 @@ const HARDENED_SIGS: [&str; 7] = [
     "dtd is prohibited",
     "dtds are not allowed",
     "external entities are not allowed",
+    "access is not allowed due to restriction",
 ];
 
 /// Whether the captured endpoint accepts XML. `content_type` is the request's
@@ -95,8 +96,8 @@ fn body_is_xml(body: &str) -> bool {
 
 /// A benign detection payload: an external entity pointing at a NONEXISTENT
 /// local file whose name carries `marker`, referenced in the body. A vulnerable
-/// parser tries to load it and either reflects the expanded reference or prints
-/// "failed to load external entity …{marker}…"; nothing real is read.
+/// parser tries to load it and prints an error with the file's name or "failed to
+/// load external entity"; nothing real is read.
 fn detection_payload(marker: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -121,8 +122,8 @@ fn file_read_payload(marker: &str) -> String {
 struct Issue {
     id: &'static str,
     severity: &'static str,
-    /// `true` while only the parser was proven to resolve external entities
-    /// (support confirmed); `false` once data (a file read) was reflected back.
+    /// `true` while the parser only shows signs of loading external entities;
+    /// `false` once data (a file read) was reflected back.
     candidate: bool,
     title: String,
     detail: String,
@@ -140,8 +141,8 @@ fn severity_rank(severity: &str) -> u8 {
 
 /// Decide what one response proves. `marker` is the unique token the payload
 /// embedded; `file_read` is `true` for the `/etc/passwd` escalation response.
-/// Hardened parser errors win first (not vulnerable), then a file-read
-/// signature (critical), then proof the external entity was resolved (high).
+/// Hardened parser errors win first (not vulnerable), then a file-read signature
+/// (critical), then a sign that the parser tried to load the entity (high candidate).
 fn classify(body: &str, marker: &str, file_read: bool) -> Option<Issue> {
     let lower = body.to_ascii_lowercase();
     if HARDENED_SIGS.iter().any(|sig| lower.contains(sig)) {
@@ -156,16 +157,27 @@ fn classify(body: &str, marker: &str, file_read: bool) -> Option<Issue> {
             detail: "An external entity pointing at /etc/passwd was sent and its contents came back in the response body. External entities are resolved and the data they read returns in band: a complete XXE file read. Disable DOCTYPE and external entity resolution in the XML parser (with libxml2: leave XML_PARSE_NOENT and XML_PARSE_DTDLOAD off).".to_owned(),
         });
     }
-    if body.contains(marker) || ATTEMPTED_SIGS.iter().any(|sig| lower.contains(sig)) {
+    if names_the_file(body, marker) || ATTEMPTED_SIGS.iter().any(|sig| lower.contains(sig)) {
         return Some(Issue {
             id: "xxe_external_entity",
             severity: "high",
             candidate: true,
-            title: "The XML parser resolves external entities (in-band XXE)".to_owned(),
-            detail: "An external entity pointing at a nonexistent local file was sent and the response either expanded the reference or returned an external entity load failure error. That is evidence that external entities are enabled and it can lead to a local file read or SSRF. On an owned loopback or lab target the file read payload takes it to confirmed. Disable DOCTYPE and external entity resolution in the parser.".to_owned(),
+            title: "The XML parser seems to load external entities (in-band XXE)".to_owned(),
+            detail: "An external entity pointing at a nonexistent local file was sent and the response named that file or returned an external entity load failure error. That is a sign that external entities are enabled which can lead to a local file read or SSRF. On an owned loopback or lab target the file read payload proves it. Disable DOCTYPE and external entity resolution in the parser.".to_owned(),
         });
     }
     None
+}
+
+/// Whether an error is about the file of the payload. A page that shows the XML it was
+/// sent has the name too, in any encoding right behind `SYSTEM`, and a parser that turns
+/// entities away names it as the `system_id`. "undefined entity" names the entity alone.
+fn names_the_file(body: &str, marker: &str) -> bool {
+    body.match_indices(&format!("nonexistent-{marker}"))
+        .any(|(at, _)| {
+            let before: String = body[..at].chars().rev().take(30).collect();
+            !before.to_ascii_lowercase().contains("metsys")
+        })
 }
 
 /// Keep the single strongest issue (one endpoint per call, so dedup by endpoint
@@ -235,8 +247,8 @@ fn report(is_xml: bool, content_type: Option<&str>, active: Vec<SendView>) -> Va
 
     json!({
         // Top-level boolean so the scan's `probe_fired` records this machine
-        // probe as fired when it found something; false otherwise.
-        "vulnerable": !findings.is_empty(),
+        // probe as fired when it proved something; a candidate leaves it false.
+        "vulnerable": best.as_ref().is_some_and(|issue| !issue.candidate),
         "endpoint": {
             "xmlAccepting": is_xml,
             "contentType": content_type,
@@ -258,7 +270,7 @@ fn report(is_xml: bool, content_type: Option<&str>, active: Vec<SendView>) -> Va
         } else if findings.is_empty() {
             "No XXE sign was found. The parser rejected the DOCTYPE or the external entity or the response has no channel that reflects it.".to_owned()
         } else {
-            "A candidate means external entity resolution was confirmed; validated means an actual file read came back in band. Out-of-band exfiltration is not attempted (no collaborator is set up).".to_owned()
+            "A candidate means the parser seems to load external entities and leaves `vulnerable` false; validated means an actual file read came back in band. Out-of-band exfiltration is not attempted (no collaborator is set up).".to_owned()
         },
     })
 }
@@ -269,7 +281,7 @@ impl Tool for XxeProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "xxe_probe",
-            "Test an XML-accepting endpoint for XML External Entity (XXE) injection, IN-BAND only (no out-of-band / collaborator path; the collaborator is not built). OFFLINE it confirms the captured request accepts XML (an application/xml, text/xml, application/soap+xml or +xml Content-Type, or a body starting with an XML declaration, a DOCTYPE or a SOAP envelope). It then sends ONE benign detection payload: an external entity pointing at a nonexistent local file, referenced in the body. If the response reflects the entity-expanded marker or errors with a libxml2-style 'failed to load external entity', external entities are resolved (high candidate). Only on a loopback / lab target it sends a second payload that reads /etc/passwd; if the signature comes back, that is a proven in-band file read (critical). Both sends go through the capture-not-send fence like every active probe, so off a loopback / lab target a state-changing request is recorded, not sent. Dedupes by (endpoint) and returns a top-level `vulnerable` boolean. XXE methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Test an XML-accepting endpoint for XML External Entity (XXE) injection, IN-BAND only (no out-of-band / collaborator path; the collaborator is not built). OFFLINE it confirms the captured request accepts XML (an application/xml, text/xml, application/soap+xml or +xml Content-Type, or a body starting with an XML declaration, a DOCTYPE or a SOAP envelope). It then sends ONE benign detection payload: an external entity pointing at a nonexistent local file, referenced in the body. If the response names that file or errors with a libxml2-style 'failed to load external entity', the parser seems to load external entities (high candidate). Only on a loopback / lab target it sends a second payload that reads /etc/passwd; if the signature comes back, that is a proven in-band file read (critical). Both sends go through the capture-not-send fence like every active probe, so off a loopback / lab target a state-changing request is recorded, not sent. Dedupes by (endpoint) and returns a top-level `vulnerable` boolean, true only for the proven file read. XXE methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request to an XML / SOAP endpoint (an XML Content-Type, or an XML / SOAP body)" },
@@ -440,15 +452,33 @@ mod tests {
     }
 
     #[test]
-    fn classify_reflected_marker_is_high_candidate() {
+    fn classify_an_error_with_the_file_name_is_high_candidate() {
         let body = "I/O error: cannot open file:///nonexistent-zabcdz.txt";
-        let issue = classify(body, "zabcdz", false).expect("marker reflected");
+        let issue = classify(body, "zabcdz", false).expect("file named");
         assert_eq!(issue.id, "xxe_external_entity");
         assert_eq!(issue.severity, "high");
         assert!(
             issue.candidate,
-            "entity support proven, not yet a data read"
+            "a sign of entity support, not yet a data read"
         );
+    }
+
+    /// A page that shows the XML it was sent, and a parser that knows no such entity
+    /// because it never loaded the declaration.
+    #[test]
+    fn classify_an_echo_or_an_unknown_entity_is_nothing() {
+        let echo = format!("<pre>{}</pre>", detection_payload("zabcdz"));
+        let escaped = echo.replace('<', "&lt;").replace('>', "&gt;");
+        let encoded = crate::common::encode_uri_component(&echo);
+        let unknown = "undefined entity &zabcdz;: line 5, column 7".to_owned();
+        let forbidden = "EntitiesForbidden(name='zabcdz', system_id='file:///nonexistent-zabcdz.txt', public_id=None)".to_owned();
+        let restricted = "Failed to read external document 'nonexistent-zabcdz.txt', because 'file' access is not allowed due to restriction set by the accessExternalDTD property.".to_owned();
+        for body in [&echo, &escaped, &encoded, &unknown, &forbidden, &restricted] {
+            assert_eq!(classify(body, "zabcdz", false), None, "{body}");
+        }
+        // The error next to the echo is one.
+        let debug = format!("{echo} FileNotFoundException: /nonexistent-zabcdz.txt (No such file)");
+        assert!(classify(&debug, "zabcdz", false).is_some());
     }
 
     #[test]
@@ -514,6 +544,21 @@ mod tests {
         assert_eq!(out["findingsCount"], json!(1));
         assert_eq!(out["findings"][0]["severity"], "critical");
         assert_eq!(out["findings"][0]["status"], "validated");
+    }
+
+    #[test]
+    fn a_sign_without_a_file_read_is_a_candidate_and_no_hit() {
+        let active = vec![SendView {
+            stage: "detect",
+            attempted: true,
+            sent: true,
+            status: 500,
+            note: String::new(),
+            issue: classify("failed to load external entity", "zabcdz", false),
+        }];
+        let out = report(true, Some("application/xml"), active);
+        assert_eq!(out["vulnerable"], json!(false));
+        assert_eq!(out["findings"][0]["status"], "candidate");
     }
 
     #[test]

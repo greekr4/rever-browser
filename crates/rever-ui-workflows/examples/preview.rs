@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use gpui::{App, Context, Entity, SharedString, Task, Window, div, prelude::*, px};
 use rever_cli_spec::cli_spec::{CapturedCall, CliData, CompileOptions, compile_cli};
+use rever_core::call_kind::CallKind;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_state::{MemoryStorage, Storage};
@@ -233,7 +234,7 @@ impl WorkflowHost for FixtureHost {
                 request_id: id.to_string(),
                 method: method.to_string(),
                 url: url.to_string(),
-                resource_type: kind.to_string(),
+                kind: matches!(*kind, "XHR" | "Fetch").then_some(CallKind::Call),
             })
             .collect()
     }

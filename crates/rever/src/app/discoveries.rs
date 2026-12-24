@@ -530,9 +530,15 @@ mod tests {
             };
             let mut dropped = 0;
             for index in indices.into_iter().rev() {
-                let tab = take_tab(&mut tabs, index, &mut discoveries, &feed, &start, |_| {
-                    dropped += 1
-                });
+                let tab = take_tab(
+                    &mut tabs,
+                    index,
+                    &Default::default(),
+                    &mut discoveries,
+                    &feed,
+                    &start,
+                    |_| dropped += 1,
+                );
                 assert!(!stop_scan_with(&tab, None));
             }
             assert_eq!(dropped, 1);

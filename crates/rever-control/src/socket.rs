@@ -16,6 +16,8 @@
 //! worker, or a revb that worker runs) gets [`Access::Full`], every other
 //! process [`Access::ReadOnly`]. The kernel names the peer's pid, so there is
 //! no key to copy out of an environment. The handler decides what each may run.
+//! For the same reason a process the app started has no say in who it is: its
+//! `agent` is replaced by the pid of the app's child it runs under.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -35,7 +37,9 @@ pub struct Call {
     pub tool: String,
     #[serde(default = "empty_args")]
     pub args: Value,
-    /// Which outside agent sent it (see [`crate::agent`]); none from an old revb.
+    /// Which outside agent sent it (see [`crate::agent`]); none from an old revb. With
+    /// [`Access::Full`] never what the caller said: the process the app started that the
+    /// caller is or runs under, and none for the app itself.
     #[serde(default)]
     pub agent: Option<String>,
 }
@@ -205,15 +209,20 @@ pub fn serve(
                         let handler = handler.clone();
                         // Asked once, as the client connects: the kernel keeps
                         // the pid of the process that called connect().
-                        let access = match (trusted_root, peer_pid(&stream)) {
-                            (Some(root), Some(pid)) if descends_from(pid, root) => Access::Full,
-                            _ => Access::ReadOnly,
+                        let peer = trusted_root
+                            .zip(peer_pid(&stream))
+                            .and_then(|(root, pid)| Some((branch_of(pid, root)?, root)));
+                        let (access, own) = match peer {
+                            Some((child, root)) => (Access::Full, own_id(child, root)),
+                            None => (Access::ReadOnly, None),
                         };
                         // One thread per client: a scan's workers may all be
                         // talking at once, and each call blocks on the page.
                         let _ = std::thread::Builder::new()
                             .name("rever-control-client".to_owned())
-                            .spawn(move || serve_client(stream, &token, access, &handler));
+                            .spawn(move || {
+                                serve_client(stream, &token, access, own.as_deref(), &handler);
+                            });
                     }
                     // Nobody is waiting: sleep a tick and look at the flag.
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -285,28 +294,50 @@ fn parent_pid(_: u32) -> Option<u32> {
 /// Whether `pid` is `root` or one of its descendants. An orphan is handed to
 /// launchd, so a process that outlived its agent loses access, never gains it.
 pub fn descends_from(pid: u32, root: u32) -> bool {
-    let mut current = pid;
+    branch_of(pid, root).is_some()
+}
+
+/// The child of `root` that `pid` is or descends from, or `root` for `root` itself.
+/// `None` when `pid` does not descend from it.
+fn branch_of(pid: u32, root: u32) -> Option<u32> {
+    let (mut child, mut current) = (pid, pid);
     // A process tree is never this deep; the bound only guards a cycle.
     for _ in 0..64 {
         if current == root {
-            return true;
+            return Some(child);
         }
         match parent_pid(current) {
-            Some(parent) if parent > 1 && parent != current => current = parent,
-            _ => return false,
+            Some(parent) if parent > 1 && parent != current => {
+                (child, current) = (current, parent);
+            }
+            _ => return None,
         }
     }
-    false
+    None
 }
 
-fn serve_client(stream: UnixStream, token: &str, access: Access, handler: &Handler) {
+/// The id of `child`, a process `root` started, by pid and start time as in
+/// [`crate::agent`]. None for `root` itself.
+fn own_id(child: u32, root: u32) -> Option<String> {
+    let process = crate::agent::process(child).filter(|_| child != root)?;
+    Some(format!("pid:{}:{}", process.pid, process.started))
+}
+
+/// `own`: the process of the app's own at the other end, which it cannot change.
+fn serve_client(
+    stream: UnixStream,
+    token: &str,
+    access: Access,
+    own: Option<&str>,
+    handler: &Handler,
+) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
     for line in BufReader::new(read_half).lines() {
         let reply = match line {
-            Ok(line) if !line.trim().is_empty() => answer(&line, token, access, handler),
+            Ok(line) if !line.trim().is_empty() => answer(&line, token, access, own, handler),
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -317,7 +348,7 @@ fn serve_client(stream: UnixStream, token: &str, access: Access, handler: &Handl
     }
 }
 
-fn answer(line: &str, token: &str, access: Access, handler: &Handler) -> Reply {
+fn answer(line: &str, token: &str, access: Access, own: Option<&str>, handler: &Handler) -> Reply {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Reply::error("request is not JSON");
     };
@@ -325,7 +356,12 @@ fn answer(line: &str, token: &str, access: Access, handler: &Handler) -> Reply {
         return Reply::error("bad token");
     }
     match Call::parse(&request) {
-        Ok(call) => (handler)(call, access),
+        Ok(mut call) => {
+            if access == Access::Full {
+                call.agent = own.map(str::to_owned);
+            }
+            (handler)(call, access)
+        }
         Err(message) => Reply::error(message),
     }
 }
@@ -397,9 +433,46 @@ mod tests {
     fn a_client_in_the_trusted_process_tree_gets_full_access() {
         let path = temp_socket("tree");
         let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
-        let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
+        let line = r#"{"token":"t0ken","tool":"browser_click","agent":"pid:42:7"}"#;
+        let reply = send(&path, line);
         assert_eq!(reply["result"]["full"], true);
+        assert!(reply["result"]["agent"].is_null(), "the app is no agent");
         server.close();
+    }
+
+    #[test]
+    fn a_process_the_app_started_is_named_by_the_kernel_and_not_by_itself() {
+        let path = temp_socket("own");
+        let server = serve(&path, "t0ken", Some(std::process::id()), echo_handler()).unwrap();
+        // As a worker's CLI does: it runs a program that talks to the socket.
+        let mut cli = std::process::Command::new("/bin/sh")
+            .args(["-c", "/usr/bin/nc -U \"$0\"; true"])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = cli.stdin.take().unwrap();
+        writeln!(
+            input,
+            r#"{{"token":"t0ken","tool":"browser_click","agent":"pid:42:7"}}"#
+        )
+        .unwrap();
+        let mut reply = String::new();
+        BufReader::new(cli.stdout.take().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        let started = crate::agent::process(cli.id()).map(|process| process.started);
+        drop(input);
+        server.close();
+        let _ = cli.kill();
+        let _ = cli.wait();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["full"], true);
+        assert_eq!(
+            reply["result"]["agent"],
+            format!("pid:{}:{}", cli.id(), started.unwrap())
+        );
     }
 
     #[test]
@@ -438,6 +511,7 @@ mod tests {
         );
         assert!(!descends_from(parent, me), "a parent is not a descendant");
         assert!(!descends_from(me, u32::MAX));
+        assert_eq!(branch_of(me, parent), Some(me));
     }
 
     #[test]

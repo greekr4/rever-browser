@@ -426,8 +426,7 @@ fn send_attacker_redirect(base: &RequestSpec, u: &Url) -> Option<(u16, Option<St
         base.body.as_deref(),
         &format!("{host}:{port}"),
     );
-    let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
-    let raw = send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT).ok()?;
+    let raw = send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
     let location = header(&parsed.headers, "location").map(str::to_owned);
     Some((parsed.status, location))

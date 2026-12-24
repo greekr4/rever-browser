@@ -136,6 +136,9 @@ pub fn build_request_spec(
         .as_ref()
         .map(keep_client_safe)
         .unwrap_or_default();
+    // A captured body is stored as text, so neither that text nor a body a caller puts
+    // in its place is in the encoding the capture names. One set below is sent.
+    remove_ci(&mut headers, "content-encoding");
 
     if let Some(remove) = mods.and_then(|m| m.remove_headers.as_ref()) {
         for name in remove {
@@ -236,6 +239,7 @@ fn restore_in(s: &str) -> String {
 mod tests {
     use super::*;
     use rever_core::traffic::RequestPatch;
+    use serde_json::json;
 
     fn headers(pairs: &[(&str, &str)]) -> Headers {
         pairs
@@ -295,6 +299,33 @@ mod tests {
         assert!(!spec.headers.contains_key("Host"));
         assert!(!spec.headers.contains_key("Content-Length"));
         assert_eq!(spec.body.as_deref(), Some("{\"a\":1}"));
+    }
+
+    #[test]
+    fn a_captured_content_encoding_is_dropped_and_a_given_one_kept() {
+        let store = store_with(
+            "r1",
+            "https://api.example.com/v1/x",
+            "POST",
+            Some(headers(&[
+                ("Content-Encoding", "gzip"),
+                ("Content-Type", "application/json"),
+            ])),
+            Some("\u{1f}\u{fffd}".to_owned()),
+        );
+        let spec = |mods: Value| build_request_spec(&store, Some("r1"), parse_mods(&mods).as_ref());
+        assert_eq!(
+            spec(json!({ "body": "{}" })).unwrap().headers,
+            headers(&[("Content-Type", "application/json")])
+        );
+        let given = json!({ "body": "{}", "setHeaders": { "content-encoding": "br" } });
+        assert_eq!(
+            spec(given).unwrap().headers,
+            headers(&[
+                ("Content-Type", "application/json"),
+                ("content-encoding", "br")
+            ])
+        );
     }
 
     #[test]

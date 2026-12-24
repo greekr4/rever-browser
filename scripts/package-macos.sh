@@ -16,7 +16,20 @@ if [ "${1:-}" = "--debug" ]; then
   profile=debug
   cargo build -p rever -p revb
 else
-  cargo build -p rever -p revb --release
+  # rustc writes the path of every source file into the program, and with it the account name
+  # of this machine. The names below take the place of the folders, the last match counts.
+  # Crash messages keep the file and the line.
+  sep=$(printf '\037')
+  remap="--remap-path-prefix=$HOME=/home"
+  remap="$remap$sep--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  remap="$remap$sep--remap-path-prefix=$(pwd -P)=/rever"
+  CARGO_ENCODED_RUSTFLAGS="$remap" cargo build -p rever -p revb --release
+  for program in rever revb; do
+    if LC_ALL=C grep -qaF "$HOME/" "target/release/$program"; then
+      echo "package-macos: target/release/$program contains paths of $HOME" >&2
+      exit 1
+    fi
+  done
 fi
 
 name="Rever Browser"
