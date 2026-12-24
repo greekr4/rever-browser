@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, mask_url_secrets};
 
 use crate::endpoint_template::template_path;
 use crate::source_scan::{
@@ -44,12 +45,13 @@ pub struct Unread {
 }
 
 /// The pieces of `scripts`, each `(url, body)`, that spell a path none of `known` holds,
-/// [`without_values`]. `known` are the addresses the static pass read and the ones in
-/// traffic.
+/// [`without_values`] and [`without_secrets`]. A body is as the server sent it: a mask that
+/// ran before could have taken a bracket or a quote with it. `known` are the addresses the
+/// static pass read and the ones in traffic.
 pub fn unread(scripts: &[(&str, &str)], known: &[&str]) -> Vec<Unread> {
     let mut out: Vec<Unread> = Vec::new();
     for (url, script) in scripts {
-        let body = without_values(script);
+        let body = without_secrets(&without_values(script));
         let body = body.as_str();
         // The piece being grown: where it starts and ends, and its first path.
         let mut piece: Option<(usize, usize, usize)> = None;
@@ -111,8 +113,8 @@ enum Open {
 /// lose their text. Every line keeps its number.
 ///
 /// A line that JavaScript cannot have (a quote without its end, a bracket that closes
-/// another one) says that a quote before it was misread. Nothing of that line is kept,
-/// since what looks like code there can be the text of a string.
+/// another one) says that a quote before it was misread. What looks like code there can be
+/// the text of a string, so of that line [`only_paths`] are kept.
 pub fn without_values(script: &str) -> String {
     refill();
     let bytes = script.as_bytes();
@@ -140,8 +142,11 @@ pub fn without_values(script: &str) -> String {
         if let Some((path, mut query)) = template {
             let (to, code) = template_text(bytes, start + 1);
             let text = script.get(start + 1..to - if code { 2 } else { 1 });
-            // Without its end the rest of the script is this text.
-            let Some(text) = text else { return out };
+            let ends = code || bytes[to - 1] == b'`';
+            let Some(text) = text.filter(|_| ends) else {
+                out.push_str(&only_paths(&script[start..]));
+                return out;
+            };
             out.push(char::from(first));
             match path_part(text, &mut query).filter(|_| path) {
                 Some(part) => out.push_str(&part),
@@ -174,13 +179,14 @@ pub fn without_values(script: &str) -> String {
                         "" => String::new(),
                         _ if regex => "...".to_owned(),
                         _ if names_a_field => text.to_owned(),
+                        _ if a_value(script, &last, text) => "...".to_owned(),
                         _ if in_a_path(script, &last, start..to, open.last()) => text.to_owned(),
-                        _ => method_or_path(text).unwrap_or_else(|| format!("...{}", more(text))),
+                        _ => method_or_path(text).unwrap_or_else(|| "...".to_owned()),
                     };
                     let quote = char::from(first);
-                    out.push_str(&format!("{quote}{shown}{quote}"));
+                    out.push_str(&format!("{quote}{shown}{quote}{}", more(text)));
                     if let Some(Open::Round { asks, .. }) = open.last_mut() {
-                        *asks = *asks || looks_like_a_request(text);
+                        *asks = *asks || is_method(text);
                     }
                     (tokens.at, tokens.value) = (to, true);
                     (end, last) = (to, start..to);
@@ -241,8 +247,15 @@ pub fn without_values(script: &str) -> String {
             if let Some(Open::Round { asks, .. }) = open.last_mut() {
                 *asks = *asks || word && looks_like_a_request(text);
             }
-            // `a.in / 2` divides too.
-            tokens.value |= word && after_dot;
+            // `a.in / 2` divides too, and `of` is a name but in the head of a loop.
+            let head = matches!(
+                open.last(),
+                Some(Open::Round {
+                    condition: true,
+                    ..
+                })
+            );
+            tokens.value |= word && (after_dot || text == "of" && !head);
             keyword = !after_dot && matches!(text, "if" | "while" | "for" | "with");
             if fits.is_ok() {
                 let long = word && first.is_ascii_digit() && text.len() >= 4;
@@ -253,16 +266,74 @@ pub fn without_values(script: &str) -> String {
         };
         if !fits {
             out.truncate(out.rfind('\n').map_or(0, |at| at + 1));
+            let line = script[..start].rfind('\n').map_or(0, |at| at + 1);
             if open.iter().any(|it| matches!(it, Open::Template { .. })) {
                 // The rest can be the text of the template.
+                out.push_str(&only_paths(&script[line..]));
                 return out;
             }
             open.clear();
             let next = script[start..].find('\n').map(|at| start + at);
             let next = next.unwrap_or(script.len());
+            out.push_str(&only_paths(&script[line..next]));
             (tokens.at, tokens.value, end, last) = (next, false, next, start..start);
         }
     }
+}
+
+/// The strings of `text` that spell a path from the root of a site, each line in its place.
+/// This needs no walk: such a string is kept wherever it stands.
+fn only_paths(text: &str) -> String {
+    static PATH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["'`](/[^\s"'`]+)["'`]"#).expect("constant pattern"));
+    let lines = text.split('\n').map(|line| {
+        PATH.captures_iter(line)
+            .filter_map(|found| method_or_path(&found[1]))
+            .map(|path| format!("'{path}'"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// `text`, a script [`without_values`], without the keys and the personal data that stand in
+/// what is left: a part of a path, the name of a field, a text that is no script. What only
+/// an assignment gives away has no value anymore, and its pattern would take code.
+fn without_secrets(text: &str) -> String {
+    SECRET_PATTERNS
+        .iter()
+        .chain(PII_PATTERNS.iter())
+        .filter(|it| !matches!(it.kind, "generic-secret-assignment" | "oauth-token-field"))
+        .fold(text.to_owned(), |text, it| {
+            it.re.replace_all(&text, ":id").into_owned()
+        })
+}
+
+/// Whether the string `text` with a slash, after the token `last`, is the value of a field
+/// and no address: `{"name":"Kim/Lee"}`. An address begins at the root or with a scheme, is
+/// plain words, or its field is named like one.
+fn a_value(script: &str, last: &Range<usize>, text: &str) -> bool {
+    script.as_bytes()[last.start] == b':'
+        && text.contains('/')
+        && !text.starts_with('/')
+        && !text.contains("://")
+        && !is_plain(text)
+        && !names_an_address(&script[..last.start])
+}
+
+/// Whether the name that `text` ends with, in quotes or not, is one of an address.
+fn names_an_address(text: &str) -> bool {
+    const ADDRESS: [&str; 7] = ["base", "api", "url", "path", "endpoint", "host", "prefix"];
+    let name = last_word(text.trim_end().trim_end_matches(['"', '\'']));
+    words(name)
+        .last()
+        .is_some_and(|word| ADDRESS.contains(&word.as_str()))
+}
+
+/// Whether `text` is nothing but the plain words of a path.
+fn is_plain(text: &str) -> bool {
+    text.bytes()
+        .all(|c| c.is_ascii_lowercase() || matches!(c, b'-' | b'_' | b'/'))
 }
 
 /// Whether `string`, which follows the token `last` in `script`, is plain words of a path
@@ -275,10 +346,8 @@ fn in_a_path(
     string: Range<usize>,
     around: Option<&Open>,
 ) -> bool {
-    const ADDRESS: [&str; 7] = ["base", "api", "url", "path", "endpoint", "host", "prefix"];
     let text = &script[string.start + 1..string.end - 1];
-    let plain = |c: u8| c.is_ascii_lowercase() || matches!(c, b'-' | b'_' | b'/');
-    if text.len() > 30 || !text.bytes().all(plain) {
+    if text.len() > 30 || !is_plain(text) {
         return false;
     }
     let near = &script[string.end..boundary(script, script.len().min(string.end + AROUND))];
@@ -287,8 +356,7 @@ fn in_a_path(
         b':' => false,
         b'=' => {
             let before = script[..last.start].trim_end();
-            let name = words(last_word(before)).last();
-            before.ends_with('+') || name.is_some_and(|name| ADDRESS.contains(&name.as_str()))
+            before.ends_with('+') || names_an_address(before)
         }
         b'+' => true,
         _ if next == Some(b'+') => true,
@@ -298,7 +366,12 @@ fn in_a_path(
                     .split(['(', ')', '[', '{', ';'])
                     .next()
                     .unwrap_or_default();
-                *asks || text.contains('/') || later.split(',').any(looks_like_a_request)
+                let asked = |argument: &str| {
+                    let argument = argument.trim();
+                    is_method(argument.trim_matches(['"', '\'']))
+                        || looks_like_a_request(last_word(argument))
+                };
+                *asks || text.contains('/') || later.split(',').any(asked)
             }
             Some(Open::Square) => {
                 let mut depth = 1;
@@ -317,14 +390,23 @@ fn in_a_path(
     }
 }
 
-/// Whether a name or an argument looks like one of a request: `apiUrl`, `$http`, `'GET'`.
-fn looks_like_a_request(text: &str) -> bool {
-    const REQUEST: [&str; 12] = [
+/// Whether every word of a name is one of a request or an address: `$http`, `apiUrl`, and not
+/// `getUser`.
+fn looks_like_a_request(name: &str) -> bool {
+    const REQUEST: [&str; 16] = [
         "url", "path", "api", "request", "fetch", "get", "post", "put", "patch", "delete", "ajax",
-        "http",
+        "http", "base", "endpoint", "host", "prefix",
     ];
-    !text.trim().contains(char::is_whitespace)
-        && words(text).any(|word| REQUEST.contains(&word.as_str()))
+    let mut words = words(name).peekable();
+    words.peek().is_some() && words.all(|word| REQUEST.contains(&word.as_str()))
+}
+
+/// Whether `text` is the method of a request.
+fn is_method(text: &str) -> bool {
+    const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    METHODS
+        .iter()
+        .any(|method| text.eq_ignore_ascii_case(method))
 }
 
 /// The words of a name in lower case: `api` and `url` of `apiUrl` and `API_URL`.
@@ -357,8 +439,7 @@ fn is_address(text: &str) -> bool {
 /// The text of a string when it is a method or an address, the values of its query as
 /// `...`.
 fn method_or_path(text: &str) -> Option<String> {
-    const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-    if METHODS.contains(&text.to_ascii_uppercase().as_str()) {
+    if is_method(text) {
         return Some(text.to_owned());
     }
     path_part(text, &mut false).filter(|_| is_address(text))
@@ -392,7 +473,8 @@ fn path_part(text: &str, query: &mut bool) -> Option<String> {
             _ => pair.to_owned(),
         })
         .collect();
-    let path = template_path(path);
+    // A one-time token after a word like `reset`.
+    let path = template_path(&mask_url_secrets(path).replace("****", ":id"));
     let named: Vec<&str> = path
         .split('/')
         .map(|part| if is_key(part) { ":id" } else { part })
@@ -603,19 +685,65 @@ load(`...
     }
 
     #[test]
-    fn a_line_that_cannot_be_read_is_left_out_and_the_next_one_is_read() {
+    fn a_line_that_cannot_be_read_keeps_its_paths_and_the_next_one_is_read() {
         let script = "a = 1;\nb('/api/me'); c = 'Kim\nd('/api/orders');\ne(\"Kim\"]; f('/x/y')\ng('/api/cart')";
         assert_eq!(
             without_values(script),
-            "a = 1;\n\nd('/api/orders');\n\ng('/api/cart')"
+            "a = 1;\n'/api/me'\nd('/api/orders');\n'/x/y'\ng('/api/cart')"
         );
     }
 
     #[test]
-    fn nothing_is_kept_after_a_template_that_cannot_be_read() {
-        let script = "a('/api/me');\nb(`${c)} Kim`);\nd('Kim')";
-        assert_eq!(without_values(script), "a('/api/me');\n");
-        assert_eq!(without_values("a = `Kim Lee"), "a = `...`");
+    fn only_paths_are_kept_after_a_template_that_cannot_be_read() {
+        let script = "a('/api/me');\nb(`${c)} Kim`);\nd('Kim', '/api/orders?of=Kim')";
+        assert_eq!(
+            without_values(script),
+            "a('/api/me');\n\n'/api/orders?of=...'"
+        );
+        assert_eq!(without_values("a = `Kim Lee, '/api/me'"), "a = '/api/me'");
+    }
+
+    #[test]
+    fn a_string_goes_on_after_a_line_end_of_two_bytes() {
+        let script = "m = 'Dear \\\r\nKim\\'s order';\r\nask('GET','/api/me')";
+        assert_eq!(
+            without_values(script),
+            "m = '...'\n;\r\nask('GET','/api/me')"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_a_keyword_elsewhere_divides() {
+        for script in [
+            "var of=8;x=of/2;ask('GET','/api/orders')",
+            "for(a of/.../.exec(b))ask('GET','/api/orders')",
+        ] {
+            assert_eq!(without_values(script), script);
+        }
+    }
+
+    #[test]
+    fn a_value_with_a_slash_is_no_path() {
+        let state = r#"S={"sessionId":"aGVsbG9Xb3JsZA/KimLeeSecretKey","name":"Kim/Lee"}"#;
+        assert_eq!(
+            without_values(state),
+            r#"S={"sessionId":"...","name":"..."}"#
+        );
+        for script in [
+            "a={list:'orders/list',one:'/v2/orders/',url:'v2/orders'}",
+            "a={base:'https://a.test/v2',method:'GET'}",
+        ] {
+            assert_eq!(without_values(script), script);
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_path_or_a_name_does_not_reach_a_piece() {
+        let script = r#"a('/hooks/AKIAABCDEFGHIJKLMNOP/run');b('/reset/aB-cD_eF-gH_iJ-kL_9x');S={"kim@a.test":1,resetPassword:'/api/reset-mail'}"#;
+        assert_eq!(
+            unread(&[("s", script)], &[])[0].code,
+            r#"a('/hooks/:id/run');b('/reset/:id');S={":id":1,resetPassword:'/api/reset-mail'}"#
+        );
     }
 
     #[test]
@@ -665,6 +793,8 @@ load(`...
             r#"window.S={"name":"kimlee","path":"kimlee","all":["kimlee","kimlee"]}"#,
             r#"cb({"name":"kimlee","all":["kimlee"]})"#,
             "setUser('kimlee')",
+            "getUser('kimlee')",
+            "App.init('kimlee', '/api/v1')",
             "setUser('kimlee', {\"url\":1})",
             "setTarget('kimlee', 'my path')",
             "a=['kimlee', b]",

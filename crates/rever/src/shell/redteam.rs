@@ -506,10 +506,16 @@ impl Browser {
                     )
                     .child(
                         div()
-                            .text_color(rgb(CRT_DIM))
-                            .child(lang.t("scan.bar.pages")),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(CRT_DIM))
+                                    .child(lang.t("scan.bar.pages")),
+                            )
+                            .child(div().w(px(54.0)).child(self.views.redteam_pages.clone())),
                     )
-                    .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
                     .child(
                         div()
                             .flex()

@@ -241,7 +241,8 @@ pub(crate) fn literal_within(text: &[u8], at: usize, longest: usize) -> Option<u
         match text.get(i) {
             None | Some(b'\n') => break None,
             Some(_) if regex && i - at > longest => break None,
-            Some(b'\\') => i += 1,
+            // A line that ends in a backslash goes on, also one that ends in CR LF.
+            Some(b'\\') => i += 1 + usize::from(text[i + 1..].starts_with(b"\r\n")),
             Some(b'[') if regex => class = true,
             Some(b']') => class = false,
             Some(c) if *c == text[at] && !class => break Some(i + 1),

@@ -320,16 +320,17 @@ pub(crate) fn read_scripts<M: Model>(
         .chain(found.constants.iter().map(|c| c.value.as_str()))
         .chain(seen.iter().map(|ep| ep.path.as_str()))
         .collect();
-    let bodies: Vec<(&str, String)> = rows
+    let read: Vec<(&str, &str)> = rows
         .iter()
         .filter(|row| row.resource_type == "Script" && row.response_body_base64 != Some(true))
         .filter(|row| !scripts.read.contains(&row.url))
-        .filter_map(|row| {
-            let body = scrub(&mask_body_secrets(row.response_body.as_deref()?));
-            Some((row.url.as_str(), body))
+        .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
+        // A page in the place of a script: its text would be read as code.
+        .filter(|(_, body)| {
+            let body = body.trim_start();
+            !body.starts_with('<') || body.starts_with("<!--")
         })
         .collect();
-    let read: Vec<(&str, &str)> = bodies.iter().map(|(url, body)| (*url, &**body)).collect();
     let questions = source_questions(unread(&read, &known), lang);
     let asked: HashSet<&str> = questions.iter().filter_map(Question::script).collect();
     lock(answers).scripts = read
@@ -730,12 +731,11 @@ fn suspicion(role: Role, item: &Shown, entry: &Value) -> Option<Suspicion> {
     })
 }
 
-/// Whether `word` sets a number: `max-age=31536000`.
+/// Whether `word` is the time a header sets: `max-age=31536000`.
 fn is_setting(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, value)| {
-        !value.is_empty()
+        matches!(name, "max-age" | "s-maxage" | "timeout")
             && value.bytes().all(|c| c.is_ascii_digit())
-            && name.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-')
     })
 }
 
@@ -1148,12 +1148,13 @@ mod tests {
 
     #[rstest]
     #[case::session("session", "session f3a9c1d0b7e24f55 expired")]
+    #[case::number("session", "session id=8812345678 expired")]
     #[case::error("error_detail", "f3a9c1d0b7e24f55")]
     fn a_key_is_masked_whatever_the_check_is(#[case] check: &str, #[case] quote: &str) {
         let shown = Shown {
             place: "GET a.test/api/me".to_owned(),
             source: None,
-            text: "status: 401\nerror text: session f3a9c1d0b7e24f55 expired".to_owned(),
+            text: "status: 401\nerror text: session f3a9c1d0b7e24f55 expired, session id=8812345678 expired".to_owned(),
         };
         let question = server_questions(vec![shown], Lang::En).remove(0);
         let answer = json!([{
@@ -1165,7 +1166,10 @@ mod tests {
         }]);
         let (found, ..) = read(&question, &answer.to_string()).unwrap();
         assert!(
-            !format!("{found:?}").contains("f3a9c1d0b7e24f55") && found.len() == 1,
+            !["f3a9c1d0b7e24f55", "8812345678"]
+                .iter()
+                .any(|key| format!("{found:?}").contains(key))
+                && found.len() == 1,
             "{found:?}"
         );
     }
@@ -1428,10 +1432,44 @@ mod tests {
         );
     }
 
+    /// Bundles on one line as webpack, rollup and esbuild write them. A mask that looks for
+    /// `;name=value` takes the bracket of `;e.exports=function(e){return` with the value.
+    #[rstest]
+    #[case::webpack(
+        r#"(()=>{"use strict";var e={7:(e,t)=>{var n=1;e.exports=function(e){return e+n};t.list=function(e){return e.ask("GET","/api/orders")}},9:(e,t,n)=>{var r=n(7);t.one=e=>r.ask("DELETE",`/api/orders/${e}`)}},t={};function n(r){var o=t[r];return o||(t[r]={exports:{}},e[r](t[r],t[r].exports,n),t[r].exports)}n(9)})();"#
+    )]
+    #[case::rollup(
+        r#"!function(e,t){"object"==typeof exports?t(exports):t((e=e||self).Shop={})}(this,(function(e){"use strict";class t{list(e){return this.send("/api/orders",{method:"GET",query:e})}}t.prototype.one=function(e){return this.send("/api/orders/"+encodeURIComponent(e),{method:"DELETE"})};e.Client=t;e.token=function(e,t){return e/t/2}}));"#
+    )]
+    #[case::esbuild(
+        r#"var a=Object.defineProperty;var s=(e,t)=>()=>(t||e((t={exports:{}}).exports,t),t.exports);var c=s((e,t)=>{t.exports=function(e){return/['"]/.test(e)}});var i=(e,t)=>e.ask("GET","/api/orders",t);i.page=e=>encodeURIComponent(e.page);var u=(e,t)=>e.ask("DELETE",`/api/orders/${t}`);export{i as list,u as one};"#
+    )]
+    fn a_bundle_on_one_line_is_read_as_it_is(#[case] bundle: &str) {
+        let prompts = Mutex::new(Vec::new());
+        read_scripts(
+            &scripts(vec![script("/app.js", bundle)]),
+            1,
+            Lang::En,
+            &|| Records("no such text", &prompts),
+            &AtomicBool::new(false),
+            &Mutex::new(Answers::default()),
+        );
+        let prompts = prompts.into_inner().unwrap();
+        let shown = bundle
+            .replace("use strict", "...")
+            .replace("\"object\"", "\"...\"")
+            .replace(r#"/['"]/"#, "/.../");
+        assert!(
+            prompts.len() == 1 && prompts[0].contains(&shown),
+            "{prompts:?}"
+        );
+    }
+
     #[test]
     fn a_script_whose_session_failed_is_not_read() {
         let rows = vec![
             script("/plain.js", "start()"),
+            script("/gone.js", "<p>Kim <a href='/api/two'>Lee</a>"),
             script("/one.js", "ask('GET', '/api/one')"),
             script("/two.js", "ask('GET', '/api/two')"),
         ];
