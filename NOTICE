@@ -12,15 +12,17 @@ Engine and our patches
 
   The browser embeds the Servo engine and its Stylo style system. Servo and
   Stylo are licensed under the Mozilla Public License 2.0 (MPL-2.0), not MIT.
-  Our changes to them live as patches under patches/ (patches/servo-*@0.8.0.patch
-  and patches/stylo@0.23.0.patch). Those patches modify MPL-2.0 files and stay
-  under MPL-2.0. The Servo source and our patches are at
-  https://github.com/greekr4/rever-browser (the patches/ directory).
+  Our changes to them live as patches under patches/ (patches/servo*@0.9.0.patch
+  and patches/stylo@0.25.0.patch). Those patches modify MPL-2.0 files and stay
+  under MPL-2.0. The patches are at https://github.com/greekr4/rever-browser (the
+  patches/ directory). The source of the crates they apply to is on
+  https://crates.io, and scripts/apply-rust-patches.sh downloads the exact
+  versions and applies the patches.
 
   Other patches under patches/ carry the license of the crate they modify:
 
-    - patches/gpui@0.2.2.patch and the gpui_* patches  (Apache-2.0)
-    - patches/zed-font-kit@0.14.1-zed.patch            (MIT OR Apache-2.0)
+    - patches/gpui@0.3.0.patch and the gpui_*@0.3.0 patches  (Apache-2.0)
+    - patches/zed-font-kit@0.3.0.patch                       (MIT OR Apache-2.0)
 
 Memory allocator (macOS)
 
@@ -54,6 +56,35 @@ Memory allocator (macOS)
     OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
     ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     --------------------------------------------------------------------------------
+
+AVIF images (macOS)
+
+  The macOS app carries the library dav1d as Contents/Frameworks/libdav1d.7.dylib.
+  Its license (BSD-2-Clause), the file COPYING:
+
+    Copyright © 2018-2025, VideoLAN and dav1d authors
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this
+       list of conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright notice,
+       this list of conditions and the following disclaimer in the documentation
+       and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+    ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+    WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+    ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+    (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+    LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+    ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+    SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The following tools are invoked as separate processes and are not bundled or
 distributed with this project:
