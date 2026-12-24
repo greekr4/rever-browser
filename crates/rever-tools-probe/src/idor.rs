@@ -211,28 +211,86 @@ fn unanswered_note(control: &RawReply) -> String {
     )
 }
 
+/// What the requests of a check say.
+struct Verdict {
+    confirmed: bool,
+    /// Not proven, and worth a look by a person.
+    candidate: bool,
+    note: String,
+    replies: Vec<RawReply>,
+}
+
+impl Verdict {
+    /// The result of the tool, with the verdict under `key`.
+    fn result(&self, key: &str) -> Value {
+        let mut result = json!({
+            key: self.confirmed,
+            "note": self.note,
+            "results": results_json(&self.replies),
+        });
+        if self.candidate {
+            result["vulnerable"] = json!(false);
+            result["findings"] = json!([{
+                "title": "The call may work without a valid session",
+                "status": "candidate",
+                "severity": "medium",
+            }]);
+        }
+        result
+    }
+}
+
 /// Asks the three requests of a check and decides. A denial that is only another body with
 /// a 2xx is also what a public page looks like that changes by itself, so then all three
-/// are asked once more and have to say the same.
+/// are asked once more and have to say the same. Not so when the call may change something
+/// (`reads` is false): then the third answer has to be the first one again, which no clock
+/// and no new id is after another one in between. Else it is a candidate.
 fn decide(
+    reads: bool,
     ask: impl Fn() -> [RawReply; 3],
     decision: fn(&RawReply, &RawReply, &RawReply) -> (bool, String),
-) -> (bool, String, Vec<RawReply>) {
+) -> Verdict {
     let first = ask();
     let (confirmed, note) = decision(&first[0], &first[1], &first[2]);
-    if !confirmed || !first.iter().all(|reply| ok_2xx(reply.status)) {
-        return (confirmed, note, first.into());
-    }
-    let second = ask();
     let same =
         |asked: &[RawReply; 3]| [1, 2].map(|at| same_resource(&asked[0].body, &asked[at].body));
+    let came_back = same(&first) == [false, true];
+    let denied = !first.iter().all(|reply| ok_2xx(reply.status));
+    if !confirmed || denied || (!reads && came_back) {
+        return Verdict {
+            confirmed,
+            candidate: false,
+            note,
+            replies: first.into(),
+        };
+    }
+    if !reads {
+        return Verdict {
+            confirmed: false,
+            candidate: true,
+            note: "Not proven: without a credential the call got the answer of the owner, and with a GARBAGE one another answer with a 2xx. It may change something, so it was not sent again to see whether that answer is a denial or only changed by itself. Compare the two answers.".to_owned(),
+            replies: first.into(),
+        };
+    }
+    let second = ask();
     let again = decision(&second[0], &second[1], &second[2]).0 && same(&first) == same(&second);
-    let note = if again {
-        note
-    } else {
-        "the answers did not differ the same way when asked again: the page changes by itself, so nothing is proven.".to_owned()
-    };
-    (again, note, first.into_iter().chain(second).collect())
+    Verdict {
+        confirmed: again,
+        candidate: false,
+        note: if again {
+            note
+        } else {
+            "the answers did not differ the same way when asked again: the page changes by itself, so nothing is proven.".to_owned()
+        },
+        replies: first.into_iter().chain(second).collect(),
+    }
+}
+
+/// Whether a call only reads, so that it can be sent once more.
+fn only_reads(method: &str) -> bool {
+    ["GET", "HEAD"]
+        .iter()
+        .any(|reading| method.eq_ignore_ascii_case(reading))
 }
 
 /// Broken-auth decision. Confirmed when the request without a credential returns
@@ -405,7 +463,7 @@ impl Tool for NoauthProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "noauth_probe",
-            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. When the denial is only another body, all three are asked once more. Gated to loopback / lab hosts.",
+            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. When the denial is only another body, all three are asked once more for a GET; a call that may change something is not sent again and is a candidate unless the garbage credential got the very answer of the owner. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a protected resource" },
@@ -439,12 +497,8 @@ impl Tool for NoauthProbe {
                     raw_replay(&base, &u, &owner.garbage(), "bogus"),
                 ]
             };
-            let (broken_auth, note, replies) = decide(ask, noauth_decision);
-            ok(pretty(&json!({
-                "brokenAuth": broken_auth,
-                "note": note,
-                "results": results_json(&replies),
-            })))
+            let verdict = decide(only_reads(&base.method), ask, noauth_decision);
+            ok(pretty(&verdict.result("brokenAuth")))
         })
     }
 }
@@ -485,7 +539,7 @@ impl Tool for IdorProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "idor_probe",
-            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not; when anonymous got only another body, all three are asked once more. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
+            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not; when anonymous got only another body, all three are asked once more for a GET. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a UUID/id-keyed resource (the owner baseline)" },
@@ -535,12 +589,8 @@ impl Tool for IdorProbe {
                     raw_replay(&base, &u, &other, "cross"),
                 ]
             };
-            let (bola, note, replies) = decide(ask, idor_decision);
-            ok(pretty(&json!({
-                "bola": bola,
-                "note": note,
-                "results": results_json(&replies),
-            })))
+            let verdict = decide(only_reads(&base.method), ask, idor_decision);
+            ok(pretty(&verdict.result("bola")))
         })
     }
 }
@@ -857,8 +907,8 @@ mod tests {
                 reply(label, 200, &body(call))
             })
         };
-        let (broken, _, replies) = decide(ask, noauth_decision);
-        (broken, replies.len())
+        let verdict = decide(true, ask, noauth_decision);
+        (verdict.confirmed, verdict.replies.len())
     }
 
     #[test]

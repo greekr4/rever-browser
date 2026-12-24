@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug)]
 struct Asked {
     method: String,
+    cookie: String,
     body: String,
 }
 
@@ -34,8 +35,13 @@ fn read_request(socket: &mut TcpStream) -> Option<Asked> {
                 .unwrap_or(0);
             if body.len() >= length {
                 let mut words = head.split(' ');
+                let cookie = head
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("cookie"));
                 return Some(Asked {
                     method: words.next()?.to_owned(),
+                    cookie: cookie.map_or(String::new(), |(_, value)| value.to_owned()),
                     body: body.to_owned(),
                 });
             }
@@ -372,6 +378,53 @@ async fn a_page_that_names_its_database_anyway_does_not_hide_a_blind_injection()
     let seen = site.seen.lock().unwrap();
     assert!(!seen.iter().any(|asked| asked.body.contains("5 AND")));
     assert_eq!(seen.len(), 7);
+}
+
+// ── access: a denial has to be one ───────────────────────────────────────────
+
+/// A site that takes a call and answers `body(call, who)`: with a 200 whoever asks.
+fn account_site(body: impl Fn(usize, &str) -> String + Send + Sync + 'static) -> Site {
+    let calls = AtomicUsize::new(0);
+    let site = Site::new(move |asked| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        (200, body(call, &asked.cookie))
+    });
+    site.captured("r", "POST /orders", Some(r#"{"item":"mug"}"#), "{}");
+    site
+}
+
+#[tokio::test]
+async fn a_call_that_changes_something_is_not_asked_again_to_be_sure() {
+    let args = json!({ "requestId": "r", "ownerCookie": "session=ann" });
+    let ann = r#"{"owner":"ann","email":"ann@example.test","orders":["mug"]}"#;
+    // Without a session the order is ann's, and a wrong one gets another page: that may be
+    // a page that changed by itself, so a person has to look.
+    let site = account_site(move |_, cookie| match cookie {
+        "session=reverbogus0" => r#"{"error":"please sign in again to continue"}"#.to_owned(),
+        _ => ann.to_owned(),
+    });
+    let result = site.check("noauth_probe", args.clone()).await;
+    assert_eq!(result["brokenAuth"], false, "{result}");
+    assert_eq!(result["vulnerable"], false);
+    assert_eq!(result["findings"][0]["status"], "candidate");
+    assert_eq!(site.sent(), 3);
+    // A wrong session gets ann's order and only the call without one does not: no page
+    // changes and changes back by itself.
+    let site = account_site(move |_, cookie| match cookie {
+        "" => r#"{"error":"please sign in again to continue"}"#.to_owned(),
+        _ => ann.to_owned(),
+    });
+    let result = site.check("noauth_probe", args.clone()).await;
+    assert_eq!(result["brokenAuth"], true, "{result}");
+    assert_eq!(site.sent(), 3);
+    // Every call makes an order of its own.
+    let site = account_site(|call, _| {
+        json!({ "id": 40 + call, "item": "mug", "state": "new" }).to_string()
+    });
+    let result = site.check("noauth_probe", args).await;
+    assert_eq!(result["brokenAuth"], false, "{result}");
+    assert_eq!(result["findings"], Value::Null);
+    assert_eq!(site.sent(), 3);
 }
 
 // ── race: the action has to take effect more than once ───────────────────────
