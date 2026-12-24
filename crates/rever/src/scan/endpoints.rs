@@ -1,9 +1,9 @@
 use std::sync::LazyLock;
 
-use rever_analysis::endpoint_template::is_id;
-use rever_core::traffic::only_missing;
+use rever_analysis::endpoint_template::{is_id, template_path};
+use rever_core::traffic::{is_plain_mark, only_missing, site_call};
 use rever_scope::fence::is_loopback_host;
-use rever_scope::scope::scope_key;
+use rever_scope::scope::{port_key, scope_key};
 use serde_json::Value;
 
 use super::checks::has_id_param;
@@ -88,7 +88,7 @@ pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             continue;
         }
-        if scope_key(url).as_deref() != Some(site) || !seen.insert(url.to_owned()) {
+        if port_key(url).as_deref() != Some(site) || !seen.insert(url.to_owned()) {
             continue;
         }
         if is_non_page_asset(url) {
@@ -103,9 +103,8 @@ pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
 }
 
 /// "METHOD URL" endpoint strings from the collector turn, same-site, deduped
-/// Query parameters that only bust a cache: two requests that differ in them are
-/// the same endpoint, and there is nothing to test in the value.
-pub(super) const CACHE_BUSTERS: [&str; 9] = [
+/// Names of the query parameters that only bust a cache ([`busts_cache`]).
+const CACHE_BUSTERS: [&str; 9] = [
     "v",
     "ver",
     "version",
@@ -116,6 +115,12 @@ pub(super) const CACHE_BUSTERS: [&str; 9] = [
     "cachebuster",
     "bust",
 ];
+
+/// Whether a query parameter only busts a cache: two requests that differ in it are the
+/// same endpoint, and there is nothing to test in the value.
+pub(super) fn busts_cache(name: &str, value: &str) -> bool {
+    CACHE_BUSTERS.contains(&name) && is_plain_mark(value)
+}
 
 /// `url` without the parameters that only bust a cache, and without the query
 /// altogether when nothing else is left.
@@ -131,7 +136,10 @@ fn without_cache_busters(url: &str) -> String {
     let kept: Vec<&str> = pairs
         .iter()
         .copied()
-        .filter(|pair| !CACHE_BUSTERS.contains(&pair.split('=').next().unwrap_or(pair)))
+        .filter(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            !busts_cache(name, value)
+        })
         .collect();
     if kept.len() == pairs.len() {
         return url.to_owned();
@@ -198,25 +206,49 @@ fn capture_rank(request: &CapturedRequest) -> u8 {
     }
 }
 
-/// The API endpoints to probe, as `METHOD URL`: the site's XHR and Fetch calls and
-/// page loads that carry a query, one per method, path and set of query parameters.
+/// The requests of `site` a scan looks for endpoints in, newest first as captured: its
+/// calls as API Scan counts them ([`site_call`]) and page loads that carry a query.
+fn site_calls<'a>(
+    captured: &'a [CapturedRequest],
+    site: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a CapturedRequest> {
+    captured.iter().filter(move |request| {
+        // A page with a query is no call, but the query is something to test.
+        let probed =
+            request.is_call || (request.resource_type == "Document" && request.url.contains('?'));
+        probed && on_site(request, site)
+    })
+}
+
+/// The [`site_calls`] of `endpoints` (`METHOD URL`), whatever their query says.
+pub(super) fn calls_of<'a>(
+    endpoints: &[String],
+    captured: &'a [CapturedRequest],
+    site: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a CapturedRequest> {
+    let address = |method: &str, url: &str| {
+        let (method, path, _) = endpoint_key(method, url);
+        (method, path)
+    };
+    let of: std::collections::HashSet<(String, String)> = endpoints
+        .iter()
+        .filter_map(|endpoint| endpoint.split_once(' '))
+        .map(|(method, url)| address(method, url))
+        .collect();
+    site_calls(captured, site).filter(move |call| of.contains(&address(&call.method, &call.url)))
+}
+
+/// The API endpoints to probe, as `METHOD URL`: the [`site_calls`], one per method, path
+/// and set of query parameters.
 /// The representative is the best capture ([`capture_rank`]). Static files
-/// and images are left out: a probe of an image finds nothing and costs a session.
+/// are left out: a probe of an image finds nothing and costs a session.
 /// So are addresses that only answered 404 ([`only_missing`]). The endpoints that take
 /// input come first, so a cap cuts plain reads before them.
 pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Vec<String> {
     type Key = (String, String, Vec<String>);
     let mut by_key: std::collections::HashMap<Key, &CapturedRequest> = Default::default();
     let mut order: Vec<Key> = Vec::new();
-    for request in captured {
-        let is_api = matches!(request.resource_type.as_str(), "XHR" | "Fetch")
-            || (request.resource_type == "Document" && request.url.contains('?'))
-            // A WebSocket handshake is an endpoint worth probing: websocket_probe
-            // reads it offline and (loopback / lab) tries one cross-origin upgrade.
-            || request.resource_type == "WebSocket";
-        if !is_api || !on_site(request, site) {
-            continue;
-        }
+    for request in site_calls(captured, site) {
         let key = endpoint_key(&request.method, &request.url);
         if !by_key.contains_key(&key) {
             order.push(key.clone());
@@ -357,6 +389,11 @@ pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// The path of `url` with its ids folded: `/orders/:id` for `/orders/7`.
+pub(super) fn folded_path(url: &str) -> String {
+    template_path(&path_of(url))
+}
+
 pub(super) fn path_of(url: &str) -> String {
     url::Url::parse(url)
         .map(|parsed| parsed.path().to_owned())
@@ -414,6 +451,8 @@ pub struct CapturedRequest {
     pub request_id: String,
     /// What the page used the request for: `XHR`, `Fetch`, `Document`, `Image`, …
     pub resource_type: String,
+    /// Whether it is a call of the site ([`site_call`]).
+    pub is_call: bool,
     /// The request body as it was sent, for the names of its parameters.
     pub body: Option<String>,
     /// The captured response's `Access-Control-Allow-Origin`, when it returned
@@ -447,6 +486,13 @@ pub struct CapturedRequest {
     /// else its `Referer`: what tells a dev front end's call to its own API on
     /// another loopback port from an unrelated loopback app.
     pub initiator: Option<String>,
+    /// Where its answer redirects to.
+    pub moved_to: Option<String>,
+    /// The tab that sent it, as the engine names it.
+    pub tab_id: Option<u64>,
+    /// Whether it is a Next.js Server Action: its address is the page's, and the id in its
+    /// header names nothing.
+    pub server_action: bool,
 }
 
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
@@ -457,6 +503,7 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             status: request.status,
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
+            is_call: site_call(request).is_some(),
             body: request.request_post_data.clone(),
             response_acao: request.response_headers.as_ref().and_then(|headers| {
                 headers
@@ -515,21 +562,38 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     headers
                         .iter()
                         .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-                        .and_then(|(_, value)| scope_key(value))
+                        .and_then(|(_, value)| port_key(value))
                 })
+            }),
+            moved_to: request
+                .status
+                .filter(|status| matches!(status, 301..=303 | 307 | 308))
+                .and(request.response_headers.as_ref())
+                .and_then(|headers| {
+                    let (_, to) = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("location"))?;
+                    let to = url::Url::parse(&request.url).ok()?.join(to).ok()?;
+                    Some(to.into())
+                }),
+            tab_id: request.tab_id,
+            server_action: request.request_headers.as_ref().is_some_and(|headers| {
+                headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("next-action"))
             }),
         }
     }
 }
 
-/// Whether `request` belongs to the scanned `site`: a request to the site itself,
-/// or, when the site is a loopback app, a request its own pages sent to another
-/// loopback port (a dev front end on :8080 calling its API on :3000). Only
-/// loopback widens: the fence sends active probes to loopback and lab hosts only,
-/// and a public site keeps its registrable-domain scope.
+/// Whether `request` belongs to the scanned `site` ([`port_key`]): a request to the site
+/// itself, or, when the site is a loopback app, a request its own pages sent to another
+/// loopback port (a dev front end on :8080 calling its API on :3000). Only loopback
+/// widens: the fence sends active probes to loopback and lab hosts only, and a public site
+/// keeps its registrable-domain scope.
 fn on_site(request: &CapturedRequest, site: &str) -> bool {
     let is_loopback_site = site == "localhost" || site.starts_with("localhost:");
-    scope_key(&request.url).as_deref() == Some(site)
+    port_key(&request.url).as_deref() == Some(site)
         || (is_loopback_site
             && is_loopback_host(&request.url)
             && request.initiator.as_deref() == Some(site))
@@ -544,10 +608,14 @@ pub fn connected_hosts(captured: &[CapturedRequest], site: &str) -> Vec<String> 
         .filter(|request| on_site(request, site))
         .filter_map(|request| {
             let url = request.url.as_str();
-            url.split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .map(str::to_owned)
+            let host = url.split("://").nth(1)?.split('/').next()?;
+            let key = port_key(url)?;
+            // A loopback or IP address without its port would open all of them.
+            Some(if scope_key(host).as_ref() == Some(&key) {
+                host.to_owned()
+            } else {
+                key
+            })
         })
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -601,4 +669,64 @@ pub(super) fn capture_note(method: &str, url: &str, captured: &[CapturedRequest]
     format!(
         "이 요청의 캡처다. 프로브 도구의 requestId 에는 이 중 하나를 그대로 쓴다(다시 찾지 않는다): {ids}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use rever_core::traffic::StoredRequest;
+
+    use super::*;
+
+    #[test]
+    fn every_kind_of_call_is_probed_and_no_static_file() {
+        let row = |method: &str, path: &str, kind: &str, mime: &str| {
+            let scheme = if kind == "WebSocket" { "wss" } else { "https" };
+            CapturedRequest::from(&StoredRequest {
+                method: method.to_owned(),
+                url: format!("{scheme}://shop.test{path}"),
+                resource_type: kind.to_owned(),
+                status: Some(200),
+                mime_type: Some(mime.to_owned()),
+                ..StoredRequest::default()
+            })
+        };
+        let json = "application/json";
+        let captured = [
+            row("POST", "/contact", "Document", "text/html"),
+            row("GET", "/search?q=x", "Document", "text/html"),
+            row("GET", "/bill", "Document", "application/pdf"),
+            row("GET", "/live", "WebSocket", ""),
+            row("GET", "/news", "Other", "text/event-stream"),
+            row("GET", "/products.json", "XHR", json),
+            row("GET", "/thumb.jpg?url=/a.jpg", "Fetch", "image/jpeg"),
+            row("GET", "/pic.jpg?v=https://a.test/a.jpg&t=17", "Fetch", ""),
+            row("GET", "/photo.png?file=/a.png", "Document", "image/png"),
+            // A page without a query, its files and the browser's question before a call.
+            row("GET", "/about", "Document", "text/html"),
+            row("GET", "/locales/ko.json", "XHR", json),
+            row("GET", "/_next/data/b/home.json", "XHR", json),
+            row("GET", "/icons/cart.svg", "XHR", "image/svg+xml"),
+            row("GET", "/icons/bag.svg?v=2", "XHR", "image/svg+xml"),
+            row("GET", "/logo.png", "Image", "image/png"),
+            row("OPTIONS", "/thumb.jpg?url=/a.jpg", "Fetch", ""),
+            row("OPTIONS", "/contact", "XHR", ""),
+        ];
+        let site = scope_key("https://shop.test/").unwrap();
+        let mut found = api_endpoints(&captured, &site, usize::MAX);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "GET https://shop.test/bill",
+                "GET https://shop.test/news",
+                "GET https://shop.test/photo.png?file=/a.png",
+                "GET https://shop.test/pic.jpg?v=https://a.test/a.jpg",
+                "GET https://shop.test/products.json",
+                "GET https://shop.test/search?q=x",
+                "GET https://shop.test/thumb.jpg?url=/a.jpg",
+                "GET wss://shop.test/live",
+                "POST https://shop.test/contact",
+            ]
+        );
+    }
 }

@@ -42,6 +42,14 @@ function (command, arg) {
   }
   const viewOf = (el) => (el.ownerDocument && el.ownerDocument.defaultView) || window
   const styleOf = (el) => viewOf(el).getComputedStyle(el)
+  // The window takes over the overflow of the root element, and that of body when the
+  // root has none: the window clips the page then, not their own boxes.
+  const windowTakesOverflow = (el, tag) => {
+    if (tag === 'HTML') return el.parentNode === el.ownerDocument
+    if (tag !== 'BODY' || el.parentNode !== el.ownerDocument.documentElement) return false
+    const root = styleOf(el.parentNode)
+    return root.overflowX === 'visible' && root.overflowY === 'visible'
+  }
   const num = (v) => parseFloat(v) || 0
   const attr = (el, name) => (el.getAttribute(name) || '').trim()
   // HTML whitespace only: a no-break space is content, not layout.
@@ -428,7 +436,7 @@ function (command, arg) {
     // document; a same-origin frame's elements hang under their <iframe>, so a frame's
     // box clips its content the way a scroll container does.
     const dom = { backendNodeId: [idOf(document)], parentIndex: [-1], nodeType: [9] }
-    const lay = { nodeIndex: [], styles: [], bounds: [], paintOrders: [], scrollRects: [], clientRects: [] }
+    const lay = { nodeIndex: [], styles: [], bounds: [], paintOrders: [], scrollRects: [], clientRects: [], windowOverflow: [] }
     const layers = []
     const frames = []
     const last = new Map()
@@ -524,6 +532,7 @@ function (command, arg) {
         const oy = isFrame ? 'clip' : cs.overflowY
         const scrolls = SCROLLING_OVERFLOW.has(ox) || SCROLLING_OVERFLOW.has(oy)
         lay.nodeIndex.push(idx)
+        if (windowTakesOverflow(el, tag)) lay.windowOverflow.push(idx)
         lay.bounds.push([r.left + ctx.offX, r.top + ctx.offY, r.width, r.height])
         lay.styles.push([
           intern(cs.visibility), intern(cs.opacity), intern(ox), intern(oy),

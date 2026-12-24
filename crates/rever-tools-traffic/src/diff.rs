@@ -3,7 +3,8 @@
 use rever_analysis::request_diff::{
     API_BASE_TOP, Change, ChangeType, compute_api_base, diff_requests,
 };
-use rever_core::traffic::ListFilter;
+use rever_core::call_kind::http_address;
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, site_call};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::ToolResult;
 use serde_json::json;
@@ -105,11 +106,11 @@ tool!(
     FindApiBase,
     ToolDef::new(
         "find_api_base",
-        "Analyze captured XHR/Fetch requests and find the most common host+path-prefix combinations — useful to identify the API base URL.",
+        "Analyze the captured API calls (fetch and XHR, form posts, file downloads, event streams, WebSockets) and find the most common host+path-prefix combinations — useful to identify the API base URL.",
         schema(
             json!({
                 "host": prop("string", "Restrict to requests from this host substring"),
-                "limit": limit_prop("Max requests to analyze (default 200)", 500)
+                "limit": limit_prop("Max calls to analyze, newest first (default 200)", 500)
             }),
             &[],
         ),
@@ -121,20 +122,20 @@ fn find_api_base(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let host = args.str("host")?;
     let limit = args.limit(500)?.unwrap_or(200);
     let store = store(ctx);
-    let of = |kind: &str| {
-        store.list(&ListFilter {
-            host: host.map(str::to_owned),
-            method_or_type: Some(kind.to_owned()),
-            limit: Some(limit),
-            ..ListFilter::default()
-        })
-    };
-    let mut all = of("Fetch");
-    all.extend(of("XHR"));
-
-    let urls: Vec<&str> = all.iter().map(|r| r.url.as_str()).collect();
+    let rows = store.list(&ListFilter {
+        host: host.map(str::to_owned),
+        limit: Some(MAX_ENTRIES),
+        ..ListFilter::default()
+    });
+    // A socket counts to the site it was opened from.
+    let urls: Vec<_> = rows
+        .into_iter()
+        .filter(|row| site_call(row).is_some())
+        .take(limit)
+        .map(|row| http_address(&row.url))
+        .collect();
     let candidates = compute_api_base(&urls, API_BASE_TOP);
-    ok_pretty(&json!({ "totalAnalyzed": all.len(), "candidates": candidates }))
+    ok_pretty(&json!({ "totalAnalyzed": urls.len(), "candidates": candidates }))
 }
 
 #[cfg(test)]
@@ -314,13 +315,76 @@ mod tests {
 
         let by_host = call_json(&FindApiBase, &ctx, json!({ "host": "b.test" })).await;
         assert_eq!(by_host["totalAnalyzed"], 1);
-        // The limit applies to each of the two scans.
         let limited = call_json(&FindApiBase, &ctx, json!({ "limit": 1 })).await;
-        assert_eq!(limited["totalAnalyzed"], 2);
+        assert_eq!(limited["totalAnalyzed"], 1);
         assert!(
             call(&FindApiBase, &ctx, json!({ "limit": 501 }))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn api_base_counts_every_kind_of_call_and_no_static_file() {
+        let ctx = ToolContext::for_tests();
+        for (id, method, url, kind, mime) in [
+            (
+                "list",
+                "GET",
+                "https://a.test/v1/shop/items.json",
+                "XHR",
+                "",
+            ),
+            (
+                "form",
+                "POST",
+                "https://a.test/v1/shop/order",
+                "Document",
+                "text/html",
+            ),
+            (
+                "file",
+                "GET",
+                "https://a.test/v1/shop/bill",
+                "Document",
+                "text/csv",
+            ),
+            ("live", "GET", "wss://a.test/v1/shop/live", "WebSocket", ""),
+            (
+                "news",
+                "GET",
+                "https://a.test/v1/shop/news",
+                "Other",
+                "text/event-stream",
+            ),
+            // A page, its files and the browser's own question before a call.
+            (
+                "page",
+                "GET",
+                "https://a.test/v1/shop/page",
+                "Document",
+                "text/html",
+            ),
+            ("icon", "GET", "https://a.test/v1/shop/cart.svg", "XHR", ""),
+            (
+                "words",
+                "GET",
+                "https://a.test/assets/locales/ko.json",
+                "XHR",
+                "",
+            ),
+            ("asks", "OPTIONS", "https://a.test/v1/shop/order", "XHR", ""),
+        ] {
+            let mut patch = request(id, url, method, kind);
+            (patch.status, patch.mime_type) = (Some(200), Some(mime.to_owned()));
+            put(&ctx, patch, 100);
+        }
+        assert_eq!(
+            call_json(&FindApiBase, &ctx, json!({})).await,
+            json!({
+                "totalAnalyzed": 5,
+                "candidates": [{ "base": "https://a.test/v1/shop", "count": 5 }]
+            })
         );
     }
 

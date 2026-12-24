@@ -46,6 +46,12 @@ pub struct Edited;
 
 impl EventEmitter<Edited> for TextInput {}
 
+/// The user put the caret or a selection somewhere: a click, a drag, an arrow key,
+/// Cmd+A. `set_text` and `select_text` do not emit this.
+pub struct CaretMoved;
+
+impl EventEmitter<CaretMoved> for TextInput {}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -98,6 +104,13 @@ impl TextInput {
         self.content = text.into();
         self.selected_range = self.content.len()..self.content.len();
         self.marked_range = None;
+        cx.notify();
+    }
+
+    /// Select the whole text, so that what is typed next replaces it.
+    pub fn select_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
         cx.notify();
     }
 
@@ -214,6 +227,7 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        cx.emit(CaretMoved);
         cx.notify()
     }
 
@@ -253,6 +267,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        cx.emit(CaretMoved);
         cx.notify()
     }
 
@@ -788,16 +803,26 @@ mod tests {
         cx.update(bind_keys);
         let (field, cx) = cx.add_window_view(|_, cx| TextInput::new("", cx));
         let edits = std::rc::Rc::new(std::cell::Cell::new(0));
-        let seen = edits.clone();
+        let moves = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, moved) = (edits.clone(), moves.clone());
         cx.update(|_, cx| {
             cx.subscribe(&field, move |_, _: &Edited, _| seen.set(seen.get() + 1))
                 .detach();
+            cx.subscribe(&field, move |_, _: &CaretMoved, _| {
+                moved.set(moved.get() + 1)
+            })
+            .detach();
         });
         field.update_in(cx, |input, window, cx| {
             window.focus(&input.focus_handle, cx);
             input.set_text("https://a.test/", cx);
+            input.select_text(cx);
         });
+        cx.simulate_keystrokes("cmd-c enter");
+        // What the app does and what moves nothing is no touch by the user.
+        assert_eq!(moves.get(), 0);
         cx.simulate_keystrokes("cmd-a cmd-c left enter");
+        assert!(moves.get() > 0);
         assert_eq!(edits.get(), 0);
         cx.simulate_input("x");
         assert_eq!(edits.get(), 1);

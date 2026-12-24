@@ -23,6 +23,9 @@ use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How many requests one check may take.
+const MOST: usize = 9;
+
 /// A condition payload: the same text but for the compared number, so that the server has
 /// to work it out to tell the true one from the false one. `number` is the captured value
 /// of a parameter that stands in the query without quotes: it stays, so the condition can
@@ -48,7 +51,7 @@ impl Tool for SqliProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "sqli_probe",
-            "Confirm SQL injection at a request parameter. Fires a bare-quote payload (error-based: an error that names a database or driver or has the exact form of one, that comes with the quote each time and not without it) and, when that proves nothing, a nonce arithmetic boolean pair (`z..z' OR 2*3=6-- -` vs `=7`, or `5 AND 2*3=6` when an error that the captured answer does not have comes with any text in the place of a number). When the two answers differ the pair is asked twice more with new numbers: it is confirmed only when the difference follows the condition every time, i.e. the server evaluated the arithmetic. An echo, a new id or a time proves nothing. At most 9 requests. Pass param=<query or form field name> and the tool marks the slot itself. Login/search form fields are the classic carriers. A positive result is data-exfiltration class; record as critical.",
+            "Confirm SQL injection at a request parameter. Fires a bare-quote payload (error-based: an error that names a database or driver or has the exact form of one, that comes with the quote each time and not without it) and, when that proves nothing, a nonce arithmetic boolean pair (`z..z' OR 2*3=6-- -` vs `=7`, or `5 AND 2*3=6` when an error that the captured answer does not have comes with any text in the place of a number, and then the quoted pair too when that shows nothing and the page does not change by itself). When the two answers differ the pair is asked twice more with new numbers: it is confirmed only when the difference follows the condition every time, i.e. the server evaluated the arithmetic. An echo, a new id or a time proves nothing. At most 9 requests. Pass param=<query or form field name> and the tool marks the slot itself. Login/search form fields are the classic carriers. A positive result is data-exfiltration class; record as critical.",
             schema(
                 json!({
                     "requestId": { "type": "string" },
@@ -113,7 +116,8 @@ impl Tool for SqliProbe {
             let mut results: Vec<Value> = Vec::new();
             let mut contexts: Vec<&str> = Vec::new();
             let spec = |text: &str| Ok(apply_payload(&base, text, form_body));
-            let mut unquoted = None;
+            // The ways the value may stand in the query, each with the number it keeps.
+            let mut ways = Vec::new();
             match db_error::when(
                 "'",
                 &nonce,
@@ -126,32 +130,43 @@ impl Tool for SqliProbe {
             .await
             {
                 Ok(Comes::WithBreaker) => contexts.push("error"),
-                Ok(Comes::WithAnyText) => unquoted = number.as_deref(),
-                Ok(Comes::Never) => {}
+                Ok(Comes::WithAnyText(text, out)) if number.is_some() => {
+                    ways.push((number.as_deref(), Rounds::default()));
+                    // A database that a page names is no sign that quotes are missing.
+                    ways.push((None, Rounds::after_false(&text, &out)));
+                }
+                Ok(Comes::WithAnyText(..) | Comes::Never) => ways.push((None, Rounds::default())),
                 Err(error) => return err(error),
             }
 
-            let mut rounds = Rounds::default();
-            let mut texts = vec![(a, b, nonce)];
-            // An error that is proven needs no second proof.
-            while contexts.is_empty()
-                && let Some((pair, truth)) = rounds.next()
-            {
-                // New for each pair, so that no answer can be a copy of an earlier one.
-                if texts.len() == pair {
-                    texts.push((pick_prime(), pick_prime(), random_nonce()));
+            let mut difference = None;
+            let mut first = Some((a, b, nonce));
+            // An error that is proven has no ways left to ask.
+            for (number, mut rounds) in ways {
+                // shortcut: a page that changes by itself takes a request more for the first
+                // way, and then the second one does not fit. Ask it when more are allowed.
+                if difference.is_some() || results.len() + rounds.most() > MOST {
+                    break;
                 }
-                let (a, b, nonce) = &texts[pair];
-                let payload = condition(*a, *b, nonce, unquoted, pair, truth);
-                let out = send(&apply_payload(&base, &payload, form_body), SEND_TIMEOUT).await;
-                results.push(json!({
-                    "context": if truth { "bool-true" } else { "bool-false" },
-                    "status": out.status,
-                    "preview": db_error::preview(&db_error::SQL, &out.body),
-                }));
-                rounds.answered(truth, &[&payload], &out);
+                let mut texts = Vec::new();
+                while let Some((pair, truth)) = rounds.next() {
+                    // New for each pair, so that no answer can be a copy of an earlier one.
+                    if texts.len() == pair {
+                        let new = || (pick_prime(), pick_prime(), random_nonce());
+                        texts.push(first.take().unwrap_or_else(new));
+                    }
+                    let (a, b, nonce) = &texts[pair];
+                    let payload = condition(*a, *b, nonce, number, pair, truth);
+                    let out = send(&apply_payload(&base, &payload, form_body), SEND_TIMEOUT).await;
+                    results.push(json!({
+                        "context": if truth { "bool-true" } else { "bool-false" },
+                        "status": out.status,
+                        "preview": db_error::preview(&db_error::SQL, &out.body),
+                    }));
+                    rounds.answered(truth, &[&payload], &out);
+                }
+                difference = rounds.verdict();
             }
-            let difference = rounds.verdict();
             if difference.is_some() {
                 contexts.push("boolean");
             }

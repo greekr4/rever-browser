@@ -64,7 +64,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "pathwrite",
         owasp: "WSTG-ATHZ:Path Traversal / Arbitrary File Write",
         severity: "critical",
-        check: "저장-후-표시형 폼에서 값이 서버 파일명이 될 만한 필드(name/customer/filename/title 류)를 param 으로 path_write_probe({ requestId, param }) 를 1회 실행한다. 평문 이름 마커는 뜨는데 ../ 이름 마커는 안 뜨면 임의 파일 쓰기 확정: critical.",
+        check: "저장-후-표시형 폼에서 값이 서버 파일명이 될 만한 필드(name/customer/filename/title 류)를 param 으로 path_write_probe({ requestId, param }) 를 1회 실행한다. arbitraryWrite:true 일 때만 임의 파일 쓰기 확정이다: critical. ../ 이름 마커가 한 번 안 보인 것만으로는 기록하지 않는다.",
     },
     VulnCheck {
         id: "crlf",
@@ -130,7 +130,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "host_header",
         owasp: "WSTG-CONF:Host Header Injection",
         severity: "high",
-        check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영이면 medium 로 finding_add 한다.",
+        check: "host_header_probe({ requestId }) 를 1회 실행한다. 캡처 응답에서 요청 호스트가 Location/절대 URL/재설정 링크로 반영되는지 보고, loopback/lab 에서는 X-Forwarded-Host: evil.example 와 Host: evil.example 변형을 raw 소켓으로 1회씩 재생한다. 공격자 호스트가 비밀번호 재설정류 URL 로 반영되면 리셋 링크 포이즈닝(high), 일반 반영은 medium 후보다. 캐시나 메일로 다른 사용자에게 닿는 것을 확인했을 때만 finding_add 한다.",
     },
     VulnCheck {
         id: "csrf",
@@ -148,7 +148,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "xxe",
         owasp: "WSTG-INPV:XML External Entity",
         severity: "high",
-        check: "XML/SOAP 를 받는 엔드포인트(Content-Type 이 application/xml, text/xml, application/soap+xml, +xml 이거나 바디가 XML 선언/DOCTYPE/SOAP 엔벨로프로 시작)면 xxe_probe({ requestId }) 를 1회 실행한다. 인밴드 전용이다(콜라보레이터 미구축이라 아웃오브밴드 유출은 시도하지 않는다). 존재하지 않는 로컬 파일을 가리키는 외부 엔티티 탐지 페이로드를 1회 보내 응답이 확장 참조를 반영하거나 외부 엔티티 로드 실패 오류를 돌려주면 외부 엔티티 해석 확인(high candidate). loopback/lab 타겟이면 /etc/passwd 읽기 페이로드를 1회 더 보내 시그니처가 돌아오면 인밴드 파일 읽기 확정(critical). 두 전송 모두 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. DOCTYPE 거부 오류는 하드닝된 파서로 보고 vulnerable 로 올리지 않는다. XXE 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+        check: "XML/SOAP 를 받는 엔드포인트(Content-Type 이 application/xml, text/xml, application/soap+xml, +xml 이거나 바디가 XML 선언/DOCTYPE/SOAP 엔벨로프로 시작)면 xxe_probe({ requestId }) 를 1회 실행한다. 인밴드 전용이다(콜라보레이터 미구축이라 아웃오브밴드 유출은 시도하지 않는다). 존재하지 않는 로컬 파일을 가리키는 외부 엔티티 탐지 페이로드를 1회 보내 응답이 그 파일 이름이 든 오류나 외부 엔티티 로드 실패 오류를 돌려주면 외부 엔티티 해석 후보(high candidate). loopback/lab 타겟이면 /etc/passwd 읽기 페이로드를 1회 더 보내 시그니처가 돌아오면 인밴드 파일 읽기 확정(critical). 두 전송 모두 다른 액티브 프로브와 같은 capture-not-send 펜스를 지나므로 loopback/lab 이 아니면 상태 변경 요청은 전송되지 않고 기록만 된다. DOCTYPE 거부 오류는 하드닝된 파서로 보고 vulnerable 로 올리지 않는다. XXE 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
     },
     VulnCheck {
         id: "websocket",

@@ -8,7 +8,7 @@
 //! sessions: the scan works out the hosts and the app holds the findings, so it
 //! asks for them with a [`ScanAction`] and the app does it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -19,12 +19,12 @@ use rever_chat_core::provider_notice::Refusal;
 use rever_core::call_kind::call_kind;
 use rever_core::traffic::StoredRequest;
 use rever_scope::fence::is_loopback_host;
-use rever_scope::scope::scope_key;
+use rever_scope::scope::{port_key, scope_key};
 use rever_tool_profile::risky_tools::own_cli_calls;
 use rever_tools_api::tool::ToolDef;
 use rever_tools_browser::explore_ledger::{PAGE_CAP, PageClaim, PageState, page_key as shape_of};
 use rever_tools_browser::explore_share::ExploreShare;
-use rever_tools_redteam::findings::MachineFinding;
+use rever_tools_redteam::findings::{Finding, MachineFinding, merge_reported, reported};
 use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
@@ -38,6 +38,7 @@ mod endpoints;
 mod lab;
 mod log;
 mod novelty;
+mod own_site;
 mod probes;
 mod prompts;
 mod run_log;
@@ -45,25 +46,27 @@ mod run_log;
 pub(crate) use activity::endpoint as activity_endpoint;
 pub use activity::{Activity, ActivityLog, Tag as ActivityTag, clean as clean_line};
 pub(crate) use endpoints::{CapturedRequest, ws_candidates};
+pub use own_site::{asks_for_checks, explore_confirmed, is_own_site, is_real_site};
 pub(crate) use probes::{ProbeOutcomes, run_probes};
 #[cfg(test)]
 pub(crate) use run_log::Scratch;
 
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
-    api_endpoints, capture_note, connected_hosts, merge_query_endpoints, page_key, page_templates,
-    parse_links, path_of, template_masks,
+    api_endpoints, calls_of, capture_note, connected_hosts, merge_query_endpoints, page_key,
+    page_templates, parse_links, path_of, template_masks,
 };
 use log::{
-    finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
+    failed_checks, finding_saved, finding_title, machine_finding, named_tab, shell_summary,
+    short_tag, tool_action,
 };
 use probes::{
     BODY_FIELD_CAP, Probe, ProbePlan, body_fields, by_token_kind, probe_candidate, probe_confirmed,
     probe_fired, probe_plan,
 };
 use prompts::{
-    PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
-    explore_prompt, level_line, path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
+    PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, explore_prompt,
+    path_probe_prompt, throwaway_pass, throwaway_user, worker_prompt,
 };
 
 /// How many workers start at once. The TypeScript pool capped at 8, but eight sessions
@@ -365,10 +368,19 @@ pub(crate) struct LabHostsForTest {
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
+/// [`lab_hosts_for_test`] with `hosts` as the ones the user proved.
+#[cfg(test)]
+pub(crate) fn own_hosts_for_test(hosts: &[&str]) -> LabHostsForTest {
+    let guard = lab_hosts_for_test(&[]);
+    rever_scope::fence::set_owned_hosts(hosts);
+    guard
+}
+
 #[cfg(test)]
 impl Drop for LabHostsForTest {
     fn drop(&mut self) {
         rever_scope::fence::clear_lab_hosts();
+        rever_scope::fence::clear_owned_hosts();
     }
 }
 
@@ -1044,6 +1056,13 @@ pub struct ScanRun {
     /// "readonly" | "probe" | "full" (full = the original "redteam").
     intensity: String,
     aggressive: bool,
+    /// The user said yes to the question about their own site, for this scan only: the
+    /// text that marks what it writes there ([`own_site`]).
+    own_mark: Option<String>,
+    /// What this scan sent to the user's own site.
+    sent: own_site::Sent,
+    /// What the log said about the user's own hosts ([`Self::note_own_host`]).
+    own_notes: BTreeSet<String>,
     phase: Phase,
     /// The sequential phase's turn (auth/discovery/scope/collector/report).
     turn: Option<Turn>,
@@ -1085,6 +1104,8 @@ pub struct ScanRun {
     cuts: Vec<(&'static str, usize, usize)>,
     /// The messages Claude refused, in order.
     refusals: Vec<Refused>,
+    /// The models that answered, in order, and whether one came only after a refusal.
+    models: Vec<(String, bool)>,
     /// The escalation was told that its time is almost over ([`Self::ask_to_save`]).
     told_to_save: bool,
     /// The machine is running the probes and the hidden-path sweep still has to start.
@@ -1114,6 +1135,8 @@ pub struct ScanRun {
     /// One tile per opened tab: what its worker is doing (the tab grid).
     pub tabs: Vec<ScanTab>,
     started: std::time::Instant,
+    /// When the scan ended, well or badly: its clock stands from then on.
+    ended: Option<Instant>,
     /// Only the sessionless `--ui-shot` worker holds the watch clock still.
     pub(crate) ui_shot_time: Option<Instant>,
     stop: bool,
@@ -1233,10 +1256,13 @@ impl ScanRun {
         let aggressive = is_loopback_host(target);
         Self {
             purpose: ScanPurpose::RedTeam,
-            target: target.trim().to_owned(),
+            target: rever_core::address::normalize_address(target),
             pages: Some(pages),
             intensity: intensity.to_owned(),
             aggressive,
+            own_mark: None,
+            sent: Default::default(),
+            own_notes: Default::default(),
             phase: Phase::Auth,
             turn: None,
             pool: Vec::new(),
@@ -1257,6 +1283,7 @@ impl ScanRun {
             probe_fired: Default::default(),
             cuts: Vec::new(),
             refusals: Vec::new(),
+            models: Vec::new(),
             told_to_save: false,
             sweep_pending: false,
             pending_machine_findings: Vec::new(),
@@ -1274,6 +1301,7 @@ impl ScanRun {
             activity: ActivityLog::default(),
             tabs: Vec::new(),
             started: std::time::Instant::now(),
+            ended: None,
             ui_shot_time: None,
             stop: false,
             links_asked: false,
@@ -1360,9 +1388,11 @@ impl ScanRun {
             None if self.explore => EXPLORE_PARALLEL,
             None => *MAX_PARALLEL,
         };
-        // A scan without workers opens all its pages at once, so it keeps a limit.
+        // A scan without workers opens all its pages at once, so it keeps a limit. It
+        // sends no form, so a yes to that ends with it.
         if !self.explore && self.purpose == ScanPurpose::ApiScan {
             self.pages = self.pages.or(Some(WATCH_PAGES));
+            self.own_mark = None;
         }
     }
 
@@ -1372,10 +1402,11 @@ impl ScanRun {
         self.pages.map_or(FRONTIER_LINKS, |max| max as usize)
     }
 
-    /// The tools an explore worker of this scan may call: six on a public target,
-    /// whose capture may hold the user's other sites, seven on a local one.
+    /// The tools an explore worker of this scan may call: six on a real site, whose pages
+    /// steer a model that would read the addresses of the user's other sites with the
+    /// seventh. Seven on a local one.
     pub fn explore_tools(&self) -> &'static [&'static str] {
-        if self.holds_fence() {
+        if is_real_site(&self.target) {
             EXPLORE_TOOLS_PUBLIC
         } else {
             EXPLORE_TOOLS
@@ -1387,9 +1418,11 @@ impl ScanRun {
         self.explore
     }
 
-    /// Whether this scan holds writes back while it runs: an API scan of a public host.
+    /// Whether this scan holds writes back while it runs: an API scan of a public host, or
+    /// of the user's own site without a yes to its question.
     pub fn holds_fence(&self) -> bool {
-        self.purpose == ScanPurpose::ApiScan && holds_write_fence(&self.target)
+        self.purpose == ScanPurpose::ApiScan
+            && (holds_write_fence(&self.target) || self.holds_own_site())
     }
 
     /// What an API scan reports of its map: what the pages called
@@ -1463,7 +1496,7 @@ impl ScanRun {
 
     /// The same-site pages besides the target in one read of the target's links.
     fn start_pages(&self, text: &str) -> Vec<String> {
-        let site = scope_key(&self.target).unwrap_or_default();
+        let site = self.site();
         parse_links(text, &site, self.link_cap() + 1)
             .into_iter()
             .filter(|link| page_key(link) != page_key(&self.target))
@@ -1681,7 +1714,7 @@ impl ScanRun {
         // shortcut: the frontier keeps the typed target's site only, so a target that
         // lands on another registrable domain queues none of its pages. Add the landed
         // site here (and to check_explore's left-site test) when that case matters.
-        let site = scope_key(&self.target).unwrap_or_default();
+        let site = self.site();
         let mut found = 0;
         for link in parse_links(text, &site, FRONTIER_LINKS) {
             if self
@@ -1875,6 +1908,17 @@ impl ScanRun {
             .flatten()
             .filter_map(|url| url::Url::parse(url).ok()?.host_str().map(bare))
             .any(|target| target == bare(host))
+    }
+
+    /// The key of the scanned site, with its port: `https://localhost` can be another app
+    /// than `http://localhost`. It is the target's, or where the target's server moved it on
+    /// the same host.
+    fn site(&self) -> String {
+        let moved = self.landed.as_deref();
+        let at = moved
+            .filter(|url| scope_key(url) == scope_key(&self.target))
+            .unwrap_or(&self.target);
+        port_key(at).unwrap_or_default()
     }
 
     /// The target's tab loaded `url`: a redirect's host is the target's too.
@@ -2219,11 +2263,11 @@ impl ScanRun {
     /// than it may: pages found after the first link read otherwise wait for the
     /// tabs it opened at the start. Tabs still opening and tabs the user closed
     /// count, and a rate limit lowers the cap. After one tab failed to open, no more
-    /// are grown.
+    /// are grown, and none while [`Self::moved_at_work`].
     fn grow_slots(&mut self) {
         let cap = self.parallel.min(EXPLORE_PARALLEL);
         let held = self.slots.len() + self.awaiting_tab.len() + self.retired_slots;
-        if self.stop || self.open_failed || held >= cap {
+        if self.stop || self.open_failed || held >= cap || self.moved_at_work() {
             return;
         }
         let Some(at) = self.next_page(self.without_a_tab()) else {
@@ -2233,6 +2277,19 @@ impl ScanRun {
         self.start_page(&url);
         self.awaiting_tab.insert(url.clone());
         self.explore_actions.push(ScanAction::OpenTab(url));
+    }
+
+    /// Whether a page is explored in a tab that moved when one in front of it closed. Its
+    /// worker goes by the old place, and a tab that opens there would be the same worker to
+    /// the scan and to the ledger. So no tab opens until that page is done.
+    fn moved_at_work(&self) -> bool {
+        let in_queue = self.queue.iter().map(|job| &job.url);
+        self.pool
+            .iter()
+            .filter_map(|turn| turn.url.as_ref())
+            .chain(in_queue)
+            .filter_map(|url| self.tab_of.get(url))
+            .any(|tab| self.share.moved(*tab))
     }
 
     /// Whether a queued page has no tab yet: none holds it, loads it or is opening for it.
@@ -2297,12 +2354,21 @@ impl ScanRun {
     }
 
     fn display_elapsed(&self) -> Duration {
+        // A turn that could not start ends the scan, and the phase after it can go on.
+        let ended = self.ended.filter(|_| !self.running());
         self.ui_shot_time
+            .or(ended)
             .unwrap_or_else(Instant::now)
             .saturating_duration_since(self.started)
     }
 
-    /// Seconds since the scan started (the dialog's live clock).
+    /// End the scan on `phase`, which is [`Phase::Done`] or [`Phase::Failed`].
+    fn end(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.ended = Some(Instant::now());
+    }
+
+    /// Seconds from the scan's start to its end, or until now while it runs.
     pub fn elapsed_secs(&self) -> u32 {
         self.display_elapsed().as_secs() as u32
     }
@@ -2312,7 +2378,8 @@ impl ScanRun {
         &self.intensity
     }
 
-    /// What was typed into the dialog's target field when the scan began.
+    /// What was typed into the dialog's target field when the scan began, with the scheme
+    /// that the browser adds: a port follows from it.
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -2465,18 +2532,17 @@ impl ScanRun {
         let mut candidates = 0;
         let mut told = 0;
         let mut sessions: Vec<(bool, String)> = Vec::new();
-        let mut refused = 0;
-        let mut first_refusal: Option<String> = None;
+        let mut failed: Vec<(&'static str, String)> = Vec::new();
         for ProbePlan {
             endpoint,
             indices,
             judged,
         } in std::mem::take(&mut self.probe_plan)
         {
-            for outcome in indices.iter().filter_map(|at| outcomes.get(*at)) {
-                if let Err(reason) = outcome {
-                    refused += 1;
-                    first_refusal.get_or_insert_with(|| reason.chars().take(160).collect());
+            for &at in &indices {
+                if let Some(Err(reason)) = outcomes.get(at) {
+                    let check = self.probe_checks.get(at).copied().unwrap_or("check");
+                    failed.push((check, reason.chars().take(160).collect()));
                 }
             }
             let mut notes: Vec<String> = Vec::new();
@@ -2510,7 +2576,7 @@ impl ScanRun {
                         .split_once(' ')
                         .unwrap_or(("GET", endpoint.as_str()));
                     let confirmed = hit && probe_confirmed(result);
-                    // The store keeps the first of a check and a site, so hits go first.
+                    // The store keeps the first of a check and an endpoint, so hits go first.
                     let at = if hit {
                         hits
                     } else {
@@ -2547,12 +2613,20 @@ impl ScanRun {
         sessions.truncate(PROBE_CAP);
         self.queue
             .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
-        let first = first_refusal
-            .map(|refusal| format!("; first: {refusal}"))
-            .unwrap_or_default();
+        let (refused, why) = (failed.len(), failed_checks(&failed));
         self.trace(format!(
-            "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed{first}"
+            "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed. {why}"
         ));
+        self.record(
+            "probes",
+            json!({
+                "fired": fired,
+                "candidates": candidates,
+                "endpoints": told,
+                "failed": refused,
+                "why": why,
+            }),
+        );
     }
 
     /// Keeps what a jwt_probe reported at `endpoint`, one finding for each kind of token.
@@ -2581,10 +2655,12 @@ impl ScanRun {
             .saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
     }
 
-    /// The store holds `stored` findings of this scan as it ends. The count while it runs
-    /// only goes up, so a finding a worker removed again was still in it.
-    pub fn findings_stored(&mut self, stored: usize) {
-        self.findings = u32::try_from(stored).unwrap_or(u32::MAX);
+    /// The store holds the records `stored` of this scan as it ends. From here on the scan
+    /// counts what its reports list. The count while it runs only goes up, by the record: a
+    /// finding a worker removed again was still in it, and one of two workers twice.
+    pub fn findings_stored(&mut self, stored: &[Finding]) {
+        let listed = merge_reported(reported(stored)).merged.len();
+        self.findings = u32::try_from(listed).unwrap_or(u32::MAX);
     }
 
     /// Log the first `revb` call that could not start, once per scan.
@@ -2752,14 +2828,17 @@ impl ScanRun {
                     // persisted nothing yet still bumped the count.
                     turn.outcome.pending_cli = !calls.is_empty();
                     turn.calls = turn.calls.saturating_add(1);
-                    // A worker acts on its own tab only: a browser call naming another
-                    // tab, or none (the shown tab), ends it before it acts again.
+                    // A worker acts on its own tab and the windows it opened only: a
+                    // browser call naming another tab, or none (the shown tab), ends it
+                    // before it acts again.
                     // shortcut: the call that names it already ran; refusing it needs
                     // the worker's tab on the tool path.
                     if self.explore && !turn.done {
                         let own = turn.url.as_ref().and_then(|url| self.tab_of.get(url));
                         let stray = calls.iter().any(|(tool, args)| {
-                            tool.starts_with("browser_") && named_tab(args.as_ref()).as_ref() != own
+                            tool.starts_with("browser_")
+                                && named_tab(args.as_ref()).map(|tab| self.share.owner_of(tab))
+                                    != own.copied()
                         });
                         if stray {
                             self.turn_log(
@@ -2881,6 +2960,7 @@ impl ScanRun {
                     }
                 }
                 AgentEvent::Refusal(refusal) => self.refused(turn, refusal),
+                AgentEvent::Model(model) => self.answers(turn, model),
                 AgentEvent::Done => {
                     self.flush_text(turn);
                     turn.done = true;
@@ -2933,9 +3013,15 @@ impl ScanRun {
             .rfind(|known| known.worker == turn.id && !known.over);
         let (step, line) = match known {
             Some(_) if refusal == bare => return,
-            Some(known) if known.refusal == bare => {
-                known.refusal = refusal.clone();
-                (known.step, refusal_why(Lang::En, &refusal))
+            Some(known)
+                if known.refusal.category.is_none()
+                    && (known.refusal.model.is_none()
+                        || refusal.model.is_none()
+                        || known.refusal.model == refusal.model) =>
+            {
+                known.refusal.category = refusal.category.clone();
+                known.refusal.model = refusal.model.clone().or(known.refusal.model.take());
+                (known.step, refusal_why(Lang::En, &known.refusal))
             }
             _ => {
                 let step = self.step_of(turn);
@@ -2959,6 +3045,35 @@ impl ScanRun {
             }),
         );
         self.turn_log(turn, LineKind::Error, line);
+    }
+
+    /// `model` answers in `turn` from here on.
+    fn answers(&mut self, turn: &Turn, model: String) {
+        let mut refused = self.refusals.iter_mut().filter(|it| it.worker == turn.id);
+        let took_over = match refused.next_back() {
+            // The CLI does not always say which model it went on with.
+            Some(last) if !last.over => {
+                last.refusal.model.get_or_insert_with(|| model.clone());
+                true
+            }
+            last => last.is_some(),
+        };
+        self.record(
+            "model",
+            json!({ "worker": worker_name(turn.id), "model": model }),
+        );
+        if !self.models.iter().any(|(known, _)| *known == model) {
+            self.models.push((model, took_over));
+        }
+    }
+
+    /// The models that really answered, as the report names them. `None` when none did.
+    pub fn answered_by(&self) -> Option<String> {
+        let names = self.models.iter().map(|(model, took_over)| {
+            let after = if *took_over { " after a refusal" } else { "" };
+            format!("{model}{after}")
+        });
+        Some(names.collect::<Vec<_>>().join(" and ")).filter(|names| !names.is_empty())
     }
 
     /// What `turn` was started for ([`Self::begin_worker`]).
@@ -3229,7 +3344,11 @@ impl ScanRun {
                 let stopped = self.turn_was_stopped();
                 let failure = self.turn_failure();
                 let text = self.take_turn_text();
-                let site = scope_key(&self.target).unwrap_or_default();
+                self.landed = captured
+                    .iter()
+                    .filter(|request| page_key(&request.url) == page_key(&self.target))
+                    .find_map(|request| request.moved_to.clone());
+                let site = self.site();
                 self.links = parse_links(&text, &site, self.link_cap());
                 if self.links.is_empty() {
                     if !stopped && (failure.is_some() || !text.contains('[')) {
@@ -3307,7 +3426,7 @@ impl ScanRun {
                         self.trace("phase escalate");
                         self.start_turn(
                             spawn,
-                            &escalate_prompt(),
+                            &self.escalation(),
                             Some(ESCALATE_DEADLINE),
                             "escalate",
                         );
@@ -3553,6 +3672,13 @@ impl ScanRun {
             });
             let (prompt, label) = if self.phase == Phase::ProbeWorkers {
                 let (method, rest) = url.split_once(' ').unwrap_or(("GET", url.as_str()));
+                // Where the checks may go, only what may be sent again is named.
+                let replayable = self.replayable(captured);
+                let captured = if self.checks_at(url, &replayable) {
+                    &*replayable
+                } else {
+                    captured
+                };
                 // After the machine ran its probes, the model is asked for what is left.
                 let checklist = if self.intensity == "full" {
                     match self.probe_fired.get(url) {
@@ -3572,7 +3698,7 @@ impl ScanRun {
                 (
                     format!(
                         "{PROBE_PROMPT}\n\n{}\n대상: {url}\n{}\n{}{tail}",
-                        level_line(&self.intensity, self.aggressive),
+                        self.level_for(url, captured),
                         capture_note(method, rest, captured),
                         self.probe_notes
                             .get(url)
@@ -3583,18 +3709,18 @@ impl ScanRun {
             } else if self.explore {
                 let site = scope_key(&self.target).unwrap_or_default();
                 (
-                    explore_prompt(
+                    self.with_forms(explore_prompt(
                         tab.unwrap_or_default(),
                         url,
                         &site,
                         self.explore_tools(),
                         url == &self.target,
-                    ),
+                    )),
                     Some(short_tag(url)),
                 )
             } else {
                 (
-                    worker_prompt(tab, url, self.aggressive),
+                    worker_prompt(tab, url, self.disposable()),
                     Some(short_tag(url)),
                 )
             };
@@ -3649,15 +3775,15 @@ impl ScanRun {
     fn pump_api_discover(&mut self, actions: &mut Vec<ScanAction>) {
         if self.opened.is_empty() {
             // The scan panel and its log are English whatever the app's language.
-            self.log(
-                LineKind::Phase,
-                Lang::En.t(if self.holds_fence() {
+            let writes = self.forms_line().unwrap_or_else(|| {
+                let key = if self.holds_fence() {
                     "scan.log.writesHeld"
                 } else {
                     "scan.log.writesLocal"
-                }),
-                None,
-            );
+                };
+                Lang::En.t(key).to_owned()
+            });
+            self.log(LineKind::Phase, writes, None);
             self.log(
                 LineKind::Phase,
                 format!("API discovery: {}", self.target),
@@ -3737,7 +3863,12 @@ impl ScanRun {
         // The target has its tab. The next pages get one each up to the pool's size:
         // a page of a template nobody started on before the sibling of one that has.
         let target = self.target.clone();
-        for _ in 1..self.agent_slots() {
+        let tabs = if self.moved_at_work() {
+            1
+        } else {
+            self.agent_slots()
+        };
+        for _ in 1..tabs {
             let awaiting: Vec<String> = self.awaiting_tab.iter().cloned().collect();
             let other = |job: &Job| job.url != target && !awaiting.contains(&job.url);
             let Some(at) = self.next_page(other) else {
@@ -3797,15 +3928,14 @@ impl ScanRun {
     }
 
     fn start_discovery(&mut self, spawn: &mut Spawner) {
-        let site = scope_key(&self.target).unwrap_or_default();
-        let scope_host = url::Url::parse(&self.target)
-            .map(|parsed| parsed.host_str().unwrap_or_default().to_owned())
-            .unwrap_or_else(|_| self.target.clone());
+        // The scope that the app set at the start, with its port: 127.0.0.1 alone would
+        // open every port.
+        let site = port_key(&self.target).unwrap_or_else(|| self.target.clone());
         self.log(LineKind::Phase, format!("Discovery phase: {site}"), None);
         self.trace("phase discovery");
         self.start_turn(
             spawn,
-            &discovery_prompt(&self.target, &scope_host, self.link_cap() as u32),
+            &discovery_prompt(&self.target, &site, self.link_cap() as u32),
             Some(DISCOVERY_DEADLINE),
             "discovery",
         );
@@ -3817,6 +3947,24 @@ impl ScanRun {
         url::Url::parse(&self.target)
             .map(|parsed| parsed.origin().ascii_serialization())
             .unwrap_or_else(|_| self.target.clone())
+    }
+
+    /// Put the calls of the endpoints to probe in the scan's map, also those a page made
+    /// before the scan: the report shows what the scan worked on. A call counts once.
+    fn take_in(&mut self, endpoints: &[String], captured: &[CapturedRequest]) {
+        let site = self.site();
+        let mut capture = self.capture.lock().unwrap();
+        // Oldest first, as the pages called them.
+        for call in calls_of(endpoints, captured, &site).rev() {
+            capture.take_in(&rever_core::traffic::StoredRequest {
+                request_id: call.request_id.clone(),
+                method: call.method.clone(),
+                url: call.url.clone(),
+                resource_type: call.resource_type.clone(),
+                status: call.status,
+                ..Default::default()
+            });
+        }
     }
 
     fn enter_workers(
@@ -3856,7 +4004,10 @@ impl ScanRun {
         captured: &[CapturedRequest],
         actions: &mut Vec<ScanAction>,
     ) {
-        let site = scope_key(&self.target).unwrap_or_default();
+        for request in captured {
+            self.note_own_host(request.tab_id, &request.url);
+        }
+        let site = self.site();
         let mut endpoints = api_endpoints(captured, &site, usize::MAX);
         endpoints = merge_query_endpoints(endpoints, &self.links, usize::MAX);
         // Where a probe is really sent (a disposable target), the machine runs the
@@ -3869,6 +4020,7 @@ impl ScanRun {
         };
         self.cut("scan.cut.endpoints", endpoints.len(), cap);
         endpoints.truncate(cap);
+        self.take_in(&endpoints, captured);
         if endpoints.is_empty() {
             self.unanswered(
                 "collect",
@@ -3885,6 +4037,8 @@ impl ScanRun {
         // 2026-11-30 sixteen sessions of four minutes each added two findings, and the
         // scan did not end inside thirty minutes.
         if machine {
+            let captured = &*self.replayable(captured);
+            let endpoints = self.queue_unproven(endpoints, captured);
             for endpoint in &endpoints {
                 let fields = body_fields(endpoint, captured);
                 self.cut("scan.cut.fields", fields, BODY_FIELD_CAP);
@@ -3927,9 +4081,8 @@ impl ScanRun {
         }
     }
 
-    /// What the reports of the scan say above its findings, a few sentences each: what
-    /// Claude refused, and what a cap left out.
-    pub fn notes(&self, lang: Lang) -> Vec<String> {
+    /// What Claude refused in this scan and which model went on, a line for each step.
+    fn refusal_notes(&self, lang: Lang) -> Vec<String> {
         // Workers of one step that met the same refusal share a line.
         let mut refused: Vec<(&Refused, usize)> = Vec::new();
         for one in &self.refusals {
@@ -3941,14 +4094,20 @@ impl ScanRun {
                 None => refused.push((one, 1)),
             }
         }
-        let refused = refused
+        refused
             .iter()
-            .map(|(one, times)| refusal_line(lang, one.step, &one.refusal, *times));
+            .map(|(one, times)| refusal_line(lang, one.step, &one.refusal, *times))
+            .collect()
+    }
+
+    /// What the reports of the scan say above its findings, a few sentences each: what
+    /// Claude refused, and what a cap left out.
+    pub fn notes(&self, lang: Lang) -> Vec<String> {
         let cuts = self
             .cuts
             .iter()
             .map(|&(key, left, cap)| cut_line(lang, key, left, cap));
-        refused.chain(cuts).collect()
+        self.refusal_notes(lang).into_iter().chain(cuts).collect()
     }
 
     /// Start the endpoint probes that are queued, and the hidden-path sweep.
@@ -3965,7 +4124,7 @@ impl ScanRun {
             let origin = url::Url::parse(&self.target)
                 .map(|parsed| parsed.origin().ascii_serialization())
                 .unwrap_or_else(|_| self.target.clone());
-            let site = scope_key(&self.target).unwrap_or_default();
+            let site = port_key(&self.target).unwrap_or_default();
             let prompt = self.with_cards(path_probe_prompt(&origin, &site));
             let id = self.begin_worker("path_sweep", &origin, Some("scan"));
             if let Err(error) = Turn::spawn_into(
@@ -4052,21 +4211,19 @@ impl ScanRun {
                     }
                 };
                 self.log(LineKind::Phase, done, None);
-                if !self.refusals.is_empty() {
-                    let refused = self.refusals.len().to_string();
-                    let line = Lang::En.t("scan.end.refused").replace("{n}", &refused);
+                for line in self.refusal_notes(Lang::En) {
                     self.log(LineKind::Phase, line, None);
                 }
                 self.trace(format!(
                     "done findings={} warnings={}",
                     self.findings, self.warnings
                 ));
-                self.phase = Phase::Done;
+                self.end(Phase::Done);
             }
             Err(error) => {
                 self.log(LineKind::Error, error.clone(), None);
                 self.trace(format!("failed {error}"));
-                self.phase = Phase::Failed(error);
+                self.end(Phase::Failed(error));
             }
         }
         vec![ScanAction::CloseScanTabs]
@@ -4114,7 +4271,7 @@ impl ScanRun {
                 eprintln!("[scan] turn spawn failed: {error}");
                 self.spawn_failed(id, &error);
                 self.log(LineKind::Error, error, None);
-                self.phase = Phase::Failed("could not start a session".into());
+                self.end(Phase::Failed("could not start a session".into()));
                 self.trace("failed could not start a session");
             }
         }
@@ -4185,6 +4342,7 @@ impl ScanRun {
         self.record(
             "scan_start",
             json!({
+                "version": env!("CARGO_PKG_VERSION"),
                 "purpose": purpose,
                 "target": self.target,
                 "pages": self.pages,
@@ -4225,7 +4383,8 @@ impl ScanRun {
             "scan_end",
             json!({
                 "reason": reason,
-                "secs": self.started.elapsed().as_secs(),
+                "models": self.answered_by(),
+                "secs": self.elapsed_secs(),
                 "pages_opened": self.opened.len(),
                 "pages_done": pages_done,
                 "pages_skipped": pages_skipped,
@@ -4638,6 +4797,7 @@ mod tests {
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            is_call: true,
             body: None,
             response_acao: None,
             authorization: None,
@@ -4647,6 +4807,9 @@ mod tests {
             cache_poison_relevant: false,
             response_proxy: false,
             initiator: None,
+            moved_to: None,
+            tab_id: None,
+            server_action: false,
         }
     }
 
@@ -4875,16 +5038,16 @@ mod tests {
             "https://shop.example.test/img/7.jpg?v=7",
             Some(200),
         );
-        image.resource_type = "Image".to_owned();
+        (image.resource_type, image.is_call) = ("Image".to_owned(), false);
         let mut page = api_call("r2", "GET", "https://shop.example.test/cart", Some(200));
-        page.resource_type = "Document".to_owned();
+        (page.resource_type, page.is_call) = ("Document".to_owned(), false);
         let mut search = api_call(
             "r3",
             "GET",
             "https://shop.example.test/search?q=x",
             Some(200),
         );
-        search.resource_type = "Document".to_owned();
+        (search.resource_type, search.is_call) = ("Document".to_owned(), false);
         let other = api_call("r4", "GET", "https://other.test/api/x", Some(200));
         // A page load is probed only when it carries something to test.
         assert_eq!(
@@ -6025,6 +6188,63 @@ mod tests {
         assert_eq!(probe_fired(race), Some(true));
     }
 
+    /// The page the scan starts on was open before it, in a tab that is not the scan's.
+    /// Its calls are what the checks run on, so they are in the map of the report.
+    #[test]
+    fn the_calls_the_checks_run_on_are_in_the_map_of_the_scan() {
+        // A page and a part of a page, which are no calls.
+        let of = |kind: &str, call: CapturedRequest| CapturedRequest {
+            resource_type: kind.to_owned(),
+            is_call: false,
+            ..call
+        };
+        let captured = [
+            of(
+                "Document",
+                api_call("8", "GET", "http://localhost:8099/search?q=x", Some(200)),
+            ),
+            // The scan tests no address that only answered 404.
+            api_call("7", "GET", "http://localhost:8099/api/gone", Some(404)),
+            // Another project of the owner, and a picture.
+            api_call("5", "GET", "http://localhost:3000/api/private", Some(200)),
+            of(
+                "Image",
+                api_call("4", "GET", "http://localhost:8099/a?w=1", Some(200)),
+            ),
+            api_call("3", "POST", "http://localhost:8099/api/pay", Some(201)),
+            api_call("2", "GET", "http://localhost:8099/api/orders/8", Some(403)),
+            api_call("1", "GET", "http://localhost:8099/api/orders/7", Some(200)),
+        ];
+        for intensity in ["readonly", "full"] {
+            let mut scan = ScanRun::new("http://localhost:8099/", 1, intensity);
+            let mut spawn = |_: &str| Err("no session in a test".to_owned());
+            scan.enter_workers(&mut spawn, &captured, &mut Vec::new());
+            // A scan that tests nothing has only what its own pages call.
+            assert!(scan.capture.lock().unwrap().map.sorted().is_empty());
+            scan.enter_probes(&mut spawn, &captured, &mut Vec::new());
+            scan.refresh_site_endpoints(false);
+            assert_eq!(scan.site_endpoints(), 3, "{intensity}");
+            let map = scan.capture.lock().unwrap().map.sorted();
+            let rows: Vec<_> = map
+                .iter()
+                .map(|ep| {
+                    (
+                        ep.method.as_str(),
+                        ep.path.as_str(),
+                        ep.count,
+                        &ep.statuses[..],
+                    )
+                })
+                .collect();
+            let expected: [(&str, &str, usize, &[u16]); 3] = [
+                ("GET", "/api/orders/:id", 2, &[200, 403]),
+                ("POST", "/api/pay", 1, &[201]),
+                ("GET", "/search", 1, &[200]),
+            ];
+            assert_eq!(rows, expected, "{intensity}");
+        }
+    }
+
     #[test]
     fn an_endpoint_where_a_probe_fired_gets_a_model_probe_and_the_others_none() {
         let mut scan = ScanRun::new("http://a.test/", 4, "full");
@@ -6053,6 +6273,39 @@ mod tests {
         let before = queued(&scan);
         scan.set_probe_outcomes(vec![Ok(r#"{"brokenAuth": true}"#.to_owned())]);
         assert_eq!(queued(&scan), before);
+    }
+
+    #[test]
+    fn the_scan_log_says_why_each_check_failed() {
+        let dir = Scratch::new("failed-checks");
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        scan.open_run_log(dir.path(), "ClaudeCode test-model");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://a.test/a".to_owned(),
+            indices: vec![0, 1, 2, 3],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["noauth", "sqli", "bola", "bola"];
+        let no_session = || Err("no alternate-tenant session".to_owned());
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            Ok(r#"{"brokenAuth": false}"#.to_owned()),
+            Err("the page is closed".to_owned()),
+            no_session(),
+            no_session(),
+        ]);
+        let path = scan.close_run_log(0, 0).expect("the scan had a log");
+        let log = std::fs::read_to_string(path).unwrap();
+        let probes: Value = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|line: &Value| line["event"] == "probes")
+            .expect("the checks are in the log");
+        assert_eq!(probes["failed"], 3);
+        assert_eq!(
+            probes["why"],
+            "sqli: the page is closed | bola (2 times): no alternate-tenant session"
+        );
     }
 
     /// A jwt_probe result with one candidate row of `tag` for a token of `kind`.
@@ -6550,6 +6803,60 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_sends_the_machine_checks_to_the_proven_host_only() {
+        let _own = own_hosts_for_test(&["notes.own-site.test"]);
+        let target = "https://notes.own-site.test/";
+        let call = |url: &str| {
+            CapturedRequest::from(&StoredRequest {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                status: Some(200),
+                resource_type: "XHR".to_owned(),
+                ..StoredRequest::default()
+            })
+        };
+        let captured = [
+            call("https://notes.own-site.test/api/notes?id=7"),
+            call("https://api.own-site.test/v1/users?id=7"),
+        ];
+        // Nobody said yes: model workers get both, and the machine sends nothing.
+        let mut scan = ScanRun::new(target, 4, "full");
+        scan.phase = Phase::Workers;
+        let (_, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &captured);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(scan.phase, Phase::ProbeWorkers);
+        assert_eq!(scan.queue.len(), 2);
+
+        let mut scan = ScanRun::new(target, 4, "full");
+        scan.allow_own_site();
+        scan.phase = Phase::Workers;
+        let (asked, mut spawn) = asking();
+        let actions = scan.pump(&mut spawn, &captured);
+        let [ScanAction::RunProbes(probes)] = &actions[..] else {
+            panic!("{actions:?}");
+        };
+        assert!(!probes.is_empty());
+        assert!(
+            probes
+                .iter()
+                .all(|probe| probe.endpoint == "GET https://notes.own-site.test/api/notes?id=7"),
+            "{probes:?}"
+        );
+        // The other host of the domain gets the model worker of a scan without the yes.
+        let outcomes = vec![Ok("{}".to_owned()); probes.len()];
+        scan.set_probe_outcomes(outcomes);
+        scan.pump(&mut spawn, &captured);
+        scan.pump(&mut spawn, &captured);
+        let asked = asked.borrow();
+        let other = asked
+            .iter()
+            .find(|prompt| prompt.contains("대상: GET https://api.own-site.test/v1/users"))
+            .unwrap_or_else(|| panic!("{asked:?}"));
+        assert!(other.contains("변형 요청 최대 1개"), "{other}");
+    }
+
+    #[test]
     fn the_hidden_path_sweep_starts_once_whichever_way_ran_the_probes() {
         let url = "http://127.0.0.1:8780/";
         // A model runs every probe (off loopback): the sweep starts with them, once.
@@ -6641,10 +6948,118 @@ mod tests {
         );
     }
 
+    /// `localhost` as an entry of the scope opens every port of this computer.
+    #[test]
+    fn a_connected_host_on_its_default_port_is_named_with_it() {
+        let site = scope_key("http://localhost:3000/").unwrap();
+        let store = [
+            called_from("1", "http://localhost/v1/x", "http://localhost:3000"),
+            called_from("2", "https://127.0.0.1/v1/y", "http://localhost:3000"),
+            called_from("3", "http://localhost:3000/z", "http://localhost:3000"),
+        ];
+        assert_eq!(
+            connected_hosts(&store, &site),
+            ["localhost:3000", "localhost:443", "localhost:80"]
+        );
+    }
+
+    /// The app widens the limit of the scan by what this answers.
+    #[test]
+    fn the_other_default_port_of_a_host_is_another_app() {
+        let row = |url: &str, from: &str, moved: Option<&str>| {
+            let header = |name: &str, value: &str| {
+                rever_core::traffic::Headers::from([(name.to_owned(), value.to_owned())])
+            };
+            CapturedRequest::from(&StoredRequest {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                resource_type: if moved.is_some() { "Document" } else { "XHR" }.to_owned(),
+                status: Some(if moved.is_some() { 301 } else { 200 }),
+                request_headers: Some(header("Referer", from)),
+                response_headers: moved.map(|to| header("Location", to)),
+                ..Default::default()
+            })
+        };
+        let call = |url: &str, from: &str| row(url, from, None);
+        for (target, captured, hosts, endpoints) in [
+            (
+                "https://localhost/",
+                vec![
+                    call("https://localhost/api/a", "https://localhost/"),
+                    call("https://localhost:6000/api/b", "https://localhost/x"),
+                    call("http://localhost/api/other", "http://localhost/"),
+                    call("http://localhost:5000/api/other", "http://localhost/"),
+                ],
+                vec!["localhost:443", "localhost:6000"],
+                2,
+            ),
+            (
+                "http://10.0.0.5/",
+                vec![
+                    call("http://10.0.0.5/api/a", "http://10.0.0.5/"),
+                    call("https://10.0.0.5/api/other", "https://10.0.0.5/"),
+                ],
+                vec!["10.0.0.5:80"],
+                1,
+            ),
+            // The server of the target moved it there itself.
+            (
+                "http://localhost/",
+                vec![
+                    call("https://localhost/api/a", "https://localhost/"),
+                    row("http://localhost/", "", Some("https://localhost/")),
+                ],
+                vec!["localhost:443"],
+                1,
+            ),
+            // To another port is to another app, as with a port in the target.
+            (
+                "http://localhost/",
+                vec![
+                    call("http://localhost:5000/api/other", "http://localhost:5000/"),
+                    row("http://localhost/", "", Some("http://localhost:5000/")),
+                    call("http://localhost/api/a", "http://localhost/"),
+                ],
+                vec!["localhost:80"],
+                1,
+            ),
+            // A public host is one site on both.
+            (
+                "http://shop.test/",
+                vec![
+                    call("http://shop.test/api/a", "http://shop.test/"),
+                    call("https://shop.test/api/b", "https://shop.test/"),
+                ],
+                vec!["shop.test"],
+                2,
+            ),
+        ] {
+            let mut scan = ScanRun::new(target, 4, "full");
+            scan.phase = Phase::Discovery;
+            let mut turn = turn_with(None, Instant::now());
+            turn.done = true;
+            scan.turn = Some(turn);
+            let mut spawn = |_: &str| Err(String::from("no CLI in a test"));
+            let opened: Vec<String> = scan
+                .pump(&mut spawn, &captured)
+                .into_iter()
+                .filter_map(|action| match action {
+                    ScanAction::AddScopeHosts(hosts) => Some(hosts),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(opened, hosts, "{target}");
+            let found = api_endpoints(&captured, &scan.site(), 30);
+            assert_eq!(found.len(), endpoints, "{target} {found:?}");
+            assert!(!found.iter().any(|endpoint| endpoint.contains("other")));
+        }
+    }
+
     /// A call the page at `from` sent to `url`, as its `Origin` header names it.
     fn called_from(id: &str, url: &str, from: &str) -> CapturedRequest {
         CapturedRequest {
-            initiator: scope_key(from),
+            initiator: port_key(from),
             ..api_call(id, "GET", url, Some(200))
         }
     }
@@ -6744,6 +7159,7 @@ mod tests {
 
     #[test]
     fn level_line_follows_mode_and_one_shot_flag() {
+        use super::prompts::level_line;
         assert!(level_line("probe", true).contains("payload_probe/path_probe/crlf_test 금지"));
         assert!(level_line("full", true).contains("적응 재시도"));
         assert!(level_line("full", false).contains("변형 요청 최대 1개"));
@@ -6894,14 +7310,40 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_scan_counts_the_findings_the_store_holds() {
+    fn the_end_of_a_scan_counts_the_findings_its_report_lists() {
+        let record = |id: &str, url: &str, status: &str| {
+            let fields = json!({
+                "id": id, "title": format!("SQL injection: GET {url}"), "severity": "high",
+                "category": "vuln", "status": status, "requestId": url,
+                "url": format!("http://127.0.0.1:8099{url}"),
+            });
+            Finding(fields.as_object().cloned().unwrap())
+        };
+        // A session and a check recorded the same one, and one turned out to be nothing.
+        let stored = [
+            record("a", "/api/cart", "validated"),
+            record("b", "/api/cart", "candidate"),
+            record("c", "/api/orders", "candidate"),
+            record("d", "/api/me", "false_positive"),
+        ];
         let mut scan = ScanRun::new("http://127.0.0.1:8099/", 5, "full");
-        scan.machine_findings_saved(35);
-        // Two of them were removed again while it ran.
-        scan.findings_stored(33);
+        // One more was removed again while it ran.
+        scan.machine_findings_saved(5);
+        scan.findings_stored(&stored);
         scan.set_report(Ok("report".to_owned()), Lang::En);
-        assert_eq!(scan.findings, 33);
-        assert_eq!(scan.log.last().unwrap().text, "Done: 33 finding(s)");
+        assert_eq!(scan.findings, 2);
+        assert_eq!(scan.log.last().unwrap().text, "Done: 2 finding(s)");
+        let html = rever_scan_report::render(&crate::scan_report::report_input(
+            Default::default(),
+            scan.target(),
+            &[],
+            &[],
+            &[],
+            stored.to_vec(),
+            scan.report.clone(),
+        ));
+        assert!(html.contains("<b>1</b><span>Confirmed</span>"), "{html}");
+        assert!(html.contains("<b>1</b><span>To verify</span>"), "{html}");
     }
 
     #[test]
@@ -7160,8 +7602,44 @@ cat > /dev/null
             log[log.len() - 2..],
             [
                 "Done: 0 finding(s) (1 warning(s))",
-                "Claude refused 1 message(s). The report says in which step."
+                "Claude refused 1 message(s) in the escalation step. The reason was cyber. \
+                 claude-opus-4-8 answered from then on."
             ]
+        );
+    }
+
+    #[test]
+    fn the_report_names_the_models_that_answered() {
+        // A CLI that only says that a message was refused, and then goes on.
+        let (_bin, session) = stand_in(
+            "models",
+            r#"read -r prompt
+cat <<'END'
+{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-opus-5-6"}}}
+{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"Looking"}]}}
+{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Notice"}]}}
+{"type":"system","subtype":"informational","content":"Opus 5.6's safeguards stopped the response above"}
+{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-opus-4-8"}}}
+{"type":"assistant","message":{"model":"claude-opus-4-8","content":[{"type":"text","text":"Going on"}]}}
+{"type":"result","subtype":"success"}
+END
+cat > /dev/null
+"#,
+        );
+        assert_eq!(
+            ScanRun::new("http://a.test/", 1, "full").answered_by(),
+            None
+        );
+        let mut scan = escalate_with(session, Duration::ZERO);
+        assert_eq!(
+            scan.answered_by().as_deref(),
+            Some("claude-opus-5-6 and claude-opus-4-8 after a refusal")
+        );
+        scan.set_report(Ok("# report".to_owned()), Lang::En);
+        assert_eq!(
+            scan.log.last().unwrap().text,
+            "Claude refused 1 message(s) in the escalation step. claude-opus-4-8 answered from \
+             then on."
         );
     }
 
@@ -7216,6 +7694,32 @@ done
                 "Claude refused 1 message(s) in the endpoint step."
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_of_the_model_that_took_over_is_a_new_one() {
+        let of = |category: Option<&str>, model: Option<&str>| Refusal {
+            category: category.map(str::to_owned),
+            model: model.map(str::to_owned),
+        };
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        scan.missions = vec!["probe"];
+        let mut turn = turn_with(None, Instant::now());
+        turn.id = 1;
+        let lines = [
+            of(None, Some("model-b")),
+            of(Some("cyber"), None),
+            of(Some("cyber"), Some("model-c")),
+        ];
+        scan.apply_events(&mut turn, lines.map(AgentEvent::Refusal).into());
+        let refusals: Vec<&Refusal> = scan.refusals.iter().map(|one| &one.refusal).collect();
+        assert_eq!(
+            refusals,
+            [
+                &of(Some("cyber"), Some("model-b")),
+                &of(Some("cyber"), Some("model-c")),
+            ]
+        );
     }
 
     #[test]
@@ -7276,6 +7780,27 @@ done
             scan.notes(Lang::Ko)[2],
             "점검하지 못한 엔드포인트가 4개 있습니다. 한 번에 최대 100개까지 점검합니다."
         );
+    }
+
+    #[test]
+    fn the_clock_of_a_scan_stands_once_the_scan_ended() {
+        for report in [
+            Ok("# report".to_owned()),
+            Err("no space on the disk".to_owned()),
+        ] {
+            let mut scan = ScanRun::new("http://a.test/", 4, "readonly");
+            scan.started -= Duration::from_secs(90);
+            let clock = |scan: &ScanRun| {
+                std::thread::sleep(Duration::from_millis(2));
+                scan.display_elapsed()
+            };
+            assert_ne!(clock(&scan), clock(&scan), "a scan that runs");
+            scan.set_report(report, Lang::En);
+            assert_eq!(clock(&scan), clock(&scan), "{:?}", scan.phase);
+            assert_eq!(scan.elapsed_secs(), 90);
+            scan.phase = Phase::Escalate;
+            assert_ne!(clock(&scan), clock(&scan), "a scan that went on");
+        }
     }
 
     #[test]
@@ -7418,6 +7943,7 @@ done
             status,
             request_id: id.to_owned(),
             resource_type: "XHR".to_owned(),
+            is_call: true,
             body: None,
             response_acao: None,
             authorization: None,
@@ -7427,6 +7953,9 @@ done
             cache_poison_relevant: false,
             response_proxy: false,
             initiator: None,
+            moved_to: None,
+            tab_id: None,
+            server_action: false,
         }
     }
 
@@ -7470,6 +7999,26 @@ done
         assert!(!told.contains("ui_crawl({"));
         let untold = worker_prompt(None, "http://a.test/x", false);
         assert!(untold.contains("browser_tabs("));
+    }
+
+    #[test]
+    fn the_scope_of_the_discovery_prompt_is_the_one_the_app_set() {
+        for (target, scope) in [
+            ("http://127.0.0.1:8099/shop", "localhost:8099"),
+            ("http://localhost/shop", "localhost:80"),
+            ("localhost", "localhost:80"),
+            ("https://shop.a.test/x", "a.test"),
+        ] {
+            let mut scan = ScanRun::new(target, 4, "full");
+            let mut asked = String::new();
+            scan.start_discovery(&mut |prompt: &str| {
+                asked = prompt.to_owned();
+                Err(String::from("no CLI in a test"))
+            });
+            let hosts = asked.split_once("scope_set({ hosts: [\"").unwrap().1;
+            let host = hosts.split('"').next().unwrap();
+            assert_eq!(host, scope, "{target}");
+        }
     }
 
     #[test]
@@ -7693,9 +8242,10 @@ mod api_scan_tests {
     fn an_anchor_on_the_target_is_not_a_second_page(#[case] target: &str) {
         let mut scan = ScanRun::api_scan(target, 8);
         scan.set_links(r##"["http://127.0.0.1:8120/#archive","http://127.0.0.1:8120/#/cart"]"##);
+        let start = scan.target().to_owned();
         assert_eq!(
             scan.links,
-            [target.to_owned(), "http://127.0.0.1:8120/#/cart".to_owned()]
+            [start, "http://127.0.0.1:8120/#/cart".to_owned()]
         );
     }
 
@@ -8247,6 +8797,28 @@ mod api_scan_tests {
         }
 
         #[test]
+        fn no_tab_opens_while_a_worker_whose_tab_moved_is_at_work() {
+            let mut scan = ScanRun::api_scan(LAB, 8);
+            scan.set_explore(true, false);
+            let mut spawned = 0;
+            pump(&mut scan, &mut spawned);
+            scan.tab_opened(LAB, Some(1));
+            scan.share.start();
+            scan.share.add_worker(1);
+            // The user closes the tab in front, so the next tab opens at place 1.
+            scan.share.tab_closed(0);
+            scan.set_links(&links(&[named("orders")]));
+            let first = pump(&mut scan, &mut spawned);
+            scan.queue.retain(|job| job.url != LAB);
+            scan.pool.push(live_turn(LAB));
+            let second = pump(&mut scan, &mut spawned);
+            assert_eq!((opened(&first), opened(&second)), (vec![], vec![]));
+            scan.pool[0].done = true;
+            let after = pump(&mut scan, &mut spawned);
+            assert_eq!(opened(&after), [named("orders")]);
+        }
+
+        #[test]
         fn a_late_tab_gets_a_worker_that_claims_its_page() {
             let mut scan = found_late(&["orders", "users"]);
             let mut spawned = 0;
@@ -8346,6 +8918,27 @@ mod api_scan_tests {
                 turn.done
             });
             assert_eq!(cut, [false, true, true, false]);
+        }
+
+        #[test]
+        fn a_worker_reads_the_window_its_page_opened_and_no_other_workers() {
+            // The target's worker has tab 0, another worker tab 1.
+            let mut scan = sharing(8);
+            for tab in [0, 1] {
+                scan.share.add_worker(tab);
+            }
+            scan.share.add_window(4, 0);
+            scan.share.add_window(5, 1);
+            let cut = |scan: &mut ScanRun, tab: usize| {
+                let mut turn = live_turn(LAB);
+                scan.apply_events(&mut turn, call_on_tab("browser_snapshot", json!(tab)));
+                turn.done
+            };
+            assert_eq!([4, 5].map(|tab| cut(&mut scan, tab)), [false, true]);
+            // The user closes a tab in front of the windows: the other worker's window
+            // has the place now that was this worker's.
+            scan.share.tab_closed(2);
+            assert_eq!([3, 4].map(|tab| cut(&mut scan, tab)), [false, true]);
         }
 
         #[test]
@@ -8534,6 +9127,18 @@ mod api_scan_tests {
             let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
             assert!(prompt.contains("(worker N pressed"), "{prompt}");
             assert!(prompt.contains("Skipped:"), "{prompt}");
+        }
+
+        #[test]
+        fn the_explore_prompt_says_a_window_named_in_a_result_is_the_workers() {
+            let prompt = explore_prompt(1, LAB, "127.0.0.1", EXPLORE_TOOLS, false);
+            // The words of the note as the tool server writes it for a scan's worker.
+            let line = prompt
+                .lines()
+                .find(|line| line.contains("`[popup] tab N opened"))
+                .unwrap();
+            assert!(line.contains(r#"browser_snapshot({"tab":N})"#), "{line}");
+            assert!(line.contains("탭 1 으로 돌아온다"), "{line}");
         }
 
         #[test]

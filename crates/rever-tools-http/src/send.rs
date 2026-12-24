@@ -10,7 +10,7 @@ use rever_scope::fence::{
     fence_reason, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
 };
 use rever_scope::ip_guard;
-use rever_scope::scope::scope_block_for_url;
+use rever_scope::scope::{same_site, scope_block_for_url};
 
 use crate::request_spec::RequestSpec;
 
@@ -69,6 +69,13 @@ impl SendOutcome {
         }
     }
 
+    /// Where the answer sends its reader, when it is a redirect that was not followed.
+    /// A browser goes there and shows nothing of the answer.
+    pub fn redirect(&self) -> Option<&str> {
+        let location = self.header("location");
+        location.filter(|_| (300..400).contains(&self.status))
+    }
+
     /// Case-insensitive header lookup.
     pub fn header(&self, name: &str) -> Option<&str> {
         let lower = name.to_ascii_lowercase();
@@ -82,8 +89,12 @@ impl SendOutcome {
 /// Send one spec. Out of scope → refused; fence active and the request mutates
 /// state → recorded and returned as 204, not sent. Every probe must go through
 /// here so none can open its own socket and leak past the safety net.
+///
+/// A redirect is followed on the site of `spec.url` only ([`same_site`]), with a scope or
+/// without one. Any other comes back as its 3xx answer ([`SendOutcome::redirect`]): the
+/// host it names is not the one under test, and a 307 would repeat the payload there.
 pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
-    send_gated(spec, timeout, false, Redirects::Any).await
+    send_gated(spec, timeout, false, Redirects::SameSite).await
 }
 
 /// [`send`] for a request a person sends by hand to any site: the same scope and
@@ -110,23 +121,27 @@ enum Redirects {
     Any,
     /// Up to [`MAX_REDIRECTS`], to the origin of the first URL only.
     SameOrigin,
+    /// Up to [`MAX_REDIRECTS`], on the site of the first URL only.
+    SameSite,
 }
 
 impl Redirects {
     fn policy(self) -> reqwest::redirect::Policy {
-        match self {
-            Self::Any => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
-            Self::SameOrigin => reqwest::redirect::Policy::custom(|attempt| {
-                let first = attempt.previous().first().map(reqwest::Url::origin);
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    attempt.error("too many redirects")
-                } else if first == Some(attempt.url().origin()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }),
-        }
+        let stays: fn(&reqwest::Url, &reqwest::Url) -> bool = match self {
+            Self::Any => return reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+            Self::SameOrigin => |first, next| first.origin() == next.origin(),
+            Self::SameSite => |first, next| same_site(first.as_str(), next.as_str()),
+        };
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let first = attempt.previous().first();
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if first.is_some_and(|first| stays(first, attempt.url())) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
     }
 }
 
@@ -309,6 +324,33 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
     )]
+    async fn a_raw_socket_stays_in_the_scope_of_a_running_scan() {
+        let _serial = serial();
+        // One host with all its ports: other tests of this process send there meanwhile.
+        rever_scope::scope::begin_scan_scope(&["localhost"]);
+        let wait = Duration::from_millis(200);
+        let raw = |host: &str| {
+            crate::raw_http::send_raw_over_socket(host, 9, b"GET / HTTP/1.1\r\n\r\n", false, wait)
+        };
+        let (own, other) = (raw("127.0.0.1"), raw("192.0.2.1"));
+        let grpc = crate::grpc_call::GrpcCall;
+        let args = serde_json::json!({
+            "target": "192.0.2.1:9", "path": "/a.B/C", "fields": [], "timeoutMs": 200,
+        });
+        let context = rever_tools_api::tool::ToolContext::for_tests();
+        let grpc = rever_tools_api::tool::Tool::call(&grpc, &context, args).await;
+        rever_scope::scope::end_scan_scope::<&str>(&[]);
+        let refused = "Out of scope: 192.0.2.1:9 is outside of the scope";
+        assert!(!own.is_err_and(|error| error.contains("Out of scope")));
+        assert!(other.is_err_and(|error| error.starts_with(refused)));
+        assert!(format!("{grpc:?}").contains(refused), "{grpc:?}");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
     async fn active_fence_records_mutating_request_as_204_without_sending() {
         let _serial = serial();
         rever_scope::fence::acquire_fence();
@@ -401,6 +443,71 @@ mod tests {
             out.error
         );
         assert!(out.answered());
+    }
+
+    /// A site on a port of its own that answers each path with the head `answer` gives
+    /// for the port and the path, and what it was asked.
+    fn site(
+        answer: impl Fn(u16, &str) -> String + Send + 'static,
+    ) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let mut request = [0u8; 4096];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let head = answer(port, request.split(' ').nth(1).unwrap_or_default());
+                log.lock().unwrap().push(request);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (port, asked)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_check_follows_a_redirect_on_the_site_and_never_to_another_host() {
+        let _serial = serial();
+        for (status, line) in [(302, "302 Found"), (307, "307 Temporary Redirect")] {
+            let (other, reached) = site(|_, _| "200 OK".to_owned());
+            let away = format!("http://127.0.0.1:{other}/away");
+            let to = away.clone();
+            // The other spelling of the same site first, and from there away.
+            let (port, asked) = site(move |port, path| match path {
+                "/start" => format!("{line}\r\nLocation: http://localhost:{port}/next"),
+                _ => format!("{line}\r\nLocation: {to}"),
+            });
+            let mut request = spec(&format!("http://127.0.0.1:{port}/start"), "POST");
+            request.body = Some("a=payload".to_owned());
+            // Without a scope, and with one that has every port.
+            for scope in [None, Some("localhost")] {
+                rever_scope::scope::set_scope(scope.as_slice());
+                let out = send(&request, Duration::from_secs(5)).await;
+                assert_eq!(
+                    (out.status, out.redirect(), &out.error),
+                    (status, Some(away.as_str()), &None)
+                );
+            }
+            rever_scope::scope::clear_scope();
+            assert_eq!(asked.lock().unwrap().len(), 4);
+            assert_eq!(*reached.lock().unwrap(), Vec::<String>::new());
+
+            // The Repeater of the user goes on.
+            let out = send_verified(&request, Duration::from_secs(5)).await;
+            assert_eq!((out.status, out.redirect()), (200, None));
+            assert_eq!(reached.lock().unwrap().len(), 1);
+        }
     }
 
     /// A throwaway self-signed certificate for 127.0.0.1 and its key, DER in

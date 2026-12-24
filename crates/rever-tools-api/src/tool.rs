@@ -378,10 +378,13 @@ pub const CLOSE_IS_FOR_OUTSIDE_AGENTS: &str =
 pub struct PopupReceipt {
     /// The tab it became; 0 when it was closed at once.
     pub number: u32,
+    /// The tab's place among the tabs, for a scan's worker: it names its tabs by that.
+    pub index: Option<usize>,
     /// Empty while the page has not told its address yet.
     pub url: String,
-    /// Closed at once: agents already had the most tabs allowed open.
-    pub closed: bool,
+    /// How many windows were closed at once instead, because agents already had the most
+    /// tabs allowed open. Such a receipt names no tab.
+    pub closed: usize,
 }
 
 /// Page text (a title, a URL) as one short line: control characters and line
@@ -769,12 +772,15 @@ pub trait Browser: Send + Sync {
     /// Hand these files to the next file picker the page opens; an empty list
     /// takes back files that no picker asked for. With a `target` (tab number and
     /// origin) only a picker of that tab whose document has that origin gets them.
-    /// The app drops files no picker took within a few seconds.
+    /// The app drops files no picker took within a few seconds. `upload` is a number of
+    /// the caller's own for the files and for taking them back; the answer to the
+    /// latter is whether a picker took the files of that upload.
     fn arm_file_paths(
         &self,
+        _upload: u64,
         _paths: Vec<String>,
         _target: Option<(u32, String)>,
-    ) -> BoxFuture<'_, Result<(), String>> {
+    ) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async { Err(unsupported("attaching files to a file input")) })
     }
 
@@ -825,9 +831,7 @@ impl ToolContext {
     /// The address of the tab the calling scan worker holds ([`TabInfo::held`]). `None`
     /// for every other caller.
     pub async fn held_page(&self) -> Option<String> {
-        if !crate::caller::is_external() {
-            return None;
-        }
+        crate::caller::sender()?;
         let tabs = self.browser.tabs().await.unwrap_or_default();
         tabs.into_iter().find(|tab| tab.held).map(|tab| tab.url)
     }
@@ -1146,5 +1150,32 @@ mod tests {
         ] {
             assert!(!outside_may_load(url), "{url:?}");
         }
+    }
+
+    /// The scan's tab in front and the page its worker holds behind it.
+    struct ScanTabs;
+
+    impl Browser for ScanTabs {
+        fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
+            Box::pin(async { Ok(PageInfo::default()) })
+        }
+
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let held = TabInfo {
+                url: "https://shop.test/".to_owned(),
+                held: true,
+                ..TabInfo::default()
+            };
+            Box::pin(async move { Ok(vec![TabInfo::default(), held]) })
+        }
+    }
+
+    #[test]
+    fn a_scan_worker_works_on_the_page_it_holds_and_the_app_on_the_one_in_front() {
+        use crate::caller::{AgentId, as_own_agent};
+        let ctx = ToolContext::new(Arc::default(), Arc::new(ScanTabs), PathBuf::new());
+        let worker = as_own_agent(AgentId::own("pid:42:7"), ctx.page_url());
+        assert_eq!(now(Box::pin(worker)).as_deref(), Some("https://shop.test/"));
+        assert_eq!(now(Box::pin(ctx.page_url())).as_deref(), Some(""));
     }
 }

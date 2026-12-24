@@ -244,9 +244,7 @@ fn raw_replay(spec: &rever_tools_http::RequestSpec, u: &Url) -> Option<RawReply>
         spec.body.as_deref(),
         &format!("{host}:{port}"),
     );
-    // Latin-1 encode, as raw_http does: each char 0..=255 is one byte.
-    let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
-    let raw = send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT).ok()?;
+    let raw = send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
     let location = parsed
         .headers

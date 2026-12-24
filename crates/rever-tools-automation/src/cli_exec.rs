@@ -13,10 +13,10 @@ use std::time::Duration;
 use rever_cli_spec::cli_spec::{
     CapturedCall, CliCommand, CliData, CliEffect, CliExtract, CompileOptions, ExtractSpec,
     OUTCOME_UNKNOWN, Record, build_cli_request, build_extract_expression, compile_cli,
-    parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets, static_asset,
+    parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets,
 };
-use rever_core::call_kind::call_kind;
-use rever_core::traffic::ListFilter;
+use rever_core::call_kind::{CallKind, call_kind};
+use rever_core::traffic::{ListFilter, site_call};
 use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
 use rever_scope::scope::{get_scope, scope_block_for_url};
 use rever_tools_api::tool::{BoxFuture, ToolContext, unsupported};
@@ -164,13 +164,11 @@ fn calls_in_window(ctx: &ToolContext, window: ArmWindow) -> Vec<ArmedCall> {
         if row.started_at > end {
             continue;
         }
-        let kind = row.resource_type.to_lowercase();
-        if kind != "xhr" && kind != "fetch" {
+        // A command runs one HTTP request, so a socket is none to keep.
+        if site_call(row).is_none_or(|kind| kind == CallKind::WebSocket)
+            || Url::parse(&row.url).is_err()
+        {
             continue;
-        }
-        match Url::parse(&row.url) {
-            Ok(url) if !static_asset(url.path()) => {}
-            _ => continue,
         }
         out.push(ArmedCall {
             request_id: row.request_id.clone(),
@@ -651,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn recording_window_returns_only_xhr_and_fetch_between_start_and_stop() {
+    fn recording_window_returns_only_the_calls_between_start_and_stop() {
         let ctx = context();
         assert_eq!(
             serde_json::to_value(arm_cli(&ctx, ArmAction::List)).unwrap(),
@@ -684,6 +682,7 @@ mod tests {
         capture(&ctx, "doc", "GET", "https://shop.test/", |patch| {
             patch.started_at = Some(t0);
             patch.resource_type = Some("Document".to_owned());
+            patch.mime_type = Some("text/html".to_owned());
         });
         capture(
             &ctx,
@@ -697,15 +696,38 @@ mod tests {
         capture(&ctx, "broken", "GET", "not a url", |patch| {
             patch.started_at = Some(t0);
         });
+        for (id, method, url, kind) in [
+            ("form", "POST", "https://shop.test/contact", "Document"),
+            ("live", "GET", "wss://shop.test/live", "WebSocket"),
+            ("asks", "OPTIONS", "https://shop.test/api/b", "XHR"),
+            (
+                "thumb",
+                "GET",
+                "https://shop.test/thumb.jpg?url=/a.jpg",
+                "Fetch",
+            ),
+        ] {
+            capture(&ctx, id, method, url, |patch| {
+                patch.started_at = Some(t0);
+                patch.resource_type = Some(kind.to_owned());
+            });
+        }
 
         let listed = arm_cli(&ctx, ArmAction::List);
         assert_eq!(
             serde_json::to_value(&listed.requests).unwrap(),
             json!([
+                { "requestId": "thumb", "method": "GET", "url": "https://shop.test/thumb.jpg?url=/a.jpg" },
+                { "requestId": "form", "method": "POST", "url": "https://shop.test/contact" },
                 { "requestId": "b", "method": "POST", "url": "https://shop.test/api/b" },
                 { "requestId": "a", "method": "GET", "url": "https://shop.test/api/a" },
             ])
         );
+
+        // Every id of the list compiles.
+        let ids: Vec<String> = listed.requests.into_iter().map(|r| r.request_id).collect();
+        let data = compile_captured(&ctx, &ids, &CompileOptions::default()).unwrap();
+        assert_eq!(data.commands.len(), ids.len());
 
         let stopped = arm_cli(&ctx, ArmAction::Stop);
         assert!(!stopped.recording);
@@ -717,7 +739,7 @@ mod tests {
         // A second stop keeps the first stop time, and the list stays closed.
         let again = arm_cli(&ctx, ArmAction::Stop);
         assert_eq!(again.stopped_at, Some(t1));
-        assert_eq!(again.requests.len(), 2);
+        assert_eq!(again.requests.len(), 4);
 
         let restarted = arm_cli(&ctx, ArmAction::Start);
         assert!(restarted.recording);

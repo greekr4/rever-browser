@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::call_kind::CallKind;
+use crate::call_kind::{CallKind, call_kind};
 
 pub const MAX_ENTRIES: usize = 500;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
@@ -791,11 +791,10 @@ pub fn skips_body(mime: &str) -> bool {
 
 /// The file extensions that mark a request as asset or data noise rather than a
 /// real API call: static assets plus the data JSON a framework (Next.js
-/// `_next/data/*.json`) ships. The API Map's "정적 숨기기" toggle and the Traffic
-/// panel's "hide static" both hide these so the real endpoints stand out.
+/// `_next/data/*.json`) ships.
 pub const NOISE_ASSET_EXTENSIONS: &[&str] = &[
     ".js", ".css", ".map", ".json", ".woff", ".woff2", ".ttf", ".otf", ".png", ".jpg", ".jpeg",
-    ".gif", ".svg", ".ico", ".webp", ".avif", ".mp4",
+    ".gif", ".svg", ".ico", ".webp", ".avif", ".mp4", ".eot", ".wasm",
 ];
 
 /// The paths of a framework's own files: Next.js bundles, page data and dev tooling.
@@ -839,9 +838,9 @@ pub fn is_framework_path(url: &str) -> bool {
 
 /// Whether a URL or bare path points at static-asset or data noise: a framework file
 /// ([`is_framework_path`]) or a path that ends in one of [`NOISE_ASSET_EXTENSIONS`].
-/// A `.json` under `/api/` is an API's answer, not noise. The API Map and the traffic
-/// view hide these; the user sees the count there and can turn the switch off.
-pub fn is_noise_asset(url: &str) -> bool {
+/// A `.json` under `/api/` is an API's answer, not noise. Only for a request that is no
+/// call: what a call is told by is its request and answer ([`is_static_request`]).
+fn is_noise_asset(url: &str) -> bool {
     if is_framework_path(url) {
         return true;
     }
@@ -934,17 +933,95 @@ fn is_translation_or_animation(path: &str) -> bool {
 /// its manifest never does. A file name says nothing of the other kinds of call, whose
 /// request and answer told what they are (a picture the user downloads).
 pub fn hidden_report_endpoint(kind: CallKind, method: &str, url: &str) -> bool {
-    if method.eq_ignore_ascii_case("OPTIONS") {
+    method.eq_ignore_ascii_case("OPTIONS") || is_static_call(kind, method, url)
+}
+
+/// The names of the version or cache mark a page puts behind the address of a file.
+const CACHE_MARKS: &[&str] = &["v", "ver", "version", "t", "ts", "_", "hash"];
+
+/// Whether `value` can be a version or a cache mark: one plain word. `?v=https://...` is
+/// a value the server works with, whatever its name says.
+pub fn is_plain_mark(value: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    value.bytes().all(plain)
+}
+
+/// Whether the query of `url` holds more than a version or a cache mark
+/// ([`CACHE_MARKS`], or a bare number or hash): a value the server works with, as an
+/// image proxy's `?url=` or a download script's `?file=`.
+fn query_holds_a_value(url: &str) -> bool {
+    let address = url.split('#').next().unwrap_or(url);
+    let query = address.split_once('?').map_or("", |(_, query)| query);
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .any(|pair| {
+            let (word, is_mark) = match pair.split_once('=') {
+                Some((name, value)) => (
+                    value,
+                    CACHE_MARKS
+                        .iter()
+                        .any(|mark| name.eq_ignore_ascii_case(mark)),
+                ),
+                None => (pair, pair.bytes().any(|b| b.is_ascii_digit())),
+            };
+            !(is_mark && is_plain_mark(word))
+        })
+}
+
+/// Whether a request to the address of a file asks for the file and nothing else. One
+/// that writes there (`DELETE /files/7.png`) does not, nor one whose query holds a value
+/// (`/thumb.jpg?url=...`): the server works for both.
+pub fn asks_for_a_file(method: &str, url: &str) -> bool {
+    ["GET", "HEAD", ""]
+        .iter()
+        .any(|reads| method.eq_ignore_ascii_case(reads))
+        && !query_holds_a_value(url)
+}
+
+/// Whether a call only fetched a file of the page: [`hidden_report_endpoint`] without
+/// the preflights.
+fn is_static_call(kind: CallKind, method: &str, url: &str) -> bool {
+    let path = lower_path(url);
+    // A framework's bundles and dev tools take no value, whatever their query says. Its
+    // page data and its image proxy do.
+    if NOISE_PATHS
+        .iter()
+        .any(|part| *part != "/_next/data/" && path.contains(part))
+    {
         return true;
     }
-    let path = lower_path(url);
+    if kind.is_call() && !asks_for_a_file(method, url) {
+        return false;
+    }
     path.split('/').any(|segment| segment == "_next")
-        || NOISE_PATHS.iter().any(|part| path.contains(part))
         || (kind.is_call()
-            && (NOISE_ASSET_EXTENSIONS
-                .iter()
-                .any(|ext| *ext != ".json" && path.ends_with(ext))
-                || (method.eq_ignore_ascii_case("GET") && is_translation_or_animation(&path))))
+            && (is_translation_or_animation(&path)
+                || NOISE_ASSET_EXTENSIONS
+                    .iter()
+                    .any(|ext| *ext != ".json" && path.ends_with(ext))))
+}
+
+/// What kind of call of the site `row` is, or `None` for anything a list of its calls
+/// leaves out. The rule API Scan counts by, shared with Red Team's endpoints, the CLI
+/// editor and `find_api_base`. A JSONP script is not in it (see [`call_kind`]).
+pub fn site_call(row: &StoredRequest) -> Option<CallKind> {
+    call_kind(row).filter(|kind| !hidden_report_endpoint(*kind, &row.method, &row.url))
+}
+
+/// Whether "hide static" leaves `row` out of the traffic list: a file the page is made
+/// of. A call of the site stays by the rule of [`site_call`], and so does a preflight,
+/// which is no file.
+pub fn is_static_request(row: &StoredRequest) -> bool {
+    match call_kind(row) {
+        Some(kind) => is_static_call(kind, &row.method, &row.url),
+        None => {
+            matches!(
+                row.resource_type.as_str(),
+                "Image" | "Stylesheet" | "Font" | "Media"
+            ) || is_noise_asset(&row.url)
+        }
+    }
 }
 
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
@@ -1086,6 +1163,109 @@ mod tests {
         }
         assert!(!hidden_map_endpoint(CallKind::Call, "GET", "/api/items"));
         assert!(!hidden_report_endpoint(CallKind::Call, "GET", "/api/items"));
+    }
+
+    #[test]
+    fn a_call_of_the_site_is_listed_and_a_static_file_is_hidden() {
+        // Each with whether it is a call of the site and whether "hide static" hides it.
+        for (method, kind, path, mime, call, is_static) in [
+            ("GET", "XHR", "/products.json", "", true, false),
+            ("POST", "Document", "/contact", "text/html", true, false),
+            ("GET", "Document", "/bill", "application/pdf", true, false),
+            ("GET", "WebSocket", "/live", "", true, false),
+            ("GET", "Other", "/news", "text/event-stream", true, false),
+            ("GET", "Fetch", "/locales/ko.json", "", false, true),
+            ("GET", "Fetch", "/_next/data/b/home.json", "", false, true),
+            ("GET", "XHR", "/cart.svg", "", false, true),
+            ("DELETE", "XHR", "/files/7.png", "", true, false),
+            ("GET", "Script", "/app.js", "", false, true),
+            ("GET", "Manifest", "/manifest.json", "", false, true),
+            ("GET", "Image", "/logo", "image/png", false, true),
+            // Neither: a page, a script made by the server, a preflight.
+            ("GET", "Document", "/", "text/html", false, false),
+            ("GET", "Script", "/widget", "text/javascript", false, false),
+            ("OPTIONS", "XHR", "/products", "", false, false),
+        ] {
+            let row = StoredRequest {
+                method: method.to_owned(),
+                url: format!("https://x.com{path}"),
+                resource_type: kind.to_owned(),
+                status: Some(200),
+                mime_type: Some(mime.to_owned()),
+                ..StoredRequest::default()
+            };
+            assert_eq!(site_call(&row).is_some(), call, "{method} {path}");
+            assert_eq!(is_static_request(&row), is_static, "{method} {path}");
+        }
+    }
+
+    /// The addresses of files as sites write them, with and without a value in the query.
+    #[test]
+    fn a_file_address_with_a_value_in_its_query_is_a_call() {
+        let sent = |method: &str, kind: &str, path: &str| StoredRequest {
+            method: method.to_owned(),
+            url: format!("https://shop.test{path}"),
+            resource_type: kind.to_owned(),
+            status: Some(200),
+            ..StoredRequest::default()
+        };
+        for path in [
+            "/thumb.jpg?url=https%3A%2F%2Fcdn.test%2Fa.jpg",
+            "/thumb.jpg?url=https://cdn.test/a.jpg&v=3",
+            "/media/resize.webp?src=/uploads/7.webp&w=640",
+            "/files/get.png?file=../../etc/passwd",
+            "/export/chart.svg?id=1042",
+            "/i18n/messages.json?lang=ko&ns=cart",
+            "/_next/image?url=%2Fhero.png&w=640&q=75",
+            "/_next/data/9xK2/product.json?slug=red-shoe",
+            // The name of a mark with more than a mark in it.
+            "/thumb.jpg?v=https://cdn.test/a.jpg",
+            "/thumb.jpg?t=%2Fetc%2Fpasswd",
+            // A bare word is no number and no hash.
+            "/photo.jpg?download",
+            "/photo.jpg?../secret1.jpg",
+        ] {
+            let row = sent("GET", "Fetch", path);
+            assert!(
+                site_call(&row).is_some() && !is_static_request(&row),
+                "{path}"
+            );
+            // An element's load is a part of the page, and a preflight is no call.
+            let element = sent("GET", "Image", path);
+            assert!(site_call(&element).is_none(), "{path} as an image");
+            assert_eq!(site_call(&sent("OPTIONS", "Fetch", path)), None, "{path}");
+        }
+        assert!(is_static_request(&sent(
+            "GET",
+            "Image",
+            "/thumb.jpg?url=/a.jpg"
+        )));
+        for path in [
+            "/logo.svg",
+            "/logo.svg?",
+            "/logo.svg?v=2",
+            "/wp-content/themes/shop/icons.svg?ver=6.4.2",
+            "/img/banner.webp?version=2026-12-24_1",
+            "/img/banner.webp?t=1766540000&_=1766540000123",
+            "/img/banner.webp?TS=1766540000",
+            "/img/banner.webp?hash=9f86d081884c7d65",
+            "/fonts/icons.woff2?1766540000",
+            "/fonts/icons.woff2?a1b2c3d4",
+            "/fonts/icons.eot?-3b8xk2",
+            "/sprite.svg?v=2#cart?url=x",
+            "/pkg/app_bg.wasm",
+            "/locales/ko/common.json?v=1.4.0",
+            "/_next/data/9xK2/about.json",
+            // A bundle takes no value: the query names the deployment or the module.
+            "/_next/static/chunks/app.js?dpl=dpl_9xK2&file=main",
+            "/__nextjs_original-stack-frame?file=app.js",
+        ] {
+            let row = sent("GET", "XHR", path);
+            assert!(
+                site_call(&row).is_none() && is_static_request(&row),
+                "{path}"
+            );
+        }
     }
 
     #[test]

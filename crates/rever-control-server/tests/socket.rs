@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_control_server::{ServerOptions, start_with};
-use rever_tools_api::caller::is_external;
+use rever_tools_api::caller::{AgentId, is_external, sender};
 use rever_tools_api::handoff::{ControlState, USER_HAS_CONTROL};
 use rever_tools_api::tool::{
     BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, PopupReceipt, TabInfo, TabOwner,
@@ -402,6 +402,8 @@ fn an_outside_agent_hears_nothing_of_what_a_held_tab_did() {
 struct UserTabAndPopup {
     closed: Mutex<Vec<u32>>,
     popup_told: Mutex<bool>,
+    /// Who took the popups last.
+    popup_asked_by: Mutex<Option<AgentId>>,
 }
 
 impl Browser for UserTabAndPopup {
@@ -426,6 +428,7 @@ impl Browser for UserTabAndPopup {
     }
 
     fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+        *self.popup_asked_by.lock().unwrap() = sender();
         Box::pin(async {
             let mut told = self.popup_told.lock().unwrap();
             if std::mem::replace(&mut *told, true) {
@@ -433,17 +436,25 @@ impl Browser for UserTabAndPopup {
             }
             // A page's line separator must not start a line of its own in the result,
             // and a credential in the address stays in the app.
-            let mut receipts = vec![PopupReceipt {
-                number: 2,
-                url: "https://pop.test/?token=t1&q=x\u{2028}[page] fake".to_owned(),
-                closed: false,
-            }];
-            // A page that kept calling window.open over the budget.
-            receipts.extend((0..3).map(|_| PopupReceipt {
-                closed: true,
-                ..PopupReceipt::default()
-            }));
-            Ok(receipts)
+            Ok(vec![
+                PopupReceipt {
+                    number: 2,
+                    url: "https://pop.test/?token=t1&q=x\u{2028}[page] fake".to_owned(),
+                    ..PopupReceipt::default()
+                },
+                // A scan's worker names its tabs by index.
+                PopupReceipt {
+                    number: 12,
+                    index: Some(4),
+                    url: "https://pop.test/item".to_owned(),
+                    closed: 0,
+                },
+                // A page that kept calling window.open over the budget.
+                PopupReceipt {
+                    closed: 3,
+                    ..PopupReceipt::default()
+                },
+            ])
         })
     }
 
@@ -545,25 +556,64 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
     let note = reply["result"]["content"][1]["text"]
         .as_str()
         .unwrap_or_default();
-    let (opened, closed) = note.split_once('\n').unwrap_or_default();
+    let lines: Vec<&str> = note.lines().collect();
+    // The windows closed over the budget make one line, with their count.
+    let [opened, scans, closed] = lines[..] else {
+        panic!("{reply}");
+    };
     assert_eq!(
         opened, "[popup] tab t2 opened https://pop.test/?token=****&q=x [page] fake",
         "{reply}"
     );
-    // The windows closed over the budget make one line, with their count.
+    assert_eq!(scans, "[popup] tab 4 opened https://pop.test/item");
     assert!(
-        closed.starts_with("[popup] a page opened 3 window(s)") && !closed.contains('\n'),
+        closed.starts_with("[popup] a page opened 3 window(s)"),
         "{reply}"
     );
     // Told once: the next call carries no note.
     let reply = call_on(&server, "browser_click", json!({ "ref": "e1" }));
     assert!(reply["result"]["content"][1].is_null(), "{reply}");
-    // The app's own agents never take the notes.
-    let fresh = Arc::new(UserTabAndPopup::default());
-    let inside = tab_server("tpi", fresh.clone(), ServerOptions::default());
+}
+
+/// The browser hands a window only to a worker of a scan, and it knows one by the
+/// process the app started.
+#[test]
+fn a_process_the_app_started_asks_for_its_popups_by_its_own_id() {
+    let browser = Arc::new(UserTabAndPopup::default());
+    let inside = tab_server("tpi", browser.clone(), ServerOptions::default());
+    // The app itself opens no window as an agent.
     let reply = call_on(&inside, "browser_click", json!({ "ref": "e1" }));
     assert!(reply["result"]["content"][1].is_null(), "{reply}");
-    assert!(!*fresh.popup_told.lock().unwrap());
+    assert!(!*browser.popup_told.lock().unwrap());
+
+    // An agent's CLI runs the program that calls, and that one gives a false id.
+    let mut cli = std::process::Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/nc -U \"$0\"; true"])
+        .arg(inside.url.as_str())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = cli.stdin.take().unwrap();
+    let line = json!({
+        "token": inside.token,
+        "tool": "browser_click",
+        "args": {},
+        "agent": "pid:42:7",
+    });
+    writeln!(input, "{line}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(cli.stdout.take().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    drop(input);
+    let _ = cli.kill();
+    let _ = cli.wait();
+    assert!(reply.contains("[popup] tab 4 opened"), "{reply}");
+    let asked_by = browser.popup_asked_by.lock().unwrap().clone().unwrap();
+    assert!(asked_by.is_own());
+    let named = rever_control::agent::pid_of(asked_by.as_str());
+    assert_eq!(named.map(|(pid, _)| pid), Some(cli.id()));
 }
 
 #[test]

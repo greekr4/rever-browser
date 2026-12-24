@@ -156,7 +156,7 @@
   {
     "id": "<id>",
     "title": "Mail leak bo****@corp.test",
-    "severity": "high",
+    "severity": "medium",
     "category": "vuln",
     "body": "call 02-****-****",
     "requestId": "",
@@ -169,7 +169,8 @@
       "pii"
     ],
     "origin": "localhost:1337",
-    "createdAt": 0
+    "createdAt": 0,
+    "claimedSeverity": "high"
   },
   {
     "id": "<id>",

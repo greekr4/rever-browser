@@ -6,6 +6,37 @@
 pub static STRINGS: &[(&str, &str, &str)] = &[
     ("agent.chat", "Chat", "채팅"),
     ("agent.terminal", "Terminal (CLI)", "터미널 (CLI)"),
+    ("apiScan.sent.address", "Address", "주소"),
+    (
+        "apiScan.sent.beacons",
+        "Some pages report in the background and name no tab. Such a request can also come from a tab of yours.",
+        "페이지가 뒤에서 보내는 보고에는 탭 정보가 없습니다. 그런 요청은 직접 연 탭에서 나갔을 수도 있습니다.",
+    ),
+    (
+        "apiScan.sent.heading",
+        "Sent to your site",
+        "내 사이트로 보낸 요청",
+    ),
+    ("apiScan.sent.id", "Id in the answer", "응답의 ID"),
+    ("apiScan.sent.method", "Method", "메서드"),
+    (
+        "apiScan.sent.more",
+        "{n} more requests are not in this list.",
+        "이 목록에 없는 요청이 {n}건 더 있습니다.",
+    ),
+    ("apiScan.sent.noAnswer", "no answer", "응답 없음"),
+    (
+        "apiScan.sent.none",
+        "This scan saw no request that changes data.",
+        "이 스캔에서 데이터를 바꾸는 요청은 보이지 않았습니다.",
+    ),
+    (
+        "apiScan.sent.note",
+        "This scan sent these requests. Look for \"{mark}\" to find what it created.",
+        "이 스캔이 보낸 요청입니다. 새로 만든 항목은 \"{mark}\" 문구로 찾을 수 있습니다.",
+    ),
+    ("apiScan.sent.status", "Status", "상태"),
+    ("apiScan.sent.time", "Time (UTC)", "시각 (UTC)"),
     ("apimap.call", "{n} call", "호출 {n}회"),
     ("apimap.calls", "{n} calls", "호출 {n}회"),
     ("apimap.col.calls", "Calls", "호출"),
@@ -780,6 +811,29 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("scan.ask.no", "watch only", "watch only"),
     (
+        "scan.ask.own",
+        "You proved that {host} is yours.",
+        "You proved that {host} is yours.",
+    ),
+    (
+        "scan.ask.ownChecks",
+        "Run the machine checks too? They send many requests and some change data. Use a test server when you can.",
+        "Run the machine checks too? They send many requests and some change data. Use a test server when you can.",
+    ),
+    ("scan.ask.ownChecksNo", "skip the checks", "skip the checks"),
+    ("scan.ask.ownChecksYes", "run the checks", "run the checks"),
+    (
+        "scan.ask.ownForms",
+        "Submit forms too? This creates real entries on the site. Page content goes to the model either way.",
+        "Submit forms too? This creates real entries on the site. Page content goes to the model either way.",
+    ),
+    (
+        "scan.ask.ownFormsNo",
+        "explore and hold writes",
+        "explore and hold writes",
+    ),
+    ("scan.ask.ownFormsYes", "submit forms", "submit forms"),
+    (
         "scan.ask.public",
         "{host} is a public site.",
         "{host} is a public site.",
@@ -807,11 +861,6 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "scan.cut.sessions",
         "Endpoints only the machine probed: {n}. A model checks at most {cap}.",
         "자동 점검만 한 엔드포인트가 {n}개 있습니다. 모델은 최대 {cap}개까지 점검합니다.",
-    ),
-    (
-        "scan.end.refused",
-        "Claude refused {n} message(s). The report says in which step.",
-        "Claude가 메시지 {n}개를 거부했습니다. 어느 단계인지는 보고서에 있습니다.",
     ),
     ("scan.log.altResult", "{state}", "{state}"),
     (
@@ -843,6 +892,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("scan.log.finding", "Finding recorded", "발견 기록"),
     (
+        "scan.log.formsSent",
+        "Forms are sent. What they write reads \"{mark}\".",
+        "폼을 보냅니다. 적는 문구는 \"{mark}\"입니다.",
+    ),
+    (
         "scan.log.hiddenPaths",
         "Hidden-path discovery (.env, admin, .git…)",
         "숨은 경로 탐색 (.env, admin, .git…)",
@@ -851,6 +905,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "scan.log.inspecting",
         "Parallel inspection ({n} at once)",
         "병렬 검사 시작 (동시 {n}개)",
+    ),
+    (
+        "scan.log.ownOperations",
+        "Calls to a GraphQL or RPC address are held. The scan cannot see which of them order or delete.",
+        "GraphQL이나 RPC 주소로 가는 호출은 막습니다. 어느 호출이 주문이나 삭제인지 볼 수 없습니다.",
+    ),
+    (
+        "scan.log.ownOther",
+        "The pages also call {host}. You proved that it is yours. It can be scanned by itself.",
+        "페이지가 {host}도 호출합니다. 소유를 확인한 호스트이니 따로 스캔할 수 있습니다.",
     ),
     (
         "scan.log.pagesFound",
@@ -953,6 +1017,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.panel.intensity.redteam", "Red Team", "Red Team"),
     ("scan.panel.log", "Activity log", "Activity log"),
     ("scan.panel.no", "Cancel", "취소"),
+    (
+        "scan.panel.noLimit",
+        "The scan cannot be limited to this address. Enter a web address with a plain host name.",
+        "이 주소로는 검사 범위를 정할 수 없습니다. 일반 호스트 이름을 쓴 웹 주소를 넣으세요.",
+    ),
     (
         "scan.panel.notExported",
         "Could not export: {error}",

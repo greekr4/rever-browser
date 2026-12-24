@@ -13,6 +13,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
+use rever_scope::fence::{OwnSiteScan, own_site_scan};
 use rever_scope::scope::scope_block_for_url;
 use rever_snapshot::snapshot::{
     RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
@@ -688,6 +689,32 @@ fn sends_pays_or_leaves(name: &str) -> bool {
     sends_or_leaves || pay_verb || (pay_noun && !views)
 }
 
+/// What a scan worker is told about a control [`changes_own_site`] names.
+const NOT_ON_OWN_SITE: &str = "Skipped: this is a real site. A scan orders, deletes and \
+    invites nothing there. Pick another element.";
+
+/// Whether a control named `name` orders, deletes or invites. A scan that sends forms to
+/// the user's own site is kept from these too: a lab is there to be changed and that
+/// site is not. Opening a list of orders changes nothing.
+fn changes_own_site(name: &str) -> bool {
+    const CHANGES: [&str; 9] = [
+        "delete",
+        "remove",
+        "invite",
+        "checkout",
+        "subscribe",
+        "삭제",
+        "제거",
+        "초대",
+        "구독",
+    ];
+    const ORDERS: [&str; 4] = ["order", "purchase", "주문", "구매"];
+    const VIEWS: [&str; 4] = ["history", "sort", "내역", "조회"];
+    let name = name.to_lowercase();
+    let holds = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+    holds(&CHANGES) || (holds(&ORDERS) && !holds(&VIEWS))
+}
+
 gesture_tool!(
     BrowserClick,
     ToolDef::new(
@@ -719,6 +746,15 @@ gesture_tool!(
             && sends_pays_or_leaves(&entry.name)
         {
             return Ok(NEVER_PRESSED.into());
+        }
+        if matches!(own_site_scan(), Some(OwnSiteScan::Forms(_)))
+            && ctx.state::<ExploreShare>().is_worker(tab.index)
+            && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
+            // A link opens a page, and the fence holds an address that deletes.
+            && !matches!(entry.role.as_str(), "textbox" | "searchbox" | "link")
+            && changes_own_site(&entry.name)
+        {
+            return Ok(NOT_ON_OWN_SITE.into());
         }
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
@@ -1191,14 +1227,23 @@ tool!(
     |ctx, args| {
         let r = args.str("ref");
         let paths = args.opt_strings("paths").unwrap_or_default();
-        let (attached, before) = if rever_tools_api::caller::is_external() {
+        let attached = if rever_tools_api::caller::is_external() {
             let guard = crate::upload::Guard::of_process(&ctx.data_dir);
             crate::upload::upload_for_outside(ctx, r, &paths, &guard).await?
         } else {
             crate::gestures::bounded(ctx, upload_to_ref(ctx, r, &paths, None)).await?
         };
-        let action = format!("attached {attached} file(s) to {r}");
-        snapshot_after(ctx, &before, Expect::STEP, &action).await
+        let count = attached.count;
+        let action = if attached.held {
+            format!("attached {count} file(s) to {r}")
+        } else {
+            format!(
+                "the file picker {r} opened took {count} file(s). No file input in the document \
+                 holds them now: the page has read or sent them already, or it keeps them in a \
+                 frame or a component. The snapshot and the triggered requests tell which"
+            )
+        };
+        snapshot_after(ctx, &attached.before, Expect::STEP, &action).await
     }
 );
 
@@ -2964,6 +3009,67 @@ mod tests {
             let response = call(&BrowserClick, &ctx, json!({"tab":1,"ref":"r1"})).await;
             assert_eq!(clicks(&one), 1, "{name}: {response:?}");
         }
+    }
+
+    #[test]
+    fn a_name_that_changes_an_own_site_is_told_from_one_that_does_not() {
+        for name in [
+            "Delete",
+            "Remove item",
+            "Invite member",
+            "Order now",
+            "Checkout",
+            "삭제",
+            "팀원 초대",
+            "주문",
+            // A view word lifts an order and no delete.
+            "Delete history",
+            "내역 삭제",
+        ] {
+            assert!(changes_own_site(name), "{name}");
+        }
+        for name in [
+            "Save",
+            "Create note",
+            "Submit",
+            "등록",
+            "Order history",
+            "주문 내역",
+            "Sort order",
+            "",
+        ] {
+            assert!(!changes_own_site(name), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_sends_forms_deletes_nothing_on_an_own_site() {
+        use rever_scope::fence::set_own_site_scan;
+        let _state = SCOPE.lock().await;
+        let clicked = async |name: &str, role: &str| {
+            let (_, [one, _], ctx) = background_tabs();
+            let mut page = button_page("https://b.test/", name);
+            page["nodes"][1]["role"]["value"] = json!(role);
+            *one.capture.lock().unwrap() = Some(page);
+            start_share(&ctx);
+            let tab = json!({"tab":1,"ref":"r1"});
+            call(&BrowserSnapshot, &ctx, json!({"tab":1}))
+                .await
+                .unwrap();
+            let _ = call(&BrowserClick, &ctx, tab).await;
+            clicks(&one)
+        };
+        set_own_site_scan(Some(OwnSiteScan::Forms("https://b.test/".to_owned())));
+        let kept = [
+            clicked("Delete", "button").await,
+            clicked("초대", "button").await,
+            clicked("Create note", "button").await,
+            clicked("Orders", "link").await,
+        ];
+        set_own_site_scan(None);
+        assert_eq!(kept, [0, 0, 1, 1]);
+        // A lab is there to be changed.
+        assert_eq!(clicked("Delete", "button").await, 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -203,6 +203,8 @@ pub enum AgentEvent {
     Usage(Usage),
     /// Claude refused a message. The turn goes on, or ends with its own event.
     Refusal(Refusal),
+    /// The model that answers from here on. Only the Claude Code CLI names it.
+    Model(String),
 }
 
 /// The tool events one ACP update carries: `tool_call` names the call,
@@ -284,6 +286,19 @@ pub struct AgentSession {
     scan_worker: bool,
     /// What to say once the interrupted answer has ended ([`AgentSession::interrupt_with`]).
     last_message: Option<String>,
+    /// The model that answered last ([`AgentEvent::Model`]).
+    model: Option<String>,
+}
+
+/// The model that writes the answer a line of the CLI's stream belongs to. A text of the
+/// CLI itself is signed `<synthetic>`: no model wrote it.
+fn model_of(message: &Value) -> Option<&str> {
+    let model = match message["type"].as_str()? {
+        "stream_event" => &message["event"]["message"]["model"],
+        "assistant" => &message["message"]["model"],
+        _ => return None,
+    };
+    model.as_str().filter(|model| !model.starts_with('<'))
 }
 
 /// Shell agents learn the app tools through the revb guide.
@@ -527,6 +542,7 @@ impl AgentSession {
             no_tools,
             scan_worker: false,
             last_message: None,
+            model: None,
         })
     }
 
@@ -567,6 +583,12 @@ impl AgentSession {
         let mut events = Vec::new();
         for message in messages {
             events.extend(refusal_of(&message).map(AgentEvent::Refusal));
+            if let Some(model) = model_of(&message)
+                && self.model.as_deref() != Some(model)
+            {
+                self.model = Some(model.to_owned());
+                events.push(AgentEvent::Model(model.to_owned()));
+            }
             match message["type"].as_str() {
                 Some("control_request") => {
                     let id = message["request_id"].as_str().unwrap_or_default();
@@ -741,6 +763,7 @@ mod tests {
             no_tools,
             scan_worker: false,
             last_message: None,
+            model: None,
         };
         (session, BufReader::new(stdout))
     }

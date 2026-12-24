@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Rgba,
     Window, div, point, prelude::*, px, rgba, uniform_list,
 };
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
+use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_static_request};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
@@ -25,7 +25,6 @@ use crate::ui::{
     MONO, Tokens, button, checkbox, clickable, ghost_button, primary_button, seg_button, tooltip,
 };
 
-const STATIC_TYPES: [&str; 4] = ["Image", "Stylesheet", "Font", "Media"];
 pub const QUICK_TYPES: [&str; 4] = ["XHR", "Fetch", "Document", "Script"];
 /// The row height the React list virtualizes with.
 const ROW_HEIGHT: f32 = 27.0;
@@ -67,15 +66,10 @@ pub fn filter_entries<'a>(
     full.iter()
         .copied()
         .filter(|entry| {
-            let kind = entry.resource_type.as_str();
-            // "hide static" drops both static resource types and static/data
-            // assets by URL, so framework noise like _next/data/*.json goes too.
-            if hide_static
-                && (STATIC_TYPES.contains(&kind) || rever_core::traffic::is_noise_asset(&entry.url))
-            {
+            if hide_static && entry.is_static {
                 return false;
             }
-            if !type_filter.is_empty() && !type_filter.contains(&kind) {
+            if !type_filter.is_empty() && !type_filter.contains(&entry.resource_type.as_str()) {
                 return false;
             }
             query.is_empty()
@@ -172,8 +166,16 @@ pub fn sync(state: &mut TrafficState, store: &TrafficStore) {
         ..ListFilter::default()
     });
     for stored in live.into_iter().rev() {
-        for event in pending_events(stored, state.entries.get(&stored.request_id)) {
+        let events = pending_events(stored, state.entries.get(&stored.request_id));
+        if events.is_empty() {
+            continue;
+        }
+        for event in events {
             state.apply_event(event);
+        }
+        // Again with the answer: only that tells a download from a page.
+        if let Some(entry) = state.entries.get_mut(&stored.request_id) {
+            entry.is_static = is_static_request(stored);
         }
     }
 }
@@ -682,7 +684,14 @@ mod tests {
     use rever_core::traffic::RequestPatch;
 
     fn entry(id: &str, method: &str, url: &str, kind: &str) -> TrafficEntry {
+        let stored = StoredRequest {
+            url: url.into(),
+            method: method.into(),
+            resource_type: kind.into(),
+            ..StoredRequest::default()
+        };
         TrafficEntry {
+            is_static: is_static_request(&stored),
             request_id: id.into(),
             url: url.into(),
             method: method.into(),
@@ -723,8 +732,8 @@ mod tests {
 
     #[test]
     fn hide_static_also_drops_asset_and_data_urls_whatever_their_type() {
-        // Framework noise: a data json and a bundled script, typed Fetch/Script
-        // (not in STATIC_TYPES), so only the URL extension marks them as noise.
+        // Framework noise: a data json and a bundled script, typed Fetch/Script, so
+        // only the URL marks them as static.
         let all = [
             entry(
                 "data",
@@ -745,6 +754,79 @@ mod tests {
         assert_eq!(ids(&filter_entries(&full, "", &[], true)), ["api"]);
         // Shown: nothing is dropped.
         assert_eq!(filter_entries(&full, "", &[], false).len(), 3);
+    }
+
+    #[test]
+    fn hide_static_keeps_every_call_of_the_site_and_hides_its_files() {
+        let mut store = TrafficStore::default();
+        let mut add = |id: &str, method: &str, url: &str, kind: &str, mime: &str| {
+            let attached = id == "picture";
+            let disposition = ("Content-Disposition".to_owned(), "attachment".to_owned());
+            store.upsert(
+                RequestPatch {
+                    request_id: id.into(),
+                    url: Some(format!("https://shop.test{url}")),
+                    method: Some(method.into()),
+                    resource_type: Some(kind.into()),
+                    status: Some(200),
+                    mime_type: Some(mime.into()),
+                    response_headers: attached.then(|| [disposition].into_iter().collect()),
+                    ..RequestPatch::default()
+                },
+                1,
+            );
+        };
+        let json = "application/json";
+        // Calls of the site, whatever their address ends in.
+        add("list", "GET", "/products.json", "XHR", json);
+        add("export", "GET", "/export/12.json", "Document", json);
+        add("picture", "GET", "/files/7.png", "Document", "image/png");
+        add("form", "POST", "/contact.json", "Document", "text/html");
+        add("news", "GET", "/news", "Other", "text/event-stream");
+        add("preflight", "OPTIONS", "/v1/items", "XHR", "");
+        // Files the page is made of.
+        add("words", "GET", "/locales/ko.json", "XHR", json);
+        add("data", "GET", "/_next/data/b/home.json", "XHR", json);
+        add("icon", "GET", "/icons/cart.svg", "XHR", "image/svg+xml");
+        add("app", "GET", "/manifest.json", "Manifest", json);
+        add("bundle", "GET", "/app.js", "Script", "text/javascript");
+        add("logo", "GET", "/logo", "Image", "image/png");
+
+        let mut state = TrafficState::default();
+        sync(&mut state, &store);
+        let full: Vec<&TrafficEntry> = state.order.iter().map(|id| &state.entries[id]).collect();
+        assert_eq!(
+            ids(&filter_entries(&full, "", &[], true)),
+            ["list", "export", "picture", "form", "news", "preflight"]
+        );
+        assert_eq!(filter_entries(&full, "", &[], false).len(), 12);
+    }
+
+    /// A download is told by its answer, which comes after the row is on the list.
+    #[test]
+    fn a_row_is_judged_again_when_its_answer_comes() {
+        let mut store = TrafficStore::default();
+        store.upsert(
+            capture("file", "https://shop.test/export/12.json", "Document"),
+            1,
+        );
+        let mut state = TrafficState::default();
+        sync(&mut state, &store);
+        assert!(filter_entries(&[&state.entries["file"]], "", &[], true).is_empty());
+        store.upsert(
+            RequestPatch {
+                request_id: "file".into(),
+                status: Some(200),
+                mime_type: Some("application/json".into()),
+                ..RequestPatch::default()
+            },
+            2,
+        );
+        sync(&mut state, &store);
+        assert_eq!(
+            ids(&filter_entries(&[&state.entries["file"]], "", &[], true)),
+            ["file"]
+        );
     }
 
     #[test]

@@ -273,6 +273,11 @@ impl ScanCapture {
         arrivals
     }
 
+    /// Count `row` whatever tab sent it, and when.
+    pub(crate) fn take_in(&mut self, row: &StoredRequest) {
+        self.map.observe(&map_row(row), &mut Vec::new());
+    }
+
     pub(crate) fn finish(&mut self) -> KeptCalls {
         self.active = false;
         self.pending.clear();
@@ -1420,7 +1425,7 @@ pub(crate) fn markdown(
 /// One table as Markdown: its caption, then its rows with the first cell as code. The
 /// cell of column `value` is a code span too when it prints a value (not empty, not
 /// masked, not a `<shape>`), so a value copied from the raw Markdown is the value.
-fn md_table(out: &mut String, table: &Table, value: usize, lang: Lang) {
+pub(crate) fn md_table(out: &mut String, table: &Table, value: usize, lang: Lang) {
     let masked = lang.t("apiScan.params.masked");
     out.push_str(&format!("\n{}\n", md_text(&table.caption)));
     if table.head.is_empty() {

@@ -84,4 +84,4 @@ Match the existing style in the file you're editing. Keep PRs surgical — don't
 
 ## License
 
-By contributing, you agree your contributions are licensed under the project's [Apache-2.0](./LICENSE) license.
+By contributing, you agree your contributions are licensed under the project's [MIT](./LICENSE) license.

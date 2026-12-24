@@ -56,6 +56,7 @@ pub(crate) fn report_meta(
         .and_then(|iso| iso.get(..16).map(|minutes| minutes.replace('T', " ")))
         .map_or_else(String::new, |minutes| format!("{minutes} UTC"));
     ReportMeta {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
         target: target_host(target),
         generated_at,
         // The dialog's labels for the scan's levels.
@@ -69,6 +70,7 @@ pub(crate) fn report_meta(
         pages: pages as usize,
         duration_secs: duration_secs.into(),
         fenced,
+        model: None,
         summary_model: None,
     }
 }
@@ -86,8 +88,9 @@ fn target_host(target: &str) -> String {
     host.unwrap_or_else(|| target.to_owned())
 }
 
-/// The report's input. Only endpoints of the target's site are kept (a scanned page
-/// can call third parties). When the scan saw none, which happens when the capture
+/// The report's input. `seen` is the scan's map: what its pages called, and what the
+/// checks ran on. Only endpoints of the target's site are kept (a scanned page can call
+/// third parties). When the scan saw none, which happens when the capture
 /// was cleared while it ran, the shelf's entry for the target's origin stands in.
 /// An address that only answered 404 is left out, unless `captured`, the calls of every
 /// tab, has another answer: the scan guessed `/orders/1` and `/orders/7` is there.
@@ -115,18 +118,23 @@ pub(crate) fn report_input(
     let mut endpoints: Vec<EndpointRow> = of_site
         .iter()
         .filter(|ep| there(ep))
-        .map(|ep| EndpointRow {
-            host: host_of(ep),
-            method: ep.method.clone(),
-            path: ep.path.clone(),
-            kind: ep.kind,
-            calls: ep.count,
-            statuses: ep.statuses.clone(),
-            shelf: joined(shelf, ep).cloned(),
-            summary: None,
-            earlier_session: false,
-            framework: false,
-            params: Vec::new(),
+        .map(|ep| {
+            let shelf = joined(shelf, ep).cloned();
+            // The scan can know a call by its address only, and not that it streams.
+            let known = shelf.as_ref().map(|it| it.command.kind).unwrap_or_default();
+            EndpointRow {
+                host: host_of(ep),
+                method: ep.method.clone(),
+                path: ep.path.clone(),
+                kind: ep.kind.max(known),
+                calls: ep.count,
+                statuses: ep.statuses.clone(),
+                shelf,
+                summary: None,
+                earlier_session: false,
+                framework: false,
+                params: Vec::new(),
+            }
         })
         .collect();
     if of_site.is_empty() {
@@ -143,6 +151,7 @@ pub(crate) fn report_input(
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
+        sent: None,
         credentials: None,
         notice: None,
     }
@@ -930,6 +939,7 @@ pub(crate) fn api_report_input(
         source: None,
         notes: Vec::new(),
         framework_label: String::new(),
+        sent: None,
         credentials: None,
         notice: None,
     }
@@ -975,9 +985,10 @@ pub(crate) fn source_rows(
 }
 
 /// The static pass of an API scan over [`source_rows`]: what the target site's
-/// scripts (fetched and inline) name, and the masked secrets its captured requests
-/// carry in scripts, bodies and credential headers. No model. A row is `seen` when
-/// the scan saw the call in traffic. Nothing of another site is listed, and no text
+/// scripts (fetched and inline) name, and the masked secrets in the bodies of its
+/// captured requests. A credential header (the browser's own session cookie) is not in
+/// the file it was sent for: the Credentials part lists those. No model. A row is `seen`
+/// when the scan saw the call in traffic. Nothing of another site is listed, and no text
 /// leaves here with a secret whole: see [`scrub`] and [`report_mask`].
 pub(crate) fn api_source(
     target: &str,
@@ -1042,8 +1053,8 @@ pub(crate) fn api_source(
     let mut known = HashSet::new();
     for row in rows {
         for hit in scan_request(row) {
-            // One value found in a script and again in the header it is sent in.
-            if known.insert(hit.masked.clone()) {
+            // One value can be in more than one body.
+            if hit.location != "request-header" && known.insert(hit.masked.clone()) {
                 found.secrets.push(SourceSecret {
                     kind: hit.kind,
                     location: format!("{} {}", page_path(&row.url), hit.location),
@@ -1668,6 +1679,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// The browser sends the session cookie with the request for a script file. The
+    /// file does not hold it, so it is not found there.
+    #[test]
+    fn a_credential_the_browser_sent_is_not_found_in_the_file_it_asked_for() {
+        use rever_core::traffic::RequestPatch;
+        const KEY: &str = "rvb_test_key_9f8e7d6c5b4a3210";
+        let mut store = TrafficStore::default();
+        let row = |id: &str, kind: &str, headers: [(&str, &str); 1], body: &str| RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(format!("http://127.0.0.1:8120/{id}")),
+            method: Some("GET".to_owned()),
+            resource_type: Some(kind.to_owned()),
+            request_headers: Some(
+                headers
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+            ),
+            status: Some(200),
+            response_body: Some(body.to_owned()),
+            response_body_base64: Some(false),
+            ..RequestPatch::default()
+        };
+        // Sent as a header before the script that holds it is read.
+        store.upsert(row("api/me", "Fetch", [("x-api-key", KEY)], "{}"), 1);
+        let cookie = [("cookie", "session=rvbsessioncookie0011223344")];
+        let script = format!("const API_KEY = '{KEY}';");
+        store.upsert(row("app.js", "Script", cookie, &script), 2);
+        let login = RequestPatch {
+            method: Some("POST".to_owned()),
+            request_post_data: Some("{\"password\":\"rvbtypedpassword5566\"}".to_owned()),
+            ..row("api/login", "Fetch", cookie, "{}")
+        };
+        store.upsert(login, 3);
+        let target = "http://127.0.0.1:8120/";
+        let calls = store_calls(target, &store);
+        let rows = source_rows(target, &store.live_snapshot(), &calls);
+        let found = api_source(target, &rows, &[], &calls);
+        let places: HashSet<&str> = found.secrets.iter().map(|s| s.location.as_str()).collect();
+        let bodies = ["/app.js response-body", "/api/login request-body"];
+        assert_eq!(places, HashSet::from(bodies));
+    }
+
     #[test]
     fn a_panic_in_the_source_pass_costs_only_its_table() {
         let found = guarded(|| panic!("a script the pass cannot read"));
@@ -2047,6 +2101,7 @@ api(`/api/carts/${id}`);"
                 kind: CallKind::Call,
                 messages: None,
                 also_called: false,
+                also_scripted: false,
                 multipart: false,
             },
             tag: "api".to_owned(),
@@ -2118,6 +2173,23 @@ api(`/api/carts/${id}`);"
         // Another tab got an answer from it.
         let elsewhere = [answered("/api/guess", &[404, 200])];
         assert_eq!(paths(&elsewhere), ["/api/guess", "/api/admin", "/api/item"]);
+    }
+
+    #[test]
+    fn a_red_team_report_keeps_the_kind_the_shelf_knows() {
+        let mut stream = structure("GET", "/api/events");
+        stream.command.kind = CallKind::EventStream;
+        let shelf = [site(ORIGIN, vec![stream, structure("GET", "/api/me")])];
+        let rows = [
+            seen(ORIGIN, "GET", "/api/events"),
+            seen(ORIGIN, "GET", "/api/me"),
+        ];
+        let kinds: Vec<CallKind> = input(&rows, &shelf)
+            .endpoints
+            .iter()
+            .map(|row| row.kind)
+            .collect();
+        assert_eq!(kinds, [CallKind::EventStream, CallKind::Call]);
     }
 
     #[test]
@@ -4449,6 +4521,69 @@ api(`/api/carts/${id}`);"
                     ("authorization", "Bearer new"),
                     ("x-csrf-token", "t1"),
                     ("cookie", "sid=1"),
+                ]
+            );
+        }
+    }
+
+    /// A Next.js Server Action posts to the address of its own page. It is a call of its
+    /// own in the report, sent or held by the app.
+    #[test]
+    fn a_server_action_has_a_row_beside_the_call_that_reads_its_page() {
+        use rever_ui_apimap::api_map_panel::EndpointMap;
+        let target = "https://www.made-up.test/";
+        let row = |id: &str, method: &str, query: &str, status: u16| StoredRequest {
+            request_id: id.to_owned(),
+            method: method.to_owned(),
+            url: format!("{target}notes/new{query}"),
+            resource_type: "XHR".to_owned(),
+            status: Some(status),
+            mime_type: Some("text/x-component".to_owned()),
+            completed_at: Some(2),
+            started_at: 1,
+            tab_id: Some(1),
+            ..StoredRequest::default()
+        };
+        for (id, status) in [("sent", 200), ("servo-4", 204)] {
+            let mut action = row(id, "POST", "", status);
+            action.request_headers = Some(
+                [
+                    ("next-action", "7f3a"),
+                    ("content-type", "text/plain;charset=UTF-8"),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into_iter()
+                .collect(),
+            );
+            action.request_post_data = Some(r#"["made-up"]"#.to_owned());
+            let rows = [row("read", "GET", "?_rsc=1", 200), action];
+            let mut calls = SiteCalls::default();
+            calls.read(&rows, target, 0, &HashSet::from([1]));
+            let (mut map, mut arrivals) = (EndpointMap::uncapped(), Vec::new());
+            for row in &rows {
+                assert!(rever_api_export::capture::is_api_call(row));
+                map.observe(&map_row(row), &mut arrivals);
+            }
+            let seen = api_seen(map.sorted(), 0);
+            let mut shelf = rever_cli_spec::shelf::Shelf::default();
+            let captured: Vec<_> = rows
+                .iter()
+                .map(rever_api_export::capture::captured_call)
+                .collect();
+            shelf.ingest(&captured, 2);
+            let hosts = report_hosts(shelf.sites().to_vec(), &seen, &calls, target, &rows);
+            let input = api_report_input(ReportMeta::default(), target, &seen, &hosts, 0);
+            let mut listed: Vec<_> = input
+                .endpoints
+                .iter()
+                .map(|ep| (ep.method.as_str(), ep.path.as_str(), ep.statuses.clone()))
+                .collect();
+            listed.sort();
+            assert_eq!(
+                listed,
+                [
+                    ("GET", "/notes/new", vec![200]),
+                    ("POST", "/notes/new", vec![status])
                 ]
             );
         }

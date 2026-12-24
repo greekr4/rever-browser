@@ -10,6 +10,8 @@
 //! id, so one agent could copy another's. It only keeps honest agents apart. The
 //! gate against other processes stays the control socket's token.
 
+use rever_tools_api::caller::AgentId;
+
 /// Set it to give revb an agent id of its own choosing, for a harness whose
 /// process chain is not stable between calls.
 pub const ENV: &str = "REVB_AGENT";
@@ -119,8 +121,9 @@ pub fn id_from(
     }
 }
 
-/// The pid and start time a `pid:` id names.
+/// The pid and start time a `pid:` id names, also that of a process of the app's own.
 pub fn pid_of(id: &str) -> Option<(u32, u64)> {
+    let id = id.strip_prefix(AgentId::OWN).unwrap_or(id);
     let (pid, started) = id.strip_prefix("pid:")?.split_once(':')?;
     Some((pid.parse().ok()?, started.parse().ok()?))
 }
@@ -132,10 +135,14 @@ pub fn running(pid: u32, started: u64) -> bool {
 
 /// The start of an agent's label, from the id alone: the name of the process a `pid:`
 /// id names while it runs, `shared` for callers that send no id, `agent` otherwise.
-/// Cleaned like page text, lower case and short.
+/// Cleaned like page text, lower case and short. Of the app's own processes only a
+/// scan's workers get a label.
 pub fn label_base(id: &str) -> String {
-    if id == rever_tools_api::caller::AgentId::LEGACY {
+    if id == AgentId::LEGACY {
         return "shared".to_owned();
+    }
+    if id.starts_with(AgentId::OWN) {
+        return "scan worker".to_owned();
     }
     let name = pid_of(id)
         .and_then(|(pid, started)| process(pid).filter(|process| process.started == started))
@@ -284,6 +291,7 @@ mod tests {
         let chain = chain(&["zsh", "claude"]);
         assert_eq!(id_from(None, &chain, Some(40), 100), "pid:101:7");
         assert_eq!(pid_of("pid:101:7"), Some((101, 7)));
+        assert_eq!(pid_of("own/pid:101:7"), Some((101, 7)));
         // Two sessions are two processes.
         let mut other = chain.clone();
         other[1].pid = 202;
@@ -321,6 +329,7 @@ mod tests {
         assert_eq!(label_from(Some("a".repeat(40).as_str())).len(), 16);
         assert_eq!(label_base("legacy"), "shared");
         assert_eq!(label_base("env:ci"), "agent");
+        assert_eq!(label_base("own/pid:101:7"), "scan worker");
     }
 
     #[cfg(target_os = "macos")]

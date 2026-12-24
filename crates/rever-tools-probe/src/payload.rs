@@ -173,7 +173,8 @@ impl Tool for PayloadProbe {
                 // is exactly apply_payload(base, p, false).
                 let variant = apply_payload(&base, p, false);
                 let out = send(&variant, SEND_TIMEOUT).await;
-                let reflected_raw = out.body.contains(p.as_str());
+                // No browser shows the body of a redirect.
+                let reflected_raw = out.redirect().is_none() && out.body.contains(p.as_str());
                 let html_esc = html_escape(p);
                 reflections.push(json!({
                     "payload": p,

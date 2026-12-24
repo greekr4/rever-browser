@@ -13,8 +13,10 @@ rever-cli-spec = { path = "../rever-cli-spec" }
 rever-analysis = { path = "../rever-analysis" }
 # Only tree_layout: the map's coordinates. Nothing here draws with gpui.
 rever-ui-apimap = { path = "../rever-ui-apimap" }
-# is_scan_noise: the overview counts the findings the Markdown report keeps.
+# DedupableFinding: what a finding is to the reports.
 rever-scope = { path = "../rever-scope" }
 rever-tools-redteam = { path = "../rever-tools-redteam" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }

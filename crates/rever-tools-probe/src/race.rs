@@ -138,6 +138,8 @@ pub fn is_race_sensitive(method: &str, url: &str, body: Option<&str>) -> bool {
 struct RaceResp {
     status: u16,
     body: String,
+    /// The address on another host that a redirect names. It was not followed.
+    redirect: Option<String>,
 }
 
 impl From<&SendOutcome> for RaceResp {
@@ -145,6 +147,7 @@ impl From<&SendOutcome> for RaceResp {
         Self {
             status: out.status,
             body: out.body.clone(),
+            redirect: out.redirect().map(str::to_owned),
         }
     }
 }
@@ -467,6 +470,47 @@ fn only_word(values: &[String]) -> Option<&str> {
     words.next().is_none().then_some(first.as_str())
 }
 
+/// Names of a number that says how a call ended.
+static SAYS_HOW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:success|ok|status|state|result|ret|rc|valid|applied|accepted|err\w*|\w*code)$",
+    )
+    .expect("valid")
+});
+
+/// The places where a number tells the calls that were taken from the one alone and from
+/// those that were answered like it: one value on each side, as `{"code":0}` and
+/// `{"code":1003}`. A time, an id and a balance are no such number: they go on, or they
+/// differ by an amount of the request. Without a name that says how a call ended, one call
+/// that was answered otherwise is not enough.
+// shortcut: refusals with two codes of their own are three values and tell nothing. Read
+// the code of each when a site has them.
+fn refusal_numbers<'a>(burst: &[Answer], alone: &'a Answer, amounts: &[i64]) -> Vec<&'a str> {
+    let at = |answer: &Answer, place: &str| {
+        only_word(answer.at(place))
+            .and_then(number)
+            .filter(|value| !is_time(*value))
+    };
+    let tells = |place: &&str| {
+        let name = last_name(place);
+        let values: Option<Vec<i64>> = burst.iter().map(|answer| at(answer, place)).collect();
+        let (Some(refused), Some(mut taken)) = (at(alone, place), values) else {
+            return false;
+        };
+        taken.retain(|value| *value != refused);
+        let Some(first) = taken.first() else {
+            return false;
+        };
+        let apart = (first - refused).abs();
+        let counted = |amount: &i64| apart % amount == 0 && apart / amount < burst.len() as i64;
+        taken.iter().all(|value| value == first)
+            && !ABOUT_TIME.is_match(name)
+            && !MADE_ID.is_match(name)
+            && (SAYS_HOW.is_match(name) || (taken.len() > 1 && !amounts.iter().any(counted)))
+    };
+    alone.places().filter(tells).collect()
+}
+
 /// The step between the `numbers` of the answers, and whether each answer has its own.
 /// Without an amount of the request they have to be one unbroken run.
 fn step_of(numbers: &[i64], amounts: &[i64]) -> Option<(i64, bool)> {
@@ -585,6 +629,18 @@ fn race_decision(
             "Exactly 1 request succeeded with 2xx. The server serialized the concurrent requests correctly so no race was found.".to_owned(),
         );
     }
+    let away: Vec<&str> = burst.iter().filter_map(|r| r.redirect.as_deref()).collect();
+    if successes == 0 && away.len() > 1 {
+        return verdict(
+            Outcome::Unclear,
+            format!(
+                "{} of {} calls sent at the same time were answered with a redirect to another host: {}. It was not followed because that host is not under test, so nothing shows what the calls did. A site that asks for a sign in answers like this too. Look by hand whether the action took effect more than once.",
+                away.len(),
+                burst.len(),
+                away[0]
+            ),
+        );
+    }
     let Some(alone) = alone.filter(|_| successes > 1) else {
         return verdict(
             Outcome::Held,
@@ -598,15 +654,43 @@ fn race_decision(
     let succeeded: Vec<Answer> = succeeded.map(|r| Answer::of(r.status, &r.body)).collect();
     // A site may refuse with a 200 too: then the call alone was answered like the refused, or
     // otherwise than calls that all got the same words.
-    let refusal = last.clone().words();
-    let words: Vec<Answer> = succeeded.iter().map(|a| a.clone().words()).collect();
-    let others: Vec<&Answer> = words.iter().filter(|words| **words != refusal).collect();
-    let told_off = !others.is_empty()
-        && (others.len() < successes || others.iter().all(|words| *words == others[0]));
-    let mut taken = succeeded;
-    if !others.is_empty() {
-        let mut words = words.iter();
-        taken.retain(|_| words.next().is_some_and(|words| *words != refusal));
+    let split = |numbers: &[&str]| {
+        let said = |answer: &Answer, named: bool| {
+            let numbers = numbers
+                .iter()
+                .filter(|place| !named || SAYS_HOW.is_match(last_name(place)));
+            let numbers: Vec<Vec<String>> =
+                numbers.map(|place| answer.at(place).to_vec()).collect();
+            (answer.clone().words(), numbers)
+        };
+        let refusal = said(&last, true);
+        let words: Vec<_> = succeeded.iter().map(|answer| said(answer, true)).collect();
+        let others: Vec<_> = words.iter().filter(|words| **words != refusal).collect();
+        let told_off = !others.is_empty()
+            && (others.len() < successes || others.iter().all(|words| *words == others[0]));
+        // Any number that splits the calls says which were taken. Whether the call alone was
+        // refused is not told by one without a name for it.
+        let refusal = said(&last, false);
+        let mut taken = succeeded.clone();
+        taken.retain(|answer| said(answer, false) != refusal);
+        if taken.is_empty() {
+            taken = succeeded.clone();
+        }
+        (taken, told_off)
+    };
+    let (mut taken, mut told_off) = split(&refusal_numbers(&succeeded, &last, amounts));
+    // The reads know better: when one went a step for each call that succeeded, the number
+    // was about something else (`{"result":1}` for a new row and 2 for a changed one).
+    let went_for = |calls: usize| {
+        let calls = calls as i64;
+        reads.iter().flat_map(moved).any(|moved| {
+            let way = (moved.to - moved.from).abs();
+            let steps = |step: i64| way == step * calls;
+            !moved.about_time && (steps(100) || amounts.iter().copied().any(steps))
+        })
+    };
+    if !went_for(taken.len()) && (went_for(successes) || went_for(successes + 1)) {
+        (taken, told_off) = split(&[]);
     }
 
     let calls = Calls {
@@ -1022,7 +1106,8 @@ impl Tool for RaceProbe {
                 result["findings"] = json!([{
                     "title": "The action may take effect more than once when it is sent at the same time",
                     "status": "candidate",
-                    "severity": "medium",
+                    // Without one success the calls may as well have been refused.
+                    "severity": if verdict.successes == 0 { "low" } else { "medium" },
                 }]);
             }
             ok(pretty(&result))
@@ -1038,6 +1123,7 @@ mod tests {
         RaceResp {
             status,
             body: body.to_owned(),
+            redirect: None,
         }
     }
 
@@ -1319,6 +1405,93 @@ mod tests {
             let verdict = race_decision(&answers(early), Some(&resp(200, &at(2))), &reads, &[]);
             assert_eq!(verdict.outcome, Outcome::Race, "{}", verdict.note);
         }
+    }
+
+    #[test]
+    fn a_refusal_that_is_only_a_number_is_a_refusal() {
+        let split = |taken: usize, yes: &str, no: &str| {
+            let mut answers = same(yes, taken);
+            answers.extend(same(no, 14 - taken));
+            burst(&answers, 0)
+        };
+        for (yes, no) in [
+            (r#"{"code":0}"#, r#"{"code":1003}"#),
+            (r#"{"code":"0"}"#, r#"{"code":"1003"}"#),
+            (r#"{"success":1}"#, r#"{"success":0}"#),
+            (r#"{"success":1,"left":3}"#, r#"{"success":0,"left":3}"#),
+        ] {
+            let alone = resp(200, no);
+            let decide = |taken: usize, balances: &[Read]| {
+                race_decision(&split(taken, yes, no), Some(&alone), balances, &[])
+            };
+            let verdict = decide(5, &balances([100, 150]));
+            assert_eq!(verdict.outcome, Outcome::Race, "{yes}: {}", verdict.note);
+            let verdict = decide(14, &balances([0, 210]));
+            assert_eq!(verdict.outcome, Outcome::Race, "{yes}: {}", verdict.note);
+            let verdict = decide(1, &balances([100, 110]));
+            assert_eq!(verdict.outcome, Outcome::Held, "{yes}: {}", verdict.note);
+        }
+        // A name that says nothing: the amount of the request has to bear it out.
+        let (yes, no) = (r#"{"r":7}"#, r#"{"r":3}"#);
+        for (amounts, outcome) in [(&[1000][..], Outcome::Race), (&[], Outcome::Unclear)] {
+            let taken = split(5, yes, no);
+            let reads = balances([100, 150]);
+            let verdict = race_decision(&taken, Some(&resp(200, no)), &reads, amounts);
+            assert_eq!(verdict.outcome, outcome, "{}", verdict.note);
+        }
+    }
+
+    /// The reads show that every call counted, so the number that splits them is about
+    /// something else: a new row and a changed one, or a level.
+    #[test]
+    fn a_number_does_not_undo_what_the_reads_show() {
+        let decide = |first: (u16, &str), times: usize, then: (u16, &str), reads: &[Read]| {
+            let answers: Vec<RaceResp> = (0..14)
+                .map(|call| if call < times { first } else { then })
+                .map(|(status, body)| resp(status, body))
+                .collect();
+            let alone = resp(then.0, then.1);
+            race_decision(&answers, Some(&alone), reads, &[]).outcome
+        };
+        let ok = r#"{"ok":true}"#;
+        let (new, changed) = (r#"{"result":1}"#, r#"{"result":2}"#);
+        for (first, then) in [((200, new), (200, changed)), ((201, ok), (200, ok))] {
+            let of = |reads: &[Read]| decide(first, 1, then, reads);
+            assert_eq!(of(&balances([5, 20])), Outcome::Unclear, "{first:?}");
+            assert_eq!(of(&balances([5, 19])), Outcome::Race, "{first:?}");
+            assert_eq!(of(&read([&list(5), &list(19)])), Outcome::Unclear);
+            // One row for one call: the others changed nothing.
+            assert_eq!(of(&balances([5, 6])), Outcome::Held, "{first:?}");
+            assert_eq!(of(&[]), Outcome::Held, "{first:?}");
+        }
+        let level = |level: usize| format!(r#"{{"applied":true,"level":{level}}}"#);
+        let levels = decide((200, &level(1)), 10, (200, &level(2)), &balances([5, 19]));
+        assert_eq!(levels, Outcome::Race);
+    }
+
+    #[test]
+    fn a_number_that_splits_the_answers_by_chance_is_no_refusal() {
+        // One of two servers answered. Each of the fifteen calls books ten.
+        let from = |server: usize| format!(r#"{{"applied":true,"server":{server}}}"#);
+        let mut answers = same(&from(1), 10);
+        answers.extend(same(&from(2), 4));
+        let answers = burst(&answers, 0);
+        let alone = resp(200, &from(2));
+        let verdict = race_decision(&answers, Some(&alone), &balances([1000, 850]), &[]);
+        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
+        // What is left of a wallet, and the last call that was taken read it twice.
+        let left: Vec<String> = [15, 5, 5, 5]
+            .iter()
+            .map(|left| json!({ "balance": left }).to_string())
+            .collect();
+        let alone = resp(200, r#"{"balance":5}"#);
+        let verdict = race_decision(&burst(&left, 0), Some(&alone), &[], &[1000]);
+        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
+        // An order of its own for the call alone.
+        let alone = resp(200, r#"{"orderId":42}"#);
+        let orders = burst(&same(r#"{"orderId":41}"#, 14), 0);
+        let verdict = race_decision(&orders, Some(&alone), &balances([0, 210]), &[]);
+        assert_eq!(verdict.outcome, Outcome::Unclear, "{}", verdict.note);
     }
 
     #[test]

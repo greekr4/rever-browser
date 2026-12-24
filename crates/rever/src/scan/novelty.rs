@@ -102,7 +102,7 @@ pub(super) fn novelty_key(
 
 /// The GraphQL `operationName` (in the query or the body, each of a batch) or the
 /// JSON-RPC `method` of a call. Empty without one.
-fn operation(url: &url::Url, body: Option<&Value>) -> String {
+pub(super) fn operation(url: &url::Url, body: Option<&Value>) -> String {
     let of = |value: &Value| {
         let field = |name: &str| value.get(name).and_then(Value::as_str);
         field("operationName")

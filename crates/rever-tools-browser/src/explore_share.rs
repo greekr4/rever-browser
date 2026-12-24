@@ -46,7 +46,12 @@ pub struct ExploreShare {
 #[derive(Debug, Default)]
 struct Shared {
     ledger: ExploreLedger,
-    /// The scan's tabs.
+    /// The scan's tabs that go by another number than their place: a window a page
+    /// opened, by the number of the worker it belongs to, and a tab that moved, by the
+    /// number its worker was started with. In the ledger that worker did what is done
+    /// there.
+    owners: HashMap<Worker, Worker>,
+    /// The scan's tabs, by their place now.
     workers: HashSet<Worker>,
     /// What each worker's last snapshot showed.
     seen: HashMap<Worker, Seen>,
@@ -55,6 +60,11 @@ struct Shared {
 }
 
 impl Shared {
+    /// The worker the tab belongs to: another one's for a window.
+    fn owner_of(&self, tab: Worker) -> Worker {
+        self.owners.get(&tab).copied().unwrap_or(tab)
+    }
+
     /// [`ExploreLedger::claim_page`], kept as a `page` event.
     fn claim_page(&mut self, tab: Worker, page: &str) -> PageClaim {
         let claim = self.ledger.claim_page(page, tab);
@@ -135,6 +145,56 @@ impl ExploreShare {
             .is_some_and(|share| share.seen.contains_key(&tab))
     }
 
+    /// A page of the tab `opener` opened the window `tab`: it is one of the scan's tabs
+    /// and belongs to the worker `opener` belongs to. Nothing while stopped or when
+    /// `opener` is not one of the scan's.
+    pub fn add_window(&self, tab: Worker, opener: Worker) {
+        if let Some(shared) = self.lock().as_mut()
+            && shared.workers.contains(&opener)
+        {
+            let owner = shared.owner_of(opener);
+            shared.workers.insert(tab);
+            shared.owners.insert(tab, owner);
+        }
+    }
+
+    /// The tab at `index` left the tab list, so the tabs behind it moved down by one.
+    pub fn tab_closed(&self, index: Worker) {
+        if let Some(shared) = self.lock().as_mut() {
+            let tabs = std::mem::take(&mut shared.workers);
+            let owners = std::mem::take(&mut shared.owners);
+            for tab in tabs.into_iter().filter(|tab| *tab != index) {
+                let owner = owners.get(&tab).copied().unwrap_or(tab);
+                let place = if tab > index { tab - 1 } else { tab };
+                shared.workers.insert(place);
+                if place != owner {
+                    shared.owners.insert(place, owner);
+                }
+            }
+            // The refs stay with the place, where another tab is now: its next snapshot
+            // is a first one.
+            shared.seen.retain(|tab, _| *tab < index);
+        }
+    }
+
+    /// The worker the tab belongs to: the tab itself unless it is a window of another
+    /// one ([`ExploreShare::add_window`]) or moved ([`ExploreShare::tab_closed`]).
+    pub fn owner_of(&self, tab: Worker) -> Worker {
+        self.lock()
+            .as_ref()
+            .map_or(tab, |shared| shared.owner_of(tab))
+    }
+
+    /// Whether the page of `worker` is at another place than its number says
+    /// ([`ExploreShare::tab_closed`]): a tab that opens there gets the same number.
+    pub fn moved(&self, worker: Worker) -> bool {
+        self.lock().as_ref().is_some_and(|shared| {
+            let is_its = |tab: &Worker| shared.owner_of(*tab) == worker;
+            shared.workers.iter().any(is_its)
+                && !(shared.workers.contains(&worker) && is_its(&worker))
+        })
+    }
+
     /// The tab is one of the scan's. Nothing while stopped.
     pub fn add_worker(&self, tab: Worker) {
         if let Some(shared) = self.lock().as_mut() {
@@ -167,7 +227,8 @@ impl ExploreShare {
         let shared = guard
             .as_mut()
             .filter(|shared| shared.workers.contains(&tab))?;
-        match shared.claim_page(tab, &page_key(url)?) {
+        let worker = shared.owner_of(tab);
+        match shared.claim_page(worker, &page_key(url)?) {
             PageClaim::Taken(PageState::Exploring(by)) => Some(format!(
                 "Skipped: worker {by} is exploring {url}. Pick another element."
             )),
@@ -204,6 +265,7 @@ impl ExploreShare {
             return Some(tree.to_owned());
         };
         let now = Instant::now();
+        let worker = shared.owner_of(tab);
         // shortcut: the count is within this outline, which the viewport filter
         // cuts, so a scroll can renumber; count in document order if that bites.
         let mut counts: HashMap<String, usize> = HashMap::new();
@@ -223,7 +285,7 @@ impl ExploreShare {
                 } else {
                     format!("{base} #{count}")
                 };
-                let mark = shared.ledger.mark(&page, &label, tab, now);
+                let mark = shared.ledger.mark(&page, &label, worker, now);
                 labels.insert(r.to_owned(), label);
                 match mark {
                     Some(mark) => format!("{line} {mark}"),
@@ -242,7 +304,8 @@ impl ExploreShare {
     pub(crate) fn claim(&self, tab: Worker, r: &str) -> Option<(Held, ActionClaim)> {
         let mut guard = self.lock();
         let shared = guard.as_mut()?;
-        let seen = shared.seen.get(&tab)?;
+        let (at, tab) = (tab, shared.owner_of(tab));
+        let seen = shared.seen.get(&at)?;
         let held = Held {
             page: seen.page.clone(),
             label: seen.labels.get(r)?.clone(),
@@ -269,6 +332,7 @@ impl ExploreShare {
     /// The tab's press did not happen: let another worker have it.
     pub(crate) fn release(&self, tab: Worker, held: &Held) {
         if let Some(shared) = self.lock().as_mut() {
+            let tab = shared.owner_of(tab);
             shared.ledger.release_action(&held.page, &held.label, tab);
             shared.note(
                 tab,
@@ -283,6 +347,7 @@ impl ExploreShare {
     /// The tab's press ended as `outcome` and called `endpoints`.
     pub(crate) fn record(&self, tab: Worker, held: &Held, outcome: Outcome, endpoints: &[String]) {
         if let Some(shared) = self.lock().as_mut() {
+            let tab = shared.owner_of(tab);
             shared
                 .ledger
                 .record_action(&held.page, &held.label, tab, outcome, endpoints);
@@ -315,6 +380,87 @@ mod tests {
 
     fn claim(share: &ExploreShare, tab: Worker, r: &str) -> Option<ActionClaim> {
         share.claim(tab, r).map(|(_, claim)| claim)
+    }
+
+    #[test]
+    fn a_window_is_its_workers_tab_and_what_is_done_there_is_that_workers() {
+        let share = started();
+        let page = "https://b.test/list";
+        share.add_window(7, 1);
+        // A window of the window belongs to the same worker.
+        share.add_window(8, 7);
+        assert_eq!([1, 2, 7, 8].map(|tab| share.owner_of(tab)), [1, 2, 1, 1]);
+        assert!(!share.moved(1));
+        assert!(share.is_worker(7) && share.is_worker(8));
+
+        share.annotate(7, page, TREE, label_of);
+        assert_eq!(claim(&share, 7, "r1"), Some(ActionClaim::Won));
+        // The worker's own tab is told nothing about it, another worker's is.
+        let marks = |tab| share.annotate(tab, page, TREE, label_of).unwrap();
+        assert!(!marks(1).contains("(worker"), "{}", marks(1));
+        assert!(marks(2).contains("(worker 1 pressing)"), "{}", marks(2));
+        // A page the window goes to is the worker's.
+        assert_eq!(share.claim_move(7, "https://b.test/item"), None);
+        assert_eq!(share.claim_move(1, "https://b.test/item"), None);
+        assert!(share.claim_move(2, "https://b.test/item").is_some());
+    }
+
+    #[test]
+    fn a_window_stays_its_workers_when_a_tab_in_front_closes() {
+        let page = "https://b.test/list";
+        let share = started();
+        share.add_window(3, 1);
+        share.add_window(4, 2);
+        share.annotate(4, page, TREE, label_of);
+        // The user closes the tab in front of all of them.
+        share.tab_closed(0);
+        // The page tabs of workers 1 and 2 are at 0 and 1 now, their windows at 2 and 3.
+        assert_eq!([0, 1, 2, 3].map(|tab| share.owner_of(tab)), [1, 2, 1, 2]);
+        assert_eq!(
+            [1, 2, 3].map(|worker| share.moved(worker)),
+            [true, true, false]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|tab| share.is_worker(tab)),
+            [true, true, true, true, false]
+        );
+        // The refs of the window's last snapshot are for its old place.
+        assert_eq!(
+            (claim(&share, 3, "r1"), claim(&share, 4, "r1")),
+            (None, None)
+        );
+        // The window of worker 1 closes: the one behind it is still worker 2's.
+        share.tab_closed(2);
+        assert_eq!((share.owner_of(2), share.is_worker(3)), (2, false));
+        // A tab that opens at the end is a worker by its own number.
+        share.add_worker(3);
+        assert_eq!(share.owner_of(3), 3);
+    }
+
+    #[test]
+    fn a_moved_tab_still_claims_the_pages_it_goes_to() {
+        let share = started();
+        // The user closes the tab in front: workers 1 and 2 are at 0 and 1 now.
+        share.tab_closed(0);
+        let item = "https://b.test/item";
+        assert_eq!(share.claim_move(1, item), None);
+        assert_eq!(
+            share.with(|ledger| ledger.page(&page_key(item).unwrap())),
+            Some(Some(PageState::Exploring(2)))
+        );
+        let told = share.claim_move(0, item).unwrap();
+        assert!(told.contains("worker 2 is exploring"), "{told}");
+    }
+
+    #[test]
+    fn a_window_of_a_tab_that_is_not_the_scans_is_no_worker() {
+        let share = started();
+        share.add_window(7, 5);
+        assert!(!share.is_worker(7));
+        assert_eq!(share.owner_of(7), 7);
+        let stopped = ExploreShare::default();
+        stopped.add_window(7, 1);
+        assert_eq!(stopped.owner_of(7), 7);
     }
 
     #[test]

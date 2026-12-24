@@ -85,10 +85,12 @@ impl ScanTarget {
         is_web_url(&front.url).then_some(front.id)
     }
 
+    /// The target the question on screen is about. A Red Team scan has one only about the
+    /// user's own site.
     pub(super) fn visible_ask(&self, purpose: ScanPurpose) -> Option<&str> {
         self.ask
             .as_deref()
-            .filter(|_| purpose == ScanPurpose::ApiScan)
+            .filter(|asked| purpose == ScanPurpose::ApiScan || crate::scan::is_own_site(asked))
     }
 
     pub(super) fn edited(&mut self, text: &str) {
@@ -159,15 +161,17 @@ fn red_team_input(
     shelf: &[rever_cli_spec::shelf::ShelfSite],
     findings: Vec<rever_tools_redteam::findings::Finding>,
 ) -> rever_scan_report::ReportInput {
+    let mut meta = crate::scan_report::report_meta(
+        scan.target(),
+        scan.intensity(),
+        scan.pages_seen(),
+        scan.elapsed_secs(),
+        scan.fenced(),
+        now_ms(),
+    );
+    meta.model = scan.answered_by();
     crate::scan_report::report_input(
-        crate::scan_report::report_meta(
-            scan.target(),
-            scan.intensity(),
-            scan.pages_seen(),
-            scan.elapsed_secs(),
-            scan.fenced(),
-            now_ms(),
-        ),
+        meta,
         scan.target(),
         &scan.capture.lock().unwrap().map.sorted(),
         captured,
@@ -180,10 +184,16 @@ fn red_team_input(
 /// The tools a scan's workers may call ([`crate::agent::SCAN_TOOL_ALLOW`]).
 type ToolAllow = std::sync::Mutex<Option<&'static [&'static str]>>;
 
-/// What an API scan holds while it runs and gives back when it ends.
+/// What a scan holds while it runs and gives back when it ends. A Red Team scan holds its
+/// scope alone, and an API scan that only watches a local target not even that.
 pub struct ScanHold {
-    /// The scope the scan replaced.
-    scope: Vec<String>,
+    /// The scope the scan replaced. `None` when it left the scope alone.
+    scope: Option<Vec<String>>,
+    /// The target's site and the hosts its pages called, which stay in the scope whatever
+    /// the owner makes it.
+    own: Vec<String>,
+    /// Whether the scope stays the target's site alone until the scan ends.
+    exact_scope: bool,
     /// The write fence of a public target.
     fence: bool,
     /// The strict fence and the tool allow list of an exploring scan.
@@ -191,54 +201,58 @@ pub struct ScanHold {
 }
 
 impl ScanHold {
-    /// Take what `scan` holds while it runs, before its first pump fills the queue:
-    /// the target's site in the scope (the only one while a public target is
-    /// explored), the write fence of a public target, and for an exploring scan the
-    /// strict fence and its tools in `allow`. A hold still in
-    /// `slot` from an earlier scan is given back first. A scan whose fences are not
-    /// in place afterwards does not explore.
+    /// Take what `scan` holds while it runs, before its first pump fills the queue: the
+    /// rule of an API scan for the hosts the user proved, whatever its target is, the
+    /// target's site in the scope (the only one while a real site is explored and in a Red
+    /// Team scan), the write fence of a public target, and for an exploring scan the strict
+    /// fence and its tools in `allow`. No tool call widens that scope while the scan runs.
+    /// A hold still in `slot` from an earlier scan is given back first. A scan whose fences
+    /// are not in place afterwards does not explore.
     fn take(slot: &mut Option<Self>, scan: &mut crate::scan::ScanRun, allow: &ToolAllow) {
         if let Some(stale) = slot.take() {
             stale.release(allow);
         }
         let (fence, explore) = (scan.holds_fence(), scan.explores());
-        if !fence && !explore {
-            return;
+        let red_team = scan.purpose() == ScanPurpose::RedTeam;
+        if !red_team {
+            rever_scope::fence::set_own_site_scan(Some(scan.own_site_rule()));
         }
-        let scope = rever_scope::scope::get_scope().domains;
-        if let Some(site) = rever_scope::scope::scope_key(scan.target()) {
-            // A worker on a public site navigates only on it, whatever the owner's
-            // scope held before.
-            if fence && explore {
-                rever_scope::scope::set_scope(&[site]);
-            } else {
-                rever_scope::scope::add_scope_hosts(&[site]);
-            }
+        let mut hold = Self {
+            scope: None,
+            own: Vec::from_iter(rever_scope::scope::port_key(scan.target())),
+            exact_scope: explore && crate::scan::is_real_site(scan.target()),
+            fence,
+            explore,
+        };
+        // Without a fence and a worker nothing needs a scope, and one with the target in it
+        // would close every other host to the owner, who set none.
+        if Self::limits(scan) {
+            let owner = rever_scope::scope::get_scope().domains;
+            // A worker on a real site navigates only on it and a Red Team scan attacks
+            // only its target, whatever the owner's scope held before.
+            let alone = hold.exact_scope || red_team;
+            hold.limit_to(if alone { &[] } else { &owner });
+            hold.scope = Some(owner);
         }
         if fence {
             rever_scope::fence::acquire_fence();
         }
-        let mut hold = Self {
-            scope,
-            fence,
-            explore,
-        };
         if explore {
             rever_scope::fence::acquire_strict_fence();
             *lock_allow(allow) = Some(scan.explore_tools());
             if !Self::in_place(fence, allow) {
-                rever_scope::fence::release_strict_fence();
-                *lock_allow(allow) = None;
-                hold.explore = false;
+                // A scan that does not explore has a yes to nothing: it holds anew.
+                hold.release(allow);
                 scan.set_explore(false, false);
+                return Self::take(slot, scan, allow);
             }
         }
         *slot = Some(hold);
     }
 
-    /// Whether the scope stays the public target's site alone until the scan ends.
-    fn exact_scope(&self) -> bool {
-        self.fence && self.explore
+    /// Whether `scan` has a limit: one without a fence and a worker needs none.
+    fn limits(scan: &crate::scan::ScanRun) -> bool {
+        scan.holds_fence() || scan.explores() || scan.purpose() == ScanPurpose::RedTeam
     }
 
     /// Whether the fences and the tool list an exploring scan needs are held: the
@@ -251,6 +265,7 @@ impl ScanHold {
 
     /// Give back what [`Self::take`] took and put the scope back as it was.
     fn release(self, allow: &ToolAllow) {
+        rever_scope::fence::set_own_site_scan(None);
         if self.fence {
             rever_scope::fence::release_fence();
         }
@@ -258,7 +273,41 @@ impl ScanHold {
             rever_scope::fence::release_strict_fence();
             *lock_allow(allow) = None;
         }
-        rever_scope::scope::set_scope(&self.scope);
+        if let Some(scope) = &self.scope {
+            rever_scope::scope::end_scan_scope(scope);
+        }
+    }
+
+    /// Makes `hosts` and the scan's own the scope of the scan and its limit.
+    fn limit_to(&self, hosts: &[String]) {
+        let hosts: Vec<&String> = hosts.iter().chain(&self.own).collect();
+        rever_scope::scope::begin_scan_scope(&hosts);
+    }
+
+    /// The app saw the pages of the target call `hosts`. A tool call cannot add them: the
+    /// scope of the scan is its limit.
+    fn add_hosts(&mut self, hosts: Vec<String>) {
+        if !self.exact_scope {
+            rever_scope::scope::widen_scan_scope(&hosts);
+            self.own.extend(hosts);
+        }
+    }
+
+    /// The owner saved `rules` while the scan runs. Another include list is their word: it
+    /// is the limit from now on, with the scan's own hosts, and the scope at its end. A
+    /// save that leaves the list as it was says nothing about the scope of the scan.
+    pub(super) fn owner_saved(&mut self, rules: rever_scope::scope_rules::ScopeRules) {
+        let same = rules.include == rever_scope::scope_rules::get_rules().include;
+        if same && self.scope.is_some() {
+            rever_scope::scope_rules::set_rules(rules);
+            return;
+        }
+        Browser::apply_scope(rules);
+        if self.scope.is_some() {
+            let owner = rever_scope::scope::get_scope().domains;
+            self.limit_to(&owner);
+            self.scope = Some(owner);
+        }
     }
 }
 
@@ -345,6 +394,9 @@ impl Browser {
                 return Err("an agent turn is already running — close it first".to_owned());
             }
             self.start_redteam(cx);
+            if let Some(refused) = self.redteam_notice {
+                return Err(rever_ui_kit::i18n::Lang::En.t(refused).to_owned());
+            }
             "running"
         } else {
             "confirm"
@@ -423,10 +475,14 @@ impl Browser {
     }
 
     /// The setup page's Start: an API scan that would explore a public or lab target off
-    /// loopback asks first, once for this scan. Every other scan starts.
+    /// loopback asks first, once for this scan. So does a Red Team scan of the user's own
+    /// site. Every other scan starts.
     pub fn ask_or_start_redteam(&mut self, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
-        if !self.redteam_running && asks_first(self.redteam_purpose, self.scan_explore, &target) {
+        let asks = asks_first(self.redteam_purpose, self.scan_explore, &target)
+            || (self.redteam_purpose == ScanPurpose::RedTeam
+                && crate::scan::asks_for_checks(self.redteam_intensity, &target));
+        if !self.redteam_running && asks {
             self.scan_target.ask = Some(target);
             self.pending_focus = Some(self.scan_ask_focus.clone());
             cx.notify();
@@ -436,13 +492,14 @@ impl Browser {
     }
 
     /// The user's answer to the setup page's question: yes explores this scan's public
-    /// target, no keeps the watch only scan. A target edited since the question
-    /// starts nothing.
+    /// target, no keeps the watch only scan. On the user's own site yes lets this scan
+    /// change things there ([`crate::scan::ScanRun::allow_own_site`]). A target edited
+    /// since the question starts nothing.
     pub fn answer_public_ask(&mut self, yes: bool, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         // The yes goes into this start only: nothing keeps it for another scan.
-        if let Some(confirmed) = answered(&mut self.scan_target.ask, yes, &target) {
-            self.start_scan(confirmed, cx);
+        if let Some(yes) = answered(&mut self.scan_target.ask, yes, &target) {
+            self.start_scan(Some(yes), cx);
         }
         cx.notify();
     }
@@ -455,16 +512,18 @@ impl Browser {
     /// that kind of scan starts with.
     pub(crate) fn set_scan_purpose(&mut self, purpose: ScanPurpose, cx: &mut Context<Self>) {
         self.redteam_purpose = purpose;
+        // The question was about the other kind of scan.
+        self.scan_target.ask = None;
         self.refresh_pages_placeholder(cx);
     }
 
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
-        self.start_scan(false, cx);
+        self.start_scan(None, cx);
     }
 
-    /// [`Self::start_redteam`] with the user's answer for a public target
-    /// (`confirmed`), which only this scan gets.
-    fn start_scan(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    /// [`Self::start_redteam`] with the user's `answer` to the question about the target,
+    /// which only this scan gets. `None` when nobody was asked.
+    fn start_scan(&mut self, answer: Option<bool>, cx: &mut Context<Self>) {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         self.scan_target.ask = None;
         // A finished scan stays on screen (its report); Start replaces it.
@@ -491,14 +550,17 @@ impl Browser {
             // Explore is always on. An agent's `explore: false` skips it for this scan only.
             // A public target explores only on this scan's yes, which is never kept.
             let explore = std::mem::replace(&mut self.scan_explore, true)
-                && crate::scan::may_explore(&target, confirmed);
+                && crate::scan::may_explore(
+                    &target,
+                    crate::scan::explore_confirmed(&target, answer),
+                );
             if explore && !self.set_scan_cli_env(cx) {
                 return;
             }
-            self.start_api_scan(&target, pages, explore, confirmed, cx);
+            self.start_api_scan(&target, pages, explore, answer, cx);
             return;
         }
-        if !self.set_scan_cli_env(cx) {
+        if !self.can_limit_scan(&target, cx) || !self.set_scan_cli_env(cx) {
             return;
         }
         // Fresh-scan guarantee: findings persist per site, which cannot tell two
@@ -523,14 +585,34 @@ impl Browser {
             // "redteam" is the setup page's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
+        if answer == Some(true) {
+            scan.allow_own_site();
+        }
         // Every session calls the tools through `revb`, so it gets their signatures
         // up front instead of spending turns on looking them up. GLM sessions go
         // without: the cards cost every request input tokens on a metered plan.
         if self.redteam_agent != AcpAgentId::Glm {
             scan.set_tool_cards(crate::scan::tool_cards(&tool_registry().defs()));
         }
+        ScanHold::take(
+            &mut self.scan_fence,
+            &mut scan,
+            &crate::agent::SCAN_TOOL_ALLOW,
+        );
         self.scan = Some(scan);
         self.run_scan(cx);
+    }
+
+    /// Whether a scan can be limited to `target`. The setup page says so when not: every
+    /// call of that scan would be refused.
+    fn can_limit_scan(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+        let address = rever_core::address::normalize_address(target);
+        let can = rever_scope::scope::can_limit_to(&address);
+        if !can {
+            self.redteam_notice = Some("scan.panel.noLimit");
+            cx.notify();
+        }
+        can
     }
 
     /// The scan sessions' environment for the picked agent. False when GLM is
@@ -559,11 +641,17 @@ impl Browser {
         target: &str,
         pages: Option<u32>,
         explore: bool,
-        confirmed: bool,
+        answer: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
-        scan.set_explore(explore, confirmed);
+        scan.set_explore(explore, crate::scan::explore_confirmed(target, answer));
+        if answer == Some(true) {
+            scan.allow_own_site();
+        }
+        if ScanHold::limits(&scan) && !self.can_limit_scan(target, cx) {
+            return;
+        }
         // A scan without model workers takes a limit of its own: the field shows it.
         let taken = scan
             .pages()
@@ -777,6 +865,7 @@ impl Browser {
                 now_ms(),
             );
             meta.intensity = "Read only".to_owned();
+            meta.model = scan.answered_by();
             let seen = scan.api_seen();
             let mut input = *input;
             input.meta = meta;
@@ -806,6 +895,7 @@ impl Browser {
             crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
             input.credentials = crate::scan_credentials::part(&credentials, self.lang);
             input.notice = crate::scan_credentials::notice(&credentials, self.lang);
+            input.sent = scan.sent_part(self.lang);
 
             input.framework_label = self.lang.t("apiScan.report.frameworkFiles").to_owned();
             return input;
@@ -832,6 +922,7 @@ impl Browser {
             category: "vuln".to_owned(),
             severity: severity.to_owned(),
             check: format!("ui-shot-{severity}"),
+            endpoint: None,
             tags: Vec::new(),
             confirmed,
             token_kind: None,
@@ -988,21 +1079,36 @@ impl Browser {
             named = scan.note_endpoints(&arrivals);
             // Calls new to the scan count for the page that sent them (page shapes).
             if scan.explores() {
-                let slots: std::collections::HashMap<u64, usize> = self
+                let mut slots: std::collections::HashMap<u64, usize> = self
                     .scan_slot_ids
                     .iter()
                     .filter_map(|(slot, id)| Some((self.engine.webview_u64(*id)?, *slot)))
                     .collect();
+                // What a window of a page calls is found by that page's worker.
+                let share = self
+                    .tool_context
+                    .state::<rever_tools_browser::explore_share::ExploreShare>();
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    let slot = share.owner_of(index);
+                    if slot != index
+                        && let Some(key) = self.engine.webview_u64(tab.id)
+                    {
+                        slots.insert(key, slot);
+                    }
+                }
                 let traffic = self.stores.traffic.lock().unwrap();
                 let calls = traffic.list(&ListFilter {
                     since: Some(scan.since_ms),
                     limit: Some(500),
                     ..ListFilter::default()
                 });
+                scan.take_own_writes();
                 // Oldest first: the order the calls were sent in.
                 for request in calls.into_iter().rev() {
                     let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
                     scan.call_answered(slot, request);
+                    scan.note_own_host(request.tab_id, &request.url);
+                    scan.note_sent(request);
                 }
             }
             let traffic = self.stores.traffic.clone();
@@ -1086,7 +1192,7 @@ impl Browser {
             let report = match &api {
                 None => {
                     let findings = self.scan_findings(&scan);
-                    scan.findings_stored(findings.len());
+                    scan.findings_stored(&findings);
                     Ok(rever_tools_redteam::findings::export_scan_findings(
                         &self.tool_context,
                         scan.target(),
@@ -1107,6 +1213,8 @@ impl Browser {
                         },
                         self.lang,
                     );
+                    let sent = scan.sent_markdown(self.lang);
+                    let map = map + &sent;
                     Ok(crate::scan_credentials::with_notice(
                         map + &crate::scan_params::markdown(hosts, tables, credentials, self.lang),
                         credentials,
@@ -1151,10 +1259,9 @@ impl Browser {
                     })
                     .detach();
                 }
-                // The same call the `scope_add` tool makes, without a session for it.
                 crate::scan::ScanAction::AddScopeHosts(hosts) => {
-                    if !self.scan_fence.as_ref().is_some_and(ScanHold::exact_scope) {
-                        rever_scope::scope::add_scope_hosts(&hosts);
+                    if let Some(hold) = self.scan_fence.as_mut() {
+                        hold.add_hosts(hosts);
                     }
                 }
                 crate::scan::ScanAction::ExportReport => {}
@@ -1245,7 +1352,7 @@ impl Browser {
         cx.notify();
     }
 
-    /// Let go of what an API scan held and put the scope back as it was.
+    /// Let go of what the scan held and put the scope back as it was.
     fn release_scan_fence(&mut self) {
         // No mark outlives its scan.
         self.scan_marks.clear();
@@ -2292,6 +2399,26 @@ mod slot_tests {
     }
 
     #[test]
+    fn a_scan_of_an_own_site_asks_first_for_both_purposes() {
+        let _own = crate::scan::own_hosts_for_test(&["notes.own-site.test"]);
+        let target = "https://notes.own-site.test/";
+        assert!(asks_first(ScanPurpose::ApiScan, true, target));
+        assert!(crate::scan::asks_for_checks("redteam", target));
+        // Its question shows for both kinds of scan, a foreign site's for an API scan only.
+        let mut asked = ScanTarget {
+            source: TargetSource::Page,
+            page: None,
+            pending_page: None,
+            ask: Some(target.to_owned()),
+        };
+        for purpose in [ScanPurpose::RedTeam, ScanPurpose::ApiScan] {
+            assert_eq!(asked.visible_ask(purpose), Some(target));
+        }
+        asked.ask = Some("https://shop.example.com/".to_owned());
+        assert_eq!(asked.visible_ask(ScanPurpose::RedTeam), None);
+    }
+
+    #[test]
     fn a_scan_tab_still_at_its_index_is_loaded() {
         let given = [(1, TabId(7))].into();
         assert_eq!(slot_tab(&[TabId(5), TabId(7)], &given, 1), Some(TabId(7)));
@@ -2419,6 +2546,201 @@ mod hold_tests {
         );
     }
 
+    #[test]
+    fn a_red_team_scan_scopes_its_target_alone_until_it_ends() {
+        let _serial = serial();
+        rever_scope::scope::set_scope(&["before.example"]);
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        // What an earlier scan still holds is given back first.
+        ScanHold::take(&mut slot, &mut public_yes(), &allow);
+        let mut scan = ScanRun::new("http://127.0.0.1:8099/shop", 5, "full");
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let during = rever_scope::scope::get_scope().domains;
+        let held = (
+            is_fence_active(),
+            is_strict_fence_active(),
+            *lock_allow(&allow),
+        );
+        let hold = slot.take().unwrap();
+        // The hosts that the target's pages call come in while it runs.
+        let grows = !hold.exact_scope;
+        // The rule for the hosts of the user is one of an API scan.
+        let own_site = rever_scope::fence::own_site_scan();
+        hold.release(&allow);
+        let after = rever_scope::scope::get_scope().domains;
+        rever_scope::scope::clear_scope();
+        assert_eq!(during, ["localhost:8099"]);
+        assert_eq!((held, grows, own_site), ((false, false, None), true, None));
+        assert_eq!(after, ["before.example"]);
+    }
+
+    /// What the scope tools ask for may not pass it, in every kind of scan.
+    #[test]
+    fn the_scope_of_every_scan_is_the_limit_of_its_calls() {
+        use rever_scope::scope::{
+            clear_scope, get_scope, outside_scan_limit, scan_limit, set_scope, widen_scan_scope,
+        };
+        let _serial = serial();
+        let red_team = || ScanRun::new("http://127.0.0.1:8099/shop", 5, "full");
+        let explores = || {
+            let mut scan = ScanRun::api_scan("http://127.0.0.1:8099/", 5);
+            scan.set_explore(true, false);
+            scan
+        };
+        let lab = vec!["before.example".to_owned(), "localhost:8099".to_owned()];
+        for (mut scan, limit) in [
+            (red_team(), lab[1..].to_vec()),
+            (explores(), lab.clone()),
+            (public_yes(), vec!["example.test".to_owned()]),
+        ] {
+            set_scope(&["before.example"]);
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let held = (scan_limit(), get_scope().domains);
+            let refused = outside_scan_limit("http://127.0.0.1:8098/");
+            // The app saw the pages call it.
+            widen_scan_scope(&["127.0.0.1:8098"]);
+            let added = !outside_scan_limit("http://127.0.0.1:8098/");
+            slot.take().unwrap().release(&allow);
+            let after = (scan_limit(), get_scope().domains);
+            clear_scope();
+            assert_eq!(held, (Some(limit.clone()), limit));
+            assert!(refused && added);
+            assert_eq!(after, (None, vec!["before.example".to_owned()]));
+        }
+    }
+
+    /// The scope editor shows the stored rules. The target of a scan is in none, and a host
+    /// that the app saw its pages call is not either.
+    #[test]
+    fn a_saved_scope_editor_never_takes_the_target_from_a_scan() {
+        use rever_scope::scope::{clear_scope, get_scope, scan_limit};
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, get_rules};
+        let _serial = serial();
+        let list =
+            |hosts: &[&str]| -> Vec<String> { hosts.iter().map(|h| h.to_string()).collect() };
+        let rules = |include: &[&str], exclude: &[&str]| ScopeRules {
+            include: list(include),
+            exclude: list(exclude),
+        };
+        let red_team = || ScanRun::new("http://127.0.0.1:8099/shop", 5, "full");
+        // The scan, the stored list, the saved one, the limit of the scan and the scope of
+        // the owner after it.
+        for (mut scan, stored, saved, during, after) in [
+            // Only an exclude rule is new.
+            (
+                red_team(),
+                &["a.test"][..],
+                &["a.test"][..],
+                &["localhost:8099", "localhost:8098"][..],
+                &["a.test"][..],
+            ),
+            (
+                red_team(),
+                &[],
+                &[],
+                &["localhost:8099", "localhost:8098"],
+                &[],
+            ),
+            (public_yes(), &[], &[], &["example.test"], &[]),
+            // The include list is another one.
+            (
+                red_team(),
+                &["a.test"],
+                &["b.test"],
+                &["b.test", "localhost:8099", "localhost:8098"],
+                &["b.test"],
+            ),
+            (
+                public_yes(),
+                &[],
+                &["b.test"],
+                &["b.test", "example.test"],
+                &["b.test"],
+            ),
+            // Emptied, it does not open every host to the scan.
+            (
+                red_team(),
+                &["a.test"],
+                &[],
+                &["localhost:8099", "localhost:8098"],
+                &[],
+            ),
+        ] {
+            Browser::apply_scope(rules(stored, &[]));
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let mut hold = slot.take().unwrap();
+            hold.add_hosts(vec!["localhost:8098".to_owned()]);
+            hold.owner_saved(rules(saved, &["a.test/logout"]));
+            let held = (scan_limit(), get_scope().domains);
+            hold.release(&allow);
+            let left = (scan_limit(), get_scope().domains, get_rules());
+            clear_scope();
+            clear_rules();
+            assert_eq!(
+                held,
+                (Some(list(during)), list(during)),
+                "{stored:?} {saved:?}"
+            );
+            let kept = rules(saved, &["a.test/logout"]);
+            assert_eq!(left, (None, list(after), kept), "{stored:?} {saved:?}");
+        }
+    }
+
+    #[test]
+    fn a_scan_reaches_its_target_and_no_other_port_of_it() {
+        use rever_scope::scope::{clear_scope, scan_limit, scope_block_for_url};
+        let _serial = serial();
+        for (target, limit) in [
+            ("http://localhost/shop", "localhost:80"),
+            ("https://127.0.0.1/", "localhost:443"),
+            // As typed, without a scheme.
+            ("localhost", "localhost:80"),
+            ("http://localhost.:3000/", "localhost:3000"),
+            ("http://my_app.local:3000/", "my_app.local"),
+            ("https://example.com./", "example.com"),
+        ] {
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            let mut scan = ScanRun::new(target, 5, "full");
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let held = scan_limit();
+            let own = scope_block_for_url(Some(scan.target()));
+            let other = scope_block_for_url(Some("http://localhost:5432/"));
+            slot.take().unwrap().release(&allow);
+            clear_scope();
+            assert_eq!(held, Some(vec![limit.to_owned()]));
+            assert_eq!(own, None);
+            assert!(other.is_some(), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_only_watches_a_local_target_leaves_the_scope_alone() {
+        use rever_scope::scope::{clear_scope, get_scope, scan_limit, set_scope};
+        use rever_scope::scope_rules::{ScopeRules, clear_rules};
+        let _serial = serial();
+        for owner in [&[][..], &["before.example".to_owned()][..]] {
+            set_scope(owner);
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            let mut scan = ScanRun::api_scan("http://127.0.0.1:8099/", 5);
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let during = (scan_limit(), get_scope().domains);
+            // The scope editor works as without a scan, and the end does not undo it.
+            let mut hold = slot.take().unwrap();
+            hold.owner_saved(ScopeRules {
+                include: vec!["owner.example".to_owned()],
+                exclude: Vec::new(),
+            });
+            hold.release(&allow);
+            let after = (scan_limit(), get_scope().domains);
+            clear_scope();
+            clear_rules();
+            assert_eq!(during, (None, owner.to_vec()));
+            assert_eq!(after, (None, vec!["owner.example".to_owned()]));
+        }
+    }
+
     fn public_yes() -> ScanRun {
         let mut scan = ScanRun::api_scan("https://shop.example.test/", 5);
         scan.set_explore(true, true);
@@ -2505,6 +2827,133 @@ mod hold_tests {
         );
         slot.take().unwrap().release(&allow);
         assert_eq!(held, (true, false, None, false));
+    }
+
+    const OWN: &str = "https://notes.own-site.test/";
+    /// Another host the user proved.
+    const OWN_API: &str = "https://api.own-site.test/";
+
+    /// Whether the request hook holds a write to `url` of a scan's tab, or of the owner's.
+    fn holds_write(url: &str, scan: bool) -> bool {
+        use rever_scope::fence::{Sender, hold_reason, own_site_hold_reason, strict_hold_reason};
+        let sender = Sender {
+            scan,
+            page_request: true,
+            websocket: false,
+        };
+        hold_reason("POST", url)
+            .or_else(|| strict_hold_reason(url, sender))
+            .or_else(|| own_site_hold_reason("POST", url, None, sender))
+            .is_some()
+    }
+
+    fn own_hosts() -> impl Sized {
+        crate::scan::own_hosts_for_test(&["notes.own-site.test", "api.own-site.test"])
+    }
+
+    /// Whether a write of the scan is held while a scan of the own site runs that got
+    /// `answer`, and one to the own site after it: a write to the own site, to its orders,
+    /// to the other host of the user, to a foreign host and to loopback.
+    fn writes_during(answer: Option<bool>) -> ([bool; 5], bool) {
+        let held = |url: &str| holds_write(url, true);
+        let (allow, mut slot) = (ToolAllow::new(None), None);
+        let mut scan = ScanRun::api_scan(OWN, 5);
+        scan.set_explore(true, crate::scan::explore_confirmed(OWN, answer));
+        if answer == Some(true) {
+            scan.allow_own_site();
+        }
+        ScanHold::take(&mut slot, &mut scan, &allow);
+        let during = [
+            OWN,
+            "https://notes.own-site.test/api/orders",
+            OWN_API,
+            "https://pay.example.com/",
+            "http://127.0.0.1:8099/",
+        ]
+        .map(held);
+        assert!(
+            !holds_write(OWN, false),
+            "the owner saves in a tab of theirs"
+        );
+        slot.take().unwrap().release(&allow);
+        rever_scope::scope::clear_scope();
+        (during, held(OWN))
+    }
+
+    #[test]
+    fn an_own_site_gets_writes_only_from_a_scan_with_a_yes() {
+        let _serial = serial();
+        let _own = own_hosts();
+        let yes = ([false, true, true, true, false], false);
+        let no = ([true, true, true, true, false], false);
+        assert_eq!(writes_during(Some(true)), yes);
+        assert_eq!(writes_during(Some(false)), no);
+        // The lab mark an agent can set opens nothing.
+        rever_scope::fence::set_lab_hosts(&[OWN]);
+        assert_eq!(writes_during(Some(false)), no);
+        // Nobody asked: the scan only watches, and the write fence is the plain one.
+        assert_eq!(
+            writes_during(None),
+            ([true, true, true, false, false], false)
+        );
+    }
+
+    #[test]
+    fn a_scan_of_another_target_holds_its_writes_to_an_own_site() {
+        let _serial = serial();
+        let _own = own_hosts();
+        rever_scope::scope::set_scope(&["before.example"]);
+        for target in [
+            "https://shop.example.test/",
+            "http://127.0.0.1:8099/",
+            // It neither explores nor holds a fence.
+            "http://192.168.0.10/",
+        ] {
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            let mut scan = ScanRun::api_scan(target, 5);
+            scan.set_explore(true, true);
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let held = [holds_write(OWN, true), holds_write(OWN, false)];
+            slot.take().unwrap().release(&allow);
+            assert_eq!(held, [true, false], "{target}");
+            assert!(!holds_write(OWN, true), "{target}");
+        }
+        let after = rever_scope::scope::get_scope().domains;
+        rever_scope::scope::clear_scope();
+        assert_eq!(after, ["before.example"]);
+    }
+
+    #[test]
+    fn a_yes_leaves_the_workers_on_the_site_with_six_tools() {
+        let _serial = serial();
+        let _own = own_hosts();
+        for answer in [true, false] {
+            rever_scope::scope::set_scope(&["before.example"]);
+            let (allow, mut slot) = (ToolAllow::new(None), None);
+            let mut scan = ScanRun::api_scan(OWN, 5);
+            scan.set_explore(true, true);
+            if answer {
+                scan.allow_own_site();
+            }
+            ScanHold::take(&mut slot, &mut scan, &allow);
+            let hold = slot.take().unwrap();
+            let during = (
+                hold.exact_scope,
+                rever_scope::scope::get_scope().domains,
+                *lock_allow(&allow),
+            );
+            hold.release(&allow);
+            rever_scope::scope::clear_scope();
+            assert_eq!(
+                during,
+                (
+                    true,
+                    vec!["own-site.test".to_owned()],
+                    Some(EXPLORE_TOOLS_PUBLIC)
+                ),
+                "{answer}"
+            );
+        }
     }
 
     #[test]

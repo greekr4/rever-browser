@@ -10,8 +10,8 @@
 //!    socket, with a benign external control for comparison. Confirmation is read
 //!    from the application's OWN response only: internal content reflected back, a
 //!    clear status differential against the control, or an error that discloses an
-//!    internal fetch. The signal is reproduced before promotion. No out-of-band /
-//!    collaborator / callback host is ever used.
+//!    internal fetch. The signal is reproduced against a new reading of the control
+//!    before promotion. No out-of-band / collaborator / callback host is ever used.
 //!
 //! The active fetch fires ONLY when the TARGET host is loopback or a lab host
 //! (the same `is_loopback_host` / `is_lab_host` fence as `race_probe` and
@@ -323,8 +323,7 @@ fn raw_fetch(spec: &rever_tools_http::RequestSpec, u: &Url) -> Option<FetchReply
         spec.body.as_deref(),
         &format!("{host}:{port}"),
     );
-    let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
-    let raw = send_raw_over_socket(host, port, &bytes, tls, RAW_TIMEOUT).ok()?;
+    let raw = send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
     Some(FetchReply {
         status: parsed.status,
@@ -349,7 +348,7 @@ impl Tool for SsrfProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "ssrf_probe",
-            "Decide whether a URL-bearing parameter (url/uri/dest/target/fetch/feed/proxy/webhook/host/port/image/src/... see is_ssrf_param) makes the SERVER fetch an attacker-chosen address (Server-Side Request Forgery). Offline: finds an SSRF-prone parameter whose value is, or can be, a URL the server dereferences and reports it as a candidate. In-band confirm (ONE-plus-reproduce request, gated to loopback / lab hosts like race_probe): sets the parameter to an internal / metadata target (169.254.169.254, 127.0.0.1, [::1]) and replays over a raw socket with a benign external control for comparison; confirmation is read ONLY from the application's own response (internal content reflected, a clear status differential against the control, or an error disclosing an internal fetch) and is reproduced before promotion. NO out-of-band / collaborator / callback host is ever used. On a non-loopback target no active fetch is sent and a candidate note is left. Distinct from open_redirect_probe: an open redirect sends the browser off-site via a 3xx Location, SSRF is the server itself fetching the value, so a 3xx that merely echoes the payload is not an SSRF signal. Output carries a top-level `vulnerable` boolean (true only when confirmed in-band).",
+            "Decide whether a URL-bearing parameter (url/uri/dest/target/fetch/feed/proxy/webhook/host/port/image/src/... see is_ssrf_param) makes the SERVER fetch an attacker-chosen address (Server-Side Request Forgery). Offline: finds an SSRF-prone parameter whose value is, or can be, a URL the server dereferences and reports it as a candidate. In-band confirm (ONE-plus-reproduce request, gated to loopback / lab hosts like race_probe): sets the parameter to an internal / metadata target (169.254.169.254, 127.0.0.1, [::1]) and replays over a raw socket with a benign external control for comparison; confirmation is read ONLY from the application's own response (internal content reflected, a clear status differential against the control, or an error disclosing an internal fetch) and is reproduced against a second reading of the control before promotion. NO out-of-band / collaborator / callback host is ever used. On a non-loopback target no active fetch is sent and a candidate note is left. Distinct from open_redirect_probe: an open redirect sends the browser off-site via a 3xx Location, SSRF is the server itself fetching the value, so a 3xx that merely echoes the payload is not an SSRF signal. Output carries a top-level `vulnerable` boolean (true only when confirmed in-band).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request carrying a URL-bearing parameter" },
@@ -401,14 +400,15 @@ impl Tool for SsrfProbe {
             let marked = mark_param(&mut attack.url, &mut attack.body, &param);
 
             // In-band active confirm: loopback / lab only. Fetch the external
-            // control once, then each internal target once; on a signal, reproduce
-            // it before promoting.
+            // control, then each internal target once. On a signal, the target and
+            // then the control again: outside, inside, inside, outside, so neither a
+            // page that changed once nor one that alternates holds.
             let mut confirmed: Option<(&str, Confirm)> = None;
             let mut sent = 0usize;
             if lab
                 && marked
                 && value_is_url
-                && let Some(control) = fetch_with(&attack, &base, CONTROL_URL)
+                && let Some(mut control) = fetch_with(&attack, &base, CONTROL_URL)
             {
                 sent += 1;
                 for target in target_order(&base.url) {
@@ -424,6 +424,11 @@ impl Tool for SsrfProbe {
                         continue;
                     };
                     sent += 1;
+                    let Some(outside) = fetch_with(&attack, &base, CONTROL_URL) else {
+                        continue;
+                    };
+                    sent += 1;
+                    control = outside;
                     let again = confirm_signal(&second, &control);
                     if reproduced(signal, again) {
                         confirmed = Some((target, signal));

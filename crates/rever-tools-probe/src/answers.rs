@@ -189,35 +189,73 @@ fn place_that_follows(yes: &[Answer], no: &[Answer]) -> Option<String> {
 /// One pair says nothing: a new id differs too. The second pair is turned around, so what
 /// changes at every call (a counter, a switch) falls on both sides. The third shows a value
 /// that only stood for a while (the last few comments) and a coin that fell the right way
-/// twice. No switch that flips every few calls goes along with this order.
+/// twice. Nothing that repeats every two, three or four calls goes along with this order.
 const ORDER: [bool; 6] = [true, false, false, true, false, true];
+
+/// The order behind an answer to a false condition that came three calls before. With it
+/// each side has three, and nothing that repeats goes along with these either.
+const ORDER_AFTER_FALSE: [bool; 5] = [false, true, false, true, true];
 
 /// The answers to a true and a false condition. The first pair is always asked, and more
 /// only while the answers follow the condition: at most four requests, and one when the
 /// first pair differs by something that changes at every call.
-#[derive(Default)]
 pub struct Rounds {
+    order: &'static [bool],
+    /// How many of the answers were there before the first condition.
+    known: usize,
     asked: Vec<(bool, u16, String)>,
     /// What the requests carried. An answer may repeat it, the one of an earlier call too.
     sent: Vec<String>,
 }
 
+impl Default for Rounds {
+    fn default() -> Self {
+        Self {
+            order: &ORDER,
+            known: 0,
+            asked: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+}
+
 impl Rounds {
+    /// Rounds that take `out`, the answer to a call with `text`, for one to a false
+    /// condition: a text that nothing in the database is called finds nothing either.
+    pub fn after_false(text: &str, out: &SendOutcome) -> Self {
+        let mut rounds = Self::default();
+        rounds.answered(false, &[text], out);
+        rounds.order = &ORDER_AFTER_FALSE;
+        rounds.known = 1;
+        rounds
+    }
+
+    /// How many conditions a proof takes.
+    pub fn most(&self) -> usize {
+        self.order.len()
+    }
+
     /// The pair and the condition to ask next. `None` when the answers are settled.
     pub fn next(&self) -> Option<(usize, bool)> {
-        let asked = self.asked.len();
-        let truth = *ORDER.get(asked)?;
+        let asked = self.asked.len() - self.known;
+        let truth = *self.order.get(asked)?;
         (asked < 2 || self.difference().is_some()).then_some((asked / 2, truth))
     }
 
     /// Keeps the answer to the condition [`Self::next`] gave, asked with the texts `sent`.
     pub fn answered(&mut self, truth: bool, sent: &[&str], out: &SendOutcome) {
-        self.asked.push((truth, out.status, out.body.clone()));
+        // A login that ends on another host says in the address what it found. What stands
+        // behind the `?` is mostly the way back, with the text of the check in it.
+        let body = match out.redirect() {
+            Some(to) => format!("{} {}", out.body, to.split(['?', '#']).next().unwrap_or(to)),
+            None => out.body.clone(),
+        };
+        self.asked.push((truth, out.status, body));
         self.sent.extend(sent.iter().map(|text| (*text).to_owned()));
     }
 
     /// Where the answers follow the condition so far.
-    fn difference(&self) -> Option<String> {
+    pub fn difference(&self) -> Option<String> {
         let side = |truth: bool| -> Vec<Answer> {
             self.asked
                 .iter()
@@ -230,7 +268,7 @@ impl Rounds {
 
     /// Where every answer followed the condition once all pairs were asked.
     pub fn verdict(&self) -> Option<String> {
-        (self.asked.len() == ORDER.len())
+        (self.asked.len() - self.known == self.order.len())
             .then(|| self.difference())
             .flatten()
     }
@@ -328,6 +366,64 @@ mod tests {
         let window =
             |call: usize, _: bool, _: &str| format!(r#"{{"slot":{}}}"#, call.div_ceil(2) % 2);
         assert_eq!(asked(window), (5, None));
+    }
+
+    /// A banner on every third call, one of four servers: whatever repeats after two to
+    /// four calls, from any call on.
+    #[test]
+    fn nothing_that_repeats_goes_along_with_an_order() {
+        let after_false: Vec<(usize, bool)> = std::iter::once((1, false))
+            .chain((4..).zip(ORDER_AFTER_FALSE))
+            .collect();
+        for calls in [(0..).zip(ORDER).collect(), after_false] {
+            for every in 2..=4 {
+                for on in 0..1usize << every {
+                    let side = |truth: bool| -> Vec<Answer> {
+                        let calls = calls.iter().filter(|(_, asked)| *asked == truth);
+                        calls
+                            .map(|(call, _)| {
+                                Answer::of(200, &((on >> (call % every)) & 1).to_string())
+                            })
+                            .collect()
+                    };
+                    let found = place_that_follows(&side(true), &side(false));
+                    assert_eq!(found, None, "every {every}: {on:b}");
+                }
+            }
+        }
+    }
+
+    /// Behind an answer that came before: a switch that flips every one to eight calls, in
+    /// any phase, a value that changes once, and an answer that does follow.
+    #[test]
+    fn rounds_behind_a_known_answer_follow_no_switch() {
+        // The known answer is call 1. Calls 2 and 3 asked something else.
+        let ask = |reply: &dyn Fn(usize, bool) -> usize| {
+            let out = |call: usize, truth: bool| SendOutcome {
+                status: 200,
+                body: format!(r#"{{"slot":{}}}"#, reply(call, truth)),
+                ..SendOutcome::default()
+            };
+            let mut rounds = Rounds::after_false("zq", &out(1, false));
+            let mut call = 4;
+            while let Some((_, truth)) = rounds.next() {
+                rounds.answered(truth, &["x"], &out(call, truth));
+                call += 1;
+            }
+            (call - 4, rounds.verdict())
+        };
+        for every in 1..=8 {
+            for phase in 0..every {
+                let (_, found) = ask(&|call, _| (call + phase) / every % 2);
+                assert_eq!(found, None, "every {every}, phase {phase}");
+            }
+        }
+        for from in 1..=9 {
+            assert_eq!(ask(&|call, _| usize::from(call >= from)).1, None, "{from}");
+        }
+        assert_eq!(ask(&|_, _| 0), (2, None));
+        let follows = ask(&|_, truth| usize::from(truth));
+        assert_eq!(follows, (5, Some(".slot".to_owned())));
     }
 
     #[test]

@@ -459,7 +459,7 @@ pub(crate) async fn upload_for_outside(
     r: &str,
     paths: &[&str],
     guard: &Guard,
-) -> Result<(usize, crate::page_wait::Before), String> {
+) -> Result<crate::gestures::Attached, String> {
     let [path] = paths else {
         return Err("pass one file per call. Ask again for the next one".to_owned());
     };
@@ -539,7 +539,7 @@ mod tests {
         guard: &Guard,
     ) -> Result<usize, String> {
         let attached = upload_for_outside(ctx, r, paths, guard).await;
-        attached.map(|(count, _)| count)
+        attached.map(|attached| attached.count)
     }
     use crate::browser::BrowserFileUpload;
     use crate::test_support::{FakeBrowser, call, context};
@@ -908,6 +908,18 @@ mod tests {
         assert!(arms[0].ends_with("/report.pdf"), "{arms:?}");
         assert_eq!(arms[1], "arm:-:-:");
         // The copy stays for the page to read.
+        assert_eq!(copies(&ctx), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_copy_stays_for_a_page_that_keeps_the_file_in_no_input() {
+        let (browser, ctx, home) = page().await;
+        let file = home.file("Downloads/report.pdf", "pdf");
+        answer(&browser, Approval::Allowed);
+        // No file input in the document, before and after the click.
+        *browser.evaluations.lock().unwrap() = [Ok(json!("[]"))].into();
+        let result = upload(&ctx, "r1", &[&file], &home.guard()).await;
+        assert_eq!(result, Ok(1));
         assert_eq!(copies(&ctx), 1);
     }
 

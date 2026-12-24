@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::lock;
+use crate::owned::owned_key;
 use crate::scope::{is_loopback_ipv4, scope_key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,10 @@ struct State {
     // registrable domain. is_lab_host folds these in, so the fence and every
     // probe treat a verified host exactly as a lab host. Off by default.
     owned_hosts: Vec<String>,
+    /// What the running API scan may do on the verified-owned hosts. `None` without one.
+    own_site: Option<OwnSiteScan>,
+    /// The writes that scan sent to verified-owned hosts and the app has not taken.
+    own_writes: Vec<OwnWrite>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -80,6 +85,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
     owned_hosts: Vec::new(),
+    own_site: None,
+    own_writes: Vec::new(),
 });
 
 /// Loopback = your own machine, so mutating it during a red-team scan is safe and
@@ -166,11 +173,92 @@ pub fn is_verified_owned_host(url: &str) -> bool {
     if state.owned_hosts.is_empty() {
         return false;
     }
-    let Some(key) = crate::owned::owned_key(url) else {
+    let Some(key) = owned_key(url) else {
         return false;
     };
     let bare = key.split(':').next().unwrap_or("");
     state.owned_hosts.contains(&key) || (bare != key && state.owned_hosts.iter().any(|h| h == bare))
+}
+
+/// What an API scan may do on the verified-owned hosts. It is about the requests of the
+/// scan's tabs: the owner goes on using the site in their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnSiteScan {
+    /// Nothing that changes them, as on a foreign host: the user gave no yes.
+    Held,
+    /// Send forms to the host of this address, which the user said yes to, but none of what
+    /// [`beyond_a_yes`] names. The other hosts they proved are held.
+    Forms(String),
+}
+
+impl OwnSiteScan {
+    /// Whether the user's yes covers the host of `url`, its port included: `http://host` can
+    /// be another service than `https://host`. A yes about the `http` address covers both,
+    /// for a site leads its visitors from there to `https`.
+    pub fn sends_to(&self, url: &str) -> bool {
+        let place = |url: &str| {
+            let url = Url::parse(url).ok()?;
+            Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+        };
+        let Self::Forms(asked) = self else {
+            return false;
+        };
+        let (Some((host, port)), Some((to, at))) = (place(asked), place(url)) else {
+            return false;
+        };
+        host == to && (port == at || (port, at) == (80, 443))
+    }
+}
+
+/// A write of a scan that went out to a verified-owned host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnWrite {
+    pub method: String,
+    pub url: String,
+    /// Epoch milliseconds.
+    pub ts: u64,
+}
+
+const OWN_WRITES_CAP: usize = 2000;
+
+/// Start (`Some`) or end (`None`) the rule of an API scan. The list of its writes starts
+/// empty.
+pub fn set_own_site_scan(scan: Option<OwnSiteScan>) {
+    let mut state = lock(&STATE);
+    if scan.is_none() && state.strict == 0 {
+        state.scan_tabs.clear();
+    }
+    state.own_site = scan;
+    state.own_writes.clear();
+}
+
+pub fn own_site_scan() -> Option<OwnSiteScan> {
+    lock(&STATE).own_site.clone()
+}
+
+/// Keep a request the hook lets go when it is a write of the scan that may send forms.
+pub fn note_own_write(method: &str, url: &str, sender: Sender) {
+    if !sender.scan
+        || !own_site_scan().is_some_and(|scan| scan.sends_to(url))
+        || is_read(method)
+        || is_loopback_host(url)
+        || !is_verified_owned_host(url)
+    {
+        return;
+    }
+    let mut state = lock(&STATE);
+    if state.own_writes.len() < OWN_WRITES_CAP {
+        state.own_writes.push(OwnWrite {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            ts: now_ms(),
+        });
+    }
+}
+
+/// The writes kept since the last call.
+pub fn take_own_writes() -> Vec<OwnWrite> {
+    std::mem::take(&mut lock(&STATE).own_writes)
 }
 
 /// The trust tier of `url`, for the panel's badge. Loopback and lab (session)
@@ -223,6 +311,41 @@ static DESTRUCTIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
         .expect("built-in pattern compiles")
 });
 
+// Paths, queries and names of operations that read like they cost money or reach people. A
+// scan the user said yes to writes to their own site and still sends none of these. A
+// substring in any case: one matched by mistake only loses that form.
+static PAYS_OR_REACHES_PEOPLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i-u)pay|checkout|order|purchase|buy|charge|billing|booking|reserv|refund|transfer|subscri|invit|messag|mail|sms|notif|contact|send",
+    )
+    .expect("built-in pattern compiles")
+});
+
+// The name of an operation that ends the session (`userLogout`, `revokeSessions`).
+static SIGNS_OUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)log[-_]?o(?:ut|ff)|sign[-_]?o(?:ut|ff)|revoke")
+        .expect("built-in pattern compiles")
+});
+
+// The same in an address whose inner words `INNER_WORD` split. It is held at any method, so
+// it has to end where a word ends: `catalogoutlet`, `blog-offers` and `revoked` are pages.
+static SIGN_OUT_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:log|sign)(?:out|off)(?:all)?|(?:^|[^a-z])(?:(?:log|sign)[-_+ ](?:out|off)|revoke))(?:[^a-z]|$)",
+    )
+    .expect("built-in pattern compiles")
+});
+
+// Where a word begins inside of a name: `userLogout`.
+static INNER_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("([a-z])([A-Z])").expect("built-in pattern compiles"));
+
+// An address that takes many operations (GraphQL, JSON-RPC): it says nothing about what a
+// request to it does.
+static MANY_OPERATIONS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)/(?:graphql|gql|(?:json-?)?rpc)/?$").expect("built-in pattern compiles")
+});
+
 pub fn acquire_fence() {
     let mut state = lock(&STATE);
     if state.holders == 0 {
@@ -260,10 +383,11 @@ pub fn release_strict_fence() {
 }
 
 /// Count the tab whose requests carry `key` as a scan's own until the strict fence is
-/// released. Without the strict fence there is nothing to count it for.
+/// released. Without the strict fence or an API scan there is nothing to count it for.
 pub fn add_scan_tab(key: u64) {
     let mut state = lock(&STATE);
-    if state.strict > 0 && !state.scan_tabs.contains(&key) {
+    let counts = state.strict > 0 || state.own_site.is_some();
+    if counts && !state.scan_tabs.contains(&key) {
         state.scan_tabs.push(key);
     }
 }
@@ -323,6 +447,107 @@ pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
         .then_some(FenceReason::DestructivePath)
 }
 
+/// Why the request hook answers an API scan's request to a verified-owned host with a 204,
+/// by what the scan may do there ([`OwnSiteScan`]). [`hold_reason`] and
+/// [`strict_hold_reason`] let every request to such a host pass. `operation` is the name a
+/// header gives the operation: the hook sees no body.
+pub fn own_site_hold_reason(
+    method: &str,
+    url: &str,
+    operation: Option<&str>,
+    sender: Sender,
+) -> Option<FenceReason> {
+    let scan = own_site_scan()?;
+    if !sender.scan || is_loopback_host(url) || !is_verified_owned_host(url) {
+        return None;
+    }
+    let write = !is_read(method);
+    if !scan.sends_to(url) {
+        if sender.websocket {
+            return Some(FenceReason::WebSocket);
+        }
+        if write {
+            return Some(FenceReason::Mutation);
+        }
+    }
+    // A script or a picture with such a name does nothing.
+    if !write && !sender.page_request {
+        return None;
+    }
+    beyond_a_yes(method, url)
+        .or_else(|| (write && hides_its_operation(url, operation)).then_some(FenceReason::Mutation))
+}
+
+/// Why the user's yes to a scan of their own site does not cover a request: it ends the
+/// session, deletes, or writes to an address that costs money or reaches people. The
+/// request hook holds it and no check repeats it.
+pub fn beyond_a_yes(method: &str, url: &str) -> Option<FenceReason> {
+    let address = path_and_query(url);
+    if ends_session(url) || SIGN_OUT_ADDRESS.is_match(&INNER_WORD.replace_all(&address, "$1-$2")) {
+        return Some(FenceReason::AuthInvalidation);
+    }
+    if deletes(method, url) {
+        return Some(FenceReason::DestructivePath);
+    }
+    (!is_read(method) && pays_or_reaches_people(url)).then_some(FenceReason::Mutation)
+}
+
+/// [`beyond_a_yes`] for the name of an operation at an address that takes many.
+pub fn operation_beyond_a_yes(name: &str) -> bool {
+    [&SIGNS_OUT, &DESTRUCTIVE_PATH, &PAYS_OR_REACHES_PEOPLE]
+        .iter()
+        .any(|pattern| pattern.is_match(name))
+}
+
+/// Whether the address of `url` takes many operations, so that only the request says which
+/// one it is.
+pub fn takes_many_operations(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| MANY_OPERATIONS.is_match(url.path()))
+}
+
+/// Whether a write may be an operation a yes does not cover: the name in a header
+/// (`operation`) or in the address is one, or the address takes many and nothing names it.
+fn hides_its_operation(url: &str, operation: Option<&str>) -> bool {
+    let named = operation.map(str::to_owned).or_else(|| {
+        let url = Url::parse(url).ok()?;
+        let (_, name) = url
+            .query_pairs()
+            .find(|(field, _)| field == "operationName")?;
+        Some(name.into_owned())
+    });
+    match named.filter(|name| !name.is_empty()) {
+        Some(name) => operation_beyond_a_yes(&name),
+        None => takes_many_operations(url),
+    }
+}
+
+/// Whether an address reads like a write to it costs money or reaches people, by its path,
+/// its query or its subdomain. The name of the site says nothing about that.
+fn pays_or_reaches_people(url: &str) -> bool {
+    let subdomain = || {
+        let site = scope_key(url)?;
+        let parsed = Url::parse(url).ok()?;
+        Some(parsed.host_str()?.strip_suffix(site.as_str())?.to_owned())
+    };
+    PAYS_OR_REACHES_PEOPLE.is_match(&path_and_query(url))
+        || subdomain().is_some_and(|name| PAYS_OR_REACHES_PEOPLE.is_match(&name))
+}
+
+pub fn is_read(method: &str) -> bool {
+    READ_METHODS.contains(&method.to_ascii_uppercase().as_str())
+}
+
+/// Whether `url` reads like it ends the session.
+pub fn ends_session(url: &str) -> bool {
+    AUTH_INVALIDATION.is_match(&path_and_query(url))
+}
+
+/// Whether the request reads like it deletes or cancels something, by its method or its
+/// address.
+pub fn deletes(method: &str, url: &str) -> bool {
+    method.eq_ignore_ascii_case("DELETE") || DESTRUCTIVE_PATH.is_match(&path_and_query(url))
+}
+
 /// The path and the query of `url` percent-decoded, as the server reads them.
 fn path_and_query(url: &str) -> String {
     let raw = Url::parse(url).map_or_else(
@@ -375,10 +600,15 @@ pub fn active_send_block(url: &str) -> Option<String> {
     scope_block_for_url(Some(url))
 }
 
-pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
-    let ts = SystemTime::now()
+/// Epoch milliseconds.
+fn now_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
+    let ts = now_ms();
     let mut state = lock(&STATE);
     state.blocks.push_back(FenceBlock {
         method: method.to_string(),
@@ -411,6 +641,289 @@ mod tests {
         clear_lab_hosts();
         clear_owned_hosts();
         crate::scope::clear_scope();
+        set_own_site_scan(None);
+    }
+
+    const OWN: &str = "https://own.example.com/notes";
+
+    /// The rule of a scan whose question about the host of [`OWN`] got a yes.
+    fn yes() -> OwnSiteScan {
+        OwnSiteScan::Forms("https://own.example.com/".to_owned())
+    }
+
+    /// The hosts the rules for the user's own site leave alone.
+    const OTHERS: [&str; 3] = [
+        "https://lab.example.org/x",
+        "http://127.0.0.1:8099/x",
+        "https://shop.example.net/x",
+    ];
+
+    #[test]
+    fn a_scan_without_a_yes_changes_nothing_on_an_own_host() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        // An agent that marks the host a lab target opens nothing.
+        set_lab_hosts(&["own.example.com", "lab.example.org"]);
+        let held = |method, url| own_site_hold_reason(method, url, None, SCAN_PAGE);
+        assert_eq!(held("POST", OWN), None);
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        for method in ["POST", "PUT", "PATCH", "DELETE", "MERGE"] {
+            assert_eq!(held(method, OWN), Some(FenceReason::Mutation), "{method}");
+        }
+        assert_eq!(held("GET", OWN), None);
+        assert_eq!(
+            held("GET", "https://own.example.com/notes/delete"),
+            Some(FenceReason::DestructivePath)
+        );
+        let socket = Sender {
+            websocket: true,
+            ..SCAN_PAGE
+        };
+        assert_eq!(
+            own_site_hold_reason("GET", OWN, None, socket),
+            Some(FenceReason::WebSocket)
+        );
+        for other in OTHERS {
+            assert_eq!(held("POST", other), None, "{other}");
+        }
+        set_own_site_scan(None);
+        assert_eq!(held("POST", OWN), None);
+    }
+
+    #[test]
+    fn a_scan_that_may_send_forms_deletes_nothing_and_stays_signed_in() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        set_lab_hosts(&["lab.example.org"]);
+        let held = |method, url| own_site_hold_reason(method, url, None, SCAN_PAGE);
+        // Without such a scan the rules are not there, whatever else runs.
+        acquire_strict_fence();
+        assert_eq!(held("DELETE", OWN), None);
+        set_own_site_scan(Some(yes()));
+        assert_eq!(held("POST", OWN), None);
+        assert_eq!(held("DELETE", OWN), Some(FenceReason::DestructivePath));
+        assert_eq!(
+            held("POST", "https://own.example.com/api/deleteNote"),
+            Some(FenceReason::DestructivePath)
+        );
+        assert_eq!(
+            held("GET", "https://own.example.com/logout"),
+            Some(FenceReason::AuthInvalidation)
+        );
+        for other in OTHERS {
+            assert_eq!(held("DELETE", other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_yes_signs_out_at_no_spelling_of_the_address() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        set_own_site_scan(Some(yes()));
+        let held = |method: &str, path: &str| {
+            let url = format!("https://own.example.com/{path}");
+            own_site_hold_reason(method, &url, None, SCAN_PAGE)
+        };
+        for path in [
+            "users/sign_out",
+            "auth/log-out",
+            "account/log_off",
+            "api/userLogout",
+            "api/logoutAll",
+            "rpc/userLogout",
+            "UserSignOut.do",
+            "api/userlogout",
+            "auth/logoutall",
+            "auth/logOut",
+            "api/revokeSessions",
+            "session?do=log%5Fout",
+            "session?submit=Log+Out",
+        ] {
+            for method in ["GET", "POST"] {
+                let reason = held(method, path);
+                assert_eq!(
+                    reason,
+                    Some(FenceReason::AuthInvalidation),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "blog-offers",
+            "design-outline",
+            "catalog-out-of-stock",
+            "catalog/office",
+            "login",
+            "catalogoutlet",
+            "blogoffers",
+            "dialogoutput",
+            "api/designOutlines",
+            "api/catalogOffers",
+            "api/catalogOutOfStock",
+            "tokens/revoked",
+            "search?q=designoutlet",
+        ] {
+            assert_eq!(held("GET", path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_yes_orders_nothing_and_reaches_no_people() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com", "pay.example.com"]);
+        let held =
+            |method: &str, url: &str, at: Sender| own_site_hold_reason(method, url, None, at);
+        set_own_site_scan(Some(yes()));
+        // A write without a page behind it (a beacon) is one too.
+        let beacon = Sender {
+            page_request: false,
+            ..SCAN_PAGE
+        };
+        for path in [
+            "api/orders",
+            "contact",
+            "api/invites",
+            "api/team/inviteMember",
+            "checkout/confirm",
+            "api/%73end",
+            "api/bookings",
+            "api?action=subscribe",
+        ] {
+            let url = format!("https://own.example.com/{path}");
+            for sender in [SCAN_PAGE, beacon] {
+                let reason = held("POST", &url, sender);
+                assert_eq!(reason, Some(FenceReason::Mutation), "{path}");
+            }
+            // The pages about them only read.
+            assert_eq!(held("GET", &url, SCAN_PAGE), None, "{path}");
+        }
+        for path in ["api/notes", "api/projects/7", "settings/profile"] {
+            let url = format!("https://own.example.com/{path}");
+            assert_eq!(held("POST", &url, SCAN_PAGE), None, "{path}");
+        }
+        // The subdomain says what a host is for, the name of the site does not.
+        set_owned_hosts(&["pay.example.com", "app.paperorder.test"]);
+        for (host, reason) in [
+            ("pay.example.com", Some(FenceReason::Mutation)),
+            ("app.paperorder.test", None),
+        ] {
+            let url = format!("https://{host}/api/notes");
+            set_own_site_scan(Some(OwnSiteScan::Forms(url.clone())));
+            assert_eq!(held("POST", &url, SCAN_PAGE), reason, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_yes_counts_for_the_host_and_port_that_was_asked_about() {
+        let _clean = isolated(reset);
+        // Stored without a port, a host is proven at all of them.
+        set_owned_hosts(&["own.example.com", "api.example.com"]);
+        let others = [
+            "https://api.example.com/notes",
+            "https://own.example.com:8443/notes",
+            "http://own.example.com/notes",
+        ];
+        let held = |method: &str, url: &str| own_site_hold_reason(method, url, None, SCAN_PAGE);
+        set_own_site_scan(Some(yes()));
+        assert_eq!(held("POST", OWN), None);
+        for other in others {
+            assert_eq!(held("POST", other), Some(FenceReason::Mutation), "{other}");
+            assert_eq!(held("GET", other), None, "{other}");
+            note_own_write("POST", other, SCAN_PAGE);
+        }
+        assert_eq!(take_own_writes(), []);
+        set_own_site_scan(Some(OwnSiteScan::Forms(others[1].to_owned())));
+        assert_eq!(held("POST", others[1]), None);
+        assert_eq!(held("POST", OWN), Some(FenceReason::Mutation));
+        // A site asked about at `http` leads its visitors to `https`.
+        set_own_site_scan(Some(OwnSiteScan::Forms(others[2].to_owned())));
+        assert_eq!(held("POST", others[2]), None);
+        assert_eq!(held("POST", OWN), None);
+        assert_eq!(held("POST", others[1]), Some(FenceReason::Mutation));
+    }
+
+    #[test]
+    fn an_address_of_many_operations_is_judged_by_the_name() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        set_own_site_scan(Some(yes()));
+        let held = |path: &str, operation: Option<&str>| {
+            let url = format!("https://own.example.com/{path}");
+            own_site_hold_reason("POST", &url, operation, SCAN_PAGE).is_some()
+        };
+        assert!(!held("graphql", Some("CreateNote")));
+        assert!(!held("graphql?operationName=CreateNote", None));
+        for name in ["placeOrder", "SendInvite", "deleteNote", "userLogout"] {
+            assert!(held("graphql", Some(name)), "{name}");
+            assert!(
+                held(&format!("graphql?operationName={name}"), None),
+                "{name}"
+            );
+        }
+        // Nothing names the operation, and the hook sees no body.
+        for path in [
+            "graphql",
+            "api/gql/",
+            "rpc",
+            "v1/json-rpc",
+            "graphql?operationName=",
+        ] {
+            assert!(held(path, None), "{path}");
+        }
+        // These name it in the path.
+        for path in ["api/trpc/notes.create", "rpc/createNote"] {
+            assert!(!held(path, None), "{path}");
+        }
+        assert!(held("rpc/placeOrder", None));
+    }
+
+    #[test]
+    fn the_owners_own_tab_is_not_held_by_a_scan_of_their_site() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        let owner = Sender {
+            scan: false,
+            ..SCAN_PAGE
+        };
+        for scan in [OwnSiteScan::Held, yes()] {
+            set_own_site_scan(Some(scan));
+            assert_eq!(own_site_hold_reason("DELETE", OWN, None, owner), None);
+        }
+    }
+
+    #[test]
+    fn only_the_writes_of_a_scan_with_a_yes_to_an_own_host_are_kept() {
+        let _clean = isolated(reset);
+        set_owned_hosts(&["own.example.com"]);
+        let owner = Sender {
+            scan: false,
+            ..SCAN_PAGE
+        };
+        note_own_write("POST", OWN, SCAN_PAGE);
+        set_own_site_scan(Some(yes()));
+        note_own_write("GET", OWN, SCAN_PAGE);
+        note_own_write("POST", OWN, owner);
+        for other in OTHERS {
+            note_own_write("POST", other, SCAN_PAGE);
+        }
+        assert_eq!(take_own_writes(), []);
+        note_own_write("POST", OWN, SCAN_PAGE);
+        assert_eq!(take_own_writes().len(), 1);
+        note_own_write("POST", OWN, SCAN_PAGE);
+        set_own_site_scan(None);
+        assert_eq!(take_own_writes(), []);
+    }
+
+    #[test]
+    fn a_scan_of_an_own_site_counts_its_tabs_without_the_strict_fence() {
+        let _clean = isolated(reset);
+        add_scan_tab(7);
+        assert!(!is_scan_tab(7));
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        add_scan_tab(7);
+        assert!(is_scan_tab(7));
+        set_own_site_scan(None);
+        assert!(!is_scan_tab(7));
     }
 
     #[test]

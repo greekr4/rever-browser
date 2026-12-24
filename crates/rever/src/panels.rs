@@ -19,7 +19,7 @@ use rever_ui_history::history::HistoryStore;
 use rever_ui_history::history_panel::HistoryPanel;
 use rever_ui_history::{HistoryCleared, OpenUrl};
 use rever_ui_kit::i18n::Lang;
-use rever_ui_kit::text_input::{Edited, Submitted, TextInput};
+use rever_ui_kit::text_input::{CaretMoved, Edited, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_repeater::repeater_panel::{RepeaterPanel, RepeaterSender};
 use rever_ui_repeater::text_area::TextArea;
@@ -182,12 +182,14 @@ impl Views {
         cx: &mut Context<Browser>,
     ) -> Self {
         let address = cx.new(|cx| TextInput::new(lang.t("toolbar.addressPlaceholder"), cx));
-        cx.subscribe(&address, |this, _, _: &Edited, _| {
-            this.address_edited = true;
+        cx.subscribe(&address, |this, _, _: &Edited, _| this.address_bar.typed())
+            .detach();
+        cx.subscribe(&address, |this, _, _: &CaretMoved, _| {
+            this.address_bar.caret_moved()
         })
         .detach();
         cx.subscribe(&address, |this, _, event: &Submitted, cx| {
-            this.address_edited = false;
+            this.address_bar.sent();
             // The page's own address was not typed: an odd one (`blob:`) is no search either.
             if event.0 == this.tabs[this.active].url {
                 this.navigate(&event.0, cx)
@@ -579,7 +581,7 @@ impl WorkflowHost for WorkflowTools {
     }
 
     fn traffic(&self, _: &App) -> Vec<TrafficCall> {
-        use rever_core::traffic::{ListFilter, MAX_ENTRIES};
+        use rever_core::traffic::{ListFilter, MAX_ENTRIES, site_call};
         let store = self
             .context
             .traffic
@@ -598,7 +600,7 @@ impl WorkflowHost for WorkflowTools {
                 request_id: row.request_id.clone(),
                 method: row.method.clone(),
                 url: row.url.clone(),
-                resource_type: row.resource_type.clone(),
+                kind: site_call(row),
             })
             .collect()
     }

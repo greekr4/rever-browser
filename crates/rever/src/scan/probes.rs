@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::checks::{
     CHECKS, has_id_param, is_auth_endpoint, is_redirect_param, needs_model_probe, query_pairs,
 };
-use super::endpoints::{CACHE_BUSTERS, CapturedRequest, captures_of};
+use super::endpoints::{CapturedRequest, busts_cache, captures_of};
 
 /// What the probes the app ran came to, one per probe.
 pub type ProbeOutcomes = Vec<Result<String, String>>;
@@ -211,8 +211,8 @@ pub fn probes_for(
     let ssrf_names = rever_tools_probe::ssrf_url_params(url, body);
     let query: Vec<String> = query_pairs(url)
         .into_iter()
+        .filter(|(name, value)| !busts_cache(name, value))
         .map(|(name, _)| name)
-        .filter(|name| !CACHE_BUSTERS.contains(&name.as_str()))
         .collect();
     let form = body
         .filter(|_| probes_body(method))
@@ -421,14 +421,42 @@ pub(super) fn by_token_kind(result: &str) -> Vec<(String, Vec<String>, String)> 
         .collect()
 }
 
+const RANKS: [&str; 5] = ["info", "low", "medium", "high", "critical"];
+
+/// The place of a severity in [`RANKS`].
+pub(super) fn rank(severity: &str) -> Option<usize> {
+    RANKS.iter().position(|known| *known == severity)
+}
+
+/// The severity of the worst thing the finding rows of a probe prove (`validated`). `None`
+/// while a row that is only a candidate claims more: the record is about that one then.
+/// Read from the rows and not from `vulnerable`, which some probes also set for a candidate.
+pub(super) fn proven_severity(result: &str) -> Option<&'static str> {
+    let result: Value = serde_json::from_str(result).ok()?;
+    let rows = result.get("findings")?.as_array()?;
+    let worst = |proven: bool| {
+        rows.iter()
+            .filter(|row| (row["status"] == "validated") == proven)
+            .filter_map(|row| rank(row["severity"].as_str()?))
+            .max()
+    };
+    let proven = worst(true).filter(|_| result["vulnerable"] == true)?;
+    RANKS
+        .get(proven)
+        .copied()
+        .filter(|_| worst(false) <= Some(proven))
+}
+
 /// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
-/// offline signal — so the scan can persist it Confirmed without a model session.
-/// Two shapes carry that proof: the probes that fold an active send into a
+/// offline signal, so the scan can persist it Confirmed without a model session.
+/// Four shapes carry that proof: the probes that fold an active send into a
 /// top-level `verdict` (csrf, ssrf, open_redirect) report `verdict:"confirmed"`
 /// only when their guarded send reproduced the vuln (and then `vulnerable` is
-/// true); noauth_probe / idor_probe prove over a raw socket and report
-/// `brokenAuth:true` only in that proven case. An offline-only or production
-/// (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
+/// true); noauth_probe proves over a raw socket and reports `brokenAuth:true` only in
+/// that proven case; a probe with finding rows calls the proven ones `validated`
+/// ([`proven_severity`]); and a row that is `evaluated` holds the result of a random sum
+/// between two random marks, which no page shows unless it did the sum. An offline-only or
+/// production (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
 pub fn probe_confirmed(result: &str) -> bool {
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
         return false;
@@ -436,5 +464,212 @@ pub fn probe_confirmed(result: &str) -> bool {
     if fields.get("verdict").and_then(Value::as_str) == Some("confirmed") {
         return fields.get("vulnerable") == Some(&Value::Bool(true));
     }
+    let sums = fields.get("results").and_then(Value::as_array);
     fields.get("brokenAuth") == Some(&Value::Bool(true))
+        || sums.is_some_and(|rows| rows.iter().any(|row| row["evaluated"] == true))
+        || proven_severity(result).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::checks::MACHINE_CHECKS;
+    use super::super::log::machine_finding;
+    use super::*;
+
+    /// What each check answers when it has proven something and when it has not: whether the
+    /// record is confirmed, and with which severity it goes to the store.
+    #[test]
+    fn a_result_is_proven_only_when_it_says_so_itself() {
+        let rows = [
+            (
+                "broken_auth",
+                r#"{"brokenAuth": true, "note": "a GARBAGE credential is served the owner's resource. Broken auth (API2) confirmed over a raw socket.", "results": [{"label": "baseline", "status": 200, "bytes": 1563}, {"label": "noauth", "status": 303, "bytes": 0}, {"label": "garbage", "status": 200, "bytes": 1563}]}"#,
+                (true, "high"),
+            ),
+            (
+                "broken_auth",
+                r#"{"brokenAuth": false, "note": "Not proven: compare the two answers.", "results": [], "vulnerable": false, "findings": [{"title": "The call may work without a valid session", "status": "candidate", "severity": "medium"}]}"#,
+                (false, "medium"),
+            ),
+            (
+                "idor",
+                r#"{"bola": true, "note": "cross-tenant", "results": [{"label": "owner", "status": 200, "bytes": 90}]}"#,
+                (false, "high"),
+            ),
+            // The value of the sum stands in the answer, and only the sum in the request.
+            (
+                "cmdi",
+                r#"{"cmdi": true, "contexts": ["semicolon"], "note": "Command injection confirmed", "results": [{"context": "single-quote", "status": 200, "evaluated": false, "preview": ""}, {"context": "semicolon", "status": 200, "evaluated": true, "preview": "zk3x9az10403zk3x9az"}]}"#,
+                (true, "critical"),
+            ),
+            (
+                "cmdi",
+                r#"{"cmdi": false, "contexts": [], "note": "No context let the shell execute", "results": [{"context": "semicolon", "status": 200, "evaluated": false, "preview": ""}]}"#,
+                (false, "critical"),
+            ),
+            (
+                "ssti",
+                r#"{"ssti": true, "engines": ["jinja2/twig"], "note": "SSTI confirmed", "results": [{"engine": "velocity", "status": 200, "evaluated": false, "preview": ""}, {"engine": "jinja2/twig", "status": 200, "evaluated": true, "preview": "zk3x9az10403zk3x9az"}]}"#,
+                (true, "high"),
+            ),
+            (
+                "ssti",
+                r#"{"ssti": false, "engines": [], "note": "No engine evaluated the payload", "results": [{"engine": "velocity", "status": 200, "evaluated": false, "preview": ""}]}"#,
+                (false, "high"),
+            ),
+            (
+                "sqli",
+                r#"{"sqli": true, "contexts": ["boolean"], "difference": "status", "note": "SQL injection confirmed", "results": [{"context": "bool-true", "status": 200, "preview": ""}]}"#,
+                (false, "critical"),
+            ),
+            (
+                "nosqli",
+                r#"{"nosqli": true, "contexts": ["operator"], "difference": "status", "note": "NoSQL/Cypher injection confirmed", "results": [{"context": "op-true", "status": 200, "preview": ""}]}"#,
+                (false, "critical"),
+            ),
+            (
+                "xss",
+                r#"{"count": 1, "reflections": [{"payload": "<b>", "status": 200, "reflectedRaw": true, "contextHint": "html"}]}"#,
+                (false, "medium"),
+            ),
+            (
+                "crlf",
+                r#"{"vulnerable": true, "results": [{"payload": "\r\nX-Injected: 1", "status": 200, "injectedHeaderPresent": true, "injected": true}]}"#,
+                (false, "medium"),
+            ),
+            (
+                "ssrf",
+                r#"{"vulnerable": true, "verdict": "confirmed", "param": "url", "severity": "high", "active": {"sent": true, "requests": 3}}"#,
+                (true, "high"),
+            ),
+            (
+                "ssrf",
+                r#"{"vulnerable": false, "verdict": "candidate", "param": "url", "severity": "medium", "active": {"sent": false}}"#,
+                (false, "high"),
+            ),
+            (
+                "open_redirect",
+                r#"{"vulnerable": true, "verdict": "confirmed", "param": "next", "severity": "medium", "active": {"sent": true, "redirectKind": "location", "offsite": true}}"#,
+                (true, "medium"),
+            ),
+            (
+                "csrf",
+                r#"{"vulnerable": true, "verdict": "confirmed", "endpoint": {"method": "POST"}, "findings": [{"tag": "csrf", "severity": "high", "category": "vuln", "status": "validated"}]}"#,
+                (true, "medium"),
+            ),
+            (
+                "csrf",
+                r#"{"vulnerable": false, "verdict": "candidate", "endpoint": {"method": "POST"}, "findings": [{"tag": "csrf", "severity": "low", "category": "vuln", "status": "candidate"}]}"#,
+                (false, "low"),
+            ),
+            // `vulnerable` is also true for a row that is only a candidate.
+            (
+                "cors",
+                r#"{"vulnerable": true, "active": {"sent": true, "acac": true}, "findings": [{"tag": "cors_reflect_credentials", "severity": "high", "category": "vuln", "status": "validated"}], "findingsCount": 1}"#,
+                (true, "high"),
+            ),
+            (
+                "cors",
+                r#"{"vulnerable": true, "active": {"sent": false}, "findings": [{"tag": "cors_reflect_credentials", "severity": "high", "category": "vuln", "status": "candidate"}], "findingsCount": 1}"#,
+                (false, "high"),
+            ),
+            // Proven, and less than the worst that the check looks for.
+            (
+                "cors",
+                r#"{"vulnerable": true, "active": {"sent": true}, "findings": [{"tag": "cors_null_origin", "severity": "medium", "category": "vuln", "status": "validated"}], "findingsCount": 1}"#,
+                (true, "medium"),
+            ),
+            (
+                "websocket",
+                r#"{"vulnerable": true, "active": {"sent": true, "status": 101, "completed": true}, "findings": [{"tag": "cswsh", "severity": "high", "category": "vuln", "status": "validated"}, {"tag": "ws_cleartext", "severity": "medium", "category": "vuln", "status": "validated"}], "findingsCount": 2}"#,
+                (true, "high"),
+            ),
+            // What it proves is not the worst it claims.
+            (
+                "websocket",
+                r#"{"vulnerable": true, "active": {"sent": false}, "findings": [{"tag": "cswsh", "severity": "high", "category": "vuln", "status": "candidate"}, {"tag": "ws_cleartext", "severity": "medium", "category": "vuln", "status": "validated"}], "findingsCount": 2}"#,
+                (false, "high"),
+            ),
+            (
+                "xxe",
+                r#"{"vulnerable": true, "active": [{"stage": "file_read", "sent": true}], "findings": [{"tag": "xxe_file_read", "severity": "critical", "category": "vuln", "status": "validated"}], "findingsCount": 1}"#,
+                (true, "high"),
+            ),
+            (
+                "xxe",
+                r#"{"vulnerable": true, "active": [{"stage": "detect", "sent": true}], "findings": [{"tag": "xxe_external_entity", "severity": "high", "category": "vuln", "status": "candidate"}], "findingsCount": 1}"#,
+                (false, "high"),
+            ),
+            (
+                "graphql",
+                r#"{"vulnerable": true, "active": [{"probe": "introspection", "sent": true}], "findings": [{"tag": "graphql_introspection", "severity": "medium", "category": "vuln", "status": "validated"}, {"tag": "graphql_field_authz", "severity": "medium", "category": "vuln", "status": "candidate"}, {"tag": "graphql_dangerous_operations", "severity": "low", "category": "info", "status": "candidate"}], "findingsCount": 3}"#,
+                (true, "medium"),
+            ),
+            (
+                "graphql",
+                r#"{"vulnerable": true, "active": [{"probe": "depth", "sent": true}], "findings": [{"tag": "graphql_no_depth_limit", "severity": "medium", "category": "vuln", "status": "candidate"}], "findingsCount": 1}"#,
+                (false, "medium"),
+            ),
+            (
+                "cache_poison",
+                r#"{"vulnerable": true, "findingsCount": 1, "headerProbed": "X-Forwarded-Host", "findings": [{"header": "X-Forwarded-Host", "severity": "high", "status": "validated", "note": "served from the cache"}]}"#,
+                (true, "high"),
+            ),
+            (
+                "cache_poison",
+                r#"{"vulnerable": false, "findingsCount": 1, "headerProbed": "X-Forwarded-Host", "findings": [{"header": "X-Forwarded-Host", "severity": "medium", "status": "candidate", "note": "reflected"}]}"#,
+                (false, "medium"),
+            ),
+            (
+                "jwt",
+                r#"{"vulnerable": true, "issues": ["secret recovered"], "findings": [{"tag": "jwt_weak_secret", "severity": "critical", "status": "validated", "kind": "user"}]}"#,
+                (true, "high"),
+            ),
+            (
+                "jwt",
+                r#"{"vulnerable": false, "issues": ["no exp"], "findings": [{"tag": "jwt_exp_missing", "severity": "medium", "status": "candidate", "kind": "user"}]}"#,
+                (false, "medium"),
+            ),
+            // These have no word for a proven row, `confirmed` says that a request was sent.
+            (
+                "race",
+                r#"{"vulnerable": true, "fired": true, "note": "none was rejected", "fired_count": 15, "successes": 15, "rejects": 0, "results": [{"status": 200, "length": 29}]}"#,
+                (false, "high"),
+            ),
+            (
+                "file_upload",
+                r#"{"vulnerable": true, "findingsCount": 1, "offline": {"filename": "shell.php", "confirmed": true}, "active": [{"variant": "php", "accepted": true, "confirmed": true, "severity": "critical"}], "findings": [{"stage": "offline", "variant": "php", "severity": "critical", "note": "accepted"}]}"#,
+                (false, "high"),
+            ),
+            (
+                "oauth",
+                r#"{"vulnerable": true, "summary": "1 issue(s): pkce_missing", "findingsCount": 1, "findings": [{"issue": "pkce_missing", "severity": "medium", "confirmed": true, "note": "PKCE is missing"}]}"#,
+                (false, "high"),
+            ),
+            (
+                "host_header",
+                r#"{"vulnerable": true, "findingsCount": 1, "active": [{"header": "Host", "status": 200, "confirmed": true, "severity": "high"}], "findings": [{"header": "Host", "stage": "active", "severity": "high", "note": "reflected into a link"}]}"#,
+                (false, "high"),
+            ),
+            (
+                "http_smuggling",
+                r#"{"vulnerable": true, "findingsCount": 1, "active": [{"technique": "CL.TE", "vulnerable": true}], "findings": [{"endpoint": "http://a.test/", "technique": "CL.TE", "severity": "critical", "note": "late answer"}]}"#,
+                (false, "critical"),
+            ),
+        ];
+        for (check, result, expected) in rows {
+            let confirmed = probe_confirmed(result);
+            let fired = probe_fired(result) == Some(true);
+            let url = "http://127.0.0.1:8099/a";
+            let record = machine_finding(check, "GET", url, result, fired, confirmed);
+            assert_eq!(
+                (confirmed, &*record.severity),
+                expected,
+                "{check}: {result}"
+            );
+        }
+        for check in MACHINE_CHECKS {
+            assert!(rows.iter().any(|row| row.0 == check), "{check} has no row");
+        }
+    }
 }

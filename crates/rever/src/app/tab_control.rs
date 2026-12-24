@@ -5,9 +5,11 @@
 //! call names its agent (see `rever_control::agent`), every agent tab records its
 //! agent, and the rules here keep one agent's work out of another's tabs.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
+use rever_scope::scope::scope_key;
 use rever_tools_api::caller::AgentId;
 use rever_tools_api::handoff::{ControlState, user_control_refusal};
 use rever_tools_api::tool::{
@@ -20,6 +22,7 @@ use super::space::SCAN_SPACE;
 use super::{Browser, Tab, TabKind};
 use crate::bridge::{Command, Target};
 use crate::engine::TabId;
+use crate::scan::ScanRun;
 
 /// How many tabs one outside agent may have open at a time. Each costs about 77MB.
 pub(crate) const AGENT_TAB_BUDGET: usize = 6;
@@ -54,9 +57,10 @@ pub(crate) struct TabControl {
     /// 0 for any other tab.
     pub popup_at: u64,
     /// When an outside caller last acted in this tab (navigate, back, forward, reload,
-    /// click, type). Reads such as a snapshot or a screenshot do not count.
+    /// click, type), in a scan's tab a worker of the scan ([`mark_action`]). Reads such
+    /// as a snapshot or a screenshot do not count.
     pub outside_acted: Option<Instant>,
-    /// The outside agent that acted then.
+    /// The outside agent or the worker that acted then.
     pub acted_by: Option<Slot>,
     /// The popup note for this tab went out in a result already.
     pub reported: bool,
@@ -83,7 +87,88 @@ impl TabControl {
     }
 }
 
-/// One outside agent the app has seen.
+/// Who sent a command. Neither for the app itself and for the agent of its chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sender {
+    /// An outside agent: what this file refuses, it refuses to one of these.
+    pub outside: Option<Slot>,
+    /// A worker of the running scan. It has the rights of the app's own callers, and the
+    /// windows its actions in the scan's tabs open are its own.
+    pub worker: Option<Slot>,
+}
+
+impl Sender {
+    pub(crate) fn slot(self) -> Option<Slot> {
+        self.outside.or(self.worker)
+    }
+}
+
+/// Who `id` is now. A process of the app's own is a worker as long as it runs for
+/// `scan`. An outside agent never is one, whatever pid its id names: only the app gives
+/// out [`AgentId::own`] ids. `closed` holds each agent's unreported closed popups.
+pub(crate) fn sender(
+    id: &AgentId,
+    scan: Option<&ScanRun>,
+    agents: &mut Agents,
+    tabs: &[Tab],
+    closed: &mut HashMap<Slot, usize>,
+) -> Sender {
+    if !id.is_own() {
+        return Sender {
+            outside: Some(agent_slot(id, agents, tabs, closed)),
+            worker: None,
+        };
+    }
+    let works = scan
+        .filter(|scan| scan.running())
+        .zip(rever_control::agent::pid_of(id.as_str()))
+        .is_some_and(|(scan, (pid, _))| scan.is_worker(pid));
+    let worker = works
+        .then(|| agent_slot(id, agents, tabs, closed))
+        // A full list gives the slot outside agents share. That one is no worker's.
+        .filter(|slot| agents.find(id) == Some(*slot));
+    Sender {
+        outside: None,
+        worker,
+    }
+}
+
+/// The slot of the calling agent ([`Agents::caller`]). A slot is in use while a tab, a
+/// recent action or an unreported closed popup still names it.
+fn agent_slot(
+    id: &AgentId,
+    agents: &mut Agents,
+    tabs: &[Tab],
+    closed: &mut HashMap<Slot, usize>,
+) -> Slot {
+    // Nobody asks for a gone agent's count any more, unless it is the one that calls.
+    let caller = agents.find(id);
+    closed.retain(|slot, _| Some(*slot) == caller || !agents.gone(Some(*slot)));
+    let in_use = |slot: Slot| {
+        closed.contains_key(&slot)
+            || tabs
+                .iter()
+                .any(|tab| tab.control.agent == Some(slot) || tab.control.acted_by == Some(slot))
+    };
+    agents.caller(id, &in_use)
+}
+
+/// Keep who acted in `tab`, for the windows its page opens then: an outside agent, and
+/// in a tab of the scan only a worker of the scan. A worker leaves no mark in a tab of
+/// the user's, whose windows stay the user's.
+pub(crate) fn mark_action(tab: &mut Tab, sender: Sender, now: Instant) {
+    let by = if tab.space == SCAN_SPACE {
+        sender.worker
+    } else {
+        sender.outside
+    };
+    if by.is_some() {
+        tab.control.outside_acted = Some(now);
+        tab.control.acted_by = by;
+    }
+}
+
+/// One outside agent the app has seen, or one worker of a scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Agent {
     pub id: AgentId,
@@ -99,8 +184,8 @@ pub(crate) struct Agent {
     pub gone: bool,
 }
 
-/// The outside agents the app has seen since it started. A tab names its agent by
-/// its place here.
+/// The outside agents and the scan workers the app has seen since it started. A tab
+/// names its agent by its place here.
 #[derive(Debug, Default)]
 pub(crate) struct Agents {
     entries: Vec<Agent>,
@@ -207,12 +292,6 @@ impl Agents {
         self.get(slot).is_some_and(|agent| agent.gone)
     }
 
-    /// The process of the agent in `slot`, when its id names one.
-    pub(crate) fn pid(&self, slot: Slot) -> Option<u32> {
-        let (pid, _) = self.get(Some(slot))?.process?;
-        Some(pid)
-    }
-
     pub(crate) fn label(&self, slot: Option<Slot>) -> &str {
         self.get(slot)
             .map_or("shared", |agent| agent.label.as_str())
@@ -234,17 +313,20 @@ impl Agents {
 
 /// Who a window a page opened belongs to, from the tab that opened it: an agent tab's
 /// popup is that agent's whenever it opens, and so is one a tab opens just after an
-/// outside agent acted in it. Any other popup is the user's, as is every window of a
-/// scan. `full` says whether an agent has the most tabs allowed. `None`: an agent tab
-/// opened it while its agent is full, so it is closed at once. A user tab's popup
-/// over the budget stays the user's: it may be the user's own sign-in window.
+/// outside agent acted in it. Any other popup is the user's. `full` says whether an
+/// agent has the most tabs allowed. `None`: an agent tab opened it while its agent is
+/// full, so it is closed at once. A user tab's popup over the budget stays the user's:
+/// it may be the user's own sign-in window.
+///
+/// `scan`: a scan's tab opened it. Only the scan's workers act there, so the window is
+/// the worker's that acted last, however long ago. Over the budget, or with no worker
+/// left, it stays open for the capture until the scan ends and no agent gets it.
 pub(crate) fn popup_control(
     opener: Option<&TabControl>,
     scan: bool,
     full: &dyn Fn(Slot) -> bool,
     now_ms: u64,
 ) -> Option<TabControl> {
-    let opener = opener.filter(|_| !scan);
     // The user holds the opener (or stopped it): the window is the user's doing (a
     // sign-in window), so the agent may not drive it, hears nothing of it, and it is
     // never closed over the budget. It belongs to whoever the opener belongs to.
@@ -265,12 +347,16 @@ pub(crate) fn popup_control(
     }
     let owner = opener.and_then(|opener| {
         if opener.opened_by == TabOwner::Agent {
-            return Some((opener.agent, true));
+            return Some((opener.agent, !scan));
         }
-        opener
-            .outside_acted
-            .is_some_and(|at| at.elapsed() < ACTING_WINDOW)
-            .then_some((opener.acted_by, false))
+        let acted = if scan {
+            opener.acted_by.is_some()
+        } else {
+            opener
+                .outside_acted
+                .is_some_and(|at| at.elapsed() < ACTING_WINDOW)
+        };
+        acted.then_some((opener.acted_by, false))
     });
     let Some((agent, owned)) = owner else {
         return Some(TabControl::default());
@@ -311,7 +397,7 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         | Command::WaitForUser(number, ..)
         | Command::AskApproval(number, ..) => (Some(Some(Target::Number(*number))), true),
         // Armed files go to one tab's picker; with no tab, to the tab in front.
-        Command::ArmFiles(_, target, _) => (
+        Command::ArmFiles(_, _, target, _) => (
             Some(target.as_ref().map(|(number, _)| Target::Number(*number))),
             true,
         ),
@@ -362,9 +448,11 @@ pub(crate) fn no_page_refusal(front: TabKind, command: &Command) -> Option<Strin
     })
 }
 
-/// The slots of the agent tabs, those of gone agents too.
-fn agent_tabs(tabs: &[Tab]) -> impl Iterator<Item = Option<Slot>> + '_ {
+/// The slots of the agent tabs, those of gone agents too: the windows of a scan's
+/// workers (`scan`) or the tabs of the other agents.
+fn agent_tabs(tabs: &[Tab], scan: bool) -> impl Iterator<Item = Option<Slot>> + '_ {
     tabs.iter()
+        .filter(move |tab| (tab.space == SCAN_SPACE) == scan)
         .filter(|tab| tab.control.opened_by == TabOwner::Agent)
         .map(|tab| tab.control.agent)
 }
@@ -372,8 +460,14 @@ fn agent_tabs(tabs: &[Tab]) -> impl Iterator<Item = Option<Slot>> + '_ {
 /// Why the outside agent in `caller` may not open one more tab: it is gone, it has
 /// [`AGENT_TAB_BUDGET`] of its own, or all agents together have
 /// [`ALL_AGENTS_TAB_CAP`]. Tabs of gone agents count for the cap until closed, and a
-/// gone agent's page opens no more windows.
-pub(crate) fn open_refusal(caller: Option<Slot>, tabs: &[Tab], agents: &Agents) -> Option<String> {
+/// gone agent's page opens no more windows. The windows of a scan's workers (`scan`)
+/// count on their own, so a scan takes no tab from the user's agents.
+pub(crate) fn open_refusal(
+    caller: Option<Slot>,
+    tabs: &[Tab],
+    scan: bool,
+    agents: &Agents,
+) -> Option<String> {
     let caller = caller?;
     if agents.gone(Some(caller)) {
         return Some(
@@ -383,7 +477,7 @@ pub(crate) fn open_refusal(caller: Option<Slot>, tabs: &[Tab], agents: &Agents) 
                 .to_owned(),
         );
     }
-    let own = agent_tabs(tabs)
+    let own = agent_tabs(tabs, scan)
         .filter(|agent| *agent == Some(caller))
         .count();
     if own >= AGENT_TAB_BUDGET {
@@ -393,7 +487,11 @@ pub(crate) fn open_refusal(caller: Option<Slot>, tabs: &[Tab], agents: &Agents) 
              Then try again."
         ));
     }
-    let all = agent_tabs(tabs).count();
+    // A scan starts a worker for every page, and none of its windows closes before its
+    // end: those of the workers that ended do not count.
+    let all = agent_tabs(tabs, scan)
+        .filter(|agent| !scan || !agents.gone(*agent))
+        .count();
     (all >= ALL_AGENTS_TAB_CAP).then(|| {
         format!(
             "Agents together already have {all} tabs open. That is the most allowed for all \
@@ -409,7 +507,7 @@ pub(crate) fn open_check(
     agents: &Agents,
     caller: Option<Slot>,
 ) -> Result<(), String> {
-    open_refusal(caller, tabs, agents).map_or(Ok(()), Err)
+    open_refusal(caller, tabs, false, agents).map_or(Ok(()), Err)
 }
 
 /// The label of the other agent that still works in `tab`, when it is not `caller`'s.
@@ -576,32 +674,28 @@ impl Browser {
     }
 
     /// The popups of `agent`'s actions no result reported yet, each handed out once.
-    /// `None` takes every agent's.
+    /// `None` takes every agent's. The agent of the app's chat has none of its own.
     pub(super) fn take_popups(&mut self, agent: Option<&AgentId>) -> Vec<PopupReceipt> {
-        let slot = agent.map(|agent| self.agent_slot(agent));
-        let mut receipts = take_popup_receipts(&mut self.tabs, slot);
-        let before = self.agent_popups_closed.len();
-        self.agent_popups_closed
-            .retain(|owner| slot.is_some() && *owner != slot);
-        let closed = before - self.agent_popups_closed.len();
-        receipts.extend((0..closed).map(|_| PopupReceipt {
-            closed: true,
-            ..PopupReceipt::default()
-        }));
+        let slot = agent.map(|agent| self.sender(agent).slot());
+        if slot == Some(None) {
+            return Vec::new();
+        }
+        let slot = slot.flatten();
+        let site = self.scan.as_ref().and_then(|scan| scope_key(scan.target()));
+        let mut receipts = take_popup_receipts(&mut self.tabs, slot, site.as_deref());
+        receipts.extend(take_closed_popups(&mut self.agent_popups_closed, slot));
         receipts
     }
 
-    /// The slot of the calling outside agent ([`Agents::caller`]). A slot is in use
-    /// while a tab, a recent action or an unreported closed popup still names it.
-    pub(super) fn agent_slot(&mut self, id: &AgentId) -> Slot {
-        let (tabs, closed) = (&self.tabs, &self.agent_popups_closed);
-        let in_use = |slot: Slot| {
-            closed.contains(&Some(slot))
-                || tabs.iter().any(|tab| {
-                    tab.control.agent == Some(slot) || tab.control.acted_by == Some(slot)
-                })
-        };
-        self.agents.caller(id, &in_use)
+    /// [`sender`] in this window.
+    pub(super) fn sender(&mut self, id: &AgentId) -> Sender {
+        sender(
+            id,
+            self.scan.as_ref(),
+            &mut self.agents,
+            &self.tabs,
+            &mut self.agent_popups_closed,
+        )
     }
 
     /// [`agent_refusal`] in this window.
@@ -623,24 +717,58 @@ impl Browser {
 }
 
 /// The popup tabs of `agent` (all, for `None`) among `tabs` whose note has not gone
-/// out, marked as reported now.
-fn take_popup_receipts(tabs: &mut [Tab], agent: Option<Slot>) -> Vec<PopupReceipt> {
+/// out, marked as reported now. A scan's window waits until it shows a page of the
+/// scan's `site`: reading a page outside of it ends the worker.
+fn take_popup_receipts(
+    tabs: &mut [Tab],
+    agent: Option<Slot>,
+    site: Option<&str>,
+) -> Vec<PopupReceipt> {
     tabs.iter_mut()
-        .filter(|tab| tab.control.popup_at != 0 && !tab.control.reported)
-        .filter(|tab| agent.is_none() || tab.control.agent == agent)
-        .map(|tab| {
+        .enumerate()
+        .filter(|(_, tab)| tab.control.popup_at != 0 && !tab.control.reported)
+        .filter(|(_, tab)| agent.is_none() || tab.control.agent == agent)
+        .filter(|(_, tab)| {
+            tab.space != SCAN_SPACE || site.is_some() && scope_key(&tab.url).as_deref() == site
+        })
+        .map(|(index, tab)| {
             tab.control.reported = true;
             PopupReceipt {
                 number: tab.id.0,
+                index: (tab.space == SCAN_SPACE).then_some(index),
                 url: tab.url.clone(),
-                closed: false,
+                closed: 0,
             }
         })
         .collect()
 }
 
+/// One receipt with how many windows of `agent` (all agents, for `None`) were closed at
+/// once since the last one. `closed` holds a number per agent and no entry per window: a
+/// page can call `window.open` without end.
+fn take_closed_popups(
+    closed: &mut HashMap<Slot, usize>,
+    agent: Option<Slot>,
+) -> Option<PopupReceipt> {
+    let closed = match agent {
+        Some(agent) => closed.remove(&agent).unwrap_or(0),
+        None => closed.drain().map(|(_, count)| count).sum(),
+    };
+    (closed > 0).then(|| PopupReceipt {
+        closed,
+        ..PopupReceipt::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use rever_tools_api::tool::{BoxFuture, Input, Tool, ToolContext, ToolDef, ToolRegistry};
+    use rever_tools_api::utils::{ToolResult, err, ok};
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::app::space::SpaceId;
 
@@ -861,13 +989,40 @@ mod tests {
             ..TabControl::default()
         };
         assert_eq!(owner(stale), Some((TabOwner::User, None)));
-        // A scan's window is the scan's, whoever acted.
-        assert_eq!(
-            popup_control(Some(&opened), true, NEVER_FULL, 7),
-            Some(TabControl::default())
-        );
         let popup = popup_control(Some(&opened), false, NEVER_FULL, 7).unwrap();
         assert_eq!((popup.popup_at, popup.reported), (7, false));
+    }
+
+    #[test]
+    fn a_window_of_a_scans_tab_is_the_workers_that_acted_there() {
+        let owner = |control: &TabControl, full| {
+            popup_control(Some(control), true, full, 7)
+                .map(|control| (control.opened_by, control.agent, control.popup_at))
+        };
+        let nobodys = Some((TabOwner::User, None, 0));
+        // The app opened the page's tab and the worker clicked in it, some time ago: a
+        // window can open when a slow answer is there.
+        let page = TabControl {
+            outside_acted: ago(60),
+            acted_by: Some(CODEX),
+            ..TabControl::default()
+        };
+        assert_eq!(
+            owner(&page, NEVER_FULL),
+            Some((TabOwner::Agent, Some(CODEX), 7))
+        );
+        // A window of that window is the same worker's.
+        let window = TabControl::opened(Some(CODEX));
+        assert_eq!(
+            owner(&window, NEVER_FULL),
+            Some((TabOwner::Agent, Some(CODEX), 7))
+        );
+        // Over the budget, or once the worker is gone, the scan keeps the window for its
+        // capture and no agent gets it.
+        assert_eq!(owner(&page, ALWAYS_FULL), nobodys);
+        assert_eq!(owner(&window, ALWAYS_FULL), nobodys);
+        // So it does with a window of a page no worker acted in yet.
+        assert_eq!(owner(&TabControl::default(), NEVER_FULL), nobodys);
     }
 
     #[test]
@@ -967,6 +1122,27 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_of_a_scans_worker_have_a_budget_of_their_own() {
+        let mut agents = two_agents();
+        let windows = |count: u32| -> Vec<Tab> {
+            (1..=count)
+                .map(|number| {
+                    let mut window = owned(number, CLAUDE);
+                    window.space = SCAN_SPACE;
+                    window
+                })
+                .collect()
+        };
+        assert!(open_refusal(Some(CLAUDE), &windows(6), true, &agents).is_some());
+        assert_eq!(open_refusal(Some(CODEX), &windows(6), true, &agents), None);
+        assert_eq!(open_check(&windows(6), &agents, Some(CLAUDE)), Ok(()));
+        // The windows of the workers that ended leave the next one its own.
+        assert!(open_refusal(Some(CODEX), &windows(18), true, &agents).is_some());
+        agents.entries[CLAUDE as usize].gone = true;
+        assert_eq!(open_refusal(Some(CODEX), &windows(18), true, &agents), None);
+    }
+
+    #[test]
     fn all_agents_together_stop_at_eighteen_and_gone_tabs_count_until_closed() {
         let mut agents = two_agents();
         let third = agents.add(
@@ -1003,7 +1179,7 @@ mod tests {
         assert!(refusal.contains("REVB_AGENT"), "{refusal}");
         assert_eq!(open_check(&[], &agents, Some(CLAUDE)), Ok(()));
         // The popup rule asks the same question, so a gone agent's tab is full.
-        let full = |agent: Slot| open_refusal(Some(agent), &[], &agents).is_some();
+        let full = |agent: Slot| open_refusal(Some(agent), &[], false, &agents).is_some();
         let opener = TabControl::opened(Some(CODEX));
         assert_eq!(popup_control(Some(&opener), false, &full, 7), None);
         let opener = TabControl::opened(Some(CLAUDE));
@@ -1130,6 +1306,7 @@ mod tests {
         let arm = |target: Option<u32>| {
             let (answer, _) = futures::channel::oneshot::channel();
             Command::ArmFiles(
+                1,
                 vec!["/tmp/a".into()],
                 target.map(|number| (number, "https://a.test".to_owned())),
                 answer,
@@ -1216,21 +1393,64 @@ mod tests {
             popup(3, CODEX),
             owned(4, CLAUDE),
         ];
-        let first = take_popup_receipts(&mut tabs, Some(CLAUDE));
+        let first = take_popup_receipts(&mut tabs, Some(CLAUDE), None);
         assert_eq!(
             first,
             [PopupReceipt {
                 number: 2,
                 url: "https://2.test/".to_owned(),
-                closed: false
+                ..PopupReceipt::default()
             }]
         );
-        assert!(take_popup_receipts(&mut tabs, Some(CLAUDE)).is_empty());
-        let codex = take_popup_receipts(&mut tabs, Some(CODEX));
+        assert!(take_popup_receipts(&mut tabs, Some(CLAUDE), None).is_empty());
+        let codex = take_popup_receipts(&mut tabs, Some(CODEX), None);
         assert_eq!(
             codex.iter().map(|popup| popup.number).collect::<Vec<_>>(),
             [3]
         );
+    }
+
+    #[test]
+    fn a_scans_window_is_reported_by_index_once_it_shows_a_page_of_the_site() {
+        let mut window = owned(12, CLAUDE);
+        window.control.popup_at = 7;
+        window.space = SCAN_SPACE;
+        window.url = String::new();
+        let mut tabs = vec![tab(1, TabOwner::User), window];
+        let site = scope_key("https://shop.test/");
+        let mut told = |url: &str| {
+            tabs[1].url = url.to_owned();
+            take_popup_receipts(&mut tabs, Some(CLAUDE), site.as_deref())
+        };
+        for early in ["", "about:blank", "https://ads.test/"] {
+            assert_eq!(told(early), [], "{early}");
+        }
+        assert_eq!(
+            told("https://shop.test/item/1"),
+            [PopupReceipt {
+                number: 12,
+                index: Some(1),
+                url: "https://shop.test/item/1".to_owned(),
+                closed: 0,
+            }]
+        );
+        assert_eq!(told("https://shop.test/item/2"), []);
+    }
+
+    #[test]
+    fn windows_closed_at_once_make_one_receipt_with_their_number() {
+        let mut closed = HashMap::from([(CLAUDE, 40), (CODEX, 2)]);
+        let receipt = |closed| {
+            Some(PopupReceipt {
+                closed,
+                ..PopupReceipt::default()
+            })
+        };
+        assert_eq!(take_closed_popups(&mut closed, Some(CLAUDE)), receipt(40));
+        assert_eq!(take_closed_popups(&mut closed, Some(CLAUDE)), None);
+        *closed.entry(CLAUDE).or_default() += 1;
+        assert_eq!(take_closed_popups(&mut closed, None), receipt(3));
+        assert!(closed.is_empty());
     }
 
     #[test]
@@ -1272,6 +1492,160 @@ mod tests {
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(0))), Some(0));
         assert_eq!(target_position(&tabs, 0, Some(Target::Index(1))), None);
         assert_eq!(target_position(&tabs, 0, None), Some(0));
+    }
+
+    /// `browser_click` without its page work: a press in the tab its arguments name.
+    struct Press;
+
+    impl Tool for Press {
+        fn def(&self) -> ToolDef {
+            ToolDef::new("browser_click", "Presses.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                let tab = ctx.browser.for_tab(args["tab"].as_u64().unwrap() as usize);
+                let press = Input::MouseDown { x: 1.0, y: 1.0 };
+                match tab.unwrap().input(press).await {
+                    Ok(()) => ok("clicked"),
+                    Err(error) => err(error),
+                }
+            })
+        }
+    }
+
+    /// The way of a real scan: the worker's CLI is a process this one started, and the
+    /// control server knows it by that alone. The page is the only stand-in.
+    #[test]
+    fn a_scan_worker_gets_the_window_its_click_opened_and_nobody_else_does() {
+        const SITE: &str = "http://localhost:8099/";
+        let (commands, mut queue) = futures::channel::mpsc::unbounded();
+        let (wake, _wakes) = futures::channel::mpsc::unbounded();
+        let browser = crate::bridge::AppBrowser::new(commands, wake, Default::default());
+        let mut registry = ToolRegistry::default();
+        registry.register(Press);
+        let folder = crate::scan::Scratch::new("w");
+        let context = ToolContext::new(Arc::default(), Arc::new(browser), folder.path().into());
+        let server = rever_control_server::start(Arc::new(registry), Arc::new(context)).unwrap();
+
+        // The worker says it is another agent. Who it is, is not its to say.
+        let click = json!({
+            "token": server.token,
+            "tool": "browser_click",
+            "args": { "tab": 2 },
+            "agent": "pid:11:1",
+        });
+        std::fs::write(folder.path().join("call"), format!("{click}\n")).unwrap();
+        let cli = folder.path().join("claude");
+        let script = "#!/bin/sh\n/usr/bin/nc -U control.sock < call > reply\ncat > /dev/null\n";
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", folder.path().display());
+        let session = crate::agent::AgentSession::spawn_scan_worker(
+            folder.path(),
+            None,
+            &[("PATH", path)],
+            || (),
+        )
+        .unwrap();
+        let worker_pid = session.pid();
+        let mut session = Some(session);
+        let mut scan = ScanRun::new(SITE, 1, "readonly");
+        scan.pump(
+            &mut |_: &str| session.take().ok_or_else(|| "one session".to_owned()),
+            &[],
+        );
+
+        // The user's tab, the Scan tab and the page of the worker.
+        let mut tabs = vec![
+            tab(1, TabOwner::User),
+            tab(2, TabOwner::User),
+            tab(3, TabOwner::User),
+        ];
+        tabs[2].space = SCAN_SPACE;
+        let share = rever_tools_browser::explore_share::ExploreShare::default();
+        share.start();
+        share.add_worker(2);
+        let mut agents = two_agents();
+        let mut closed = HashMap::new();
+        let mut worker = None;
+        let until = Instant::now() + Duration::from_secs(20);
+        let reply = loop {
+            let reply = std::fs::read_to_string(folder.path().join("reply")).unwrap_or_default();
+            if reply.ends_with('\n') {
+                break reply;
+            }
+            assert!(Instant::now() < until, "no answer to the click");
+            match queue.try_recv() {
+                Ok(Command::ByAgent(command, Some(id), true)) => {
+                    let Command::Input(Some(Target::Index(at)), _, answer) = *command else {
+                        panic!("not a press in the worker's tab");
+                    };
+                    let from = sender(&id, Some(&scan), &mut agents, &tabs, &mut closed);
+                    assert_eq!(from.outside, None);
+                    worker = from.worker.map(|slot| (slot, id));
+                    mark_action(&mut tabs[at], from, Instant::now());
+                    // The page answers the press with a window.
+                    let full = |slot| open_refusal(Some(slot), &tabs, true, &agents).is_some();
+                    let control = popup_control(Some(&tabs[at].control), true, &full, 7).unwrap();
+                    if control.opened_by == TabOwner::Agent {
+                        share.add_window(tabs.len(), at);
+                    }
+                    let mut window = tab(4, TabOwner::User);
+                    window.space = SCAN_SPACE;
+                    window.url = format!("{SITE}item");
+                    window.control = control;
+                    tabs.push(window);
+                    let _ = answer.send(Ok(()));
+                }
+                Ok(Command::TakePopups(Some(id), answer)) => {
+                    let from = sender(&id, Some(&scan), &mut agents, &tabs, &mut closed);
+                    let site = scope_key(scan.target());
+                    let told = from
+                        .slot()
+                        .map(|slot| take_popup_receipts(&mut tabs, Some(slot), site.as_deref()));
+                    let _ = answer.send(Ok(told.unwrap_or_default()));
+                }
+                Ok(_) => panic!("a command of nobody"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["result"]["content"][1]["text"],
+            "[popup] tab 3 opened http://localhost:8099/item",
+            "{reply}"
+        );
+        // The window is a tab of the scan and what is done there counts for the worker.
+        let (slot, id) = worker.expect("the caller is no worker of the scan");
+        assert_eq!(tabs[3].control.agent, Some(slot));
+        assert_eq!(share.owner_of(3), 2);
+        assert_eq!(agents.label(Some(slot)), "scan worker");
+
+        // An outside agent that names the worker's process is an agent of its own.
+        let forged = AgentId::from_wire(id.as_str().strip_prefix(AgentId::OWN));
+        assert_eq!(
+            rever_control::agent::pid_of(forged.as_str()).map(|(pid, _)| pid),
+            Some(worker_pid)
+        );
+        let outsider = sender(&forged, Some(&scan), &mut agents, &tabs, &mut closed);
+        assert_eq!(outsider.worker, None);
+        assert_ne!(outsider.outside, Some(slot));
+        mark_action(&mut tabs[2], outsider, Instant::now());
+        assert_eq!(tabs[2].control.acted_by, Some(slot));
+        // The agent of the app's chat runs for no scan, nor does a worker without one.
+        let chat = AgentId::own(&format!("pid:{}:1", std::process::id()));
+        for (id, scan) in [(&chat, Some(&scan)), (&id, None)] {
+            let nobody = sender(id, scan, &mut agents, &tabs, &mut closed);
+            assert_eq!(nobody, Sender::default());
+        }
+        // A worker's action in a tab of the user's leaves the windows of it to the user.
+        let worker = Sender {
+            outside: None,
+            worker: Some(slot),
+        };
+        mark_action(&mut tabs[0], worker, Instant::now());
+        assert_eq!(tabs[0].control, TabControl::default());
     }
 
     #[test]

@@ -49,7 +49,7 @@ struct Issue {
     /// that is not itself a bug (a mapped attack surface).
     category: &'static str,
     /// `true` while the issue still needs proof (a token, a real exploit); only
-    /// introspection and batching reach `false` here, when observed directly.
+    /// introspection reaches `false` here, when observed directly.
     candidate: bool,
     title: String,
     detail: String,
@@ -311,10 +311,12 @@ fn batching_issue(executed: usize) -> Issue {
         id: "graphql_batching",
         severity: "medium",
         category: "vuln",
-        candidate: false,
+        // Ten `__typename` cost nothing: a limit above ten, or one by cost, lets them
+        // through too.
+        candidate: true,
         title: "Server runs every aliased operation in one request".to_owned(),
         detail: format!(
-            "One request aliased {executed} operations and the server resolved all of them, so there is no alias or batch limit. An attacker can pack many operations into a single request to amplify enumeration and defeat per-request rate limiting (for example aliasing a login or OTP-verify mutation to brute-force it). Cap the number of aliases/operations per request and apply rate limiting per operation, not per request."
+            "One request aliased {executed} operations and the server resolved all of them, so it has no alias or batch limit up to that number. Without one an attacker can pack many operations into a single request to amplify enumeration and defeat per-request rate limiting (for example aliasing a login or OTP-verify mutation to brute-force it). This is a candidate until such a mutation runs many times in one request. Cap the number of aliases/operations per request and apply rate limiting per operation, not per request."
         ),
     }
 }
@@ -371,8 +373,8 @@ fn report(url: &str, introspection: &str, active_summary: Vec<Value>, issues: Ve
         .collect();
     json!({
         // Top-level boolean: the scan's `probe_fired` keys on it, so the machine
-        // records this probe as fired only when it found something.
-        "vulnerable": !findings.is_empty(),
+        // records this probe as fired only when it proved something.
+        "vulnerable": issues.iter().any(|issue| !issue.candidate),
         "endpoint": { "url": url, "introspection": introspection },
         "active": active_summary,
         "findings": findings,
@@ -380,7 +382,7 @@ fn report(url: &str, introspection: &str, active_summary: Vec<Value>, issues: Ve
         "note": if findings.is_empty() {
             "No GraphQL weakness found. Introspection was off or blocked and the active probes showed alias and depth limits in place."
         } else {
-            "An `info` category is mapped attack surface, not a bug; a `candidate` still needs proof (a token for field authz, a confirmed cost control for depth)."
+            "An `info` category is mapped attack surface, not a bug; a `candidate` still needs proof (a token for field authz, a mutation that runs many times for aliases, a confirmed cost control for depth) and leaves `vulnerable` false."
         },
     })
 }
@@ -413,7 +415,7 @@ impl Tool for GraphqlProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "graphql_probe",
-            "Audit a captured GraphQL endpoint. OFFLINE it reads the captured response and, if it already carries an introspection schema, reports that introspection is exposed (medium) and recons the schema: operations whose names look privileged/destructive (deleteUser, adminX, internal*) as endpoint-category info, and fields that should be protected (password, token, secret) as a field-level authorization candidate. ACTIVE (default on) it sends a few tiny reads when the capture did not already prove them: the introspection query (reusing graphql_introspect); one request aliasing __typename many times, reporting a candidate when the server runs them all (no alias/batch limit, used to defeat rate limiting and brute-force aliased mutations); and one moderately nested query, reporting a candidate when it is accepted without a depth/cost error (missing depth limit, a DoS candidate). Every send goes through the capture-not-send fence like the other active probes, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean. GraphQL methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Audit a captured GraphQL endpoint. OFFLINE it reads the captured response and, if it already carries an introspection schema, reports that introspection is exposed (medium) and recons the schema: operations whose names look privileged/destructive (deleteUser, adminX, internal*) as endpoint-category info, and fields that should be protected (password, token, secret) as a field-level authorization candidate. ACTIVE (default on) it sends a few tiny reads when the capture did not already prove them: the introspection query (reusing graphql_introspect); one request aliasing __typename many times, reporting a candidate when the server runs them all (no alias/batch limit, used to defeat rate limiting and brute-force aliased mutations); and one moderately nested query, reporting a candidate when it is accepted without a depth/cost error (missing depth limit, a DoS candidate). Every send goes through the capture-not-send fence like the other active probes, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean, true only for exposed introspection. GraphQL methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request to a GraphQL endpoint (its URL and auth headers are reused)" },
@@ -712,6 +714,20 @@ mod tests {
         // Sorted by severity: medium findings before the low recon would be, but
         // here all are medium except none low, so just check the count and flag.
         assert!(findings.iter().any(|f| f["tag"] == "graphql_batching"));
+    }
+
+    #[test]
+    fn candidates_alone_are_no_hit() {
+        let out = report(
+            "https://x.test/graphql",
+            "not seen in capture",
+            Vec::new(),
+            vec![batching_issue(10), depth_issue()],
+        );
+        assert_eq!(out["vulnerable"], json!(false));
+        let rows = out["findings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["status"] == "candidate"));
     }
 
     #[test]

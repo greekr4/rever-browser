@@ -99,7 +99,7 @@ tool!(
     CliArmTool,
     ToolDef::new(
         "cli_arm",
-        "Start, stop, or list a recording window of XHR and Fetch calls on the active tab. The list is request ids only and does not save a workflow. Static files are left out. Pass the ids you mean to keep to cli_compile.",
+        "Start, stop, or list a recording window of the API calls on the active tab: fetch and XHR, form posts, file downloads and event streams. The list is request ids only and does not save a workflow. Static files are left out. Pass the ids you mean to keep to cli_compile.",
         schema(
             json!({
                 "action": {

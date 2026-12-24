@@ -31,9 +31,11 @@ curl "https://api.shop.test/v1/search?q=1%27" -H "X-User: te****@shop.test"
 _Unproven — this read-only scan could not confirm these. Check the code or a live request before acting; absence of a client-side control is not proof of a server-side one._
 
 ### Reflected XSS in /v1/echo msg
-_🔴 critical · Vulnerabilities · status: candidate · tags: xss_
+_🟡 medium · Vulnerabilities · status: candidate · tags: xss_
 
 Payload reflected at https://api.shop.test/v1/echo
+
+**Not proven:** recorded as critical, shown as medium. Missing: a second piece of evidence that shows the impact.
 
 **Evidence:** `req-9`
 

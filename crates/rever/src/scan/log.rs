@@ -6,7 +6,7 @@ use rever_tools_redteam::findings::MachineFinding;
 use serde_json::Value;
 
 use super::checks::severity_of_check;
-use super::endpoints::path_of;
+use super::endpoints::{folded_path, path_of};
 
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
@@ -95,6 +95,40 @@ pub(super) fn shell_summary(command: &str) -> String {
     }
 }
 
+/// Reasons [`failed_checks`] writes out for one check. A site that went down fails each
+/// check once per endpoint, with another address in every reason.
+const REASONS: usize = 3;
+
+/// Why checks failed, as one line: every check that did, how often, and its reasons.
+pub(super) fn failed_checks(failed: &[(&str, String)]) -> String {
+    let mut checks: Vec<(&str, usize, Vec<&str>)> = Vec::new();
+    for (check, reason) in failed {
+        let at = checks.iter().position(|(known, ..)| known == check);
+        let at = at.unwrap_or_else(|| {
+            checks.push((check, 0, Vec::new()));
+            checks.len() - 1
+        });
+        let (_, times, reasons) = &mut checks[at];
+        *times += 1;
+        if !reasons.contains(&reason.as_str()) {
+            reasons.push(reason);
+        }
+    }
+    let lines = checks.iter().map(|(check, times, reasons)| {
+        let times = match times {
+            1 => String::new(),
+            _ => format!(" ({times} times)"),
+        };
+        let more = match reasons.len().saturating_sub(REASONS) {
+            0 => String::new(),
+            more => format!("; {more} more"),
+        };
+        let shown = reasons[..reasons.len().min(REASONS)].join("; ");
+        format!("{check}{times}: {shown}{more}")
+    });
+    lines.collect::<Vec<_>>().join(" | ")
+}
+
 /// Whether a `finding_add` result shows the store actually saved a new finding.
 /// A real save returns a JSON object carrying the new finding's `"id"`; the
 /// dedup and noise gates return a plain `not saved: …` string, and a validation
@@ -104,6 +138,11 @@ pub(super) fn shell_summary(command: &str) -> String {
 pub(super) fn finding_saved(result: &str) -> bool {
     result.contains("\"id\"") && !result.contains("not saved")
 }
+
+/// Machine checks whose finding is about the site and not about one endpoint: the token
+/// every call carries, and the proxy in front of every address. They are stored once
+/// per site.
+const SITE_CHECKS: [&str; 2] = ["jwt", "http_smuggling"];
 
 /// A finding for a machine check built straight from the probe result so the
 /// scan records it without a model session. It is a hit (`vulnerable=true`) or a
@@ -122,8 +161,14 @@ pub(super) fn machine_finding(
     let summary: String = evidence.chars().take(400).collect();
     // A candidate keeps the rank its own finding rows gave it: an unconfirmed
     // report must not borrow the check's full severity.
+    let worst = severity_of_check(check);
     let severity = match (fired, row_severity(evidence)) {
-        (true, _) | (false, None) => severity_of_check(check),
+        // What is proven can be less than the worst the check looks for.
+        (true, _) if confirmed => match super::probes::proven_severity(evidence) {
+            Some(proven) if super::probes::rank(proven) < super::probes::rank(worst) => proven,
+            _ => worst,
+        },
+        (true, _) | (false, None) => worst,
         (false, Some(severity)) => severity,
     };
     let state = if confirmed {
@@ -134,7 +179,7 @@ pub(super) fn machine_finding(
         "candidate"
     };
     let close = if confirmed {
-        "Confirmed: the probe actively proved impact (verdict=confirmed over a raw socket / guarded send), so no model session is needed."
+        "Confirmed: the probe actively proved impact, see the evidence."
     } else {
         "Unconfirmed: a model must reproduce and prove impact to confirm (candidate)."
     };
@@ -152,6 +197,8 @@ pub(super) fn machine_finding(
         category: "vuln".to_owned(),
         severity: severity.to_owned(),
         check: check.to_owned(),
+        endpoint: (!SITE_CHECKS.contains(&check))
+            .then(|| format!("{} {}", method.to_ascii_uppercase(), folded_path(url))),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
         confirmed,
         token_kind: None,
@@ -215,6 +262,30 @@ pub(super) fn short_tag(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_check_that_failed_is_named_however_many_reasons_one_has() {
+        let mut failed: Vec<(&str, String)> = (0..30)
+            .map(|n| ("sqli", format!("no answer from /a/{n}")))
+            .collect();
+        failed.push(("noauth", "no session".to_owned()));
+        assert_eq!(
+            failed_checks(&failed),
+            "sqli (30 times): no answer from /a/0; no answer from /a/1; no answer from /a/2; \
+             27 more | noauth: no session"
+        );
+        assert_eq!(failed_checks(&[]), "");
+    }
+
+    #[test]
+    fn a_machine_finding_names_its_endpoint_unless_it_is_about_the_site() {
+        let at = |check| {
+            let url = "http://a.test/hives/7?sort=1";
+            machine_finding(check, "get", url, "{}", true, false).endpoint
+        };
+        assert_eq!(at("sqli").as_deref(), Some("GET /hives/:id"));
+        assert_eq!((at("jwt"), at("http_smuggling")), (None, None));
+    }
 
     #[test]
     fn a_call_that_cannot_be_read_ends_at_its_tool() {

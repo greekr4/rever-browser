@@ -81,7 +81,8 @@ async fn run_prompt(
                 AgentEvent::ToolCall(..)
                 | AgentEvent::ToolResult(..)
                 | AgentEvent::Usage(_)
-                | AgentEvent::Refusal(_) => {}
+                | AgentEvent::Refusal(_)
+                | AgentEvent::Model(_) => {}
                 AgentEvent::Done => return Ok(()),
                 AgentEvent::Failed(error) => return Err(error),
                 // A workflow runs unattended: there is nobody to ask.

@@ -39,9 +39,9 @@ struct Issue {
     id: &'static str,
     severity: &'static str,
     /// `true` while only observed offline (a specific foreign ACAO that still
-    /// needs the active send to prove an ARBITRARY origin is reflected);
-    /// `false` once a crafted attacker origin was reflected back, or for a
-    /// literal `null` / `*` header already present in the capture.
+    /// needs the active send to prove an ARBITRARY origin is reflected), and for `*`
+    /// with credentials, which no browser honors; `false` once a crafted attacker
+    /// origin was reflected back, or for a literal `null`, which any page can send.
     candidate: bool,
     title: String,
     detail: String,
@@ -126,7 +126,7 @@ fn evaluate(
         return acac.then(|| Issue {
             id: "cors_wildcard_credentials",
             severity: "medium",
-            candidate: false,
+            candidate: true,
             title: "CORS returns Access-Control-Allow-Origin * together with Allow-Credentials true".to_owned(),
             detail: "A wildcard ACAO cannot be combined with credentials: a browser blocks a credentialed cross-origin read against `*`. Seeing both headers at once means the server builds CORS by hand and is one change away from reflecting a specific origin with credentials. Set a strict origin allowlist and send credentials only to vetted origins.".to_owned(),
         });
@@ -237,6 +237,9 @@ fn set_header(spec: &mut RequestSpec, name: &str, value: &str) {
 /// What the active send found, for the report.
 struct ActiveResult {
     issue: Option<Issue>,
+    /// The endpoint grants the captured call and not the crafted origin: the foreign
+    /// origin of the capture is one it chose, and no candidate is left of it.
+    refused: bool,
     summary: Value,
 }
 
@@ -253,6 +256,9 @@ fn report(
     let mut issues = Vec::new();
     issues.extend(offline);
     issues.extend(active.issue);
+    if active.refused {
+        issues.retain(|issue| family(issue.id) != "reflect");
+    }
     let issues = dedup_issues(issues);
 
     let findings: Vec<Value> = issues
@@ -271,8 +277,8 @@ fn report(
 
     json!({
         // Top-level boolean so the scan's `probe_fired` records this machine
-        // probe as fired when it found something; false otherwise.
-        "vulnerable": !findings.is_empty(),
+        // probe as fired when it proved something; a candidate leaves it false.
+        "vulnerable": issues.iter().any(|issue| !issue.candidate),
         "endpoint": {
             "origin": self_origin,
             "requestOrigin": request_origin,
@@ -285,7 +291,7 @@ fn report(
         "note": if findings.is_empty() {
             "No CORS misconfiguration found. The endpoint returned no cross-origin grant to a foreign origin."
         } else {
-            "A `candidate` means a specific foreign origin was seen offline; the active send tries to prove an arbitrary origin is reflected (a `validated` reflection is proven)."
+            "A `candidate` is a grant to one foreign origin that no crafted request could check, or a `*` with credentials, which browsers refuse. A `validated` one is proven: the endpoint granted a crafted origin or trusts `null`."
         },
     })
 }
@@ -296,7 +302,7 @@ impl Tool for CorsProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "cors_probe",
-            "Check a captured endpoint for a CORS misconfiguration. OFFLINE it reads the captured response's Access-Control-Allow-Origin / -Allow-Credentials and the request Origin and flags: ACAO reflecting a specific non-self origin (medium, or high with credentials), ACAO null (medium, high with credentials), and ACAO * combined with Allow-Credentials true (invalid but seen, medium). It then sends ONE crafted request with an attacker Origin to confirm whether an arbitrary origin is reflected (a validated high when credentials are allowed); that single send goes through the capture-not-send fence like every active probe, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean. CORS methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Check a captured endpoint for a CORS misconfiguration. OFFLINE it reads the captured response's Access-Control-Allow-Origin / -Allow-Credentials and the request Origin and flags: ACAO reflecting a specific non-self origin (medium, or high with credentials), ACAO null (medium, high with credentials), and ACAO * combined with Allow-Credentials true (invalid but seen, medium). It then sends ONE crafted request with an attacker Origin to confirm whether an arbitrary origin is reflected (a validated high when credentials are allowed). When that gets no grant although the capture did, the captured request goes out once more, to tell a refusal from an ended session. Each send goes through the capture-not-send fence like every active probe, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean, true only for a proven grant: `*` with credentials and an unchecked foreign origin are candidates. CORS methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request whose response carried Access-Control-* headers (an XHR/fetch API endpoint)" },
@@ -349,13 +355,34 @@ impl Tool for CorsProbe {
                 let sent = out.status != 204 && out.answered();
                 let got_acao = out.header("access-control-allow-origin").map(str::to_owned);
                 let got_acac = credentials_allowed(out.header("access-control-allow-credentials"));
-                let issue = if sent {
-                    evaluate(got_acao.as_deref(), got_acac, self_origin.as_deref(), true)
+                // A fixed grant to the site's own front end is no reflection.
+                let granted = got_acao
+                    .as_deref()
+                    .is_some_and(|acao| acao.trim().eq_ignore_ascii_case(&origin));
+                // A page cannot read a redirect: it gets what the other host answers.
+                let issue = if sent && out.redirect().is_none() {
+                    evaluate(
+                        got_acao.as_deref(),
+                        got_acac,
+                        self_origin.as_deref(),
+                        granted,
+                    )
                 } else {
                     None
                 };
+                let foreign = evaluate(acao, acac, self_origin.as_deref(), false)
+                    .is_some_and(|issue| family(issue.id) == "reflect");
+                // An ended session gets no grant either, so the captured call has to.
+                let refused = sent && !granted && foreign && {
+                    let captured = send(&base, SEND_TIMEOUT).await;
+                    captured
+                        .header("access-control-allow-origin")
+                        .map(str::trim)
+                        == acao.map(str::trim)
+                };
                 ActiveResult {
                     issue,
+                    refused,
                     summary: json!({
                         "attempted": true,
                         "sent": sent,
@@ -363,7 +390,9 @@ impl Tool for CorsProbe {
                         "status": out.status,
                         "acao": got_acao,
                         "acac": got_acac,
-                        "note": out.error.unwrap_or_else(|| if sent {
+                        "note": out.error.clone().unwrap_or_else(|| if let Some(to) = out.redirect() {
+                            format!("the answer is a redirect out of the site, to {to}: not followed")
+                        } else if sent {
                             "sent one crafted-Origin request".to_owned()
                         } else {
                             "request not sent (fence blocked a state-changing request, or the transport failed); offline analysis only".to_owned()
@@ -373,6 +402,7 @@ impl Tool for CorsProbe {
             } else {
                 ActiveResult {
                     issue: None,
+                    refused: false,
                     summary: json!({ "attempted": false, "note": "active confirm disabled (activeConfirm=false)" }),
                 }
             };
@@ -443,8 +473,8 @@ mod tests {
         let issue = evaluate(Some("*"), true, Some(SELF), false).expect("wildcard+creds");
         assert_eq!(issue.id, "cors_wildcard_credentials");
         assert_eq!(issue.severity, "medium");
-        // A literal header in the capture is not a candidate.
-        assert!(!issue.candidate);
+        // Browsers refuse the pair, so nothing can be read with it.
+        assert!(issue.candidate);
     }
 
     #[test]
@@ -513,6 +543,7 @@ mod tests {
     fn report_sets_vulnerable_true_and_counts_findings() {
         let active = ActiveResult {
             issue: evaluate(Some("https://evil-x.example"), true, Some(SELF), true),
+            refused: false,
             summary: json!({ "attempted": true, "sent": true }),
         };
         let out = report(
@@ -573,10 +604,35 @@ mod tests {
         assert_eq!(out["vulnerable"], json!(true), "{out}");
     }
 
+    /// A grant the site chose is a candidate while nothing asked with a crafted origin,
+    /// and nothing once the endpoint answered one without a grant. `*` with credentials
+    /// stays a candidate: browsers refuse it.
+    #[test]
+    fn an_unproven_grant_is_a_candidate_and_no_hit() {
+        for (acao, refused, rows) in [
+            ("https://partner.example", false, 1),
+            ("https://partner.example", true, 0),
+            ("*", true, 1),
+        ] {
+            let active = ActiveResult {
+                issue: None,
+                refused,
+                summary: json!({ "attempted": refused }),
+            };
+            let out = report(Some(SELF), Some(SELF), Some(acao), true, active);
+            assert_eq!(out["vulnerable"], json!(false), "{acao}");
+            assert_eq!(out["findingsCount"], json!(rows), "{acao} {refused}");
+            if rows == 1 {
+                assert_eq!(out["findings"][0]["status"], "candidate");
+            }
+        }
+    }
+
     #[test]
     fn report_marks_not_vulnerable_when_grant_is_safe() {
         let active = ActiveResult {
             issue: None,
+            refused: true,
             summary: json!({ "attempted": true, "sent": true }),
         };
         // ACAO echoes self origin → safe; active send reflected nothing.

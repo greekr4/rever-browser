@@ -43,7 +43,7 @@ use rever_ui_chat::permission_prompt::{
 };
 use rever_ui_history::history::NewHistoryEntry;
 use rever_ui_kit::i18n::Lang;
-use rever_ui_kit::text_input::{SelectAll, Submitted, TextInput};
+use rever_ui_kit::text_input::{Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
 use rever_ui_menus::ui::{Look, LookFn, fill};
@@ -77,6 +77,7 @@ use crate::engine::{Engine, EngineEvent, TabId};
 use crate::memory::Pressure;
 use crate::panels::{self, Stores, Views};
 
+use address_bar::AddressBar;
 pub(crate) use chat::{
     AGENT_STORAGE_KEY, ChatLine, Reveal, link_target, reveal_step, shows_end, stick_after_scroll,
 };
@@ -88,6 +89,7 @@ use redteam::scan_picker_props;
 pub(crate) use space::SPACES_ZOOM;
 use space::{SCAN_SPACE, Space, SpaceId};
 
+mod address_bar;
 mod agent;
 mod chat;
 pub(crate) mod discoveries;
@@ -944,6 +946,11 @@ pub(crate) struct Tab {
     frame_source: Option<TabId>,
     /// The page's icon, in the same layout.
     pub favicon: Option<Arc<RenderImage>>,
+    /// The address of the page that gave the icon.
+    favicon_from: String,
+    /// What the user typed into the address bar here and has not sent. Only while
+    /// another tab is shown: the shown tab's is in the bar.
+    typed_address: Option<String>,
     /// When the tab was last shown or driven by a tool.
     pub used: Instant,
     /// Asleep: the tab has no page in the engine until it is used again.
@@ -966,6 +973,8 @@ impl Tab {
             frame: None,
             frame_source: None,
             favicon: None,
+            favicon_from: String::new(),
+            typed_address: None,
             used: Instant::now(),
             asleep: false,
             agent_acted: None,
@@ -993,6 +1002,21 @@ impl Tab {
     /// to paint, measure or put to sleep.
     fn dormant(&self) -> bool {
         self.asleep || self.kind != TabKind::Web
+    }
+
+    /// Whether the icon is that of a site the tab has left, and its page has none
+    /// (`page_has_icon`). The pages of one site keep it, so that it does not blink while
+    /// the next one loads its own.
+    fn icon_is_stale(&mut self, page_has_icon: bool) -> bool {
+        // An address without an origin of its own (`about:blank`) equals no other.
+        let site = |url: &str| Url::parse(url).ok().map(|url| url.origin());
+        let left = self.favicon.is_some() && site(&self.favicon_from) != site(&self.url);
+        if left && page_has_icon {
+            // The old page's icon, or the new page's that came before its address: only
+            // the next event tells, so it is no site's until then.
+            self.favicon_from.clear();
+        }
+        left && !page_has_icon
     }
 
     /// An address was typed on a tab the app draws: it becomes a page tab that is
@@ -1233,6 +1257,13 @@ fn popup_place(opener: Option<SpaceId>, shown: SpaceId) -> (SpaceId, bool) {
     }
 }
 
+/// Whether `tab`, whose page closed itself, stays without a page until the scan closes
+/// its tabs: a window of one of the scan's pages (`slots`). A scan names its tabs by
+/// place, and a tab taken out would move every one behind it.
+fn keeps_place(tab: &Tab, slots: &std::collections::HashMap<usize, TabId>) -> bool {
+    tab.space == SCAN_SPACE && !slots.values().any(|slot| *slot == tab.id)
+}
+
 /// The tab to show when `index` is picked: a scan's page tab is shown through the
 /// scan view tab, and is not shown at all without one.
 fn shown_tab_for(tabs: &[Tab], index: usize) -> Option<usize> {
@@ -1268,16 +1299,19 @@ fn scan_end_ids(tabs: &[Tab], enrolled: Vec<TabId>) -> Vec<TabId> {
 }
 
 /// Results switches the watch page back to setup without releasing its pictures.
-/// Closing either kind, alone or with its space, releases them exactly once.
+/// Closing either kind, alone or with its space, releases them exactly once. The tabs
+/// behind the closed one move down by one, in the scan's ledger (`share`) too.
 fn take_tab(
     tabs: &mut Vec<Tab>,
     index: usize,
+    share: &rever_tools_browser::explore_share::ExploreShare,
     discoveries: &mut discoveries::Discoveries,
     feed: &gpui::ListState,
     start: &Cell<(usize, Option<u32>)>,
     release: impl FnMut(Arc<RenderImage>),
 ) -> Tab {
     let tab = tabs.remove(index);
+    share.tab_closed(index);
     if tab.kind.is_scan() {
         discoveries.clear(release);
         feed.reset(0);
@@ -1761,9 +1795,8 @@ pub(crate) struct Browser {
     /// Focused as a fallback when nothing else is, so the window shortcuts (which hang
     /// off the root) still reach their handlers when no page or input holds focus.
     pub root_focus: FocusHandle,
-    /// The user changed the text of the address bar and has not sent it: a page that
-    /// reports its address must not replace it.
-    pub address_edited: bool,
+    /// Whose address the address bar shows, and what the user did in it.
+    pub(crate) address_bar: AddressBar,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
     pub layout: Layout,
@@ -1781,6 +1814,8 @@ pub(crate) struct Browser {
     dialog_auto_dismiss: bool,
     /// Files the agent hands to the next file picker.
     upload_arm: Option<upload_arm::UploadArm>,
+    /// The uploads whose files a picker took, until their tool asks.
+    upload_taken: Vec<u64>,
     /// When a tool last drove the page: a dialog opened right after is the agent's.
     tool_acted: Option<Instant>,
     /// The tool that last drove the page came from outside the app.
@@ -1863,7 +1898,7 @@ pub(crate) struct Browser {
     pub redteam_notice: Option<&'static str>,
     /// What the next scan is for: the setup page's Purpose row.
     pub redteam_purpose: crate::scan::ScanPurpose,
-    /// What an API scan holds while it runs. Given back at its end.
+    /// What a scan holds while it runs. Given back at its end.
     pub scan_fence: Option<crate::app::redteam::ScanHold>,
     /// Until when agents' page commands still keep to scan tabs after a public
     /// exploration gave back its hold ([`redteam::PUBLIC_GRACE`]).
@@ -1922,9 +1957,9 @@ pub(crate) struct Browser {
     pub preedit: crate::shell::preedit::Preedit,
     /// Addresses of closed tabs, newest last, for Cmd+Shift+T.
     closed_tabs: Vec<String>,
-    /// Popups of agents' actions closed at once over the tab budget, not reported yet:
-    /// the agent each was for.
-    agent_popups_closed: Vec<Option<tab_control::Slot>>,
+    /// How many popups of each agent's tabs were closed at once over the tab budget and
+    /// are not reported yet.
+    agent_popups_closed: std::collections::HashMap<tab_control::Slot, usize>,
     /// The outside agents seen since start; agent tabs name theirs by its slot.
     agents: tab_control::Agents,
     /// The open tabs as last written for the next start.
@@ -3327,6 +3362,7 @@ impl Browser {
         // the chat) is not drawn at a caret the page no longer shows.
         cx.on_blur(&page_focus, window, |this, _, cx| this.hide_preedit(cx))
             .detach();
+        let front = tabs[active].id;
         Self {
             engine,
             tabs,
@@ -3390,7 +3426,7 @@ impl Browser {
             tool_context,
             page_focus,
             root_focus: cx.focus_handle(),
-            address_edited: false,
+            address_bar: AddressBar::new(front),
             lang,
             theme_mode,
             layout,
@@ -3402,6 +3438,7 @@ impl Browser {
             dialog_log: Vec::new(),
             dialog_auto_dismiss: true,
             upload_arm: None,
+            upload_taken: Vec::new(),
             tool_acted: None,
             tool_external: false,
             agent_marks_watched: false,
@@ -3458,7 +3495,7 @@ impl Browser {
             composing: None,
             preedit: Default::default(),
             closed_tabs: Vec::new(),
-            agent_popups_closed: Vec::new(),
+            agent_popups_closed: std::collections::HashMap::new(),
             agents: tab_control::Agents::default(),
             chat_scroll: {
                 // The conversation that came back is shown from its newest line.
@@ -3656,13 +3693,6 @@ impl Browser {
     fn public_exploring(&self) -> bool {
         let exploring = self.scan.as_ref().is_some_and(redteam::keeps_to_scan_tabs);
         redteam::public_guard(exploring, self.public_grace_until, Instant::now())
-    }
-
-    /// Whether the agent in `slot` is a worker of the running scan.
-    fn is_scan_worker(&self, slot: tab_control::Slot) -> bool {
-        let scan = self.scan.as_ref().filter(|scan| scan.running());
-        scan.zip(self.agents.pid(slot))
-            .is_some_and(|(scan, pid)| scan.is_worker(pid))
     }
 
     /// Why an agent's command may not run now: while a scan explores it must act
@@ -3932,7 +3962,8 @@ impl Browser {
                     // A window an explore worker's click opened closes with the scan.
                     // One the user opens from a tab of theirs is never the scan's.
                     self.agents.refresh();
-                    let opener = self.tabs.iter().find(|tab| tab.id == opener);
+                    let from = self.tabs.iter().position(|tab| tab.id == opener);
+                    let opener = from.map(|from| &self.tabs[from]);
                     let (space, shown) = popup_place(opener.map(|tab| tab.space), self.space);
                     if space == SCAN_SPACE {
                         self.scan_tab_ids.push(id);
@@ -3944,18 +3975,32 @@ impl Browser {
                         opener.map(|tab| &tab.control),
                         space == SCAN_SPACE,
                         &|agent| {
-                            tab_control::open_refusal(Some(agent), &self.tabs, &self.agents)
-                                .is_some()
+                            tab_control::open_refusal(
+                                Some(agent),
+                                &self.tabs,
+                                space == SCAN_SPACE,
+                                &self.agents,
+                            )
+                            .is_some()
                         },
                         now_ms(),
                     );
                     let Some(control) = control else {
                         // Over the budget: the window closes before anyone sees it.
                         self.engine.close(id);
-                        let agent = opener.and_then(|tab| tab.control.agent);
-                        self.agent_popups_closed.push(agent);
+                        if let Some(agent) = opener.and_then(|tab| tab.control.agent) {
+                            *self.agent_popups_closed.entry(agent).or_default() += 1;
+                        }
                         continue;
                     };
+                    if let Some(from) =
+                        from.filter(|_| space == SCAN_SPACE && control.opened_by == TabOwner::Agent)
+                    {
+                        // The worker may act in it, as in the tab it came from.
+                        self.tool_context
+                            .state::<rever_tools_browser::explore_share::ExploreShare>()
+                            .add_window(self.tabs.len(), from);
+                    }
                     let mut tab = Tab::new(id, space, String::new(), "".into());
                     tab.control = control;
                     self.tabs.push(tab);
@@ -3979,10 +4024,15 @@ impl Browser {
                     tab.title = title.into();
                     tabs_changed = true;
                 }
-                EngineEvent::Favicon(tab, mut icon) => {
-                    let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+                EngineEvent::Favicon(tab, icon) => {
+                    let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
                         continue;
                     };
+                    let Some(mut icon) = icon else {
+                        self.drop_stale_icon(index, window);
+                        continue;
+                    };
+                    let tab = &mut self.tabs[index];
                     // Kept on disk too: the bookmark bar and the history show it from there.
                     let file = rever_ui_history::history_panel::favicon_host(&tab.url)
                         .and_then(|host| rever_ui_history::history_panel::favicon_file(&host));
@@ -3995,34 +4045,37 @@ impl Browser {
                         pixel.swap(0, 2);
                     }
                     let icon = Arc::new(RenderImage::new(vec![Frame::new(icon)]));
+                    tab.favicon_from.clone_from(&tab.url);
                     if let Some(old) = tab.favicon.replace(icon) {
                         let _ = window.drop_image(old);
                     }
                 }
                 EngineEvent::Url(tab, url) => {
+                    let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
+                        continue;
+                    };
                     // The page went elsewhere: the caret its preedit was drawn at is gone.
                     if tab == active {
                         self.preedit.hide();
                     }
-                    // Do not overwrite what the user is typing.
                     let address = &self.views.address;
                     let focused = address.focus_handle(cx).is_focused(window);
-                    if tab == active && !(focused && self.address_edited) {
-                        self.address_edited = false;
-                        let text = address_text(&url);
-                        if address.read(cx).text() != text {
-                            address.update(cx, |input, cx| input.set_text(text, cx));
+                    let was = &self.tabs[index].url;
+                    if tab == active
+                        && let Some(text) = self.address_bar.page_at(was, &url, focused)
+                        && address.read(cx).text() != text
+                    {
+                        address.update(cx, |input, cx| {
+                            input.set_text(text, cx);
                             if focused {
                                 // What is typed next replaces the address, as after Cmd+L.
-                                window.dispatch_action(Box::new(SelectAll), cx);
+                                input.select_text(cx);
                             }
-                        }
+                        });
                     }
-                    let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
-                        continue;
-                    };
-                    let tab = &mut self.tabs[index];
-                    tab.url = url.clone();
+                    self.tabs[index].went_to(url.clone());
+                    self.drop_stale_icon(index, window);
+                    let tab = &self.tabs[index];
                     tabs_changed = true;
                     let entry = NewHistoryEntry {
                         tab_id: history_tab_id(tab.id),
@@ -4143,6 +4196,11 @@ impl Browser {
         for id in closed {
             // The last tab stays: `close_tab` never closes it.
             if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                if keeps_place(&self.tabs[index], &self.scan_slot_ids) {
+                    self.engine.close(id);
+                    self.tabs[index].control = tab_control::TabControl::default();
+                    continue;
+                }
                 self.close_tab(index, window, cx);
             }
         }
@@ -4292,6 +4350,13 @@ impl Browser {
         }
     }
 
+    /// The user's Back, Forward or Reload (`step`) for the tab in front.
+    pub(crate) fn step_page(&mut self, step: fn(&Engine, TabId), window: &Window, cx: &App) {
+        let focused = self.views.address.focus_handle(cx).is_focused(window);
+        self.address_bar.page_sent(focused);
+        step(&self.engine, self.active_id());
+    }
+
     pub fn navigate(&mut self, input: &str, cx: &mut Context<Self>) {
         let Ok(url) = Url::parse(&normalize_address(input)) else {
             return;
@@ -4342,7 +4407,7 @@ impl Browser {
     /// A panel or a menu asked for this page: show it in the address bar and load it in
     /// the active tab, as the navigation request effect in App.tsx does.
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        self.address_edited = false;
+        self.address_bar.sent();
         self.views
             .address
             .update(cx, |input, cx| input.set_text(address_text(url), cx));
@@ -4444,11 +4509,14 @@ impl Browser {
             window,
             cx,
         );
-        let url = self.tabs[index].url.clone();
-        self.address_edited = false;
-        self.views
-            .address
-            .update(cx, |input, cx| input.set_text(address_text(&url), cx));
+        let held = self.views.address.read(cx).text().to_owned();
+        if let Some(text) = self.address_bar.show(&mut self.tabs, index, &held)
+            && text != held
+        {
+            self.views
+                .address
+                .update(cx, |input, cx| input.set_text(text, cx));
+        }
         self.fit_page(window, cx);
         // The tab paints again now, not at the next network event.
         self.update_painting();
@@ -4528,6 +4596,17 @@ impl Browser {
         cx.notify();
     }
 
+    /// Drop the icon of a site the tab at `index` has left. Asked at each end of the
+    /// change: the page's address and its missing icon come in either order.
+    fn drop_stale_icon(&mut self, index: usize, window: &mut Window) {
+        let tab = &mut self.tabs[index];
+        if tab.icon_is_stale(self.engine.has_icon(tab.id))
+            && let Some(icon) = tab.favicon.take()
+        {
+            let _ = window.drop_image(icon);
+        }
+    }
+
     /// Take the tab at `index` out of the list and end its page.
     fn drop_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         // An agent waiting for this tab learns it closed; its approval is denied.
@@ -4535,6 +4614,9 @@ impl Browser {
         let mut tab = take_tab(
             &mut self.tabs,
             index,
+            &self
+                .tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>(),
             &mut self.discoveries,
             &self.scan_feed,
             &self.feed_start,
@@ -5137,7 +5219,8 @@ impl Browser {
                 let origin = picker.origin();
                 let now = Instant::now();
                 let armed = upload_arm::take_for(&mut self.upload_arm, tab.0, &origin, held, now);
-                if let Some(paths) = armed {
+                if let Some((upload, paths)) = armed {
+                    self.upload_taken.push(upload);
                     picker.select(&paths);
                     return picker.submit();
                 }
@@ -5286,10 +5369,11 @@ impl Browser {
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
-            let caller = match &command {
-                Command::ByAgent(_, Some(agent), _) => Some(self.agent_slot(agent)),
-                _ => None,
+            let sender = match &command {
+                Command::ByAgent(_, Some(agent), _) => self.sender(agent),
+                _ => tab_control::Sender::default(),
             };
+            let caller = sender.outside;
             let external = caller.is_some();
             // The app's own panels send commands too; only an agent's leave a mark.
             let command = match command {
@@ -5316,9 +5400,8 @@ impl Browser {
                     if let Some(index) = driven.and_then(|target| self.target_index(target)) {
                         let now = Instant::now();
                         self.tabs[index].agent_acted = Some(now);
-                        if external && acts {
-                            self.tabs[index].control.outside_acted = Some(now);
-                            self.tabs[index].control.acted_by = caller;
+                        if acts {
+                            tab_control::mark_action(&mut self.tabs[index], sender, now);
                         }
                         self.watch_agent_marks(cx);
                     }
@@ -5349,7 +5432,7 @@ impl Browser {
                             if self.tabs[index].asleep {
                                 // Its page opens at the new address. A load sent right after
                                 // it opened at the old one would be dropped.
-                                self.tabs[index].url = url.to_string();
+                                self.tabs[index].went_to(url.to_string());
                                 self.wake_tab(index);
                             } else {
                                 self.wake_tab(index);
@@ -5459,9 +5542,8 @@ impl Browser {
                     // A public exploration's agents see the owner's tabs as blanks: the
                     // indexes stay, and a tool given one finds nothing captured in it.
                     let blank = by_agent && self.public_exploring();
-                    let held = caller.and_then(|slot| {
-                        let pages = self.is_scan_worker(slot).then_some(&*self.scan_tab_ids);
-                        tab_control::held_tab(&self.tabs, slot, pages)
+                    let held = sender.worker.and_then(|slot| {
+                        tab_control::held_tab(&self.tabs, slot, Some(&self.scan_tab_ids))
                     });
                     let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
                         if blank && !self.scan_tab_ids.contains(&tab.id) {
@@ -5479,7 +5561,7 @@ impl Browser {
                             opened_by: tab.control.opened_by,
                             popup_at: tab.control.popup_at,
                             control: tab.control.state.clone(),
-                            agent: self.agents.tag(&tab.control, caller),
+                            agent: self.agents.tag(&tab.control, sender.slot()),
                             held: held == Some(index),
                         }
                     });
@@ -5581,7 +5663,7 @@ impl Browser {
                 }
                 Command::DialogHistory(limit, agent, answer) => {
                     // An outside agent hears of its own tabs' dialogs and the user's.
-                    let slot = agent.map(|agent| self.agent_slot(&agent));
+                    let slot = agent.and_then(|agent| self.sender(&agent).outside);
                     let shown: Vec<_> = self
                         .dialog_log
                         .iter()
@@ -5607,9 +5689,16 @@ impl Browser {
                     self.dialog_armed_by = caller;
                     let _ = answer.send(Ok(()));
                 }
-                Command::ArmFiles(paths, target, answer) => {
-                    self.upload_arm = upload_arm::UploadArm::new(paths, target, Instant::now());
-                    let _ = answer.send(Ok(()));
+                Command::ArmFiles(upload, paths, target, answer) => {
+                    let taken = upload_arm::arm(
+                        &mut self.upload_arm,
+                        &mut self.upload_taken,
+                        upload,
+                        paths,
+                        target,
+                        Instant::now(),
+                    );
+                    let _ = answer.send(Ok(taken));
                 }
                 Command::AddInitScript(source, answer) => {
                     let added = self.engine.add_init_script(tab, source);
@@ -6062,6 +6151,34 @@ mod tests {
 
     fn web_tab(id: u32, url: &str) -> Tab {
         Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())
+    }
+
+    #[test]
+    fn a_tab_drops_the_icon_of_a_site_it_left_for_a_page_without_one() {
+        let mut tab = web_tab(1, "https://a.test/shop");
+        assert!(!tab.icon_is_stale(false));
+        let icon = RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))]);
+        tab.favicon = Some(Arc::new(icon));
+        tab.favicon_from = "https://a.test/".to_owned();
+        for (url, stale) in [
+            // The next page of the site has not loaded its icon yet.
+            ("https://a.test/cart?id=1", false),
+            ("https://b.test/", true),
+            // Another app on this computer is another site.
+            ("https://a.test:8443/", true),
+            ("about:blank", true),
+        ] {
+            tab.url = url.to_owned();
+            assert_eq!(tab.icon_is_stale(false), stale, "{url}");
+        }
+        // Back to a page that brings its icon before its address: it stays there, and
+        // goes when the tab leaves again.
+        tab.favicon_from = "https://b.test/".to_owned();
+        tab.url = "https://a.test/".to_owned();
+        assert!(!tab.icon_is_stale(true));
+        tab.url = "https://b.test/".to_owned();
+        assert!(!tab.icon_is_stale(true));
+        assert!(tab.icon_is_stale(false));
     }
 
     #[test]
@@ -7565,6 +7682,37 @@ mod tests {
             ),
             ((SCAN_SPACE, false), (shown, true), (shown, true))
         );
+    }
+
+    #[test]
+    fn a_scans_window_that_closes_itself_keeps_its_place() {
+        let tabs = tabs_with_a_scan();
+        // The scan gave tab 2 to a page. Tab 3 is a window that page opened.
+        let slots = std::collections::HashMap::from([(2, tabs[2].id)]);
+        let kept: Vec<bool> = tabs.iter().map(|tab| keeps_place(tab, &slots)).collect();
+        assert_eq!(kept, [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_closed_tab_leaves_a_scans_window_with_its_worker() {
+        let mut tabs = tabs_with_a_scan();
+        let share = rever_tools_browser::explore_share::ExploreShare::default();
+        share.start();
+        share.add_worker(2);
+        share.add_window(3, 2);
+        let window = tabs[3].id;
+        take_tab(
+            &mut tabs,
+            0,
+            &share,
+            &mut Default::default(),
+            &new_scan_feed(),
+            &Cell::new((0, None)),
+            |_| (),
+        );
+        assert_eq!(tabs[2].id, window);
+        // The page and its window are at 1 and 2 now, both the worker's of tab 2.
+        assert_eq!([1, 2, 3].map(|tab| share.owner_of(tab)), [2, 2, 3]);
     }
 
     #[test]
