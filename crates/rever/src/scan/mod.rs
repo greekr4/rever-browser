@@ -29,6 +29,8 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
+use crate::scan_analysts::{Answers, add_calls, add_suspicions};
+use crate::scan_report::{scrub, seen_in};
 
 mod activity;
 mod checks;
@@ -2504,11 +2506,16 @@ impl ScanRun {
     }
 
     /// Take in what the analysts of the step `who` answered.
-    pub(crate) fn analysts_ended(
-        &mut self,
-        who: &'static str,
-        answers: crate::scan_analysts::Answers,
-    ) {
+    pub(crate) fn analysts_ended(&mut self, who: &'static str, mut answers: Answers) {
+        // A step that was stopped ends before it holds its calls against the traffic.
+        let seen = self.api_seen();
+        answers
+            .calls
+            .retain(|call| !seen_in(&seen, &call.method, &call.url));
+        // The report shows where each call stands.
+        for call in &mut answers.calls {
+            call.script = scrub(&call.script);
+        }
         if answers.asked > 0 {
             self.note(answers.log_line(who));
         }
@@ -2533,8 +2540,9 @@ impl ScanRun {
             }),
         );
         self.scripts_read.extend(answers.scripts);
-        self.analysis.suspicions.extend(answers.suspicions);
-        self.analysis.calls.extend(answers.calls);
+        // A script whose sessions failed is read again in the next round.
+        add_suspicions(&mut self.analysis.suspicions, answers.suspicions);
+        add_calls(&mut self.analysis.calls, answers.calls);
         self.source_read(answers.named);
     }
 
@@ -4154,8 +4162,13 @@ impl ScanRun {
 
     /// Update one tile of the tab grid (no-op for unknown URLs).
     fn mark_tile(&mut self, url: &str, status: TabStatus, findings: u32) {
+        let explored = self.second.explored.contains(url);
         if let Some(tile) = self.tabs.iter_mut().find(|tile| tile.url == url) {
-            tile.status = status;
+            tile.status = match status {
+                // How a second look ends does not make its page unexplored.
+                TabStatus::Failed | TabStatus::Skipped if explored => TabStatus::Done,
+                status => status,
+            };
             if status == TabStatus::Done {
                 tile.findings = findings;
             }
@@ -4428,6 +4441,7 @@ impl ScanRun {
         {
             self.log_explored();
         }
+        self.end_second_round();
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
@@ -4910,6 +4924,8 @@ fn refusal_line(lang: Lang, step: &str, refusal: &Refusal, times: usize) -> Stri
         "alt_tenant" => "scan.step.altTenant",
         "discovery" => "scan.step.discovery",
         "explore" => "scan.step.explore",
+        "form" => "scan.step.form",
+        "second_look" => "scan.step.secondLook",
         "probe" => "scan.step.probe",
         "path_sweep" => "scan.step.pathSweep",
         "escalate" => "scan.step.escalate",

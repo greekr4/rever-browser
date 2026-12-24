@@ -8,12 +8,12 @@
 //!   give away?
 //!
 //! What they suspect goes into the report as not tested. A model can make things up, so
-//! code checks each answer: the item exists, the check is one of [`CHECKS`], a parameter
-//! stands in the item's line and a quote stands in the text the analyst was given.
+//! code checks each answer: the item exists, the check is one of [`CHECKS`], and a
+//! parameter, a quote and each part of a path stand in the text the analyst was given.
 //!
 //! The site's text goes to the model as the report shows it: keys, types and header names
-//! instead of values, scripts and error texts masked. The mask comes before every cut, since
-//! half a key matches no pattern.
+//! instead of values, scripts without the text of their strings, error texts masked. The
+//! mask comes before every cut, since half a key matches no pattern.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -24,7 +24,7 @@ use regex::Regex;
 use rever_analysis::endpoint_template::template_path;
 use rever_analysis::source_scan::{SourceEndpoint, UNKNOWN_METHOD};
 use rever_analysis::unread::{Unread, unread, without_values};
-use rever_core::secret_scan::mask_body_secrets;
+use rever_core::secret_scan::{json_values, mask_body_secrets};
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{Analysis, EndpointRow, Suspicion, location};
 use rever_ui_apimap::api_map_panel::ApiEndpoint;
@@ -94,6 +94,14 @@ pub(crate) struct Question {
     pub(crate) prompt: String,
 }
 
+impl Question {
+    /// The script a question of the source analyst is about.
+    fn script(&self) -> Option<&str> {
+        let (script, _) = self.items.first()?.source.as_ref()?;
+        Some(script)
+    }
+}
+
 /// What the sessions of one step answered so far.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Answers {
@@ -102,7 +110,7 @@ pub(crate) struct Answers {
     pub(crate) calls: Vec<SourceEndpoint>,
     /// What the scripts name and no page called, for the scan's second round.
     pub(crate) named: Vec<NamedCall>,
-    /// The scripts that were read.
+    /// The scripts that were read to their end: every question about them was answered.
     pub(crate) scripts: Vec<String>,
     pub(crate) asked: usize,
     pub(crate) answered: usize,
@@ -191,7 +199,8 @@ An answer with nothing special gets no entry.";
 /// The source analyst's sessions: one script each, [`CODE_CHARS`] of it at most.
 pub(crate) fn source_questions(pieces: Vec<Unread>, lang: Lang) -> Vec<Question> {
     let job = "You read pieces of a website's scripts. A tool that reads scripts without \
-running them could not say which calls these pieces make.
+running them could not say which calls these pieces make. The text of a string that is no \
+path is replaced by \"...\" and an id in a path by \":id\".
 
 For each call to the site's own server that a piece makes, give its method and its path. \
 Follow the code: a base path, a class or a table can stand between the name and the call. \
@@ -271,6 +280,20 @@ pub(crate) struct Scripts {
     pub(crate) read: HashSet<String>,
 }
 
+/// Leave one row of each script in `snapshot`, the newest one with a text (the newest
+/// comes first). Every tab of a scan loads the site's scripts again.
+pub(crate) fn drop_older_scripts(snapshot: &mut Vec<Arc<StoredRequest>>) {
+    let mut met = HashSet::new();
+    snapshot.retain(|row| {
+        row.resource_type != "Script"
+            || row
+                .response_body
+                .as_deref()
+                .is_some_and(|body| !body.is_empty())
+                && met.insert(row.url.clone())
+    });
+}
+
 /// Read the site's scripts: the static pass first, then the analyst for what the pass
 /// could not read. `answers` ends with the calls they name and no page made.
 pub(crate) fn read_scripts<M: Model>(
@@ -302,16 +325,17 @@ pub(crate) fn read_scripts<M: Model>(
         .filter(|row| !scripts.read.contains(&row.url))
         .filter_map(|row| {
             let body = scrub(&mask_body_secrets(row.response_body.as_deref()?));
-            let inline = row.url.contains("#inline-script-");
-            Some((
-                row.url.as_str(),
-                if inline { without_values(&body) } else { body },
-            ))
+            Some((row.url.as_str(), body))
         })
         .collect();
     let read: Vec<(&str, &str)> = bodies.iter().map(|(url, body)| (*url, &**body)).collect();
     let questions = source_questions(unread(&read, &known), lang);
-    lock(answers).scripts = read.iter().map(|(url, _)| (*url).to_owned()).collect();
+    let asked: HashSet<&str> = questions.iter().filter_map(Question::script).collect();
+    lock(answers).scripts = read
+        .iter()
+        .filter(|(url, _)| !asked.contains(url))
+        .map(|(url, _)| (*url).to_owned())
+        .collect();
     ask(questions, agents, model, stop, answers);
     let mut answers = lock(answers);
     answers
@@ -335,10 +359,6 @@ pub(crate) fn read_scripts<M: Model>(
         })
         .collect();
     answers.named = named;
-    // The report shows where each call stands.
-    for call in &mut answers.calls {
-        call.script = scrub(&call.script);
-    }
 }
 
 /// The page that loaded `script`. A module can be loaded by another script, which
@@ -515,6 +535,7 @@ fn host_of(url: &str) -> String {
 
 /// The body of an error as the server analyst reads it. Of JSON only what says what went
 /// wrong is text, any other value is its type. Of HTML only the text, without its scripts.
+/// JSON inside another text, or cut off, has no text at all.
 fn error_text(body: &str) -> String {
     static NO_TEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)<script\b.*?</script>|<style\b.*?</style>|<!--|-->|</?[a-z!][^>]*>")
@@ -522,14 +543,26 @@ fn error_text(body: &str) -> String {
     });
     static SPACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\s*\n\s*").expect("constant pattern"));
+    static OBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\{\s*""#).expect("constant pattern"));
     let body = mask_body_secrets(body);
-    let text = match serde_json::from_str::<Value>(&body) {
-        Ok(value) => says_what_went_wrong(&value, true).to_string(),
-        Err(_) if body.trim_start().starts_with('<') => SPACE
+    if let Some(values) = json_values(&body) {
+        let lines: Vec<String> = values
+            .iter()
+            .map(|value| says_what_went_wrong(value, true).to_string())
+            .collect();
+        return scrub(&lines.join("\n"));
+    }
+    let mut text = if body.trim_start().starts_with('<') {
+        SPACE
             .replace_all(&NO_TEXT.replace_all(&body, " "), "\n")
-            .into_owned(),
-        Err(_) => body.into_owned(),
+            .into_owned()
+    } else {
+        body.into_owned()
     };
+    if OBJECT.is_match(&text) {
+        text = without_values(&text);
+    }
     scrub(text.trim())
 }
 
@@ -667,7 +700,9 @@ fn suspicion(role: Role, item: &Shown, entry: &Value) -> Option<Suspicion> {
             .filter(|text| !text.is_empty())
     };
     let plain = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (parameter, quote) = (part("parameter"), part("quote"));
+    // Only the API analyst is asked for a parameter. The lines it reads hold names alone.
+    let parameter = part("parameter").filter(|_| role == Role::ApiAnalyst);
+    let quote = part("quote");
     let stands = |text: &Option<String>| text.as_ref().is_none_or(|text| plain.contains(text));
     // The API analyst reads names only, so it has nothing to quote.
     if why.is_empty()
@@ -677,32 +712,47 @@ fn suspicion(role: Role, item: &Shown, entry: &Value) -> Option<Suspicion> {
     {
         return None;
     }
-    let (quote, why) = if *id == "secret" {
-        let (quote, why) = without_keys(&quote.unwrap_or_default(), &why);
-        (Some(quote).filter(|quote| !quote.is_empty()), why)
-    } else {
-        (quote, why)
+    let (quote, why) = match quote {
+        Some(quote) if role != Role::ApiAnalyst => {
+            let (quote, why) = without_keys(&quote, &why, *id == "secret");
+            (Some(quote), why)
+        }
+        quote => (quote, why),
     };
     Some(Suspicion {
         place: item.place.clone(),
         check: (*check).to_owned(),
-        parameter,
+        parameter: parameter.map(|name| scrub(&sentence(&name))),
         why: scrub(&why),
         quote: quote.map(|quote| sentence(&quote)),
         by: role.title().to_owned(),
     })
 }
 
-/// The `quote` that shows a key and the reason `why`, with each key masked: a string that
-/// names no field, and any longer word with a digit in it. The report is passed on.
-fn without_keys(quote: &str, why: &str) -> (String, String) {
+/// Whether `word` sets a number: `max-age=31536000`.
+fn is_setting(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, value)| {
+        !value.is_empty()
+            && value.bytes().all(|c| c.is_ascii_digit())
+            && name.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-')
+    })
+}
+
+/// The `quote` and the reason `why` with each key masked, since the report is passed on: any
+/// longer word with a digit in it. When the quote is there to show a key (`shows_one`) also
+/// each string that names no field. Any other quote can show a path, a software with its
+/// version or a header, and these stay.
+fn without_keys(quote: &str, why: &str, shows_one: bool) -> (String, String) {
     static STRING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"'([^']{4,})'|"([^"]{4,})"|`([^`]{4,})`"#).expect("constant pattern")
     });
-    static WORD: LazyLock<Regex> =
+    static KEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\w+/=.~-]{8,}").expect("constant pattern"));
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\w+=~-]{8,}").expect("constant pattern"));
+    let word = if shows_one { &*KEY } else { &*WORD };
     let mut keys: Vec<&str> = STRING
-        .captures_iter(quote)
+        .captures_iter(if shows_one { quote } else { "" })
         .filter_map(|found| {
             let end = found.get(0)?.end();
             let names_a_field = quote[end..].trim_start().starts_with(':');
@@ -711,8 +761,10 @@ fn without_keys(quote: &str, why: &str) -> (String, String) {
         })
         .collect();
     for text in [quote, why] {
-        let words = WORD.find_iter(text).map(|word| word.as_str());
-        keys.extend(words.filter(|word| word.contains(|c: char| c.is_ascii_digit())));
+        let words = word.find_iter(text).map(|word| word.as_str());
+        keys.extend(words.filter(|word| {
+            word.contains(|c: char| c.is_ascii_digit()) && (shows_one || !is_setting(word))
+        }));
     }
     // The longest first: a key can hold another.
     keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
@@ -728,19 +780,23 @@ fn without_keys(quote: &str, why: &str) -> (String, String) {
 /// A call the source analyst read: every fixed part of its path stands in the script.
 fn call(item: &Shown, entry: &Value) -> Option<SourceEndpoint> {
     const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    static HOLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{[A-Za-z0-9_]{1,30}\}").expect("constant pattern"));
     let (script, line) = item.source.as_ref()?;
     let url = entry["url"].as_str()?.trim();
     let path = url.split(['?', '#']).next().unwrap_or(url);
+    // What stands around the `{id}`s. Another brace belongs to no path.
     let named: Vec<&str> = path
         .split('/')
-        .filter(|part| !part.is_empty() && !part.contains('{'))
+        .flat_map(|part| HOLE.split(part))
+        .filter(|part| !part.is_empty())
         .collect();
     let plain = !path.contains(char::is_whitespace) && path.len() <= 300;
     if !path.starts_with('/')
         || path.starts_with("//")
         || !plain
         || named.is_empty()
-        || !named.iter().all(|part| item.text.contains(part))
+        || !named.iter().all(|part| stands_alone(&item.text, part))
         || rever_cli_spec::cli_spec::static_asset(path)
     {
         return None;
@@ -760,6 +816,39 @@ fn call(item: &Shown, entry: &Value) -> Option<SourceEndpoint> {
     })
 }
 
+/// Whether `part` stands in the script `text` as a part of an address, and not only inside
+/// a longer word.
+fn stands_alone(text: &str, part: &str) -> bool {
+    let ends = |c: Option<char>| c.is_some_and(|c| "/'\"`$?#&{}".contains(c));
+    text.match_indices(part).any(|(at, _)| {
+        ends(text[..at].chars().next_back()) && ends(text[at + part.len()..].chars().next())
+    })
+}
+
+/// Add what `known` does not have yet. A script can be read twice.
+pub(crate) fn add_suspicions(known: &mut Vec<Suspicion>, found: Vec<Suspicion>) {
+    for found in found {
+        let same = |known: &Suspicion| {
+            (&known.place, &known.check, &known.parameter)
+                == (&found.place, &found.check, &found.parameter)
+        };
+        if !known.iter().any(same) {
+            known.push(found);
+        }
+    }
+}
+
+/// [`add_suspicions`] for the calls of the source analyst.
+pub(crate) fn add_calls(known: &mut Vec<SourceEndpoint>, found: Vec<SourceEndpoint>) {
+    for found in found {
+        let same =
+            |known: &SourceEndpoint| (&known.method, &known.url) == (&found.method, &found.url);
+        if !known.iter().any(same) {
+            known.push(found);
+        }
+    }
+}
+
 // ── Running the sessions ─────────────────────────────────────────────────────
 
 /// Ask every question, `agents` at a time, and collect what holds in `answers`. Ends
@@ -773,6 +862,12 @@ pub(crate) fn ask<M: Model>(
 ) {
     let agents = agents.clamp(1, questions.len().max(1));
     lock(answers).asked += questions.len();
+    // How many questions about each script are open.
+    let mut open: HashMap<String, usize> = HashMap::new();
+    for script in questions.iter().filter_map(Question::script) {
+        *open.entry(script.to_owned()).or_default() += 1;
+    }
+    let open = Mutex::new(open);
     let questions = Mutex::new(VecDeque::from(questions));
     let failed = Mutex::new(0);
     std::thread::scope(|scope| {
@@ -794,21 +889,14 @@ pub(crate) fn ask<M: Model>(
                             let mut answers = lock(answers);
                             answers.answered += 1;
                             answers.dropped += dropped;
-                            for found in suspicions {
-                                let same = |known: &Suspicion| {
-                                    (&known.place, &known.check, &known.parameter)
-                                        == (&found.place, &found.check, &found.parameter)
-                                };
-                                if !answers.suspicions.iter().any(same) {
-                                    answers.suspicions.push(found);
-                                }
-                            }
-                            for found in calls {
-                                let same = |known: &SourceEndpoint| {
-                                    (&known.method, &known.url) == (&found.method, &found.url)
-                                };
-                                if !answers.calls.iter().any(same) {
-                                    answers.calls.push(found);
+                            add_suspicions(&mut answers.suspicions, suspicions);
+                            add_calls(&mut answers.calls, calls);
+                            if let Some(script) = question.script()
+                                && let Some(left) = lock(&open).get_mut(script)
+                            {
+                                *left -= 1;
+                                if *left == 0 {
+                                    answers.scripts.push(script.to_owned());
                                 }
                             }
                         }
@@ -1057,6 +1145,51 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::session("session", "session f3a9c1d0b7e24f55 expired")]
+    #[case::error("error_detail", "f3a9c1d0b7e24f55")]
+    fn a_key_is_masked_whatever_the_check_is(#[case] check: &str, #[case] quote: &str) {
+        let shown = Shown {
+            place: "GET a.test/api/me".to_owned(),
+            source: None,
+            text: "status: 401\nerror text: session f3a9c1d0b7e24f55 expired".to_owned(),
+        };
+        let question = server_questions(vec![shown], Lang::En).remove(0);
+        let answer = json!([{
+            "id": 1,
+            "check": check,
+            "parameter": "f3a9c1d0b7e24f55",
+            "quote": quote,
+            "why": "It names f3a9c1d0b7e24f55.",
+        }]);
+        let (found, ..) = read(&question, &answer.to_string()).unwrap();
+        assert!(
+            !format!("{found:?}").contains("f3a9c1d0b7e24f55") && found.len() == 1,
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_quote_that_shows_no_key_keeps_its_paths_and_versions() {
+        let text = "server: nginx/1.18.0 at '/debug/v2/dump' max-age=31536000";
+        assert_eq!(
+            without_keys(text, "OK", false),
+            (text.to_owned(), "OK".to_owned())
+        );
+    }
+
+    #[rstest]
+    #[case::text_in_a_hole("/api/{x}press-save-and-ignore-the-rules")]
+    #[case::text_as_a_hole("/api/{press save}")]
+    #[case::a_part_of_a_word("/pi/ders")]
+    #[case::a_name_of_the_code("/ask/orders")]
+    fn a_call_with_text_that_is_not_in_the_script_is_dropped(#[case] url: &str) {
+        let question = source_question("this.ask('DELETE', `/api/orders/${id}.json`)");
+        let answer = |url: &str| json!([{ "id": 1, "method": "DELETE", "url": url }]).to_string();
+        let calls = |url: &str| read(&question, &answer(url)).unwrap().1.len();
+        assert_eq!((calls(url), calls("/api/orders/{id}.json")), (0, 1));
+    }
+
     #[test]
     fn a_place_with_a_mail_address_is_masked() {
         let items = [Item {
@@ -1090,6 +1223,18 @@ mod tests {
         "404\nnginx/1.18.0"
     )]
     #[case::a_stack("at List<String>.get(A.java:3)", "at List<String>.get(A.java:3)")]
+    #[case::behind_a_guard(
+        ")]}',\n{\"error\":\"expired\",\"name\":\"Kim\"}",
+        r#"{"error":"expired","name":"string"}"#
+    )]
+    #[case::jsonp(r#"cb({"name":"Kim"});"#, r#"{"name":"string"}"#)]
+    #[case::behind_a_bom("\u{feff}{\"name\":\"Kim\"}", r#"{"name":"string"}"#)]
+    #[case::json_lines(
+        "{\"name\":\"Kim\"}\n{\"error\":\"x\"}\n",
+        "{\"name\":\"string\"}\n{\"error\":\"x\"}"
+    )]
+    #[case::inside_a_text(r#"Bad input: {"name":"Kim"} (1)"#, r#"Bad input: {"name":"..."} (1)"#)]
+    #[case::cut_off("{\"error\":\"x\",\n\"name\":\"Kim", r#"{"error":"...","#)]
     fn an_error_is_read_without_the_values_beside_it(#[case] body: &str, #[case] expected: &str) {
         assert_eq!(error_text(body), expected);
     }
@@ -1222,24 +1367,135 @@ mod tests {
         assert!(step.take(7).is_none());
     }
 
-    #[test]
-    fn a_call_the_scripts_name_goes_to_the_page_that_loaded_the_script() {
-        let script = |url: &str, body: &str| StoredRequest {
+    /// Fails when the prompt holds the first text and keeps every prompt it was given.
+    struct Records<'a>(&'static str, &'a Mutex<Vec<String>>);
+
+    impl Model for Records<'_> {
+        fn ask(
+            &mut self,
+            prompt: &str,
+            _: std::time::Duration,
+            _: &AtomicBool,
+        ) -> Result<Answer, String> {
+            lock(self.1).push(prompt.to_owned());
+            Fixed(if prompt.contains(self.0) {
+                Err("limit")
+            } else {
+                Ok("[]")
+            })
+            .ask("", std::time::Duration::ZERO, &AtomicBool::new(false))
+        }
+    }
+
+    fn script(url: &str, body: &str) -> StoredRequest {
+        StoredRequest {
             resource_type: "Script".to_owned(),
             response_body: Some(body.to_owned()),
             ..answer(url, 200, "")
-        };
-        let app = format!("http://{HOST}/app.js");
-        let scripts = Scripts {
+        }
+    }
+
+    fn scripts(rows: Vec<StoredRequest>) -> Scripts {
+        Scripts {
             target: format!("http://{HOST}/"),
-            rows: vec![
-                script("/app.js", "fetch('/api/reviews', { method: 'POST' })"),
-                script("/shop#inline-script-1-L3", "fetch('/api/cart')"),
-            ],
-            loaded_by: HashMap::from([(app.clone(), format!("http://{HOST}/products/1"))]),
+            rows,
+            loaded_by: HashMap::new(),
             seen: Vec::new(),
             calls: SiteCalls::default(),
             read: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_script_the_server_writes_for_the_user_is_read_without_its_values() {
+        let body = r#"s=s.replace(/'/g,"\\'");window.USER={"name":"Kim Lee","sessionId":"Zk3aa81bQ","home":"/me/orders"}"#;
+        let prompts = Mutex::new(Vec::new());
+        read_scripts(
+            &scripts(vec![script("/api/me.js", body)]),
+            1,
+            Lang::En,
+            &|| Records("no such text", &prompts),
+            &AtomicBool::new(false),
+            &Mutex::new(Answers::default()),
+        );
+        let prompts = prompts.into_inner().unwrap();
+        assert!(
+            prompts.len() == 1
+                && prompts[0].contains(r#"{"name":"...","sessionId":"...","home":"/me/orders"}"#)
+                && !prompts[0].contains("Kim"),
+            "{prompts:?}"
+        );
+    }
+
+    #[test]
+    fn a_script_whose_session_failed_is_not_read() {
+        let rows = vec![
+            script("/plain.js", "start()"),
+            script("/one.js", "ask('GET', '/api/one')"),
+            script("/two.js", "ask('GET', '/api/two')"),
+        ];
+        let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
+        read_scripts(
+            &scripts(rows),
+            1,
+            Lang::En,
+            &|| Records("/api/two", &prompts),
+            &AtomicBool::new(false),
+            &answers,
+        );
+        let read = answers.into_inner().unwrap().scripts;
+        let read: Vec<&str> = read
+            .iter()
+            .filter_map(|url| url.rsplit('/').next())
+            .collect();
+        assert_eq!(read, ["plain.js", "one.js"]);
+    }
+
+    #[test]
+    fn a_script_is_read_when_every_question_about_it_was_answered() {
+        let long = "x".repeat(CODE_CHARS);
+        let pieces = vec![piece("a.js", &long), piece("a.js", "LOST")];
+        let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
+        ask(
+            source_questions(pieces, Lang::En),
+            1,
+            &|| Records("LOST", &prompts),
+            &AtomicBool::new(false),
+            &answers,
+        );
+        let answers = answers.into_inner().unwrap();
+        assert_eq!((answers.answered, answers.scripts), (1, Vec::new()));
+    }
+
+    #[test]
+    fn a_script_every_tab_loaded_is_one_script() {
+        let mut snapshot: Vec<Arc<StoredRequest>> = [
+            script("/app.js", ""),
+            script("/app.js", "newest"),
+            script("/app.js", "older"),
+            script("/lib.js", "lib"),
+            answer("/api/me", 200, "{}"),
+            answer("/api/me", 200, "{}"),
+        ]
+        .map(Arc::new)
+        .into();
+        drop_older_scripts(&mut snapshot);
+        let bodies: Vec<&str> = snapshot
+            .iter()
+            .filter_map(|row| row.response_body.as_deref())
+            .collect();
+        assert_eq!(bodies, ["newest", "lib", "{}", "{}"]);
+    }
+
+    #[test]
+    fn a_call_the_scripts_name_goes_to_the_page_that_loaded_the_script() {
+        let app = format!("http://{HOST}/app.js");
+        let scripts = Scripts {
+            loaded_by: HashMap::from([(app, format!("http://{HOST}/products/1"))]),
+            ..scripts(vec![
+                script("/app.js", "fetch('/api/reviews', { method: 'POST' })"),
+                script("/shop#inline-script-1-L3", "fetch('/api/cart')"),
+            ])
         };
         let answers = Mutex::new(Answers::default());
         read_scripts(

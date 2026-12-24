@@ -125,6 +125,12 @@ thread_local! {
     static END: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+/// Gives this thread's walk a full budget and no clock, for a caller that reads a text once.
+pub(crate) fn refill() {
+    LEFT.set(STEPS);
+    END.set(None);
+}
+
 /// Takes `steps` from the pass. False when it has none left.
 fn spend(steps: usize) -> bool {
     let had = LEFT.get();
@@ -210,7 +216,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     comment_path: re(r"/[A-Za-z0-9_][\w./-]*"),
 });
 
-fn is_word(byte: u8) -> bool {
+pub(crate) fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
 }
 
@@ -224,12 +230,17 @@ fn last_word(text: &str) -> &str {
 /// Where the string or the regex literal that opens at `at` ends. None when its line
 /// ends first, or a regex is too long to be one.
 fn literal_end(text: &[u8], at: usize) -> Option<usize> {
+    literal_within(text, at, SPAN / 8)
+}
+
+/// [`literal_end`] for a regex of up to `longest` bytes.
+pub(crate) fn literal_within(text: &[u8], at: usize, longest: usize) -> Option<usize> {
     let regex = text[at] == b'/';
     let (mut class, mut i) = (false, at + 1);
     let end = loop {
         match text.get(i) {
             None | Some(b'\n') => break None,
-            Some(_) if regex && i > at + SPAN / 8 => break None,
+            Some(_) if regex && i - at > longest => break None,
             Some(b'\\') => i += 1,
             Some(b'[') if regex => class = true,
             Some(b']') => class = false,
@@ -244,7 +255,7 @@ fn literal_end(text: &[u8], at: usize) -> Option<usize> {
 
 /// Where the template literal that opens at `at` ends, the code and the templates inside
 /// its `${}` included.
-fn template_end(text: &[u8], at: usize) -> usize {
+pub(crate) fn template_end(text: &[u8], at: usize) -> usize {
     let (mut open, mut i) = (vec![b'`'], at + 1);
     while let (Some(&inside), Some(&c)) = (open.last(), text.get(i)) {
         i += 1;
@@ -265,7 +276,7 @@ fn template_end(text: &[u8], at: usize) -> usize {
 }
 
 /// Where the text of a template that goes on at `i` ends, and whether a `${` ends it.
-fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
+pub(crate) fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
     while let Some(c) = text.get(i) {
         i += 1;
         match c {
@@ -281,15 +292,15 @@ fn template_text(text: &[u8], mut i: usize) -> (usize, bool) {
 /// Walks JavaScript token by token, white space left out: a comment, a string, a template,
 /// a regex, a word or one other byte. Linear and without recursion, since a captured
 /// script is untrusted input.
-struct Tokens<'a> {
+pub(crate) struct Tokens<'a> {
     text: &'a str,
-    at: usize,
+    pub(crate) at: usize,
     /// The last token can end a value, so a `/` after it divides.
-    value: bool,
+    pub(crate) value: bool,
 }
 
 impl<'a> Tokens<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         let (at, value) = (0, false);
         Self { text, at, value }
     }

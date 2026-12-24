@@ -1613,16 +1613,18 @@ impl Browser {
                 .find(|(name, _)| name.eq_ignore_ascii_case("referer"))?;
             Some((row.url.clone(), page.clone()))
         };
+        // The newest row comes first, and of two the map keeps the last.
+        let loaded_by = snapshot
+            .iter()
+            .rev()
+            .filter(|row| row.resource_type == "Script" && of_scan(row))
+            .filter_map(|row| referer(row))
+            .collect();
+        crate::scan_analysts::drop_older_scripts(&mut snapshot);
         let scripts = crate::scan_analysts::Scripts {
             target: scan.target().to_owned(),
             rows: crate::scan_report::source_rows(scan.target(), &snapshot, &scan.site_calls),
-            // The newest row comes first, and of two the map keeps the last.
-            loaded_by: snapshot
-                .iter()
-                .rev()
-                .filter(|row| row.resource_type == "Script" && of_scan(row))
-                .filter_map(|row| referer(row))
-                .collect(),
+            loaded_by,
             seen: scan.api_seen(),
             calls: scan.site_calls.clone(),
             read: scan.scripts_read.clone(),

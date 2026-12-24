@@ -122,6 +122,11 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
     )
 }
 
+/// A name the site gave as it stands in a prompt: it cannot begin a line of its own.
+fn one_line(name: &str) -> String {
+    name.replace(|c: char| c.is_control(), " ")
+}
+
 /// What an agent of an API scan's second round does on its own tab: the one thing in
 /// `lead`, and nothing else. The page is loaded anew for it.
 pub(super) fn lead_prompt(
@@ -134,12 +139,13 @@ pub(super) fn lead_prompt(
     let names = |names: &[String]| {
         names
             .iter()
-            .map(|name| format!("  * {name}\n"))
+            .map(|name| format!("  * {}\n", one_line(name)))
             .collect::<String>()
     };
     let way = |after: &Option<String>| match after {
         Some(after) => format!(
-            " 페이지를 새로 열면 바로 보이지 않을 수 있다. 앞서 `{after}` 를 누른 뒤에 나타났다."
+            " 페이지를 새로 열면 바로 보이지 않을 수 있다. 앞서 {} 를 누른 뒤에 나타났다.",
+            one_line(after)
         ),
         None => String::new(),
     };

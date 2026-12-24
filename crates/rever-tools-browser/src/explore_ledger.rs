@@ -39,9 +39,9 @@ pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Controls remembered per page at most.
 const CONTROLS_PER_PAGE: usize = 150;
-/// Bytes of a label kept for a lead: as much of a name as a snapshot prints (80
-/// characters).
-const SHOWN_BYTES: usize = 260;
+/// Characters of a label kept for a lead: its role and as much of the name as a snapshot
+/// prints (80).
+const SHOWN_CHARS: usize = 100;
 /// Controls in one lead at most: as many as a second look may try without a result.
 pub const CONTROLS_PER_LEAD: usize = 6;
 /// A control on this many pages is part of the site's menu: one press anywhere is enough.
@@ -154,6 +154,12 @@ fn cut_to(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// The first [`SHOWN_CHARS`] of `label`.
+fn shown_part(label: &str) -> &str {
+    let end = label.char_indices().nth(SHOWN_CHARS);
+    end.map_or(label, |(at, _)| &label[..at])
+}
+
 /// Where a page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageState {
@@ -225,7 +231,7 @@ pub type Place = usize;
 /// What the ledger knows of a control on one page.
 #[derive(Debug)]
 struct Shown {
-    /// Its label as the snapshot printed it, up to [`SHOWN_BYTES`].
+    /// Its label as the snapshot printed it, up to [`SHOWN_CHARS`].
     label: String,
     /// [`label_shape`] of the label.
     shape: String,
@@ -386,10 +392,10 @@ impl Screen {
             return known;
         }
         self.shown.push(Shown {
-            label: cut_to(label, SHOWN_BYTES).to_owned(),
+            label: shown_part(label).to_owned(),
             shape,
             form,
-            after: after.map(|label| cut_to(label, SHOWN_BYTES).to_owned()),
+            after: after.map(|label| shown_part(label).to_owned()),
             used: false,
             called: false,
         });
@@ -948,9 +954,9 @@ fn names_a_password(label: &str) -> bool {
 
 /// `label` with each number in it as one `#` and without the count of a repeated label
 /// (`button "Edit" #2`): the rows of a list that differ in no more are one control.
-/// Read from the first [`SHOWN_BYTES`].
+/// Read from the first [`SHOWN_CHARS`].
 fn label_shape(label: &str) -> String {
-    let label = cut_to(label, SHOWN_BYTES);
+    let label = shown_part(label);
     let mut out = String::with_capacity(label.len());
     for c in label.chars() {
         if !c.is_ascii_digit() {

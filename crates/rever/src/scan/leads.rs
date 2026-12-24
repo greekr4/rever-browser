@@ -123,6 +123,8 @@ pub(super) struct SecondRound {
     waiting: Vec<(String, Lead)>,
     /// Jobs handed out so far.
     given: usize,
+    /// The pages that were done before a job of the second round went to them.
+    pub(super) explored: HashSet<String>,
 }
 
 impl ScanRun {
@@ -262,6 +264,10 @@ impl ScanRun {
             }
             self.tab_of.remove(&url);
             if self.opened.contains(&url) {
+                let done = |tile: &ScanTab| tile.url == url && tile.status == TabStatus::Done;
+                if self.tabs.iter().any(done) {
+                    self.second.explored.insert(url.clone());
+                }
                 self.mark_tile(&url, TabStatus::Opening, 0);
             } else {
                 self.opened.push(url.clone());
@@ -275,6 +281,17 @@ impl ScanRun {
                 lead: Some(lead),
                 ..Job::new(url)
             });
+        }
+    }
+
+    /// The scan ends: a page that was done before the second round went to it is done,
+    /// also when its job never ran to its end.
+    pub(super) fn end_second_round(&mut self) {
+        for tile in &mut self.tabs {
+            let open = matches!(tile.status, TabStatus::Opening | TabStatus::Inspecting);
+            if open && self.second.explored.contains(&tile.url) {
+                tile.status = TabStatus::Done;
+            }
         }
     }
 

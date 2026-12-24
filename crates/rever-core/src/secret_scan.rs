@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -1025,38 +1026,39 @@ pub fn mask_body_fields(value: &mut Value) {
     mask_urls_in(value);
 }
 
-/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
-/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
-fn masked_json(text: &str) -> Option<Option<String>> {
+/// `text` as a JSON object or list.
+fn parse_json(text: &str) -> Option<Value> {
     if !text.trim_start().starts_with(['{', '[']) {
         return None;
     }
-    let mut parsed = serde_json::from_str::<Value>(text).ok()?;
+    serde_json::from_str(text).ok()
+}
+
+/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
+/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
+fn masked_json(text: &str) -> Option<Option<String>> {
+    let mut parsed = parse_json(text)?;
     let before = parsed.clone();
     mask_body_fields(&mut parsed);
     Some((parsed != before).then(|| parsed.to_string()))
 }
 
-/// A JSON body, also behind a BOM, an XSSI guard (`)]}'`, `for(;;);`), inside a
-/// JSONP call (`cb({...});`) or as JSON lines, masked by [`masked_json`].
-/// `None` when the body is none of these.
-fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
-    let done = |masked: Option<String>, wrap: &dyn Fn(String) -> String| match masked {
-        Some(masked) => Cow::Owned(wrap(masked)),
-        None => Cow::Borrowed(body),
-    };
+/// Where the JSON of a body stands, also behind a BOM, an XSSI guard (`)]}'`,
+/// `for(;;);`), inside a JSONP call (`cb({...});`) or as JSON lines, and what `read` made
+/// of each. `read` answers `None` for what is no JSON. `None` when the body is none of
+/// these.
+fn each_json<T>(body: &str, read: impl Fn(&str) -> Option<T>) -> Option<Vec<(Range<usize>, T)>> {
     let text = body.strip_prefix('\u{feff}').unwrap_or(body);
-    let head = &body[..body.len() - text.len()];
-    if let Some(masked) = masked_json(text) {
-        return Some(done(masked, &|json| format!("{head}{json}")));
+    let head = body.len() - text.len();
+    if let Some(found) = read(text) {
+        return Some(vec![(head..body.len(), found)]);
     }
     // Guards that keep a JSON reply from running as a script.
     let trimmed = text.trim_start();
     for guard in [")]}'", "for(;;);", "while(1);"] {
         if let Some(rest) = trimmed.strip_prefix(guard) {
             let json = rest.strip_prefix(',').unwrap_or(rest).trim_start();
-            let prefix = &body[..body.len() - json.len()];
-            return masked_json(json).map(|masked| done(masked, &|json| format!("{prefix}{json}")));
+            return read(json).map(|found| vec![(body.len() - json.len()..body.len(), found)]);
         }
     }
     // JSONP: `callback({...});`.
@@ -1070,43 +1072,49 @@ fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_$.".contains(&b));
-        if callable && let Some(masked) = masked_json(&inner[open + 1..]) {
-            let (prefix, suffix) = (
-                &body[..body.len() - text.len() + open + 1],
-                &call[inner.len()..],
-            );
-            return Some(done(masked, &|json| format!("{prefix}{json}{suffix}")));
+        if callable && let Some(found) = read(&inner[open + 1..]) {
+            return Some(vec![(head + open + 1..head + inner.len(), found)]);
         }
     }
     // JSON lines: every line one JSON value.
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let filled = lines.iter().filter(|line| !line.trim().is_empty()).count();
-    if filled >= 2 {
-        let mut out = String::with_capacity(body.len());
-        let mut changed = false;
-        out.push_str(head);
-        for line in &lines {
-            let bare = line.trim_end_matches(['\r', '\n']);
-            if bare.trim().is_empty() {
-                out.push_str(line);
-                continue;
-            }
-            match masked_json(bare)? {
-                Some(masked) => {
-                    changed = true;
-                    out.push_str(&masked);
-                    out.push_str(&line[bare.len()..]);
-                }
-                None => out.push_str(line),
-            }
-        }
-        return Some(if changed {
-            Cow::Owned(out)
-        } else {
-            Cow::Borrowed(body)
-        });
+    let filled = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if filled < 2 {
+        return None;
     }
-    None
+    let mut found = Vec::new();
+    let mut at = head;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if !bare.trim().is_empty() {
+            found.push((at..at + bare.len(), read(bare)?));
+        }
+        at += line.len();
+    }
+    Some(found)
+}
+
+/// A JSON body in one of the shapes of [`each_json`], masked by [`masked_json`].
+fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
+    let found = each_json(body, masked_json)?;
+    if found.iter().all(|(_, masked)| masked.is_none()) {
+        return Some(Cow::Borrowed(body));
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut end = 0;
+    for (at, masked) in found {
+        out.push_str(&body[end..at.start]);
+        out.push_str(masked.as_deref().unwrap_or(&body[at.clone()]));
+        end = at.end;
+    }
+    out.push_str(&body[end..]);
+    Some(Cow::Owned(out))
+}
+
+/// The JSON of `body` in any of the shapes [`mask_body_secrets`] reads: one value, or one
+/// for each JSON line. `None` when it is no JSON.
+pub fn json_values(body: &str) -> Option<Vec<Value>> {
+    let found = each_json(body, parse_json)?;
+    Some(found.into_iter().map(|(_, value)| value).collect())
 }
 
 /// The values that follow a quoted secret-named key in text that looks like
@@ -2772,6 +2780,23 @@ mod tests {
         // Nothing to hide: the same text back.
         let plain = ")]}'\n{\"q\":1}";
         assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn json_is_read_in_the_shapes_that_are_masked() {
+        use serde_json::json;
+        for (body, values) in [
+            ("\u{feff})]}',\n{\"a\":1}", Some(vec![json!({ "a": 1 })])),
+            (" cb({\"a\":1});\n", Some(vec![json!({ "a": 1 })])),
+            (
+                "{\"a\":1}\n\n[2]\n",
+                Some(vec![json!({ "a": 1 }), json!([2])]),
+            ),
+            ("{\"a\":1}\nnot json", None),
+            ("404", None),
+        ] {
+            assert_eq!(json_values(body), values, "{body}");
+        }
     }
 
     #[test]
