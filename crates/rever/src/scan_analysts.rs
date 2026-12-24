@@ -199,8 +199,9 @@ An answer with nothing special gets no entry.";
 /// The source analyst's sessions: one script each, [`CODE_CHARS`] of it at most.
 pub(crate) fn source_questions(pieces: Vec<Unread>, lang: Lang) -> Vec<Question> {
     let job = "You read pieces of a website's scripts. A tool that reads scripts without \
-running them could not say which calls these pieces make. The text of a string that is no \
-path is replaced by \"...\" and an id in a path by \":id\".
+running them could not say which calls these pieces make. The text of a string is replaced by \
+\"...\" unless it is a path or plain words that code builds one from, and an id in a path by \
+\":id\".
 
 For each call to the site's own server that a piece makes, give its method and its path. \
 Follow the code: a base path, a class or a table can stand between the name and the call. \

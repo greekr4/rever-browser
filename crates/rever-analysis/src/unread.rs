@@ -9,12 +9,15 @@
 //!
 //! Untrusted text is walked once: nothing is run and nothing recurses.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::endpoint_template::template_path;
-use crate::source_scan::{Tokens, is_word, literal_within, refill, template_end, template_text};
+use crate::source_scan::{
+    Tokens, is_word, last_word, literal_within, refill, template_end, template_text,
+};
 
 /// Bytes of code kept on each side of a path.
 const AROUND: usize = 300;
@@ -86,9 +89,11 @@ pub fn unread(scripts: &[(&str, &str)], known: &[&str]) -> Vec<Unread> {
 /// What stands around the place [`without_values`] is at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Open {
-    /// `()`. After the one of an `if` or a loop a `/` opens a regular expression.
+    /// `()`. After the one of an `if` or a loop a `/` opens a regular expression. `asks`:
+    /// the name that is called or an argument so far looks like a request.
     Round {
         condition: bool,
+        asks: bool,
     },
     Square,
     Curly,
@@ -101,9 +106,9 @@ enum Open {
 }
 
 /// `script` without its values. Paths, methods, the names of an object's fields and the
-/// names in the code stay. An id in a path is `:id`, any other string is `...`, a long
-/// number is `0`, and comments and regular expressions lose their text. Every line keeps
-/// its number.
+/// names in the code stay, and so do plain words [`in_a_path`]. An id in a path is `:id`,
+/// any other string is `...`, a long number is `0`, and comments and regular expressions
+/// lose their text. Every line keeps its number.
 ///
 /// A line that JavaScript cannot have (a quote without its end, a bracket that closes
 /// another one) says that a quote before it was misread. Nothing of that line is kept,
@@ -169,10 +174,14 @@ pub fn without_values(script: &str) -> String {
                         "" => String::new(),
                         _ if regex => "...".to_owned(),
                         _ if names_a_field => text.to_owned(),
+                        _ if in_a_path(script, &last, start..to, open.last()) => text.to_owned(),
                         _ => method_or_path(text).unwrap_or_else(|| format!("...{}", more(text))),
                     };
                     let quote = char::from(first);
                     out.push_str(&format!("{quote}{shown}{quote}"));
+                    if let Some(Open::Round { asks, .. }) = open.last_mut() {
+                        *asks = *asks || looks_like_a_request(text);
+                    }
                     (tokens.at, tokens.value) = (to, true);
                     (end, last) = (to, start..to);
                     true
@@ -195,13 +204,22 @@ pub fn without_values(script: &str) -> String {
             };
             let fits = match first {
                 b')' => close(|around| matches!(around, Open::Round { .. })).map(|closed| {
-                    tokens.value = closed != Some(Open::Round { condition: true });
+                    tokens.value = !matches!(
+                        closed,
+                        Some(Open::Round {
+                            condition: true,
+                            ..
+                        })
+                    );
                 }),
                 b']' => close(|around| *around == Open::Square).map(|_| ()),
                 // A regular expression can follow a block, and nothing divides an object.
                 b'}' => close(|around| *around == Open::Curly).map(|_| tokens.value = false),
                 b'(' => {
-                    open.push(Open::Round { condition: keyword });
+                    open.push(Open::Round {
+                        condition: keyword,
+                        asks: looks_like_a_request(&script[last.clone()]),
+                    });
                     Ok(())
                 }
                 b'[' => {
@@ -220,6 +238,9 @@ pub fn without_values(script: &str) -> String {
                 _ => Ok(()),
             };
             let word = is_word(first);
+            if let Some(Open::Round { asks, .. }) = open.last_mut() {
+                *asks = *asks || word && looks_like_a_request(text);
+            }
             // `a.in / 2` divides too.
             tokens.value |= word && after_dot;
             keyword = !after_dot && matches!(text, "if" | "while" | "for" | "with");
@@ -242,6 +263,76 @@ pub fn without_values(script: &str) -> String {
             (tokens.at, tokens.value, end, last) = (next, false, next, start..start);
         }
     }
+}
+
+/// Whether `string`, which follows the token `last` in `script`, is plain words of a path
+/// and stands where code puts one together: beside a `+`, in the arguments of a request,
+/// or in an array that is joined with `/`. The state of a user stands after a `:` or a
+/// `=`, so a word there stays only when the name before the `=` is one of an address.
+fn in_a_path(
+    script: &str,
+    last: &Range<usize>,
+    string: Range<usize>,
+    around: Option<&Open>,
+) -> bool {
+    const ADDRESS: [&str; 7] = ["base", "api", "url", "path", "endpoint", "host", "prefix"];
+    let text = &script[string.start + 1..string.end - 1];
+    let plain = |c: u8| c.is_ascii_lowercase() || matches!(c, b'-' | b'_' | b'/');
+    if text.len() > 30 || !text.bytes().all(plain) {
+        return false;
+    }
+    let near = &script[string.end..boundary(script, script.len().min(string.end + AROUND))];
+    let next = near.trim_start().bytes().next();
+    match script.as_bytes()[last.start] {
+        b':' => false,
+        b'=' => {
+            let before = script[..last.start].trim_end();
+            let name = words(last_word(before)).last();
+            before.ends_with('+') || name.is_some_and(|name| ADDRESS.contains(&name.as_str()))
+        }
+        b'+' => true,
+        _ if next == Some(b'+') => true,
+        b'(' | b'[' | b',' if matches!(next, Some(b',' | b')' | b']')) => match around {
+            Some(Open::Round { asks, .. }) => {
+                let later = near
+                    .split(['(', ')', '[', '{', ';'])
+                    .next()
+                    .unwrap_or_default();
+                *asks || text.contains('/') || later.split(',').any(looks_like_a_request)
+            }
+            Some(Open::Square) => {
+                let mut depth = 1;
+                let end = near.bytes().position(|c| {
+                    depth += i32::from(c == b'[') - i32::from(c == b']');
+                    depth == 0
+                });
+                let after = end.map_or("", |end| &near[end + 1..]);
+                [".join('/')", ".join(\"/\")", ".join(`/`)"]
+                    .iter()
+                    .any(|join| after.starts_with(join))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a name or an argument looks like one of a request: `apiUrl`, `$http`, `'GET'`.
+fn looks_like_a_request(text: &str) -> bool {
+    const REQUEST: [&str; 12] = [
+        "url", "path", "api", "request", "fetch", "get", "post", "put", "patch", "delete", "ajax",
+        "http",
+    ];
+    !text.trim().contains(char::is_whitespace)
+        && words(text).any(|word| REQUEST.contains(&word.as_str()))
+}
+
+/// The words of a name in lower case: `api` and `url` of `apiUrl` and `API_URL`.
+fn words(name: &str) -> impl Iterator<Item = String> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[A-Z]?[a-z]+|[A-Z]+").expect("constant pattern"));
+    WORD.find_iter(name)
+        .map(|word| word.as_str().to_ascii_lowercase())
 }
 
 /// Whether the template that opens at `start` spells a path.
@@ -549,6 +640,44 @@ load(`...
             ("`Order ${order.id} of Kim`", "`...${order.id}...`"),
         ] {
             assert_eq!(without_values(script), shown);
+        }
+    }
+
+    #[test]
+    fn the_words_a_path_is_put_together_from_stay() {
+        for script in [
+            "base + 'orders'",
+            "url('users', id)",
+            "['users', id, 'open-orders'].join('/')",
+            "return 'orders' + '/' + id",
+            "link += 'orders'",
+            "send('POST', 'orders')",
+            "load('orders', apiBase)",
+            "const API_PREFIX = 'shop'",
+        ] {
+            assert_eq!(without_values(script), script);
+        }
+    }
+
+    #[test]
+    fn a_plain_word_anywhere_else_is_a_value() {
+        for script in [
+            r#"window.S={"name":"kimlee","path":"kimlee","all":["kimlee","kimlee"]}"#,
+            r#"cb({"name":"kimlee","all":["kimlee"]})"#,
+            "setUser('kimlee')",
+            "setUser('kimlee', {\"url\":1})",
+            "setTarget('kimlee', 'my path')",
+            "a=['kimlee', b]",
+            "a=['kimlee', b].join(' ')",
+            "user = 'kimlee'",
+            "user = 'kimlee' + b",
+            "apiUser = 'kimlee'",
+            "url == 'kimlee'",
+            "a ? 'kimlee' : 'kimlee'",
+            "url('Kimlee', 'kimlee7', 'kim lee', 'kim.lee')",
+        ] {
+            let shown = without_values(script).to_lowercase();
+            assert!(!shown.contains("kim"), "{script}\n{shown}");
         }
     }
 

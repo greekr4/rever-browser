@@ -221,7 +221,7 @@ pub(crate) fn is_word(byte: u8) -> bool {
 }
 
 /// The word that `text` ends with, white space after it left out.
-fn last_word(text: &str) -> &str {
+pub(crate) fn last_word(text: &str) -> &str {
     let text = text.trim_end();
     let word = text.bytes().rev().take_while(|c| is_word(*c)).count();
     &text[text.len() - word..]
