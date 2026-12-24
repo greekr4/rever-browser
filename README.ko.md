@@ -9,7 +9,7 @@
 사이트에 한 번 로그인하고 Rever를 켜 두세요.<br />
 코딩 에이전트가 `revb`로 그 사이트를 다니며 페이지 뒤의 API 호출을 읽습니다.
 
-<sub>[English](./README.md)</sub>
+<sub>[English](./README.md) · [简体中文](./README.zh-CN.md)</sub>
 
 <br />
 
