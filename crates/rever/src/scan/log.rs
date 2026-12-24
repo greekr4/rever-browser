@@ -1,3 +1,7 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+use rever_tool_profile::risky_tools::{called_tool, is_own_cli};
 use rever_tools_redteam::findings::MachineFinding;
 use serde_json::Value;
 
@@ -58,14 +62,32 @@ pub(super) fn tool_action(tool: &str, args: Option<&Value>) -> String {
     }
 }
 
+/// A `revb call` and its tool in a text that is not split into words.
+static CALL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"revb\W+(?:--no-launch\W+)*call\s+(?:--no-launch\s+)*['"\\]*(\w*)"#)
+        .expect("built-in pattern compiles")
+});
+
 /// A bare shell command the worker ran itself, trimmed to one short line so the
 /// log shows `$ <command>` instead of a blank "Bash". A `revb call` that could not be
-/// read ends at its tool: what follows may be a password the worker types.
+/// read is written as the call and its tool alone: the rest may hold a password the
+/// worker types. So is a call inside other text, such as the script of a `bash -c`.
 pub(super) fn shell_summary(command: &str) -> String {
-    let mut one = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((_, call)) = one.split_once("revb call ") {
-        one = format!("revb call {}", call.split(' ').next().unwrap_or_default());
-    }
+    let tool = called_tool(command).or_else(|| {
+        // The words of such a line are certain, so a call it only searches for is none.
+        if is_own_cli(command) {
+            return None;
+        }
+        Some(CALL_IN_TEXT.captures(command)?[1].to_owned())
+    });
+    let one = match &tool {
+        Some(tool) => {
+            let name = tool.split(|c: char| !c.is_alphanumeric() && c != '_');
+            let call = format!("revb call {}", name.take(1).collect::<String>());
+            call.trim_end().to_owned()
+        }
+        None => command.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
     if one.chars().count() > 60 {
         format!("{}...", one.chars().take(57).collect::<String>())
     } else {
@@ -139,6 +161,7 @@ pub(super) fn machine_finding(
             .then(|| format!("{} {}", method.to_ascii_uppercase(), folded_path(url))),
         tags: vec!["machine-probe".to_owned(), check.to_owned()],
         confirmed,
+        token_kind: None,
     }
 }
 
@@ -194,4 +217,64 @@ pub(super) fn short_tag(url: &str) -> String {
         chars.push('…');
     }
     chars.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_cannot_be_read_ends_at_its_tool() {
+        for command in [
+            r#"revb call browser_type '{"text":"hunter22\!"}'"#,
+            r#"revb --no-launch call browser_type '{"text":"hunter22\!"}'"#,
+            r#"revb call --no-launch browser_type '{"text":"hunter22\!"}'"#,
+            r#""revb" call browser_type '{"text":"hunter22"}'"#,
+            r#"/opt/bin/revb 'call' browser_type '{"text":"hunter22\!"}'"#,
+            r#"revb call browser_type'{"text":"hunter22"}'"#,
+            r#"cd /a; revb --no-launch call browser_type '{"text":"hunter22\!"}' | head -3"#,
+            r#"PW=hunter22 revb call browser_type "{\"text\":\"$PW\"}""#,
+            r#"printf '{"text":"hunter22"}' | xargs -0 revb call browser_type"#,
+            "revb \\\n  call browser_type '{\"text\":\"hunter22\\!\"}'",
+        ] {
+            assert_eq!(
+                shell_summary(command),
+                "revb call browser_type",
+                "{command}"
+            );
+        }
+        assert_eq!(
+            shell_summary(r#"revb call '{"text":"hunter22"}'"#),
+            "revb call"
+        );
+    }
+
+    #[test]
+    fn a_call_inside_other_text_is_logged_without_its_argument() {
+        for command in [
+            r#"bash -c 'revb call browser_type "{\"text\":\"hunter22\"}"'"#,
+            r#"bash -c 'revb call --no-launch "browser_type" "{\"text\":\"hunter22\"}"'"#,
+            r#"echo it's; revb --no-launch call browser_type '{"text":"hunter22"}'"#,
+            "# the user's name\nPW='hunter22'\nrevb call browser_type \"{\\\"text\\\":\\\"$PW\\\"}\"",
+            r#"PW="hunter22"; OUT="$(revb call browser_type "{\"text\":\"$PW\"}")""#,
+        ] {
+            assert_eq!(
+                shell_summary(command),
+                "revb call browser_type",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_only_names_a_call_is_logged_as_it_is() {
+        for command in [
+            "revb skill | grep 'revb call x'",
+            "grep -rn 'revb call' docs/cli.md",
+            "revb run steps.json",
+            "ls -la",
+        ] {
+            assert_eq!(shell_summary(command), command);
+        }
+    }
 }

@@ -36,7 +36,7 @@ impl RiskyTools for ToolRules {
     }
 
     fn gated_tool_name(&self, req: &Value) -> Option<String> {
-        risky_tools::gated_tool_name(req).map(str::to_owned)
+        risky_tools::session_grant_tool(req).map(str::to_owned)
     }
 
     fn extract_target_host(&self, raw_input: Option<&Value>) -> Option<String> {
@@ -289,8 +289,7 @@ impl Render for PermissionPrompt {
         let title = prompt_title(&request, lang);
         let raw_input = request.pointer("/toolCall/rawInput");
         let preview = input_preview(raw_input);
-        let gated_tool = risky_tools::gated_tool_name(&request);
-        let options = prompt_options(&request, gated_tool.is_some());
+        let options = prompt_options(&request, risky_tools::is_gated_tool_request(&request));
         let risky_tool = risky_tools::matched_risky_tool(&request);
         let target_host = raw_input.and_then(risky_tools::extract_target_host);
 
@@ -371,7 +370,7 @@ impl Render for PermissionPrompt {
         });
 
         let grant_all = self.grant_all;
-        let session_grant = gated_tool.map(|tool| {
+        let session_grant = risky_tools::session_grant_tool(&request).map(|tool| {
             // A `label`: a click on the box or its text flips it.
             div()
                 .id("perm-session-grant")
@@ -971,6 +970,29 @@ mod view_tests {
         // The grant covers the waiting call too.
         assert_eq!(answers(&fixture), ["once", "once"]);
         assert!(fixture.store.borrow().current_permission().is_none());
+    }
+
+    #[gpui::test]
+    fn session_grant_is_offered_only_on_a_line_that_is_one_call(cx: &mut TestAppContext) {
+        let line = |command: &str| {
+            json!({
+                "sessionId": "s1",
+                "toolCall": {
+                    "toolCallId": "t3",
+                    "title": command,
+                    "rawInput": { "command": command }
+                },
+                "options": options()
+            })
+        };
+        let (fixture, cx) = prompt(cx);
+        ask(&fixture, line("revb call payload_probe '{}' && ls"), cx);
+        assert!(cx.debug_bounds("perm-allow_once").is_some());
+        assert!(cx.debug_bounds("perm-allow_always").is_none());
+        assert!(cx.debug_bounds("perm-session-grant").is_none());
+        click("perm-allow_once", cx);
+        ask(&fixture, line("revb call payload_probe '{}'"), cx);
+        assert!(cx.debug_bounds("perm-session-grant").is_some());
     }
 
     #[gpui::test]

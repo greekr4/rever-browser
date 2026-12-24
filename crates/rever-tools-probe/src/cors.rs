@@ -285,7 +285,7 @@ fn report(
         "note": if findings.is_empty() {
             "No CORS misconfiguration found. The endpoint returned no cross-origin grant to a foreign origin."
         } else {
-            "Record each with finding_add. A `candidate` means a specific foreign origin was seen offline; the active send tries to prove an arbitrary origin is reflected (a `validated` reflection is proven)."
+            "A `candidate` means a specific foreign origin was seen offline; the active send tries to prove an arbitrary origin is reflected (a `validated` reflection is proven)."
         },
     })
 }

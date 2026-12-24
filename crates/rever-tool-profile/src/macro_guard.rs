@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::risky_tools::{ALWAYS_RISKY_TOOLS, METHOD_GATED_TOOLS, extract_method};
+use crate::risky_tools::{ALWAYS_RISKY_TOOLS, METHOD_GATED_TOOLS};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MacroStep {
@@ -71,7 +71,17 @@ fn is_forbidden_leaf(step: &MacroStep) -> bool {
     if !METHOD_GATED_TOOLS.contains(&tool) {
         return false;
     }
-    let method = step.input.as_ref().and_then(extract_method);
+    // Where the tool reads it. A method anywhere else is ignored, and without one the
+    // method of the capture is sent.
+    let changes = if tool == "replay_request" {
+        "overrides"
+    } else {
+        "modifications"
+    };
+    let method = step
+        .input
+        .as_ref()
+        .and_then(|input| input.get(changes)?.get("method")?.as_str());
     !method.is_some_and(|m| matches!(m.to_uppercase().as_str(), "GET" | "HEAD"))
 }
 
@@ -238,7 +248,10 @@ mod tests {
         );
         assert_eq!(
             find(
-                &[step_with("repeater_send", json!({ "method": "post" }))],
+                &[step_with(
+                    "repeater_send",
+                    json!({ "modifications": { "method": "post" } })
+                )],
                 &[],
                 None
             ),
@@ -246,7 +259,10 @@ mod tests {
         );
         assert_eq!(
             find(
-                &[step_with("replay_request", json!({ "method": "GET" }))],
+                &[step_with(
+                    "replay_request",
+                    json!({ "overrides": { "method": "GET" } })
+                )],
                 &[],
                 None
             ),
@@ -263,6 +279,52 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn judges_the_method_in_the_place_its_tool_reads() {
+        for (tool, input) in [
+            // The tool ignores these and sends the method of the capture.
+            ("replay_request", json!({ "method": "GET" })),
+            ("repeater_send", json!({ "method": "GET" })),
+            (
+                "replay_request",
+                json!({ "modifications": { "method": "GET" } }),
+            ),
+            ("repeater_send", json!({ "overrides": { "method": "GET" } })),
+            ("replay_request", json!({ "request": { "method": "GET" } })),
+            // The place the tool reads wins over the other one.
+            (
+                "replay_request",
+                json!({ "method": "GET", "overrides": { "method": "POST" } }),
+            ),
+            (
+                "repeater_send",
+                json!({ "method": "GET", "modifications": { "method": "DELETE" } }),
+            ),
+        ] {
+            assert_eq!(
+                find(&[step_with(tool, input.clone())], &[], None),
+                forbidden(0, tool),
+                "{input}"
+            );
+        }
+        for (tool, input) in [
+            (
+                "replay_request",
+                json!({ "method": "POST", "overrides": { "method": "GET" } }),
+            ),
+            (
+                "repeater_send",
+                json!({ "modifications": { "method": "HEAD" } }),
+            ),
+        ] {
+            assert_eq!(
+                find(&[step_with(tool, input.clone())], &[], None),
+                None,
+                "{input}"
+            );
+        }
     }
 
     #[test]

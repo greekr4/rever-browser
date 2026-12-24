@@ -2695,6 +2695,7 @@ mod tests {
         an_evaluation_that_never_ends_answers_at_the_timeout(&mut page);
         a_script_before_the_first_document_is_tried_again(&mut page);
         a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
+        a_texture_upload_reads_only_its_bytes_from_the_offset(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3999,6 +4000,114 @@ mod tests {
     /// number: a loaded machine paints less.
     fn clearly_more(ticks: u128, slowed: u128) -> bool {
         ticks * 2 > slowed * 3
+    }
+
+    /// WebGL2's `texSubImage2D(…, srcData, srcOffset)`, which our servo-script patch adds.
+    /// The page uploads, reads the texture back and compares with the bytes that the
+    /// specification names. CanvasKit passes its whole heap for every glyph, so the size of
+    /// the array must not matter for the time either.
+    fn a_texture_upload_reads_only_its_bytes_from_the_offset(page: &mut Headless) {
+        page.open(
+            r"<!doctype html><script>
+            const g = document.createElement('canvas').getContext('webgl2'), wrong = [];
+            const heap = new Uint8Array(200).map((_, i) => i + 1), heap16 = new Uint16Array(100).map((_, i) => i % 31);
+            const settings = ['UNPACK_ALIGNMENT', 'UNPACK_ROW_LENGTH', 'UNPACK_SKIP_ROWS', 'UNPACK_SKIP_PIXELS'];
+            const texture = (inner, w, h) => {
+                g.bindTexture(g.TEXTURE_2D, g.createTexture());
+                g.texStorage2D(g.TEXTURE_2D, 1, inner, w, h);
+            };
+            const read = (w, h) => {
+                g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+                g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, g.getParameter(g.TEXTURE_BINDING_2D), 0);
+                const out = new Uint8Array(w * h * 4);
+                g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, out);
+                return out;
+            };
+            // One byte for each pixel. `layout` is alignment, row length, skipped rows and pixels.
+            const red = (name, offset, w, h, fits, layout = [4, 0, 0, 0], flip = false) => {
+                texture(g.R8, w, h);
+                settings.forEach((key, i) => g.pixelStorei(g[key], layout[i]));
+                g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, flip);
+                g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, w, h, g.RED, g.UNSIGNED_BYTE, heap, offset);
+                const error = g.getError(), [align, length, rows, pixels] = layout;
+                const stride = Math.ceil((length || w) / align) * align, out = read(w, h), want = [];
+                for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+                    want.push(fits ? heap[offset + (rows + (flip ? h - 1 - y : y)) * stride + pixels + x] : 0);
+                const got = want.map((_, i) => out[i * 4]);
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push([name, error, got, want].join(' / '));
+            };
+            red('start', 0, 4, 4, true);
+            red('middle', 101, 4, 4, true);
+            red('ends with the array', 200 - 16, 4, 4, true);
+            red('one byte too far', 200 - 15, 4, 4, false);
+            // Rows of 3 bytes padded to 4: the last one needs no padding.
+            red('padded rows end with the array', 200 - 11, 3, 3, true);
+            red('padded rows one byte too far', 200 - 10, 3, 3, false);
+            red('flipped', 200 - 11, 3, 3, true, [4, 0, 0, 0], true);
+            // Rows of 7 in the array, one row and two pixels skipped: 8 + 2 * 8 + 2 + 3 bytes.
+            red('row length and skips', 200 - 29, 3, 3, true, [4, 7, 1, 2]);
+            red('row length one byte too far', 200 - 28, 3, 3, false, [4, 7, 1, 2]);
+            settings.forEach((key, i) => g.pixelStorei(g[key], [1, 0, 0, 0][i]));
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+            // The offset counts elements: two bytes each here.
+            for (const [offset, fits] of [[0, true], [40, true], [96, true], [97, false], [4294967295, false]]) {
+                texture(g.RGB565, 2, 2);
+                g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 2, 2, g.RGB, g.UNSIGNED_SHORT_5_6_5, heap16, offset);
+                const error = g.getError(), out = read(2, 2);
+                const got = [0, 1, 2, 3].map(i => out[i * 4 + 2] >> 3), want = [0, 1, 2, 3].map(i => fits ? heap16[offset + i] & 31 : 0);
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push(['16 bit ' + offset, error, got, want].join(' / '));
+            }
+            // RGB9_E5 packs three components and their exponent into four bytes. It cannot be read
+            // back, so a shader draws it. The red of element i is i / 256, which the shader scales.
+            const packed = new Uint32Array(40).map((_, i) => 16 * 2 ** 27 + i), program = g.createProgram();
+            for (const [type, source] of [
+                [g.VERTEX_SHADER, 'void main() { gl_Position = vec4(ivec2(gl_VertexID & 1, gl_VertexID >> 1) * 4 - 1, 0, 1); }'],
+                [g.FRAGMENT_SHADER, 'precision highp float; uniform highp sampler2D t; out vec4 c; void main() { c = texelFetch(t, ivec2(gl_FragCoord), 0) * 256. / 255.; }'],
+            ]) {
+                const shader = g.createShader(type);
+                g.shaderSource(shader, '#version 300 es\n' + source);
+                g.compileShader(shader);
+                g.attachShader(program, shader);
+            }
+            g.linkProgram(program);
+            for (const [offset, fits, flip] of [[0, true, false], [24, true, false], [24, true, true], [25, false, false]]) {
+                texture(g.RGB9_E5, 4, 4);
+                const source = g.getParameter(g.TEXTURE_BINDING_2D);
+                g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, flip);
+                g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 4, 4, g.RGB, g.UNSIGNED_INT_5_9_9_9_REV, packed, offset);
+                const error = g.getError();
+                texture(g.RGBA8, 4, 4);
+                read(4, 4);
+                g.bindTexture(g.TEXTURE_2D, source);
+                g.viewport(0, 0, 4, 4);
+                g.useProgram(program);
+                g.drawArrays(g.TRIANGLES, 0, 3);
+                const out = new Uint8Array(64);
+                g.readPixels(0, 0, 4, 4, g.RGBA, g.UNSIGNED_BYTE, out);
+                const got = [...packed.slice(0, 16)].map((_, i) => out[i * 4]);
+                const want = got.map((_, i) => fits ? offset + (flip ? i ^ 12 : i) : 0);
+                if (error !== (fits ? 0 : g.INVALID_OPERATION) || '' + got !== '' + want) wrong.push(['RGB9_E5 ' + offset, flip, error, got, want].join(' / '));
+            }
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+            texture(g.RGBA8, 1, 1);
+            g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new DataView(new ArrayBuffer(4)), 0);
+            if (g.getError() !== g.INVALID_OPERATION) wrong.push('a DataView is taken');
+            // The lowest of five runs counts, so that a busy machine does not fail it.
+            const large = new Uint8Array(64 << 20), time = offset => Math.min(...[1, 2, 3, 4, 5].map(() => {
+                const start = performance.now();
+                for (let i = 0; i < 40; i++) {
+                    g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 4, 4, g.RED, g.UNSIGNED_BYTE, large, offset);
+                    g.finish();
+                }
+                return performance.now() - start;
+            }));
+            texture(g.R8, 4, 4);
+            const [before, all] = [time(large.length - 16), time(0)];
+            if (all > 10 * before + 20) wrong.push(`64 MB behind the offset: ${all} ms, none: ${before} ms`);
+            window.first = wrong.join('; ') || 'right';
+            </script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("right"))"#);
     }
 
     fn a_slowed_page_ticks_less_until_input(page: &mut Headless) {

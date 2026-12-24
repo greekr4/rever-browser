@@ -380,7 +380,7 @@ fn report(url: &str, introspection: &str, active_summary: Vec<Value>, issues: Ve
         "note": if findings.is_empty() {
             "No GraphQL weakness found. Introspection was off or blocked and the active probes showed alias and depth limits in place."
         } else {
-            "Record each with finding_add. An `info` category is mapped attack surface, not a bug; a `candidate` still needs proof (a token for field authz, a confirmed cost control for depth)."
+            "An `info` category is mapped attack surface, not a bug; a `candidate` still needs proof (a token for field authz, a confirmed cost control for depth)."
         },
     })
 }

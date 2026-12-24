@@ -7,9 +7,9 @@ use rever_tools_api::utils::budget_text;
 use serde_json::{Value, json};
 
 use crate::args::text;
-use crate::bridge::{is_workflow_step, list_tools};
+use crate::bridge::{AGENT_RUN, is_agent_run, list_tools};
 use crate::store::ask;
-use crate::workflow_executor::{RunOptions, RunStep, StepStatus, run_workflow};
+use crate::workflow_executor::{RunOptions, RunStep, StepProgress, StepStatus, run_workflow};
 use crate::{pretty, schema};
 
 fn step_schema() -> Value {
@@ -310,7 +310,8 @@ tool!(
         let id = text(args, "id").unwrap_or("");
         let resolved = ask(ctx, "macro:resolve", pick(args, &["id", "vars"]))?;
         let steps = run_steps(&resolved)?;
-        if !is_workflow_step() {
+        let by_agent = is_agent_run();
+        if by_agent {
             let mut resolve = |inner: &str| -> Result<Vec<MacroStep>, String> {
                 let inner = ask(ctx, "macro:resolve", json!({ "id": inner }))?;
                 Ok(guard_steps(&run_steps(&inner)?))
@@ -324,7 +325,13 @@ tool!(
             let stack = [id.to_owned()];
             screen_macro_run(&guard_steps(&steps), &mut resolve, &stack, Some(&effect))??;
         }
-        let results = run_workflow(ctx, &steps, &mut |_| {}, &RunOptions::default()).await;
+        let (mut quiet, opts) = (|_: StepProgress| {}, RunOptions::default());
+        let run = run_workflow(ctx, &steps, &mut quiet, &opts);
+        let results = if by_agent {
+            AGENT_RUN.scope((), run).await
+        } else {
+            run.await
+        };
         let failed = results
             .iter()
             .any(|result| result.status == StepStatus::Error);
@@ -773,14 +780,14 @@ mod tests {
         let get = create(
             &ctx,
             "Get",
-            json!([{ "tool": "replay_request", "input": { "method": "get" } }]),
+            json!([{ "tool": "replay_request", "input": { "overrides": { "method": "get" } } }]),
         )
         .await;
         assert!(call(&RunMacro, &ctx, json!({ "id": get })).await.is_ok());
         let post = create(
             &ctx,
             "Post",
-            json!([{ "tool": "replay_request", "input": { "method": "POST" } }]),
+            json!([{ "tool": "replay_request", "input": { "overrides": { "method": "POST" } } }]),
         )
         .await;
         assert_eq!(
@@ -833,6 +840,48 @@ mod tests {
             call(&RunMacro, &ctx, json!({ "id": dangling })).await,
             Err("No macro with id \"gone\"".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn nested_macro_is_checked_again_as_it_will_run() {
+        let ctx = with_tools();
+        let (get, head, post) = (r#"{"m":"GET"}"#, r#"{"m":"HEAD"}"#, r#"{"m":"POST"}"#);
+        let replay =
+            json!({ "tool": "replay_request", "input": { "overrides": { "method": "{{m}}" } } });
+        let inner = call_json(
+            &CreateMacro,
+            &ctx,
+            json!({ "name": "Inner", "steps": [replay], "vars": get }),
+        )
+        .await;
+        let id = &inner["id"];
+        for (steps, refused) in [
+            (
+                json!([{ "tool": "run_macro", "input": { "id": id, "vars": head } }]),
+                false,
+            ),
+            (
+                json!([{ "tool": "run_macro", "input": { "id": id, "vars": post } }]),
+                true,
+            ),
+            (
+                json!([
+                    { "tool": "update_macro", "input": { "id": id, "vars": post } },
+                    { "tool": "run_macro", "input": { "id": id } },
+                ]),
+                true,
+            ),
+        ] {
+            let outer = create(&ctx, "Outer", steps.clone()).await;
+            let result = call(&RunMacro, &ctx, json!({ "id": outer })).await;
+            assert_eq!(result.is_err(), refused, "{steps}");
+            if let Err(text) = result {
+                assert!(
+                    text.contains(&macro_run_refusal(0, "replay_request")),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

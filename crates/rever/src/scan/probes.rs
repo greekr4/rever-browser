@@ -33,7 +33,8 @@ pub struct Probe {
 }
 
 /// Fields of one request body the machine probes at most: six tools and about 28
-/// requests go to each, and a saved document can hold thousands of them.
+/// requests go to each (at most 40, when the answers show a sign), and a saved
+/// document can hold thousands of them.
 pub(super) const BODY_FIELD_CAP: usize = 20;
 
 /// How many fields the body of `endpoint` has for the probes, before the cap.
@@ -390,6 +391,34 @@ pub fn probe_candidate(result: &str) -> bool {
                     .any(|row| row.get("status").and_then(Value::as_str) == Some("candidate"))
             })
         })
+}
+
+/// A jwt_probe result as one result for each kind of token in it, with that kind and the
+/// tags of its issues. A token is about the site and not about the address that carried it.
+pub(super) fn by_token_kind(result: &str) -> Vec<(String, Vec<String>, String)> {
+    let result: Value = serde_json::from_str(result).unwrap_or_default();
+    let mut kinds: Vec<(String, Vec<Value>)> = Vec::new();
+    for row in result["findings"].as_array().into_iter().flatten() {
+        let kind = row["kind"].as_str().unwrap_or_default();
+        match kinds.iter_mut().find(|(known, _)| known == kind) {
+            Some((_, rows)) => rows.push(row.clone()),
+            None => kinds.push((kind.to_owned(), vec![row.clone()])),
+        }
+    }
+    kinds
+        .into_iter()
+        .map(|(kind, rows)| {
+            let tags = rows.iter().filter_map(|row| row["tag"].as_str());
+            let tags = tags.map(str::to_owned).collect();
+            let titles: Vec<&Value> = rows.iter().map(|row| &row["title"]).collect();
+            let part = json!({
+                "vulnerable": rows.iter().any(|row| row["status"] == "validated"),
+                "issues": titles,
+                "findings": rows,
+            });
+            (kind, tags, part.to_string())
+        })
+        .collect()
 }
 
 /// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
