@@ -43,6 +43,7 @@ pub use websocket::is_websocket_handshake;
 /// scan engine attaches the probe only there.
 pub use http_smuggling::is_smuggling_candidate;
 
+mod answers;
 mod args;
 mod cache_poison;
 mod cmd;
@@ -50,6 +51,9 @@ mod common;
 mod cors;
 mod crlf;
 mod csrf;
+mod db_error;
+#[cfg(test)]
+mod evidence;
 mod file_upload;
 mod graphql;
 mod host_header;

@@ -66,8 +66,8 @@ use log::{
     finding_saved, finding_title, machine_finding, named_tab, shell_summary, short_tag, tool_action,
 };
 use probes::{
-    BODY_FIELD_CAP, Probe, ProbePlan, body_fields, probe_candidate, probe_confirmed, probe_fired,
-    probe_plan,
+    BODY_FIELD_CAP, Probe, ProbePlan, body_fields, by_token_kind, probe_candidate, probe_confirmed,
+    probe_fired, probe_plan,
 };
 use prompts::{
     PROBE_PROMPT, SAVE_PROMPT, alt_tenant_prompt, auth_prompt, discovery_prompt, escalate_prompt,
@@ -1120,6 +1120,8 @@ pub struct ScanRun {
     probe_notes: std::collections::HashMap<String, String>,
     /// The check behind each probe the app was given, in the same order.
     probe_checks: Vec<&'static str>,
+    /// The kinds of token a session was already told about ([`by_token_kind`]).
+    token_kinds: std::collections::HashSet<String>,
     /// Per endpoint the machine probed: the checks that fired in it (empty when none
     /// did). A model probe of that endpoint is asked for the rest.
     probe_fired: std::collections::HashMap<String, Vec<&'static str>>,
@@ -1338,6 +1340,7 @@ impl ScanRun {
             probe_plan: Vec::new(),
             probe_notes: Default::default(),
             probe_checks: Vec::new(),
+            token_kinds: Default::default(),
             probe_fired: Default::default(),
             cuts: Vec::new(),
             refusals: Vec::new(),
@@ -2655,6 +2658,7 @@ impl ScanRun {
             self.trace("phase probe");
         }
         let mut fired = 0;
+        let mut hits = 0;
         let mut candidates = 0;
         let mut told = 0;
         let mut sessions = std::mem::take(&mut self.held_sessions);
@@ -2684,20 +2688,36 @@ impl ScanRun {
                 if !hit && !probe_candidate(result) {
                     continue;
                 }
+                let check = self.probe_checks.get(at).copied();
+                if check == Some("jwt") && !self.token_is_new(&endpoint, result) {
+                    continue;
+                }
                 notes.push(result.clone());
                 if hit {
                     fired += 1;
                 } else {
                     candidates += 1;
                 }
-                if let Some(check) = self.probe_checks.get(at).copied() {
+                if let Some(check) = check {
                     checks_fired.push(check);
+                    if check == "jwt" {
+                        continue;
+                    }
                     let (method, url) = endpoint
                         .split_once(' ')
                         .unwrap_or(("GET", endpoint.as_str()));
                     let confirmed = hit && probe_confirmed(result);
-                    self.pending_machine_findings
-                        .push(machine_finding(check, method, url, result, hit, confirmed));
+                    // The store keeps the first of a check and a site, so hits go first.
+                    let at = if hit {
+                        hits
+                    } else {
+                        self.pending_machine_findings.len()
+                    };
+                    hits += usize::from(hit);
+                    self.pending_machine_findings.insert(
+                        at,
+                        machine_finding(check, method, url, result, hit, confirmed),
+                    );
                 }
             }
             // A check the machine cannot run gets its model probe whatever the
@@ -2711,7 +2731,7 @@ impl ScanRun {
                 self.probe_notes.insert(
                     endpoint.clone(),
                     format!(
-                        "아래 프로브는 이미 실행했고 각각 격발했거나 후보를 냈다. 다시 실행하지 말고 이 결과를 근거로 확정하고 바로 finding_add 로 기록한다. 후보(vulnerable=false)는 추가로 재현해야 validated 로 올리고 아니면 candidate 로 기록한다(더 필요한 적응 재시도만 한다).\n{}",
+                        "아래는 기계 프로브의 결과이고 앱이 따로 기록한다. 다시 실행하지 않는다. 이 세션이 직접 재현해 증명한 것만 finding_add(status:\"validated\") 로 기록한다. 증명하지 못하면 candidate 로도 기록하지 않는다.\n{}",
                         notes.join("\n")
                     ),
                 );
@@ -2744,6 +2764,24 @@ impl ScanRun {
         self.trace(format!(
             "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed{first}"
         ));
+    }
+
+    /// Keeps what a jwt_probe reported at `endpoint`, one finding for each kind of token.
+    /// Whether one of the kinds is new to this scan: a session goes to it once, whatever
+    /// addresses carry it.
+    fn token_is_new(&mut self, endpoint: &str, result: &str) -> bool {
+        let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+        let mut new = false;
+        for (kind, tags, part) in by_token_kind(result) {
+            let hit = probe_fired(&part) == Some(true);
+            // Only what the check has proven is a hit, so that is confirmed.
+            let mut finding = machine_finding("jwt", method, url, &part, hit, hit);
+            finding.tags.extend(tags);
+            finding.token_kind = Some(kind.clone());
+            self.pending_machine_findings.push(finding);
+            new |= self.token_kinds.insert(kind);
+        }
+        new
     }
 
     /// The app saved `added` machine-probe findings: they count as findings like a
@@ -6426,6 +6464,140 @@ mod tests {
         let before = queued(&scan);
         scan.set_probe_outcomes(vec![Ok(r#"{"brokenAuth": true}"#.to_owned())]);
         assert_eq!(queued(&scan), before);
+    }
+
+    /// A jwt_probe result with one candidate row of `tag` for a token of `kind`.
+    fn token_result(kind: &str, tag: &str) -> Result<String, String> {
+        Ok(json!({
+            "vulnerable": false,
+            "issues": [tag],
+            "findings": [{ "tag": tag, "severity": "medium", "status": "candidate", "title": tag, "kind": kind }],
+        })
+        .to_string())
+    }
+
+    #[test]
+    fn a_kind_of_token_gets_one_session_whatever_addresses_carry_it() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        let endpoints = [
+            "GET http://a.test/me",
+            "GET http://a.test/orders",
+            "GET http://a.test/admin",
+        ];
+        let plan = || -> Vec<ProbePlan> {
+            let rows = endpoints.iter().enumerate();
+            rows.map(|(at, endpoint)| ProbePlan {
+                endpoint: (*endpoint).to_owned(),
+                indices: vec![at],
+                judged: false,
+            })
+            .collect()
+        };
+        scan.probe_plan = plan();
+        scan.probe_checks = vec!["jwt"; 3];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![
+            token_result("user", "jwt_exp_missing"),
+            token_result("user", "jwt_exp_missing"),
+            token_result("staff", "jwt_sensitive_claims"),
+        ]);
+        assert_eq!(
+            queued(&scan),
+            [(endpoints[0].to_owned(), 0), (endpoints[2].to_owned(), 0)]
+        );
+        // The store keeps one finding per kind, so it is given every address.
+        let kinds: Vec<_> = scan
+            .pending_machine_findings
+            .iter()
+            .map(|finding| finding.token_kind.as_deref())
+            .collect();
+        assert_eq!(kinds, [Some("user"), Some("user"), Some("staff")]);
+        assert!(
+            scan.pending_machine_findings[2]
+                .tags
+                .contains(&"jwt_sensitive_claims".to_owned())
+        );
+
+        // A later round of probes starts no second session for a token it knows.
+        scan.queue.clear();
+        scan.probe_plan = plan();
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![token_result("user", "jwt_kid_injection"); 3]);
+        assert!(queued(&scan).is_empty());
+        assert_eq!(scan.pending_machine_findings.len(), 6);
+        assert!(scan.pending_machine_findings.iter().all(|f| !f.confirmed));
+
+        // A recovered secret is proven: its record leads what a page worker guessed.
+        scan.queue.clear();
+        scan.probe_plan = plan();
+        scan.phase = Phase::Probing;
+        let secret = json!({
+            "vulnerable": true,
+            "findings": [{ "tag": "jwt_weak_secret", "severity": "critical", "status": "validated", "title": "secret recovered", "kind": "user" }],
+        });
+        scan.set_probe_outcomes(vec![Ok(secret.to_string())]);
+        assert!(scan.pending_machine_findings[6].confirmed);
+    }
+
+    #[test]
+    fn a_token_that_shows_no_weakness_is_no_finding_and_starts_no_session() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: "GET http://a.test/me".to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["jwt"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(
+            r#"{"vulnerable": false, "issues": [], "findings": []}"#.to_owned(),
+        )]);
+        assert!(queued(&scan).is_empty() && scan.pending_machine_findings.is_empty());
+    }
+
+    #[test]
+    fn two_kinds_of_token_in_one_result_are_two_findings_with_their_own_rank() {
+        let result = json!({
+            "vulnerable": true,
+            "findings": [
+                { "tag": "jwt_weak_secret", "severity": "critical", "status": "validated", "title": "secret recovered", "kind": "user" },
+                { "tag": "jwt_exp_missing", "severity": "medium", "status": "candidate", "title": "no exp", "kind": "staff" },
+                { "tag": "jwt_exp_missing", "severity": "medium", "status": "candidate", "title": "no exp", "kind": "user" }
+            ]
+        });
+        let parts = by_token_kind(&result.to_string());
+        let [(user, user_tags, proven), (staff, _, hint)] = parts.as_slice() else {
+            panic!("{parts:?}");
+        };
+        assert_eq!((user.as_str(), staff.as_str()), ("user", "staff"));
+        assert_eq!(user_tags, &["jwt_weak_secret", "jwt_exp_missing"]);
+        assert_eq!(probe_fired(proven), Some(true));
+        assert_eq!(probe_fired(hint), Some(false));
+        assert!(probe_candidate(hint));
+        // The record keeps the start of the evidence, and the issues are named there.
+        let record = machine_finding("jwt", "GET", "http://a.test/me", proven, true, false);
+        assert!(record.body.contains("secret recovered") && record.body.contains("no exp"));
+    }
+
+    #[test]
+    fn a_follow_up_session_proves_a_result_or_records_nothing() {
+        let mut scan = ScanRun::new("http://a.test/", 4, "full");
+        let endpoint = "GET http://a.test/a?q=1";
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices: vec![0],
+            judged: false,
+        }];
+        scan.probe_checks = vec!["sqli"];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(vec![Ok(r#"{"sqli": true}"#.to_owned())]);
+        let note = &scan.probe_notes[endpoint];
+        assert!(note.contains("앱이 따로 기록한다") && note.contains("증명하지 못하면"));
+        assert!(!note.contains("바로 finding_add"), "{note}");
+        // What the machine found is recorded without the session.
+        assert_eq!(scan.pending_machine_findings.len(), 1);
+        // A guess is not recorded by a session that runs the probes itself either.
+        assert!(!PROBE_PROMPT.contains("미확인 명시"));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 사이트에 한 번 로그인하고 Rever를 켜 두세요.<br />
 코딩 에이전트가 `revb`로 그 사이트를 다니며 페이지 뒤의 API 호출을 읽습니다.
 
-<sub>[English](./README.md)</sub>
+<sub>[English](./README.md) · [简体中文](./README.zh-CN.md)</sub>
 
 <br />
 
@@ -29,13 +29,6 @@ Rever는 탭이 보내는 요청을 모두 기록하는 데스크톱 브라우�
 API Map에는 사이트가 부른 엔드포인트가 모두 모입니다. Repeater에서는 요청을 고쳐 보내고 응답을 봅니다.
 
 Rever 안의 에이전트 채팅은 Claude Code와 함께 Codex처럼 ACP(Agent Client Protocol)를 쓰는 에이전트를 돌립니다. Rever 밖의 코딩 에이전트는 앱에 들어 있는 CLI `revb`로 Rever를 움직입니다.
-
-## Self-run benchmarks
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
-  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 메모리 사용량은 브라우저 5개를 동시에 실행했을 때 Rever Browser 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 시작 시간은 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 토큰 사용량은 위키백과 작업 1건에 Rever Browser 약 24,000개이고 Playwright MCP 약 350,000개이고 Chrome DevTools MCP 약 400,000개입니다." width="560" />
-</picture>
 
 ## Getting started
 
@@ -117,6 +110,13 @@ rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 - 에이전트가 고른 스크립트를 페이지에서 돌리거나 사이트를 탐침하면 거절되고 `revb`는 상태 코드 3으로 끝납니다.
 - 로그인은 사용자가 합니다. 비밀번호와 일회용 코드와 카드 번호 칸은 에이전트의 입력을 받지 않습니다. 사람이 해야 하는 페이지가 나오면 에이전트가 탭을 넘기고 사용자가 마친 뒤 **계속**을 누릅니다.
 - 파일 올리기와 한 사이트의 쿠키와 저장소 지우기는 매번 사용자가 Rever에서 **허용**을 눌러야 진행됩니다.
+
+## Self-run benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/readme/benchmarks-ko-dark.svg" />
+  <img src="./docs/media/readme/benchmarks-ko-light.svg" alt="막대그래프 세 개입니다. 메모리 사용량은 브라우저 5개를 동시에 실행했을 때 Rever Browser 3.8GB이고 Chrome 5.7GB이고 Playwright MCP 6.6GB이고 Chrome DevTools MCP 7.8GB입니다. 시작 시간은 차례로 0.29초와 0.41초와 0.57초와 0.69초입니다. 토큰 사용량은 위키백과 작업 1건에 Rever Browser 약 24,000개이고 Playwright MCP 약 350,000개이고 Chrome DevTools MCP 약 400,000개입니다." width="560" />
+</picture>
 
 ## Build from source
 

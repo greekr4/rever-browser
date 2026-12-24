@@ -824,7 +824,9 @@ fn shot_ready(new_frame: bool, waited: Duration) -> bool {
 /// instead of after [`TAB_SLEEP_AFTER`].
 /// shortcut: one figure for every machine; read the system's memory pressure instead
 /// when a small Mac still swaps under it.
-const DEFAULT_MEMORY_BUDGET: u64 = 1_536 * 1024 * 1024;
+/// Measured with 16 and 24 tabs: as many stay awake as with 1,536 MB before jemalloc,
+/// when macOS counted part of the memory in use as free.
+const DEFAULT_MEMORY_BUDGET: u64 = 2_000 * 1024 * 1024;
 
 /// `REVER_MEMORY_BUDGET_MB` overrides the budget.
 fn memory_budget(asked: Option<&str>) -> u64 {

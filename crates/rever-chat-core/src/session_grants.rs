@@ -2,8 +2,9 @@
 //!
 //! Grants for gated tools are kept here instead of answering allow_always: that
 //! would hand the decision to claude-agent-acp, which then stops asking — and
-//! stops the audit trail. Keyed by ACP session, so a new chat starts with no
-//! grants. In-memory only: an app restart clears them too.
+//! stops the audit trail. Keyed by ACP session. The Claude chat always has the same
+//! session id, so the end of a chat clears them (`PermissionStore::end_session`).
+//! In-memory only: an app restart clears them too.
 //!
 //! The TypeScript kept the set as a module variable and imported `gatedToolName`
 //! from `src/shared/risky-tools.ts`. Here the set is a struct, and since that

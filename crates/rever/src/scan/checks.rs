@@ -52,13 +52,13 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "sqli",
         owasp: "WSTG-INPV:SQL Injection",
         severity: "critical",
-        check: "sqli_probe({ requestId, param }) 를 1회 실행한다 — quote 에러 시그니처와 boolean 산술 차등을 한 번에 시험한다. SQL 에러 문자열 또는 true/false 응답 차등이면 SQL 인젝션 확정: critical.",
+        check: "sqli_probe({ requestId, param }) 를 1회 실행한다 — quote 에러 시그니처와 boolean 산술 차등을 한 번에 시험한다. sqli:true 이면 SQL 인젝션 확정: critical. DB 이름이나 DB 고유 형식의 에러가 따옴표를 넣었을 때만 나오거나 응답 차이가 반복해도 조건을 따라갈 때만 true 다.",
     },
     VulnCheck {
         id: "nosqli",
         owasp: "WSTG-INPV:NoSQL / Cypher Injection",
         severity: "critical",
-        check: "nosqli_probe({ requestId, param }) 를 1회 실행한다 — 백엔드가 Mongo/Neo4j 로 보이면 sqli_probe 대신 이것을 쓴다. param[$ne] vs param[$eq] 차등과 파서 에러 시그니처로 판정한다.",
+        check: "nosqli_probe({ requestId, param }) 를 1회 실행한다 — 백엔드가 Mongo/Neo4j 로 보이면 sqli_probe 대신 이것을 쓴다. param[$ne] 와 param[$eq] 의 차이가 반복해도 조건을 따라가는지와 드라이버 에러 시그니처로 판정한다.",
     },
     VulnCheck {
         id: "pathwrite",
@@ -106,7 +106,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "jwt",
         owasp: "WSTG-SESS:JWT Weaknesses",
         severity: "high",
-        check: "요청이 Authorization Bearer 나 바디에 JWT(eyJ 로 시작하는 3분절 토큰)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 캡처된 토큰을 오프라인으로만 분석하고 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 critical, HS256 계열은 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 과 jku/x5u 외부 키 URL 과 내장 jwk 헤더와 exp 누락이나 과도하게 긴 수명과 민감한 클레임도 함께 보고한다.",
+        check: "요청이 Authorization Bearer 나 바디에 JWT(eyJ 로 시작하는 3분절 토큰)를 담고 있으면 jwt_probe({ requestId }) 를 1회 실행한다. 캡처된 토큰을 오프라인으로만 분석하고 아무것도 전송하지 않으므로 loopback/lab 게이트와 무관하게 동작한다. alg 가 none 이거나 비어 있으면 서명 스트리핑 critical, HS256 계열은 내장 약한 시크릿 사전으로 오프라인 HMAC 검사를 하고 하나라도 맞으면 시크릿 복구 critical 로 확정한다. kid 경로 traversal 과 jku/x5u 외부 키 URL 과 내장 jwk 헤더와 exp 누락이나 과도하게 긴 수명과 민감한 클레임은 candidate 다. HMAC 토큰의 키 혼동은 같은 사이트에 공개키나 비대칭 토큰이 보일 때만 candidate 다. 토큰 발견은 사이트마다 토큰 종류별로 한 건이다.",
     },
     VulnCheck {
         id: "graphql",
@@ -118,7 +118,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "race",
         owasp: "WSTG-BUSL:Race Condition / TOCTOU",
         severity: "high",
-        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사해 2xx 성공이 2건 이상이면 TOCTOU 경쟁 확정(high/critical 후보). 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
+        check: "쿠폰·잔액이체·투표·한정구매처럼 1회만 적용돼야 하는 상태변경 엔드포인트면 race_probe({ requestId }) 를 1회 실행한다. 같은 요청을 동시에 여러 번 발사하고 잔액이나 개수나 목록이 두 번 이상 바뀐 흔적이 있을 때만 vulnerable:true 다. 성공 응답이 여러 건인 것만으로는 candidate 다. 동시발사는 loopback/lab 타겟에서만 작동하고 운영 타겟이면 전송 없이 미검증으로 기록한다.",
     },
     VulnCheck {
         id: "file_upload",
