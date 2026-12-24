@@ -122,6 +122,9 @@ pub fn build_request_spec(
     mods: Option<&Mods>,
 ) -> Result<RequestSpec, String> {
     let stored = base_request(store, request_id, mods)?;
+    if mods.is_none_or(|m| m.body.is_none()) {
+        stored.check_body_is_whole()?;
+    }
 
     let url = mods.and_then(|m| m.url.clone()).unwrap_or(stored.url);
     let method = mods
@@ -268,6 +271,34 @@ mod tests {
             1_700_000_000_000,
         );
         store
+    }
+
+    #[test]
+    fn a_request_whose_body_was_left_out_is_not_sent_without_it() {
+        let mut store = TrafficStore::default();
+        let upload = |id: &str, bytes: usize| StoredRequest {
+            request_id: id.to_owned(),
+            url: "https://a.test/upload".to_owned(),
+            method: "POST".to_owned(),
+            request_post_data: Some("x".repeat(bytes)),
+            ..StoredRequest::default()
+        };
+        let whole = rever_core::traffic::MAX_IMPORTED_BODY_BYTES;
+        store.import_requests(vec![upload("har:a:0", whole), upload("har:a:1", 1)]);
+        assert!(build_request_spec(&store, Some("har:a:0"), None).is_ok());
+        let error = build_request_spec(&store, Some("har:a:1"), None).unwrap_err();
+        assert!(error.contains("har:a:1 was not kept whole"), "{error}");
+        // Changes of other parts do not bring the body back, a body of the caller does.
+        let mut mods = Mods {
+            method: Some("PUT".to_owned()),
+            ..Mods::default()
+        };
+        assert!(build_request_spec(&store, Some("har:a:1"), Some(&mods)).is_err());
+        for body in [Some("y".to_owned()), None] {
+            mods.body = Some(body.clone());
+            let spec = build_request_spec(&store, Some("har:a:1"), Some(&mods)).unwrap();
+            assert_eq!(spec.body, body);
+        }
     }
 
     #[test]

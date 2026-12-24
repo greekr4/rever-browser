@@ -6,13 +6,14 @@
 //! "now" is passed in. Body sizes are counted in UTF-16 code units, as
 //! JavaScript's `string.length` does, so the limits cut where the TypeScript cuts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::call_kind::{CallKind, call_kind};
+use crate::secret_scan::mask_body_secrets;
 
 pub const MAX_ENTRIES: usize = 500;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
@@ -32,9 +33,23 @@ pub const MAX_BINARY_BODY_BYTES: usize = MAX_BODY_CHARS / 4 * 3;
 /// Cap frames per request so a single long-lived socket can't grow unbounded
 /// even while its request stays inside the ring buffer.
 pub const MAX_WS_FRAMES_PER_REQUEST: usize = 2000;
+/// Budget for the payloads of all WebSocket frames together, in bytes held; past it the
+/// oldest frames of the socket that holds the most are dropped. The frame that just came
+/// does not count, so a huge one does not push out the frames of every other socket.
+pub const MAX_TOTAL_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// What the frames may hold after the system reported memory pressure: see
+/// [`TrafficStore::release_bodies`].
+pub const PRESSURE_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONSOLE: usize = 1000;
+/// A longer console line is cut to this many bytes; its end says how long it was.
+pub const MAX_CONSOLE_TEXT_BYTES: usize = 64 * 1024;
+/// How the end of a cut console line starts.
+const CONSOLE_CUT: &str = "… [cut, the whole line had ";
 pub const MAX_EXCEPTIONS: usize = 200;
 pub const MAX_IMPORTED: usize = 5_000;
+/// Budget for the bodies of all imported requests together, in bytes held; a body that
+/// does not fit is left out (its row stays and is marked).
+pub const MAX_IMPORTED_BODY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PENDING_EXTRA_RESPONSE_HEADERS: usize = 1000;
 
 /// Capture order, like the JavaScript object it replaces: setting a name that
@@ -102,6 +117,21 @@ pub struct StoredRequest {
     /// outside caller sees no bodies, headers or query of it. Never cleared.
     #[serde(skip)]
     pub user_held: bool,
+}
+
+impl StoredRequest {
+    /// An error when the store cut or left out the request body: sent without it, or with a
+    /// part of it, this would be another request, and the answer no answer to this one.
+    pub fn check_body_is_whole(&self) -> Result<(), String> {
+        if self.request_post_data_truncated != Some(true) {
+            return Ok(());
+        }
+        Err(format!(
+            "the body of request {} was not kept whole, so it cannot be sent again as it was: \
+             pass a body of your own if this tool takes one, or pick another request",
+            self.request_id
+        ))
+    }
 }
 
 /// A partial update keyed by request id: `None` fields leave the stored value alone.
@@ -203,6 +233,28 @@ pub struct ConsoleEntry {
     pub user_held: bool,
 }
 
+impl ConsoleEntry {
+    /// Masks the secrets of a line the store cut, for a caller outside the app. The note
+    /// about the cut keeps it from reading as a form or base64, and without its end it is no
+    /// JSON either: as other text it would show secrets the whole line hid. So it is masked
+    /// without the note, and then JSON in it once more, up to its last whole value.
+    pub fn mask_cut_text(&mut self) {
+        // Only a cut line is longer than the limit.
+        if self.text.len() <= MAX_CONSOLE_TEXT_BYTES {
+            return;
+        }
+        let Some(note) = self.text.rfind(CONSOLE_CUT) else {
+            return;
+        };
+        let note = self.text.split_off(note);
+        let mut text = mask_body_secrets(&self.text).into_owned();
+        if let Some((from, to, json)) = cut_json(&text) {
+            text.replace_range(from..to, &mask_body_secrets(&json));
+        }
+        self.text = text + &note;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeException {
@@ -215,6 +267,30 @@ pub struct RuntimeException {
     /// Added while the user held a tab: a caller outside the app never sees it.
     #[serde(skip)]
     pub user_held: bool,
+}
+
+/// What the store has of one socket's frames.
+#[derive(Default)]
+struct SocketFrames {
+    /// Oldest first. A view holds them weakly: what goes here is gone there too.
+    frames: VecDeque<Arc<WsFrame>>,
+    /// The bytes of their payloads.
+    bytes: usize,
+    /// How many older ones went for a limit.
+    dropped: usize,
+}
+
+impl SocketFrames {
+    /// Returns the bytes that are free now.
+    fn drop_oldest(&mut self) -> usize {
+        let Some(oldest) = self.frames.pop_front() else {
+            return 0;
+        };
+        let freed = oldest.payload_data.len();
+        self.bytes -= freed;
+        self.dropped += 1;
+        freed
+    }
 }
 
 struct PendingExtraHeaders {
@@ -234,7 +310,7 @@ pub struct TrafficStore {
     entries: HashMap<String, Arc<StoredRequest>>,
     // In UTF-16 code units, like the per-body cap.
     total_body_bytes: usize,
-    ws_frames: HashMap<String, VecDeque<WsFrame>>,
+    ws_frames: HashMap<String, SocketFrames>,
     console_logs: VecDeque<ConsoleEntry>,
     runtime_exceptions: VecDeque<RuntimeException>,
     /// Set while the user holds any tab: see [`TrafficStore::set_console_held`].
@@ -390,7 +466,11 @@ impl TrafficStore {
     /// held fit [`PRESSURE_BODY_BYTES`]. A row the user holds keeps its body, request
     /// bodies stay (a replay needs them), and a row keeps its metadata with
     /// [`RELEASED_BODY`] where its body was. Returns how many bodies went.
+    ///
+    /// WebSocket frames go too, down to [`PRESSURE_WS_FRAME_BYTES`], but not those of a
+    /// row the user holds.
     pub fn release_bodies(&mut self) -> usize {
+        self.drop_frames(PRESSURE_WS_FRAME_BYTES, None);
         self.empty_bodies(PRESSURE_BODY_BYTES, true)
     }
 
@@ -465,24 +545,58 @@ impl TrafficStore {
 
     // ── WebSocket frames ────────────────────────────────────────────────────
 
-    pub fn append_ws_frame(&mut self, request_id: &str, frame: WsFrame) {
+    pub fn append_ws_frame(&mut self, request_id: &str, mut frame: WsFrame) {
         // A socket whose entry left the ring keeps no frames: they could never be freed.
         if !self.entries.contains_key(request_id) {
             return;
         }
-        let frames = self.ws_frames.entry(request_id.to_owned()).or_default();
-        frames.push_back(frame);
-        if frames.len() > MAX_WS_FRAMES_PER_REQUEST {
-            frames.pop_front();
+        // The text made from a binary payload can hold twice its length.
+        frame.payload_data.shrink_to_fit();
+        let new = frame.payload_data.len();
+        let socket = self.ws_frames.entry(request_id.to_owned()).or_default();
+        socket.bytes += new;
+        socket.frames.push_back(Arc::new(frame));
+        if socket.frames.len() > MAX_WS_FRAMES_PER_REQUEST {
+            socket.drop_oldest();
+        }
+        self.drop_frames(MAX_TOTAL_WS_FRAME_BYTES, Some((request_id, new)));
+    }
+
+    /// Drop the oldest frame of the socket that can give the most, again and again, until
+    /// all that can go fits `budget`. After an append `newest` is its socket and size: that
+    /// frame stays. Without it (memory pressure) the frames of a row the user holds stay,
+    /// and the other sockets do not pay for them.
+    fn drop_frames(&mut self, budget: usize, newest: Option<(&str, usize)>) {
+        let entries = &self.entries;
+        // The bytes a socket can give.
+        let spare = |id: &str, socket: &SocketFrames| match newest {
+            Some((appended, new)) if appended == id => socket.bytes - new,
+            None if entries.get(id).is_some_and(|entry| entry.user_held) => 0,
+            _ => socket.bytes,
+        };
+        let sockets = self.ws_frames.iter();
+        let mut held: usize = sockets.map(|(id, socket)| spare(id, socket)).sum();
+        while held > budget {
+            let sockets = self.ws_frames.iter_mut();
+            let Some((_, largest)) = sockets.max_by_key(|(id, socket)| spare(id, socket)) else {
+                return;
+            };
+            held -= largest.drop_oldest();
         }
     }
 
+    /// How many older frames of a socket went for one of the limits.
+    pub fn ws_frames_dropped(&self, request_id: &str) -> usize {
+        let socket = self.ws_frames.get(request_id);
+        socket.map_or(0, |socket| socket.dropped)
+    }
+
     /// Oldest first; with `since`, only frames at or after that timestamp.
-    pub fn ws_frames(&self, request_id: &str, since: Option<u64>) -> Vec<&WsFrame> {
+    pub fn ws_frames(&self, request_id: &str, since: Option<u64>) -> Vec<&Arc<WsFrame>> {
         self.ws_frames
             .get(request_id)
             .into_iter()
-            .flatten()
+            .flat_map(|socket| &socket.frames)
             .filter(|frame| since.is_none_or(|since| frame.timestamp >= since))
             .collect()
     }
@@ -509,6 +623,15 @@ impl TrafficStore {
 
     pub fn append_console(&mut self, mut entry: ConsoleEntry) {
         entry.user_held |= self.console_held;
+        let whole = entry.text.len();
+        if whole > MAX_CONSOLE_TEXT_BYTES {
+            entry
+                .text
+                .truncate(entry.text.floor_char_boundary(MAX_CONSOLE_TEXT_BYTES));
+            entry.text.push_str(&format!("{CONSOLE_CUT}{whole} bytes]"));
+            // truncate keeps the whole allocation.
+            entry.text.shrink_to_fit();
+        }
         self.console_logs.push_back(entry);
         if self.console_logs.len() > MAX_CONSOLE {
             self.console_logs.pop_front();
@@ -550,7 +673,10 @@ impl TrafficStore {
 
     // ── Imported captures (import_har) ──────────────────────────────────────
 
-    pub fn import_requests(&mut self, requests: Vec<StoredRequest>) {
+    /// Returns how many bodies were left out for [`MAX_IMPORTED_BODY_BYTES`], those of
+    /// earlier imports included.
+    pub fn import_requests(&mut self, requests: Vec<StoredRequest>) -> usize {
+        let new: HashSet<String> = requests.iter().map(|r| r.request_id.clone()).collect();
         for mut request in requests {
             if request.response_body.as_mut().is_some_and(cap_body) {
                 request.response_body_truncated = Some(true);
@@ -566,6 +692,41 @@ impl TrafficStore {
             };
             self.imported.remove(&oldest);
         }
+        self.fit_imported_bodies(&new)
+    }
+
+    /// Leave out the bodies that do not fit [`MAX_IMPORTED_BODY_BYTES`]; their rows stay and
+    /// are marked. The rows of the `new` import come first and in their order, then the
+    /// others from the newest back. Request bodies go before all response bodies: a replay
+    /// needs them.
+    fn fit_imported_bodies(&mut self, new: &HashSet<String>) -> usize {
+        let (mut held, mut left_out) = (0, 0);
+        for requests in [true, false] {
+            let order = self.import_order.iter();
+            let others = order.clone().rev().filter(|id| !new.contains(*id));
+            for id in order.filter(|id| new.contains(*id)).chain(others) {
+                let Some(entry) = self.imported.get_mut(id) else {
+                    continue;
+                };
+                let (body, truncated) = if requests {
+                    (
+                        &mut entry.request_post_data,
+                        &mut entry.request_post_data_truncated,
+                    )
+                } else {
+                    (&mut entry.response_body, &mut entry.response_body_truncated)
+                };
+                let bytes = body.as_ref().map_or(0, String::len);
+                if held + bytes <= MAX_IMPORTED_BODY_BYTES {
+                    held += bytes;
+                } else {
+                    *body = None;
+                    *truncated = Some(true);
+                    left_out += 1;
+                }
+            }
+        }
+        left_out
     }
 
     pub fn clear_imports(&mut self) {
@@ -665,6 +826,46 @@ pub(crate) fn utf16_prefix_len(text: &str, units: usize) -> usize {
         .map_or(text.len(), |(at, _)| at)
 }
 
+/// The JSON, or the JSON lines, in a text that was cut: where it is, and what it says up to
+/// its last whole value with what is open there closed. JSON may start behind a guard
+/// (`)]}'`), a call (`cb({`) or a word. A cut inside of it leaves the rest of the text out,
+/// since what holds that rest can make it a secret. `None` when that is no JSON.
+fn cut_json(text: &str) -> Option<(usize, usize, String)> {
+    let from = text.find(['{', '['])?;
+    let mut open = Vec::new();
+    // Where the last whole value ends, and how many brackets are open there.
+    let mut whole = (from, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, byte) in text.bytes().enumerate().skip(from) {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' => {
+                open.push(if byte == b'{' { '}' } else { ']' });
+                whole = (at + 1, open.len());
+            }
+            b'}' | b']' => {
+                open.pop()?;
+                whole = (at + 1, open.len());
+            }
+            b',' if !open.is_empty() => whole = (at, open.len()),
+            _ => {}
+        }
+    }
+    let (end, depth) = whole;
+    let closed: String = text[from..end]
+        .chars()
+        .chain(open[..depth].iter().rev().copied())
+        .collect();
+    let values = serde_json::Deserializer::from_str(&closed).into_iter::<serde::de::IgnoredAny>();
+    for value in values {
+        value.ok()?;
+    }
+    Some((from, if depth == 0 { end } else { text.len() }, closed))
+}
+
 /// Truncates a body longer than `MAX_BODY_CHARS`; true when it cut.
 fn cap_body(body: &mut String) -> bool {
     // UTF-16 never needs more units than UTF-8 needs bytes, so a body this
@@ -744,6 +945,10 @@ fn scan<'a, T: std::borrow::Borrow<StoredRequest>>(
     }
     result
 }
+
+/// How the id of a row starts that the request hook noted: the app answered or held the
+/// request itself. A request that went out has an id of the engine's.
+pub const HOOK_ID: &str = "servo-";
 
 /// Servo's fetch destination (its Debug name) → the CDP `Network.ResourceType`
 /// names the rest of rever filters on.
@@ -2257,6 +2462,255 @@ mod tests {
         assert!(store.ws_frames("wsClear", None).is_empty());
     }
 
+    /// A store with these sockets, each with an entry of its own.
+    fn sockets(ids: &[&str]) -> TrafficStore {
+        let mut store = TrafficStore::default();
+        for id in ids {
+            store.upsert(request(id, "wss://a.test/socket", "GET"), 1);
+        }
+        store
+    }
+
+    /// Append a frame of `bytes` bytes that starts with its number.
+    fn append_sized(store: &mut TrafficStore, id: &str, n: u64, bytes: usize) {
+        let mut payload = n.to_string();
+        payload.push_str(&"-".repeat(bytes - payload.len()));
+        store.append_ws_frame(id, frame(WsDirection::Received, &payload, n));
+    }
+
+    /// The number and the size of each frame a socket has.
+    fn sizes(store: &TrafficStore, id: &str) -> Vec<(u64, usize)> {
+        let frames = store.ws_frames(id, None).into_iter();
+        frames
+            .map(|f| (f.timestamp, f.payload_data.len()))
+            .collect()
+    }
+
+    /// The bytes of all frame payloads, as the store counts them.
+    fn frame_bytes(store: &TrafficStore) -> usize {
+        store.ws_frames.values().map(|socket| socket.bytes).sum()
+    }
+
+    const MB: usize = 1024 * 1024;
+
+    #[test]
+    fn frames_over_the_byte_budget_drop_the_oldest_of_the_largest_socket() {
+        let mut store = sockets(&["small", "large"]);
+        for n in 0..3 {
+            append_sized(&mut store, "small", n, MB);
+        }
+        for n in 0..40 {
+            append_sized(&mut store, "large", n, MB);
+        }
+        // The small socket is older and keeps every frame.
+        assert_eq!(sizes(&store, "small"), [(0, MB), (1, MB), (2, MB)]);
+        let kept: Vec<_> = (10..40).map(|n| (n, MB)).collect();
+        assert_eq!(sizes(&store, "large"), kept);
+        // The budget and the frame that just came.
+        assert_eq!(frame_bytes(&store), MAX_TOTAL_WS_FRAME_BYTES + MB);
+        // A frame of the small socket makes the large one give way too.
+        append_sized(&mut store, "small", 3, MB);
+        assert_eq!(sizes(&store, "small").len(), 4);
+        assert_eq!(sizes(&store, "large"), kept[1..]);
+        // Each socket knows how many of its own went.
+        let dropped = ["small", "large", "none"].map(|id| store.ws_frames_dropped(id));
+        assert_eq!(dropped, [0, 11, 0]);
+    }
+
+    #[test]
+    fn one_huge_frame_is_kept_whole() {
+        let huge = MAX_TOTAL_WS_FRAME_BYTES + 1;
+        let mut store = sockets(&["chat", "files"]);
+        append_sized(&mut store, "chat", 0, MB);
+        append_sized(&mut store, "files", 1, huge);
+        assert_eq!(sizes(&store, "files"), [(1, huge)]);
+        // The other socket keeps its frames, and with its next one the huge frame goes.
+        assert_eq!(sizes(&store, "chat"), [(0, MB)]);
+        append_sized(&mut store, "chat", 2, 10);
+        assert!(sizes(&store, "files").is_empty());
+        assert_eq!(sizes(&store, "chat"), [(0, MB), (2, 10)]);
+    }
+
+    #[test]
+    fn a_huge_frame_does_not_make_its_socket_the_largest() {
+        let mut store = sockets(&["chat", "files"]);
+        for n in 0..33 {
+            append_sized(&mut store, "files", n, MB);
+        }
+        append_sized(&mut store, "chat", 0, 10);
+        append_sized(&mut store, "chat", 1, 40 * MB);
+        assert_eq!(sizes(&store, "chat"), [(0, 10), (1, 40 * MB)]);
+        assert_eq!(sizes(&store, "files").len(), 31);
+    }
+
+    #[test]
+    fn frame_bytes_are_zero_after_clear() {
+        let mut store = sockets(&["a", "b"]);
+        append_sized(&mut store, "a", 0, MB);
+        append_sized(&mut store, "b", 1, MB);
+        assert_eq!(frame_bytes(&store), 2 * MB);
+        store.clear();
+        assert_eq!(frame_bytes(&store), 0);
+    }
+
+    #[test]
+    fn memory_pressure_frees_frames_but_not_of_held_requests() {
+        let mut store = sockets(&["held", "plain"]);
+        store.upsert(
+            RequestPatch {
+                request_id: "held".into(),
+                user_held: Some(true),
+                ..RequestPatch::default()
+            },
+            1,
+        );
+        for n in 0..3 {
+            append_sized(&mut store, "held", n, MB);
+        }
+        for n in 0..10 {
+            append_sized(&mut store, "plain", n, MB / 2);
+        }
+        // Frames are no bodies: the answer counts only those.
+        assert_eq!(store.release_bodies(), 0);
+        assert_eq!(sizes(&store, "held"), [(0, MB), (1, MB), (2, MB)]);
+        let kept: Vec<_> = (2..10).map(|n| (n, MB / 2)).collect();
+        assert_eq!(sizes(&store, "plain"), kept);
+        // The rows themselves stay.
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn a_socket_does_not_pay_for_the_frames_of_a_held_one() {
+        let mut store = sockets(&["held", "plain"]);
+        let mut hold = request("held", "wss://a.test/socket", "GET");
+        hold.user_held = Some(true);
+        store.upsert(hold, 1);
+        for n in 0..5 {
+            append_sized(&mut store, "held", n, MB);
+        }
+        append_sized(&mut store, "plain", 0, MB);
+        store.release_bodies();
+        // The held frames alone are over the limit, the other socket is far below it.
+        assert_eq!(sizes(&store, "held").len(), 5);
+        assert_eq!(sizes(&store, "plain"), [(0, MB)]);
+    }
+
+    #[test]
+    fn frame_bytes_match_the_frames_after_random_changes() {
+        let mut store = TrafficStore::default();
+        // A fixed sequence (xorshift), so a failure comes again.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let (mut pads, mut most) = (0, 0);
+        for step in 0..4000 {
+            let id = format!("ws-{}", next(8));
+            match next(400) {
+                0 => store.clear(),
+                1..=3 => {
+                    store.release_bodies();
+                    let held = |id: &String| store.get(id).is_some_and(|row| row.user_held);
+                    let free: usize = store
+                        .ws_frames
+                        .iter()
+                        .filter(|(id, _)| !held(id))
+                        .map(|(_, socket)| socket.bytes)
+                        .sum();
+                    assert!(free <= PRESSURE_WS_FRAME_BYTES, "step {step}");
+                }
+                // Other rows push the sockets out of the ring.
+                4..=23 => {
+                    for _ in 0..60 {
+                        pads += 1;
+                        store.upsert(request(&format!("pad-{pads}"), "https://a.test/", "GET"), 1);
+                    }
+                }
+                24..=83 => {
+                    let mut patch = request(&id, "wss://a.test/socket", "GET");
+                    patch.user_held = (next(16) == 0).then_some(true);
+                    store.upsert(patch, 1);
+                }
+                _ => {
+                    let bytes = 20 + next(900_000) as usize;
+                    append_sized(&mut store, &id, step, bytes);
+                }
+            }
+            for (id, socket) in &store.ws_frames {
+                let sizes = socket.frames.iter().map(|frame| frame.payload_data.len());
+                assert_eq!(socket.bytes, sizes.sum::<usize>(), "{id} at step {step}");
+            }
+            // The budget and one frame.
+            assert!(frame_bytes(&store) <= MAX_TOTAL_WS_FRAME_BYTES + 900_020);
+            most = most.max(frame_bytes(&store));
+        }
+        // The run did reach the budget.
+        assert!(most > MAX_TOTAL_WS_FRAME_BYTES, "{most}");
+    }
+
+    #[test]
+    fn a_long_console_line_is_cut_on_a_character_border() {
+        let mut store = TrafficStore::default();
+        // A Korean syllable has three bytes, so the limit falls inside one.
+        let whole = "\u{d55c}".repeat(MAX_CONSOLE_TEXT_BYTES);
+        store.append_console(console(1, "log", &whole));
+        let fits = "a".repeat(MAX_CONSOLE_TEXT_BYTES);
+        store.append_console(console(2, "log", &fits));
+        let lines = store.console_since(None);
+        let text = &lines[0].text;
+        let kept = "\u{d55c}".repeat(MAX_CONSOLE_TEXT_BYTES / 3);
+        assert_eq!(
+            text.strip_prefix(&kept),
+            Some(format!("… [cut, the whole line had {} bytes]", whole.len()).as_str())
+        );
+        // The rest of its memory is given back.
+        assert!(text.capacity() < MAX_CONSOLE_TEXT_BYTES + 100);
+        assert_eq!(lines[1].text, fits);
+    }
+
+    #[test]
+    fn a_cut_console_line_hides_the_secrets_the_whole_line_hid() {
+        // Each secret is one the masking finds only in a text it can read as a whole.
+        let filler = "x".repeat(MAX_CONSOLE_TEXT_BYTES);
+        let form = "x%20".repeat(MAX_CONSOLE_TEXT_BYTES / 4);
+        for line in [
+            format!(r#"{{"a":[{{"name":"password","value":"hunter2"}}],"b":"{filler}"}}"#),
+            format!(")]}}'\n{{\"session\":{{\"id\":\"hunter2\"}},\"b\":\"{filler}\"}}"),
+            format!(r#"cb({{"session":{{"id":"hunter2"}},"b":"{filler}"}});"#),
+            format!(r#"{{"session":{{"id":"hunter2"}},"b":["\\\"]",{{"c":"{filler}"}}]}}"#),
+            format!("{{\"session\":{{\"id\":\"hunter2\"}}}}\n{{\"b\":\"{filler}\"}}"),
+            format!("user=kim&password=hunter2&note={form}"),
+        ] {
+            let start = &line[..60];
+            let whole = mask_body_secrets(&line);
+            assert!(!whole.contains("hunter2"), "the whole line: {start}");
+            let mut store = TrafficStore::default();
+            store.append_console(console(1, "log", &line));
+            let mut entry = store.console_since(None)[0].clone();
+            assert!(entry.text.contains("hunter2"));
+            entry.mask_cut_text();
+            assert!(!entry.text.contains("hunter2"), "{start}");
+            assert!(entry.text.contains("****"), "{start}");
+            let note = format!("{CONSOLE_CUT}{} bytes]", line.len());
+            assert!(entry.text.ends_with(&note), "{start}");
+        }
+        // A text with other brackets keeps all of what the cut left.
+        for line in [
+            format!("[vite] a, b{filler}"),
+            format!("[42] a, \"{filler}"),
+            format!("a[0]=x&b={filler}"),
+        ] {
+            let mut store = TrafficStore::default();
+            store.append_console(console(1, "log", &line));
+            let mut entry = store.console_since(None)[0].clone();
+            entry.mask_cut_text();
+            assert_eq!(entry, *store.console_since(None)[0]);
+        }
+    }
+
     #[test]
     fn stores_console_logs_and_filters_by_since() {
         let mut store = TrafficStore::default();
@@ -2491,6 +2945,74 @@ mod tests {
         store.import_requests((0..5_001).map(|i| imp(&format!("har:b:{i}"))).collect());
         assert!(store.get("har:b:0").is_none());
         assert!(store.get("har:b:5000").is_some());
+    }
+
+    #[test]
+    fn an_import_over_the_budget_keeps_every_row_and_marks_the_cut_bodies() {
+        let mut store = TrafficStore::default();
+        let row = |id: &str| StoredRequest {
+            request_post_data: Some("a=1".into()),
+            response_body: Some("x".repeat(MAX_BODY_CHARS)),
+            ..imp(id)
+        };
+        let left_out = store.import_requests((0..18).map(|n| row(&format!("har:a:{n}"))).collect());
+        assert_eq!((store.import_count(), left_out), (18, 3));
+        // What each row has: (request body, its mark, response body, its mark).
+        let kept = |store: &TrafficStore, id: &str| {
+            let row = store.get(id).unwrap();
+            (
+                row.request_post_data.is_some(),
+                row.request_post_data_truncated,
+                row.response_body.is_some(),
+                row.response_body_truncated,
+            )
+        };
+        let whole = (true, None, true, None);
+        let cut = (true, None, false, Some(true));
+        // The request bodies take a few bytes, so one response less than 16 fits.
+        for n in 0..18 {
+            let expected = if n < 15 { whole } else { cut };
+            assert_eq!(kept(&store, &format!("har:a:{n}")), expected, "row {n}");
+        }
+        // The next import has its bodies, and an old one makes room for it.
+        assert_eq!(store.import_requests(vec![row("har:b:0")]), 1);
+        assert_eq!(kept(&store, "har:b:0"), whole);
+        assert_eq!(kept(&store, "har:a:0"), cut);
+        assert_eq!(kept(&store, "har:a:1"), whole);
+        // So has one that puts new rows in the place of old ones.
+        assert_eq!(store.import_requests(vec![row("har:a:0")]), 1);
+        assert_eq!(kept(&store, "har:a:0"), whole);
+        assert_eq!(kept(&store, "har:a:1"), cut);
+        assert_eq!(kept(&store, "har:b:0"), whole);
+        let held: usize = store
+            .imported
+            .values()
+            .flat_map(|row| [&row.request_post_data, &row.response_body])
+            .flatten()
+            .map(String::len)
+            .sum();
+        assert!(held <= MAX_IMPORTED_BODY_BYTES, "{held}");
+    }
+
+    #[test]
+    fn an_imported_request_body_over_the_budget_is_marked_too() {
+        let mut store = TrafficStore::default();
+        store.import_requests(vec![
+            StoredRequest {
+                request_post_data: Some("x".repeat(MAX_IMPORTED_BODY_BYTES + 1)),
+                response_body: Some("{}".into()),
+                ..imp("har:a:0")
+            },
+            imp("har:a:1"),
+        ]);
+        let row = store.get("har:a:0").unwrap();
+        assert_eq!(row.request_post_data, None);
+        assert_eq!(row.request_post_data_truncated, Some(true));
+        assert_eq!(row.response_body.as_deref(), Some("{}"));
+        // A row that never had a body is not marked.
+        let row = store.get("har:a:1").unwrap();
+        assert_eq!(row.request_post_data_truncated, None);
+        assert_eq!(row.response_body_truncated, None);
     }
 
     #[test]

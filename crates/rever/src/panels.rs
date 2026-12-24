@@ -1,12 +1,13 @@
 //! The panel crates' views and stores as this app holds them, and what they ask of
 //! the app: storage, script evaluation in the page, the egress IP, the page's sockets.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, Context, Entity, Task, prelude::*};
+use gpui::{App, ClipboardItem, Context, Entity, Task, prelude::*};
 use rever_core::address::address_or_search;
-use rever_core::traffic::TrafficStore;
+use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_formats::console_format::EvalReply;
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_client::{ClientHost, ClientPanel, ClientStore, ShelfFiles};
@@ -21,6 +22,7 @@ use rever_ui_history::{HistoryCleared, OpenUrl};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{CaretMoved, Edited, Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
+use rever_ui_menus::page_event_toast::{PageEvent, UserFile};
 use rever_ui_repeater::repeater_panel::{RepeaterPanel, RepeaterSender};
 use rever_ui_repeater::text_area::TextArea;
 use rever_ui_repeater::ws_repeater_panel::WsRepeaterPanel;
@@ -43,6 +45,7 @@ use servo::JSValue;
 
 use crate::app::{Browser, data_dir};
 use crate::bridge;
+use crate::copy_curl::request_as_curl;
 use crate::storage_host::StorageBridge;
 
 /// The interface's own settings file in the shared data folder. The Electron app keeps
@@ -57,27 +60,73 @@ const APIMAP_VIEW: &str = "rev:apimap-view";
 // switch started off, so it is ignored.
 const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static-v2";
 
+/// How many agents of an API scan run at once, as the user last typed it. Empty is the
+/// number a scan starts with.
+const SCAN_AGENTS: &str = "rev:scan-agents";
+
 /// The folder of the data dir the Client shelf keeps one file per site in.
 const CLIENT_SHELF_DIR: &str = "client-shelf";
 
 /// How long the Client shelf waits for a response.
 const NATIVE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn open_storage(persist: bool) -> Rc<dyn Storage> {
+/// Shows a notice in the window's corner.
+pub(crate) type Tell = Rc<dyn Fn(PageEvent)>;
+
+fn open_storage(persist: bool, tell: Tell) -> Rc<dyn Storage> {
     if !persist {
         return Rc::new(MemoryStorage::new());
     }
-    let path = data_dir().join(STORAGE_FILE);
-    match FileStorage::open(&path) {
-        Ok(storage) => Rc::new(storage),
-        Err(error) => {
-            // The unreadable file is left as it is; this run keeps its settings in memory.
-            eprintln!(
-                "rever: {}: {error}; history, bookmarks and settings are not saved in this run",
-                path.display()
-            );
-            Rc::new(MemoryStorage::new())
+    let storage = FileStorage::open(data_dir().join(STORAGE_FILE));
+    Rc::new(Watched::new(storage, UserFile::Settings, tell))
+}
+
+/// A storage that tells the user what goes wrong with its file. Most of its callers have
+/// nowhere to show an error.
+struct Watched<S> {
+    storage: S,
+    what: UserFile,
+    tell: Tell,
+    /// The last save failed. The user knows, so the next ones that fail are quiet.
+    failing: Cell<bool>,
+}
+
+impl<S: Storage> Watched<S> {
+    fn new(storage: S, what: UserFile, tell: Tell) -> Self {
+        Self {
+            storage,
+            what,
+            tell,
+            failing: Cell::new(false),
         }
+    }
+
+    fn told(&self, saved: std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(file) = self.storage.take_set_aside() {
+            let what = self.what;
+            (self.tell)(PageEvent::Unreadable { what, file });
+        }
+        let failed_before = self.failing.replace(saved.is_err());
+        if let (Err(error), false) = (&saved, failed_before) {
+            (self.tell)(PageEvent::NotSaved {
+                error: error.to_string(),
+            });
+        }
+        saved
+    }
+}
+
+impl<S: Storage> Storage for Watched<S> {
+    fn get(&self, key: &str) -> Option<String> {
+        self.storage.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+        self.told(self.storage.set(key, value))
+    }
+
+    fn remove(&self, key: &str) -> std::io::Result<()> {
+        self.told(self.storage.remove(key))
     }
 }
 
@@ -118,6 +167,7 @@ pub(crate) struct Stores {
     pub history: Entity<HistoryStore>,
     pub bookmarks: Entity<BookmarksStore>,
     pub storage: Rc<dyn Storage>,
+    pub tell: Tell,
     /// The Client shelf: the API of each site, read back from the data folder.
     pub client: Entity<ClientStore>,
     /// The request the Client shelf's editor holds, and its responses.
@@ -127,8 +177,8 @@ pub(crate) struct Stores {
 impl Stores {
     /// `persist` false keeps history, bookmarks, settings and the Client shelf in
     /// memory only.
-    pub fn new(traffic: Arc<Mutex<TrafficStore>>, persist: bool, cx: &mut App) -> Self {
-        let storage = open_storage(persist);
+    pub fn new(traffic: Arc<Mutex<TrafficStore>>, persist: bool, tell: Tell, cx: &mut App) -> Self {
+        let storage = open_storage(persist, tell.clone());
         let boxed = || Box::new(HistoryStorage(storage.clone()));
         let shelf_files = persist.then(|| ShelfFiles::new(data_dir().join(CLIENT_SHELF_DIR)));
         Self {
@@ -137,6 +187,7 @@ impl Stores {
             history: cx.new(|_| HistoryStore::new(boxed())),
             bookmarks: cx.new(|_| BookmarksStore::new(boxed())),
             storage: storage.clone(),
+            tell,
             client: cx.new(|_| ClientStore::new(shelf_files)),
             client_editor: cx.new(|_| RepeaterStore::new()),
         }
@@ -153,6 +204,7 @@ pub(crate) struct Views {
     pub redteam_target: Entity<TextInput>,
     /// The page-budget field of the Red Team dialog.
     pub redteam_pages: Entity<TextInput>,
+    pub scan_agents: Entity<TextInput>,
     pub traffic: Entity<TrafficList>,
     pub drawer: Entity<DetailDrawer>,
     pub console: Entity<ConsolePanel>,
@@ -228,6 +280,17 @@ impl Views {
             )
         });
 
+        let scan_agents = cx.new(|cx| {
+            let mut input = TextInput::new(crate::scan::AGENTS_PLACEHOLDER, cx);
+            input.set_text(stores.storage.get(SCAN_AGENTS).unwrap_or_default(), cx);
+            input
+        });
+        cx.subscribe(&scan_agents, |this, input, _: &Edited, cx| {
+            let typed = input.read(cx).text().trim().to_owned();
+            save(this.stores.storage.as_ref(), SCAN_AGENTS, &typed);
+        })
+        .detach();
+
         let (store, state) = (stores.traffic.clone(), stores.traffic_state.clone());
         let traffic =
             cx.new(|cx| TrafficList::new(store.clone(), state.clone(), lang, theme_mode, cx));
@@ -243,11 +306,18 @@ impl Views {
         })
         .detach();
         let drawer = cx.new(|cx| DetailDrawer::new(store.clone(), state, lang, theme_mode, cx));
+        let jar = browser.clone();
         cx.subscribe(
             &drawer,
-            |this, _, event: &DetailDrawerEvent, cx| match event {
+            move |this, _, event: &DetailDrawerEvent, cx| match event {
                 DetailDrawerEvent::PushDraft(text) => this.push_draft(text, cx),
                 DetailDrawerEvent::SendToRepeater(id) => this.load_repeater(id, cx),
+                DetailDrawerEvent::CopyCurl(id) => this.copy_as_curl(id, jar.clone(), cx),
+                DetailDrawerEvent::CopyUrl(id) => {
+                    if let Some(row) = this.shown_request(id, cx) {
+                        this.finish_copy(id, Ok(row.url), cx)
+                    }
+                }
                 DetailDrawerEvent::Opened => this.show_request(cx),
             },
         )
@@ -350,10 +420,14 @@ impl Views {
             })
         };
         let workflows_store = cx.new(|_| {
-            WorkflowsStore::new(Rc::new(WorkflowsFile {
+            let file = WorkflowsFile {
                 path: workflows_file(),
                 earlier: stores.storage.clone(),
-            }))
+                unreadable: Cell::default(),
+                set_aside: RefCell::default(),
+            };
+            let tell = stores.tell.clone();
+            WorkflowsStore::new(Rc::new(Watched::new(file, UserFile::Workflows, tell)))
         });
         let workflows = {
             let store = workflows_store.clone();
@@ -368,6 +442,7 @@ impl Views {
             queue_editor,
             redteam_target,
             redteam_pages,
+            scan_agents,
             traffic,
             drawer,
             console,
@@ -388,6 +463,47 @@ impl Views {
     }
 }
 
+impl Browser {
+    /// The captured request the detail shows. The detail keeps a copy of its own for when
+    /// newer traffic pushed the row out of the capture.
+    fn shown_request(&self, id: &str, cx: &App) -> Option<StoredRequest> {
+        let captured = self.stores.traffic.lock().unwrap().get(id).cloned();
+        captured.or_else(|| {
+            let detail = self.views.drawer.read(cx).content()?.read(cx);
+            detail.request().filter(|row| row.request_id == id).cloned()
+        })
+    }
+
+    /// "Copy as cURL": the line needs the cookies of `jar` when the capture has none.
+    fn copy_as_curl(
+        &mut self,
+        id: &str,
+        jar: Arc<dyn rever_tools_api::tool::Browser>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.shown_request(id, cx) else {
+            return;
+        };
+        let lang = self.lang;
+        cx.spawn(async move |this, cx| {
+            let line = request_as_curl(&row, jar.as_ref(), lang).await;
+            let _ = this.update(cx, |this, cx| this.finish_copy(&row.request_id, line, cx));
+        })
+        .detach();
+    }
+
+    /// Put a copied text on the clipboard, or say in the detail why there is none.
+    fn finish_copy(&mut self, id: &str, text: Result<String, String>, cx: &mut Context<Self>) {
+        let note = text.map(|text| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.lang.t("copy.toClipboard").to_owned()
+        });
+        self.views
+            .drawer
+            .update(cx, |drawer, cx| drawer.show_note(id, note, cx));
+    }
+}
+
 /// The file the macro and CLI tools keep the workflows in.
 pub fn workflows_file() -> std::path::PathBuf {
     crate::app::data_dir().join(rever_tools_automation::store::WORKFLOWS_FILE)
@@ -399,25 +515,37 @@ struct WorkflowsFile {
     path: std::path::PathBuf,
     /// Where the panel kept the list before it shared the file.
     earlier: Rc<dyn rever_ui_state::Storage>,
+    /// The panel lists what it can read. The file held more than that when it read it.
+    unreadable: Cell<bool>,
+    /// The name an unreadable file got, until the user was told.
+    set_aside: RefCell<Option<String>>,
 }
 
 impl rever_ui_state::Storage for WorkflowsFile {
     fn get(&self, key: &str) -> Option<String> {
+        let read = rever_tools_automation::store::load(&self.path);
+        self.unreadable.set(read.is_err());
         std::fs::read_to_string(&self.path)
             .ok()
             .or_else(|| self.earlier.get(key))
     }
 
     fn set(&self, _: &str, value: &str) -> std::io::Result<()> {
-        // Written beside the file and moved over it: a tool never reads half a list.
-        // Not the tools' own temporary name, so the two never write the same file.
-        let temporary = self.path.with_extension("json.panel.tmp");
-        std::fs::write(&temporary, value)?;
-        std::fs::rename(&temporary, &self.path)
+        let read = rever_tools_automation::store::load(&self.path)
+            .inspect_err(|error| eprintln!("rever: {error}"));
+        let unreadable = read.is_err() || self.unreadable.get();
+        let aside = rever_core::kept_file::save(&self.path, value.as_bytes(), unreadable)?;
+        *self.set_aside.borrow_mut() = aside;
+        self.unreadable.set(false);
+        Ok(())
     }
 
     fn remove(&self, _: &str) -> std::io::Result<()> {
         std::fs::remove_file(&self.path)
+    }
+
+    fn take_set_aside(&self) -> Option<String> {
+        self.set_aside.take()
     }
 }
 
@@ -837,6 +965,112 @@ mod tests {
         output.text
     }
 
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rever-panels-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `tell` that writes down what the user is told.
+    fn notices() -> (Tell, Rc<RefCell<Vec<PageEvent>>>) {
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let list = told.clone();
+        (Rc::new(move |event| list.borrow_mut().push(event)), told)
+    }
+
+    #[test]
+    fn the_user_hears_once_of_an_unreadable_file_and_once_of_saves_that_fail() {
+        let dir = scratch("told");
+        let file = dir.join(STORAGE_FILE);
+        std::fs::write(&file, "{\"rev:tabs\":").unwrap();
+        let (tell, told) = notices();
+        let storage = Watched::new(FileStorage::open(&file), UserFile::Settings, tell);
+        assert!(told.borrow().is_empty());
+        storage.set("a", "1").unwrap();
+        storage.set("a", "2").unwrap();
+        let first = told.take();
+        let [PageEvent::Unreadable { what, file: aside }] = first.as_slice() else {
+            panic!("{first:?}");
+        };
+        assert_eq!(*what, UserFile::Settings);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(aside)).unwrap(),
+            "{\"rev:tabs\":"
+        );
+
+        for _ in 0..2 {
+            // Nothing can be written where the folder was.
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::write(&dir, "").unwrap();
+            assert!(storage.set("a", "3").is_err());
+            assert!(storage.remove("a").is_err());
+            let failed = told.take();
+            assert!(
+                matches!(failed.as_slice(), [PageEvent::NotSaved { .. }]),
+                "{failed:?}"
+            );
+            // It works again, and the next failure is news.
+            std::fs::remove_file(&dir).unwrap();
+            storage.set("a", "4").unwrap();
+            assert!(told.borrow().is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The panel once wrote its list over a file it could not read, or not all of.
+    #[test]
+    fn an_unreadable_workflow_file_gets_another_name_before_the_first_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = json!({
+            "id": "a", "kind": "macro", "name": "m", "data": {}, "createdAt": 1, "updatedAt": 1
+        });
+        let list = |entries: serde_json::Value, version: u32| {
+            json!({ "state": { "workflows": entries }, "version": version }).to_string()
+        };
+        for (broken, listed, mode) in [
+            ("{\"state\":".to_owned(), 0, 0o644),
+            (list(json!([entry, { "id": 5 }]), 0), 1, 0o644),
+            (list(json!([entry]), 1), 0, 0o644),
+            // It cannot be opened when the panel reads it, and is fine at the save.
+            (list(json!([entry]), 0), 0, 0o000),
+        ] {
+            let dir = scratch("workflows");
+            let path = dir.join("workflows.json");
+            let rights = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            std::fs::write(&path, &broken).unwrap();
+            rights(mode);
+            let file = WorkflowsFile {
+                path: path.clone(),
+                earlier: Rc::new(MemoryStorage::new()),
+                unreadable: Cell::default(),
+                set_aside: RefCell::default(),
+            };
+            let (tell, told) = notices();
+            let storage = Rc::new(Watched::new(file, UserFile::Workflows, tell));
+            let mut store = WorkflowsStore::new(storage);
+            rights(0o644);
+            assert_eq!(store.workflows().len(), listed);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+            for _ in 0..2 {
+                store.remove("no such workflow").unwrap();
+            }
+            let told = told.take();
+            let [PageEvent::Unreadable { what, file: aside }] = told.as_slice() else {
+                panic!("{told:?}");
+            };
+            assert_eq!(*what, UserFile::Workflows);
+            assert_eq!(std::fs::read_to_string(dir.join(aside)).unwrap(), broken);
+            let saved = rever_tools_automation::store::load(&path).unwrap();
+            assert_eq!(saved.len(), listed);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn script_results_print_to_console_like_chrome() {
         assert_eq!(printed(JSValue::Undefined), "undefined");
@@ -1005,7 +1239,7 @@ mod tests {
     #[test]
     fn run_without_saving_opens_no_file() {
         // 메모리 저장소는 쓴 값을 돌려주고, 데이터 폴더에는 아무것도 남기지 않는다.
-        let storage = open_storage(false);
+        let storage = open_storage(false, Rc::new(|_| {}));
         save(storage.as_ref(), "k", "v");
         assert_eq!(storage.get("k").as_deref(), Some("v"));
     }

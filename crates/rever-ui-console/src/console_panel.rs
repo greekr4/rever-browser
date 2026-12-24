@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, EventEmitter, Focusable, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, Rgba, Window, div, list, prelude::*, px,
+    ClickEvent, Context, Div, Entity, EventEmitter, Focusable, FollowMode, KeyDownEvent,
+    ListAlignment, ListState, Rgba, Window, div, list, prelude::*, px,
 };
-use rever_core::traffic::{ConsoleEntry, TrafficStore};
+use rever_core::traffic::{ConsoleEntry, MAX_CONSOLE, TrafficStore};
 use rever_formats::console_format::{EvalOutput, EvalReply, format_eval_result};
 use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::tail_list;
 use rever_ui_kit::text_input::Submitted;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -106,6 +107,7 @@ impl ConsoleLog {
     }
 
     /// Append what the store logged since the last poll; returns how many entries came.
+    /// The panel holds as many lines as the store does: past that its first ones go.
     pub fn poll(&mut self, store: &TrafficStore) -> usize {
         let mut already_read = self.read_at_last_ts;
         let next: Vec<&ConsoleEntry> = store
@@ -131,6 +133,8 @@ impl ConsoleLog {
         let shown = &next[next.len().saturating_sub(POLL_LIMIT)..];
         self.entries
             .extend(shown.iter().map(|entry| (*entry).clone()));
+        let over = self.entries.len().saturating_sub(MAX_CONSOLE);
+        self.entries.drain(..over);
         shown.len()
     }
 
@@ -198,6 +202,8 @@ pub struct ConsolePanel {
     history: CommandHistory,
     input: Entity<CommandInput>,
     list: ListState,
+    /// How many of the first lines went since the list was told.
+    gone: usize,
 }
 
 impl ConsolePanel {
@@ -210,6 +216,10 @@ impl ConsolePanel {
         let input = cx.new(|cx| CommandInput::new(lang.t("panel.consoleInput"), cx));
         cx.subscribe(&input, |this, _, _: &Submitted, cx| this.run(cx))
             .detach();
+        // Rows wrap, so their heights differ; only the visible ones are laid out.
+        let list = ListState::new(0, ListAlignment::Top, px(200.0));
+        // New lines scroll the view only while it is at the end.
+        list.set_follow_mode(FollowMode::Tail);
         let mut this = Self {
             store,
             lang,
@@ -218,8 +228,8 @@ impl ConsolePanel {
             log: ConsoleLog::default(),
             history: CommandHistory::default(),
             input,
-            // Rows wrap, so their heights differ; only the visible ones are laid out.
-            list: ListState::new(0, ListAlignment::Top, px(200.0)),
+            list,
+            gone: 0,
         };
         this.refresh(cx);
         this
@@ -239,18 +249,15 @@ impl ConsolePanel {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Show what was logged since the last call, scrolled to the newest line.
+    /// Show what was logged since the last call. A view at the end stays at the newest
+    /// line, one scrolled up stays at the line it shows.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let before = self.log.entries.len();
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let added = self.log.poll(&store);
         drop(store);
         if added > 0 {
-            self.list.splice(before..before, added);
-            self.list.scroll_to(ListOffset {
-                item_ix: before + added,
-                offset_in_item: px(0.0),
-            });
+            self.gone += before + added - self.log.entries.len();
             cx.notify();
         }
     }
@@ -259,7 +266,8 @@ impl ConsolePanel {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         self.log.clear(&mut store);
         drop(store);
-        self.list.reset(0);
+        tail_list::restart(&self.list);
+        self.gone = 0;
         cx.notify();
     }
 
@@ -272,6 +280,8 @@ impl ConsolePanel {
         self.store()
             .append_console(command_entry(&expression, now_ms()));
         cx.emit(Evaluate(expression));
+        // Whoever runs a command wants to see it and its answer.
+        self.list.set_follow_mode(FollowMode::Tail);
         self.refresh(cx);
     }
 
@@ -352,6 +362,8 @@ fn console_row(
 
 impl Render for ConsolePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let gone = std::mem::take(&mut self.gone);
+        tail_list::sync(&self.list, gone, self.log.entries.len());
         let theme = Theme::resolve(self.theme_mode, window.appearance());
         let lang = self.lang;
         let hover = theme.border_2;
@@ -435,7 +447,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{
+        InputEvent, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
+    };
     use rever_formats::console_format::EvalReply;
     use serde_json::json;
 
@@ -567,20 +581,19 @@ mod tests {
     }
 
     #[test]
-    fn panel_keeps_seen_entries_when_store_drops_old_ones() {
+    fn panel_holds_at_most_as_many_lines_as_the_store() {
         let mut store = TrafficStore::default();
         let mut log = ConsoleLog::default();
         store.append_console(entry(1, "log", "first"));
         log.poll(&store);
-        for i in 0..rever_core::traffic::MAX_CONSOLE as u64 {
-            store.append_console(entry(100 + i, "log", "later"));
-            log.poll(&store);
+        for i in 0..MAX_CONSOLE as u64 {
+            store.append_console(entry(100 + i, "log", &format!("m{i}")));
+            // A line that pushes an old one out still counts as new.
+            assert_eq!(log.poll(&store), 1);
         }
-        assert_eq!(log.entries().len(), rever_core::traffic::MAX_CONSOLE + 1);
-        assert_eq!(
-            log.entries().first().map(|e| e.text.as_str()),
-            Some("first")
-        );
+        assert_eq!(log.entries().len(), MAX_CONSOLE);
+        assert_eq!(log.entries().first().map(|e| e.text.as_str()), Some("m0"));
+        assert_eq!(log.entries().last().map(|e| e.text.as_str()), Some("m999"));
     }
 
     #[test]
@@ -742,6 +755,62 @@ mod tests {
         fn list_rows(&mut self) -> usize {
             self.panel
                 .read_with(self.cx, |panel, _| panel.list.item_count())
+        }
+
+        /// Log one line per number.
+        fn append(&mut self, numbers: std::ops::Range<u64>) {
+            for n in numbers {
+                let line = entry(n, "log", &format!("line {n}"));
+                self.store.lock().unwrap().append_console(line);
+            }
+        }
+
+        /// Log one line per number and tell the panel, as the host does.
+        fn log(&mut self, numbers: std::ops::Range<u64>) {
+            self.append(numbers);
+            self.panel.update(self.cx, |panel, cx| panel.refresh(cx));
+            self.cx.run_until_parked();
+        }
+
+        /// The line at the top of the view, and how much of it is scrolled out.
+        fn top(&mut self) -> (String, Pixels) {
+            self.panel.read_with(self.cx, |panel, _| {
+                let top = panel.list.logical_scroll_top();
+                (
+                    panel.entries()[top.item_ix].text.clone(),
+                    top.offset_in_item,
+                )
+            })
+        }
+
+        fn at_end(&mut self) -> bool {
+            self.panel
+                .read_with(self.cx, |panel, _| tail_list::at_end(&panel.list))
+        }
+
+        /// Log lines and turn the wheel before the window is drawn again.
+        fn log_and_wheel(&mut self, numbers: std::ops::Range<u64>, y: f32) {
+            self.append(numbers);
+            let panel = self.panel.clone();
+            self.cx.update(|window, cx| {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+                window.dispatch_event(wheel(y).to_platform_input(), cx);
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn wheel(&mut self, y: f32) {
+            self.cx.simulate_event(wheel(y));
+            self.cx.run_until_parked();
+        }
+    }
+
+    /// The wheel turned over the lines: up for more than zero.
+    fn wheel(y: f32) -> ScrollEvent {
+        ScrollEvent {
+            position: point(px(200.0), px(200.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(y))),
+            ..Default::default()
         }
     }
 
@@ -922,6 +991,98 @@ mod tests {
         assert_eq!(t.list_rows(), 0);
         assert!(t.shown().is_empty());
         assert_eq!(t.store.lock().unwrap().console_count(), 0);
+    }
+
+    #[gpui::test]
+    fn new_lines_do_not_scroll_a_reader_away(cx: &mut TestAppContext) {
+        let mut t = open(cx);
+        t.log(0..200);
+        assert!(t.at_end());
+        t.log(200..210);
+        assert!(t.at_end());
+        t.wheel(105.0);
+        let reading = t.top();
+        assert!(!t.at_end());
+        t.log(210..260);
+        assert_eq!(t.top(), reading);
+        // Back at the end, the view follows again.
+        for _ in 0..20 {
+            t.wheel(-150.0);
+        }
+        assert!(t.at_end());
+        t.log(260..300);
+        assert!(t.at_end());
+        assert_ne!(t.top(), reading);
+    }
+
+    #[gpui::test]
+    fn a_reader_keeps_the_line_when_older_lines_go(cx: &mut TestAppContext) {
+        let mut t = open(cx);
+        for start in (0..1000).step_by(200) {
+            t.log(start..start + 200);
+        }
+        t.wheel(105.0);
+        let reading = t.top();
+        t.log(1000..1050);
+        assert_eq!(t.shown().first(), Some(&pair("log", "line 50")));
+        assert_eq!((t.shown().len(), t.list_rows()), (MAX_CONSOLE, MAX_CONSOLE));
+        assert_eq!(t.top(), reading);
+        // When the line itself goes, the oldest one left takes its place.
+        for start in (1050..2050).step_by(200) {
+            t.log(start..start + 200);
+        }
+        assert_eq!(t.top(), ("line 1050".to_owned(), px(0.0)));
+    }
+
+    #[gpui::test]
+    fn the_wheel_between_a_new_line_and_the_drawing_moves_from_the_line_shown(
+        cx: &mut TestAppContext,
+    ) {
+        let mut t = open(cx);
+        for start in (0..1000).step_by(200) {
+            t.log(start..start + 200);
+        }
+        t.wheel(105.0);
+        // One row up, once with nothing new and once right after 50 lines came and went.
+        let (before, _) = t.top();
+        t.wheel(18.0);
+        let (one_up, _) = t.top();
+        t.log_and_wheel(1000..1050, 18.0);
+        let (two_up, _) = t.top();
+        let number = |line: &str| line["line ".len()..].parse::<u64>().unwrap();
+        let step = number(&before) - number(&one_up);
+        assert!(step > 0);
+        assert_eq!(number(&one_up) - number(&two_up), step);
+        assert_eq!(t.list_rows(), MAX_CONSOLE);
+    }
+
+    #[gpui::test]
+    fn a_reader_can_come_back_while_every_drawing_has_a_new_line(cx: &mut TestAppContext) {
+        let mut t = open(cx);
+        t.log(0..200);
+        t.wheel(105.0);
+        assert!(!t.at_end());
+        for n in 200..210 {
+            t.log_and_wheel(n..n + 1, -150.0);
+        }
+        assert!(t.at_end());
+    }
+
+    #[gpui::test]
+    fn a_command_and_a_clear_bring_a_reader_back_to_the_end(cx: &mut TestAppContext) {
+        let mut t = open(cx);
+        t.log(0..200);
+        t.wheel(105.0);
+        assert!(!t.at_end());
+        t.cx.simulate_input("a");
+        t.cx.simulate_keystrokes("enter");
+        assert_eq!(t.shown().last(), Some(&pair("command", "a")));
+        assert!(t.at_end());
+        t.wheel(105.0);
+        assert!(!t.at_end());
+        t.panel.update(t.cx, |panel, cx| panel.clear(cx));
+        t.log(200..400);
+        assert!(t.at_end());
     }
 
     #[gpui::test]

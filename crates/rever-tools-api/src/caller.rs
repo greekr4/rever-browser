@@ -3,7 +3,7 @@
 //! A call from a process the app started itself (a scan's worker) names that
 //! process and stays a call of the app's own.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 tokio::task_local! {
     static EXTERNAL: bool;
@@ -89,6 +89,44 @@ pub fn agent() -> Option<AgentId> {
     })
 }
 
+/// The processes the app started for the sessions of a scan, by pid. One stays in the list
+/// after its end: a call it made may still be sending.
+static SCAN_SESSIONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// What the process `pid` asks for from now on is a scan's ([`works_for_scan`]).
+pub fn add_scan_session(pid: u32) {
+    let mut sessions = SCAN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !sessions.contains(&pid) {
+        sessions.push(pid);
+    }
+}
+
+/// Whether what `sender` asks for is the running scan's: one of its sessions asks, or the
+/// app itself, whose checks name nobody. The agent of the app's chat and an outside agent
+/// work for the user, also while a scan runs.
+pub fn works_for_scan(sender: Option<&AgentId>) -> bool {
+    let Some(id) = sender else {
+        return true;
+    };
+    let Some(process) = id.as_str().strip_prefix(AgentId::OWN) else {
+        return false;
+    };
+    let pid = process
+        .strip_prefix("pid:")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|pid| pid.parse().ok());
+    // A process of the app's own that nobody can name may be a session's.
+    pid.is_none_or(|pid| {
+        let sessions = SCAN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.contains(&pid)
+    })
+}
+
+/// [`works_for_scan`] for the running call.
+pub fn is_scans() -> bool {
+    works_for_scan(sender().as_ref())
+}
+
 /// Run `call` as one that acts on the page (a click, typing, a script): every page
 /// command it sends counts as driving its tab, also a script that only finds an element.
 pub async fn as_action<T>(call: impl Future<Output = T>) -> T {
@@ -143,6 +181,21 @@ mod tests {
         assert_eq!((own.is_own(), outside.is_own()), (true, false));
         assert_eq!(AgentId::from_wire(Some(own.as_str())), AgentId::legacy());
         assert_eq!(sender(), None);
+    }
+
+    #[tokio::test]
+    async fn only_a_session_of_the_scan_and_the_app_itself_work_for_a_scan() {
+        // Pids no other test uses: the list is one for the whole process.
+        let (session, chat) = (AgentId::own("pid:900001:7"), AgentId::own("pid:900002:7"));
+        add_scan_session(900_001);
+        assert!(is_scans(), "a check of the app's own");
+        assert!(as_own_agent(session, async { is_scans() }).await);
+        assert!(!as_own_agent(chat, async { is_scans() }).await);
+        assert!(!as_external(async { is_scans() }).await);
+        // An outside agent that names the session's process is outside.
+        let forged = AgentId::from_wire(Some("pid:900001:7"));
+        assert!(!as_external_agent(forged, async { is_scans() }).await);
+        assert!(works_for_scan(Some(&AgentId::own("?"))));
     }
 
     #[tokio::test]

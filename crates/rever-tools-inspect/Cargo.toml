@@ -8,6 +8,8 @@ description = "Tools that decode and inspect: protobuf, tokens, GraphQL, auth, a
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
+# graphql_introspect asks where it may send.
+rever-scope = { path = "../rever-scope" }
 # protobuf_decode
 rever-formats = { path = "../rever-formats" }
 # token_decode and codegen

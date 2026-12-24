@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::json_view::JsonView;
 use crate::traffic_list::status_suffix;
-use crate::ui::{MONO, Tokens, button, ghost_button, seg_button};
+use crate::ui::{MONO, Tokens, button, ghost_button, seg_button, tooltip};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -152,6 +152,8 @@ pub fn has_body(data: &StoredRequest) -> bool {
     data.request_post_data
         .as_deref()
         .is_some_and(|body| !body.is_empty())
+        || data.request_post_data_truncated == Some(true)
+        || data.response_body_truncated == Some(true)
         || !matches!(
             response_body(data),
             ResponseBody::Text(None | Some("")) | ResponseBody::Base64 { chars: 0 }
@@ -165,6 +167,10 @@ pub enum TrafficDetailDrawerEvent {
     PushDraft(String),
     /// Load this request (by id) into the repeater ("Send to repeater").
     SendToRepeater(String),
+    /// Copy this request (by id) as a curl line.
+    CopyCurl(String),
+    /// Copy the address of this request (by id).
+    CopyUrl(String),
     Close,
 }
 
@@ -180,6 +186,8 @@ pub struct TrafficDetailDrawer {
     /// The tables of the overview and of the headers tab, made when their tab first
     /// shows them.
     tables: Tables,
+    /// How the last copy went, under the buttons: done, or why not.
+    note: Option<Result<String, String>>,
     lang: Lang,
     theme_mode: ThemeMode,
 }
@@ -221,9 +229,24 @@ impl TrafficDetailDrawer {
             request_json: None,
             response_json: None,
             tables: Tables::default(),
+            note: None,
             lang,
             theme_mode,
         }
+    }
+
+    /// The request as it was when the detail opened.
+    pub fn request(&self) -> Option<&StoredRequest> {
+        match &self.state {
+            LoadState::Loaded(data) => Some(data),
+            LoadState::NotFound | LoadState::Error => None,
+        }
+    }
+
+    /// Show how a copy went until the next one.
+    pub fn show_note(&mut self, note: Result<String, String>, cx: &mut Context<Self>) {
+        self.note = Some(note);
+        cx.notify();
     }
 
     pub fn tab(&self) -> Tab {
@@ -287,6 +310,16 @@ impl TrafficDetailDrawer {
             cx.emit(TrafficDetailDrawerEvent::SendToRepeater(
                 data.request_id.clone(),
             ));
+        }
+    }
+
+    /// Ask the host for a copy of this request.
+    fn on_copy(&mut self, event: fn(String) -> TrafficDetailDrawerEvent, cx: &mut Context<Self>) {
+        if let Some(data) = self.request() {
+            let id = data.request_id.clone();
+            self.note = None;
+            cx.emit(event(id));
+            cx.notify();
         }
     }
 
@@ -371,15 +404,24 @@ impl TrafficDetailDrawer {
     }
 
     fn body(&self, data: &StoredRequest, t: &Tokens) -> AnyElement {
+        // A body the store cut or left out says so, in the words of the HTTP repeater.
+        let cut = |truncated: Option<bool>, selector: &'static str| {
+            (truncated == Some(true)).then(|| {
+                let note = div().debug_selector(move || selector.into());
+                note.mt(px(4.0)).opacity(0.6).child("[truncated…]")
+            })
+        };
+        let request_cut = || cut(data.request_post_data_truncated, "detail-request-cut");
+        let response_cut = || cut(data.response_body_truncated, "detail-response-cut");
         // `<BodyBlock>`: the viewer, or a dash when there is no body.
-        let block = |label: &'static str, viewer: &Option<Entity<JsonView>>| {
+        let block = |label: &'static str, viewer: &Option<Entity<JsonView>>, cut: Option<Div>| {
+            let dash = viewer.is_none() && cut.is_none();
             div()
                 .mb(px(14.0))
                 .child(heading(label))
-                .map(|block| match viewer {
-                    Some(viewer) => block.child(viewer.clone()),
-                    None => block.child(div().opacity(0.5).child("—")),
-                })
+                .children(viewer.clone())
+                .children(cut)
+                .when(dash, |block| block.child(div().opacity(0.5).child("—")))
         };
         let response_heading = || heading(self.lang.t("drawer.responseBody"));
         let response = match response_body(data) {
@@ -395,12 +437,13 @@ impl TrafficDetailDrawer {
                     .mt(px(5.0))
                     .text_size(px(11.0))
                     .opacity(0.5)
-                    .child(format!("(base64-encoded binary, {chars} chars)")),
+                    .child(format!("(base64-encoded binary, {chars} chars)"))
+                    .children(response_cut()),
             ),
-            ResponseBody::Text(_) => block("Response body", &self.response_json),
+            ResponseBody::Text(_) => block("Response body", &self.response_json, response_cut()),
         };
         div()
-            .child(block("Request body", &self.request_json))
+            .child(block("Request body", &self.request_json, request_cut()))
             .child(response)
             .into_any_element()
     }
@@ -524,6 +567,50 @@ impl Render for TrafficDetailDrawer {
             }
             (LoadState::Loaded(data), Tab::Body) => self.body(data, &t),
         };
+        let buttons = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            // The narrowest chat column has no room for all of them in one row.
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(
+                button("detail-send", lang.t("drawer.sendToChat"), &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.on_send_to_chat(cx))),
+            )
+            .child(
+                button("detail-repeater", lang.t("traffic.sendToRepeater"), &t).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.on_send_to_repeater(cx)),
+                ),
+            )
+            .child(
+                button("detail-copy-curl", lang.t("drawer.copyCurl"), &t)
+                    .tooltip(tooltip(lang.t("drawer.copyCurlTitle"), &t))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.on_copy(TrafficDetailDrawerEvent::CopyCurl, cx)
+                    })),
+            )
+            .child(
+                button("detail-copy-url", lang.t("drawer.copyUrl"), &t).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.on_copy(TrafficDetailDrawerEvent::CopyUrl, cx)
+                    },
+                )),
+            );
+        let note = self.note.as_ref().map(|note| {
+            let (text, color) = match note {
+                Ok(text) => (text, t.theme.text_2),
+                Err(text) => (text, t.theme.status_error),
+            };
+            div()
+                .debug_selector(|| "detail-note".into())
+                .flex_none()
+                .px(px(12.0))
+                .py(px(4.0))
+                .text_size(px(11.0))
+                .text_color(color)
+                .child(text.clone())
+        });
         div()
             .size_full()
             .flex()
@@ -534,24 +621,14 @@ impl Render for TrafficDetailDrawer {
                 div()
                     .flex()
                     .flex_none()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_b_1()
                     .border_color(t.theme.border)
                     .text_size(px(12.0))
-                    .child(
-                        button("detail-send", lang.t("drawer.sendToChat"), &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.on_send_to_chat(cx)),
-                        ),
-                    )
-                    .child(
-                        button("detail-repeater", lang.t("traffic.sendToRepeater"), &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.on_send_to_repeater(cx)),
-                        ),
-                    )
-                    .child(div().flex_1())
+                    .child(buttons)
                     .child(
                         // `.btn-ghost.btn-icon`
                         ghost_button("detail-close", "✕", &t)
@@ -565,6 +642,7 @@ impl Render for TrafficDetailDrawer {
                             })),
                     ),
             )
+            .children(note)
             .child(
                 // `nav.seg`
                 div()
@@ -642,6 +720,13 @@ mod tests {
         assert!(!has_body(&data));
         data.response_body_error = Some("No data found for resource".into());
         assert!(has_body(&data));
+        // A body that was left out has a note to show.
+        for (request_cut, response_cut) in [(Some(true), None), (None, Some(true))] {
+            let mut data = request();
+            data.request_post_data_truncated = request_cut;
+            data.response_body_truncated = response_cut;
+            assert!(has_body(&data));
+        }
     }
 
     #[test]
@@ -932,6 +1017,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_body_that_was_left_out_says_so(cx: &mut TestAppContext) {
+        // An import over the limit, as import_har loads it: "r1" is the row that did not fit.
+        let mut store = TrafficStore::default();
+        let row = |id: &str, size: usize, base64: bool| StoredRequest {
+            request_id: id.into(),
+            request_post_data: Some("x".repeat(size)),
+            response_body: Some("{}".into()),
+            response_body_base64: base64.then_some(true),
+            ..request()
+        };
+        let whole = rever_core::traffic::MAX_IMPORTED_BODY_BYTES;
+        store.import_requests(vec![row("r0", whole, false), row("r1", 9, true)]);
+        assert_eq!(store.get("r1").unwrap().response_body, None);
+        let store = Mutex::new(store);
+        let (_drawer, cx) = cx.add_window_view(move |_, _| {
+            TrafficDetailDrawer::new(&store, "r1", Lang::En, ThemeMode::Light)
+        });
+        click("body", cx);
+        assert!(cx.debug_bounds("detail-request-cut").is_some());
+        assert!(cx.debug_bounds("detail-response-cut").is_some());
+    }
+
+    #[gpui::test]
+    fn a_body_that_is_there_or_never_was_has_no_note(cx: &mut TestAppContext) {
+        let patch = RequestPatch {
+            response_body: None,
+            ..json_exchange()
+        };
+        let (_drawer, _, cx) = open(Some(patch), cx);
+        click("body", cx);
+        assert!(cx.debug_bounds("detail-request-cut").is_none());
+        assert!(cx.debug_bounds("detail-response-cut").is_none());
+    }
+
+    #[gpui::test]
     fn body_tab_opens_on_the_raw_text_and_a_drag_in_it_copies(cx: &mut TestAppContext) {
         cx.update(rever_ui_kit::text_input::bind_keys);
         let (_drawer, _, cx) = open(Some(json_exchange()), cx);
@@ -1030,6 +1150,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn copy_buttons_ask_for_this_request_and_drop_the_old_note(cx: &mut TestAppContext) {
+        let (drawer, events, cx) = open(Some(json_exchange()), cx);
+        assert!(cx.debug_bounds("detail-note").is_none());
+        click("detail-copy-curl", cx);
+        drawer.update(cx, |drawer, cx| {
+            drawer.show_note(Err("why not".to_owned()), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("detail-note").is_some());
+        click("detail-copy-url", cx);
+        assert!(cx.debug_bounds("detail-note").is_none());
+        assert_eq!(
+            *events.borrow(),
+            [
+                TrafficDetailDrawerEvent::CopyCurl("r1".into()),
+                TrafficDetailDrawerEvent::CopyUrl("r1".into()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn every_button_is_in_reach_in_the_narrowest_column(cx: &mut TestAppContext) {
+        let (_drawer, _, cx) = open(Some(json_exchange()), cx);
+        cx.simulate_resize(gpui::size(px(320.0), px(400.0)));
+        cx.run_until_parked();
+        let close = cx.debug_bounds("detail-close").unwrap();
+        assert!(close.right() <= px(320.0));
+        for button in [
+            "detail-send",
+            "detail-repeater",
+            "detail-copy-curl",
+            "detail-copy-url",
+        ] {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(bounds.right() <= close.left(), "{button} is cut off");
+        }
+    }
+
+    #[gpui::test]
     fn request_not_in_buffer_has_nothing_to_send_even_after_tab_click(cx: &mut TestAppContext) {
         let (drawer, events, cx) = open(None, cx);
         assert_eq!(
@@ -1038,6 +1197,8 @@ mod tests {
         );
         click("body", cx);
         click("detail-send", cx);
+        click("detail-copy-curl", cx);
+        click("detail-copy-url", cx);
         assert!(events.borrow().is_empty());
         drawer.read_with(cx, |drawer, _| {
             assert_eq!(drawer.tab, Tab::Body);

@@ -5,11 +5,11 @@
 //! ran on every attach. There is no hook registry here: the app calls it itself.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use regex::Regex;
+use rever_core::kept_file;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,33 +54,43 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+const SNIPPETS_FILE: &str = "injected-snippets.json";
+
 fn snippets_path(ctx: &ToolContext) -> PathBuf {
-    ctx.data_dir.join("injected-snippets.json")
+    ctx.data_dir.join(SNIPPETS_FILE)
+}
+
+/// A missing file is an empty list. One that is there and cannot be read is an error, or the
+/// next save would take its place.
+fn read_snippets(path: &Path) -> std::io::Result<Vec<Snippet>> {
+    kept_file::read_json(path).map(Option::unwrap_or_default)
 }
 
 /// A missing or unreadable file is an empty list.
 fn load_snippets(ctx: &ToolContext) -> Vec<Snippet> {
-    fs::read_to_string(snippets_path(ctx))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    read_snippets(&snippets_path(ctx)).unwrap_or_else(|error| {
+        eprintln!("[inject] cannot read {SNIPPETS_FILE}: {error}");
+        Vec::new()
+    })
 }
 
-/// Load the snippets, apply `change`, and save them unless it failed.
-fn change_snippets<T>(
+/// Load the snippets, apply `change`, and save them unless it failed. A file that could not
+/// be read gets another name first, so that the save does not replace it: that name is the
+/// answer.
+fn change_snippets(
     ctx: &ToolContext,
-    change: impl FnOnce(&mut Vec<Snippet>) -> Result<T, String>,
-) -> Result<T, String> {
+    change: impl FnOnce(&mut Vec<Snippet>) -> Result<(), String>,
+) -> Result<Option<String>, String> {
     let state = ctx.state::<InjectState>();
     let _guard = lock(&state.file);
-    let mut snippets = load_snippets(ctx);
-    let out = change(&mut snippets)?;
+    let path = snippets_path(ctx);
+    let read = read_snippets(&path);
+    let broken = read.is_err();
+    let mut snippets = read.unwrap_or_default();
+    change(&mut snippets)?;
     let text = serde_json::to_string_pretty(&snippets).map_err(|error| error.to_string())?;
-    // Electron created the data folder at startup; nothing does that for us.
-    fs::create_dir_all(&ctx.data_dir)
-        .and_then(|()| fs::write(snippets_path(ctx), text))
-        .map_err(|error| error.to_string())?;
-    Ok(out)
+    kept_file::save(&path, text.as_bytes(), broken)
+        .map_err(|error| format!("cannot write {SNIPPETS_FILE}: {error}"))
 }
 
 /// The glob as the JavaScript regex the TypeScript built from it: `*` is any run of
@@ -190,7 +200,8 @@ tool!(
             code: args.str("code").to_owned(),
             enabled: args.opt_bool("enabled").unwrap_or(true),
         };
-        change_snippets(ctx, |snippets| {
+        // Only here: in an unreadable list there is no snippet to remove or to toggle.
+        let aside = change_snippets(ctx, |snippets| {
             snippets.push(snippet.clone());
             Ok(())
         })?;
@@ -209,12 +220,18 @@ tool!(
             }
         }
 
-        Ok(pretty(&json!({
+        let mut added = json!({
             "id": snippet.id,
             "name": snippet.name,
             "hostGlob": snippet.host_glob,
             "enabled": snippet.enabled,
-        })))
+        });
+        if let Some(name) = aside {
+            added["warning"] = json!(format!(
+                "{SNIPPETS_FILE} could not be read. It is now {name} in the same folder and a new list was started: what was in the old one is only in {name}. Tell the user."
+            ));
+        }
+        Ok(pretty(&added))
     }
 );
 
@@ -322,6 +339,8 @@ tool!(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
 
     use super::*;
@@ -614,6 +633,76 @@ mod tests {
                 ..Snippet::default()
             }]
         );
+        cleanup(&ctx);
+    }
+
+    // The next save once wrote over every snippet of a file with one broken line.
+    #[tokio::test]
+    async fn a_broken_snippet_file_gets_another_name_before_the_first_save() {
+        const BROKEN: &str = r#"[{"id":"x","code":"c"}"#;
+        let (_, ctx) = context(FakeBrowser::default());
+        seed(&ctx, BROKEN);
+        assert!(load_snippets(&ctx).is_empty());
+        let unknown = call(&InjectRemove, &ctx, json!({ "id": "x" })).await;
+        assert_eq!(unknown, Err("unknown snippet id: x".to_owned()));
+        assert_eq!(saved(&ctx), BROKEN);
+
+        let snippet = json!({ "name": "n", "hostGlob": "*", "code": "c" });
+        let told = call(&InjectAdd, &ctx, snippet.clone()).await.unwrap();
+        let entries = fs::read_dir(&ctx.data_dir).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        let [store, aside] = names.as_slice() else {
+            panic!("{names:?}");
+        };
+        assert_eq!(store, SNIPPETS_FILE);
+        assert!(aside.starts_with("injected-snippets.json.broken-"));
+        assert_eq!(
+            fs::read_to_string(ctx.data_dir.join(aside)).unwrap(),
+            BROKEN
+        );
+        let warning = serde_json::from_str::<Value>(&told).unwrap()["warning"].clone();
+        assert!(warning.as_str().unwrap().contains(aside), "{told}");
+        assert_eq!(load_snippets(&ctx).len(), 1);
+
+        let told = call(&InjectAdd, &ctx, snippet).await.unwrap();
+        assert!(!told.contains("warning"), "{told}");
+        cleanup(&ctx);
+    }
+
+    // A crash in the middle of a write once left half a file.
+    #[tokio::test]
+    async fn a_save_puts_a_whole_new_file_in_the_place_of_the_old_one() {
+        let (_, ctx) = context(FakeBrowser::default());
+        seed(&ctx, THREE);
+        let old = ctx.data_dir.join("the old file");
+        fs::hard_link(snippets_path(&ctx), &old).unwrap();
+        let removed = call(&InjectRemove, &ctx, json!({ "id": "b" })).await;
+        assert!(removed.is_ok());
+        assert_eq!(load_snippets(&ctx).len(), 2);
+        assert_eq!(fs::read_to_string(&old).unwrap(), THREE);
+        cleanup(&ctx);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_snippet_change_that_cannot_be_written_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, ctx) = context(FakeBrowser::default());
+        seed(&ctx, THREE);
+        let before = saved(&ctx);
+        let writable =
+            |mode| fs::set_permissions(&ctx.data_dir, fs::Permissions::from_mode(mode)).unwrap();
+        writable(0o500);
+        let refused = call(&InjectRemove, &ctx, json!({ "id": "a" })).await;
+        writable(0o700);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("cannot write injected-snippets.json")
+        );
+        assert_eq!(saved(&ctx), before);
         cleanup(&ctx);
     }
 

@@ -3,13 +3,15 @@
 //! A saved request can hold a `Cookie` or an `Authorization` header, so the folder is
 //! the user's alone (0o700) and so is every file (0o600).
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rever_api_export::capture;
-use rever_cli_spec::shelf::ShelfSite;
+use rever_cli_spec::shelf::{SHELF_VERSION, ShelfSite};
+use rever_core::kept_file;
 
 /// The file of a site: its origin with everything but letters, digits, `.` and `-`
 /// turned into `_`, e.g. `https_api.example.com.json`.
@@ -28,16 +30,16 @@ pub fn file_name(base_url: &str) -> String {
 #[derive(Debug)]
 pub struct ShelfFiles {
     dir: PathBuf,
-    /// Files that exist but did not read as a site. They are left as they are: writing
-    /// the site again would replace whatever the user had saved in them.
-    unreadable: BTreeSet<PathBuf>,
+    /// Files that did not read as a site when the shelf was loaded, and were not saved
+    /// since. The shelf is without what they hold, also when they read again by now.
+    unreadable: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl ShelfFiles {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            unreadable: BTreeSet::new(),
+            unreadable: RefCell::default(),
         }
     }
 
@@ -54,11 +56,8 @@ impl ShelfFiles {
             match read_site(&path) {
                 Ok(site) => sites.push(site),
                 Err(error) => {
-                    eprintln!(
-                        "rever: {}: {error}; the file is left as it is",
-                        path.display()
-                    );
-                    self.unreadable.insert(path);
+                    eprintln!("rever: {}: {error}", path.display());
+                    self.unreadable.get_mut().insert(path);
                 }
             }
         }
@@ -66,24 +65,34 @@ impl ShelfFiles {
         sites
     }
 
-    /// Writes the site's file through a temporary file and a rename, so a crash
-    /// mid-write leaves the previous file whole.
+    /// Writes the site's file. One that did not read gets another name first, so that
+    /// what the user had saved in it stays. One of a newer version of the app is good,
+    /// and is not replaced.
     pub fn save(&self, site: &ShelfSite) -> io::Result<()> {
         let path = self.dir.join(file_name(&site.base_url));
-        if self.unreadable.contains(&path) {
+        let unreadable = self.unreadable.borrow().contains(&path);
+        if unreadable && is_newer(&path) {
             return Err(io::Error::other(
-                "the file of this site did not read and is kept as it is",
+                "a newer version of the app wrote the file of this site, so it is kept as it is",
             ));
         }
         create_private_dir(&self.dir)?;
-        let temporary = path.with_extension("json.tmp");
-        write_private(&temporary, &serde_json::to_string(site)?)?;
-        fs::rename(&temporary, &path)
+        let text = serde_json::to_vec(site)?;
+        if let Some(aside) = kept_file::save_private(&path, &text, unreadable)? {
+            eprintln!("rever: {} is kept as {aside}", path.display());
+        }
+        self.unreadable.borrow_mut().remove(&path);
+        Ok(())
     }
 
-    /// Deletes the site's file. A file that is not there is not an error.
+    /// Deletes the site's file. A file that is not there is not an error, and one that did
+    /// not read holds more than the site that is removed.
     pub fn remove(&self, base_url: &str) -> io::Result<()> {
-        match fs::remove_file(self.dir.join(file_name(base_url))) {
+        let path = self.dir.join(file_name(base_url));
+        if self.unreadable.borrow().contains(&path) {
+            return Ok(());
+        }
+        match fs::remove_file(path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
@@ -95,6 +104,15 @@ fn read_site(path: &Path) -> io::Result<ShelfSite> {
     capture::read_site(path).map_err(io::Error::other)
 }
 
+fn is_newer(path: &Path) -> bool {
+    let site = kept_file::read_json::<serde_json::Value>(path);
+    let version = site
+        .ok()
+        .flatten()
+        .and_then(|site| site["version"].as_u64());
+    version.is_some_and(|version| version > u64::from(SHELF_VERSION))
+}
+
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -104,25 +122,6 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir)
-}
-
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    // `mode` applies to a file this call creates: a temporary file a crash left behind
-    // keeps the bits it had.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -186,7 +185,7 @@ mod tests {
         files.save(&b).unwrap();
         files.save(&a).unwrap();
         assert_eq!(ShelfFiles::new(&dir).load(), [a, b]);
-        assert!(!dir.join("https_a.test.json.tmp").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
@@ -194,12 +193,13 @@ mod tests {
     fn folder_and_files_are_readable_by_the_user_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("private");
-        let files = ShelfFiles::new(&dir);
-        // A temporary file left by a crash, readable by everyone.
+        // An unreadable file that everyone can read.
         fs::create_dir_all(&dir).unwrap();
-        let stale = dir.join("https_a.test.json.tmp");
-        fs::write(&stale, "x").unwrap();
-        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        let broken = dir.join("https_a.test.json");
+        fs::write(&broken, "x").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut files = ShelfFiles::new(&dir);
+        files.load();
         files.save(&site("https://a.test/x")).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join("https_a.test.json")), 0o600);
@@ -211,8 +211,9 @@ mod tests {
         assert_eq!(mode(&fresh), 0o700);
     }
 
+    // Every save of the site was once refused, in this run and in all later ones.
     #[test]
-    fn unreadable_file_is_skipped_and_never_written_over() {
+    fn an_unreadable_file_gets_another_name_before_the_first_save() {
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("https_a.test.json");
@@ -220,10 +221,49 @@ mod tests {
         fs::write(dir.join("notes.txt"), "not a site").unwrap();
         let mut files = ShelfFiles::new(&dir);
         assert!(files.load().is_empty());
-        assert!(files.save(&site("https://a.test/x")).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
-        // Another site still saves.
+        // Neither another site nor a removal touches it.
         files.save(&site("https://b.test/x")).unwrap();
+        files.remove("https://a.test").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+
+        for url in ["https://a.test/x", "https://a.test/y"] {
+            files.save(&site(url)).unwrap();
+            assert_eq!(read_site(&path).unwrap(), site(url));
+        }
+        let entries = fs::read_dir(&dir).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let asides: Vec<String> = names.filter(|name| name.contains(".broken-")).collect();
+        let [aside] = asides.as_slice() else {
+            panic!("{asides:?}");
+        };
+        assert!(aside.starts_with("https_a.test.json.broken-"), "{aside}");
+        assert_eq!(fs::read_to_string(dir.join(aside)).unwrap(), "{ not json");
+        assert_eq!(ShelfFiles::new(&dir).load().len(), 2);
+        files.remove("https://a.test").unwrap();
+        assert!(!path.exists());
+    }
+
+    // The shelf has nothing of it, so a save would lose what is in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_reads_again_after_the_load_is_kept_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("reads-again");
+        let old = site("https://a.test/old");
+        ShelfFiles::new(&dir).save(&old).unwrap();
+        let path = dir.join("https_a.test.json");
+        let set = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o000);
+        let mut files = ShelfFiles::new(&dir);
+        assert!(files.load().is_empty());
+        set(0o600);
+        files.remove("https://a.test").unwrap();
+        files.save(&site("https://a.test/new")).unwrap();
+        let entries = fs::read_dir(&dir).unwrap();
+        let mut paths = entries.map(|entry| entry.unwrap().path());
+        let aside = paths.find(|kept| *kept != path).unwrap();
+        assert_eq!(read_site(&aside).unwrap(), old);
+        assert_eq!(read_site(&path).unwrap(), site("https://a.test/new"));
     }
 
     #[test]
@@ -235,6 +275,9 @@ mod tests {
         let mut files = ShelfFiles::new(&dir);
         assert!(files.load().is_empty());
         assert!(files.save(&site("https://a.test/x")).is_err());
+        files.remove("https://a.test").unwrap();
+        let kept = fs::read_to_string(dir.join("https_a.test.json")).unwrap();
+        assert_eq!(kept, serde_json::to_string(&newer).unwrap());
     }
 
     #[test]

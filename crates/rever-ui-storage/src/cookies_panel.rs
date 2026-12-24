@@ -1,4 +1,4 @@
-//! Port of `src/renderer/src/components/panels/CookiesPanel.tsx` — the storage panel: the active tab's cookies, localStorage and sessionStorage, with the cookie settings above the cookie table.
+//! Port of `src/renderer/src/components/panels/CookiesPanel.tsx`: the storage panel, with the active tab's cookies, localStorage and sessionStorage and the browser import above the cookie table.
 //!
 //! Everything the component asked `window.rev` for goes through [`StorageHost`]. The
 //! decisions (labels, the parameters of each call, entry order) are plain functions;
@@ -8,12 +8,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::{Local, TimeZone, Timelike};
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, Focusable, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, PromptButton, PromptLevel, Rgba, SharedString,
-    Stateful, Subscription, Task, Window, anchored, deferred, div, point, prelude::*, px, relative,
-    rgba,
+    KeyDownEvent, MouseButton, MouseDownEvent, PromptButton, PromptLevel, Stateful, Subscription,
+    Task, Window, anchored, deferred, div, point, prelude::*, px, relative, rgba,
 };
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::{Submitted, TextInput};
@@ -24,15 +22,15 @@ use url::Url;
 use crate::ui::{MONO, Role, Tokens, button, check_mark, clickable, tooltip};
 
 // Inline English in the component (not dictionary keys), kept as it is there.
-const STICKY_LABEL: &str = "Sticky session cookies";
-const STICKY_HINT: &str = "Session-only cookies persist for 30 days after app exit";
-const SNAPSHOT_NOW: &str = "Snapshot now";
-const SNAPSHOT_TITLE: &str = "Dump session cookies to disk immediately";
 const IMPORT_TITLE: &str =
     "Decrypt and inject into the active tab's session (may ask for Keychain access)";
 const INVALID_DATE: &str = "Invalid Date";
 
-/// The whole panel re-reads its data this often while it is open.
+/// The error of a storage call for a page that is not there any more: a dictionary key.
+pub const PAGE_CHANGED: &str = "cookies.pageChanged";
+
+/// The panel re-reads the cookies this often, and the open storage section while it is on
+/// screen.
 pub const REFRESH_MS: u64 = 3000;
 /// Characters of a cookie value shown in the table.
 pub const COOKIE_VALUE_LIMIT: usize = 80;
@@ -68,6 +66,16 @@ pub struct CookieList {
     pub cookies: Vec<CookieRow>,
     /// The active page's `location.origin`; `None` without an active tab.
     pub origin: Option<String>,
+    /// The app's number of the active tab.
+    pub tab: Option<u32>,
+}
+
+/// The page whose data the panel shows. A storage call names it, so that it never reaches
+/// the page that took its place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageRef {
+    pub origin: Option<String>,
+    pub tab: Option<u32>,
 }
 
 /// The argument of `storage.cookieSet`.
@@ -103,14 +111,6 @@ pub struct CookieDeleteParams {
     pub domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-/// What `storage.persistenceGet()` resolves to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Persistence {
-    pub enabled: bool,
-    pub snapshot_count: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -156,36 +156,6 @@ pub struct BrowserImportResult {
     pub error: Option<String>,
 }
 
-/// A page dialog the app answered.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DialogRecord {
-    /// Milliseconds since the epoch.
-    pub ts: f64,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub message: String,
-    pub url: String,
-}
-
-/// What `dialog.getSettings()` resolves to.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct DialogSettings {
-    pub auto_dismiss: bool,
-    pub history: Vec<DialogRecord>,
-}
-
-impl Default for DialogSettings {
-    /// The component's initial state, shown until the first refresh answers.
-    fn default() -> Self {
-        Self {
-            auto_dismiss: true,
-            history: Vec::new(),
-        }
-    }
-}
-
 /// Which of the page's two storages a call is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageArea {
@@ -203,13 +173,12 @@ impl StorageArea {
     }
 }
 
-/// A call to the host: the promise of the Electron app. `Err` is the rejected promise;
-/// what the component did after that `await` then does not happen.
+/// A call to the host: the promise of the Electron app. `Err` is the rejected promise.
 pub type Call<T> = Task<Result<T, String>>;
 
 /// What the component asked `window.rev` for, one method per call. The four pairs
 /// `storage.local*` / `storage.session*` are one method each, told apart by the
-/// [`StorageArea`].
+/// [`StorageArea`]. Each fails with [`PAGE_CHANGED`] when the page is another one by now.
 pub trait StorageHost {
     /// `storage.cookies()`: the cookies of the active page's origin.
     fn cookies(&self, cx: &mut App) -> Call<CookieList>;
@@ -219,25 +188,31 @@ pub trait StorageHost {
     fn cookie_delete(&self, params: CookieDeleteParams, cx: &mut App) -> Call<bool>;
     /// `storage.localGet()` / `sessionGet()`: the entries, in any order (the panel
     /// orders them as a JavaScript object would, see [`record_entries`]).
-    fn storage_get(&self, area: StorageArea, cx: &mut App) -> Call<Vec<(String, String)>>;
+    fn storage_get(
+        &self,
+        page: PageRef,
+        area: StorageArea,
+        cx: &mut App,
+    ) -> Call<Vec<(String, String)>>;
     /// `storage.localSet(key, value)` / `sessionSet`.
     fn storage_set(
         &self,
+        page: PageRef,
         area: StorageArea,
         key: String,
         value: String,
         cx: &mut App,
     ) -> Call<bool>;
     /// `storage.localDelete(key)` / `sessionDelete`.
-    fn storage_delete(&self, area: StorageArea, key: String, cx: &mut App) -> Call<bool>;
+    fn storage_delete(
+        &self,
+        page: PageRef,
+        area: StorageArea,
+        key: String,
+        cx: &mut App,
+    ) -> Call<bool>;
     /// `storage.localClear()` / `sessionClear`.
-    fn storage_clear(&self, area: StorageArea, cx: &mut App) -> Call<bool>;
-    /// `storage.persistenceGet()`.
-    fn persistence_get(&self, cx: &mut App) -> Call<Persistence>;
-    /// `storage.persistenceSet(enabled)`; resolves to the `enabled` now in effect.
-    fn persistence_set(&self, enabled: bool, cx: &mut App) -> Call<bool>;
-    /// `storage.persistenceSnapshot()`; resolves to the new `snapshotCount`.
-    fn persistence_snapshot(&self, cx: &mut App) -> Call<u64>;
+    fn storage_clear(&self, page: PageRef, area: StorageArea, cx: &mut App) -> Call<bool>;
     /// `storage.browsers()`: installed browsers with importable profiles.
     fn browsers(&self, cx: &mut App) -> Call<Vec<BrowserInfo>>;
     /// `storage.browserImport(options)`.
@@ -246,16 +221,6 @@ pub trait StorageHost {
         options: BrowserImportOptions,
         cx: &mut App,
     ) -> Call<BrowserImportResult>;
-    /// `downloads.getSettings()`; resolves to its `askWhereToSave`.
-    fn download_ask(&self, cx: &mut App) -> Call<bool>;
-    /// `downloads.setAsk(enabled)`; resolves to the `askWhereToSave` now in effect.
-    fn set_download_ask(&self, enabled: bool, cx: &mut App) -> Call<bool>;
-    /// `dialog.getSettings()`.
-    fn dialog_settings(&self, cx: &mut App) -> Call<DialogSettings>;
-    /// `dialog.setAutoDismiss(enabled)`; resolves to the `autoDismiss` now in effect.
-    fn set_dialog_auto_dismiss(&self, enabled: bool, cx: &mut App) -> Call<bool>;
-    /// `dialog.clearHistory()`.
-    fn clear_dialog_history(&self, cx: &mut App) -> Call<bool>;
 }
 
 // ── Labels and parameters ───────────────────────────────────────────────────
@@ -582,50 +547,13 @@ pub fn same_site_options() -> Vec<(String, String)> {
     .collect()
 }
 
-/// The color class of a dialog record's type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DialogTone {
-    Warn,
-    Info,
-    Magenta,
-    Dim,
-}
-
-pub fn dialog_tone(kind: &str) -> DialogTone {
-    match kind {
-        "alert" => DialogTone::Warn,
-        "confirm" => DialogTone::Info,
-        "prompt" => DialogTone::Magenta,
-        _ => DialogTone::Dim,
-    }
-}
-
-/// `new Date(ts).toLocaleTimeString()` on the clock of `zone`. The Electron app
-/// formats by the system locale; here the interface language decides between the
-/// en-US and the ko-KR form.
-pub fn time_label<Tz: TimeZone>(ts: f64, lang: Lang, zone: &Tz) -> String {
-    if !ts.is_finite() || ts.abs() > 8.64e15 {
-        return INVALID_DATE.to_string();
-    }
-    let Some(time) = zone.timestamp_millis_opt(ts.trunc() as i64).single() else {
-        return INVALID_DATE.to_string();
-    };
-    let (afternoon, hour) = time.hour12();
-    let clock = format!("{hour}:{:02}:{:02}", time.minute(), time.second());
-    match (lang, afternoon) {
-        // ICU puts a narrow no-break space before the day period.
-        (Lang::En, false) => format!("{clock}\u{202f}AM"),
-        (Lang::En, true) => format!("{clock}\u{202f}PM"),
-        (Lang::Ko, false) => format!("오전 {clock}"),
-        (Lang::Ko, true) => format!("오후 {clock}"),
-    }
-}
-
 // ── View ────────────────────────────────────────────────────────────────────
 
 /// The value being edited in place in a storage row.
 struct Editing {
     key: String,
+    /// What the field held when it opened.
+    before: String,
     input: Entity<TextInput>,
     _submit: Subscription,
     _deactivated: Subscription,
@@ -633,6 +561,9 @@ struct Editing {
 
 /// The two fields of the "add entry" row.
 struct Adding {
+    /// The page it was opened for. While another one is shown the row is hidden: what was
+    /// typed waits through a look at another tab and goes nowhere else.
+    page: PageRef,
     key: Entity<TextInput>,
     value: Entity<TextInput>,
 }
@@ -693,19 +624,29 @@ pub struct CookiesPanel {
     theme_mode: ThemeMode,
     section: Section,
     cookies: Vec<CookieRow>,
-    origin: Option<String>,
-    local: Vec<(String, String)>,
-    session: Vec<(String, String)>,
+    cookies_read: bool,
+    /// The page the cookies and the entries are of.
+    page: PageRef,
+    /// The entries of each storage, `None` until it was read for this page.
+    local: Option<Vec<(String, String)>>,
+    session: Option<Vec<(String, String)>>,
+    /// The read of the open section that is under way. A newer one takes its place, so an
+    /// old answer never covers a new one.
+    section_read: Option<Task<()>>,
+    /// Why the last action failed, until one works.
+    error: Option<String>,
     editing: Option<Editing>,
-    adding: Option<Adding>,
+    /// The open "add entry" rows, one for a page at most.
+    adding: Vec<Adding>,
     editor: Option<CookieEditor>,
-    sticky: Persistence,
-    ask_where_to_save: bool,
-    dialog: DialogSettings,
     import: Option<ImportBar>,
     /// Counts the import bar's mounts, so an answer for a bar that is gone is dropped.
     import_seq: u64,
     open_select: Option<SelectId>,
+    /// Drawn since the timer last ran.
+    drawn: bool,
+    /// Off screen: nothing is read until the panel is drawn.
+    asleep: bool,
 }
 
 impl CookiesPanel {
@@ -721,33 +662,30 @@ impl CookiesPanel {
             theme_mode,
             section: Section::Cookies,
             cookies: Vec::new(),
-            origin: None,
-            local: Vec::new(),
-            session: Vec::new(),
+            cookies_read: false,
+            page: PageRef::default(),
+            local: None,
+            session: None,
+            section_read: None,
+            error: None,
             editing: None,
-            adding: None,
+            adding: Vec::new(),
             editor: None,
-            sticky: Persistence::default(),
-            ask_where_to_save: false,
-            dialog: DialogSettings::default(),
             import: None,
             import_seq: 0,
             open_select: None,
+            drawn: false,
+            asleep: true,
         };
-        let sticky = panel.host.persistence_get(cx);
-        panel.after(sticky, cx, |this, sticky, _| this.sticky = sticky);
-        let ask = panel.host.download_ask(cx);
-        panel.after(ask, cx, |this, ask, _| this.ask_where_to_save = ask);
         panel.mount_import(cx);
-        panel.refresh(cx);
-        // One timer for the whole panel. It only runs while the panel exists (the host
-        // keeps it only while it is open), so nothing polls in the background.
+        // One timer for the whole panel, for as long as the panel exists. The app keeps it
+        // while it is closed too: see `tick`.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(REFRESH_MS))
                     .await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
             }
@@ -760,48 +698,104 @@ impl CookiesPanel {
         self.section
     }
 
-    /// Run `then` with the call's value once it resolves. A failed call is the rejected
-    /// promise: what followed the `await` in the component does not run.
-    fn after<T: 'static>(
+    /// Run `then` once the action worked. One that failed is the error line instead, until
+    /// an action works.
+    fn after(
         &self,
-        call: Call<T>,
+        action: Call<bool>,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         cx.spawn(async move |this, cx| {
-            if let Ok(value) = call.await {
-                let _ = this.update(cx, |this, cx| {
-                    then(this, value, cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// Re-read cookies, both storages and the dialog settings. All four or nothing, as
-    /// with `Promise.all`.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let cookies = self.host.cookies(cx);
-        let local = self.host.storage_get(StorageArea::Local, cx);
-        let session = self.host.storage_get(StorageArea::Session, cx);
-        let dialog = self.host.dialog_settings(cx);
-        cx.spawn(async move |this, cx| {
-            let (Ok(cookies), Ok(local), Ok(session), Ok(dialog)) =
-                (cookies.await, local.await, session.await, dialog.await)
-            else {
-                return;
-            };
+            let outcome = action.await;
             let _ = this.update(cx, |this, cx| {
-                this.cookies = cookies.cookies;
-                this.origin = cookies.origin;
-                this.local = record_entries(local);
-                this.session = record_entries(session);
-                this.dialog = dialog;
+                this.error = outcome.err();
+                if this.error.is_none() {
+                    then(this, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Re-read the cookies and the storage section that is open, each on its own: a page
+    /// whose storage throws keeps its cookies.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.read_cookies(cx);
+        self.read_section(cx);
+    }
+
+    /// The timer's re-read. It may run a script in the page, so it waits while nobody sees
+    /// the panel. A storage waits also while the page still owes the last answer.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.asleep = !std::mem::take(&mut self.drawn);
+        if self.asleep {
+            return;
+        }
+        self.read_cookies(cx);
+        if self.section_read.is_none() {
+            self.read_section(cx);
+        }
+    }
+
+    fn read_cookies(&mut self, cx: &mut Context<Self>) {
+        let call = self.host.cookies(cx);
+        cx.spawn(async move |this, cx| {
+            let list = call.await;
+            let _ = this.update(cx, |this, cx| {
+                // Drawn again in any case: that is what keeps the timer reading.
+                cx.notify();
+                let Ok(list) = list else {
+                    return;
+                };
+                let page = PageRef {
+                    origin: list.origin,
+                    tab: list.tab,
+                };
+                let moved = !this.cookies_read || this.page != page;
+                this.cookies = list.cookies;
+                this.cookies_read = true;
+                this.page = page;
+                if moved {
+                    // All of these are of the page before, and so is a read under way.
+                    this.editing = None;
+                    this.local = None;
+                    this.session = None;
+                    this.section_read = None;
+                    if !this.asleep {
+                        this.read_section(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-read the storage of the open section. A page that does not answer keeps the
+    /// entries it had.
+    fn read_section(&mut self, cx: &mut Context<Self>) {
+        // Which page to read comes with the cookies.
+        let Some(area) = self.section.area().filter(|_| self.cookies_read) else {
+            return;
+        };
+        let call = self.host.storage_get(self.page.clone(), area, cx);
+        self.section_read = Some(cx.spawn(async move |this, cx| {
+            let read = call.await;
+            let _ = this.update(cx, |this, cx| {
+                this.section_read = None;
+                let Ok(entries) = read else {
+                    return;
+                };
+                // A row that is gone takes its open field along.
+                let listed = |key: &str| entries.iter().any(|(entry, _)| entry == key);
+                if this.editing.as_ref().is_some_and(|e| !listed(&e.key)) {
+                    this.editing = None;
+                }
+                *this.slot(area) = Some(record_entries(entries));
+                cx.notify();
+            });
+        }));
     }
 
     pub fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -816,45 +810,23 @@ impl CookiesPanel {
         } else {
             self.import = None;
         }
+        self.read_section(cx);
         cx.notify();
     }
 
-    fn entries(&self, area: StorageArea) -> &[(String, String)] {
+    fn slot(&mut self, area: StorageArea) -> &mut Option<Vec<(String, String)>> {
         match area {
-            StorageArea::Local => &self.local,
-            StorageArea::Session => &self.session,
+            StorageArea::Local => &mut self.local,
+            StorageArea::Session => &mut self.session,
         }
     }
 
-    // ── Cookie settings ─────────────────────────────────────────────────────
-
-    fn toggle_sticky(&mut self, cx: &mut Context<Self>) {
-        let call = self.host.persistence_set(!self.sticky.enabled, cx);
-        self.after(call, cx, |this, enabled, _| this.sticky.enabled = enabled);
-    }
-
-    fn snapshot_now(&mut self, cx: &mut Context<Self>) {
-        let call = self.host.persistence_snapshot(cx);
-        self.after(call, cx, |this, count, _| {
-            this.sticky.snapshot_count = count
-        });
-    }
-
-    fn toggle_download_ask(&mut self, cx: &mut Context<Self>) {
-        let call = self.host.set_download_ask(!self.ask_where_to_save, cx);
-        self.after(call, cx, |this, ask, _| this.ask_where_to_save = ask);
-    }
-
-    fn toggle_auto_dismiss(&mut self, cx: &mut Context<Self>) {
-        let call = self
-            .host
-            .set_dialog_auto_dismiss(!self.dialog.auto_dismiss, cx);
-        self.after(call, cx, |this, on, _| this.dialog.auto_dismiss = on);
-    }
-
-    fn clear_dialog_history(&mut self, cx: &mut Context<Self>) {
-        let call = self.host.clear_dialog_history(cx);
-        self.after(call, cx, |this, _, _| this.dialog.history.clear());
+    fn entries(&self, area: StorageArea) -> &[(String, String)] {
+        let entries = match area {
+            StorageArea::Local => &self.local,
+            StorageArea::Session => &self.session,
+        };
+        entries.as_deref().unwrap_or_default()
     }
 
     // ── Browser import ──────────────────────────────────────────────────────
@@ -872,16 +844,23 @@ impl CookiesPanel {
             result: None,
         });
         let call = self.host.browsers(cx);
-        self.after(call, cx, move |this, browsers, _| {
-            let Some(bar) = this.import.as_mut().filter(|_| this.import_seq == seq) else {
+        cx.spawn(async move |this, cx| {
+            let Ok(browsers) = call.await else {
                 return;
             };
-            if let Some(first) = browsers.first() {
-                bar.browser_id = first.id.clone();
-                bar.profile = default_profile_id(&first.profiles);
-            }
-            bar.browsers = browsers;
-        });
+            let _ = this.update(cx, |this, cx| {
+                let Some(bar) = this.import.as_mut().filter(|_| this.import_seq == seq) else {
+                    return;
+                };
+                if let Some(first) = browsers.first() {
+                    bar.browser_id = first.id.clone();
+                    bar.profile = default_profile_id(&first.profiles);
+                }
+                bar.browsers = browsers;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The Import button.
@@ -965,9 +944,9 @@ impl CookiesPanel {
         let Some(cookie) = self.cookies.get(index) else {
             return;
         };
-        let params = delete_params(cookie, self.origin.as_deref());
+        let params = delete_params(cookie, self.page.origin.as_deref());
         let call = self.host.cookie_delete(params, cx);
-        self.after(call, cx, |this, _, cx| this.refresh(cx));
+        self.after(call, cx, Self::refresh);
     }
 
     /// The ✎ of a cookie row.
@@ -979,7 +958,7 @@ impl CookiesPanel {
 
     /// The "+ cookie" button.
     pub fn add_cookie(&mut self, cx: &mut Context<Self>) {
-        if let Some(cookie) = new_cookie(self.origin.as_deref()) {
+        if let Some(cookie) = new_cookie(self.page.origin.as_deref()) {
             self.open_editor(cookie, true, cx);
         }
     }
@@ -1004,12 +983,15 @@ impl CookiesPanel {
             http_only: cookie.http_only,
             same_site: cookie.same_site,
         });
+        // The dialog shows the error of its own save, not an older one.
+        self.error = None;
         self.open_select = None;
         cx.notify();
     }
 
     fn close_editor(&mut self, cx: &mut Context<Self>) {
         self.editor = None;
+        self.error = None;
         self.open_select = None;
         cx.notify();
     }
@@ -1033,9 +1015,9 @@ impl CookiesPanel {
             http_only: editor.http_only,
             same_site: editor.same_site.clone(),
         };
-        let params = set_params(&cookie, self.origin.as_deref());
+        let params = set_params(&cookie, self.page.origin.as_deref());
         let call = self.host.cookie_set(params, cx);
-        self.after(call, cx, |this, _, cx| {
+        self.after(call, cx, |this, cx| {
             this.close_editor(cx);
             this.refresh(cx);
         });
@@ -1052,6 +1034,7 @@ impl CookiesPanel {
             return;
         };
         let value = input_value(value);
+        let before = value.clone();
         let input = cx.new(|cx| {
             let mut input = TextInput::new("", cx);
             input.set_text(value, cx);
@@ -1068,6 +1051,7 @@ impl CookiesPanel {
         });
         self.editing = Some(Editing {
             key: key.to_string(),
+            before,
             input,
             _submit: submit,
             _deactivated: deactivated,
@@ -1075,7 +1059,8 @@ impl CookiesPanel {
         cx.notify();
     }
 
-    /// The field's `onBlur`: write the value, even an unchanged one, then re-read.
+    /// The field's `onBlur`: write the value and re-read. An unchanged one is left alone:
+    /// the page may hold a newer token by now, or line breaks the field cannot show.
     fn commit_editing(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.take() else {
             return;
@@ -1085,29 +1070,46 @@ impl CookiesPanel {
             return;
         };
         let value = editing.input.read(cx).text().to_string();
-        let call = self.host.storage_set(area, editing.key, value, cx);
-        self.after(call, cx, |this, _, cx| this.refresh(cx));
+        if value == editing.before {
+            return;
+        }
+        let page = self.page.clone();
+        let call = self.host.storage_set(page, area, editing.key, value, cx);
+        self.after(call, cx, Self::refresh);
     }
 
     fn delete_entry(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(area) = self.section.area() else {
             return;
         };
-        let call = self.host.storage_delete(area, key, cx);
-        self.after(call, cx, |this, _, cx| this.refresh(cx));
+        let page = self.page.clone();
+        let call = self.host.storage_delete(page, area, key, cx);
+        self.after(call, cx, Self::refresh);
     }
 
     /// The "+ localStorage entry" button.
     pub fn start_adding(&mut self, cx: &mut Context<Self>) {
-        self.adding = Some(Adding {
+        self.close_row();
+        self.adding.push(Adding {
+            page: self.page.clone(),
             key: cx.new(|cx| TextInput::new("key", cx)),
             value: cx.new(|cx| TextInput::new("value", cx)),
         });
         cx.notify();
     }
 
+    /// The "add entry" row of the page the panel shows.
+    fn open_row(&self) -> Option<&Adding> {
+        self.adding.iter().find(|adding| adding.page == self.page)
+    }
+
+    fn close_row(&mut self) {
+        let page = &self.page;
+        self.adding.retain(|adding| adding.page != *page);
+    }
+
     fn add_entry(&mut self, cx: &mut Context<Self>) {
-        let (Some(adding), Some(area)) = (self.adding.as_ref(), self.section.area()) else {
+        let (Some(adding), Some(area)) = (self.open_row(), self.section.area()) else {
             return;
         };
         let key = adding.key.read(cx).text().to_string();
@@ -1115,9 +1117,10 @@ impl CookiesPanel {
             return;
         }
         let value = adding.value.read(cx).text().to_string();
-        let call = self.host.storage_set(area, key, value, cx);
-        self.after(call, cx, |this, _, cx| {
-            this.adding = None;
+        let page = self.page.clone();
+        let call = self.host.storage_set(page.clone(), area, key, value, cx);
+        self.after(call, cx, move |this, cx| {
+            this.adding.retain(|adding| adding.page != page);
             this.refresh(cx);
         });
     }
@@ -1127,6 +1130,8 @@ impl CookiesPanel {
         let Some(area) = self.section.area() else {
             return;
         };
+        // The page the question is about, whatever is shown when it is answered.
+        let page = self.page.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
             &clear_confirm(area),
@@ -1139,12 +1144,10 @@ impl CookiesPanel {
             if answer.await != Ok(0) {
                 return;
             }
-            let Ok(call) = this.update(cx, |this, cx| this.host.storage_clear(area, cx)) else {
-                return;
-            };
-            if call.await.is_ok() {
-                let _ = this.update(cx, |this, cx| this.refresh(cx));
-            }
+            let _ = this.update(cx, |this, cx| {
+                let call = this.host.storage_clear(page, area, cx);
+                this.after(call, cx, Self::refresh);
+            });
         })
         .detach();
     }
@@ -1244,8 +1247,8 @@ fn input_box(id: &'static str, pad: f32, input: &Entity<TextInput>, t: &Tokens) 
         .child(input.clone())
 }
 
-/// The settings bars above the cookie table.
-fn bar(tinted: bool, t: &Tokens) -> Div {
+/// The bar above the cookie table.
+fn bar(t: &Tokens) -> Div {
     div()
         .flex()
         .flex_none()
@@ -1257,42 +1260,9 @@ fn bar(tinted: bool, t: &Tokens) -> Div {
         .border_1()
         .border_color(t.theme.border)
         .rounded(px(4.0))
-        // rgba(110, 231, 183, 0.05)
-        .bg(if tinted {
-            rgba(0x6ee7b70d)
-        } else {
-            t.theme.bg_bar
-        })
+        .bg(t.theme.bg_bar)
         .text_size(px(11.0))
         .line_height(px(13.0))
-}
-
-/// A `<label>` around a checkbox and its bold text: a click anywhere on it toggles.
-fn toggle_label(
-    id: &'static str,
-    checked: bool,
-    text: impl Into<SharedString>,
-    color: Rgba,
-    t: &Tokens,
-) -> Stateful<Div> {
-    clickable(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.0))
-        .cursor_pointer()
-        .child(check_mark(checked, t))
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(color)
-                .child(text.into()),
-        )
-}
-
-/// A hint after a label: it gives way and wraps when the bar is narrow.
-fn hint(text: impl Into<SharedString>, opacity: f32) -> Div {
-    div().min_w_0().opacity(opacity).child(text.into())
 }
 
 impl CookiesPanel {
@@ -1300,7 +1270,7 @@ impl CookiesPanel {
         let theme = t.theme;
         let lang = self.lang;
         let current = self.section;
-        let tab = |section: Section, count: usize| {
+        let tab = |section: Section, count: Option<usize>| {
             let pressed = current == section;
             // `.seg > button`
             clickable(section.tab_id())
@@ -1323,15 +1293,18 @@ impl CookiesPanel {
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(section, cx)),
                 )
                 .child(lang.t(section.tab_key()))
-                .child(div().opacity(0.6).child(count.to_string()))
+                .children(count.map(|count| div().opacity(0.6).child(count.to_string())))
         };
         let tabs = div()
             .flex()
             .flex_none()
             .gap(px(2.0))
-            .child(tab(Section::Cookies, self.cookies.len()))
-            .child(tab(Section::Local, self.local.len()))
-            .child(tab(Section::Session, self.session.len()));
+            .child(tab(
+                Section::Cookies,
+                self.cookies_read.then_some(self.cookies.len()),
+            ))
+            .child(tab(Section::Local, self.local.as_ref().map(Vec::len)))
+            .child(tab(Section::Session, self.session.as_ref().map(Vec::len)));
         div()
             .flex()
             .flex_none()
@@ -1340,7 +1313,7 @@ impl CookiesPanel {
             .mb(px(10.0))
             .child(tabs)
             .child(div().flex_1())
-            .children(self.origin.as_ref().map(|origin| {
+            .children(self.page.origin.as_ref().map(|origin| {
                 div()
                     .min_w_0()
                     .mr(px(6.0))
@@ -1355,142 +1328,19 @@ impl CookiesPanel {
             )
     }
 
-    fn sticky_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let enabled = self.sticky.enabled;
-        let color = if enabled { t.status_ok } else { t.theme.text_2 };
-        bar(enabled, t)
-            .child(
-                toggle_label("sticky-toggle", enabled, STICKY_LABEL, color, t)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sticky(cx))),
-            )
-            .child(hint(STICKY_HINT, 0.6))
-            .child(div().flex_1())
-            .when(self.sticky.snapshot_count > 0, |bar| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .opacity(0.55)
-                        .child(format!("{} snapshots saved", self.sticky.snapshot_count)),
-                )
-            })
-            .child(
-                button(
-                    "sticky-snapshot",
-                    SNAPSHOT_NOW,
-                    Role::Plain,
-                    false,
-                    false,
-                    t,
-                )
-                .tooltip(tooltip(SNAPSHOT_TITLE, t))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.snapshot_now(cx))),
-            )
-    }
-
-    fn download_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        bar(false, t)
-            .child(
-                toggle_label(
-                    "download-ask-toggle",
-                    self.ask_where_to_save,
-                    self.lang.t("settings.downloadAsk"),
-                    t.theme.text_2,
-                    t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_download_ask(cx))),
-            )
-            .child(hint(self.lang.t("settings.downloadAskHint"), 0.6))
-    }
-
-    fn dialog_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let auto = self.dialog.auto_dismiss;
-        let color = if auto { t.status_ok } else { t.theme.text_2 };
-        let recent = self.dialog.history.len();
-        bar(auto, t)
-            .child(
-                toggle_label(
-                    "dialog-auto-toggle",
-                    auto,
-                    self.lang.t("settings.dialogAuto"),
-                    color,
-                    t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_auto_dismiss(cx))),
-            )
-            .child(hint(self.lang.t("settings.dialogAutoHint"), 0.6))
-            .child(div().flex_1())
-            .when(recent > 0, |bar| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .opacity(0.55)
-                        .child(format!("{recent} recent")),
-                )
-                .child(
-                    button("dialog-clear", "clear", Role::Plain, false, false, t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.clear_dialog_history(cx)),
-                    ),
-                )
-            })
-    }
-
-    /// The answered dialogs, newest first, in a box that scrolls past 110px.
-    fn dialog_history(&self, t: &Tokens) -> Option<Stateful<Div>> {
-        if self.dialog.history.is_empty() {
-            return None;
-        }
-        let theme = t.theme;
-        let rows = self.dialog.history.iter().rev().map(|record| {
-            let color = match dialog_tone(&record.kind) {
-                DialogTone::Warn => theme.status_warn,
-                DialogTone::Info => t.status_info,
-                DialogTone::Magenta => t.status_magenta,
-                DialogTone::Dim => theme.text_dim,
-            };
-            div()
-                .flex()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .py(px(3.0))
-                .border_b_1()
-                .border_color(theme.border_2)
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(px(60.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(color)
-                        .child(flat(&record.kind.to_uppercase())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme.text_2)
-                        .child(flat(&record.message)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .opacity(0.5)
-                        .child(time_label(record.ts, self.lang, &Local)),
-                )
-        });
+    /// Why the last action failed.
+    fn error_line(&self, t: &Tokens) -> Option<Div> {
+        let error = match self.error.as_deref()? {
+            PAGE_CHANGED => self.lang.t(PAGE_CHANGED),
+            error => error,
+        };
         Some(
             div()
-                .id("dialog-history")
+                .debug_selector(|| "storage-error".into())
                 .flex_none()
-                .max_h(px(110.0))
-                .overflow_y_scroll()
                 .mb(px(8.0))
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(4.0))
-                .bg(theme.bg)
-                .font_family(MONO)
-                .text_size(px(10.5))
-                .line_height(px(12.0))
-                .children(rows),
+                .text_color(t.theme.status_error)
+                .child(flat(&format!("⚠ {error}"))),
         )
     }
 
@@ -1670,7 +1520,7 @@ impl CookiesPanel {
         });
 
         Some(
-            bar(false, t)
+            bar(t)
                 .flex_wrap()
                 .child(
                     div()
@@ -1725,7 +1575,7 @@ impl CookiesPanel {
                     .border_color(theme.border)
                     .text_center()
                     .text_color(theme.text_dim)
-                    .child(flat(&empty_cookies_message(self.origin.as_deref())))
+                    .child(flat(&empty_cookies_message(self.page.origin.as_deref())))
                     .into_any_element(),
             ];
         }
@@ -1913,7 +1763,7 @@ impl CookiesPanel {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_cookie(cx))),
             );
         };
-        match &self.adding {
+        match self.open_row() {
             Some(adding) => row
                 .child(input_box("entry-add-key", 6.0, &adding.key, t).w(px(160.0)))
                 .child(
@@ -1928,7 +1778,7 @@ impl CookiesPanel {
                 .child(
                     button("entry-add-cancel", "×", Role::Ghost, true, false, t).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.adding = None;
+                            this.close_row();
                             cx.notify();
                         }),
                     ),
@@ -2103,6 +1953,7 @@ impl CookiesPanel {
             ))
             .child(field("path", input("editor-path", &editor.path_input)))
             .child(flags)
+            .children(self.error_line(t).map(|line| line.mt(px(12.0))))
             .child(buttons);
 
         let backdrop = clickable("cookie-editor-backdrop")
@@ -2127,9 +1978,14 @@ impl CookiesPanel {
 
 impl Render for CookiesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = true;
+        // On screen, for the first time or again: what the panel holds is from before.
+        if std::mem::take(&mut self.asleep) {
+            self.refresh(cx);
+        }
         let t = Tokens::resolve(self.theme_mode, window);
-        // One scroll area under the tabs: in a short panel the settings bars left the
-        // table no height, and nothing above it could scroll.
+        // One scroll area under the tabs: in a short panel the import bar left the table
+        // no height, and nothing above it could scroll.
         let mut body = div()
             .id("storage-body")
             .debug_selector(|| "storage-body".into())
@@ -2139,12 +1995,7 @@ impl Render for CookiesPanel {
             .flex()
             .flex_col();
         if self.section == Section::Cookies {
-            body = body
-                .child(self.sticky_bar(&t, cx))
-                .children(self.import_bar(&t, cx))
-                .child(self.download_bar(&t, cx))
-                .child(self.dialog_bar(&t, cx))
-                .children(self.dialog_history(&t));
+            body = body.children(self.import_bar(&t, cx));
         }
         div()
             .size_full()
@@ -2156,6 +2007,8 @@ impl Render for CookiesPanel {
             .line_height(px(14.0))
             .text_color(t.theme.text_2)
             .child(self.header(&t, cx))
+            // An open dialog covers the panel and shows the line itself.
+            .children(self.error_line(&t).filter(|_| self.editor.is_none()))
             .child(body.child(self.table(&t, cx)).child(self.add_row(&t, cx)))
             .children(self.editor_modal(&t, window, cx))
     }
@@ -2164,7 +2017,6 @@ impl Render for CookiesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, Utc};
     use serde_json::json;
 
     fn cookie(name: &str, domain: &str, path: &str) -> CookieRow {
@@ -2580,51 +2432,6 @@ mod tests {
         assert_eq!(values, ["", "Strict", "Lax", "None"]);
     }
 
-    // ── dialog history ──────────────────────────────────────────────────────
-
-    #[test]
-    fn each_dialog_kind_has_its_own_color() {
-        assert_eq!(dialog_tone("alert"), DialogTone::Warn);
-        assert_eq!(dialog_tone("confirm"), DialogTone::Info);
-        assert_eq!(dialog_tone("prompt"), DialogTone::Magenta);
-        assert_eq!(dialog_tone("beforeunload"), DialogTone::Dim);
-        assert_eq!(dialog_tone("ALERT"), DialogTone::Dim);
-        assert_eq!(dialog_tone(""), DialogTone::Dim);
-    }
-
-    fn kst() -> FixedOffset {
-        FixedOffset::east_opt(9 * 3600).unwrap()
-    }
-
-    #[test]
-    fn writes_time_in_local_12_hour_clock() {
-        // 2023-11-14T22:13:20Z = 서울 15일 07:13:20
-        let ts = 1_700_000_000_000.0;
-        assert_eq!(time_label(ts, Lang::En, &kst()), "7:13:20\u{202f}AM");
-        assert_eq!(time_label(ts, Lang::Ko, &kst()), "오전 7:13:20");
-        assert_eq!(time_label(ts, Lang::En, &Utc), "10:13:20\u{202f}PM");
-        assert_eq!(time_label(ts, Lang::Ko, &Utc), "오후 10:13:20");
-        // 밀리초는 버린다.
-        assert_eq!(time_label(ts + 999.9, Lang::En, &Utc), "10:13:20\u{202f}PM");
-    }
-
-    #[test]
-    fn midnight_and_noon_are_12() {
-        assert_eq!(time_label(0.0, Lang::En, &Utc), "12:00:00\u{202f}AM");
-        assert_eq!(
-            time_label(43_200_000.0, Lang::En, &Utc),
-            "12:00:00\u{202f}PM"
-        );
-        assert_eq!(time_label(43_200_000.0, Lang::Ko, &Utc), "오후 12:00:00");
-    }
-
-    #[test]
-    fn unrepresentable_time_is_invalid_date() {
-        assert_eq!(time_label(f64::NAN, Lang::En, &Utc), "Invalid Date");
-        assert_eq!(time_label(8.64e15 + 1.0, Lang::En, &Utc), "Invalid Date");
-        assert_eq!(time_label(-1e300, Lang::Ko, &Utc), "Invalid Date");
-    }
-
     // ── JSON ────────────────────────────────────────────────────────────────
 
     #[test]
@@ -2661,27 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_import_values_use_electron_app_field_names() {
-        let persistence: Persistence =
-            serde_json::from_value(json!({ "enabled": true, "snapshotCount": 4 })).unwrap();
-        assert_eq!(
-            persistence,
-            Persistence {
-                enabled: true,
-                snapshot_count: 4
-            }
-        );
-
-        let dialog: DialogSettings = serde_json::from_value(json!({
-            "autoDismiss": false,
-            "history": [{ "ts": 1700000000000u64, "type": "alert", "message": "hi", "url": "https://a.test/" }]
-        }))
-        .unwrap();
-        assert!(!dialog.auto_dismiss);
-        assert_eq!(dialog.history.len(), 1);
-        assert_eq!(dialog.history[0].kind, "alert");
-        assert_eq!(dialog.history[0].ts, 1_700_000_000_000.0);
-
+    fn import_values_use_electron_app_field_names() {
         let options = BrowserImportOptions {
             browser: "chrome".into(),
             profile: Some("Default".into()),
@@ -2704,13 +2491,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(browser.profiles[0].name, "Me");
-    }
-
-    #[test]
-    fn dialog_auto_dismiss_counts_as_on_before_first_response() {
-        let initial = DialogSettings::default();
-        assert!(initial.auto_dismiss);
-        assert!(initial.history.is_empty());
     }
 
     #[test]
@@ -2767,22 +2547,9 @@ mod view_tests {
         MemoryState {
             cookies: vec![cookie("sid", "a.test"), cookie("theme", ".a.test")],
             origin: Some("https://a.test".into()),
+            tab: Some(1),
             local: pairs(&[("alpha", "1"), ("beta", "2")]),
             session: pairs(&[("gamma", "3")]),
-            persistence: Persistence {
-                enabled: false,
-                snapshot_count: 2,
-            },
-            ask_where_to_save: true,
-            dialog: DialogSettings {
-                auto_dismiss: false,
-                history: vec![DialogRecord {
-                    ts: 1_700_000_000_000.0,
-                    kind: "alert".into(),
-                    message: "hi".into(),
-                    url: "https://a.test/".into(),
-                }],
-            },
             browsers: vec![
                 browser("chrome", &["Profile 1", "Default"]),
                 browser("firefox", &["abc.default"]),
@@ -2848,6 +2615,13 @@ mod view_tests {
         cookies.iter().map(|cookie| cookie.name.clone()).collect()
     }
 
+    impl CookiesPanel {
+        /// How many entries the open storage section lists.
+        fn entries_shown(&self) -> usize {
+            self.entries(self.section.area().unwrap()).len()
+        }
+    }
+
     #[gpui::test]
     fn short_panel_scrolls_to_the_last_cookie_and_the_add_button(cx: &mut TestAppContext) {
         let mut state = fixture();
@@ -2874,18 +2648,12 @@ mod view_tests {
     // ── loading ─────────────────────────────────────────────────────────────
 
     #[gpui::test]
-    fn reads_cookies_storage_and_settings_from_host_on_open(cx: &mut TestAppContext) {
+    fn reads_cookies_and_browsers_from_host_on_open(cx: &mut TestAppContext) {
         let (_, panel, cx) = open(fixture(), cx);
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.section(), Section::Cookies);
             assert_eq!(names(&panel.cookies), ["sid", "theme"]);
-            assert_eq!(panel.origin.as_deref(), Some("https://a.test"));
-            assert_eq!(panel.local, pairs(&[("alpha", "1"), ("beta", "2")]));
-            assert_eq!(panel.session, pairs(&[("gamma", "3")]));
-            assert_eq!(panel.sticky.snapshot_count, 2);
-            assert!(panel.ask_where_to_save);
-            assert!(!panel.dialog.auto_dismiss);
-            assert_eq!(panel.dialog.history.len(), 1);
+            assert_eq!(panel.page.origin.as_deref(), Some("https://a.test"));
             let bar = panel.import.as_ref().unwrap();
             // The first browser, and its `Default` profile though it is listed second.
             assert_eq!(bar.browser_id, "chrome");
@@ -2893,9 +2661,268 @@ mod view_tests {
         });
     }
 
+    /// Let the panel's timer run once.
+    fn wait_for_tick(cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(Duration::from_millis(REFRESH_MS));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn only_the_open_section_is_read(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        wait_for_tick(cx);
+        assert!(host.state.borrow().reads.is_empty());
+        panel.read_with(cx, |panel, _| {
+            // Not read is not the same as empty: the tab shows no count.
+            assert_eq!((&panel.local, &panel.session), (&None, &None));
+        });
+        click("storage-tab-local", cx);
+        wait_for_tick(cx);
+        assert_eq!(host.state.borrow().reads, [StorageArea::Local; 2]);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.local, Some(pairs(&[("alpha", "1"), ("beta", "2")])));
+            assert_eq!(panel.session, None);
+        });
+        click("storage-tab-session", cx);
+        assert_eq!(
+            host.state.borrow().reads.last(),
+            Some(&StorageArea::Session)
+        );
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.session, Some(pairs(&[("gamma", "3")])));
+        });
+    }
+
+    #[gpui::test]
+    fn a_section_that_fails_keeps_the_cookies(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        host.state.borrow_mut().fail_storage = Some("the script did not finish".into());
+        click("storage-tab-local", cx);
+        host.state.borrow_mut().cookies.pop();
+        click("storage-refresh", cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(names(&panel.cookies), ["sid"]);
+            // Not read, which is not the same as empty.
+            assert_eq!(panel.local, None);
+        });
+        host.state.borrow_mut().fail_storage = None;
+        click("storage-refresh", cx);
+        host.state.borrow_mut().fail_storage = Some("the script did not finish".into());
+        click("storage-refresh", cx);
+        // A page that is slow once keeps its list.
+        assert_eq!(panel.read_with(cx, |panel, _| panel.entries_shown()), 2);
+        // Nobody asked for anything: no error line.
+        assert_gone("storage-error", cx);
+    }
+
+    #[gpui::test]
+    fn a_failed_action_shows_its_error(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        click("storage-tab-local", cx);
+        host.state.borrow_mut().fail_storage = Some("QuotaExceededError".into());
+        click("entry-delete-0", cx);
+        assert!(cx.debug_bounds("storage-error").is_some());
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.error.clone()),
+            Some("QuotaExceededError".to_string())
+        );
+        // Reading works again and says nothing about the action.
+        host.state.borrow_mut().fail_storage = None;
+        click("storage-refresh", cx);
+        assert!(cx.debug_bounds("storage-error").is_some());
+        click("entry-delete-0", cx);
+        assert_gone("storage-error", cx);
+        assert_eq!(host.state.borrow().local, pairs(&[("beta", "2")]));
+    }
+
+    /// Go to a page with other entries, in the same tab or in another one.
+    fn go_to(host: &MemoryStorageHost, origin: &str, tab: u32) {
+        let mut state = host.state.borrow_mut();
+        state.origin = Some(origin.into());
+        state.tab = Some(tab);
+        state.local = pairs(&[("delta", "4")]);
+        state.session = pairs(&[("gamma", "of the new page")]);
+    }
+
+    #[gpui::test]
+    fn another_page_drops_what_was_read_of_the_one_before(cx: &mut TestAppContext) {
+        // Another site in the same tab, and the same site in another tab.
+        for (origin, tab) in [("https://b.test", 1), ("https://a.test", 2)] {
+            let (host, panel, cx) = open(fixture(), cx);
+            click("storage-tab-local", cx);
+            click("storage-tab-session", cx);
+            click("entry-edit-0", cx);
+            cx.simulate_input("!");
+            go_to(&host, origin, tab);
+            wait_for_tick(cx);
+            let new = pairs(&[("gamma", "of the new page")]);
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(panel.local, None);
+                assert_eq!(panel.session, Some(new.clone()));
+                assert!(panel.editing.is_none());
+            });
+            assert_eq!(host.state.borrow().session, new);
+        }
+    }
+
+    #[gpui::test]
+    fn a_change_never_reaches_the_page_that_took_the_place(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        click("storage-tab-session", cx);
+        click("entry-edit-0", cx);
+        cx.simulate_input("!");
+        // The timer has not run yet: the panel still shows the page before.
+        go_to(&host, "https://b.test", 1);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let new = pairs(&[("gamma", "of the new page")]);
+        assert_eq!(host.state.borrow().session, new);
+        assert!(cx.debug_bounds("storage-error").is_some());
+        click("entry-delete-0", cx);
+        assert_eq!(host.state.borrow().session, new);
+        // The question was asked on one page and is answered on the next one.
+        wait_for_tick(cx);
+        click("entry-clear", cx);
+        go_to(&host, "https://c.test", 1);
+        wait_for_tick(cx);
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+        assert_eq!(host.state.borrow().session, new);
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.error.clone()),
+            Some(PAGE_CHANGED.to_string())
+        );
+        assert_ne!(Lang::En.t(PAGE_CHANGED), PAGE_CHANGED);
+    }
+
+    #[gpui::test]
+    fn an_entry_goes_to_the_page_its_row_was_opened_for(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        click("storage-tab-local", cx);
+        click("entry-add-start", cx);
+        click("entry-add-key", cx);
+        cx.simulate_input("token");
+        // Another site in the same tab, and the same site in another tab.
+        for (origin, tab) in [("https://b.test", 1), ("https://a.test", 2)] {
+            go_to(&host, origin, tab);
+            wait_for_tick(cx);
+            assert_gone("entry-add", cx);
+            assert!(cx.debug_bounds("entry-add-start").is_some());
+        }
+        // The other page has a row of its own.
+        click("entry-add-start", cx);
+        click("entry-add-key", cx);
+        cx.simulate_input("other");
+        // Back on its page, with what was typed.
+        go_to(&host, "https://a.test", 1);
+        wait_for_tick(cx);
+        click("entry-add", cx);
+        assert_eq!(
+            host.state.borrow().local,
+            pairs(&[("delta", "4"), ("token", "")])
+        );
+        assert!(panel.read_with(cx, |panel, _| panel.open_row().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_page_that_hangs_does_not_hold_up_the_next_one(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        click("storage-tab-local", cx);
+        host.state.borrow_mut().hold_storage = true;
+        wait_for_tick(cx);
+        let read = host.state.borrow().reads.len();
+        wait_for_tick(cx);
+        // One question at a time, and what it had stays.
+        assert_eq!(host.state.borrow().reads.len(), read);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.entries_shown()), 2);
+        host.state.borrow_mut().hold_storage = false;
+        go_to(&host, "https://b.test", 1);
+        wait_for_tick(cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.local, Some(pairs(&[("delta", "4")])));
+        });
+    }
+
+    #[gpui::test]
+    fn an_edit_ends_when_the_page_removes_its_key(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(fixture(), cx);
+        cx.update(|window, _| window.activate_window());
+        click("storage-tab-local", cx);
+        click("entry-edit-0", cx);
+        cx.simulate_input("9");
+        host.state.borrow_mut().local.remove(0);
+        wait_for_tick(cx);
+        assert!(panel.read_with(cx, |panel, _| panel.editing.is_none()));
+        // Leaving the window would have written the key back.
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(host.state.borrow().local, pairs(&[("beta", "2")]));
+    }
+
+    /// The panel in a window that can stop drawing it, as the app does when it is closed.
+    struct Drawer {
+        panel: Entity<CookiesPanel>,
+        open: bool,
+    }
+
+    impl Render for Drawer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.open.then(|| self.panel.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn nothing_is_read_while_the_panel_is_off_screen(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let host = Rc::new(MemoryStorageHost::new(fixture()));
+        let (drawer, cx) = cx.add_window_view({
+            let host = host.clone();
+            move |_, cx| Drawer {
+                panel: cx.new(|cx| CookiesPanel::new(host, Lang::En, ThemeMode::Light, cx)),
+                open: false,
+            }
+        });
+        let set_open = |open: bool, cx: &mut VisualTestContext| {
+            drawer.update(cx, |drawer, cx| {
+                drawer.open = open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let reads = || {
+            let state = host.state.borrow();
+            (state.cookie_reads, state.reads.len())
+        };
+        // Never opened: even a read of the cookies may ask the page for its address.
+        wait_for_tick(cx);
+        wait_for_tick(cx);
+        assert_eq!(reads(), (0, 0));
+        set_open(true, cx);
+        assert_eq!(reads(), (1, 0));
+        click("storage-tab-local", cx);
+        assert_eq!(reads(), (1, 1));
+        set_open(false, cx);
+        // Drawn since the last tick: this one still reads.
+        wait_for_tick(cx);
+        let before = reads();
+        for _ in 0..3 {
+            wait_for_tick(cx);
+        }
+        assert_eq!(reads(), before);
+        // Back on screen it reads at once, not at the next tick.
+        set_open(true, cx);
+        assert_eq!(reads(), (before.0 + 1, before.1 + 1));
+        wait_for_tick(cx);
+        assert_eq!(reads(), (before.0 + 2, before.1 + 2));
+    }
+
     #[gpui::test]
     fn rereads_every_three_seconds(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
+        click("storage-tab-local", cx);
         host.state.borrow_mut().cookies.pop();
         host.state
             .borrow_mut()
@@ -2909,13 +2936,11 @@ mod view_tests {
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             assert_eq!(names(&panel.cookies), ["sid"]);
-            assert_eq!(panel.local.len(), 3);
+            assert_eq!(panel.entries_shown(), 3);
         });
         // And again, three seconds later.
         host.state.borrow_mut().cookies.clear();
-        cx.executor()
-            .advance_clock(Duration::from_millis(REFRESH_MS));
-        cx.run_until_parked();
+        wait_for_tick(cx);
         assert!(panel.read_with(cx, |panel, _| panel.cookies.is_empty()));
     }
 
@@ -2925,13 +2950,13 @@ mod view_tests {
         host.state.borrow_mut().origin = Some("https://b.test".into());
         click("storage-refresh", cx);
         assert_eq!(
-            panel.read_with(cx, |panel, _| panel.origin.clone()),
+            panel.read_with(cx, |panel, _| panel.page.origin.clone()),
             Some("https://b.test".to_string())
         );
     }
 
     #[gpui::test]
-    fn keeps_previous_list_when_any_read_fails(cx: &mut TestAppContext) {
+    fn keeps_the_cookies_when_their_read_fails(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
         host.state.borrow_mut().cookies.clear();
         host.state.borrow_mut().fail = Some("no active browser target".into());
@@ -2961,57 +2986,6 @@ mod view_tests {
         );
     }
 
-    // ── cookie settings ─────────────────────────────────────────────────────
-
-    #[gpui::test]
-    fn settings_checkbox_writes_to_host_and_shows_returned_value(cx: &mut TestAppContext) {
-        let (host, panel, cx) = open(fixture(), cx);
-        click("sticky-toggle", cx);
-        assert!(host.state.borrow().persistence.enabled);
-        assert!(panel.read_with(cx, |panel, _| panel.sticky.enabled));
-        click("sticky-toggle", cx);
-        assert!(!host.state.borrow().persistence.enabled);
-
-        click("download-ask-toggle", cx);
-        assert!(!host.state.borrow().ask_where_to_save);
-        assert!(!panel.read_with(cx, |panel, _| panel.ask_where_to_save));
-
-        click("dialog-auto-toggle", cx);
-        assert!(host.state.borrow().dialog.auto_dismiss);
-        assert!(panel.read_with(cx, |panel, _| panel.dialog.auto_dismiss));
-    }
-
-    #[gpui::test]
-    fn checkbox_stays_unchanged_when_call_fails(cx: &mut TestAppContext) {
-        let (host, panel, cx) = open(fixture(), cx);
-        host.state.borrow_mut().fail = Some("nope".into());
-        click("sticky-toggle", cx);
-        click("download-ask-toggle", cx);
-        panel.read_with(cx, |panel, _| {
-            assert!(!panel.sticky.enabled);
-            assert!(panel.ask_where_to_save);
-        });
-    }
-
-    #[gpui::test]
-    fn snapshot_now_updates_saved_snapshot_count(cx: &mut TestAppContext) {
-        let (host, panel, cx) = open(fixture(), cx);
-        click("sticky-snapshot", cx);
-        assert_eq!(host.state.borrow().persistence.snapshot_count, 3);
-        assert_eq!(
-            panel.read_with(cx, |panel, _| panel.sticky.snapshot_count),
-            3
-        );
-    }
-
-    #[gpui::test]
-    fn clear_empties_dialog_history(cx: &mut TestAppContext) {
-        let (host, panel, cx) = open(fixture(), cx);
-        click("dialog-clear", cx);
-        assert!(host.state.borrow().dialog.history.is_empty());
-        assert!(panel.read_with(cx, |panel, _| panel.dialog.history.is_empty()));
-    }
-
     // ── cookies ─────────────────────────────────────────────────────────────
 
     #[gpui::test]
@@ -3035,7 +3009,7 @@ mod view_tests {
         cx.run_until_parked();
         // A refresh would have brought the new origin.
         assert_eq!(
-            panel.read_with(cx, |panel, _| panel.origin.clone()),
+            panel.read_with(cx, |panel, _| panel.page.origin.clone()),
             Some("https://a.test".to_string())
         );
     }
@@ -3169,6 +3143,12 @@ mod view_tests {
         host.state.borrow_mut().fail = Some("no active browser target".into());
         click("editor-save", cx);
         assert!(panel.read_with(cx, |panel, _| panel.editor.is_some()));
+        // The dialog covers the panel, so the reason is inside of it.
+        let error = cx.debug_bounds("storage-error").unwrap();
+        let dialog = cx.debug_bounds("cookie-editor").unwrap();
+        assert!(dialog.contains(&error.center()));
+        click("editor-cancel", cx);
+        assert_gone("storage-error", cx);
     }
 
     #[gpui::test]
@@ -3198,7 +3178,7 @@ mod view_tests {
         );
         panel.read_with(cx, |panel, _| {
             assert!(panel.editing.is_none());
-            assert_eq!(panel.local[0].1, "123");
+            assert_eq!(panel.entries(StorageArea::Local)[0].1, "123");
         });
         // sessionStorage was not touched.
         assert_eq!(host.state.borrow().session, pairs(&[("gamma", "3")]));
@@ -3300,7 +3280,7 @@ mod view_tests {
         click("entry-add-key", cx);
         cx.simulate_input("token");
         click("storage-tab-session", cx);
-        assert!(panel.read_with(cx, |panel, _| panel.adding.is_some()));
+        assert!(panel.read_with(cx, |panel, _| panel.open_row().is_some()));
         click("entry-add", cx);
         assert_eq!(
             host.state.borrow().session.last(),
@@ -3310,15 +3290,23 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn ending_edit_rewrites_value_even_when_unchanged(cx: &mut TestAppContext) {
-        let (host, _, cx) = open(fixture(), cx);
+    fn ending_an_unchanged_edit_writes_nothing(cx: &mut TestAppContext) {
+        let mut state = fixture();
+        state.local[1].1 = "two\nlines".into();
+        let (host, panel, cx) = open(state, cx);
         click("storage-tab-local", cx);
         click("entry-edit-0", cx);
-        // The page changed the value meanwhile; the field still holds the old one.
-        host.state.borrow_mut().local[0].1 = "changed by the page".into();
+        // The page renews the value meanwhile; the field still holds the old one.
+        host.state.borrow_mut().local[0].1 = "renewed by the page".into();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(host.state.borrow().local[0].1, "1");
+        assert!(panel.read_with(cx, |panel, _| panel.editing.is_none()));
+        assert_eq!(host.state.borrow().local[0].1, "renewed by the page");
+        // The field shows a value without its line breaks; looking at it keeps them.
+        click("entry-edit-1", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(host.state.borrow().local[1].1, "two\nlines");
     }
 
     #[gpui::test]
@@ -3327,7 +3315,7 @@ mod view_tests {
         click("storage-tab-local", cx);
         click("entry-delete-0", cx);
         assert_eq!(host.state.borrow().local, pairs(&[("beta", "2")]));
-        assert_eq!(panel.read_with(cx, |panel, _| panel.local.len()), 1);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.entries_shown()), 1);
         assert_eq!(host.state.borrow().session.len(), 1);
     }
 
@@ -3346,8 +3334,8 @@ mod view_tests {
             Some(&("token".to_string(), "abc".to_string()))
         );
         panel.read_with(cx, |panel, _| {
-            assert!(panel.adding.is_none());
-            assert_eq!(panel.local.len(), 3);
+            assert!(panel.open_row().is_none());
+            assert_eq!(panel.entries_shown(), 3);
         });
     }
 
@@ -3360,10 +3348,10 @@ mod view_tests {
         cx.simulate_input("abc");
         click("entry-add", cx);
         assert_eq!(host.state.borrow().session.len(), 1);
-        assert!(panel.read_with(cx, |panel, _| panel.adding.is_some()));
+        assert!(panel.read_with(cx, |panel, _| panel.open_row().is_some()));
         // × puts the two buttons back.
         click("entry-add-cancel", cx);
-        assert!(panel.read_with(cx, |panel, _| panel.adding.is_none()));
+        assert!(panel.read_with(cx, |panel, _| panel.open_row().is_none()));
     }
 
     #[gpui::test]
@@ -3383,7 +3371,7 @@ mod view_tests {
         cx.simulate_prompt_answer("OK");
         cx.run_until_parked();
         assert!(host.state.borrow().local.is_empty());
-        assert!(panel.read_with(cx, |panel, _| panel.local.is_empty()));
+        assert_eq!(panel.read_with(cx, |panel, _| panel.entries_shown()), 0);
         assert_eq!(host.state.borrow().session.len(), 1);
 
         click("storage-tab-session", cx);
@@ -3492,11 +3480,11 @@ mod view_tests {
         let (_, panel, cx) = open(fixture(), cx);
         click("import-browser", cx);
         assert!(panel.read_with(cx, |panel, _| panel.open_select.is_some()));
-        click("sticky-toggle", cx);
+        click("cookie-add", cx);
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.open_select, None);
             // The click went no further than closing the options.
-            assert!(!panel.sticky.enabled);
+            assert!(panel.editor.is_none());
         });
     }
 
@@ -3508,31 +3496,14 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn settings_row_exists_only_in_cookies_section(cx: &mut TestAppContext) {
+    fn import_row_exists_only_in_cookies_section(cx: &mut TestAppContext) {
         let (host, panel, cx) = open(fixture(), cx);
+        assert!(cx.debug_bounds("import-run").is_some());
         click("storage-tab-local", cx);
-        assert_gone("sticky-toggle", cx);
-        assert_gone("download-ask-toggle", cx);
-        assert_gone("dialog-auto-toggle", cx);
-        assert_gone("dialog-clear", cx);
         assert_gone("import-run", cx);
         assert_gone("cookie-add", cx);
-        let state = host.state.borrow();
-        assert!(!state.persistence.enabled);
-        assert!(state.ask_where_to_save);
-        assert!(!state.dialog.auto_dismiss);
-        assert_eq!(state.dialog.history.len(), 1);
-        assert_eq!(state.last_import, None);
+        assert_eq!(host.state.borrow().last_import, None);
         assert!(panel.read_with(cx, |panel, _| panel.editor.is_none()));
-    }
-
-    #[gpui::test]
-    fn no_clear_button_without_history(cx: &mut TestAppContext) {
-        let mut state = fixture();
-        state.dialog.history.clear();
-        let (_, _, cx) = open(state, cx);
-        assert!(cx.debug_bounds("dialog-auto-toggle").is_some());
-        assert!(cx.debug_bounds("dialog-clear").is_none());
     }
 
     #[gpui::test]
@@ -3566,7 +3537,7 @@ mod view_tests {
         state.browsers.clear();
         let (_, _, cx) = open(state, cx);
         assert!(cx.debug_bounds("import-run").is_none());
-        assert!(cx.debug_bounds("sticky-toggle").is_some());
+        assert!(cx.debug_bounds("cookie-add").is_some());
     }
 
     #[gpui::test]

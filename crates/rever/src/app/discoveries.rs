@@ -539,7 +539,9 @@ mod tests {
                     &start,
                     |_| dropped += 1,
                 );
-                assert!(!stop_scan_with(&tab, None));
+                let (mut summary, mut source, mut analysts) = Default::default();
+                let sessions = [&mut source, &mut analysts];
+                assert!(!stop_scan_with(&tab, None, &mut summary, sessions));
             }
             assert_eq!(dropped, 1);
             assert!(picture.upgrade().is_none());

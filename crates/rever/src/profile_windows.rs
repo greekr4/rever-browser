@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rever_core::kept_file;
 use rever_tools_api::tool::Cookie;
 use rever_ui_setup::host::{BrowserProfile, ProfileKind};
 use rever_ui_setup::profiles::DEFAULT_PROFILE_ID;
@@ -267,20 +268,31 @@ pub(crate) struct Profiles {
     base: PathBuf,
     saved: Vec<BrowserProfile>,
     incognito: Vec<BrowserProfile>,
+    /// The list is there and could not be read: the first save gives it another name.
+    unreadable: bool,
+    /// The name the unreadable list has now, until the user was told.
+    untold: Option<String>,
 }
 
 impl Profiles {
     /// `base` is the data folder of the app's first window.
     pub(crate) fn load(base: &Path) -> Self {
-        let saved = std::fs::read_to_string(base.join(PROFILES_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let saved = kept_file::read_json(&base.join(PROFILES_FILE))
+            .inspect_err(|error| eprintln!("rever: {PROFILES_FILE}: {error}"));
+        let unreadable = saved.is_err();
         Self {
             base: base.to_owned(),
-            saved,
+            saved: saved.ok().flatten().unwrap_or_default(),
             incognito: Vec::new(),
+            unreadable,
+            untold: unreadable.then(|| PROFILES_FILE.to_owned()),
         }
+    }
+
+    /// The file that holds the list that could not be read. Told once, and once more when
+    /// a save gave it another name.
+    pub(crate) fn take_untold(&mut self) -> Option<String> {
+        self.untold.take()
     }
 
     pub(crate) fn profiles_dir(&self) -> PathBuf {
@@ -302,11 +314,17 @@ impl Profiles {
             .collect()
     }
 
-    fn save(&self) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&self.saved).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&self.base)
-            .and_then(|()| std::fs::write(self.base.join(PROFILES_FILE), text))
-            .map_err(|error| format!("the profile list was not saved: {error}"))
+    fn save(&mut self) -> Result<(), String> {
+        let file = self.base.join(PROFILES_FILE);
+        let mut write = || -> std::io::Result<()> {
+            let bytes = serde_json::to_vec_pretty(&self.saved)?;
+            if let Some(aside) = kept_file::save(&file, &bytes, self.unreadable)? {
+                self.untold = Some(aside);
+            }
+            self.unreadable = false;
+            Ok(())
+        };
+        write().map_err(|error| format!("the profile list was not saved: {error}"))
     }
 
     /// `stamp` tells this profile's id and folder from every other one's.
@@ -455,6 +473,59 @@ mod tests {
 
         assert_eq!(names(&Profiles::load(&base)), ["Default", "Work"]);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    // The next new profile once wrote over the whole list, and the folders of the others
+    // with their logins had no entry any more.
+    #[test]
+    fn a_broken_profile_list_gets_another_name_before_the_first_save() {
+        const BROKEN: &str = r#"[{"id":"p1","name":"Work","kind":"persi"#;
+        let base = scratch("broken-list");
+        std::fs::write(base.join(PROFILES_FILE), BROKEN).unwrap();
+        let mut profiles = Profiles::load(&base);
+        assert_eq!(profiles.take_untold().as_deref(), Some(PROFILES_FILE));
+        assert_eq!(profiles.take_untold(), None);
+        // An incognito profile is not saved, so the list stays where it is.
+        profiles
+            .create("", ProfileKind::Incognito, None, 2)
+            .unwrap();
+        let list = || std::fs::read_to_string(base.join(PROFILES_FILE)).unwrap();
+        assert_eq!(list(), BROKEN);
+
+        profiles
+            .create("Home", ProfileKind::Persistent, None, 3)
+            .unwrap();
+        let aside = profiles.take_untold().unwrap();
+        assert!(aside.starts_with("profiles.json.broken-"), "{aside}");
+        assert_eq!(std::fs::read_to_string(base.join(aside)).unwrap(), BROKEN);
+        profiles
+            .create("Shop", ProfileKind::Persistent, None, 4)
+            .unwrap();
+        assert_eq!(profiles.take_untold(), None);
+        let names: Vec<String> = Profiles::load(&base)
+            .list()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["Default", "Home", "Shop"]);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_profile_list_that_cannot_be_written_says_so_and_keeps_the_old_one() {
+        let base = scratch("unwritable-list");
+        let mut profiles = Profiles::load(&base);
+        std::fs::remove_dir(&base).unwrap();
+        std::fs::write(&base, "").unwrap();
+        let error = profiles
+            .create("Work", ProfileKind::Persistent, None, 1)
+            .unwrap_err();
+        assert!(
+            error.starts_with("the profile list was not saved: "),
+            "{error}"
+        );
+        assert_eq!(profiles.list().len(), 1);
+        std::fs::remove_file(base).unwrap();
     }
 
     #[test]

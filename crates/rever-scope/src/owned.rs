@@ -23,6 +23,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use rever_core::kept_file;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -83,17 +84,17 @@ impl OwnedHostStore {
     /// fence steps aside for them. Call once at startup. A missing or corrupt
     /// file loads nothing.
     pub fn load_into_fence(&self) {
-        self.sync_fence(&self.read());
+        self.sync_fence(&self.read().0);
     }
 
     /// The verified hosts, newest first.
     pub fn list(&self) -> Vec<OwnedHost> {
-        self.read().hosts
+        self.read().0.hosts
     }
 
     /// Whether `host_or_url`'s exact host is already verified.
     pub fn contains(&self, host_or_url: &str) -> bool {
-        owned_key(host_or_url).is_some_and(|key| self.read().hosts.iter().any(|h| h.host == key))
+        owned_key(host_or_url).is_some_and(|key| self.list().iter().any(|h| h.host == key))
     }
 
     /// Add (or refresh) `host_or_url` as verified at `now_ms` by `method`, and
@@ -109,8 +110,7 @@ impl OwnedHostStore {
             return Ok(None);
         };
         let _lock = Lock::take(&self.path)?;
-        self.sweep();
-        let mut book = self.read();
+        let (mut book, whole) = self.read();
         book.hosts.retain(|h| h.host != key);
         book.hosts.insert(
             0,
@@ -121,7 +121,7 @@ impl OwnedHostStore {
             },
         );
         book.hosts.truncate(MAX_ENTRIES);
-        self.write(&book)?;
+        self.write(&book, whole)?;
         self.sync_fence(&book);
         Ok(Some(key))
     }
@@ -136,13 +136,12 @@ impl OwnedHostStore {
             return Ok(false);
         }
         let _lock = Lock::take(&self.path)?;
-        self.sweep();
-        let mut book = self.read();
+        let (mut book, whole) = self.read();
         let before = book.hosts.len();
         book.hosts.retain(|h| h.host != key);
         let removed = book.hosts.len() != before;
         if removed {
-            self.write(&book)?;
+            self.write(&book, whole)?;
             self.sync_fence(&book);
         }
         Ok(removed)
@@ -158,59 +157,35 @@ impl OwnedHostStore {
         );
     }
 
-    fn write(&self, book: &Book) -> std::io::Result<()> {
-        let text = serde_json::to_vec(book).map_err(std::io::Error::other)?;
-        let temp = self.path.with_extension(format!(
-            "json.{}.{:?}.tmp",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&temp, text)
-            .and_then(|()| std::fs::rename(&temp, &self.path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&temp);
-            })
+    /// `whole`: the book has all that the file holds, so the file is not needed any more.
+    fn write(&self, book: &Book, whole: bool) -> std::io::Result<()> {
+        if let Some(aside) = kept_file::save(&self.path, &serde_json::to_vec(book)?, !whole)? {
+            eprintln!("rever: {FILE} could not be read. It is kept as {aside}");
+        }
+        Ok(())
     }
 
-    fn read(&self) -> Book {
+    /// The hosts that read, and whether that is all the file holds.
+    fn read(&self) -> (Book, bool) {
         #[derive(Deserialize)]
         struct Raw {
             hosts: Vec<serde_json::Value>,
         }
-        let raw = std::fs::metadata(&self.path)
-            .ok()
-            .filter(|meta| meta.len() <= MAX_BYTES as u64)
-            .and_then(|_| std::fs::read(&self.path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Raw>(&bytes).ok());
-        Book {
-            hosts: raw
-                .into_iter()
-                .flat_map(|raw| raw.hosts)
-                .filter_map(|host| serde_json::from_value(host).ok())
-                .collect(),
+        let meta = std::fs::metadata(&self.path);
+        if meta.is_ok_and(|meta| meta.len() > MAX_BYTES as u64) {
+            return (Book::default(), false);
         }
-    }
-
-    fn sweep(&self) {
-        let (Some(dir), Some(name)) = (
-            self.path.parent(),
-            self.path.file_name().and_then(|name| name.to_str()),
-        ) else {
-            return;
+        let entries = match kept_file::read_json::<Raw>(&self.path) {
+            Ok(Some(raw)) => raw.hosts,
+            Ok(None) => return (Book::default(), true),
+            Err(_) => return (Book::default(), false),
         };
-        let Ok(list) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let prefix = format!("{name}.");
-        for file in list.flatten() {
-            let ours = file
-                .file_name()
-                .to_str()
-                .is_some_and(|file| file.starts_with(&prefix) && file.ends_with(".tmp"));
-            if ours && stale(file.metadata()) {
-                let _ = std::fs::remove_file(file.path());
-            }
-        }
+        let hosts = entries
+            .iter()
+            .filter_map(|host| OwnedHost::deserialize(host).ok());
+        let hosts: Vec<OwnedHost> = hosts.collect();
+        let whole = hosts.len() == entries.len();
+        (Book { hosts }, whole)
     }
 }
 
@@ -232,11 +207,13 @@ pub fn owned_key(input: &str) -> Option<String> {
         let hp = rest.split('/').next().unwrap_or("");
         split_host_port(hp)?
     };
-    if !is_valid_host(&host) {
+    // `example.com.` is `example.com`, written out to the root.
+    let host = host.trim_end_matches('.');
+    if !is_valid_host(host) {
         return None;
     }
     Some(if port.is_empty() {
-        host
+        host.to_owned()
     } else {
         format!("{host}:{port}")
     })
@@ -407,6 +384,14 @@ mod tests {
             owned_key("STAGING.Example.COM"),
             Some("staging.example.com".into())
         );
+        for dotted in ["https://staging.example.com./app", "staging.example.com."] {
+            assert_eq!(owned_key(dotted).as_deref(), Some("staging.example.com"));
+        }
+        assert_eq!(
+            owned_key("https://staging.example.com.:8443/").as_deref(),
+            Some("staging.example.com:8443")
+        );
+        assert_eq!(owned_key("https://./"), None);
         assert_eq!(owned_key("  "), None);
         assert_eq!(owned_key("bad host"), None);
     }
@@ -549,5 +534,49 @@ mod tests {
         assert!(store.list().is_empty());
         store.load_into_fence();
         assert!(!is_verified_owned_host("https://staging.example.com/"));
+    }
+
+    // The next verified host once took the place of all the others.
+    #[test]
+    fn a_broken_file_gets_another_name_before_the_first_save() {
+        const HOST: &str = r#"{"host":"a.example.com","verified_ms":1,"method":"dns-txt"}"#;
+        let large = format!("{{\"hosts\":[{HOST}],\"x\":\"{}\"}}", "x".repeat(MAX_BYTES));
+        for (broken, left) in [
+            (format!("{{\"hosts\":[{HOST}"), 0),
+            (large, 0),
+            // One entry of a later version: the other one still reads.
+            (
+                format!(r#"{{"hosts":[{HOST},{{"host":"b.test","method":"new"}}]}}"#),
+                1,
+            ),
+        ] {
+            let dir = Dir::new("aside");
+            let store = OwnedHostStore::new(&dir.path);
+            std::fs::write(dir.path.join(FILE), &broken).unwrap();
+            assert_eq!(store.list().len(), left);
+            assert!(!store.remove("c.example.com").unwrap());
+            assert_eq!(
+                std::fs::read_to_string(dir.path.join(FILE)).unwrap(),
+                broken
+            );
+
+            for host in ["c.example.com", "d.example.com"] {
+                store.add(host, VerifyMethod::WellKnown, 2).unwrap();
+            }
+            assert_eq!(store.list().len(), left + 2);
+            let entries = std::fs::read_dir(&dir.path).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = names.collect();
+            names.sort();
+            let [file, aside] = names.as_slice() else {
+                panic!("{names:?}");
+            };
+            assert_eq!(file, FILE);
+            assert!(aside.starts_with("trusted-hosts.json.broken-"), "{aside}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path.join(aside)).unwrap(),
+                broken
+            );
+        }
     }
 }

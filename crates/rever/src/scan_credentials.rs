@@ -16,6 +16,7 @@ use regex::Regex;
 use rever_analysis::token_decode::{decode_base64_url, try_parse_json};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::{CallKind, call_kind};
+use rever_core::secret_scan::is_sign_in_key;
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{CredentialsPart, Table};
 use rever_ui_kit::i18n::Lang;
@@ -98,7 +99,8 @@ pub(crate) fn shown(value: &str) -> Option<String> {
 /// of a dotted or bracketed path counts (`auth.email` is an email, `session[password]`
 /// a password), and a name of a password or of personal data never does, as the
 /// parameter tables of #239 mask it. A subject part ([`SUBJECT_PARTS`]) does not mask a
-/// credential word unless it is the last part.
+/// credential word unless it is the last part. A sign-in key ([`is_sign_in_key`]) is one
+/// here as it is for the exports and the log.
 pub(crate) fn credential_name(name: &str) -> bool {
     let last = name
         .rsplit(['.', '[', ']'])
@@ -127,7 +129,8 @@ pub(crate) fn credential_name(name: &str) -> bool {
                 .join("_"),
         );
     !private
-        && (CREDENTIAL_WORDS.iter().any(|word| compact.contains(word))
+        && (is_sign_in_key(last)
+            || CREDENTIAL_WORDS.iter().any(|word| compact.contains(word))
             || parts
                 .iter()
                 .any(|part| CREDENTIAL_PARTS.contains(&part.as_str())))
@@ -1855,6 +1858,12 @@ mod tests {
             "PHPSESSID",
             "client_secret",
             "x-auth",
+            "Ocp-Apim-Subscription-Key",
+            "X-Functions-Key",
+            "Access-Key",
+            "Session-Key",
+            "X-Auth-Key",
+            "X-JWT",
             // A subject part says whose credential it is.
             "user_token",
             "userToken",

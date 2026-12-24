@@ -8,6 +8,8 @@ use rever_tools_api::tool::{Browser, TabRef, ToolContext, ToolDef, ToolRegistry,
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
+use crate::human_input::TabKey;
+
 /// Declares a unit-struct tool: its definition, and a body that yields the result
 /// text as `Result<String, String>` (`Err` becomes an `isError` result). The body is
 /// an async block, so `?` works in it; it only runs for arguments that passed
@@ -146,13 +148,17 @@ pub(crate) const HUMAN_IN_TAB: &str = "human moves the pointer, and only the sel
 /// A tab named by the `tab` arg and the handle that drives it without switching
 /// the user's tab.
 pub(crate) struct Tab {
-    pub index: usize,
+    /// Finds the tab in a list read later: its place in the list may be another tab's by then.
+    pub key: TabKey,
+    /// The number the tab keeps while tabs in front of it close, or its index when the
+    /// backend lists none. What is kept for a tab goes by it.
+    pub number: usize,
     pub browser: Arc<dyn Browser>,
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
 /// A `t<number>` drives that tab through `for_tab_number`, so it never falls onto
-/// another tab when the list shrinks; its index now keys the snapshot refs. An index
+/// another tab when the list shrinks. An index
 /// is pinned the same way to the number its tab has now, when the backend lists one.
 pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<Tab>, String> {
     let (index, number) = match TabRef::parse(args.0.get("tab"))? {
@@ -171,7 +177,11 @@ pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<
         .and_then(|number| ctx.browser.for_tab_number(number))
         .or_else(|| ctx.browser.for_tab(index))
         .ok_or_else(|| unsupported("driving a tab by index"))?;
-    Ok(Some(Tab { index, browser }))
+    Ok(Some(Tab {
+        key: number.map_or(TabKey::Index(index), TabKey::Number),
+        number: number.map_or(index, |number| number as usize),
+        browser,
+    }))
 }
 
 /// [`tab_target`] for a tool that clicks, types or selects there. An outside agent may
@@ -183,7 +193,7 @@ pub(crate) async fn drive_target(ctx: &ToolContext, args: &Args) -> Result<Optio
         && rever_tools_api::caller::is_external()
     {
         let tabs = ctx.browser.tabs().await?;
-        if let Some(info) = tabs.get(tab.index)
+        if let Some(info) = tab.key.place_in(&tabs).map(|index| &tabs[index])
             && let Some(label) = info.other_agent()
         {
             return Err(rever_tools_api::tool::other_agent_tab_refusal(
@@ -660,6 +670,8 @@ pub(crate) mod test_support {
         pub overlay: Mutex<Vec<String>>,
         pub inputs: Mutex<Vec<Input>>,
         pub tabs: Mutex<Vec<TabInfo>>,
+        /// See [`Self::close_after_lists`].
+        pub closes: Mutex<Option<(usize, u32)>>,
         /// Answers of plain `evaluate` calls, in order; `null` once they run out.
         pub evaluations: Mutex<VecDeque<Result<Value, String>>>,
         /// Answers of the snapshot script's `act`, in order; a default once they run out.
@@ -726,6 +738,12 @@ pub(crate) mod test_support {
         pub(crate) fn with_actions(self, actions: impl IntoIterator<Item = Value>) -> Self {
             *self.actions.lock().unwrap() = actions.into_iter().collect();
             self
+        }
+
+        /// The user closes tab `t<number>` once the tools read the tab list `lists` more
+        /// times: between two commands of one call.
+        pub(crate) fn close_after_lists(&self, lists: usize, number: u32) {
+            *self.closes.lock().unwrap() = Some((lists, number));
         }
 
         pub(crate) fn calls(&self) -> Vec<String> {
@@ -866,7 +884,19 @@ pub(crate) mod test_support {
         }
 
         fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
-            Box::pin(async { Ok(self.tabs.lock().unwrap().clone()) })
+            Box::pin(async {
+                let mut tabs = self.tabs.lock().unwrap();
+                let mut closes = self.closes.lock().unwrap();
+                match closes.as_mut() {
+                    Some((0, number)) => {
+                        tabs.retain(|tab| tab.number != *number);
+                        *closes = None;
+                    }
+                    Some((lists, _)) => *lists -= 1,
+                    None => {}
+                }
+                Ok(tabs.clone())
+            })
         }
 
         fn select_tab(&self, index: usize) -> BoxFuture<'_, Result<(), String>> {
@@ -878,7 +908,7 @@ pub(crate) mod test_support {
             })
         }
 
-        fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
+        fn open_tab<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<u32, String>> {
             Box::pin(async move {
                 let mut tabs = self.tabs.lock().unwrap();
                 let number = tabs.iter().map(|tab| tab.number).max().unwrap_or(0) + 1;
@@ -888,7 +918,7 @@ pub(crate) mod test_support {
                     opened_by: rever_tools_api::tool::TabOwner::Agent,
                     ..TabInfo::default()
                 });
-                Ok(tabs.len() - 1)
+                Ok(number)
             })
         }
 
@@ -931,7 +961,7 @@ pub(crate) mod test_support {
             &self,
             upload: u64,
             paths: Vec<String>,
-            target: Option<(u32, String)>,
+            (tab, origin): (u32, Option<String>),
         ) -> BoxFuture<'_, Result<bool, String>> {
             Box::pin(async move {
                 if !self.accepts_files {
@@ -939,10 +969,8 @@ pub(crate) mod test_support {
                         "attaching files to a file input",
                     ));
                 }
-                let (tab, origin) = target.map_or(("-".to_owned(), "-".to_owned()), |(n, o)| {
-                    (format!("t{n}"), o)
-                });
-                self.record(format!("arm:{tab}:{origin}:{}", paths.join(",")));
+                let origin = origin.as_deref().unwrap_or("-");
+                self.record(format!("arm:t{tab}:{origin}:{}", paths.join(",")));
                 // The upload that asks is told only of the files it armed itself.
                 let mut armed = self.armed.lock().unwrap();
                 if !paths.is_empty() {

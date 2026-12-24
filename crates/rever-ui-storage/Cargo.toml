@@ -13,8 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # `new URL(origin).hostname` for a new cookie's domain.
 url = "2"
-# The wall-clock time of an answered dialog (`toLocaleTimeString`).
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 # TestAppContext: clicks, typing and the confirm prompt are tested against a real window tree.

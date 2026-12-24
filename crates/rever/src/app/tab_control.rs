@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use rever_scope::scope::scope_key;
-use rever_tools_api::caller::AgentId;
+use rever_tools_api::caller::{AgentId, works_for_scan};
 use rever_tools_api::handoff::{ControlState, user_control_refusal};
 use rever_tools_api::tool::{
     OUTSIDE_URL_REFUSAL, PopupReceipt, TabAgent, TabOwner, other_agent_tab_refusal,
@@ -21,7 +21,7 @@ use url::Url;
 use super::space::SCAN_SPACE;
 use super::{Browser, Tab, TabKind};
 use crate::bridge::{Command, Target};
-use crate::engine::TabId;
+use crate::engine::{Engine, TabId};
 use crate::scan::ScanRun;
 
 /// How many tabs one outside agent may have open at a time. Each costs about 77MB.
@@ -56,6 +56,8 @@ pub(crate) struct TabControl {
     /// Epoch milliseconds when an outside agent's action opened this tab as a popup;
     /// 0 for any other tab.
     pub popup_at: u64,
+    /// The number of the tab whose page opened this one as a window; 0 for any other tab.
+    pub popup_from: u32,
     /// When an outside caller last acted in this tab (navigate, back, forward, reload,
     /// click, type), in a scan's tab a worker of the scan ([`mark_action`]). Reads such
     /// as a snapshot or a screenshot do not count.
@@ -396,11 +398,8 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         Command::HandOff(number, ..)
         | Command::WaitForUser(number, ..)
         | Command::AskApproval(number, ..) => (Some(Some(Target::Number(*number))), true),
-        // Armed files go to one tab's picker; with no tab, to the tab in front.
-        Command::ArmFiles(_, _, target, _) => (
-            Some(target.as_ref().map(|(number, _)| Target::Number(*number))),
-            true,
-        ),
+        // Armed files go to one tab's picker.
+        Command::ArmFiles(_, _, (number, _), _) => (Some(Some(Target::Number(*number))), true),
         // The owner is asked on the tab in front before a site is cleared.
         Command::ClearOriginStorage(..) => (Some(None), true),
         // Tab lists, opening, selecting and closing (each with its own rules), and
@@ -424,23 +423,141 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         | Command::Cookies(..)
         | Command::SetCookie(..)
         | Command::Toast(_)
+        | Command::DownloadEnded(_)
         | Command::ByAgent(..) => (None, false),
+    }
+}
+
+/// Whether what a tab sends after `command` is the running Red Team scan's: one of its
+/// sessions (`scans`) acts there or runs a script in it.
+pub(crate) fn sends_for_scan(command: &Command, scans: bool) -> bool {
+    let script = matches!(command, Command::EvaluateIn(..) | Command::EvaluateTab(..));
+    scans && (script || command_reach(command).1) && rever_scope::fence::judges_tools()
+}
+
+/// An agent's call that reached a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AgentCall {
+    pub at: Instant,
+    pub by: Sender,
+}
+
+/// Keep `call` with the tab its `command` works in, the one in front when it names none.
+/// What works in no page (the tab list, the notes after each call) is kept nowhere: an
+/// agent that polls a tab of its own must not take the dialogs of the user's. A page goes
+/// on when its held request does: `held_from` is the place of the tab that sent the one
+/// the command decides on.
+pub(crate) fn mark_call(
+    tabs: &mut [Tab],
+    active: usize,
+    command: &Command,
+    held_from: Option<usize>,
+    call: AgentCall,
+) {
+    let index = match command {
+        Command::Decide(..) => held_from.filter(|index| *index < tabs.len()),
+        _ => {
+            let reached = command_reach(command).0;
+            reached.and_then(|target| target_position(tabs, active, target))
+        }
+    };
+    if let Some(index) = index {
+        tabs[index].agent_call = Some(call);
+    }
+}
+
+/// The agent's call a dialog, a picker or a list that `tab` opens at `now` came from.
+/// `None`: it is the user's.
+// shortcut: a guess by time, as for popups (ACTING_WINDOW).
+pub(crate) fn call_in(tabs: &[Tab], tab: TabId, now: Instant) -> Option<AgentCall> {
+    let call = tabs.iter().find(|open| open.id == tab)?.agent_call?;
+    (now.saturating_duration_since(call.at) < ACTING_WINDOW).then_some(call)
+}
+
+/// How long an armed answer waits for its dialog: the time a model takes from one call to
+/// the next, in which it repeats its action.
+const ARMED_FOR: Duration = Duration::from_secs(60);
+
+/// An answer an agent armed for the next dialog (browser_handle_dialog).
+#[derive(Clone, Debug)]
+pub(crate) struct ArmedAnswer {
+    pub accept: bool,
+    pub text: Option<String>,
+    pub by: Sender,
+    pub at: Instant,
+}
+
+impl ArmedAnswer {
+    /// Whether it is for a dialog that `tab` opens at `now`: in a tab of the agent that
+    /// armed it, or one the agent's own call opened in a tab of the user. Any other dialog
+    /// is the user's, and one that comes late is not the one the agent meant.
+    pub(crate) fn is_for(&self, tabs: &[Tab], tab: TabId, now: Instant) -> bool {
+        let Some(control) = tabs.iter().find(|open| open.id == tab).map(|t| &t.control) else {
+            return false;
+        };
+        let own = control.opened_by == TabOwner::Agent
+            && control.agent.is_some()
+            && control.agent == self.by.slot();
+        let called = call_in(tabs, tab, now).is_some_and(|call| call.by == self.by)
+            && dialog_for(Some(control), self.by.outside);
+        now.saturating_duration_since(self.at) < ARMED_FOR && (own || called)
+    }
+}
+
+/// The tabs the sessions of a Red Team scan work in while the app runs the commands that
+/// wait, one of the user's included. Each is the scan's before Servo runs again: no request
+/// a command causes meets the hook as the user's.
+#[derive(Default)]
+pub(crate) struct WorkTabs(Vec<(TabId, Option<AgentId>)>);
+
+impl WorkTabs {
+    /// `command` of the session `agent` runs next in the tab `id`.
+    pub(crate) fn works_in(
+        &mut self,
+        engine: &Engine,
+        id: TabId,
+        command: &Command,
+        agent: Option<&AgentId>,
+    ) {
+        if sends_for_scan(command, works_for_scan(agent)) {
+            // Now for a page that is there, and in `enrol` for one the command wakes.
+            engine.enrol_scan_tab(id, agent);
+            self.0.push((id, agent.cloned()));
+        }
+    }
+
+    /// `agent` opened the tab `id`.
+    pub(crate) fn opened(&mut self, id: TabId, agent: Option<&AgentId>) {
+        if works_for_scan(agent) && rever_scope::fence::judges_tools() {
+            self.0.push((id, agent.cloned()));
+        }
+    }
+
+    /// The commands ran. A tab that slept has its key only now, and no request it makes for
+    /// the scan has met the hook yet.
+    pub(crate) fn enrol(self, engine: &Engine) {
+        for (id, agent) in self.0 {
+            engine.enrol_scan_tab(id, agent.as_ref());
+        }
     }
 }
 
 /// Why a page command that names no tab cannot run: the tab in front is drawn by the app
 /// (the view of a running scan) and has no page.
 pub(crate) fn no_page_refusal(front: TabKind, command: &Command) -> Option<String> {
-    let front_page = matches!(
-        command,
+    let front_page = match command {
         Command::Navigate(None, ..)
-            | Command::Back(None, _)
-            | Command::Forward(None, _)
-            | Command::Input(None, ..)
-            | Command::EvaluateIn(None, ..)
-            | Command::FrameOf(None, ..)
-            | Command::Screenshot(None, ..)
-    );
+        | Command::Back(None, _)
+        | Command::Forward(None, _)
+        | Command::Input(None, ..)
+        | Command::EvaluateIn(None, ..)
+        | Command::FrameOf(None, ..)
+        | Command::Screenshot(None, ..) => true,
+        // Without an origin the files are for the tab in front. Without files they are
+        // taken back, whatever is in front by then.
+        Command::ArmFiles(_, files, (_, None), _) => !files.is_empty(),
+        _ => false,
+    };
     (front_page && front != TabKind::Web).then(|| {
         "The tab in front is not a web page. Pass \"tab\" with the number of a page tab \
          (browser_tabs lists them) or open one with browser_tabs."
@@ -667,6 +784,7 @@ impl Browser {
     ) -> Result<(), String> {
         let index = close_check(&self.tabs, &self.agents, number, caller)?;
         self.close_tab(index, window, cx);
+        self.hold_find_keys(window, cx);
         if self.tabs.iter().any(|tab| tab.id.0 == number) {
             return Err("Could not close that tab. It stays open.".to_owned());
         }
@@ -725,18 +843,17 @@ fn take_popup_receipts(
     site: Option<&str>,
 ) -> Vec<PopupReceipt> {
     tabs.iter_mut()
-        .enumerate()
-        .filter(|(_, tab)| tab.control.popup_at != 0 && !tab.control.reported)
-        .filter(|(_, tab)| agent.is_none() || tab.control.agent == agent)
-        .filter(|(_, tab)| {
+        .filter(|tab| tab.control.popup_at != 0 && !tab.control.reported)
+        .filter(|tab| agent.is_none() || tab.control.agent == agent)
+        .filter(|tab| {
             tab.space != SCAN_SPACE || site.is_some() && scope_key(&tab.url).as_deref() == site
         })
-        .map(|(index, tab)| {
+        .map(|tab| {
             tab.control.reported = true;
             PopupReceipt {
                 number: tab.id.0,
-                index: (tab.space == SCAN_SPACE).then_some(index),
                 url: tab.url.clone(),
+                opener: tab.control.popup_from,
                 closed: 0,
             }
         })
@@ -801,6 +918,13 @@ mod tests {
         let mut tab = tab(number, TabOwner::Agent);
         tab.control.agent = Some(slot);
         tab
+    }
+
+    fn outside(slot: Slot) -> Sender {
+        Sender {
+            outside: Some(slot),
+            worker: None,
+        }
     }
 
     fn ago(seconds: u64) -> Option<Instant> {
@@ -1061,6 +1185,30 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_a_red_team_session_works_in_sends_for_the_scan() {
+        use rever_scope::fence::{OwnSiteScan, judge_tools, set_own_site_scan};
+        let _serial = crate::intercept::fence_serial();
+        let target = Some(Target::Number(3));
+        let (answer, _) = futures::channel::oneshot::channel();
+        let load = Command::Navigate(target, "https://a.test/".into(), answer);
+        let (answer, _) = futures::channel::oneshot::channel();
+        let script = Command::EvaluateIn(target, None, "fetch('/x')".into(), answer);
+        let (answer, _) = futures::channel::oneshot::channel();
+        let shot = Command::Screenshot(target, answer);
+        let counts =
+            |scans: bool| [&load, &script, &shot].map(|command| sends_for_scan(command, scans));
+        // An API scan's workers stay in its own tabs.
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        let api_scan = counts(true);
+        judge_tools();
+        let (session, other) = (counts(true), counts(false));
+        set_own_site_scan(None);
+        assert_eq!(api_scan, [false; 3]);
+        assert_eq!(session, [true, true, false]);
+        assert_eq!((other, counts(true)), ([false; 3], [false; 3]));
+    }
+
+    #[test]
     fn a_page_command_without_a_tab_is_told_to_name_one_while_the_scan_view_is_in_front() {
         let read = |target| {
             let (answer, _) = futures::channel::oneshot::channel();
@@ -1073,6 +1221,17 @@ mod tests {
             None
         );
         assert_eq!(no_page_refusal(TabKind::Web, &read(None)), None);
+        // An upload into the tab in front names that tab.
+        let arm = |files: &[&str]| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            let files = files.iter().map(|file| (*file).to_owned()).collect();
+            Command::ArmFiles(1, files, (2, None), answer)
+        };
+        assert_eq!(
+            no_page_refusal(TabKind::Scan, &arm(&["/tmp/a"])),
+            Some(refusal)
+        );
+        assert_eq!(no_page_refusal(TabKind::Scan, &arm(&[])), None);
         // What the tab in front is can be asked of any tab.
         let (answer, _) = futures::channel::oneshot::channel();
         assert_eq!(
@@ -1303,12 +1462,12 @@ mod tests {
                 answer,
             )
         };
-        let arm = |target: Option<u32>| {
+        let arm = |number: u32| {
             let (answer, _) = futures::channel::oneshot::channel();
             Command::ArmFiles(
                 1,
                 vec!["/tmp/a".into()],
-                target.map(|number| (number, "https://a.test".to_owned())),
+                (number, Some("https://a.test".to_owned())),
                 answer,
             )
         };
@@ -1324,18 +1483,17 @@ mod tests {
         let refused = |caller, active, command: &Command| {
             agent_refusal(&tabs, active, &agents, Some(caller), command, false).is_some()
         };
-        for command in [hand_off(3), wait(3), ask(3), arm(Some(3))] {
+        for command in [hand_off(3), wait(3), ask(3), arm(3)] {
             assert!(refused(CLAUDE, 0, &command), "Claude in Codex's tab");
             assert!(!refused(CODEX, 0, &command), "Codex in its own tab");
         }
-        for command in [hand_off(1), wait(2), ask(1), arm(Some(2))] {
+        for command in [hand_off(1), wait(2), ask(1), arm(2)] {
             assert!(
                 !refused(CLAUDE, 0, &command),
                 "the user's tab or Claude's own"
             );
         }
         // No tab of their own: the tab in front decides.
-        assert!(refused(CLAUDE, 2, &arm(None)));
         assert!(refused(CLAUDE, 2, &clear()));
         assert!(!refused(CLAUDE, 0, &clear()));
         // The app's own callers are not held to it.
@@ -1385,6 +1543,7 @@ mod tests {
         let popup = |number, slot| {
             let mut tab = owned(number, slot);
             tab.control.popup_at = 7;
+            tab.control.popup_from = 1;
             tab
         };
         let mut tabs = vec![
@@ -1399,6 +1558,7 @@ mod tests {
             [PopupReceipt {
                 number: 2,
                 url: "https://2.test/".to_owned(),
+                opener: 1,
                 ..PopupReceipt::default()
             }]
         );
@@ -1411,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scans_window_is_reported_by_index_once_it_shows_a_page_of_the_site() {
+    fn a_scans_window_is_reported_once_it_shows_a_page_of_the_site() {
         let mut window = owned(12, CLAUDE);
         window.control.popup_at = 7;
         window.space = SCAN_SPACE;
@@ -1429,9 +1589,8 @@ mod tests {
             told("https://shop.test/item/1"),
             [PopupReceipt {
                 number: 12,
-                index: Some(1),
                 url: "https://shop.test/item/1".to_owned(),
-                closed: 0,
+                ..PopupReceipt::default()
             }]
         );
         assert_eq!(told("https://shop.test/item/2"), []);
@@ -1565,7 +1724,7 @@ mod tests {
         tabs[2].space = SCAN_SPACE;
         let share = rever_tools_browser::explore_share::ExploreShare::default();
         share.start();
-        share.add_worker(2);
+        share.add_worker(2, 3);
         let mut agents = two_agents();
         let mut closed = HashMap::new();
         let mut worker = None;
@@ -1589,7 +1748,7 @@ mod tests {
                     let full = |slot| open_refusal(Some(slot), &tabs, true, &agents).is_some();
                     let control = popup_control(Some(&tabs[at].control), true, &full, 7).unwrap();
                     if control.opened_by == TabOwner::Agent {
-                        share.add_window(tabs.len(), at);
+                        share.add_window(tabs.len(), 4, tabs[at].id.0 as usize);
                     }
                     let mut window = tab(4, TabOwner::User);
                     window.space = SCAN_SPACE;
@@ -1613,13 +1772,13 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(
             reply["result"]["content"][1]["text"],
-            "[popup] tab 3 opened http://localhost:8099/item",
+            "[popup] tab t4 opened http://localhost:8099/item",
             "{reply}"
         );
         // The window is a tab of the scan and what is done there counts for the worker.
         let (slot, id) = worker.expect("the caller is no worker of the scan");
         assert_eq!(tabs[3].control.agent, Some(slot));
-        assert_eq!(share.owner_of(3), 2);
+        assert_eq!(share.owner_of(3), Some(3));
         assert_eq!(agents.label(Some(slot)), "scan worker");
 
         // An outside agent that names the worker's process is an agent of its own.
@@ -1639,6 +1798,9 @@ mod tests {
             let nobody = sender(id, scan, &mut agents, &tabs, &mut closed);
             assert_eq!(nobody, Sender::default());
         }
+        // What the worker sends is the scan's, and what these two send is the user's.
+        let whose = [&id, &chat, &forged].map(|id| works_for_scan(Some(id)));
+        assert_eq!(whose, [true, false, false]);
         // A worker's action in a tab of the user's leaves the windows of it to the user.
         let worker = Sender {
             outside: None,
@@ -1646,6 +1808,102 @@ mod tests {
         };
         mark_action(&mut tabs[0], worker, Instant::now());
         assert_eq!(tabs[0].control, TabControl::default());
+    }
+
+    #[test]
+    fn an_agents_call_takes_the_dialogs_of_its_own_tab_and_of_no_other() {
+        let now = Instant::now();
+        let call = |by| AgentCall { at: now, by };
+        let (claude, chat) = (outside(CLAUDE), Sender::default());
+        // The user works in tab 1. An agent polls its own tab 2 behind it.
+        let mut tabs = [tab(1, TabOwner::User), owned(2, CLAUDE)];
+        let read = |target| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::EvaluateIn(target, None, String::new(), answer)
+        };
+        let own = Some(Target::Number(2));
+        mark_call(&mut tabs, 0, &read(own), None, call(claude));
+        assert_eq!(call_in(&tabs, TabId(2), now), Some(call(claude)));
+        assert_eq!(call_in(&tabs, TabId(1), now), None);
+        // What goes with every call works in no page, and a closed tab is no other tab.
+        let (list, _) = futures::channel::oneshot::channel();
+        let (popups, _) = futures::channel::oneshot::channel();
+        let (dialogs, _) = futures::channel::oneshot::channel();
+        for command in [
+            Command::Tabs(list),
+            Command::TakePopups(None, popups),
+            Command::DialogHistory(20, None, dialogs),
+            read(Some(Target::Number(9))),
+        ] {
+            mark_call(&mut tabs, 0, &command, None, call(claude));
+            assert_eq!(call_in(&tabs, TabId(1), now), None);
+        }
+        // A call that names no tab works in the one in front, and who called is its own.
+        mark_call(&mut tabs, 0, &read(None), None, call(chat));
+        assert_eq!(call_in(&tabs, TabId(1), now), Some(call(chat)));
+        assert_eq!(call_in(&tabs, TabId(2), now), Some(call(claude)));
+        // The agent left: the next dialog is the user's.
+        assert_eq!(call_in(&tabs, TabId(1), now + ACTING_WINDOW), None);
+    }
+
+    #[test]
+    fn a_held_request_that_goes_on_counts_for_the_tab_that_sent_it() {
+        let now = Instant::now();
+        let call = AgentCall {
+            at: now,
+            by: Sender::default(),
+        };
+        let goes_on = || {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::Decide("i1".into(), crate::intercept::Decision::Continue, answer)
+        };
+        // The user looks at tab 1, and the request came from tab 2.
+        let mut tabs = [tab(1, TabOwner::User), tab(2, TabOwner::User)];
+        mark_call(&mut tabs, 0, &goes_on(), Some(1), call);
+        assert_eq!(call_in(&tabs, TabId(2), now), Some(call));
+        assert_eq!(call_in(&tabs, TabId(1), now), None);
+        // Its tab closed, or no tab sent it.
+        tabs[1].agent_call = None;
+        for gone in [None, Some(2)] {
+            mark_call(&mut tabs, 0, &goes_on(), gone, call);
+            assert!(tabs.iter().all(|tab| tab.agent_call.is_none()));
+        }
+    }
+
+    #[test]
+    fn an_armed_answer_is_for_the_agent_that_armed_it_and_runs_out() {
+        let now = Instant::now();
+        let armed = |by| ArmedAnswer {
+            accept: true,
+            text: None,
+            by,
+            at: now,
+        };
+        let (claude, codex, chat) = (outside(CLAUDE), outside(CODEX), Sender::default());
+        let mut tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
+        let called = |tabs: &mut [Tab], tab: usize, by| {
+            tabs[tab].agent_call = Some(AgentCall { at: now, by });
+        };
+        // Its own tab, as long as the answer is fresh. Never a dialog of the user's.
+        assert!(armed(claude).is_for(&tabs, TabId(2), now));
+        assert!(!armed(claude).is_for(&tabs, TabId(2), now + ARMED_FOR));
+        for other in [1, 3, 9] {
+            assert!(!armed(claude).is_for(&tabs, TabId(other), now), "{other}");
+        }
+        // In the user's tab only right after its own call there.
+        called(&mut tabs, 0, codex);
+        assert!(!armed(claude).is_for(&tabs, TabId(1), now));
+        called(&mut tabs, 0, claude);
+        assert!(armed(claude).is_for(&tabs, TabId(1), now));
+        assert!(!armed(claude).is_for(&tabs, TabId(1), now + ACTING_WINDOW));
+        // Reading the tab of another agent gives it no say there.
+        called(&mut tabs, 2, claude);
+        assert!(!armed(claude).is_for(&tabs, TabId(3), now));
+        // The app's own agent has no tab of its own, only what it calls.
+        assert!(!armed(chat).is_for(&tabs, TabId(1), now));
+        called(&mut tabs, 0, chat);
+        assert!(armed(chat).is_for(&tabs, TabId(1), now));
+        assert!(!armed(chat).is_for(&tabs, TabId(2), now));
     }
 
     #[test]

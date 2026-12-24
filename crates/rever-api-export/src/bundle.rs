@@ -1,13 +1,17 @@
 //! The commands of one site as a CLI bundle (`api.json`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CapturedCall, CliCommand, CliParamKind, Record, slug_site};
+use rever_cli_spec::cli_spec::{
+    CapturedCall, CliCommand, CliParamKind, Record, secret_header, slug_site,
+};
 use rever_cli_spec::shelf::{ShelfEndpoint, ShelfSite};
 use rever_core::call_kind::CallKind;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::call::session_header;
 
 /// The bundle version this rever reads. A bundle with a greater `version` is refused.
 pub const BUNDLE_VERSION: u32 = 1;
@@ -26,24 +30,83 @@ pub fn swept(command: &CliCommand) -> bool {
         && rever_core::sweep::is_sweep_path(&command.path)
 }
 
-/// The entries of [`CREDENTIALS`] whose header a call to `origin` sent. A call to
-/// another origin says nothing about the sign-in of this one.
-fn credentials_sent(calls: &[CapturedCall], origin: &str) -> Vec<(&'static str, &'static str)> {
-    let to_site = |call: &CapturedCall| {
-        Url::parse(&call.url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+/// How many of the signed-in calls of a capture had a credential header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SentWith {
+    #[serde(rename = "every")]
+    Every,
+    #[serde(rename = "some")]
+    Part,
+}
+
+/// The credential headers of the captured `calls` to one origin, each call its status and
+/// its request headers: `cookie`, `authorization` and each other one sent with a value whose
+/// name says so ([`secret_header`]), as `x-api-key`. In lower case and sorted, each with
+/// whether every signed-in call had it. A call is one when it sent any of them and was
+/// answered with what it asked for: a refusal, a redirect to a login or no answer says
+/// nothing of what is enough. `None` where that is not known: for a header that no such call
+/// had, and for a `cookie` that some lack, since the app captures most requests before
+/// their cookies are added and its HAR files say no more.
+pub fn credentials_sent<'a, H>(
+    calls: impl IntoIterator<Item = (Option<u16>, H)>,
+) -> Record<Option<SentWith>>
+where
+    H: IntoIterator<Item = (&'a String, &'a String)>,
+{
+    let mut signed_in = 0;
+    let mut had: BTreeMap<String, usize> = BTreeMap::new();
+    for (status, headers) in calls {
+        let sent: BTreeSet<String> = headers
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .filter(|name| is_credential(name))
+            .collect();
+        let answered = matches!(status, Some(200..=299 | 304));
+        let counts = usize::from(answered && !sent.is_empty());
+        signed_in += counts;
+        for name in sent {
+            *had.entry(name).or_default() += counts;
+        }
+    }
+    let with = |calls: usize| match calls {
+        0 => None,
+        calls if calls == signed_in => Some(SentWith::Every),
+        _ => Some(SentWith::Part),
     };
-    CREDENTIALS
-        .iter()
-        .copied()
-        .filter(|(name, _)| {
-            calls.iter().filter(|call| to_site(call)).any(|call| {
-                call.request_headers
-                    .iter()
-                    .flatten()
-                    .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
-            })
+    had.into_iter()
+        .map(|(name, calls)| {
+            let with = with(calls).filter(|with| name != "cookie" || *with == SentWith::Every);
+            (name, with)
         })
         .collect()
+}
+
+/// What the name of a token of one page or one moment holds, without its marks: the check
+/// that a person or a real browser sends, and the csrf header of ASP.NET.
+const ONE_TIME: [&str; 4] = [
+    "captcha",
+    "turnstile",
+    "waftoken",
+    "requestverificationtoken",
+];
+
+/// Whether the header `name`, in lower case, is a credential of the site. A csrf header is
+/// none: it belongs to a command and not to the sign-in. Neither is a [`ONE_TIME`] token,
+/// a mark that a call has no sign-in, or what signs in to a proxy. The name goes into the
+/// guide as it is, so it may hold no other mark than these.
+fn is_credential(name: &str) -> bool {
+    let bare = name.replace(['-', '_', '.'], "");
+    if ONE_TIME.iter().any(|part| bare.contains(part))
+        || matches!(name, "no-auth" | "x-no-auth" | "proxy-authorization")
+    {
+        return false;
+    }
+    let plain = name.len() <= 80
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        });
+    plain && secret_header(name) && !session_header(name)
 }
 
 /// The JSON type a captured body field had. It is what the field goes out as, and
@@ -270,17 +333,60 @@ pub struct Auth {
     /// `file` mode: the sign-in file, in the bundle's folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// `env` mode: for each header of `env`, whether every signed-in call of the capture
+    /// had it (`every`) or only some did (`some`). A header left out, as in a bundle of an
+    /// older rever, is one nothing is known of.
+    #[serde(default, skip_serializing_if = "Record::is_empty")]
+    pub sent: Record<SentWith>,
 }
 
-/// The credential headers a sign-in carries, each with the environment variable a
-/// runner reads it from when the export does not carry its value.
-// shortcut: a second copy of `CREDENTIALS` in the app's `scan_report`, which the app's
-// own export reads. Share one when that module can read this crate's table.
-pub const CREDENTIALS: [(&str, &str); 3] = [
-    ("cookie", "REVER_API_COOKIE"),
-    ("authorization", "REVER_API_AUTHORIZATION"),
-    ("x-api-key", "REVER_API_X_API_KEY"),
-];
+impl Auth {
+    /// The sign-in from the environment for a site that was `sent` credential headers
+    /// ([`credentials_sent`]): a variable for each, `REVER_API_` and the name in capitals
+    /// with `_` for any other character. Of names that give one variable, the later ones get
+    /// `_2`, `_3` and on. A site that was sent none needs no sign-in.
+    pub fn from_env(sent: Record<Option<SentWith>>) -> Self {
+        if sent.is_empty() {
+            return Self::default();
+        }
+        let mut env: Record<String> = Record::new();
+        for name in sent.keys() {
+            let capitals: String = name
+                .chars()
+                .map(|c| match c.is_ascii_alphanumeric() {
+                    true => c.to_ascii_uppercase(),
+                    false => '_',
+                })
+                .collect();
+            let first = format!("REVER_API_{capitals}");
+            let mut variable = first.clone();
+            let mut n = 1;
+            while env.values().any(|taken| *taken == variable) {
+                n += 1;
+                variable = format!("{first}_{n}");
+            }
+            env.insert(name.clone(), variable);
+        }
+        Self {
+            mode: AuthMode::Env,
+            env: Some(env),
+            file: None,
+            sent: sent
+                .into_iter()
+                .filter_map(|(name, with)| Some((name, with?)))
+                .collect(),
+        }
+    }
+
+    /// The headers of `env` that went with the signed-in calls as `with` says.
+    pub fn sent_with(&self, with: SentWith) -> Vec<&str> {
+        let named = self.env.iter().flat_map(|env| env.keys());
+        named
+            .filter(|header| self.sent.get(*header) == Some(&with))
+            .map(String::as_str)
+            .collect()
+    }
+}
 
 /// The API of one origin as data. This is the whole of a small one:
 ///
@@ -337,7 +443,15 @@ pub struct ApiBundle {
     /// Headers most calls of the site carried and that hold no secret.
     #[serde(default, skip_serializing_if = "Record::is_empty")]
     pub headers: Record<String>,
+    /// How often the app dropped an endpoint of the site to stay within the number it keeps:
+    /// more than 0 says that `endpoints` is not all the app saw.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_endpoints: u32,
     pub endpoints: Vec<ApiEndpoint>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// Why a bundle could not be read. The path comes first, since a runner is handed one.
@@ -387,6 +501,7 @@ impl ApiBundle {
             sign_in: SignInCall::of(site),
             csrf: csrf_call_of(site),
             headers: Record::new(),
+            dropped_endpoints: site.dropped,
             endpoints: site
                 .endpoints
                 .iter()
@@ -410,20 +525,18 @@ impl ApiBundle {
     /// [`Self::from_site`] with an `env` sign-in for each credential header the
     /// `calls` to the site's origin sent. A site no call sent one to needs no sign-in.
     pub fn from_capture(site: &ShelfSite, calls: &[CapturedCall]) -> Self {
-        let mut bundle = Self::from_site(site, &Record::new());
-        let sent = credentials_sent(calls, &site.base_url);
-        if !sent.is_empty() {
-            bundle.auth = Auth {
-                mode: AuthMode::Env,
-                env: Some(
-                    sent.into_iter()
-                        .map(|(name, variable)| (name.to_owned(), variable.to_owned()))
-                        .collect(),
-                ),
-                file: None,
-            };
+        let to_site = |call: &&CapturedCall| {
+            Url::parse(&call.url)
+                .is_ok_and(|url| url.origin().ascii_serialization() == site.base_url)
+        };
+        let sent = calls
+            .iter()
+            .filter(to_site)
+            .map(|call| (call.status, call.request_headers.iter().flatten()));
+        Self {
+            auth: Auth::from_env(credentials_sent(sent)),
+            ..Self::from_site(site, &Record::new())
         }
-        bundle
     }
 
     /// Whether `command` is the call that signs in, whose token a runner keeps.
@@ -545,6 +658,7 @@ fn json_types(command: &CliCommand) -> Record<JsonType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Export;
     use rever_cli_spec::shelf::Shelf;
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -804,6 +918,161 @@ mod tests {
                     .collect()
                 )
             );
+        }
+
+        /// The headers the sign-in of `calls` names, each with its variable.
+        fn named(calls: &[CapturedCall]) -> Vec<(String, String)> {
+            sign_in(calls).into_iter().flatten().collect()
+        }
+
+        #[test]
+        fn api_key_header_is_named_and_its_value_is_not_in_the_export() {
+            let calls = [CapturedCall {
+                method: "POST".to_owned(),
+                resource_type: Some("XHR".to_owned()),
+                request_post_data: Some(r#"{"title":"Hat"}"#.to_owned()),
+                ..sent(
+                    &[
+                        ("X-Api-Key", "SECRET-1"),
+                        ("X-Auth-Token", "SECRET-2"),
+                        ("apikey", "SECRET-3"),
+                        ("X-Tenant", "SECRET-4"),
+                    ],
+                    "https://a.test/todos",
+                )
+            }];
+            let mut shelf = Shelf::default();
+            shelf.ingest(&calls, 1_000);
+            let files = Export::of_bundle(
+                ApiBundle::from_capture(&shelf.sites()[0], &calls),
+                0,
+                Path::new("/exports"),
+                Path::new("rever"),
+                None,
+            )
+            .files;
+            for (header, variable) in [
+                ("x-api-key", "REVER_API_X_API_KEY"),
+                ("x-auth-token", "REVER_API_X_AUTH_TOKEN"),
+                ("apikey", "REVER_API_APIKEY"),
+            ] {
+                let entry = format!("\"{header}\": \"{variable}\"");
+                assert!(files.api_json.contains(&entry), "{}", files.api_json);
+                for text in [format!("`{header}`"), format!("`{variable}`")] {
+                    assert!(files.readme.contains(&text), "{text}: {}", files.readme);
+                }
+            }
+            for (name, text) in files.entries() {
+                assert!(!text.contains("SECRET"), "{name}: {text}");
+            }
+        }
+
+        #[test]
+        fn a_header_sent_in_two_spellings_is_named_once_and_in_order() {
+            let calls = [
+                sent(&[("X-Session-Id", "s")], "https://a.test/items"),
+                sent(&[("cookie", "sid=1")], "https://a.test/items"),
+                sent(&[("x-session-id", "t")], "https://a.test/items"),
+            ];
+            let names: Vec<String> = named(&calls).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["cookie", "x-session-id"]);
+        }
+
+        #[test]
+        fn a_header_whose_name_holds_no_word_for_a_secret_is_named_too() {
+            let headers = [
+                ("Ocp-Apim-Subscription-Key", "OCP_APIM_SUBSCRIPTION_KEY"),
+                ("Access-Key", "ACCESS_KEY"),
+                ("Session-Key", "SESSION_KEY"),
+                ("X-Auth-Key", "X_AUTH_KEY"),
+                ("X-Functions-Key", "X_FUNCTIONS_KEY"),
+                ("X-JWT", "X_JWT"),
+                ("Cookie", "COOKIE"),
+                ("X-Partition-Key", ""),
+            ];
+            let mut expected: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(_, variable)| !variable.is_empty())
+                .map(|(name, variable)| (name.to_lowercase(), format!("REVER_API_{variable}")))
+                .collect();
+            expected.sort();
+            let calls = [sent(
+                &headers.map(|(name, _)| (name, "value")),
+                "https://a.test/items",
+            )];
+            assert_eq!(named(&calls), expected);
+        }
+
+        /// The `auth` of the export of `calls`, as `api.json` has it.
+        fn auth_of(calls: &[CapturedCall]) -> Value {
+            let bundle = ApiBundle::from_capture(&shelf_site(), calls);
+            serde_json::to_value(bundle).expect("writes")["auth"].take()
+        }
+
+        #[test]
+        fn api_json_says_which_headers_every_signed_in_call_had() {
+            let session = ("X-Session-Id", "s");
+            let not_served = |status: Option<u16>| CapturedCall {
+                status,
+                ..sent(&[("X-Auth-Token", "t")], "https://a.test/me")
+            };
+            let calls = [
+                sent(&[("Cookie", "sid=1"), session], "https://a.test/items"),
+                sent(&[("cookie", "sid=1")], "https://a.test/todos/7"),
+                // Neither a call without a sign-in is a signed-in call, nor one that was
+                // refused, sent to a login or not answered.
+                sent(&[], "https://a.test/public"),
+                not_served(Some(401)),
+                not_served(Some(302)),
+                not_served(None),
+            ];
+            let auth = auth_of(&calls);
+            // So nothing is known of the header only those had. It is named all the same.
+            assert_eq!(
+                auth["sent"],
+                json!({ "cookie": "every", "x-session-id": "some" })
+            );
+            assert_eq!(auth["env"]["x-auth-token"], "REVER_API_X_AUTH_TOKEN");
+            assert_eq!(auth_of(&calls[3..])["sent"], Value::Null);
+            assert_eq!(auth_of(&[])["sent"], Value::Null);
+        }
+
+        #[test]
+        fn headers_of_one_variable_name_get_a_variable_each() {
+            let calls = [sent(
+                &[("api_token", "a"), ("api.token", "b"), ("api-token", "c")],
+                "https://a.test/items",
+            )];
+            let named = named(&calls);
+            let variables: Vec<(&str, &str)> = named
+                .iter()
+                .map(|(name, variable)| (name.as_str(), variable.as_str()))
+                .collect();
+            assert_eq!(
+                variables,
+                [
+                    ("api-token", "REVER_API_API_TOKEN"),
+                    ("api.token", "REVER_API_API_TOKEN_2"),
+                    ("api_token", "REVER_API_API_TOKEN_3"),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_csrf_header_a_proxy_login_and_a_strange_name_are_no_sign_in_of_the_site() {
+            let calls = [sent(
+                &[
+                    ("X-CSRF-Token", "t"),
+                    ("X-XSRF-Token", "t"),
+                    ("Proxy-Authorization", "Basic x"),
+                    ("x`touch y`-token", "t"),
+                    ("x\ny-token", "t"),
+                    ("X-Request-Id", "7"),
+                    ("X-Auth-Token", ""),
+                ],
+                "https://a.test/items",
+            )];
+            assert_eq!(sign_in(&calls), None);
         }
 
         #[test]

@@ -1,4 +1,4 @@
-//! Export, list and call API bundles before opening a browser window.
+//! Export, list, call and compare API bundles before opening a browser window.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -11,12 +11,16 @@ use rever_cli_spec::cli_spec::{Record, describe_cli};
 use crate::bundle::{ApiBundle, LoadError};
 use crate::call::{Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
-use crate::folder::{Export, SIGN_IN_JSON, default_root, released_note};
+use crate::diff::compare;
+use crate::folder::{API_JSON, Export, SIGN_IN_JSON, default_root, dropped_note, released_note};
 use crate::send::Verified;
 
 const USAGE: &str = "usage:
   rever api call <api.json> <command> [--flag value ...]
     Run one command of an API bundle and print the answer.
+  rever api diff <old> <new>
+    Compare two exports, each an api.json or its folder. The exit code is 0 when
+    nothing changed, 1 when something did and 2 when one of them cannot be read.
   rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
     Write a CLI bundle from a saved site or HAR capture.
   rever api list <api.json> [command]
@@ -34,6 +38,8 @@ pub enum Command {
         command: String,
         flags: Vec<(String, String)>,
     },
+    /// `rever api diff <old> <new>`
+    Diff { old: PathBuf, new: PathBuf },
     /// `rever api export <file> [--out <dir>] [--site <origin>]`
     Export {
         input: PathBuf,
@@ -54,6 +60,10 @@ impl Command {
         match words {
             ["mcp", ..] => Err(MCP_REMOVED.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
+            ["api", "diff", old, new] => Ok(Some(Self::Diff {
+                old: old.into(),
+                new: new.into(),
+            })),
             ["api", "export", rest @ ..] => export_command(rest).map(Some),
             ["api", "list", bundle] => Ok(Some(Self::List {
                 bundle: bundle.into(),
@@ -167,6 +177,7 @@ fn execute(command: Command, version: &str) -> i32 {
             };
             print(runtime.block_on(call(runner, &command, &flags)))
         }
+        Command::Diff { old, new } => print(diff(&old, &new)),
         Command::Export { input, out, site } => print(export(
             &input,
             &out,
@@ -193,6 +204,30 @@ pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
     }
 }
 
+/// `rever api diff`: what changed from the export at `old` to the one at `new`, each an
+/// `api.json` or its folder. 0 when nothing changed, 1 when something did, and 2 when
+/// one of them cannot be read, so a script can tell a change from a failure.
+pub fn diff(old: &Path, new: &Path) -> Output {
+    let load = |path: &Path| match path.is_dir() {
+        true => ApiBundle::load(&path.join(API_JSON)),
+        false => ApiBundle::load(path),
+    };
+    match load(old).and_then(|old| Ok((old, load(new)?))) {
+        Ok((old, new)) => {
+            let diff = compare(&old, &new);
+            Output {
+                stdout: format!("{diff}\n"),
+                code: if diff.is_same() { 0 } else { 1 },
+                ..Output::default()
+            }
+        }
+        Err(error) => Output {
+            code: 2,
+            ..failed(format!("rever api: {error}"))
+        },
+    }
+}
+
 /// `rever api export` of the capture file at `input`: the bundle folder under `out`,
 /// written. The site is the one of `origin`, or the one with the most endpoints.
 /// The generated guide uses the running executable and its version. Returns 0 once
@@ -213,9 +248,15 @@ pub fn export(
         bundle.generator = format!("rever {version}");
         let mut export = Export::of_bundle(bundle, now, out, rever, None);
         export.note_released(released);
-        Ok::<_, LoadError>((export, released_note(released)))
+        let mut notes = vec![
+            released_note(released),
+            dropped_note(site.dropped),
+            others_note(&capture.others(&site.base_url)),
+        ];
+        notes.retain(|note| !note.is_empty());
+        Ok::<_, LoadError>((export, notes))
     });
-    let (export, note) = match export {
+    let (export, notes) = match export {
         Ok(export) => export,
         Err(error) => return failed(format!("rever api: {error}")),
     };
@@ -226,17 +267,41 @@ pub fn export(
         Ok(bundle) => bundle,
         Err(error) => return failed(format!("rever api: {error}")),
     };
+    let notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
     Output {
         stdout: format!(
-            "{}\n{} endpoint(s).\n{note}{}\nList commands and flags:\n{}\n\nCall one from a terminal:\n{}\n\nSee README.md for details.\n",
+            "{}\n{} endpoint(s).\n{notes}\nList commands and flags:\n{}\n\nCall one from a terminal:\n{}\n\nSee README.md for details.\n",
             export.dir.display(),
             bundle.endpoints.len(),
-            if note.is_empty() { "" } else { "\n" },
             export.files.list_command,
             export.files.call_command,
         ),
         ..Output::default()
     }
+}
+
+/// What an export says of the `others`, the sites of the capture it did not write, each
+/// with its number of endpoints: nothing when there are none.
+fn others_note(others: &[(&str, usize)]) -> String {
+    /// Sites named. A page can call dozens of trackers.
+    const NAMED: usize = 10;
+    if others.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = others
+        .iter()
+        .take(NAMED)
+        .map(|(origin, endpoints)| format!("{origin} ({endpoints})"))
+        .collect();
+    let more = match others.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "The file holds {} other site(s) that are not in this export, here with their number of endpoints: {}{more}. Export one with --site <origin>.",
+        others.len(),
+        named.join(", ")
+    )
 }
 
 /// The time now, in epoch milliseconds.
@@ -416,6 +481,8 @@ mod tests {
         #[case::export_out_without_a_folder(&["api", "export", "a.har", "--out"][..])]
         #[case::export_site_without_an_origin(&["api", "export", "a.har", "--site"][..])]
         #[case::export_with_a_unknown_flag(&["api", "export", "a.har", "--writes"][..])]
+        #[case::diff_with_one_export(&["api", "diff", "a.json"][..])]
+        #[case::diff_with_more(&["api", "diff", "a.json", "b.json", "c.json"][..])]
         #[case::list_without_a_bundle(&["api", "list"][..])]
         #[case::list_with_more(&["api", "list", "a.json", "b", "c"][..])]
         fn a_wrong_subcommand_is_a_usage_error(#[case] words: &[&str]) {
@@ -616,6 +683,93 @@ mod tests {
         }
     }
 
+    mod diff {
+        use super::*;
+        use crate::test_support::{bundle_with, endpoint};
+
+        /// An export folder of `scratch` named `name` whose bundle has a read of each of
+        /// `paths`.
+        fn exported(scratch: &Scratch, name: &str, paths: &[&str]) -> PathBuf {
+            let endpoints = paths
+                .iter()
+                .map(|path| endpoint(&format!("get-{path}"), "GET", &format!("/{path}")))
+                .collect();
+            let folder = scratch.path().join(name);
+            fs::create_dir_all(&folder).expect("makes the folder");
+            let text = serde_json::to_string(&bundle_with("https://a.test", endpoints));
+            fs::write(folder.join("api.json"), text.expect("writes")).expect("writes the bundle");
+            folder
+        }
+
+        #[test]
+        fn diff_takes_two_exports() {
+            assert_eq!(
+                Command::parse(&["api", "diff", "old", "new/api.json"]),
+                Ok(Some(Command::Diff {
+                    old: "old".into(),
+                    new: "new/api.json".into(),
+                }))
+            );
+        }
+
+        #[test]
+        fn a_new_route_is_printed_and_exits_one() {
+            let scratch = Scratch::new("cli-diff");
+            let old = exported(&scratch, "old", &["items"]);
+            let new = exported(&scratch, "new", &["items", "orders"]);
+            // A folder and the file in it are the same export.
+            for (old, new) in [
+                (old.clone(), new.clone()),
+                (old.join("api.json"), new.join("api.json")),
+            ] {
+                let output = diff(&old, &new);
+                assert_eq!((output.code, output.stderr.as_str()), (1, ""));
+                assert!(
+                    output
+                        .stdout
+                        .starts_with("New endpoints: 1\n  GET /orders  get-orders\n"),
+                    "{}",
+                    output.stdout
+                );
+            }
+        }
+
+        #[test]
+        fn two_equal_exports_exit_zero() {
+            let scratch = Scratch::new("cli-diff-same");
+            let folder = exported(&scratch, "one", &["items"]);
+            let output = diff(&folder, &folder);
+            assert_eq!(output.code, 0);
+            assert!(
+                output
+                    .stdout
+                    .starts_with("No endpoint, flag, effect or credential header changed.\n"),
+                "{}",
+                output.stdout
+            );
+        }
+
+        #[test]
+        fn an_export_that_cannot_be_read_exits_two_and_is_named() {
+            let scratch = Scratch::new("cli-diff-missing");
+            let folder = exported(&scratch, "one", &["items"]);
+            let empty = scratch.path().join("empty");
+            fs::create_dir_all(&empty).expect("makes the folder");
+            for (old, new) in [(&folder, &empty), (&empty, &folder)] {
+                let output = diff(old, new);
+                assert_eq!((output.code, output.stdout.as_str()), (2, ""));
+                assert!(
+                    output.stderr.starts_with(&format!(
+                        "rever api: {}: cannot read it: ",
+                        empty.join("api.json").display()
+                    )),
+                    "{}",
+                    output.stderr
+                );
+            }
+        }
+    }
+
     mod export {
         use std::fs;
 
@@ -729,6 +883,39 @@ mod tests {
         }
 
         #[test]
+        fn the_other_sites_of_a_har_are_named_with_their_endpoints() {
+            let scratch = Scratch::new("cli-export-others");
+            let row = |url: String| har_entry(Some("xhr"), "GET", &url, 200, &[]);
+            let mut rows: Vec<Value> = (0..3)
+                .map(|n| row(format!("https://a.test/entry{n}")))
+                .collect();
+            rows.push(row("https://b.test/one".to_owned()));
+            rows.extend((0..2).map(|n| row(format!("https://c.test/entry{n}"))));
+            let input = scratch.path().join("capture.har");
+            fs::write(&input, har(&rows)).expect("writes the HAR");
+            let output = exported(&input, &scratch.path().join("out"), None);
+            let lines: Vec<&str> = output.stdout.lines().collect();
+            assert_eq!(
+                lines[1..4],
+                [
+                    "3 endpoint(s).",
+                    "The file holds 2 other site(s) that are not in this export, here with their number of endpoints: https://c.test (2), https://b.test (1). Export one with --site <origin>.",
+                    "",
+                ]
+            );
+            rows.extend((0..11).map(|n| row(format!("https://t{n}.test/x"))));
+            fs::write(&input, har(&rows)).expect("writes the HAR");
+            let output = exported(&input, &scratch.path().join("out"), Some("https://b.test"));
+            let line = output.stdout.lines().nth(2).unwrap_or_default();
+            assert!(
+                line.starts_with("The file holds 13 other site(s)")
+                    && line.contains(": https://a.test (3), https://c.test (2), ")
+                    && line.contains(" and 3 more. "),
+                "{line}"
+            );
+        }
+
+        #[test]
         fn a_site_file_is_written_without_a_sign_in() {
             let scratch = Scratch::new("cli-export-site");
             let out = scratch.path().join("out");
@@ -746,7 +933,7 @@ mod tests {
             let scratch = Scratch::new("cli-export-secret");
             let out = scratch.path().join("out");
             exported(&token_har(scratch.path()), &out, None);
-            for name in ["api.json", "api.curl.sh", "README.md"] {
+            for name in ["api.json", "api.curl.sh", "openapi.json", "README.md"] {
                 let text =
                     fs::read_to_string(out.join(FOLDER).join(name)).expect("the file is there");
                 assert!(!text.contains("SECRET"), "{name}: {text}");

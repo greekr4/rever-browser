@@ -62,7 +62,7 @@ pub(crate) async fn commit(
     if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
         return Ok(refusal);
     }
-    let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
+    let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.key)).await?;
     let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
     let insert = Insert {
         text,
@@ -71,7 +71,7 @@ pub(crate) async fn commit(
     };
     let (refused, into) = match (args.opt_str("ref"), args.opt_str("selector")) {
         (Some(r), None) => {
-            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index));
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number));
             let refused = snapshotter
                 .insert_text_ref(browser.as_ref(), r, insert)
                 .await?;

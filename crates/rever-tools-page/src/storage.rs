@@ -201,6 +201,16 @@ pub enum Op {
     Clear,
 }
 
+/// The whole of a storage as the JSON text of one object. Read by index: Servo's list of
+/// the names, which `Object.entries` takes, garbles every key that is not ASCII, and the
+/// entry is left out.
+fn entries_expression(storage: &str) -> String {
+    format!(
+        "JSON.stringify(Object.fromEntries(Array.from({{ length: {storage}.length }}, \
+         (_, at) => [{storage}.key(at), {storage}.getItem({storage}.key(at))])))"
+    )
+}
+
 /// One of the eight `local_storage_*` / `session_storage_*` tools.
 pub struct StorageTool(pub Kind, pub Op);
 
@@ -215,12 +225,9 @@ impl StorageTool {
     async fn run(&self, ctx: &ToolContext, args: &Args) -> Result<String, String> {
         let storage = self.storage();
         match self.1 {
-            Op::Get => {
-                let expr = format!("JSON.stringify(Object.fromEntries(Object.entries({storage})))");
-                Ok(eval_string(ctx, &expr)
-                    .await?
-                    .unwrap_or_else(|| "{}".to_owned()))
-            }
+            Op::Get => Ok(eval_string(ctx, &entries_expression(storage))
+                .await?
+                .unwrap_or_else(|| "{}".to_owned())),
             Op::Set => {
                 let (key, value) = (args.str("key"), args.str("value"));
                 let expr = format!(
@@ -669,7 +676,7 @@ mod tests {
         );
         assert_eq!(
             browser.calls(),
-            ["evaluate:JSON.stringify(Object.fromEntries(Object.entries(localStorage)))"]
+            [format!("evaluate:{}", entries_expression("localStorage"))]
         );
 
         // No value from the page: an empty object.
@@ -680,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             browser.calls(),
-            ["evaluate:JSON.stringify(Object.fromEntries(Object.entries(sessionStorage)))"]
+            [format!("evaluate:{}", entries_expression("sessionStorage"))]
         );
     }
 

@@ -141,11 +141,17 @@ const SKIP_ROLES: [&str; 9] = [
 /// has - except a control nested inside, which keeps its own ref and survives.
 const LABEL_ONLY_SUBTREE: [&str; 6] = ["button", "link", "menuitem", "tab", "option", "switch"];
 
-const ACTIONABLE_ROLES: [&str; 13] = [
+const ACTIONABLE_ROLES: [&str; 17] = [
     "button",
     "link",
     "textbox",
     "searchbox",
+    // A number, a date or a time field: without a ref a form that asks for one could
+    // not be filled in.
+    "spinbutton",
+    "Date",
+    "DateTime",
+    "InputTime",
     "combobox",
     "checkbox",
     "radio",
@@ -647,8 +653,8 @@ impl<'a> Outline<'a> {
             if matches!(name, "checked" | "selected" | "expanded") && truthy(v) {
                 parts.push(format!("{name}={}", js_string(v)));
             }
-            if name == "disabled" && truthy(v) {
-                parts.push("disabled".to_owned());
+            if matches!(name, "disabled" | "readonly") && truthy(v) {
+                parts.push(name.to_owned());
             }
             if name == "level" && v.is_number() {
                 parts.push(format!("level={}", js_string(v)));
@@ -2167,6 +2173,8 @@ mod tests {
         ]);
         page.el(2, 12, "option", "Large", [0.0, 350.0, 100.0, 20.0])["properties"] =
             json!([{ "name": "selected", "value": { "value": true } }]);
+        page.el(2, 13, "textbox", "Total", [0.0, 380.0, 100.0, 20.0])["properties"] =
+            json!([{ "name": "readonly", "value": { "value": true } }]);
 
         let result = snap_once(&page);
 
@@ -2184,6 +2192,7 @@ mod tests {
                 "    - text \"Free shipping over $50\"",
                 "  - button \"Pay\" disabled [ref=r5]",
                 "  - option \"Large\" selected=true [ref=r6]",
+                "  - textbox \"Total\" readonly [ref=r7]",
             ])
         );
         assert_eq!(result.url, "https://shop.test/");
@@ -2191,7 +2200,7 @@ mod tests {
         assert_eq!(
             result.stats,
             SnapshotStats {
-                refs: 6,
+                refs: 7,
                 click_scanned: 0,
                 ..SnapshotStats::default()
             }
@@ -3354,6 +3363,9 @@ mod tests {
             { "name": "expanded", "value": { "value": true } },
             { "name": "focusable", "value": { "value": true } }
         ]);
+        page.el(2, 6, "textbox", "Link", [0.0, 110.0, 300.0, 20.0])["properties"] = json!([
+            { "name": "readonly", "value": { "value": true } }
+        ]);
         page.el(2, 4, "slider", "Volume", [0.0, 50.0, 300.0, 20.0])["value"] =
             json!({ "value": 40 });
         page.el(2, 5, "textbox", "Empty", [0.0, 80.0, 300.0, 20.0])["value"] =
@@ -3364,8 +3376,9 @@ mod tests {
             lines(&[
                 "- RootWebArea \"Test page\"",
                 "  - heading \"Title\" expanded=true",
-                "  - slider \"Volume\" value=\"40\" [ref=r1]",
-                "  - textbox \"Empty\" [ref=r2]",
+                "  - textbox \"Link\" readonly [ref=r1]",
+                "  - slider \"Volume\" value=\"40\" [ref=r2]",
+                "  - textbox \"Empty\" [ref=r3]",
             ])
         );
     }
@@ -3828,6 +3841,41 @@ mod tests {
         // The script numbers elements once: a second capture reports the same ids,
         // so nothing reads as new.
         assert_eq!(snap(&snapshotter, &browser, false).stats.new_refs, 0);
+    }
+
+    #[test]
+    fn page_script_marks_a_read_only_field_and_no_other() {
+        let Some(run) = run_harness() else { return };
+        let page: Value = serde_json::from_str(run["readOnly"].as_str().unwrap()).unwrap();
+        let marked = |name: &str| {
+            let nodes = page["nodes"].as_array().unwrap();
+            let field = nodes
+                .iter()
+                .find(|node| node["role"]["value"] == "textbox" && node["name"]["value"] == name)
+                .unwrap_or_else(|| panic!("no field {name}: {page}"));
+            let properties = field["properties"].as_array();
+            properties.is_some_and(|properties| {
+                properties.contains(&json!({ "name": "readonly", "value": { "value": true } }))
+            })
+        };
+        assert_eq!(
+            ["Name", "Link", "Total", "Note"].map(marked),
+            [false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn page_script_types_over_no_field_that_is_read_only_or_disabled() {
+        let Some(run) = run_harness() else { return };
+        let refused = r#"{"error":"the field is read only"}"#;
+        assert_eq!(
+            run["typedOver"],
+            json!([
+                [refused, "x", 0],
+                [refused, "x", 0],
+                [r#"{"ok":true}"#, "new", 2],
+            ])
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -166,6 +167,25 @@ fn scan_sensitive_fields(body: &str, location: &str) -> Vec<Hit> {
     hits
 }
 
+/// How the names of sign-in headers end that hold no word for a secret, without their `-`
+/// and `_`: a key of Azure API Management or Azure Functions, and what other sites call
+/// theirs. An export, the report of a scan, its log and the masks read this one list.
+const SIGN_IN_KEYS: [&str; 6] = [
+    "subscriptionkey",
+    "functionskey",
+    "accesskey",
+    "sessionkey",
+    "authkey",
+    "jwt",
+];
+
+/// Whether the name of a header or a field ends as one of [`SIGN_IN_KEYS`], in any case:
+/// `Ocp-Apim-Subscription-Key`, `X-Auth-Key`, `X-JWT`.
+pub fn is_sign_in_key(name: &str) -> bool {
+    let bare = name.to_ascii_lowercase().replace(['-', '_'], "");
+    SIGN_IN_KEYS.iter().any(|key| bare.ends_with(key))
+}
+
 /// Request headers that routinely carry credentials.
 pub fn is_sensitive_header(name: &str) -> bool {
     [
@@ -211,9 +231,9 @@ pub fn mask_credential_headers(value: &mut Value) {
 }
 
 /// A header named like a credential beyond [`is_credential_header`]:
-/// `x-airbnb-api-key`, `x-goog-api-key`, `x-access-token`.
+/// `x-airbnb-api-key`, `x-goog-api-key`, `x-access-token`, `x-auth-key`.
 pub fn is_secret_named_header(name: &str) -> bool {
-    !is_credential_header(name) && is_secret_param(name)
+    !is_credential_header(name) && (is_secret_param(name) || is_sign_in_key(name))
 }
 
 /// Masks the value of every header named like a credential in `headers`: a
@@ -1025,38 +1045,39 @@ pub fn mask_body_fields(value: &mut Value) {
     mask_urls_in(value);
 }
 
-/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
-/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
-fn masked_json(text: &str) -> Option<Option<String>> {
+/// `text` as a JSON object or list.
+fn parse_json(text: &str) -> Option<Value> {
     if !text.trim_start().starts_with(['{', '[']) {
         return None;
     }
-    let mut parsed = serde_json::from_str::<Value>(text).ok()?;
+    serde_json::from_str(text).ok()
+}
+
+/// A JSON text with [`mask_body_fields`] applied: `None` when it is not JSON,
+/// `Some(None)` when nothing was masked, `Some(Some(text))` re-serialized.
+fn masked_json(text: &str) -> Option<Option<String>> {
+    let mut parsed = parse_json(text)?;
     let before = parsed.clone();
     mask_body_fields(&mut parsed);
     Some((parsed != before).then(|| parsed.to_string()))
 }
 
-/// A JSON body, also behind a BOM, an XSSI guard (`)]}'`, `for(;;);`), inside a
-/// JSONP call (`cb({...});`) or as JSON lines, masked by [`masked_json`].
-/// `None` when the body is none of these.
-fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
-    let done = |masked: Option<String>, wrap: &dyn Fn(String) -> String| match masked {
-        Some(masked) => Cow::Owned(wrap(masked)),
-        None => Cow::Borrowed(body),
-    };
+/// Where the JSON of a body stands, also behind a BOM, an XSSI guard (`)]}'`,
+/// `for(;;);`), inside a JSONP call (`cb({...});`) or as JSON lines, and what `read` made
+/// of each. `read` answers `None` for what is no JSON. `None` when the body is none of
+/// these.
+fn each_json<T>(body: &str, read: impl Fn(&str) -> Option<T>) -> Option<Vec<(Range<usize>, T)>> {
     let text = body.strip_prefix('\u{feff}').unwrap_or(body);
-    let head = &body[..body.len() - text.len()];
-    if let Some(masked) = masked_json(text) {
-        return Some(done(masked, &|json| format!("{head}{json}")));
+    let head = body.len() - text.len();
+    if let Some(found) = read(text) {
+        return Some(vec![(head..body.len(), found)]);
     }
     // Guards that keep a JSON reply from running as a script.
     let trimmed = text.trim_start();
     for guard in [")]}'", "for(;;);", "while(1);"] {
         if let Some(rest) = trimmed.strip_prefix(guard) {
             let json = rest.strip_prefix(',').unwrap_or(rest).trim_start();
-            let prefix = &body[..body.len() - json.len()];
-            return masked_json(json).map(|masked| done(masked, &|json| format!("{prefix}{json}")));
+            return read(json).map(|found| vec![(body.len() - json.len()..body.len(), found)]);
         }
     }
     // JSONP: `callback({...});`.
@@ -1070,43 +1091,49 @@ fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_$.".contains(&b));
-        if callable && let Some(masked) = masked_json(&inner[open + 1..]) {
-            let (prefix, suffix) = (
-                &body[..body.len() - text.len() + open + 1],
-                &call[inner.len()..],
-            );
-            return Some(done(masked, &|json| format!("{prefix}{json}{suffix}")));
+        if callable && let Some(found) = read(&inner[open + 1..]) {
+            return Some(vec![(head + open + 1..head + inner.len(), found)]);
         }
     }
     // JSON lines: every line one JSON value.
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let filled = lines.iter().filter(|line| !line.trim().is_empty()).count();
-    if filled >= 2 {
-        let mut out = String::with_capacity(body.len());
-        let mut changed = false;
-        out.push_str(head);
-        for line in &lines {
-            let bare = line.trim_end_matches(['\r', '\n']);
-            if bare.trim().is_empty() {
-                out.push_str(line);
-                continue;
-            }
-            match masked_json(bare)? {
-                Some(masked) => {
-                    changed = true;
-                    out.push_str(&masked);
-                    out.push_str(&line[bare.len()..]);
-                }
-                None => out.push_str(line),
-            }
-        }
-        return Some(if changed {
-            Cow::Owned(out)
-        } else {
-            Cow::Borrowed(body)
-        });
+    let filled = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if filled < 2 {
+        return None;
     }
-    None
+    let mut found = Vec::new();
+    let mut at = head;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if !bare.trim().is_empty() {
+            found.push((at..at + bare.len(), read(bare)?));
+        }
+        at += line.len();
+    }
+    Some(found)
+}
+
+/// A JSON body in one of the shapes of [`each_json`], masked by [`masked_json`].
+fn mask_json_body(body: &str) -> Option<Cow<'_, str>> {
+    let found = each_json(body, masked_json)?;
+    if found.iter().all(|(_, masked)| masked.is_none()) {
+        return Some(Cow::Borrowed(body));
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut end = 0;
+    for (at, masked) in found {
+        out.push_str(&body[end..at.start]);
+        out.push_str(masked.as_deref().unwrap_or(&body[at.clone()]));
+        end = at.end;
+    }
+    out.push_str(&body[end..]);
+    Some(Cow::Owned(out))
+}
+
+/// The JSON of `body` in any of the shapes [`mask_body_secrets`] reads: one value, or one
+/// for each JSON line. `None` when it is no JSON.
+pub fn json_values(body: &str) -> Option<Vec<Value>> {
+    let found = each_json(body, parse_json)?;
+    Some(found.into_iter().map(|(_, value)| value).collect())
 }
 
 /// The values that follow a quoted secret-named key in text that looks like
@@ -1673,9 +1700,67 @@ pub fn mask(s: &str) -> String {
     format!("{head}…{tail} ({length} chars)")
 }
 
+/// `text` without what stands below the BEGIN line of a private key: all of it up to the END
+/// line, or the key letters that follow when the text was cut before that. The BEGIN line
+/// stays for [`SECRET_PATTERNS`], so a search finds a key as before and a mask hides it whole.
+/// Once for a text: what comes after a whole key would be read as the rest of a cut one.
+pub fn without_key_bodies(text: &str) -> Cow<'_, str> {
+    /// An END line further away can be of another text: then only the key letters go.
+    const LONGEST: usize = 64 * 1024;
+    static BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("a constant pattern")
+    });
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("a constant pattern")
+    });
+    // Line breaks can be written as in a string (`\n`), and so can a slash (`\/`). Words that
+    // follow a BEGIN line are no key: its lines are long, and only the last one, a line of one
+    // word, can be short. No key has a slash in its first letters, which name its kind, but a
+    // path has.
+    static CUT: LazyLock<Regex> = LazyLock::new(|| {
+        let (gap, line) = (r"(?:\\+[nrt]|\s)", r"(?:\\+[nr]|[\r\n])");
+        let letter = r"(?:[A-Za-z0-9+/=]|\\+/)";
+        let field = r"(?:Proc-Type|DEK-Info|Version|Comment): [^\r\n\\]*";
+        let (first, last) = ("[A-Za-z0-9+]", r#"(?:$|[\r\n\\"'`])"#);
+        let lines = format!("{gap}*{first}{{4}}{letter}{{16,}}(?:{gap}*{letter}{{20,}})*");
+        let short = format!("{gap}*{line}{gap}*");
+        Regex::new(&format!(
+            "^(?:{gap}+{field})*(?:({lines})(?:({short}{letter}+){last})?|({short}{first}{letter}*){last})"
+        ))
+        .expect("a constant pattern")
+    });
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(begin) = BEGIN.find(rest) {
+        let (kept, after) = rest.split_at(begin.end());
+        out.push_str(kept);
+        let next = BEGIN.find(after).map_or(after.len(), |next| next.start());
+        let near = &after[..after.floor_char_boundary(next.min(LONGEST))];
+        let cut = || {
+            let found = CUT.captures(&after[..next])?;
+            let parts = found.iter().skip(1).flatten();
+            parts.map(|part| part.end()).max()
+        };
+        let end = END.find(near).map(|end| end.end()).or_else(cut);
+        rest = &after[end.unwrap_or(0)..];
+    }
+    if out.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// Replace every credential/PII match in free text with a masked marker that
 /// carries no quotes/newlines, so redacting a JSON string value keeps it valid.
 pub fn redact(text: &str) -> String {
+    redact_patterns(&without_key_bodies(text))
+}
+
+/// [`redact`] for a part of a text that went through [`without_key_bodies`] already.
+pub fn redact_patterns(text: &str) -> String {
     let mut out = text.to_owned();
     for pattern in SECRET_PATTERNS.iter().chain(PII_PATTERNS.iter()) {
         let replaced = pattern.re.replace_all(&out, |found: &Captures| {
@@ -1779,6 +1864,23 @@ mod tests {
         mask_secret_named_headers(&mut pairs);
         assert!(!pairs.to_string().contains("fake-airbnb-key-3"), "{pairs}");
         assert_eq!(pairs[1]["value"], "*/*");
+    }
+
+    #[test]
+    fn a_sign_in_key_header_is_masked_whatever_its_value_looks_like() {
+        for name in [
+            "Ocp-Apim-Subscription-Key",
+            "Access-Key",
+            "Session-Key",
+            "X-Auth-Key",
+            "X-Functions-Key",
+            "X-JWT",
+        ] {
+            let mut map = serde_json::json!({ name: "plainword", "X-Partition-Key": "west" });
+            mask_secret_named_headers(&mut map);
+            assert!(!map.to_string().contains("plainword"), "{map}");
+            assert_eq!(map["X-Partition-Key"], "west");
+        }
     }
 
     #[test]
@@ -2303,6 +2405,85 @@ mod tests {
         }
     }
 
+    /// A line of a private key.
+    const LETTERS: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n";
+
+    #[test]
+    fn the_body_of_a_private_key_is_hidden_and_the_text_around_it_stays() {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let block = format!("{begin}\n{}Ab0=\n{end}", LETTERS.repeat(3));
+        let escaped = block.replace('\n', "\\n").replace('/', "\\/");
+        let far = format!(" {}{end}", "word, ".repeat(12_000));
+        let long = |size: usize| LETTERS.repeat(size / LETTERS.len());
+        for (text, shown) in [
+            (format!("a {block}\nb"), format!("a {begin}\nb")),
+            (
+                format!("{{\"private_key\":\"{escaped}\\n\",\"n\":1}}"),
+                format!("{{\"private_key\":\"{begin}\\n\",\"n\":1}}"),
+            ),
+            (
+                format!("{block}\n{block}\nb"),
+                format!("{begin}\n{begin}\nb"),
+            ),
+            // Cut before its END line, also in the first line of letters.
+            (format!("{begin}\n{LETTERS}Ab0/x"), begin.to_owned()),
+            (format!("{begin}\nMIIEv"), begin.to_owned()),
+            (
+                format!("{begin}\n{LETTERS}status 200\nb"),
+                format!("{begin}\nstatus 200\nb"),
+            ),
+            (
+                format!("{begin}\n{LETTERS}{block}\nb"),
+                format!("{begin}\n{begin}\nb"),
+            ),
+            // The BEGIN line alone, with words behind it.
+            (format!("{begin} is in /a"), format!("{begin} is in /a")),
+            (
+                format!("{begin}\nGET /a answered 200"),
+                format!("{begin}\nGET /a answered 200"),
+            ),
+            (
+                format!("{begin}\n/var/www/app/config/server.pem is open"),
+                format!("{begin}\n/var/www/app/config/server.pem is open"),
+            ),
+            // A key with a picture in it. The END line stays when it is far away.
+            (
+                format!("{begin}\n{}{end}\nb", long(40_000)),
+                format!("{begin}\nb"),
+            ),
+            (
+                format!("{begin}\n{}{end}\nb", long(100_000)),
+                format!("{begin}\n{end}\nb"),
+            ),
+            // An END line this far away belongs to something else.
+            (format!("{begin}{far}"), format!("{begin}{far}")),
+        ] {
+            assert_eq!(without_key_bodies(&text), shown);
+        }
+        let encrypted = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{LETTERS}Ab0"
+        );
+        assert_eq!(redact(&encrypted), "‹private-key:----…---- (31 chars)›");
+        assert!(matches!(without_key_bodies("no key"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_private_key_is_one_find_that_shows_no_letter_of_it() {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let block = format!("{begin}\n{LETTERS}-----END PRIVATE KEY-----");
+        for (text, finds) in [
+            (begin.to_owned(), 1),
+            (format!("{begin}\n{LETTERS}MIIE"), 1),
+            (block.clone(), 1),
+            (format!("{block}\n{block}"), 2),
+        ] {
+            let found = scan_text(&text, "w");
+            assert_eq!(found.len(), finds, "{text}");
+            assert!(found.iter().all(|hit| hit.masked == "----…---- (27 chars)"));
+        }
+    }
+
     #[test]
     fn reports_at_most_51_hits_per_location() {
         let keys: Vec<String> = (0..60).map(|i| format!("AKIA{i:016}")).collect();
@@ -2772,6 +2953,23 @@ mod tests {
         // Nothing to hide: the same text back.
         let plain = ")]}'\n{\"q\":1}";
         assert!(matches!(mask_body_secrets(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn json_is_read_in_the_shapes_that_are_masked() {
+        use serde_json::json;
+        for (body, values) in [
+            ("\u{feff})]}',\n{\"a\":1}", Some(vec![json!({ "a": 1 })])),
+            (" cb({\"a\":1});\n", Some(vec![json!({ "a": 1 })])),
+            (
+                "{\"a\":1}\n\n[2]\n",
+                Some(vec![json!({ "a": 1 }), json!([2])]),
+            ),
+            ("{\"a\":1}\nnot json", None),
+            ("404", None),
+        ] {
+            assert_eq!(json_values(body), values, "{body}");
+        }
     }
 
     #[test]

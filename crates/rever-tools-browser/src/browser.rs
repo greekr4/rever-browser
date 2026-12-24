@@ -13,6 +13,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_analysis::triggered_requests::{ActionWindows, MAX_TRIGGERED, format_triggered_requests};
+use rever_core::traffic::StoredRequest;
 use rever_scope::fence::{OwnSiteScan, own_site_scan};
 use rever_scope::scope::scope_block_for_url;
 use rever_snapshot::snapshot::{
@@ -21,22 +22,22 @@ use rever_snapshot::snapshot::{
 use rever_tools_api::caller::is_external;
 use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
-    BoxFuture, LoadState, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool, ToolContext,
-    ToolDef, ToolRegistry, one_line, outside_may_load,
+    BoxFuture, Browser, LoadState, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool,
+    ToolContext, ToolDef, ToolRegistry, one_line, outside_may_load,
 };
 use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
 
 use crate::cdp_eval::{eval_in_page, visualize};
-use crate::explore_ledger::{ActionClaim, Outcome, endpoint_key, refusal};
+use crate::explore_ledger::{ActionClaim, Called, Outcome, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, described, drag_ref,
-    draw_on_ref, hover_ref, hover_selector, navigate_history_in, refuse_secret_focus, scroll_in,
-    snapshotter, snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref,
+    draw_on_ref, hover_ref, hover_selector, navigate_history_in, ref_element, refuse_secret_focus,
+    scroll_in, snapshotter, snapshotter_for, type_ref, type_ref_in, type_selector, upload_to_ref,
     wait_for_settle_in,
 };
-use crate::human_input::{HumanInput, Mouse, Point, is_named_key, named_keys};
+use crate::human_input::{HumanInput, Mouse, Point, TabKey, is_named_key, named_keys};
 use crate::markdown;
 use crate::page_wait::{Before, Expect, Missing, Watch, page_state};
 use crate::ui_crawl::was_blocked;
@@ -191,14 +192,14 @@ async fn snapshot_reporting(
     tab: Option<&Tab>,
     action_result: &str,
     after: Option<(&Before, Expect)>,
-) -> Result<(String, Vec<(String, String)>), String> {
+) -> Result<(String, Vec<Called>), String> {
     let since = after.map_or_else(
         || now_ms().saturating_sub(ACTION_WINDOW_MS),
         |(before, _)| before.at_ms,
     );
     // A scan reads the requests of a page more than the page: its workers keep the wait
     // for a quiet network.
-    let worker = tab.is_some_and(|tab| ctx.state::<ExploreShare>().is_worker(tab.index));
+    let worker = tab.is_some_and(|tab| ctx.state::<ExploreShare>().is_worker(tab.number));
     let mut watch = match after {
         Some((before, expect)) if !worker => Watch::start(ctx, tab, before, expect).await,
         _ => None,
@@ -207,7 +208,7 @@ async fn snapshot_reporting(
     // and the requests to it. The active tab's handle does not say which tab it is.
     let tab_id = match (tab, &watch) {
         (Some(_), Some(watch)) => Some(watch.page),
-        (Some(tab), None) => webview_id(ctx, tab.index).await,
+        (Some(tab), None) => webview_id(ctx, tab.key).await,
         (None, _) => None,
     };
     if let (None, Some((_, expect))) = (&watch, after) {
@@ -219,7 +220,7 @@ async fn snapshot_reporting(
         wait_for_settle_in(ctx, settle, tab_id).await;
     }
     let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
-    let snapshotter = snapshotter_for(ctx, tab.map(|tab| tab.index));
+    let snapshotter = snapshotter_for(ctx, tab.map(|tab| tab.number));
     // A page may go on to another one while it is read: a redirect by script, or a
     // navigation that started late. Read again then.
     // shortcut: three pages in a row at most, a page that never stays is read as it is.
@@ -264,14 +265,15 @@ async fn snapshot_reporting(
             let called = triggered
                 .shown
                 .iter()
-                .map(|request| (request.method.clone(), request.url.clone()))
+                .copied()
+                .map(called)
                 .collect();
             (
                 format_triggered_requests(&triggered, since, MAX_TRIGGERED),
                 called,
             )
         };
-        let tree = marked_tree(ctx, tab.map(|tab| tab.index), &snap).unwrap_or(snap.tree);
+        let tree = marked_tree(ctx, tab, &snap).unwrap_or(snap.tree);
         let url = url_for_caller(&snap.url);
         let landed = match after {
             Some((_, Expect::Move)) => format!(" to {url}"),
@@ -293,29 +295,48 @@ async fn snapshot_reporting(
     }))
 }
 
-/// The label a claim and a snapshot mark use for an element: `button "Save"`.
-fn label_of(entry: &RefEntry) -> String {
-    if entry.name.is_empty() {
-        entry.role.clone()
-    } else {
-        format!("{} \"{}\"", entry.role, entry.name)
+/// Characters of a body that are searched for what was typed into a form.
+const BODY_SEARCHED: usize = 20_000;
+
+/// What the ledger of an exploring scan reads of a call.
+fn called(request: &StoredRequest) -> Called {
+    let empty = request.request_headers.as_ref().is_some_and(|headers| {
+        let mut headers = headers.iter();
+        headers.any(|(name, value)| name.eq_ignore_ascii_case("content-length") && value == "0")
+    });
+    let body = request.request_post_data.as_deref();
+    let body = body.or(empty.then_some(""));
+    Called {
+        method: request.method.clone(),
+        url: request.url.clone(),
+        body: body.map(|body| body.chars().take(BODY_SEARCHED).collect()),
     }
 }
 
+/// The label a claim and a snapshot mark use for an element: `button "Save"`. The name is
+/// the site's text and goes into prompts, so it stays on one line and inside its quotes.
+fn label_of(entry: &RefEntry) -> String {
+    if entry.name.is_empty() {
+        return entry.role.clone();
+    }
+    let name = entry.name.replace(|c: char| c.is_control(), " ");
+    format!("{} {}", entry.role, Value::from(name))
+}
+
 /// Annotate a worker snapshot and report viewport movement through the gesture queue.
-fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> Option<String> {
+fn marked_tree(ctx: &ToolContext, tab: Option<&Tab>, snap: &SnapshotResult) -> Option<String> {
     let tab = tab?;
     let share = ctx.state::<ExploreShare>();
     // The tab's ordinary snapshot already measured the viewport. No extra page call.
     if snap.scroll_delta_y.abs() >= 1.0
-        && (share.has_snapshot(tab)
+        && (share.has_snapshot(tab.number)
             || ctx
                 .state::<crate::action_marks::ActionMarks>()
-                .watching(tab))
+                .watching(tab.number))
     {
         use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
         ctx.state::<ActionMarks>().push(ActionMark {
-            tab,
+            tab: tab.number,
             kind: if snap.scroll_delta_y > 0.0 {
                 MarkKind::ScrollDown
             } else {
@@ -332,8 +353,8 @@ fn marked_tree(ctx: &ToolContext, tab: Option<usize>, snap: &SnapshotResult) -> 
             scroll_delta_y: snap.scroll_delta_y,
         });
     }
-    let snapshotter = snapshotter_for(ctx, Some(tab));
-    share.annotate(tab, &snap.url, &snap.tree, |r| {
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
+    share.annotate(tab.number, &snap.url, &snap.tree, |r| {
         snapshotter.ref_entry(r).map(|entry| label_of(&entry))
     })
 }
@@ -350,7 +371,7 @@ enum Gate {
 
 impl Gate {
     fn ask(ctx: &ToolContext, tab: &Tab, r: &str) -> Self {
-        match ctx.state::<ExploreShare>().claim(tab.index, r) {
+        match ctx.state::<ExploreShare>().claim(tab.number, r) {
             None | Some((_, ActionClaim::Untracked)) => Self::Free,
             Some((held, ActionClaim::Won)) => Self::Claimed(held),
             Some((held, taken)) => refusal(&taken, &held.label).map_or(Self::Free, Self::Skip),
@@ -358,36 +379,41 @@ impl Gate {
     }
 
     /// The press failed: another tab may have the label.
-    fn failed(&self, ctx: &ToolContext, tab: &Tab) {
+    fn failed(&self, ctx: &ToolContext) {
         if let Self::Claimed(held) = self {
-            ctx.state::<ExploreShare>().release(tab.index, held);
+            ctx.state::<ExploreShare>().release(held);
         }
     }
 
-    /// The press ran and set off `called` (method and URL each).
-    fn done(&self, ctx: &ToolContext, tab: &Tab, called: &[(String, String)]) {
+    /// `text` was typed into the field this tab claimed, or picked in it.
+    fn typed(&self, ctx: &ToolContext, text: &str) {
+        if let Self::Claimed(held) = self {
+            ctx.state::<ExploreShare>().typed(held, text);
+        }
+    }
+
+    /// The press ran and set off `called`.
+    fn done(&self, ctx: &ToolContext, called: &[Called]) {
         let Self::Claimed(held) = self else {
             return;
         };
-        let held_back = called.iter().any(|(method, url)| was_blocked(method, url));
-        let endpoints: Vec<String> = called
+        let held_back = called
             .iter()
-            .filter_map(|(method, url)| endpoint_key(method, url))
-            .collect();
+            .any(|call| was_blocked(&call.method, &call.url));
         let outcome = if held_back {
             Outcome::Held
         } else {
             Outcome::Pressed
         };
-        ctx.state::<ExploreShare>()
-            .record(tab.index, held, outcome, &endpoints);
+        ctx.state::<ExploreShare>().record(held, outcome, called);
     }
 }
 
-/// The webview id of the tab at `index`, which captured requests are stamped with.
-async fn webview_id(ctx: &ToolContext, index: usize) -> Option<u64> {
+/// The webview id of `tab`, which captured requests are stamped with.
+async fn webview_id(ctx: &ToolContext, tab: TabKey) -> Option<u64> {
     let tabs = ctx.browser.tabs().await.ok()?;
-    tabs.get(index).map(|tab| tab.id).filter(|&id| id != 0)
+    let index = tab.place_in(&tabs)?;
+    Some(tabs[index].id).filter(|&id| id != 0)
 }
 
 /// Trailing note telling the agent what the viewport filter left out.
@@ -516,15 +542,15 @@ tool!(
             return Ok(refusal);
         }
         if let Some(tab) = &tab
-            && let Some(text) = ctx.state::<ExploreShare>().claim_move(tab.index, url)
+            && let Some(text) = ctx.state::<ExploreShare>().claim_move(tab.number, url)
         {
             return Ok(text);
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         // Not while a gesture in that tab is between its check and its keys.
-        let tab_index = tab.as_ref().map(|tab| tab.index);
+        let tab_key = tab.as_ref().map(|tab| tab.key);
         let before = crate::gestures::bounded(ctx, async {
-            let held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            let held = crate::gestures::hold_tab(ctx, tab_key).await?;
             browser.navigate(url).await?;
             Ok(held.done())
         })
@@ -561,16 +587,16 @@ tool!(
     |ctx, args| {
         let tab = tab_target(ctx, args).await?;
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
-        let index = tab.as_ref().map(|tab| tab.index);
-        let state = page_state(ctx.browser.as_ref(), index).await;
+        let tab_key = tab.as_ref().map(|tab| tab.key);
+        let state = page_state(ctx.browser.as_ref(), tab_key).await;
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
             settled: state.as_ref().is_some_and(settled),
         };
-        let snap = snapshotter_for(ctx, index)
+        let snap = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number))
             .take_snapshot(browser.as_ref(), opts)
             .await?;
-        let tree = marked_tree(ctx, index, &snap).unwrap_or(snap.tree);
+        let tree = marked_tree(ctx, tab.as_ref(), &snap).unwrap_or(snap.tree);
         let leaving = if state.is_some_and(|state| state.pending) {
             "[another page is loading in this tab: this is the page before it. Call browser_wait_for with loadState \"load\" and take a snapshot again.]\n"
         } else {
@@ -598,7 +624,7 @@ fn settled(state: &LoadState) -> bool {
 
 /// What a call is told when it would act outside the tabs of the scan that explores.
 const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it ends a page \
-    action runs only in the scan's own tabs. A scan worker passes \"tab\" with the index \
+    action runs only in the scan's own tabs. A scan worker passes \"tab\" with the id \
     from its instructions. Any other caller waits for the scan to end and does not retry.";
 
 /// Why a click, a typed text, a select or a navigation may not go to `tab` now: while
@@ -607,7 +633,7 @@ const SCAN_TAB_ONLY: &str = "Skipped: an API scan is exploring, and until it end
 /// an Enter key. Any caller is held to it, as under a public exploration.
 pub(crate) fn scan_tab_refusal(ctx: &ToolContext, tab: Option<&Tab>) -> Option<String> {
     let share = ctx.state::<ExploreShare>();
-    let own = tab.is_some_and(|tab| share.is_worker(tab.index));
+    let own = tab.is_some_and(|tab| share.is_worker(tab.number));
     (share.active() && !own).then(|| SCAN_TAB_ONLY.to_owned())
 }
 
@@ -697,6 +723,15 @@ const NOT_ON_OWN_SITE: &str = "Skipped: this is a real site. A scan orders, dele
 /// the user's own site is kept from these too: a lab is there to be changed and that
 /// site is not. Opening a list of orders changes nothing.
 fn changes_own_site(name: &str) -> bool {
+    const ORDERS: [&str; 4] = ["order", "purchase", "주문", "구매"];
+    const VIEWS: [&str; 4] = ["history", "sort", "내역", "조회"];
+    let lower = name.to_lowercase();
+    let holds = |parts: &[&str]| parts.iter().any(|part| lower.contains(part));
+    deletes_or_invites(name) || (holds(&ORDERS) && !holds(&VIEWS))
+}
+
+/// The names of [`changes_own_site`] that no list has: a link about orders shows them.
+fn deletes_or_invites(name: &str) -> bool {
     const CHANGES: [&str; 9] = [
         "delete",
         "remove",
@@ -708,11 +743,33 @@ fn changes_own_site(name: &str) -> bool {
         "초대",
         "구독",
     ];
-    const ORDERS: [&str; 4] = ["order", "purchase", "주문", "구매"];
-    const VIEWS: [&str; 4] = ["history", "sort", "내역", "조회"];
     let name = name.to_lowercase();
-    let holds = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
-    holds(&CHANGES) || (holds(&ORDERS) && !holds(&VIEWS))
+    CHANGES.iter().any(|part| name.contains(part))
+}
+
+/// Whether the link behind `r` does something and opens no page: its site sends it with
+/// another method (`data-method` of Rails and Phoenix), or it has no address to go to.
+/// "Deleted items" and "How to remove a tag" have one. A link that cannot be read, as one
+/// in a frame of another origin, counts too.
+async fn link_acts(browser: &dyn Browser, r: &str) -> bool {
+    let expression = format!(
+        r#"((el) => {{
+  const link = el && el.closest('a[href],area[href]')
+  if (!link) return true
+  const by = el.closest('[data-turbo-method],[data-method]')
+  const method = by && (by.getAttribute('data-turbo-method') || by.getAttribute('data-method'))
+  if (method && !/^\s*get\s*$/i.test(method)) return true
+  return /^\s*(?:#?!?\s*$|javascript:)/i.test(link.getAttribute('href'))
+}})({})"#,
+        ref_element(r)
+    );
+    eval_in_page(browser, &expression).await != Ok(json!(false))
+}
+
+/// Whether no worker of a scan may press a control named `name`. `own_site`: the scan
+/// sends forms to the user's own site.
+pub(crate) fn never_pressed(name: &str, own_site: bool) -> bool {
+    sends_pays_or_leaves(name) || (own_site && changes_own_site(name))
 }
 
 gesture_tool!(
@@ -739,20 +796,25 @@ gesture_tool!(
             let before = click_ref(ctx, r, pointer).await?;
             return snapshot_after(ctx, &before, Expect::STEP, &format!("clicked {r}")).await;
         };
-        if ctx.state::<ExploreShare>().is_worker(tab.index)
-            && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
+        if ctx.state::<ExploreShare>().is_worker(tab.number)
+            && let Some(entry) = snapshotter_for(ctx, Some(tab.number)).ref_entry(r)
             // Pressing a field only puts the caret in it.
-            && !matches!(entry.role.as_str(), "textbox" | "searchbox")
+            && !(crate::explore_ledger::is_field(&entry.role) || entry.role == "searchbox")
             && sends_pays_or_leaves(&entry.name)
         {
             return Ok(NEVER_PRESSED.into());
         }
         if matches!(own_site_scan(), Some(OwnSiteScan::Forms(_)))
-            && ctx.state::<ExploreShare>().is_worker(tab.index)
-            && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
-            // A link opens a page, and the fence holds an address that deletes.
-            && !matches!(entry.role.as_str(), "textbox" | "searchbox" | "link")
-            && changes_own_site(&entry.name)
+            && ctx.state::<ExploreShare>().is_worker(tab.number)
+            && let Some(entry) = snapshotter_for(ctx, Some(tab.number)).ref_entry(r)
+            && match entry.role.as_str() {
+                // A link opens a page, and the fence holds an address that deletes.
+                "link" => {
+                    deletes_or_invites(&entry.name) && link_acts(tab.browser.as_ref(), r).await
+                }
+                "searchbox" => false,
+                role => !crate::explore_ledger::is_field(role) && changes_own_site(&entry.name),
+            }
         {
             return Ok(NOT_ON_OWN_SITE.into());
         }
@@ -762,11 +824,11 @@ gesture_tool!(
         }
         let (what, before) = click_ref_in(ctx, &tab, r)
             .await
-            .inspect_err(|_| gate.failed(ctx, &tab))?;
+            .inspect_err(|_| gate.failed(ctx))?;
         let action = format!("clicked {r} ({what})");
         let after = Some((&before, Expect::STEP));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
-        gate.done(ctx, &tab, &called);
+        gate.done(ctx, &called);
         Ok(text)
     }
 );
@@ -822,7 +884,7 @@ gesture_tool!(
         }
         if is_external() {
             let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
-            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.index));
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number));
             // The named element here; the active tab path checks the focused one
             // again right before the keys go out.
             if let Some(field) = snapshotter.ref_secret(browser.as_ref(), r).await? {
@@ -836,8 +898,8 @@ gesture_tool!(
         };
         // Enter can send a message without an explicit press on its Send button.
         if submit
-            && ctx.state::<ExploreShare>().is_worker(tab.index)
-            && !snapshotter_for(ctx, Some(tab.index))
+            && ctx.state::<ExploreShare>().is_worker(tab.number)
+            && !snapshotter_for(ctx, Some(tab.number))
                 .ref_entry(r)
                 .is_some_and(|entry| entry.role == "searchbox")
         {
@@ -852,11 +914,12 @@ gesture_tool!(
         }
         let (what, before) = type_ref_in(ctx, &tab, r, args.str("text"), submit)
             .await
-            .inspect_err(|_| gate.failed(ctx, &tab))?;
+            .inspect_err(|_| gate.failed(ctx))?;
+        gate.typed(ctx, args.str("text"));
         let action = format!("typed into {r} ({what}){suffix}");
         let after = Some((&before, Expect::DELAYED));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
-        gate.done(ctx, &tab, &called);
+        gate.done(ctx, &called);
         Ok(text)
     }
 );
@@ -1035,11 +1098,8 @@ tool!(
             if let Some(blocked) = scope_block_for_url(Some(url)) {
                 return Err(blocked);
             }
-            let index = ctx.browser.open_tab(url).await?;
+            let id = format!("t{}", ctx.browser.open_tab(url).await?);
             let after = ctx.browser.tabs().await?;
-            let id = after
-                .get(index)
-                .map_or_else(|| index.to_string(), |tab| format!("t{}", tab.number));
             return Ok(format!(
                 "opened background tab {id}: {}\n{}\n\n{TABS_LEGEND} Read this tab with list_endpoints({{tab: \"{id}\"}}).",
                 one_line(url),
@@ -1274,10 +1334,10 @@ tool!(
             return Ok(refusal);
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
-        let tab_index = tab.as_ref().map(|tab| tab.index);
+        let tab_key = tab.as_ref().map(|tab| tab.key);
         // Not while a gesture in that tab is between its check and its keys.
         let before = crate::gestures::bounded(ctx, async {
-            let held = crate::gestures::hold_tab(ctx, tab_index).await?;
+            let held = crate::gestures::hold_tab(ctx, tab_key).await?;
             navigate_history_in(browser.as_ref(), direction).await?;
             Ok(held.done())
         })
@@ -1385,9 +1445,9 @@ gesture_tool!(
             return Ok(refusal);
         }
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
-        let tab_index = tab.as_ref().map(|tab| tab.index);
+        let tab_key = tab.as_ref().map(|tab| tab.key);
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {
-            snapshotter_for(ctx, tab_index)
+            snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number))
                 .focus_ref(browser.as_ref(), r)
                 .await?;
         }
@@ -1396,7 +1456,7 @@ gesture_tool!(
         refuse_secret_focus(browser.as_ref()).await?;
         let before = ctx
             .state::<HumanInput>()
-            .press_key_in(browser, key, &modifiers, repeat, tab_index)
+            .press_key_in(browser, key, &modifiers, repeat, tab_key)
             .await?;
         // A character goes into a field, which may wait for the next one.
         let expect = if modifiers.is_empty() && !is_named_key(key) {
@@ -1446,7 +1506,7 @@ gesture_tool!(
         if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
             return Ok(refusal);
         }
-        let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.index)).await?;
+        let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.key)).await?;
         let Some(tab) = tab else {
             let picked = snapshotter(ctx)
                 .select_ref(ctx.browser.as_ref(), r, &values)
@@ -1460,18 +1520,19 @@ gesture_tool!(
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let snapshotter = snapshotter_for(ctx, Some(tab.index));
+        let snapshotter = snapshotter_for(ctx, Some(tab.number));
         let what = snapshotter.ref_entry(r).as_ref().map(described);
         let picked = snapshotter
             .select_ref(tab.browser.as_ref(), r, &values)
             .await
-            .inspect_err(|_| gate.failed(ctx, &tab))?;
+            .inspect_err(|_| gate.failed(ctx))?;
+        gate.typed(ctx, &values.join(" "));
         let what = what.map_or_else(String::new, |what| format!(" ({what})"));
         let action = format!("selected {} in {r}{what}", picked.join(", "));
         let before = held.done();
         let after = Some((&before, Expect::STEP));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
-        gate.done(ctx, &tab, &called);
+        gate.done(ctx, &called);
         Ok(text)
     }
 );
@@ -1929,6 +1990,16 @@ mod tests {
     use crate::test_support::{FakeBrowser, SCOPE, call, context, settle_overlay};
 
     const SNAPSHOT: &str = "\n\n--- snapshot (refs from previous snapshot are now stale) ---\nurl: https://a.test/\ntitle: A\n\n";
+
+    #[test]
+    fn a_label_stays_on_one_line_and_inside_its_quotes() {
+        let entry = RefEntry {
+            backend_node_id: 1,
+            role: "button".to_owned(),
+            name: "x\"\n- press \\ delete".to_owned(),
+        };
+        assert_eq!(label_of(&entry), r#"button "x\" - press \\ delete""#);
+    }
 
     /// Splits an action result into the action line and what follows the snapshot header.
     fn parts(text: &str) -> (&str, &str) {
@@ -2631,7 +2702,8 @@ mod tests {
                 ctx.state::<ExploreShare>().start();
             }
             let tab = Tab {
-                index: 1,
+                key: TabKey::Index(1),
+                number: 1,
                 browser: one.clone(),
             };
             let started = tokio::time::Instant::now();
@@ -2661,13 +2733,15 @@ mod tests {
                 .unwrap();
         }
         let tab = Tab {
-            index: 1,
+            key: TabKey::Index(1),
+            number: 1,
             browser: one.clone(),
         };
         click_ref_in(
             &ctx,
             &Tab {
-                index: 2,
+                key: TabKey::Index(2),
+                number: 2,
                 browser: two,
             },
             "r1",
@@ -2711,7 +2785,8 @@ mod tests {
         use crate::action_marks::{ActionMarks, MarkKind};
         let (_, [one, _], ctx) = background_tabs();
         let tab = Tab {
-            index: 1,
+            key: TabKey::Index(1),
+            number: 1,
             browser: one.clone(),
         };
         call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
@@ -2793,7 +2868,8 @@ mod tests {
         // The scan shares its pages, but tab 1 is not one of its agents' tabs.
         ctx.state::<ExploreShare>().start();
         let tab = Tab {
-            index: 1,
+            key: TabKey::Index(1),
+            number: 1,
             browser: one.clone(),
         };
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
@@ -2814,7 +2890,8 @@ mod tests {
                 .unwrap();
             start_share(&ctx);
             let tab = Tab {
-                index: 1,
+                key: TabKey::Index(1),
+                number: 1,
                 browser: one.clone(),
             };
             type_ref_in(&ctx, &tab, "r1", "blue plum", false)
@@ -2837,7 +2914,8 @@ mod tests {
             .unwrap();
         start_share(&ctx);
         let tab = Tab {
-            index: 1,
+            key: TabKey::Index(1),
+            number: 1,
             browser: one.clone(),
         };
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
@@ -3065,11 +3143,50 @@ mod tests {
             clicked("초대", "button").await,
             clicked("Create note", "button").await,
             clicked("Orders", "link").await,
+            // A field takes a value and orders nothing.
+            clicked("Order date", "Date").await,
         ];
         set_own_site_scan(None);
-        assert_eq!(kept, [0, 0, 1, 1]);
+        assert_eq!(kept, [0, 0, 1, 1, 1]);
         // A lab is there to be changed.
         assert_eq!(clicked("Delete", "button").await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_deletes_an_own_site_is_held_and_one_that_reads_is_not() {
+        use rever_scope::fence::set_own_site_scan;
+        let _state = SCOPE.lock().await;
+        // `acts`: what the page says about the link ([`link_acts`]).
+        let clicked = async |name: &str, acts: Result<Value, String>| {
+            let (_, [one, _], ctx) = background_tabs();
+            let mut page = button_page("https://b.test/", name);
+            page["nodes"][1]["role"]["value"] = json!("link");
+            *one.capture.lock().unwrap() = Some(page);
+            start_share(&ctx);
+            call(&BrowserSnapshot, &ctx, json!({"tab":1}))
+                .await
+                .unwrap();
+            one.evaluations.lock().unwrap().push_back(acts);
+            let args = json!({"tab":1,"ref":"r1"});
+            let told = call(&BrowserClick, &ctx, args).await.unwrap();
+            assert_eq!(clicks(&one) == 0, told == NOT_ON_OWN_SITE, "{told}");
+            clicks(&one)
+        };
+        set_own_site_scan(Some(OwnSiteScan::Forms("https://b.test/".to_owned())));
+        let pressed = [
+            clicked("Delete", Ok(json!(true))).await,
+            clicked("팀원 초대", Ok(json!(true))).await,
+            // Nothing is known about it.
+            clicked("Remove", Err("gone".to_owned())).await,
+            clicked("Deleted items", Ok(json!(false))).await,
+            clicked("How to remove a tag", Ok(json!(false))).await,
+            // Orders are not asked about.
+            clicked("Order again", Ok(json!(true))).await,
+        ];
+        set_own_site_scan(None);
+        assert_eq!(pressed, [0, 0, 0, 1, 1, 1]);
+        // A lab is there to be changed.
+        assert_eq!(clicked("Delete", Ok(json!(true))).await, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3158,8 +3275,178 @@ mod tests {
     fn start_share(ctx: &ToolContext) {
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
-        share.add_worker(2);
+        share.add_worker(1, 1);
+        share.add_worker(2, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ref_stays_its_tabs_when_a_tab_in_front_closes() {
+        use crate::action_marks::ActionMarks;
+        let page = |name: &str| {
+            let page = FakeBrowser::new();
+            *page.capture.lock().unwrap() = Some(button_page("https://b.test/", name));
+            Arc::new(page)
+        };
+        // The pages by the place of their tab: t13 is at 2 first and then at 1.
+        let pages = [page("Next"), page("Next"), page("Sign out")];
+        let (browser, ctx) = context(FakeBrowser {
+            tab_pages: pages.to_vec(),
+            ..FakeBrowser::new()
+        });
+        *browser.tabs.lock().unwrap() = vec![
+            tab(1, TabOwner::User),
+            tab(12, TabOwner::Agent),
+            tab(13, TabOwner::Agent),
+        ];
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1, 12);
+        share.add_worker(2, 13);
+        for tab in ["t12", "t13"] {
+            call(&BrowserSnapshot, &ctx, json!({ "tab": tab }))
+                .await
+                .unwrap();
+        }
+        // The user closes the tab in front.
+        browser.tabs.lock().unwrap().remove(0);
+        share.tab_closed(0);
+        *pages[1].capture.lock().unwrap() = Some(button_page("https://b.test/", "Sign out"));
+
+        let click = |tab: &str| call(&BrowserClick, &ctx, json!({ "tab": tab, "ref": "r1" }));
+        assert_eq!(click("t13").await.as_deref(), Ok(NEVER_PRESSED));
+        let pressed = click("t12").await.unwrap();
+        assert!(pressed.starts_with("clicked r1"), "{pressed}");
+        let marks = ctx.state::<ActionMarks>().take();
+        assert_eq!(marks.iter().map(|mark| mark.tab).collect::<Vec<_>>(), [12]);
+
+        crate::gestures::tab_closed(&ctx, 12);
+        assert!(snapshotter_for(&ctx, Some(12)).ref_entry("r1").is_none());
+    }
+
+    /// The user's tab t1 in front of the tabs t12 and t13, each with one request that its
+    /// page sent, and a snapshot of t12 and t13.
+    async fn numbered_tabs() -> (Arc<FakeBrowser>, ToolContext) {
+        let (browser, ctx) = context(FakeBrowser {
+            tab_pages: (0..3).map(|_| Arc::new(FakeBrowser::new())).collect(),
+            ..FakeBrowser::new()
+        });
+        *browser.tabs.lock().unwrap() = [1, 12, 13]
+            .map(|number| TabInfo {
+                id: 100 + u64::from(number),
+                active: number == 1,
+                ..tab(number, TabOwner::User)
+            })
+            .into();
+        for number in [12, 13] {
+            let args = json!({ "tab": format!("t{number}") });
+            call(&BrowserSnapshot, &ctx, args).await.unwrap();
+        }
+        for number in [1, 12, 13] {
+            let patch = RequestPatch {
+                request_id: number.to_string(),
+                url: Some(format!("https://a.test/api/of-t{number}")),
+                method: Some("GET".to_owned()),
+                resource_type: Some("XHR".to_owned()),
+                started_at: Some(soon()),
+                completed_at: Some(soon()),
+                status: Some(200),
+                tab_id: Some(100 + number),
+                ..RequestPatch::default()
+            };
+            lock(&ctx.traffic).upsert(patch, now_ms());
+        }
+        (browser, ctx)
+    }
+
+    /// Whenever the user closes the tab in front, a press in a tab named reports the
+    /// requests of that tab and of no other.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_reports_only_its_own_tabs_requests_when_a_tab_in_front_closes() {
+        let mut closed = 0;
+        for (tab, other) in [("t12", "t13"), ("t13", "t12")] {
+            for lists in 1..=3 {
+                let (browser, ctx) = numbered_tabs().await;
+                browser.close_after_lists(lists, 1);
+                let args = json!({ "tab": tab, "ref": "r1" });
+                let text = call(&BrowserClick, &ctx, args).await.unwrap();
+                closed += usize::from(browser.tabs.lock().unwrap().len() == 2);
+                let own = text.contains(&format!("/api/of-{tab}"));
+                let others = [other, "t1\n"]
+                    .map(|other| format!("{text}\n").contains(&format!("/api/of-{other}")));
+                assert_eq!((own, others), (true, [false; 2]), "{tab} {lists} {text}");
+            }
+        }
+        assert!(
+            closed >= 4,
+            "the tab in front closed in {closed} of 6 calls"
+        );
+    }
+
+    /// The lock of a press is the one of its own tab, also when the tab in front closes
+    /// before it is taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_waits_for_no_other_tab_when_a_tab_in_front_closes() {
+        let (browser, ctx) = numbered_tabs().await;
+        let other = crate::gestures::hold_tab(&ctx, Some(TabKey::Number(13)))
+            .await
+            .unwrap();
+        browser.close_after_lists(1, 1);
+        let args = json!({ "tab": "t12", "ref": "r1" });
+        let text = call(&BrowserClick, &ctx, args).await.unwrap();
+        assert!(text.starts_with("clicked r1"), "{text}");
+        assert_eq!(browser.tabs.lock().unwrap().len(), 2);
+        drop(other);
+    }
+
+    /// An outside agent drives its own tab although the next one is another agent's and
+    /// moves to its place.
+    #[tokio::test(start_paused = true)]
+    async fn an_outside_agent_is_not_refused_its_own_tab_when_a_tab_in_front_closes() {
+        let (browser, ctx) = numbered_tabs().await;
+        {
+            let mut tabs = browser.tabs.lock().unwrap();
+            for (at, mine) in [(1, true), (2, false)] {
+                tabs[at].opened_by = TabOwner::Agent;
+                tabs[at].agent = Some(agent_tag("claude", false, mine));
+            }
+        }
+        browser.close_after_lists(1, 1);
+        let args = json!({ "tab": "t12", "ref": "r1" });
+        let pressed = rever_tools_api::caller::as_external(call(&BrowserClick, &ctx, args)).await;
+        assert!(
+            pressed
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("clicked r1")),
+            "{pressed:?}"
+        );
+        assert_eq!(browser.tabs.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_on_its_way_claims_in_its_own_tab_when_a_tab_in_front_closes() {
+        let (_, _, ctx) = background_tabs();
+        let share = ctx.state::<ExploreShare>();
+        share.start();
+        share.add_worker(1, 12);
+        share.add_worker(2, 13);
+        // Each tab shows another button as its r1.
+        for (number, name) in [(12, "Next"), (13, "Orders")] {
+            let label = format!("button \"{name}\"");
+            let tree = format!("- {label} [ref=r1]");
+            share.annotate(number, "https://b.test/", &tree, |_| Some(label.clone()));
+        }
+        // The call found t13 at 2, then the user closed the tab in front.
+        let tab = Tab {
+            key: TabKey::Number(13),
+            number: 13,
+            browser: ctx.browser.clone(),
+        };
+        share.tab_closed(0);
+        assert_eq!(scan_tab_refusal(&ctx, Some(&tab)), None);
+        let Gate::Claimed(held) = Gate::ask(&ctx, &tab, "r1") else {
+            panic!("the press is not claimed");
+        };
+        assert_eq!(held.label, "button \"Orders\"");
     }
 
     /// While a scan explores, a call with no `tab` would act in the owner's active tab,
@@ -3169,7 +3456,7 @@ mod tests {
         let (browser, [one, two], ctx) = background_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
+        share.add_worker(1, 1);
         for tab in [1, 2] {
             call(&BrowserSnapshot, &ctx, json!({ "tab": tab }))
                 .await
@@ -3382,6 +3669,7 @@ mod tests {
     }
 
     async fn navigate_tab(ctx: &ToolContext, tab: u64) -> String {
+        let _scope = SCOPE.lock().await;
         call(&BrowserNavigate, ctx, json!({ "url": NEXT, "tab": tab }))
             .await
             .unwrap()
@@ -3413,8 +3701,8 @@ mod tests {
         let (tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
-        share.add_worker(2);
+        share.add_worker(1, 1);
+        share.add_worker(2, 2);
         share.with(|ledger| ledger.claim_page(&page_key(NEXT).unwrap(), 2));
         let text = navigate_tab(&ctx, 1).await;
         assert_eq!(
@@ -3431,8 +3719,8 @@ mod tests {
         let (tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
-        share.add_worker(2);
+        share.add_worker(1, 1);
+        share.add_worker(2, 2);
         let key = page_key(NEXT).unwrap();
         share.with(|ledger| {
             ledger.claim_page(&key, 2);
@@ -3453,8 +3741,8 @@ mod tests {
         let (tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
-        share.add_worker(2);
+        share.add_worker(1, 1);
+        share.add_worker(2, 2);
         let key = page_key(NEXT).unwrap();
         share.with(|ledger| {
             ledger.claim_page(&key, 1);
@@ -3477,8 +3765,8 @@ mod tests {
         let (_tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(1);
-        share.add_worker(2);
+        share.add_worker(1, 1);
+        share.add_worker(2, 2);
         navigate_tab(&ctx, 1).await;
         navigate_tab(&ctx, 2).await;
         let key = page_key(NEXT).unwrap();
@@ -3508,7 +3796,7 @@ mod tests {
         let (tabs, ctx) = same_page_tabs();
         let share = ctx.state::<ExploreShare>();
         share.start();
-        share.add_worker(2);
+        share.add_worker(2, 2);
         share.claim_page(2, &page_key(NEXT).unwrap());
         navigate_tab(&ctx, 1).await;
         assert!(!navigated(&tabs[0]));
@@ -3834,6 +4122,10 @@ mod tests {
     async fn features_missing_from_engine_report_unsupported() {
         let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![TabInfo {
+            active: true,
+            ..tab(1, TabOwner::User)
+        }];
         snapshot(&browser, &ctx).await;
         for (tool, args, what) in [
             (
@@ -3996,6 +4288,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lists_selects_and_opens_tabs_in_background() {
+        let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             call(&BrowserTabs, &ctx, json!({ "action": "list" })).await,
@@ -4060,6 +4353,21 @@ mod tests {
             call(&BrowserTabs, &ctx, json!({ "action": "open" })).await,
             Err("url required for action \"open\"".to_owned())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_tab_keeps_its_name_when_one_in_front_closes_before_the_list() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        *browser.tabs.lock().unwrap() = vec![tab(1, TabOwner::User), tab(2, TabOwner::Agent)];
+        browser.close_after_lists(0, 1);
+        let args = json!({ "action": "open", "url": "https://c.test/" });
+        let text = call(&BrowserTabs, &ctx, args).await.unwrap();
+        assert_eq!(browser.tabs.lock().unwrap().len(), 2);
+        assert!(
+            text.starts_with("opened background tab t3: https://c.test/"),
+            "{text}"
+        );
+        assert!(text.ends_with("list_endpoints({tab: \"t3\"})."), "{text}");
     }
 
     #[tokio::test(start_paused = true)]

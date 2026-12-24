@@ -3,6 +3,8 @@
 use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rever_core::traffic::Headers;
+use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::json;
@@ -220,7 +222,13 @@ async fn refetch(
         ));
     }
     let method = fetch_method(method)?;
-    let headers = fetch_headers(headers, method.as_str(), parsed.scheme() == "https")?;
+    let sent = fetch_headers(headers, method.as_str(), parsed.scheme() == "https")?;
+    // This repeats the request, a write too, and the request hook does not see it.
+    let admitted = if is_scans() {
+        admit(&Outgoing::new(method.as_str(), url, headers, None))?
+    } else {
+        Admitted::default()
+    };
     // fetch() reports every network failure with these two words.
     let failed = |_| "fetch failed".to_owned();
     let client = reqwest::Client::builder()
@@ -230,9 +238,10 @@ async fn refetch(
         .no_proxy()
         .build()
         .map_err(failed)?;
-    let request = client.request(method, parsed).headers(headers);
+    let request = client.request(method, parsed).headers(sent);
     let mut response = request.send().await.map_err(failed)?;
     let status = response.status().as_u16();
+    admitted.answered(status);
     // The TypeScript buffers the whole body and then cuts it; reading in chunks
     // gives the same result without holding more than the cap.
     let mut buf = Vec::new();
@@ -370,6 +379,41 @@ mod tests {
                 Err(error.to_owned())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_red_team_scan_repeats_no_write_it_may_not_send() {
+        use rever_scope::fence::{
+            OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
+        };
+
+        let ctx = ToolContext::for_tests();
+        for (id, method) in [("1", "GET"), ("2", "POST"), ("3", "DELETE")] {
+            let url = "https://own-site.invalid/notes/1";
+            put(&ctx, request(id, url, method, "XHR"), 100);
+        }
+        set_owned_hosts(&["own-site.invalid"]);
+        let mut answers = Vec::new();
+        let yes = OwnSiteScan::Forms("https://own-site.invalid/".to_owned());
+        for rule in [OwnSiteScan::Held, yes] {
+            set_own_site_scan(Some(rule));
+            judge_tools();
+            for id in ["1", "2", "3"] {
+                answers.push(call(&FetchBody, &ctx, json!({ "requestId": id })).await);
+            }
+        }
+        // The delete of an outside agent is not the scan's.
+        let outside = call(&FetchBody, &ctx, json!({ "requestId": "3" }));
+        let outside = rever_tools_api::caller::as_external(outside).await;
+        set_own_site_scan(None);
+        clear_owned_hosts();
+        assert_eq!(outside, Err("fetch failed".to_owned()));
+        // No such host exists, so what goes out fails.
+        let went: Vec<bool> = answers
+            .iter()
+            .map(|answer| answer.as_ref().unwrap_err() == "fetch failed")
+            .collect();
+        assert_eq!(went, [true, false, false, true, true, false], "{answers:?}");
     }
 
     #[test]

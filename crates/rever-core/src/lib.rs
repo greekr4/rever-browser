@@ -6,6 +6,7 @@ pub mod approval;
 pub mod call_kind;
 pub mod har_import;
 pub mod input;
+pub mod kept_file;
 pub mod paths;
 pub mod secret_scan;
 pub mod session_log;

@@ -7,7 +7,7 @@
 //! connections and frames come straight from the traffic store, and the two calls that
 //! need the page (`ws:sockets`, `ws:send`) are the host's `WsHost`.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -57,12 +57,12 @@ const OPCODE_BINARY: u8 = 2;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CapturedFrame {
     pub id: u64,
-    pub frame: WsFrame,
+    pub frame: Arc<WsFrame>,
 }
 
 /// The `ws:frames` handler with the panel's limit: the newest [`FRAMES_LIMIT`] frames at
 /// or after `since`, oldest first.
-fn frames_since(store: &TrafficStore, request_id: &str, since: u64) -> Vec<WsFrame> {
+fn frames_since(store: &TrafficStore, request_id: &str, since: u64) -> Vec<Arc<WsFrame>> {
     let frames = store.ws_frames(request_id, Some(since));
     let skip = frames.len().saturating_sub(FRAMES_LIMIT);
     frames.into_iter().skip(skip).cloned().collect()
@@ -146,7 +146,9 @@ fn lock(store: &Mutex<TrafficStore>) -> MutexGuard<'_, TrafficStore> {
 pub struct WsRepeaterState {
     conns: Vec<WsConnection>,
     url: Option<String>,
-    frames: Vec<CapturedFrame>,
+    /// Each with its number. The store has the frames, this only knows them: one the store
+    /// drops is gone.
+    frames: Vec<(u64, Weak<WsFrame>)>,
     next_frame_id: u64,
     /// The next poll asks for frames at or after this timestamp.
     since: u64,
@@ -174,8 +176,13 @@ impl WsRepeaterState {
         self.url.as_deref()
     }
 
-    pub fn frames(&self) -> &[CapturedFrame] {
-        &self.frames
+    /// The frames that are still there.
+    pub fn frames(&self) -> Vec<CapturedFrame> {
+        let held = |(id, frame): &(u64, Weak<WsFrame>)| {
+            let (id, frame) = (*id, frame.upgrade()?);
+            Some(CapturedFrame { id, frame })
+        };
+        self.frames.iter().filter_map(held).collect()
     }
 
     pub fn original(&self) -> Option<&CapturedFrame> {
@@ -248,10 +255,11 @@ impl WsRepeaterState {
     /// The frame poll: frames of every connection to this URL, oldest first. Appends
     /// what arrived since the last one and returns how many.
     pub fn poll_frames(&mut self, store: &TrafficStore) -> usize {
+        self.frames.retain(|(_, frame)| frame.strong_count() > 0);
         let Some(url) = &self.url else {
             return 0;
         };
-        let mut next: Vec<WsFrame> = self
+        let mut next: Vec<Arc<WsFrame>> = self
             .conns
             .iter()
             .filter(|conn| &conn.url == url)
@@ -267,10 +275,8 @@ impl WsRepeaterState {
         self.since = last.timestamp.saturating_add(1);
         let count = next.len();
         for frame in next {
-            self.frames.push(CapturedFrame {
-                id: self.next_frame_id,
-                frame,
-            });
+            self.frames
+                .push((self.next_frame_id, Arc::downgrade(&frame)));
             self.next_frame_id += 1;
         }
         let excess = self.frames.len().saturating_sub(MAX_FRAMES);
@@ -323,35 +329,32 @@ impl WsRepeaterState {
     }
 
     /// The frames the page sent, newest first, at most [`SENT_SHOWN`].
-    pub fn sent_frames(&self) -> Vec<&CapturedFrame> {
-        let sent: Vec<&CapturedFrame> = self
-            .frames
-            .iter()
-            .filter(|captured| captured.frame.direction == WsDirection::Sent)
-            .collect();
-        let skip = sent.len().saturating_sub(SENT_SHOWN);
-        sent.into_iter().skip(skip).rev().collect()
+    pub fn sent_frames(&self) -> Vec<CapturedFrame> {
+        let mut sent = self.frames();
+        sent.retain(|captured| captured.frame.direction == WsDirection::Sent);
+        sent.into_iter().rev().take(SENT_SHOWN).collect()
     }
 
     /// Everything received since the send, with the milliseconds since it — a socket has
     /// no request/response ids to pair by.
-    pub fn replies(&self) -> Vec<(u64, &WsFrame)> {
+    pub fn replies(&self) -> Vec<(u64, Arc<WsFrame>)> {
         let Some(sent_at) = self.sent_at else {
             return Vec::new();
         };
-        self.frames
-            .iter()
-            .map(|captured| &captured.frame)
+        self.frames()
+            .into_iter()
+            .map(|captured| captured.frame)
             .filter(|frame| frame.direction == WsDirection::Received && frame.timestamp >= sent_at)
             .map(|frame| (frame.timestamp - sent_at, frame))
             .collect()
     }
 
     /// A click on a sent frame: it becomes the original, and its payload (returned) the
-    /// draft.
+    /// draft. The original is a copy of its own, so it stays when the store drops the frame.
     pub fn load(&mut self, id: u64) -> Option<&str> {
-        let captured = self.frames.iter().find(|captured| captured.id == id)?;
-        self.original = Some(captured.clone());
+        let mut captured = self.frames().into_iter().find(|frame| frame.id == id)?;
+        captured.frame = Arc::new(WsFrame::clone(&captured.frame));
+        self.original = Some(captured);
         self.original
             .as_ref()
             .map(|original| original.frame.payload_data.as_str())
@@ -559,7 +562,10 @@ impl WsRepeaterPanel {
     }
 
     fn poll_frames(&mut self, cx: &mut Context<Self>) {
-        if self.state.poll_frames(&lock(&self.store)) > 0 {
+        let before = self.state.frames.len();
+        let added = self.state.poll_frames(&lock(&self.store));
+        // Fewer than before: the store dropped some.
+        if added > 0 || self.state.frames.len() < before {
             cx.notify();
         }
     }
@@ -1202,12 +1208,9 @@ mod tests {
         }
     }
 
-    fn payloads(state: &WsRepeaterState) -> Vec<&str> {
-        state
-            .frames()
-            .iter()
-            .map(|captured| captured.frame.payload_data.as_str())
-            .collect()
+    fn payloads(state: &WsRepeaterState) -> Vec<String> {
+        let frames = state.frames().into_iter();
+        frames.map(|c| c.frame.payload_data.clone()).collect()
     }
 
     /// A state on socket A with one connection and the store behind it.
@@ -1371,6 +1374,31 @@ mod tests {
         assert_eq!(payloads(&state), ["hello"]);
         // 고른 소켓이 없으면 프레임을 읽지 않는다.
         assert_eq!(state.poll_frames(&store), 0);
+        assert_eq!(payloads(&state), ["hello"]);
+        // They are the store's: when it drops them they go.
+        store.clear();
+        assert_eq!(state.poll_frames(&store), 0);
+        assert!(state.frames.is_empty());
+    }
+
+    #[test]
+    fn a_frame_the_store_drops_goes_but_the_loaded_one_stays() {
+        let (mut state, mut store) = on_a();
+        sent(&mut store, "a1", "login", 10);
+        sent(&mut store, "a1", "subscribe", 11);
+        state.poll_frames(&store);
+        assert!(Arc::ptr_eq(
+            &state.frames()[1].frame,
+            store.ws_frames("a1", None)[1]
+        ));
+        let id = state.frames()[0].id;
+        state.load(id);
+        store.clear();
+        state.poll_frames(&store);
+        assert!(state.frames.is_empty());
+        assert_eq!(state.load(id), None);
+        let original = state.original().unwrap();
+        assert_eq!(original.frame.payload_data, "login");
     }
 
     #[test]
@@ -1454,8 +1482,8 @@ mod tests {
             state.poll_frames(&store);
         }
         assert_eq!(state.frames().len(), MAX_FRAMES);
-        assert_eq!(payloads(&state).first(), Some(&"f200"));
-        assert_eq!(payloads(&state).last(), Some(&"f1199"));
+        assert_eq!(payloads(&state)[0], "f200");
+        assert_eq!(payloads(&state)[MAX_FRAMES - 1], "f1199");
     }
 
     #[test]
@@ -1486,13 +1514,13 @@ mod tests {
         received(&mut store, "a1", "same-ms", 100);
         received(&mut store, "a1", "pong", 130);
         state.poll_frames(&store);
-        let replies: Vec<(u64, &str)> = state
+        let replies: Vec<(u64, String)> = state
             .replies()
             .into_iter()
-            .map(|(elapsed, frame)| (elapsed, frame.payload_data.as_str()))
+            .map(|(elapsed, frame)| (elapsed, frame.payload_data.clone()))
             .collect();
         // 정렬은 시각순이라 100ms 의 프레임이 먼저 온다.
-        assert_eq!(replies, [(0, "same-ms"), (30, "pong")]);
+        assert_eq!(replies, [(0, "same-ms".into()), (30, "pong".into())]);
     }
 
     // ── load and send ───────────────────────────────────────────────────────
@@ -1857,11 +1885,11 @@ mod tests {
         let (panel, cx) = open_panel(cx, &store, &page);
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.state.url(), Some(B));
-            let sent: Vec<&str> = panel
+            let sent: Vec<String> = panel
                 .state
                 .sent_frames()
                 .iter()
-                .map(|c| c.frame.payload_data.as_str())
+                .map(|c| c.frame.payload_data.clone())
                 .collect();
             // 최신순.
             assert_eq!(sent, ["AAEC", "{\"op\":\"sub\"}"]);

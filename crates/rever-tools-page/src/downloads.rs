@@ -7,11 +7,13 @@
 //! these tools read. Files are saved to `~/Downloads/Rever`.
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use percent_encoding::percent_decode_str;
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
 use serde::Serialize;
@@ -22,6 +24,11 @@ use crate::{now_ms, pretty, schema};
 const MAX_RECORDS: usize = 100;
 /// `wait_for_download` ignores downloads that finished longer ago than this.
 const RECENT_MS: u64 = 30_000;
+/// The longest file name macOS and Linux take, less the room for the ` (n)` that
+/// [`unique_filename`] adds.
+const NAME_BYTES: usize = 255 - " (9999)".len();
+/// A longer ending is no file type, and is cut like the rest of the name.
+const ENDING_BYTES: usize = 32;
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(ListDownloads);
@@ -48,11 +55,48 @@ pub struct DownloadRecord {
     /// Made while the user held its tab: a caller outside the app never sees it.
     #[serde(skip)]
     pub user_held: bool,
+    /// The tab it came in, by its WebView key.
+    #[serde(skip)]
+    pub tab: Option<u64>,
 }
+
+/// A file a site sends, as the answer describes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Incoming<'a> {
+    pub url: &'a str,
+    pub filename: &'a str,
+    pub mime: &'a str,
+    pub user_held: bool,
+    pub tab: Option<u64>,
+}
+
+impl Incoming<'_> {
+    /// The record of this file when all of it came and it needed no place of its own.
+    fn ended(&self, id: u64, size: u64, now: u64) -> DownloadRecord {
+        DownloadRecord {
+            id,
+            url: self.url.to_owned(),
+            filename: self.filename.to_owned(),
+            mime: self.mime.to_owned(),
+            total_bytes: size,
+            received_bytes: size,
+            state: "completed".to_owned(),
+            save_path: String::new(),
+            started_at: now,
+            ended_at: Some(now),
+            user_held: self.user_held,
+            tab: self.tab,
+        }
+    }
+}
+
+type Listener = Box<dyn Fn(&DownloadRecord) + Send + Sync>;
 
 /// The downloads the app detected, shared with the tools (`ctx.state::<DownloadState>()`).
 pub struct DownloadState {
     records: Mutex<Vec<DownloadRecord>>,
+    /// Hears of every download whose body came. The app connects it at start.
+    listener: Mutex<Option<Listener>>,
     /// Ids `wait_for_download` has already returned, so each is returned once.
     reported: Mutex<HashSet<u64>>,
     next_id: AtomicU64,
@@ -65,13 +109,7 @@ pub struct DownloadState {
 impl Default for DownloadState {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
-        Self {
-            records: Mutex::new(Vec::new()),
-            reported: Mutex::new(HashSet::new()),
-            next_id: AtomicU64::new(1),
-            dir: PathBuf::from(home).join("Downloads").join("Rever"),
-            ask_where_to_save: Mutex::new(false),
-        }
+        Self::in_dir(PathBuf::from(home).join("Downloads").join("Rever"))
     }
 }
 
@@ -100,87 +138,218 @@ pub fn unique_filename(name: &str, taken: impl Fn(&str) -> bool) -> String {
     unreachable!()
 }
 
-/// A safe file name from a `Content-Disposition` value, or the URL's last
-/// segment. Only the base name is kept, so a server cannot write outside the
-/// download folder with `filename="../.."`.
-pub fn download_filename(disposition: &str, url: &str) -> String {
-    let from_header = disposition
-        .split(';')
-        .filter_map(|part| part.trim().strip_prefix("filename="))
-        .map(|value| value.trim_matches('"'))
-        .next()
-        .filter(|value| !value.is_empty());
-    let from_url = || {
-        url.rsplit('/')
-            .next()
-            .and_then(|last| last.split(['?', '#']).next())
-            .filter(|last| !last.is_empty())
-    };
-    let name = from_header.or_else(from_url).unwrap_or("download");
-    // Base name only: no path separators, never "." or "..".
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    match base {
-        "" | "." | ".." => "download".to_owned(),
-        base => base.to_owned(),
+/// What a quoted value holds, and the text behind its closing quote. Only `\"` and `\\`
+/// are escapes: a lone backslash is one of a Windows path.
+fn unquote(quoted: &str) -> (String, &str) {
+    let mut value = String::new();
+    let mut chars = quoted.char_indices().peekable();
+    while let Some((at, char)) = chars.next() {
+        match char {
+            '"' => return (value, &quoted[at + 1..]),
+            '\\' => {
+                let escaped = chars.next_if(|(_, next)| matches!(next, '"' | '\\'));
+                value.push(escaped.map_or('\\', |(_, next)| next));
+            }
+            char => value.push(char),
+        }
     }
+    (value, "")
+}
+
+/// The parameter `wanted` of a `Content-Disposition` value, without its quotes. A `;`
+/// inside quotes ends nothing.
+fn parameter(disposition: &str, wanted: &str) -> Option<String> {
+    let mut rest = disposition;
+    while let Some(end) = rest.find([';', '=']) {
+        let (name, after) = (rest[..end].trim(), &rest[end + 1..]);
+        if rest[end..].starts_with(';') {
+            // `attachment` itself.
+            rest = after;
+            continue;
+        }
+        let (value, after) = match after.trim_start().strip_prefix('"') {
+            Some(quoted) => unquote(quoted),
+            None => {
+                let (value, _) = after.split_once(';').unwrap_or((after, ""));
+                (value.trim().to_owned(), &after[value.len()..])
+            }
+        };
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(value);
+        }
+        rest = after.split_once(';').map_or("", |(_, next)| next);
+    }
+    None
+}
+
+/// The name in a `filename*` value such as `UTF-8''%ED%95%9C.pdf`. `None` when it is not
+/// UTF-8: the plain `filename` next to it is better than a guess.
+fn decoded(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if !charset.trim().eq_ignore_ascii_case("utf-8") {
+        return None;
+    }
+    let name = percent_decode_str(name).decode_utf8().ok()?;
+    Some(name.into_owned())
+}
+
+/// Whether `char` draws nothing or turns the text around it: a name with one reads as
+/// another name, one that ends in `.pdf` for a file that ends in `.exe`.
+fn is_invisible(char: char) -> bool {
+    char.is_control()
+        || matches!(char, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// `name` as a name in the download folder, whatever a site put into it: the last part
+/// of a path, without what cannot be seen and short enough to be saved. A leading dot
+/// goes too, Finder would hide the file. `None` when nothing is left of it.
+fn safe_name(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base: String = base.chars().filter(|char| !is_invisible(*char)).collect();
+    let base = base.trim_start_matches(|char: char| char == '.' || char.is_whitespace());
+    let base = base.trim_end();
+    (!base.is_empty()).then(|| cut(base))
+}
+
+/// `name` cut to [`NAME_BYTES`] with its ending kept.
+fn cut(name: &str) -> String {
+    if name.len() <= NAME_BYTES {
+        return name.to_owned();
+    }
+    let ending = name
+        .rfind('.')
+        .map(|dot| &name[dot..])
+        .filter(|ending| ending.len() <= ENDING_BYTES)
+        .unwrap_or_default();
+    let stem = &name[..name.floor_char_boundary(NAME_BYTES - ending.len())];
+    format!("{stem}{ending}")
+}
+
+/// A safe file name from a `Content-Disposition` value (`filename*` goes before
+/// `filename`, as in other browsers), or the URL's last segment.
+pub fn download_filename(disposition: &str, url: &str) -> String {
+    // The capture joins repeated headers with a newline.
+    let named = |wanted: &str| {
+        disposition
+            .lines()
+            .find_map(|header| parameter(header, wanted))
+    };
+    let from_url = || {
+        let last = url.rsplit('/').next()?;
+        safe_name(last.split(['?', '#']).next()?)
+    };
+    named("filename*")
+        .and_then(|value| safe_name(&decoded(&value)?))
+        .or_else(|| safe_name(&named("filename")?))
+        .or_else(from_url)
+        .unwrap_or_else(|| "download".to_owned())
 }
 
 impl DownloadState {
+    /// Downloads that are saved to `dir`.
+    pub fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            records: Mutex::new(Vec::new()),
+            listener: Mutex::new(None),
+            reported: Mutex::new(HashSet::new()),
+            next_id: AtomicU64::new(1),
+            dir,
+            ask_where_to_save: Mutex::new(false),
+        }
+    }
+
     pub fn set_ask_where_to_save(&self, enabled: bool) {
         *locked(&self.ask_where_to_save) = enabled;
     }
 
+    /// Have `listener` told of every download whose body came, saved or not. It runs on
+    /// the thread the download came on.
+    pub fn connect(&self, listener: impl Fn(&DownloadRecord) + Send + Sync + 'static) {
+        *locked(&self.listener) = Some(Box::new(listener));
+    }
+
     /// Record a download and, unless the user asked to be prompted, write its
     /// body to `~/Downloads/Rever`. Returns the record.
-    pub fn record(
-        &self,
-        url: &str,
-        filename: &str,
-        mime: &str,
-        body: &[u8],
-        now: u64,
-        user_held: bool,
-    ) -> DownloadRecord {
+    pub fn record(&self, file: &Incoming, body: &[u8], now: u64) -> DownloadRecord {
         let ask = *locked(&self.ask_where_to_save);
-        let (filename, save_path) = if ask {
-            (filename.to_owned(), String::new())
-        } else {
-            let existing: Vec<String> = locked(&self.records)
-                .iter()
-                .map(|record| record.save_path.clone())
-                .collect();
-            let name = unique_filename(filename, |candidate| {
-                let path = self.dir.join(candidate);
-                path.exists()
-                    || existing
-                        .iter()
-                        .any(|taken| *taken == path.to_string_lossy())
-            });
-            let path = self.dir.join(&name);
-            // Best-effort: a failed write still records the attempt, as a browser's would.
-            let _ = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&path, body));
-            (name, path.to_string_lossy().into_owned())
-        };
-        let record = DownloadRecord {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            url: url.to_owned(),
-            filename,
-            mime: mime.to_owned(),
-            total_bytes: body.len() as u64,
-            received_bytes: body.len() as u64,
-            state: "completed".to_owned(),
-            save_path,
-            started_at: now,
-            ended_at: Some(now),
-            user_held,
-        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let part = (!ask).then(|| self.write_part(id, body));
+        // Held until the download is on the list: two of one name that come at once must
+        // not both take that name.
         let mut records = locked(&self.records);
-        records.push(record.clone());
+        let saved =
+            part.map(|part| part.and_then(|part| self.name_part(&part, file.filename, &records)));
+        let size = body.len() as u64;
+        let mut record = file.ended(id, size, now);
+        match saved {
+            None => {}
+            Some(Ok(path)) => {
+                let name = path.file_name().unwrap_or_default();
+                record.filename = name.to_string_lossy().into_owned();
+                record.save_path = path.to_string_lossy().into_owned();
+            }
+            Some(Err(error)) => {
+                eprintln!("[download] could not save the file: {error}");
+                record.state = "interrupted".to_owned();
+                record.received_bytes = 0;
+            }
+        }
+        self.add(&mut records, record.clone());
+        drop(records);
+        if let Some(listener) = locked(&self.listener).as_ref() {
+            listener(&record);
+        }
+        record
+    }
+
+    fn add(&self, records: &mut Vec<DownloadRecord>, record: DownloadRecord) {
+        records.push(record);
         if records.len() > MAX_RECORDS {
             let dropped = records.remove(0);
             locked(&self.reported).remove(&dropped.id);
         }
-        record
+    }
+
+    /// Write `body` to a file of its own next to where it goes, so nobody takes half a
+    /// file for the whole one. A failed write leaves no file.
+    fn write_part(&self, id: u64, body: &[u8]) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(&self.dir)?;
+        // Another window of the app is another process, and saves to the same folder.
+        let part = self
+            .dir
+            .join(format!(".rever-{}-{id}.part", std::process::id()));
+        std::fs::write(&part, body)
+            .inspect_err(|_| drop(std::fs::remove_file(&part)))
+            .map(|()| part)
+    }
+
+    /// Give the written `part` its `filename`, or `filename (n)` when that is taken.
+    fn name_part(
+        &self,
+        part: &Path,
+        filename: &str,
+        records: &[DownloadRecord],
+    ) -> io::Result<PathBuf> {
+        let name = unique_filename(filename, |candidate| {
+            let path = self.dir.join(candidate);
+            path.exists()
+                || records
+                    .iter()
+                    .any(|taken| taken.save_path == path.to_string_lossy())
+        });
+        let path = self.dir.join(name);
+        std::fs::rename(part, &path)
+            .inspect_err(|_| drop(std::fs::remove_file(part)))
+            .map(|()| path)
+    }
+
+    /// Where the download `id` was saved, for as long as it is on the list.
+    pub fn saved_file(&self, id: u64) -> Option<PathBuf> {
+        locked(&self.records)
+            .iter()
+            .find(|record| record.id == id && !record.save_path.is_empty())
+            .map(|record| PathBuf::from(&record.save_path))
     }
 
     /// The newest `limit` downloads the caller may see, oldest first.
@@ -276,6 +445,7 @@ tool!(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use serde_json::json;
 
     use super::*;
@@ -291,9 +461,15 @@ mod tests {
         let unique = N.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("rever-dl-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        DownloadState {
-            dir,
-            ..DownloadState::default()
+        DownloadState::in_dir(dir)
+    }
+
+    fn file<'a>(url: &'a str, filename: &'a str) -> Incoming<'a> {
+        Incoming {
+            url,
+            filename,
+            mime: "application/zip",
+            ..Incoming::default()
         }
     }
 
@@ -334,28 +510,142 @@ mod tests {
         );
     }
 
+    #[rstest]
+    // The Korean word for Korean writing, as Spring and others send it.
+    #[case("filename*=UTF-8''%ED%95%9C%EA%B8%80.pdf", "\u{d55c}\u{ae00}.pdf")]
+    #[case(
+        "filename=\"plain.pdf\"; filename*=utf-8'ko'%ED%95%9C%EA%B8%80.pdf",
+        "\u{d55c}\u{ae00}.pdf"
+    )]
+    // Not UTF-8, or not what it says it is: the plain name.
+    #[case("filename*=ISO-8859-1''%A3.pdf; filename=\"pounds.pdf\"", "pounds.pdf")]
+    #[case("filename*=UTF-8''%ff.pdf; filename=\"plain.pdf\"", "plain.pdf")]
+    #[case("filename=\"a;b=c.pdf\"; size=3", "a;b=c.pdf")]
+    #[case(r#"filename="say \"hi\"; ok.pdf""#, "say \"hi\"; ok.pdf")]
+    #[case(r#"name="filename=x"; filename=real.pdf"#, "real.pdf")]
+    #[case("FileName = report 1.pdf ; size=3", "report 1.pdf")]
+    #[case("filename=\"no end.pdf", "no end.pdf")]
+    #[case("filename=\"../../x\"", "x")]
+    #[case(r#"filename="C:\temp\x.pdf""#, "x.pdf")]
+    #[case("filename*=UTF-8''%2e%2e%2fx", "x")]
+    #[case("filename*=UTF-8''%2e%2e%5cx", "x")]
+    // Only `filename*` is percent encoded: here this is a name, and stays in the folder.
+    #[case("filename=\"%2e%2e%2fx\"", "%2e%2e%2fx")]
+    #[case("filename*=UTF-8''a%00%0a%1bb.pdf", "ab.pdf")]
+    // Turned around on the screen, or with a letter nobody sees.
+    #[case("filename*=UTF-8''invoice%E2%80%AEfdp.exe", "invoicefdp.exe")]
+    #[case("filename*=UTF-8''a%E2%80%8Bb%E2%81%A6c%EF%BB%BF.pdf", "abc.pdf")]
+    // Finder hides a file with a leading dot.
+    #[case("filename=\".report.pdf\"", "report.pdf")]
+    #[case("filename=\". ..env\"", "env")]
+    // Nothing is left of the name: the address, `/d` here.
+    #[case("filename=\"...\"", "d")]
+    #[case("filename=\"\"", "d")]
+    #[case("filename*=UTF-8''", "d")]
+    #[case("filename*=UTF-8''..%2f.%00.", "d")]
+    fn reads_the_name_a_site_gives_a_download(#[case] parameters: &str, #[case] name: &str) {
+        let header = format!("attachment; {parameters}");
+        assert_eq!(download_filename(&header, "http://x/d"), name);
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_file_keeps_its_ending_and_can_be_saved_twice() {
+        // 300 bytes, and with letters of three bytes that end nowhere near the cut.
+        for long in ["a".repeat(296) + ".pdf", "\u{d55c}".repeat(99) + ".xlsx"] {
+            let name = download_filename(&format!("attachment; filename=\"{long}\""), "http://x/");
+            let ending = &long[long.find('.').unwrap()..];
+            assert!(name.ends_with(ending), "{name}");
+            assert!(
+                long.starts_with(name.strip_suffix(ending).unwrap()),
+                "{name}"
+            );
+            assert!((200..=NAME_BYTES).contains(&name.len()), "{}", name.len());
+            let state = temp();
+            for turn in ["", " (1)"] {
+                let saved = state.record(&file("http://x/", &name), b"A", NOW);
+                assert!(saved.save_path.ends_with(&format!("{turn}{ending}")));
+                assert_eq!(std::fs::read(&saved.save_path).unwrap(), b"A");
+            }
+            let _ = std::fs::remove_dir_all(&state.dir);
+        }
+        // No file type is this long.
+        let dots = download_filename(&format!("filename=a.{}", "b".repeat(300)), "http://x/");
+        assert_eq!(dots.len(), NAME_BYTES);
+    }
+
+    #[test]
+    fn a_failed_write_is_interrupted_and_leaves_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let fails = |state: &DownloadState, name: &str| {
+            let record = state.record(&file("http://x/a.zip", name), b"AAA", NOW);
+            assert_eq!(
+                (record.state.as_str(), record.save_path.as_str()),
+                ("interrupted", "")
+            );
+            assert_eq!((record.received_bytes, record.total_bytes), (0, 3));
+            assert_eq!(state.saved_file(record.id), None);
+            // The agent that waits for it hears of the failure.
+            assert_eq!(state.take_next(NOW), Some(record));
+        };
+        let files = |state: &DownloadState| std::fs::read_dir(&state.dir).unwrap().count();
+
+        // Something else has the name of the folder.
+        let state = temp();
+        std::fs::write(&state.dir, "").unwrap();
+        fails(&state, "a.zip");
+        std::fs::remove_file(&state.dir).unwrap();
+
+        // The folder takes no files.
+        let state = temp();
+        std::fs::create_dir(&state.dir).unwrap();
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&state.dir, mode).unwrap();
+        };
+        allow(0o555);
+        fails(&state, "a.zip");
+        allow(0o755);
+        assert_eq!(files(&state), 0);
+        std::fs::remove_dir(&state.dir).unwrap();
+
+        // The body is written, and then the file cannot get its name.
+        let state = temp();
+        fails(&state, "no-such-folder/a.zip");
+        assert_eq!(files(&state), 0);
+        std::fs::remove_dir(&state.dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_of_one_name_at_once_keep_a_file_each() {
+        let state = temp();
+        std::thread::scope(|threads| {
+            for n in 0..8_u8 {
+                let state = &state;
+                threads.spawn(move || {
+                    let saved = state.record(&file("http://x/a.zip", "a.zip"), &[n; 4096], NOW);
+                    assert_eq!(state.saved_file(saved.id), Some(saved.save_path.into()));
+                });
+            }
+        });
+        let mut bodies: Vec<_> = state
+            .list(8)
+            .iter()
+            .map(|saved| std::fs::read(&saved.save_path).unwrap()[0])
+            .collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(std::fs::read_dir(&state.dir).unwrap().count(), 8);
+        let _ = std::fs::remove_dir_all(&state.dir);
+    }
+
     #[test]
     fn records_download_saves_it_to_file_and_lists_newest_first() {
         let state = temp();
-        let a = state.record(
-            "http://x/a.zip",
-            "a.zip",
-            "application/zip",
-            b"AAA",
-            NOW,
-            false,
-        );
+        let a = state.record(&file("http://x/a.zip", "a.zip"), b"AAA", NOW);
         assert_eq!((a.id, a.total_bytes, a.state.as_str()), (1, 3, "completed"));
         assert_eq!(std::fs::read(&a.save_path).unwrap(), b"AAA");
         // A second download of the same name does not overwrite the first.
-        let b = state.record(
-            "http://x/a.zip",
-            "a.zip",
-            "application/zip",
-            b"BBBB",
-            NOW + 1,
-            false,
-        );
+        let b = state.record(&file("http://x/a.zip", "a.zip"), b"BBBB", NOW + 1);
         assert!(b.save_path.ends_with("a (1).zip"));
         assert_eq!(std::fs::read(&a.save_path).unwrap(), b"AAA");
         assert_eq!(
@@ -369,26 +659,12 @@ mod tests {
     #[test]
     fn wait_returns_each_finished_download_once_and_skips_old_ones() {
         let state = temp();
-        state.record(
-            "http://x/a.zip",
-            "a.zip",
-            "application/zip",
-            b"A",
-            NOW,
-            false,
-        );
+        state.record(&file("http://x/a.zip", "a.zip"), b"A", NOW);
         // Returned once, then not again.
         assert_eq!(state.take_next(NOW).map(|d| d.id), Some(1));
         assert_eq!(state.take_next(NOW).map(|d| d.id), None);
         // A download that ended more than 30s ago is not returned.
-        state.record(
-            "http://x/b.zip",
-            "b.zip",
-            "application/zip",
-            b"B",
-            NOW,
-            false,
-        );
+        state.record(&file("http://x/b.zip", "b.zip"), b"B", NOW);
         assert_eq!(state.take_next(NOW + 31_000).map(|d| d.id), None);
         let _ = std::fs::remove_dir_all(&state.dir);
     }
@@ -442,12 +718,12 @@ mod tests {
         let state = ctx.state::<DownloadState>();
         state.set_ask_where_to_save(true);
         state.record(
-            "https://bank.test/statement",
-            "MARKER.pdf",
-            "application/pdf",
+            &Incoming {
+                user_held: true,
+                ..file("https://bank.test/statement", "MARKER.pdf")
+            },
             b"",
             now_ms(),
-            true,
         );
         let outside = rever_tools_api::caller::as_external;
         let listed = outside(call(&ListDownloads, &ctx, json!({})));
@@ -468,12 +744,12 @@ mod tests {
         // Ask where to save, so nothing is written to the Downloads folder.
         state.set_ask_where_to_save(true);
         state.record(
-            "https://cdn.test/f.zip?X-Amz-Signature=s3cr3t-sig&v=1",
-            "f.zip",
-            "application/zip",
+            &file(
+                "https://cdn.test/f.zip?X-Amz-Signature=s3cr3t-sig&v=1",
+                "f.zip",
+            ),
             b"",
             NOW,
-            false,
         );
         let inside = call(&ListDownloads, &ctx, json!({})).await.unwrap();
         assert!(inside.contains("s3cr3t-sig"), "{inside}");

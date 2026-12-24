@@ -98,6 +98,8 @@ fn cli(out: &mut String, groups: &[Vec<Row<'_>>]) {
          <code>rever api list api.json</code>.</span></div>\n\
          <div class=\"export\"><b>api.curl.sh</b><span>The script below. One curl line per \
          command.</span></div>\n\
+         <div class=\"export\"><b>openapi.json</b><span>The same API as OpenAPI 3.1. Import \
+         it into Postman or Insomnia.</span></div>\n\
          <div class=\"export\"><b>rever api call</b><span>Runs one command from a shell. \
          <code>rever api call api.json {}</code></span></div>\n\
          <div class=\"export\"><b>secrets.json</b><span>Only when you tick Include my \

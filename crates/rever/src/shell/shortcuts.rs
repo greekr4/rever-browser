@@ -29,6 +29,9 @@ actions!(
         Tab8,
         LastTab,
         FocusAddress,
+        FindInPage,
+        FindNext,
+        FindPrevious,
         ToggleSpaces,
         Reload,
         Back,
@@ -78,6 +81,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-s", ToggleSpaces, None),
         KeyBinding::new("escape", ToggleSpaces, Some("Spaces")),
         KeyBinding::new("cmd-l", FocusAddress, None),
+        KeyBinding::new("cmd-f", FindInPage, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
         KeyBinding::new("cmd-r", Reload, None),
         KeyBinding::new("cmd-shift-r", Reload, None),
         KeyBinding::new("f5", Reload, None),
@@ -177,6 +183,9 @@ impl Browser {
                 window.focus(&this.views.address.focus_handle(cx), cx);
                 window.dispatch_action(Box::new(SelectAll), cx);
             }))
+            .on_action(cx.listener(|this, _: &FindInPage, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_find(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_find(false, cx)))
             .on_action(cx.listener(|this, _: &Reload, window, cx| {
                 this.step_page(Engine::reload, window, cx)
             }))

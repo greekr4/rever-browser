@@ -62,7 +62,8 @@ impl Capture {
                 .map(|row| row.started_at)
                 .max()
                 .unwrap_or(0);
-            let mut shelf = Shelf::default();
+            // An export holds every endpoint of the file, past what the app's shelf keeps.
+            let mut shelf = Shelf::uncapped();
             shelf.ingest(&calls, now);
             for row in &imported.entries {
                 if let Some(messages) = stream_messages(row) {
@@ -92,6 +93,19 @@ impl Capture {
             .iter()
             .filter(|url| on_site(url, base_url))
             .count()
+    }
+
+    /// The sites of the capture beside the one at `base_url`, each with how many endpoints
+    /// it has, the most first.
+    pub fn others(&self, base_url: &str) -> Vec<(&str, usize)> {
+        let mut others: Vec<(&str, usize)> = self
+            .sites
+            .iter()
+            .filter(|site| site.base_url != base_url && !site.endpoints.is_empty())
+            .map(|site| (site.base_url.as_str(), site.endpoints.len()))
+            .collect();
+        others.sort_by_key(|(_, endpoints)| std::cmp::Reverse(*endpoints));
+        others
     }
 
     /// The site of `origin` or, when `origin` is `None`, the first one with the most
@@ -253,6 +267,7 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::ApiBundle;
     use crate::test_support::{Scratch, har as har_text, har_entry, site_file};
 
     #[test]
@@ -436,6 +451,32 @@ mod tests {
                     "get-api-items",
                     "post-api-notes"
                 )
+            );
+        }
+
+        #[test]
+        fn har_with_250_endpoints_exports_250() {
+            let scratch = Scratch::new("capture-250");
+            let rows: Vec<Value> = (0..250)
+                .map(|n| format!("https://a.test/entry{n}"))
+                .map(|url| entry(Some("xhr"), "GET", &url, 200))
+                .collect();
+            let capture = Capture::load(&har(scratch.path(), &rows)).expect("reads the HAR");
+            let (site, calls) = capture.site(None).expect("the site");
+            assert_eq!(ApiBundle::from_capture(site, calls).endpoints.len(), 250);
+        }
+
+        #[test]
+        fn a_har_with_60_origins_keeps_the_site_of_each() {
+            let scratch = Scratch::new("capture-60");
+            let rows: Vec<Value> = (0..60)
+                .map(|n| format!("https://s{n}.test/api/items"))
+                .map(|url| entry(Some("xhr"), "GET", &url, 200))
+                .collect();
+            let capture = Capture::load(&har(scratch.path(), &rows)).expect("reads the HAR");
+            assert_eq!(
+                (capture.sites.len(), origins(&capture)[0]),
+                (60, "https://s0.test")
             );
         }
 

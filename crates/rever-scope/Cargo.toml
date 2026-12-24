@@ -6,6 +6,8 @@ publish = false
 description = "Red Team scope, fence and findings logic"
 
 [dependencies]
+# How a file of the user is saved without losing the old one.
+rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Linear-time matching for the patterns run over agent-written finding text.

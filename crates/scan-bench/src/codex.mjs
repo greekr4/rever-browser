@@ -54,12 +54,12 @@ async function worker(preflight) {
   const env = process.env;
   const model = env.REVER_TEST_SCAN_MODEL;
   const origin = env.REVER_BENCH_ORIGIN;
-  const match = /^탭 (\d+) .*?\(URL (\S+)\)\./u.exec(prompt);
+  const match = /^탭 (t\d+) .*?\(URL (\S+)\)\./u.exec(prompt);
   if (!env.CODEX_HOME?.startsWith("/") || !codexModel(model) ||
       env.REVER_BENCH_EFFORT !== "low" || !/^http:\/\/127\.0\.0\.1:820[0-8]$/.test(origin) ||
       (!preflight && (!match || process.argv.at(-1) !== model || new URL(match[2]).origin !== origin)))
     throw Error("expected a local API scan");
-  const tab = Number(match?.[1]);
+  const tab = match?.[1];
   const log = join(env.REVER_USER_DATA_DIR, "agent-scratch", "codex-" + process.pid + ".jsonl");
   const record = (type, message) => appendFileSync(log,
     JSON.stringify({timestamp: new Date().toISOString(), type, message}) + "\n");

@@ -8,12 +8,15 @@
 //! Markdown goes through [`markdown`], which shows raw HTML as text and keeps only
 //! web and mail links.
 
+mod analysis;
 mod export;
 mod markdown;
 mod source;
 mod svg;
 
-use rever_analysis::source_scan::SourceFindings;
+pub use source::location;
+
+use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
 use rever_cli_spec::cli_spec::CliCommand;
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
@@ -91,6 +94,30 @@ pub struct CredentialsPart {
     pub hosts: Vec<(String, Vec<Table>)>,
 }
 
+/// What an analyst of an API scan suspects from reading. Nothing was sent to test it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Suspicion {
+    /// `GET 127.0.0.1:8780/api/me`, `host 127.0.0.1:8780` or
+    /// `/static/app.js line 120`.
+    pub place: String,
+    /// What could be wrong, in a few words.
+    pub check: String,
+    pub parameter: Option<String>,
+    pub why: String,
+    /// The part of the script or the answer that shows it, masked.
+    pub quote: Option<String>,
+    /// Which analyst says so.
+    pub by: String,
+}
+
+/// What the analysts of an API scan read. No model was asked when there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Analysis {
+    pub suspicions: Vec<Suspicion>,
+    /// Calls a model read in the scripts that the static pass could not.
+    pub calls: Vec<SourceEndpoint>,
+}
+
 /// Which scan a report is for. It picks the overview tiles and the last sections. It
 /// also picks the heading and the table of contents that go with them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +143,8 @@ pub struct ReportInput {
     /// What an API scan's static pass read from the page's scripts. `None` leaves the
     /// section out; a Red Team report ignores it.
     pub source: Option<SourceFindings>,
+    /// What an API scan's analysts suspect. A Red Team report ignores it.
+    pub analysis: Analysis,
     /// What the scan left out (pages, hidden files, endpoints with no command), one
     /// sentence each in the report's language, shown under the overview.
     pub notes: Vec<String>,
@@ -171,7 +200,13 @@ pub fn render(input: &ReportInput) -> String {
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n\
          <title>{name} {target}</title>\n<style>{CSS}{export_css}{source_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
     ));
-    header(&mut out, &input.meta, input.kind, source.is_some());
+    header(
+        &mut out,
+        &input.meta,
+        input.kind,
+        source.is_some(),
+        analysis::has_section(&input.analysis),
+    );
     if let Some(notice) = &input.notice {
         out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(notice)));
     }
@@ -204,6 +239,7 @@ pub fn render(input: &ReportInput) -> String {
             if let Some(found) = source {
                 source::section(&mut out, found);
             }
+            analysis::section(&mut out, &input.analysis);
             export::sections(&mut out, input);
         }
     }
@@ -303,7 +339,7 @@ fn report_name(kind: ReportKind) -> &'static str {
     }
 }
 
-fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
+fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool, suspected: bool) {
     let secs = meta.duration_secs;
     let duration = match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),
@@ -315,12 +351,16 @@ fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool) {
         ReportKind::RedTeam => format!("Intensity {}", esc(&meta.intensity)),
         ReportKind::ApiScan => "Purpose API Scan".to_owned(),
     };
-    let last_links = match kind {
-        ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>",
-        ReportKind::ApiScan if source => {
-            "<a href=\"#source\">Source</a><a href=\"#cli\">CLI export</a>"
-        }
-        ReportKind::ApiScan => "<a href=\"#cli\">CLI export</a>",
+    let last_links: String = match kind {
+        ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>".to_owned(),
+        ReportKind::ApiScan => [
+            (source, "<a href=\"#source\">Source</a>"),
+            (suspected, "<a href=\"#suspected\">Suspected</a>"),
+            (true, "<a href=\"#cli\">CLI export</a>"),
+        ]
+        .iter()
+        .filter_map(|(there, link)| there.then_some(*link))
+        .collect(),
     };
     out.push_str(&format!(
         "<header class=\"top\">\n<h1>{} <span class=\"mono\">{}</span></h1>\n\

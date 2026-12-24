@@ -6,6 +6,8 @@ publish = false
 description = "Interface state stores (tabs, settings, drafts) ported from src/renderer/src/stores, without GPUI"
 
 [dependencies]
+# How a file of the user is saved without losing the old one.
+rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: JSON.parse keeps key order, which the pretty-printer must show.
 # float_roundtrip: a re-printed number has to be the double JSON.parse would have read.

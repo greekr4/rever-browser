@@ -7,18 +7,16 @@ use gpui::{App, Task};
 
 use crate::cookies_panel::{
     BrowserImportOptions, BrowserImportResult, BrowserInfo, Call, CookieDeleteParams, CookieList,
-    CookieRow, CookieSetParams, DialogSettings, Persistence, StorageArea, StorageHost,
+    CookieRow, CookieSetParams, PAGE_CHANGED, PageRef, StorageArea, StorageHost,
 };
 
 #[derive(Default)]
 pub struct MemoryState {
     pub cookies: Vec<CookieRow>,
     pub origin: Option<String>,
+    pub tab: Option<u32>,
     pub local: Vec<(String, String)>,
     pub session: Vec<(String, String)>,
-    pub persistence: Persistence,
-    pub ask_where_to_save: bool,
-    pub dialog: DialogSettings,
     pub browsers: Vec<BrowserInfo>,
     /// The cookies each browser holds: (browser id, cookie).
     pub importable: Vec<(String, CookieRow)>,
@@ -28,6 +26,14 @@ pub struct MemoryState {
     pub hold_import: bool,
     /// Every call fails with this message while it is set.
     pub fail: Option<String>,
+    /// Calls on the page's storages fail with this message while it is set.
+    pub fail_storage: Option<String>,
+    /// A read of a storage never answers while this is set.
+    pub hold_storage: bool,
+    /// How often the cookies were read.
+    pub cookie_reads: usize,
+    /// The storages read so far, in order.
+    pub reads: Vec<StorageArea>,
 }
 
 impl MemoryState {
@@ -69,13 +75,33 @@ impl MemoryStorageHost {
             None => Ok(run(&mut state)),
         })
     }
+
+    /// A call on one of the storages of `page`.
+    fn storage<T: 'static>(
+        &self,
+        page: PageRef,
+        area: StorageArea,
+        run: impl FnOnce(&mut Vec<(String, String)>) -> T,
+    ) -> Call<T> {
+        let mut state = self.state.borrow_mut();
+        let failure = state.fail.clone().or_else(|| state.fail_storage.clone());
+        Task::ready(match failure {
+            Some(message) => Err(message),
+            None if (&page.origin, page.tab) != (&state.origin, state.tab) => {
+                Err(PAGE_CHANGED.to_owned())
+            }
+            None => Ok(run(state.entries(area))),
+        })
+    }
 }
 
 impl StorageHost for MemoryStorageHost {
     fn cookies(&self, _: &mut App) -> Call<CookieList> {
+        self.state.borrow_mut().cookie_reads += 1;
         self.call(|state| CookieList {
             cookies: state.cookies.clone(),
             origin: state.origin.clone(),
+            tab: state.tab,
         })
     }
 
@@ -111,19 +137,28 @@ impl StorageHost for MemoryStorageHost {
         })
     }
 
-    fn storage_get(&self, area: StorageArea, _: &mut App) -> Call<Vec<(String, String)>> {
-        self.call(|state| state.entries(area).clone())
+    fn storage_get(
+        &self,
+        page: PageRef,
+        area: StorageArea,
+        cx: &mut App,
+    ) -> Call<Vec<(String, String)>> {
+        self.state.borrow_mut().reads.push(area);
+        if self.state.borrow().hold_storage {
+            return cx.spawn(async |_| std::future::pending().await);
+        }
+        self.storage(page, area, |entries| entries.clone())
     }
 
     fn storage_set(
         &self,
+        page: PageRef,
         area: StorageArea,
         key: String,
         value: String,
         _: &mut App,
     ) -> Call<bool> {
-        self.call(|state| {
-            let entries = state.entries(area);
+        self.storage(page, area, |entries| {
             match entries.iter_mut().find(|(held, _)| *held == key) {
                 Some(entry) => entry.1 = value,
                 None => entries.push((key, value)),
@@ -132,35 +167,23 @@ impl StorageHost for MemoryStorageHost {
         })
     }
 
-    fn storage_delete(&self, area: StorageArea, key: String, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.entries(area).retain(|(held, _)| *held != key);
+    fn storage_delete(
+        &self,
+        page: PageRef,
+        area: StorageArea,
+        key: String,
+        _: &mut App,
+    ) -> Call<bool> {
+        self.storage(page, area, |entries| {
+            entries.retain(|(held, _)| *held != key);
             true
         })
     }
 
-    fn storage_clear(&self, area: StorageArea, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.entries(area).clear();
+    fn storage_clear(&self, page: PageRef, area: StorageArea, _: &mut App) -> Call<bool> {
+        self.storage(page, area, |entries| {
+            entries.clear();
             true
-        })
-    }
-
-    fn persistence_get(&self, _: &mut App) -> Call<Persistence> {
-        self.call(|state| state.persistence)
-    }
-
-    fn persistence_set(&self, enabled: bool, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.persistence.enabled = enabled;
-            enabled
-        })
-    }
-
-    fn persistence_snapshot(&self, _: &mut App) -> Call<u64> {
-        self.call(|state| {
-            state.persistence.snapshot_count += 1;
-            state.persistence.snapshot_count
         })
     }
 
@@ -202,35 +225,6 @@ impl StorageHost for MemoryStorageHost {
                 total,
                 error: None,
             }
-        })
-    }
-
-    fn download_ask(&self, _: &mut App) -> Call<bool> {
-        self.call(|state| state.ask_where_to_save)
-    }
-
-    fn set_download_ask(&self, enabled: bool, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.ask_where_to_save = enabled;
-            enabled
-        })
-    }
-
-    fn dialog_settings(&self, _: &mut App) -> Call<DialogSettings> {
-        self.call(|state| state.dialog.clone())
-    }
-
-    fn set_dialog_auto_dismiss(&self, enabled: bool, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.dialog.auto_dismiss = enabled;
-            enabled
-        })
-    }
-
-    fn clear_dialog_history(&self, _: &mut App) -> Call<bool> {
-        self.call(|state| {
-            state.dialog.history.clear();
-            true
         })
     }
 }

@@ -423,7 +423,11 @@ pub fn read_run_log(text: &str) -> RunLog {
                 if let Some(worker) = worker() {
                     log.opened.push((worker, at));
                 }
-                log.explored += usize::from(entry["mission"] == "explore");
+                log.explored += usize::from(
+                    ["explore", "form", "second_look"]
+                        .iter()
+                        .any(|role| entry["mission"] == *role),
+                );
             }
             Some("tool_call") => {
                 if let (Some(worker), Some(tool)) = (worker(), entry["tool"].as_str()) {

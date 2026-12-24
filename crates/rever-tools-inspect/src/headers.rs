@@ -115,6 +115,9 @@ impl Tool for HeaderPresetList {
             if rever_tools_api::caller::is_external() {
                 for preset in &mut list {
                     rever_core::secret_scan::mask_credential_headers(preset);
+                    if let Some(headers) = preset.get_mut("headers") {
+                        rever_core::secret_scan::mask_secret_named_headers(headers);
+                    }
                     rever_core::secret_scan::mask_urls_in(preset);
                 }
             }

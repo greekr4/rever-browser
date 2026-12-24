@@ -222,6 +222,13 @@ impl ResultStore {
         id
     }
 
+    /// Keep all of `text` for `tool_result_more` and return the id to read it by, for a
+    /// result that shows only the start of one field. It counts toward the same budget as
+    /// a cut result, and only an outside caller's own call hands it to an outside caller.
+    pub fn park(&mut self, text: String) -> String {
+        self.put_result(text)
+    }
+
     pub fn ok_budgeted(&mut self, text: impl Into<String>, max_chars: Option<usize>) -> ToolResult {
         let text = text.into();
         let Budget {
@@ -657,6 +664,25 @@ mod tests {
         assert_eq!(page.map(|p| p.slice), Some("outside text".to_owned()));
         assert!(store.get_result_slice("res_1", 0, None).is_some());
         assert!(store.get_result_slice("res_2", 0, None).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_parked_text_is_read_by_its_id_within_the_same_budget() {
+        use crate::caller::as_external;
+        let mut store = ResultStore::new();
+        // res_1: the app's own agent; res_2: an outside call.
+        assert_eq!(store.park("inside".to_owned()), "res_1");
+        let id = as_external(async { store.park("가나😀다".to_owned()) }).await;
+        assert_eq!(id, "res_2");
+        let page = as_external(async { store.get_result_slice(&id, 2, None) }).await;
+        assert_eq!(page.map(|p| p.slice), Some("😀다".to_owned()));
+        let hidden = as_external(async { store.get_result_slice("res_1", 0, None) }).await;
+        assert!(hidden.is_none());
+        for _ in 0..MAX_STORED_RESULTS {
+            store.park("ab".to_owned());
+        }
+        assert_eq!(store.entries.len(), MAX_STORED_RESULTS);
+        assert_eq!(store.stored_chars, 2 * MAX_STORED_RESULTS);
     }
 
     #[test]

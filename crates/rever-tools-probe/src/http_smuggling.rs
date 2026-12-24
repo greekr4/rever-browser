@@ -281,30 +281,38 @@ struct ActiveRun {
 /// milliseconds: the time until the head of the reply arrives. A hung (desync)
 /// back end returns at the timeout; a healthy one well before. A back end on
 /// keep-alive never closes the socket, so a wait for that close would time a
-/// healthy request the same as a desynced one.
-fn timed_send(host: &str, port: u16, payload: &str, tls: bool) -> u64 {
+/// healthy request the same as a desynced one. `Err` for a request that did not
+/// go out: the time of a refusal says nothing about the back end.
+fn timed_send(host: &str, port: u16, payload: &str, tls: bool) -> Result<u64, String> {
     let bytes: Vec<u8> = payload.chars().map(|c| c as u8).collect();
     let start = Instant::now();
-    let _ = send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT);
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT)?;
+    Ok(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Run one technique: a control, then the discriminating request twice (a repeat
-/// confirms a hang is reproducible, not a one-off network stall).
-fn run_technique(technique: Technique, host: &str, port: u16, path: &str, tls: bool) -> ActiveRun {
-    let control_ms = timed_send(host, port, &build_control_request(host, path), tls);
+/// confirms a hang is reproducible, not a one-off network stall). `Err` says why the
+/// technique was not tested.
+fn run_technique(
+    technique: Technique,
+    host: &str,
+    port: u16,
+    path: &str,
+    tls: bool,
+) -> Result<ActiveRun, String> {
+    let control_ms = timed_send(host, port, &build_control_request(host, path), tls)?;
     let payload = build_timing_probe(technique, host, path);
     let attack_ms = vec![
-        timed_send(host, port, &payload, tls),
-        timed_send(host, port, &payload, tls),
+        timed_send(host, port, &payload, tls)?,
+        timed_send(host, port, &payload, tls)?,
     ];
     let verdict = timing_verdict(control_ms, &attack_ms);
-    ActiveRun {
+    Ok(ActiveRun {
         technique,
         control_ms,
         attack_ms,
         verdict,
-    }
+    })
 }
 
 /// Response headers of the captured request as (name, value) pairs.
@@ -376,13 +384,19 @@ impl Tool for HttpSmugglingProbe {
 
             let mut runs: Vec<ActiveRun> = Vec::new();
             let mut active_note = String::new();
+            let mut not_tested: Vec<String> = Vec::new();
             // The active desync test only runs where a proxy chain is present (the
             // narrow matcher) AND the target is one we own (the fence).
             if want_active && signals.has_proxy_chain() {
                 if should_send_active(&base.url) {
                     for technique in [Technique::ClTe, Technique::TeCl] {
-                        runs.push(run_technique(technique, &host, port, &path_and_search, tls));
+                        match run_technique(technique, &host, port, &path_and_search, tls) {
+                            Ok(run) => runs.push(run),
+                            Err(why) => not_tested
+                                .push(format!("{} was not tested. {why}", technique.label())),
+                        }
                     }
+                    active_note = not_tested.join(" ");
                 } else {
                     active_note = "desync sends skipped: not a loopback / lab target".to_owned();
                 }
@@ -408,6 +422,10 @@ impl Tool for HttpSmugglingProbe {
                     .collect(),
             );
             let vulnerable = !findings.is_empty();
+            // Without a finding the answer would read as "no signal".
+            if !vulnerable && !not_tested.is_empty() {
+                return err(active_note);
+            }
 
             ok(crate::pretty(&json!({
                 "vulnerable": vulnerable,
@@ -625,11 +643,80 @@ mod tests {
             port,
             &build_control_request("127.0.0.1", "/x"),
             false,
-        );
+        )
+        .unwrap();
         held.join().unwrap();
         assert!(
             control_ms < DESYNC_DELAY_MS,
             "the reply came at once but was timed at {control_ms} ms"
         );
+    }
+
+    #[tokio::test]
+    async fn a_probe_whose_requests_were_held_is_not_tested_and_not_clean() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        use rever_core::traffic::RequestPatch;
+        use rever_scope::fence::{
+            OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
+        };
+        use rever_scope::own_send::NOT_SENT;
+        use rever_tools_api::utils::Content;
+
+        // A name of this computer that no rule takes for one: `localhost`, written out to
+        // the root. The probe connects to the first address of a name, as `bind` does.
+        let listener = std::net::TcpListener::bind("localhost.:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = methods.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let mut request = [0u8; 2048];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let method = request[..read].split(|byte| *byte == b' ').next();
+                let method = String::from_utf8_lossy(method.unwrap_or_default());
+                seen.lock().unwrap().push(method.into_owned());
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let ctx = ToolContext::for_tests();
+        let request = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some(format!("http://localhost.:{port}/x")),
+            method: Some("GET".to_owned()),
+            response_headers: Some([("Via".to_owned(), "1.1 proxy".to_owned())].into()),
+            ..Default::default()
+        };
+        ctx.traffic.lock().unwrap().upsert(request, 1);
+        let probe = async || {
+            let args = json!({ "requestId": "r" });
+            let result = HttpSmugglingProbe.call(&ctx, args).await;
+            let Content::Text { text } = result.content.into_iter().next().unwrap();
+            let methods = std::mem::take(&mut *methods.lock().unwrap());
+            (result.is_error, text, methods)
+        };
+
+        set_owned_hosts(&["localhost"]);
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        let held = probe().await;
+        set_own_site_scan(None);
+        let sent = probe().await;
+        clear_owned_hosts();
+
+        let (is_error, text, methods) = held;
+        assert!(is_error && !text.contains("No desync signal"), "{text}");
+        for technique in ["CL.TE", "TE.CL"] {
+            assert!(
+                text.contains(&format!("{technique} was not tested. {NOT_SENT}")),
+                "{text}"
+            );
+        }
+        assert_eq!(methods, ["GET", "GET"]);
+        let (is_error, text, methods) = sent;
+        assert!(!is_error && text.contains("No desync signal"), "{text}");
+        assert_eq!(methods, ["GET", "POST", "POST", "GET", "POST", "POST"]);
     }
 }

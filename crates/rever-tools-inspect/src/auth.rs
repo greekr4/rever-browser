@@ -2,7 +2,7 @@
 //! and `export_client`.
 
 use rever_analysis::codegen::{
-    CodegenInput, CodegenLang, CodegenOptions, PythonLibrary, generate_code,
+    CodegenInput, CodegenLang, CodegenOptions, PythonLibrary, generate_code, no_replay,
 };
 use rever_core::traffic::{Headers, ListFilter};
 use rever_tools_api::tool::{BoxFuture, Cookie, Tool, ToolContext, ToolDef, ToolRegistry};
@@ -16,10 +16,18 @@ use crate::traffic;
 
 const AUTH_HEADERS: [&str; 4] = ["authorization", "cookie", "x-csrf-token", "x-api-key"];
 
-const STORAGE_EXPRESSION: &str = "JSON.stringify({
-          ls: (() => { try { return Object.fromEntries(Object.entries(localStorage)) } catch(e) { return {} } })(),
-          ss: (() => { try { return Object.fromEntries(Object.entries(sessionStorage)) } catch(e) { return {} } })()
-        })";
+/// Both storages of the page. Read by index: Servo's list of the names, which
+/// `Object.entries` takes, garbles every key that is not ASCII, and the entry is left out.
+const STORAGE_EXPRESSION: &str = "JSON.stringify((() => {
+          const all = (open) => {
+            try {
+              const storage = open();
+              return Object.fromEntries(Array.from({ length: storage.length },
+                (_, at) => [storage.key(at), storage.getItem(storage.key(at))]));
+            } catch (e) { return {} }
+          };
+          return { ls: all(() => localStorage), ss: all(() => sessionStorage) };
+        })())";
 
 /// A cookie with the field names and order of a Chrome DevTools Protocol
 /// cookie, which is what the TypeScript printed.
@@ -119,6 +127,9 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
     let Some(entry) = traffic(ctx).get(request_id).cloned() else {
         return err(format!("unknown requestId: {request_id}"));
     };
+    if let Some(why) = no_replay(&entry, options.lang) {
+        return err(why.sentence());
+    }
     let external = rever_tools_api::caller::is_external();
     let placeholders = external
         .then(|| entry.request_headers.as_ref().map(placeholder_headers))
@@ -145,20 +156,21 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
 /// in. Codegen alone masks only cookies with a credential-like name, and a
 /// login cookie such as `NID_AUT` or `li_at` has none.
 fn placeholder_headers(headers: &Headers) -> Headers {
-    use rever_core::secret_scan::{is_credential_header, is_jwt, is_secret_param};
+    use rever_core::secret_scan::{is_credential_header, is_jwt, is_secret_named_header};
     headers
         .iter()
         .map(|(name, value)| {
             let shown = if name.eq_ignore_ascii_case("cookie") {
+                // The capture joins two headers of one name with a line break.
                 value
-                    .split(';')
+                    .split([';', '\n'])
                     .map(|cookie| match cookie.split_once('=') {
                         Some((cookie_name, _)) => format!("{cookie_name}=****"),
-                        None => cookie.to_owned(),
+                        None => "****".to_owned(),
                     })
                     .collect::<Vec<_>>()
                     .join(";")
-            } else if is_credential_header(name) || is_secret_param(name) || is_jwt(value) {
+            } else if is_credential_header(name) || is_secret_named_header(name) || is_jwt(value) {
                 "****".to_owned()
             } else {
                 value.clone()
@@ -895,6 +907,67 @@ print(resp.status_code, resp.text[:500])"#;
                 .replace("import httpx", "import requests")
                 .replace("httpx.Client()", "requests.Session()")
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_code_would_not_send_whole_is_an_error() {
+        let ctx = ToolContext::for_tests();
+        let posted = |id: &str, body: Option<&str>, headers: &[(&str, &str)]| RequestPatch {
+            method: Some("POST".into()),
+            request_post_data: body.map(str::to_owned),
+            ..captured(id, "https://shop.test/save", 1, headers)
+        };
+        store(&ctx, posted("nul", Some("a\0b"), &[]));
+        store(&ctx, posted("lost", Some("PNG\u{fffd}"), &[]));
+        store(
+            &ctx,
+            posted("short", Some("a=1"), &[("content-length", "7")]),
+        );
+        store(
+            &ctx,
+            RequestPatch {
+                request_post_data_truncated: Some(true),
+                ..posted("cut", Some("a"), &[])
+            },
+        );
+        store(
+            &ctx,
+            request("1.inline-1", "https://shop.test/#inline-script-1-L3"),
+        );
+        let cut = "The capture does not hold the whole body";
+        for (id, langs, why) in [
+            ("nul", &["curl"][..], "has a NUL byte"),
+            ("lost", &["curl", "python", "typescript"], "is not text"),
+            ("short", &["curl", "python", "typescript"], cut),
+            ("cut", &["curl", "python", "typescript"], cut),
+            ("1.inline-1", &["curl", "python"], "a script inside a page"),
+        ] {
+            for lang in langs {
+                let args = json!({ "requestId": id, "lang": lang });
+                let (failed, text) = run(&ExportClient, &ctx, args).await;
+                assert!(failed && text.contains(why), "{id} in {lang}: {text}");
+            }
+        }
+        // The other languages spell a NUL.
+        let args = json!({ "requestId": "nul", "lang": "python" });
+        let (failed, text) = run(&ExportClient, &ctx, args).await;
+        assert!(!failed && text.contains(r#"data = "a\u0000b""#), "{text}");
+        let args = json!({ "requestId": "cut" });
+        assert!(run(&ExportPythonClient, &ctx, args).await.0);
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_never_sees_a_cookie_without_a_name() {
+        let ctx = ToolContext::for_tests();
+        let cookies = [("cookie", "s3cr3t-login-text\nsid=s3cr3t; sid=s3cr3t-two")];
+        store(&ctx, captured("ex7", "https://shop.test/", 1, &cookies));
+        for lang in ["curl", "python", "typescript"] {
+            let args = json!({ "requestId": "ex7", "lang": lang, "maskSecrets": false });
+            let call = run(&ExportClient, &ctx, args);
+            let (_, text) = rever_tools_api::caller::as_external(call).await;
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(text.contains("****; sid=****; sid=****"), "{text}");
+        }
     }
 
     #[tokio::test]

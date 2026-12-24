@@ -48,6 +48,9 @@ pub struct FenceBlock {
     /// Epoch milliseconds.
     pub ts: u64,
     pub reason: FenceReason,
+    /// The request key of the tab that sent it. `None` for a tool and a beacon.
+    #[serde(skip)]
+    pub tab: Option<u64>,
 }
 
 const BLOCKS_CAP: usize = 1000;
@@ -60,6 +63,11 @@ struct State {
     /// The request keys of the tabs a scan opened, while the strict fence is held:
     /// its rules of [`strict_hold_reason`] apply to them and not to the owner's tabs.
     scan_tabs: Vec<u64>,
+    /// The origins of the pages those tabs showed, which tell whose a request without a tab
+    /// is ([`is_the_scans`]).
+    scan_origins: Vec<String>,
+    /// The tab each session of a Red Team scan acted in last ([`add_worker_tab`]).
+    worker_tabs: Vec<(String, u64)>,
     blocks: VecDeque<FenceBlock>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
     // marked safe to mutate (e.g. an authorized staging domain), via the
@@ -72,21 +80,36 @@ struct State {
     // registrable domain. is_lab_host folds these in, so the fence and every
     // probe treat a verified host exactly as a lab host. Off by default.
     owned_hosts: Vec<String>,
-    /// What the running API scan may do on the verified-owned hosts. `None` without one.
+    /// What the running scan may do on the verified-owned hosts. `None` without one.
     own_site: Option<OwnSiteScan>,
     /// The writes that scan sent to verified-owned hosts and the app has not taken.
     own_writes: Vec<OwnWrite>,
+    /// Whether that rule is for the tools of the app's own agent too ([`judge_tools`]).
+    own_tools: bool,
+    /// The writes those tools sent past the request hook, until the scan ends.
+    tool_writes: Vec<ToolWrite>,
+    /// How many more there were than the list keeps.
+    tool_writes_more: usize,
+    /// The id of the newest [`ToolWrite`]. It goes on from scan to scan, so that a late
+    /// answer never lands on a write of the next one.
+    last_tool_write: u64,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     holders: 0,
     strict: 0,
     scan_tabs: Vec::new(),
+    scan_origins: Vec::new(),
+    worker_tabs: Vec::new(),
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
     owned_hosts: Vec::new(),
     own_site: None,
     own_writes: Vec::new(),
+    own_tools: false,
+    tool_writes: Vec::new(),
+    tool_writes_more: 0,
+    last_tool_write: 0,
 });
 
 /// Loopback = your own machine, so mutating it during a red-team scan is safe and
@@ -180,8 +203,9 @@ pub fn is_verified_owned_host(url: &str) -> bool {
     state.owned_hosts.contains(&key) || (bare != key && state.owned_hosts.iter().any(|h| h == bare))
 }
 
-/// What an API scan may do on the verified-owned hosts. It is about the requests of the
-/// scan's tabs: the owner goes on using the site in their own.
+/// What a scan may do on the verified-owned hosts. It is about the requests of the scan's
+/// tabs, and in a Red Team scan of its tools ([`judge_tools`]): the owner goes on using the
+/// site in their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnSiteScan {
     /// Nothing that changes them, as on a foreign host: the user gave no yes.
@@ -198,7 +222,8 @@ impl OwnSiteScan {
     pub fn sends_to(&self, url: &str) -> bool {
         let place = |url: &str| {
             let url = Url::parse(url).ok()?;
-            Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+            let host = url.host_str()?.trim_end_matches('.').to_owned();
+            Some((host, url.port_or_known_default()?))
         };
         let Self::Forms(asked) = self else {
             return false;
@@ -221,29 +246,63 @@ pub struct OwnWrite {
 
 const OWN_WRITES_CAP: usize = 2000;
 
-/// Start (`Some`) or end (`None`) the rule of an API scan. The list of its writes starts
-/// empty.
+/// The most writes of one method to one address a list keeps. A page that reports to its
+/// own site every few seconds, or a check, would fill it otherwise.
+pub const WRITES_PER_ADDRESS: usize = 20;
+
+/// A write a tool of the scan sent to a verified-owned host past the request hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolWrite {
+    pub write: OwnWrite,
+    /// `None` until the answer comes.
+    pub status: Option<u16>,
+    id: u64,
+}
+
+/// Start (`Some`) or end (`None`) the rule of a scan. The lists of its writes start empty,
+/// and the rule is for its tabs only until [`judge_tools`].
 pub fn set_own_site_scan(scan: Option<OwnSiteScan>) {
     let mut state = lock(&STATE);
     if scan.is_none() && state.strict == 0 {
         state.scan_tabs.clear();
+        state.scan_origins.clear();
+        state.worker_tabs.clear();
     }
     state.own_site = scan;
     state.own_writes.clear();
+    state.own_tools = false;
+    state.tool_writes.clear();
+    state.tool_writes_more = 0;
+}
+
+/// Hold what the tools of the app's own agent send to the rule of [`set_own_site_scan`] as
+/// well, until that ends: a Red Team scan sends with them.
+pub fn judge_tools() {
+    lock(&STATE).own_tools = true;
+}
+
+/// Whether the tools are held to a scan's rule now ([`crate::own_send`]).
+pub fn judges_tools() -> bool {
+    let state = lock(&STATE);
+    state.own_tools && state.own_site.is_some()
 }
 
 pub fn own_site_scan() -> Option<OwnSiteScan> {
     lock(&STATE).own_site.clone()
 }
 
+/// Whether a request that goes out is a write to the host the user said yes about. Such a
+/// one is judged by its body too.
+pub fn writes_to_own_site(method: &str, url: &str) -> bool {
+    !is_read(method)
+        && own_site_scan().is_some_and(|scan| scan.sends_to(url))
+        && !is_loopback_host(url)
+        && is_verified_owned_host(url)
+}
+
 /// Keep a request the hook lets go when it is a write of the scan that may send forms.
 pub fn note_own_write(method: &str, url: &str, sender: Sender) {
-    if !sender.scan
-        || !own_site_scan().is_some_and(|scan| scan.sends_to(url))
-        || is_read(method)
-        || is_loopback_host(url)
-        || !is_verified_owned_host(url)
-    {
+    if !sender.scan || !writes_to_own_site(method, url) {
         return;
     }
     let mut state = lock(&STATE);
@@ -259,6 +318,53 @@ pub fn note_own_write(method: &str, url: &str, sender: Sender) {
 /// The writes kept since the last call.
 pub fn take_own_writes() -> Vec<OwnWrite> {
     std::mem::take(&mut lock(&STATE).own_writes)
+}
+
+/// Keep a request a tool is about to send when it is a write as in [`note_own_write`]. The
+/// id is for [`tool_write_answered`].
+pub(crate) fn note_tool_write(method: &str, url: &str) -> Option<u64> {
+    if !judges_tools() || !writes_to_own_site(method, url) {
+        return None;
+    }
+    fn address(url: &str) -> Option<&str> {
+        url.split(['?', '#']).next()
+    }
+    let mut state = lock(&STATE);
+    let same = state
+        .tool_writes
+        .iter()
+        .filter(|sent| sent.write.method == method && address(&sent.write.url) == address(url))
+        .count();
+    if same >= WRITES_PER_ADDRESS || state.tool_writes.len() >= OWN_WRITES_CAP {
+        state.tool_writes_more += 1;
+        return None;
+    }
+    state.last_tool_write += 1;
+    let id = state.last_tool_write;
+    state.tool_writes.push(ToolWrite {
+        write: OwnWrite {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            ts: now_ms(),
+        },
+        status: None,
+        id,
+    });
+    Some(id)
+}
+
+pub(crate) fn tool_write_answered(id: u64, status: u16) {
+    let mut state = lock(&STATE);
+    if let Some(sent) = state.tool_writes.iter_mut().find(|sent| sent.id == id) {
+        sent.status = Some(status);
+    }
+}
+
+/// The writes the scan's tools sent so far, and how many more there were than this list
+/// keeps.
+pub fn tool_writes() -> (Vec<ToolWrite>, usize) {
+    let state = lock(&STATE);
+    (state.tool_writes.clone(), state.tool_writes_more)
 }
 
 /// The trust tier of `url`, for the panel's badge. Loopback and lab (session)
@@ -379,11 +485,13 @@ pub fn release_strict_fence() {
     state.strict = state.strict.saturating_sub(1);
     if state.strict == 0 {
         state.scan_tabs.clear();
+        state.scan_origins.clear();
+        state.worker_tabs.clear();
     }
 }
 
 /// Count the tab whose requests carry `key` as a scan's own until the strict fence is
-/// released. Without the strict fence or an API scan there is nothing to count it for.
+/// released. Without the strict fence or a scan's rule there is nothing to count it for.
 pub fn add_scan_tab(key: u64) {
     let mut state = lock(&STATE);
     let counts = state.strict > 0 || state.own_site.is_some();
@@ -395,6 +503,50 @@ pub fn add_scan_tab(key: u64) {
 /// Whether requests carrying `key` come from a tab a scan opened ([`add_scan_tab`]).
 pub fn is_scan_tab(key: u64) -> bool {
     lock(&STATE).scan_tabs.contains(&key)
+}
+
+/// The session `worker` acts in the tab whose requests carry `key`: what the hook holds
+/// there meanwhile is told to it.
+pub fn add_worker_tab(worker: &str, key: u64) {
+    let mut state = lock(&STATE);
+    if state.scan_tabs.contains(&key) {
+        state.worker_tabs.retain(|(known, _)| known != worker);
+        state.worker_tabs.push((worker.to_owned(), key));
+    }
+}
+
+/// The origin of `url`. `None` where it says nothing (`about:blank`, `data:`).
+fn web_origin(url: &str) -> Option<String> {
+    let origin = Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// Remember that a tab of the scan ([`add_scan_tab`]) shows the page `url`.
+pub fn add_scan_page(url: &str) {
+    let Some(origin) = web_origin(url) else {
+        return;
+    };
+    let mut state = lock(&STATE);
+    if !state.scan_tabs.is_empty() && !state.scan_origins.contains(&origin) {
+        state.scan_origins.push(origin);
+    }
+}
+
+/// Whether a request is the scan's: one of its tabs sent it. A beacon names no tab. While
+/// an API scan explores each one counts as the scan's. A Red Team scan runs next to the
+/// tabs of the user, so there one counts that a page of an origin its tabs were on sent,
+/// or that says nothing about its `page`.
+pub fn is_the_scans(tab: Option<u64>, page: Option<&str>) -> bool {
+    match tab {
+        Some(key) => is_scan_tab(key),
+        None if judges_tools() => {
+            let state = lock(&STATE);
+            let from = page.and_then(web_origin);
+            !state.scan_tabs.is_empty()
+                && from.is_none_or(|from| state.scan_origins.contains(&from))
+        }
+        None => true,
+    }
 }
 
 pub fn is_strict_fence_active() -> bool {
@@ -423,8 +575,7 @@ pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
 /// Who sent a request, for the strict fence's rules of [`strict_hold_reason`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sender {
-    /// A tab a scan opened ([`is_scan_tab`]), or no tab at all (a beacon): a request
-    /// nobody can tell apart from the scan's is treated as the scan's.
+    /// The scan sent it ([`is_the_scans`]).
     pub scan: bool,
     /// A document, XHR, fetch or other request, and not a script, style or image.
     pub page_request: bool,
@@ -447,15 +598,26 @@ pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
         .then_some(FenceReason::DestructivePath)
 }
 
-/// Why the request hook answers an API scan's request to a verified-owned host with a 204,
+/// Why the request hook answers a scan's request to a verified-owned host with a 204,
 /// by what the scan may do there ([`OwnSiteScan`]). [`hold_reason`] and
 /// [`strict_hold_reason`] let every request to such a host pass. `operation` is the name a
-/// header gives the operation: the hook sees no body.
+/// header gives the operation, and no body is known.
 pub fn own_site_hold_reason(
     method: &str,
     url: &str,
     operation: Option<&str>,
     sender: Sender,
+) -> Option<FenceReason> {
+    held_on_own_site(method, url, sender, || hides_its_operation(url, operation))
+}
+
+/// [`own_site_hold_reason`] for a sender that tells by itself whether a write `hides` an
+/// operation a yes does not cover.
+pub(crate) fn held_on_own_site(
+    method: &str,
+    url: &str,
+    sender: Sender,
+    hides: impl FnOnce() -> bool,
 ) -> Option<FenceReason> {
     let scan = own_site_scan()?;
     if !sender.scan || is_loopback_host(url) || !is_verified_owned_host(url) {
@@ -474,8 +636,7 @@ pub fn own_site_hold_reason(
     if !write && !sender.page_request {
         return None;
     }
-    beyond_a_yes(method, url)
-        .or_else(|| (write && hides_its_operation(url, operation)).then_some(FenceReason::Mutation))
+    beyond_a_yes(method, url).or_else(|| (write && hides()).then_some(FenceReason::Mutation))
 }
 
 /// Why the user's yes to a scan of their own site does not cover a request: it ends the
@@ -505,9 +666,8 @@ pub fn takes_many_operations(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| MANY_OPERATIONS.is_match(url.path()))
 }
 
-/// Whether a write may be an operation a yes does not cover: the name in a header
-/// (`operation`) or in the address is one, or the address takes many and nothing names it.
-fn hides_its_operation(url: &str, operation: Option<&str>) -> bool {
+/// The name a header (`operation`) or the address gives the operation of a request.
+pub(crate) fn named_operation(url: &str, operation: Option<&str>) -> Option<String> {
     let named = operation.map(str::to_owned).or_else(|| {
         let url = Url::parse(url).ok()?;
         let (_, name) = url
@@ -515,7 +675,13 @@ fn hides_its_operation(url: &str, operation: Option<&str>) -> bool {
             .find(|(field, _)| field == "operationName")?;
         Some(name.into_owned())
     });
-    match named.filter(|name| !name.is_empty()) {
+    named.filter(|name| !name.is_empty())
+}
+
+/// Whether a write may be an operation a yes does not cover: its name
+/// ([`named_operation`]) is one, or the address takes many and nothing names it.
+fn hides_its_operation(url: &str, operation: Option<&str>) -> bool {
+    match named_operation(url, operation) {
         Some(name) => operation_beyond_a_yes(&name),
         None => takes_many_operations(url),
     }
@@ -523,7 +689,7 @@ fn hides_its_operation(url: &str, operation: Option<&str>) -> bool {
 
 /// Whether an address reads like a write to it costs money or reaches people, by its path,
 /// its query or its subdomain. The name of the site says nothing about that.
-fn pays_or_reaches_people(url: &str) -> bool {
+pub(crate) fn pays_or_reaches_people(url: &str) -> bool {
     let subdomain = || {
         let site = scope_key(url)?;
         let parsed = Url::parse(url).ok()?;
@@ -608,6 +774,11 @@ fn now_ms() -> u64 {
 }
 
 pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
+    record_page_block(None, method, url, reason);
+}
+
+/// [`record_fence_block`] for a request of the page in `tab`.
+pub fn record_page_block(tab: Option<u64>, method: &str, url: &str, reason: FenceReason) {
     let ts = now_ms();
     let mut state = lock(&STATE);
     state.blocks.push_back(FenceBlock {
@@ -615,6 +786,7 @@ pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
         url: url.to_string(),
         ts,
         reason,
+        tab,
     });
     while state.blocks.len() > BLOCKS_CAP {
         state.blocks.pop_front();
@@ -623,6 +795,20 @@ pub fn record_fence_block(method: &str, url: &str, reason: FenceReason) {
 
 pub fn get_fence_blocks() -> Vec<FenceBlock> {
     lock(&STATE).blocks.iter().cloned().collect()
+}
+
+/// The blocks since `since` (epoch milliseconds) in the tab `worker` acted in last, the
+/// newest first.
+pub(crate) fn worker_blocks_since(since: u64, worker: &str) -> Vec<FenceBlock> {
+    let state = lock(&STATE);
+    let Some((_, tab)) = state.worker_tabs.iter().find(|(known, _)| known == worker) else {
+        return Vec::new();
+    };
+    let new = state.blocks.iter().rev();
+    new.take_while(|block| block.ts >= since)
+        .filter(|block| block.tab == Some(*tab))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -860,7 +1046,7 @@ mod tests {
                 "{name}"
             );
         }
-        // Nothing names the operation, and the hook sees no body.
+        // Nothing names the operation.
         for path in [
             "graphql",
             "api/gql/",
@@ -875,6 +1061,42 @@ mod tests {
             assert!(!held(path, None), "{path}");
         }
         assert!(held("rpc/placeOrder", None));
+    }
+
+    #[test]
+    fn a_beacon_is_the_scans_when_its_tabs_were_on_the_page_that_sent_it() {
+        let _clean = isolated(reset);
+        let page = "https://own.example.com/notes?x=1";
+        let user = "https://news.example/";
+        // An API scan explores: nobody tells its beacons from the user's.
+        acquire_strict_fence();
+        assert!(is_the_scans(None, Some(user)));
+        release_strict_fence();
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        // No tab works for the scan yet.
+        add_scan_page(page);
+        assert!(!is_the_scans(None, Some(page)) && !is_the_scans(None, None));
+        add_scan_tab(7);
+        add_scan_page(page);
+        assert!(is_the_scans(Some(7), Some(user)) && !is_the_scans(Some(8), Some(page)));
+        assert!(is_the_scans(None, Some("https://own.example.com/other")));
+        for unknown in [None, Some("about:blank")] {
+            assert!(is_the_scans(None, unknown), "{unknown:?}");
+        }
+        for other in [
+            user,
+            "https://own.example.com:8443/",
+            "http://own.example.com/",
+        ] {
+            assert!(!is_the_scans(None, Some(other)), "{other}");
+        }
+        // The next scan starts without them.
+        set_own_site_scan(None);
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        judge_tools();
+        add_scan_tab(9);
+        assert!(!is_the_scans(None, Some(page)));
     }
 
     #[test]

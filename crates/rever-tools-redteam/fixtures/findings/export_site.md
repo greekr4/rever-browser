@@ -19,6 +19,8 @@ _🟠 high · Vulnerabilities · status: validated · tags: sqli, db · request:
 Error-based SQLi at https://api.shop.test/v1/search?q=1
 contact ad****@shop.test or 010-****-****
 
+**Fix:** Send the value as a bound parameter, never as part of the SQL text. Names of columns or sort orders come from a fixed list. Send the same request again: a quote must give no database error, and a true and a false condition must give the same result.
+
 **Evidence:** `req-4`, `e1`
 
 **Repro:**
@@ -34,6 +36,8 @@ _Unproven — this read-only scan could not confirm these. Check the code or a l
 _🟡 medium · Vulnerabilities · status: candidate · tags: xss_
 
 Payload reflected at https://api.shop.test/v1/echo
+
+**Fix:** Encode the value for the place it is written to: HTML text, attributes and scripts each need their own encoding. Keep the automatic escaping of the template on for this value. Send the same request again: the tags must come back as visible text and not as markup.
 
 **Not proven:** recorded as critical, shown as medium. Missing: a second piece of evidence that shows the impact.
 

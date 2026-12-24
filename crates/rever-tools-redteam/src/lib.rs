@@ -5,12 +5,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 mod args;
-mod weakness;
 
 pub mod findings;
+pub mod fix_hints;
 pub mod robots;
 pub mod scan;
 pub mod scope;
+pub mod weakness;
 
 /// Registers every tool of this crate, in the order `server.ts` does.
 pub fn register(registry: &mut ToolRegistry) {

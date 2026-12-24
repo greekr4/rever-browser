@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use rever_analysis::endpoint_template::template_path;
-use rever_scope::findings_dedupe::DedupableFinding;
+use rever_scope::findings_dedupe::{DedupableFinding, title_without_param};
 use rever_scope::findings_scope::origin_of;
 use serde_json::Value;
 
@@ -167,11 +167,11 @@ fn plain(text: &str) -> String {
 }
 
 /// The kinds of weakness a finding names. Empty when it names none of the known ones.
-fn kinds(f: &DedupableFinding) -> BTreeSet<&'static str> {
+pub fn kinds(f: &DedupableFinding) -> BTreeSet<&'static str> {
     if f.category == "endpoint" {
         return BTreeSet::new();
     }
-    let text = plain(&format!("{} {}", f.title, f.tags.join(" ")));
+    let text = plain(&format!("{} {}", title_without_param(f), f.tags.join(" ")));
     let named = |all: &Kinds| {
         let named = all.iter().filter(|(_, pattern)| pattern.is_match(&text));
         named.map(|(kind, _)| *kind).collect::<Vec<_>>()
@@ -455,9 +455,25 @@ fn param_of(f: &DedupableFinding, kinds: &BTreeSet<&str>) -> Option<String> {
 #[derive(Debug)]
 pub struct Claim {
     place: Place,
-    kinds: BTreeSet<&'static str>,
+    pub kinds: BTreeSet<&'static str>,
     words: BTreeSet<String>,
     pub param: Option<String>,
+    /// A machine check is behind it, so the parameter is the one it wrote into.
+    checked: bool,
+}
+
+/// Whether the parameter `known` of a machine check is one that a session `wrote`: it names
+/// several as `a&b`, and the field `/user/name` of a JSON body as `name` or `user.name`.
+fn is_one_of(known: &str, wrote: &str) -> bool {
+    fn steps(name: &str) -> Vec<&str> {
+        name.split(['/', '.', '[', ']'])
+            .filter(|step| !step.bytes().all(|byte| byte.is_ascii_digit()))
+            .collect()
+    }
+    wrote.split('&').any(|name| {
+        let end = steps(name);
+        name == known || (known.starts_with('/') && !end.is_empty() && steps(known).ends_with(&end))
+    })
 }
 
 impl Claim {
@@ -474,16 +490,25 @@ impl Claim {
             words: vague_words(f, &kinds),
             kinds,
             param,
+            checked: field(f, "machineCheck").is_some(),
         })
     }
 
     /// Whether the other one can be about the same weakness. One that names no parameter
     /// can be about each of them.
     pub fn fits(&self, other: &Self) -> bool {
-        self.kinds == other.kinds
+        let param = match (&self.param, &other.param) {
+            (Some(a), Some(b)) if a != b => match (self.checked, other.checked) {
+                (true, false) => is_one_of(a, b),
+                (false, true) => is_one_of(b, a),
+                _ => false,
+            },
+            _ => true,
+        };
+        param
+            && self.kinds == other.kinds
             && self.words == other.words
             && self.place.is(&other.place)
-            && (self.param.is_none() || other.param.is_none() || self.param == other.param)
     }
 }
 
@@ -496,8 +521,17 @@ pub fn differ(a: &DedupableFinding, b: &DedupableFinding, by_request: bool) -> b
     let Some((at_a, at_b)) = Place::of(a).zip(Place::of(b)) else {
         return kind_differs;
     };
-    let params = param_of(a, &of_a).zip(param_of(b, &of_b));
-    !at_a.is(&at_b) || params.is_some_and(|(a, b)| a != b) || kind_differs || (by_request && !known)
+    let params = match (param_of(a, &of_a), param_of(b, &of_b)) {
+        (Some(a), Some(b)) => a != b,
+        (None, None) => false,
+        // The store joins one that names no parameter with the only check that fits. It is
+        // still alone, so it is not clear which of several checks it is about.
+        (named, _) => {
+            let named = if named.is_some() { a } else { b };
+            field(named, "machineCheck").is_some() && field(named, "param").is_some()
+        }
+    };
+    !at_a.is(&at_b) || params || kind_differs || (by_request && !known)
 }
 
 #[cfg(test)]

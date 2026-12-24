@@ -9,6 +9,7 @@ pub mod findings_dedupe;
 pub mod findings_scope;
 pub mod ip_guard;
 pub mod match_replace;
+pub mod own_send;
 pub mod owned;
 pub mod redteam_tenants;
 pub mod scope;

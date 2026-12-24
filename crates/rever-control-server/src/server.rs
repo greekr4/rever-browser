@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rever_scope::own_send::{NOT_SENT, held_since};
 use rever_scope::scope::{scope_off_warning, site_of};
 use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, READ_TOOLS, external_may_call, refusal_message,
@@ -23,7 +24,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use rever_control::paging::ToolResultMore;
-use rever_control::socket::Access;
+use rever_control::socket::{Access, Reply};
 use rever_control::tool_profile::ToolProfileSet;
 use rever_control::tool_profile_state::ToolProfileState;
 use rever_control::write_private_file;
@@ -140,14 +141,17 @@ impl Drop for AgentBusy {
     }
 }
 
-/// Tell the agent about dialogs answered, downloads started and an unscoped attack tool — all invisible otherwise.
-/// A caller `outside` the app hears nothing of what a tab the user held did.
+/// Tell the agent about dialogs answered, downloads started, requests a scan held and an
+/// unscoped attack tool: all invisible otherwise. A caller `outside` the app hears nothing of
+/// what a tab the user held did. Of the requests the session `worker` hears only when its
+/// tool acts, and only those of the page it acts in.
 fn with_page_notes(
     mut res: ToolResult,
     since: i64,
     tool_name: &str,
     page: &dyn PageEvents,
     outside: bool,
+    worker: Option<&AgentId>,
 ) -> ToolResult {
     let mut lines: Vec<String> = scope_off_warning(tool_name).into_iter().collect();
     for dialog in page.dialog_history(100) {
@@ -172,6 +176,15 @@ fn with_page_notes(
         lines.push(format!(
             "[download started] \"{}\" → call wait_for_download for the saved file",
             one_line(&filename)
+        ));
+    }
+    let said = |Content::Text { text }: &Content| text.contains(NOT_SENT);
+    if let Some(worker) = worker.filter(|_| !outside && !READ_TOOLS.contains(&tool_name))
+        && !res.content.iter().any(said)
+    {
+        lines.extend(held_since(
+            u64::try_from(since).unwrap_or(0),
+            worker.as_str(),
         ));
     }
     if !lines.is_empty() {
@@ -236,10 +249,12 @@ async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolRes
                 // Credential values in the address stay in the app.
                 one_line(&rever_core::secret_scan::mask_url_secrets(&popup.url))
             };
-            match popup.index {
-                Some(index) => format!("[popup] tab {index} opened {url}"),
-                None => format!("[popup] tab t{} opened {url}", popup.number),
-            }
+            // revb md closes the windows of its own page by this, and no other.
+            let by = match popup.opener {
+                0 => String::new(),
+                opener => format!(" (by the page in tab t{opener})"),
+            };
+            format!("[popup] tab t{} opened {url}{by}", popup.number)
         })
         .collect();
     // One line however often a page called window.open.
@@ -356,6 +371,58 @@ impl Shared {
         })
     }
 
+    /// The tool `name` for a caller with `access`, or the reply that says why it gets
+    /// none. Here and not in the CLI, so `revb call`, `revb run` steps and raw socket
+    /// clients all meet the same rule.
+    fn open_tool(&self, name: &str, access: Access) -> Result<Arc<dyn Tool>, Reply> {
+        let Some(tool) = self.find(name) else {
+            let open = self.defs().into_iter().map(|def| def.name);
+            let near = near_names(name, open.filter(|name| may_call(access, name)));
+            let near = if near.is_empty() {
+                String::new()
+            } else {
+                format!(" Near names: {}.", near.join(", "))
+            };
+            return Err(Reply::error(format!(
+                "tool not found: {name}.{near} Run revb list for every tool."
+            )));
+        };
+        if !may_call(access, name) {
+            return Err(Reply::refused(APPROVAL_REQUIRED, refusal_message(name)));
+        }
+        Ok(tool)
+    }
+
+    /// The tools a caller with `access` may call and how many are `closed` to it. With
+    /// `asked`, that one tool, or the reply a call of it would get.
+    fn catalog(&self, asked: Option<&str>, access: Access) -> Reply {
+        if let Some(name) = asked
+            && let Err(reply) = self.open_tool(name, access)
+        {
+            return reply;
+        }
+        let mut defs = self.defs();
+        let all = defs.len();
+        defs.retain(|def| may_call(access, &def.name));
+        let closed = all - defs.len();
+        let tools: Vec<Value> = defs
+            .into_iter()
+            .filter(|def| asked.is_none_or(|name| def.name == name))
+            .map(|def| {
+                serde_json::json!({
+                    "name": def.name,
+                    "description": def.description,
+                    "inputSchema": def.input_schema,
+                })
+            })
+            .collect();
+        let mut catalog = serde_json::json!({ "version": self.version, "tools": tools });
+        if closed > 0 {
+            catalog["closed"] = closed.into();
+        }
+        Reply::result(catalog)
+    }
+
     /// Wrap EVERY non-browser tool call in a lightweight activity event. Browser
     /// tools already emit their own visual actions (cursor/box); the
     /// static-analysis tools (scripts, crypto, wasm, probes, …) otherwise run
@@ -418,7 +485,8 @@ impl Shared {
                     res
                 } else {
                     let outside = access == Access::ReadOnly;
-                    with_page_notes(res, since, name, self.page.as_ref(), outside)
+                    let worker = agent.as_ref();
+                    with_page_notes(res, since, name, self.page.as_ref(), outside, worker)
                 };
                 let res = if agent.is_some() && !hand_off {
                     let browser = self.context.browser.as_ref();
@@ -446,6 +514,121 @@ impl Shared {
             }
         }
     }
+}
+
+/// Whether a caller with `access` may run the tool `name`.
+fn may_call(access: Access, name: &str) -> bool {
+    access == Access::Full || external_may_call(name)
+}
+
+/// Up to three of `known` the caller may have meant by `asked`: one name holds the
+/// other, a few letters differ, or they share a word that says something.
+fn near_names(asked: &str, known: impl Iterator<Item = String>) -> Vec<String> {
+    const LONGEST: usize = 64;
+    const COMMON: [&str; 5] = ["browser", "get", "list", "set", "add"];
+    if asked.len() > LONGEST {
+        return Vec::new();
+    }
+    // Most names start with `browser_`, which tells none of them apart.
+    let bare = |name: &str| {
+        let name = name.to_lowercase().replace('-', "_");
+        name.strip_prefix("browser_").unwrap_or(&name).to_owned()
+    };
+    let words = |name: &str| -> Vec<String> {
+        let words = name.split('_').filter(|word| word.len() > 2);
+        let told = words.filter(|word| !COMMON.contains(word));
+        told.map(str::to_owned).collect()
+    };
+    let asked = bare(asked);
+    let asked_words = words(&asked);
+    let mut near: Vec<(u8, usize, String)> = known
+        .filter_map(|name| {
+            let other = bare(&name);
+            let apart = letters_apart(&asked, &other);
+            let holds = asked.len().min(other.len()) > 2
+                && (other.contains(&asked) || asked.contains(&other));
+            let shares = || {
+                words(&other).iter().any(|word| {
+                    let same = |own: &String| own.starts_with(word) || word.starts_with(own);
+                    asked_words.iter().any(same)
+                })
+            };
+            let rank = if holds {
+                0
+            } else if apart * 3 <= asked.len() {
+                1
+            } else if shares() {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, apart, name))
+        })
+        .collect();
+    near.sort();
+    near.truncate(3);
+    near.into_iter().map(|(_, _, name)| name).collect()
+}
+
+/// The Levenshtein distance: how many letters to add, drop or change.
+fn letters_apart(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = i;
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let changed = corner + usize::from(x != *y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// These tools refuse `tab` themselves and say to select the tab first.
+const REFUSE_TAB_THEMSELVES: [&str; 3] = [
+    "browser_click_selector",
+    "browser_hover_selector",
+    "browser_type_selector",
+];
+
+/// Why an outside call of `tool` with `args` must not run: it gives an argument the tool
+/// does not have. The tool would drop it without a word, and then `tabId` for `tab` acts
+/// in the tab the user looks at. `None` for a schema that names no arguments or takes
+/// others as well.
+fn unknown_arguments(tool: &ToolDef, args: &Value) -> Option<String> {
+    let known = tool.input_schema.get("properties")?.as_object()?;
+    let more = tool.input_schema.get("additionalProperties");
+    if more.is_some_and(|more| *more != Value::Bool(false)) {
+        return None;
+    }
+    let own_text = REFUSE_TAB_THEMSELVES.contains(&tool.name.as_str());
+    let unknown: Vec<&String> = args
+        .as_object()?
+        .keys()
+        .filter(|key| !known.contains_key(*key) && !(own_text && *key == "tab"))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = unknown.iter().map(|key| format!("{key:?}")).collect();
+    let takes = if known.is_empty() {
+        "no arguments".to_owned()
+    } else {
+        let known: Vec<&str> = known.keys().map(String::as_str).collect();
+        known.join(", ")
+    };
+    let select_first = if unknown.iter().any(|key| *key == "tab") {
+        " A page tool without tab works in the selected tab: select the tab with browser_tabs first, then call it without tab."
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} has no argument {}, so it did not run. It takes {takes}.{select_first}",
+        tool.name,
+        names.join(", ")
+    ))
 }
 
 /// The addresses an outside caller gave: `cookie_list`'s `urls` and the override
@@ -562,31 +745,16 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
         // Not a tool: the CLI's catalog, so `revb list` and `revb describe`
         // need no second protocol.
         if name == "__catalog" {
-            let tools: Vec<Value> = shared
-                .defs()
-                .into_iter()
-                .map(|def| {
-                    serde_json::json!({
-                        "name": def.name,
-                        "description": def.description,
-                        "inputSchema": def.input_schema,
-                    })
-                })
-                .collect();
-            return rever_control::socket::Reply::result(
-                serde_json::json!({ "version": shared.version, "tools": tools }),
-            );
+            return shared.catalog(args["tool"].as_str(), access);
         }
-        let Some(tool) = shared.find(&name) else {
-            return rever_control::socket::Reply::error(format!("tool not found: {name}"));
+        let tool = match shared.open_tool(&name, access) {
+            Ok(tool) => tool,
+            Err(reply) => return reply,
         };
-        // Here and not in the CLI, so `revb call`, `revb run` steps and raw
-        // socket clients all meet the same rule.
-        if access == Access::ReadOnly && !external_may_call(&name) {
-            return rever_control::socket::Reply::refused(
-                APPROVAL_REQUIRED,
-                refusal_message(&name),
-            );
+        if access == Access::ReadOnly
+            && let Some(refusal) = unknown_arguments(&tool.def(), &args)
+        {
+            return Reply::error(refusal);
         }
         let runtime = shared.runtime.clone();
         // Cookies of a site the user holds a tab on, and requests sent to it, stay
@@ -866,6 +1034,41 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_hears_what_was_held_while_its_call_ran() {
+        use rever_scope::fence::{self, FenceReason, OwnSiteScan};
+        let (session, chat) = (AgentId::own("pid:42:7"), AgentId::own("pid:43:7"));
+        let notes = |tool: &str, answer: &str, outside: bool, caller: Option<&AgentId>| {
+            let res = rever_tools_api::utils::ok(answer);
+            let res = with_page_notes(res, 0, tool, &NoPageEvents, outside, caller);
+            res.content.len() - 1
+        };
+        let click =
+            |outside: bool, caller| notes("browser_click", "clicked", outside, Some(caller));
+        fence::set_owned_hosts(&["own-site.test"]);
+        let url = "https://own-site.test/x";
+        fence::record_page_block(Some(7), "POST", url, FenceReason::Mutation);
+        assert_eq!(click(false, &session), 0);
+        fence::set_own_site_scan(Some(OwnSiteScan::Held));
+        fence::judge_tools();
+        fence::add_scan_tab(7);
+        fence::add_worker_tab(session.as_str(), 7);
+        let refused = "Not sent, because it deletes or cancels something: write it down";
+        let said = [
+            click(false, &session),
+            // An agent outside the app and the one of the chat have no part in the scan.
+            click(true, &session),
+            click(false, &chat),
+            notes("browser_click", "clicked", false, None),
+            // A tool that acts in no page, and one that says it by itself.
+            notes("grep_scripts", "found", false, Some(&session)),
+            notes("browser_click", refused, false, Some(&session)),
+        ];
+        fence::set_own_site_scan(None);
+        fence::clear_owned_hosts();
+        assert_eq!(said, [1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn aimed_urls_reads_cookie_urls_the_send_target_and_else_the_selected_tab() {
         let captured = |id: &str| (id == "1.1").then(|| "https://a.test/login".to_owned());
         let active = Some("https://www.bank.test/home");
@@ -898,6 +1101,32 @@ mod tests {
         );
         assert!(aimed_urls("repeater_send", &json!({}), captured, active).is_empty());
         assert!(aimed_urls("list_requests", &urls, captured, active).is_empty());
+    }
+
+    #[test]
+    fn near_names_lead_to_the_tool_that_was_meant() {
+        let near = |asked: &str| {
+            let known = READ_TOOLS.iter().chain(DRIVE_TOOLS);
+            near_names(asked, known.map(|name| (*name).to_owned()))
+        };
+        for (asked, meant) in [
+            ("click", "browser_click"),
+            ("browser_clik", "browser_click"),
+            ("Browser-Click", "browser_click"),
+            ("snapshot", "browser_snapshot"),
+            ("open_tab", "browser_tabs"),
+            ("get_requests", "get_request"),
+            ("cookies_get", "cookie_list"),
+        ] {
+            let names = near(asked);
+            assert_eq!(names.first().map(String::as_str), Some(meant), "{asked}");
+        }
+        assert!(near("get_requests").contains(&"list_requests".to_owned()));
+        assert_eq!(near("click").len(), 3);
+        // Nothing near is better than three names picked for their `browser_`.
+        for asked in ["browser_open", "xyzzy", "", &"click".repeat(100)] {
+            assert!(near(asked).is_empty(), "{asked}: {:?}", near(asked));
+        }
     }
 
     #[test]

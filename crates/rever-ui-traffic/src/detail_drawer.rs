@@ -22,6 +22,10 @@ pub enum DetailDrawerEvent {
     PushDraft(String),
     /// Load this request (by id) into the repeater ("Send to repeater").
     SendToRepeater(String),
+    /// Copy this request (by id) as a curl line ("Copy as cURL").
+    CopyCurl(String),
+    /// Copy the address of this request (by id) ("Copy URL").
+    CopyUrl(String),
     /// Another request was opened: bring the detail to the front.
     Opened,
 }
@@ -72,6 +76,18 @@ impl DetailDrawer {
         self.shown.as_ref().map(|shown| &shown.view)
     }
 
+    /// Tell how the copy of `request_id` went, if that request is still the open one.
+    pub fn show_note(
+        &mut self,
+        request_id: &str,
+        note: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(shown) = self.shown.as_ref().filter(|s| s.request_id == request_id) {
+            shown.view.update(cx, |view, cx| view.show_note(note, cx));
+        }
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).detail_id.is_some() {
             self.state.update(cx, |state, cx| {
@@ -112,6 +128,12 @@ impl DetailDrawer {
                 }
                 TrafficDetailDrawerEvent::SendToRepeater(id) => {
                     cx.emit(DetailDrawerEvent::SendToRepeater(id.clone()))
+                }
+                TrafficDetailDrawerEvent::CopyCurl(id) => {
+                    cx.emit(DetailDrawerEvent::CopyCurl(id.clone()))
+                }
+                TrafficDetailDrawerEvent::CopyUrl(id) => {
+                    cx.emit(DetailDrawerEvent::CopyUrl(id.clone()))
                 }
                 TrafficDetailDrawerEvent::Close => this.close(cx),
             },
@@ -322,5 +344,30 @@ mod tests {
                     .into()
             )]
         );
+    }
+
+    #[gpui::test]
+    fn copy_buttons_pass_the_request_id_up_and_the_note_finds_its_request(cx: &mut TestAppContext) {
+        let mut t = open(Some("r1"), cx);
+        t.click("detail-copy-curl");
+        t.click("detail-copy-url");
+        assert_eq!(
+            *t.events.borrow(),
+            [
+                DetailDrawerEvent::CopyCurl("r1".into()),
+                DetailDrawerEvent::CopyUrl("r1".into()),
+            ]
+        );
+        // The answer of r1's copy comes when r2 is open already.
+        t.show("r2");
+        let note = |id: &'static str, t: &mut Opened| {
+            t.drawer.update(t.cx, |drawer, cx| {
+                drawer.show_note(id, Ok("copied".into()), cx)
+            });
+            t.cx.run_until_parked();
+            t.cx.debug_bounds("detail-note").is_some()
+        };
+        assert!(!note("r1", &mut t));
+        assert!(note("r2", &mut t));
     }
 }

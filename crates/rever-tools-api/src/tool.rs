@@ -378,10 +378,10 @@ pub const CLOSE_IS_FOR_OUTSIDE_AGENTS: &str =
 pub struct PopupReceipt {
     /// The tab it became; 0 when it was closed at once.
     pub number: u32,
-    /// The tab's place among the tabs, for a scan's worker: it names its tabs by that.
-    pub index: Option<usize>,
     /// Empty while the page has not told its address yet.
     pub url: String,
+    /// The number of the tab whose page opened it; 0 when that is not known.
+    pub opener: u32,
     /// How many windows were closed at once instead, because agents already had the most
     /// tabs allowed open. Such a receipt names no tab.
     pub closed: usize,
@@ -682,8 +682,9 @@ pub trait Browser: Send + Sync {
         None
     }
 
-    /// Load `url` in a new tab without selecting it; resolves to the new tab's index.
-    fn open_tab<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<usize, String>> {
+    /// Load `url` in a new tab without selecting it; resolves to the new tab's
+    /// [`TabInfo::number`]. Its index could be another tab's by the time it is read.
+    fn open_tab<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<u32, String>> {
         Box::pin(async { Err(unsupported("opening a background tab")) })
     }
 
@@ -769,9 +770,9 @@ pub trait Browser: Send + Sync {
         Box::pin(async { Err(unsupported("native dialog handling")) })
     }
 
-    /// Hand these files to the next file picker the page opens; an empty list
-    /// takes back files that no picker asked for. With a `target` (tab number and
-    /// origin) only a picker of that tab whose document has that origin gets them.
+    /// Hand these files to the next file picker of one tab; an empty list takes back
+    /// files that no picker asked for. `target` is the tab's number and, when only a
+    /// document of one origin may have them, that origin.
     /// The app drops files no picker took within a few seconds. `upload` is a number of
     /// the caller's own for the files and for taking them back; the answer to the
     /// latter is whether a picker took the files of that upload.
@@ -779,7 +780,7 @@ pub trait Browser: Send + Sync {
         &self,
         _upload: u64,
         _paths: Vec<String>,
-        _target: Option<(u32, String)>,
+        _target: (u32, Option<String>),
     ) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async { Err(unsupported("attaching files to a file input")) })
     }

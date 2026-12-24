@@ -3,12 +3,14 @@
 //! answering fails the test instead of hanging it.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+use serde_json::{Value, json};
 
 /// How long the binary gets before the test kills it.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -130,6 +132,64 @@ fn api_call_names_an_unknown_command_and_exits_one() {
             "",
             "rever api: unknown command \"nope\". The bundle has get-api-me.\n"
         )
+    );
+}
+
+/// The folder `rever api export` writes under `dir` for a capture of a GET of each of
+/// `paths`. The first line it prints is the folder.
+fn exported(dir: &Path, paths: &[&str]) -> PathBuf {
+    let entries: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            json!({
+                "startedDateTime": "2026-12-11T09:00:00.000Z",
+                "_resourceType": "xhr",
+                "request": {
+                    "method": "GET", "url": format!("https://shop.test{path}"), "headers": []
+                },
+                "response": {
+                    "status": 200, "headers": [],
+                    "content": { "mimeType": "application/json", "size": 2 }
+                }
+            })
+        })
+        .collect();
+    let log = json!({ "version": "1.2", "creator": { "name": "test" }, "entries": entries });
+    std::fs::create_dir_all(dir).expect("makes the folder");
+    let capture = dir.join("capture.har");
+    std::fs::write(&capture, json!({ "log": log }).to_string()).expect("writes the capture");
+    let mut command = rever(&["api", "export"]);
+    command.arg(&capture).arg("--out").arg(dir);
+    let ran = run(command);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    PathBuf::from(ran.stdout.lines().next().expect("the folder"))
+}
+
+#[test]
+fn api_diff_of_two_exports_prints_the_new_route_and_exits_one() {
+    let root = std::env::temp_dir().join(format!("rever-api-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let old = exported(&root.join("old"), &["/api/items"]);
+    let new = exported(&root.join("new"), &["/api/items", "/api/orders"]);
+    let document = std::fs::read_to_string(new.join("openapi.json")).expect("it is written");
+    let mut command = rever(&["api", "diff"]);
+    command.arg(&old).arg(&new);
+    let ran = run(command);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!((ran.code, ran.stderr.as_str()), (Some(1), ""));
+    assert!(
+        ran.stdout
+            .starts_with("New endpoints: 1\n  GET /api/orders  get-api-orders\n"),
+        "{}",
+        ran.stdout
+    );
+    let document: Value = serde_json::from_str(&document).expect("the document is JSON");
+    assert_eq!(
+        (
+            document["openapi"].as_str(),
+            document["paths"]["/api/orders"]["get"]["operationId"].as_str()
+        ),
+        (Some("3.1.0"), Some("get-api-orders"))
     );
 }
 

@@ -6775,6 +6775,7 @@ dependencies = [
  "rever-tools-traffic",
  "rever-ui-apimap",
  "rever-ui-chat",
+ "rever-ui-chrome",
  "rever-ui-client",
  "rever-ui-console",
  "rever-ui-history",
@@ -6981,6 +6982,7 @@ dependencies = [
  "getrandom 0.3.4",
  "percent-encoding",
  "regex",
+ "rever-core",
  "serde",
  "serde_json",
  "url",
@@ -7062,6 +7064,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "reqwest",
+ "rever-control",
  "rever-core",
  "rever-formats",
  "rever-scope",
@@ -7106,6 +7109,7 @@ dependencies = [
  "rever-analysis",
  "rever-core",
  "rever-formats",
+ "rever-scope",
  "rever-tools-api",
  "serde",
  "serde_json",
@@ -7120,11 +7124,13 @@ dependencies = [
 name = "rever-tools-page"
 version = "0.0.0"
 dependencies = [
+ "percent-encoding",
  "psl",
  "regex",
  "rever-core",
  "rever-tools-api",
  "rever-tools-debug",
+ "rstest",
  "serde",
  "serde_json",
  "tokio",
@@ -7198,6 +7204,7 @@ dependencies = [
  "reqwest",
  "rever-analysis",
  "rever-core",
+ "rever-scope",
  "rever-tools-api",
  "serde",
  "serde_json",
@@ -7361,6 +7368,7 @@ dependencies = [
 name = "rever-ui-state"
 version = "0.0.0"
 dependencies = [
+ "rever-core",
  "serde",
  "serde_json",
  "url",
@@ -7370,7 +7378,6 @@ dependencies = [
 name = "rever-ui-storage"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "gpui",
  "rever-core",
  "rever-ui-kit",
@@ -7396,6 +7403,7 @@ dependencies = [
 name = "rever-ui-websocket"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui",
  "rever-core",
  "rever-ui-kit",

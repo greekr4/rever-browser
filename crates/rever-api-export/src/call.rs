@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::bundle::{
-    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SignInCall, USER_AGENT,
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SentWith, SignInCall, USER_AGENT,
     is_sign_in_path, walks,
 };
 
@@ -96,9 +96,12 @@ pub enum Credentials {
     None,
     /// A credential header and its value.
     Headers(Record<String>),
-    /// `auth.mode` is `env` and a variable is not set: their names, for the hint a
-    /// 401 or a 403 gives. A call then goes without a sign-in.
-    Missing(Vec<String>),
+    /// `auth.mode` is `env` and a variable is not set: the credential headers of the
+    /// ones that are, and each other header with its variable, for the caller to read.
+    Partly {
+        set: Record<String>,
+        missing: Record<String>,
+    },
 }
 
 /// Runs the endpoints of one bundle.
@@ -345,9 +348,11 @@ fn http_date(text: &str) -> Option<u64> {
 
 /// The value a csrf or xsrf session header repeats: the cookie named after what
 /// is left of the header without its `x-` and its `-token`, as `x-csrf-token`
-/// and the cookie `csrf`, `csrftoken` or `csrf-8202`. Another header repeats none.
+/// and the cookie `csrf`, `csrftoken` or `csrf-8202`. A `_` in the header reads as `-`.
+/// Another header repeats none.
 fn repeats(cookies: &[&Cookie], header: &str) -> Option<String> {
-    let stem = header.strip_prefix("x-").unwrap_or(header);
+    let header = header.replace('_', "-");
+    let stem = header.strip_prefix("x-").unwrap_or(&header);
     let stem = stem.strip_suffix("-token").unwrap_or(stem);
     if stem != "csrf" && stem != "xsrf" {
         return None;
@@ -453,6 +458,7 @@ impl Runner {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         // The fixed XHR mark and the header flags given.
+        let given: Vec<String> = built.headers.keys().cloned().collect();
         headers.extend(built.headers);
         // A bundle exported before `api.json` named one still sends the curl script's.
         if !headers
@@ -471,7 +477,9 @@ impl Runner {
             };
             headers.push(("content-type".to_owned(), content_type.to_owned()));
         }
-        headers.extend(self.sign_in(command, &built.url));
+        // A header flag can be a sign-in header too (`x-auth-key`). The one given wins.
+        let sign_in = self.sign_in(command, &built.url).into_iter();
+        headers.extend(sign_in.filter(|(name, _)| !given.contains(name)));
         Ok(Request {
             url: built.url,
             method: built.method,
@@ -491,6 +499,9 @@ impl Runner {
         let planned = self.plan(endpoint, flags)?;
         self.fetch_csrf(endpoint, &planned.url).await;
         let request = self.plan(endpoint, flags)?;
+        for note in self.unset_variables(&request) {
+            eprintln!("rever api: {note}");
+        }
         let reply = self.transport.send(&request).await;
         self.kept
             .as_ref()
@@ -532,12 +543,41 @@ impl Runner {
         }
     }
 
+    /// A line for each credential header that `request` goes without because its
+    /// variable is not set. None when no variable is: a call without any sign-in can be
+    /// meant so, and the 401 of one that needs it names them all.
+    /// Each says how many of the signed-in calls had the header, when the bundle knows.
+    fn unset_variables(&self, request: &Request) -> Vec<String> {
+        let Credentials::Partly { set, missing } = &self.credentials else {
+            return Vec::new();
+        };
+        if set.is_empty() {
+            return Vec::new();
+        }
+        missing
+            .iter()
+            .filter(|(header, _)| !request.headers.iter().any(|(sent, _)| sent == *header))
+            .map(|(header, variable)| {
+                let enough = match self.bundle.auth.sent.get(header) {
+                    Some(SentWith::Every) => " Every signed-in call of the capture had it.",
+                    Some(SentWith::Part) => {
+                        " Only some signed-in calls of the capture had it, for the others a part of the headers is enough."
+                    }
+                    None => "",
+                };
+                format!(
+                    "{variable} is not set, so the call goes without the header {header}.{enough}"
+                )
+            })
+            .collect()
+    }
+
     /// The sign-in of a request to `command`: the sign-in of the bundle or the
     /// one kept, the cookies the site set, and the session headers the command
     /// lists. Without a sign-in the call still goes: the call that signs in has
     /// none yet, a call behind none needs none, and the site answers the others
-    /// with a 401 that names what to set. Half a sign-in is none, so a variable
-    /// that is not set keeps the others home too.
+    /// with a 401 that names what to set. The variables that are set go without the
+    /// ones that are not: not every call of a site carries every header it was sent.
     fn sign_in(&self, command: &CliCommand, url: &str) -> Vec<(String, String)> {
         let kept = self.kept.as_deref().map(KeptSignIn::kept);
         let cookies = kept
@@ -551,14 +591,21 @@ impl Runner {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect::<Vec<_>>()
         };
+        // What the sign-in call kept stands in for a sign-in of the bundle's own, and for
+        // the part of one that is not set.
+        let from_call = || kept.as_ref()?.headers.as_ref().map(credentials);
         let mut headers = match &self.credentials {
             Credentials::Headers(found) => credentials(found),
-            // What the sign-in call kept stands in for a sign-in of the bundle's own.
-            Credentials::None | Credentials::Missing(_) => kept
-                .as_ref()
-                .and_then(|kept| kept.headers.as_ref())
-                .map(credentials)
-                .unwrap_or_default(),
+            Credentials::None => from_call().unwrap_or_default(),
+            Credentials::Partly { set, .. } => {
+                let mut headers = credentials(set);
+                for (name, value) in from_call().unwrap_or_default() {
+                    if !set.contains_key(&name) {
+                        headers.push((name, value));
+                    }
+                }
+                headers
+            }
         };
         // The cookies the site set go along, unless the sign-in of the bundle brings its own.
         if !headers.iter().any(|(name, _)| name == "cookie") && !cookies.is_empty() {
@@ -650,24 +697,21 @@ impl Credentials {
     }
 }
 
-/// Every variable of `auth.env` and its value, or the names of the ones not set.
-/// Nothing is sent with half a sign-in: the names of all that are missing come back.
+/// The value of every variable of `auth.env`, and the names of the ones not set.
 fn env_sign_in(auth: &Auth, env: impl Fn(&str) -> Option<String>) -> Credentials {
-    let mut found = Record::new();
-    let mut missing = Vec::new();
+    let mut set = Record::new();
+    let mut missing = Record::new();
     for (header, variable) in auth.env.iter().flatten() {
         // An empty variable holds no sign-in.
         match env(variable).filter(|value| !value.is_empty()) {
-            Some(value) => {
-                found.insert(header.clone(), value);
-            }
-            None => missing.push(variable.clone()),
-        }
+            Some(value) => set.insert(header.clone(), value),
+            None => missing.insert(header.clone(), variable.clone()),
+        };
     }
     if missing.is_empty() {
-        Credentials::Headers(found)
+        Credentials::Headers(set)
     } else {
-        Credentials::Missing(missing)
+        Credentials::Partly { set, missing }
     }
 }
 
@@ -797,7 +841,7 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 /// Whether the header is one call of a command carried, which the compiler keeps
 /// per command, and not a credential of the site.
-fn session_header(name: &str) -> bool {
+pub(crate) fn session_header(name: &str) -> bool {
     name.contains("csrf") || name.contains("xsrf")
 }
 
@@ -955,8 +999,8 @@ mod tests {
     fn file_auth(file: &str) -> Auth {
         Auth {
             mode: AuthMode::File,
-            env: None,
             file: Some(file.to_owned()),
+            ..Auth::default()
         }
     }
 
@@ -1342,6 +1386,43 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn a_variable_that_is_set_is_sent_and_the_kept_sign_in_fills_the_rest() {
+            let partly = Credentials::Partly {
+                set: values(&[("cookie", "sid=given")]),
+                missing: values(&[
+                    ("authorization", "REVER_API_AUTHORIZATION"),
+                    ("x-session-id", "REVER_API_X_SESSION_ID"),
+                ]),
+            };
+            let mut site = Site::new(200, LOGIN_ANSWER);
+            Arc::get_mut(&mut site)
+                .expect("one owner")
+                .login
+                .set_cookies = sets(&["sid=kept; Path=/"]);
+            let runner = keeping(signing_in(BY_NAME), partly, site.clone());
+            sign_in_then_read(&runner).await;
+            let sent: Vec<(Option<String>, Option<String>, usize)> = requests(&site)
+                .iter()
+                .map(|request| {
+                    (
+                        header(request, "cookie"),
+                        header(request, "authorization"),
+                        runner.unset_variables(request).len(),
+                    )
+                })
+                .collect();
+            let cookie = Some("sid=given".to_owned());
+            assert_eq!(
+                sent,
+                [
+                    (cookie.clone(), None, 2),
+                    // The token of the call fills the header, so only one is missing.
+                    (cookie, Some(format!("Bearer {TOKEN}")), 1),
+                ]
+            );
+        }
+
         #[cfg(unix)]
         #[tokio::test]
         async fn the_kept_sign_in_is_written_beside_the_bundle_for_the_next_run() {
@@ -1570,6 +1651,25 @@ mod tests {
                 ),
                 (None, Some("csrf-8202=T1".to_owned()), Some("T1".to_owned()))
             );
+        }
+
+        #[test]
+        fn a_csrf_header_with_an_underscore_repeats_the_same_cookie() {
+            let cookie = Cookie {
+                name: "csrf-8202".to_owned(),
+                value: "T1".to_owned(),
+                path: "/".to_owned(),
+                secure: false,
+                expires: None,
+            };
+            for header in ["x-csrf-token", "csrf_token", "x_csrf_token"] {
+                assert_eq!(
+                    repeats(&[&cookie], header).as_deref(),
+                    Some("T1"),
+                    "{header}"
+                );
+            }
+            assert_eq!(repeats(&[&cookie], "x_xsrf_token"), None);
         }
 
         #[tokio::test]
@@ -2319,17 +2419,10 @@ mod tests {
 
         #[tokio::test]
         async fn an_env_sign_in_that_is_not_set_sends_the_call_without_one() {
-            let credentials =
-                Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |variable| {
-                    (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
-                })
+            let credentials = Credentials::load(&fixture().auth, Path::new("."), ORIGIN, |_| None)
                 .expect("reads");
-            assert_eq!(
-                credentials,
-                Credentials::Missing(["REVER_API_AUTHORIZATION".to_owned()].into())
-            );
             // The call that signs in has no sign-in yet, and a call behind none needs
-            // none. Half a sign-in is none: the cookie that is set is not sent either.
+            // none.
             let (runner, fake) = runner(&fixture(), credentials, ok(""));
             runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
@@ -2343,9 +2436,129 @@ mod tests {
                         .headers
                         .iter()
                         .any(|(name, _)| name == "cookie" || name == "authorization"),
+                    runner.unset_variables(&sent[0]),
                 ),
-                (1, false)
+                (1, false, Vec::new())
             );
+        }
+
+        /// The export of a site whose one call sent a cookie and `header` works with the
+        /// variable of the cookie alone, as an export that named nothing else did. A header
+        /// that belongs to one page or one moment is not asked for.
+        #[rstest]
+        #[case::csrf("X-CSRF-Token", None)]
+        #[case::csrf_of_asp_net("RequestVerificationToken", None)]
+        #[case::captcha("X-Recaptcha-Token", None)]
+        #[case::waf("X-Aws-Waf-Token", None)]
+        #[case::no_sign_in("No-Auth", None)]
+        #[case::session("X-Session-Id", Some("REVER_API_X_SESSION_ID"))]
+        #[tokio::test]
+        async fn an_export_with_a_cookie_works_with_only_the_cookie_variable_set(
+            #[case] header: &str,
+            #[case] unset: Option<&str>,
+        ) {
+            let calls = [CapturedCall {
+                request_id: "1".to_owned(),
+                method: "GET".to_owned(),
+                url: format!("{ORIGIN}/api/cart"),
+                resource_type: Some("XHR".to_owned()),
+                status: Some(200),
+                request_headers: Some(values(&[("Cookie", "sid=old"), (header, "old")])),
+                ..CapturedCall::default()
+            }];
+            let mut shelf = Shelf::default();
+            shelf.ingest(&calls, 1_000);
+            let files = crate::folder::Export::of_bundle(
+                ApiBundle::from_capture(&shelf.sites()[0], &calls),
+                0,
+                Path::new("/exports"),
+                Path::new("rever"),
+                None,
+            )
+            .files;
+            let bundle = ApiBundle::from_json(&files.api_json).expect("reads back");
+            let credentials = Credentials::load(&bundle.auth, Path::new("."), ORIGIN, |variable| {
+                (variable == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
+            })
+            .expect("reads");
+            let (runner, fake) = runner(&bundle, credentials, ok(""));
+            runner
+                .call(&runner.bundle().endpoints[0], &values(&[]))
+                .await
+                .expect("the call is sent");
+            let sent = &fake.sent()[0];
+            assert!(
+                sent.headers
+                    .contains(&("cookie".to_owned(), "sid=abc".to_owned())),
+                "{:?}",
+                sent.headers
+            );
+            let said: Vec<String> = unset
+                .map(|variable| {
+                    let header = header.to_ascii_lowercase();
+                    format!("{variable} is not set, so the call goes without the header {header}. Every signed-in call of the capture had it.")
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(runner.unset_variables(sent), said);
+        }
+
+        #[test]
+        fn a_variable_that_is_not_set_is_named_with_what_the_capture_knows_of_it() {
+            let said = |sent: Value| {
+                let mut value: Value =
+                    serde_json::from_str(crate::test_support::BUNDLE).expect("the fixture is JSON");
+                value["auth"]["sent"] = sent;
+                let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+                let credentials = Credentials::load(&bundle.auth, Path::new("."), ORIGIN, |name| {
+                    (name == "REVER_API_COOKIE").then(|| "sid=abc".to_owned())
+                })
+                .expect("reads");
+                let (runner, _) = runner(&bundle, credentials, ok(""));
+                let request = runner
+                    .plan(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                    .expect("plans");
+                runner.unset_variables(&request).join("\n")
+            };
+            const PLAIN: &str = "REVER_API_AUTHORIZATION is not set, so the call goes without the header authorization.";
+            // A bundle of an older rever does not say it.
+            assert_eq!(said(json!({})), PLAIN);
+            assert_eq!(
+                said(json!({ "authorization": "every" })),
+                format!("{PLAIN} Every signed-in call of the capture had it.")
+            );
+            assert_eq!(
+                said(json!({ "authorization": "some" })),
+                format!(
+                    "{PLAIN} Only some signed-in calls of the capture had it, for the others a part of the headers is enough."
+                )
+            );
+        }
+
+        #[test]
+        fn a_sign_in_header_given_as_a_flag_goes_out_once() {
+            let mut bundle = fixture();
+            let flag = CliParam {
+                kind: CliParamKind::String,
+                required: false,
+            };
+            bundle.endpoints[0]
+                .command
+                .headers
+                .insert("x-auth-key".to_owned(), flag);
+            let credentials =
+                Credentials::Headers(values(&[("x-auth-key", "from-env"), ("cookie", "sid=abc")]));
+            let (runner, _) = runner(&bundle, credentials, ok(""));
+            let keys = |flags: &[(&str, &str)]| -> Vec<String> {
+                let planned = runner.plan(&runner.bundle().endpoints[0], &values(flags));
+                let headers = planned.expect("plans").headers.into_iter();
+                headers
+                    .filter(|(name, _)| name == "x-auth-key")
+                    .map(|(_, value)| value)
+                    .collect()
+            };
+            assert_eq!(keys(&[("id0", "7")]), ["from-env"]);
+            assert_eq!(keys(&[("id0", "7"), ("x-auth-key", "given")]), ["given"]);
         }
 
         #[tokio::test]

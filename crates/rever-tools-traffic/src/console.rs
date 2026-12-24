@@ -64,11 +64,11 @@ tool!(
 fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let since = args.since()?;
     let limit = args.limit(500)?.unwrap_or(100);
-    // Copied out: ok_pretty masks each `text` for an outside caller, after the
-    // store is unlocked.
+    // Copied out: each `text` is masked for an outside caller after the store is
+    // unlocked, a cut one here and then all by ok_pretty.
     // A line printed while the user held a tab is theirs alone.
     let outside = is_external();
-    let (logs, hid): (Vec<ConsoleEntry>, bool) = {
+    let (mut logs, hid): (Vec<ConsoleEntry>, bool) = {
         let store = store(ctx);
         // Over the whole buffer, not `since`: a note that came and went with `since`
         // would date the last hidden line.
@@ -87,6 +87,9 @@ fn console_logs(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
             .collect();
         (logs, hid)
     };
+    if outside {
+        logs.iter_mut().for_each(ConsoleEntry::mask_cut_text);
+    }
     ok_pretty(&logs).map(|result| with_held_note(result, hid))
 }
 
@@ -375,6 +378,19 @@ mod tests {
             let outside = texts(rever_tools_api::caller::as_external(call).await);
             assert_eq!(outside.len(), 2, "since {since}: {outside:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_gets_no_secret_of_a_line_that_was_cut() {
+        let ctx = ToolContext::for_tests();
+        let long = "x".repeat(rever_core::traffic::MAX_CONSOLE_TEXT_BYTES);
+        let line = json!({ "field": { "name": "password", "value": "MARKER" }, "long": long });
+        lock(&ctx.traffic).append_console(log(1, &line.to_string()));
+        let inside = call(&ConsoleLogs, &ctx, json!({})).await.unwrap();
+        assert!(inside.contains("MARKER"));
+        let outside = rever_tools_api::caller::as_external(call(&ConsoleLogs, &ctx, json!({})));
+        let outside = outside.await.unwrap();
+        assert!(!outside.contains("MARKER") && outside.contains("[cut, the whole line had "));
     }
 
     #[tokio::test]

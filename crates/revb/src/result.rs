@@ -66,12 +66,25 @@ fn request(client: &mut ControlClient, tool: &str, args: Value) -> Result<Value,
     Ok(result)
 }
 
+/// Call a tool and format its answer: JSON as it is, the notes with it.
 pub fn call(
     client: &mut ControlClient,
     name: &str,
     args: Value,
     token: &str,
 ) -> Result<Value, String> {
+    let (full, notes) = read(client, name, args, token)?;
+    let value = serde_json::from_str(&full).unwrap_or(Value::String(full));
+    Ok(with_notes(value, notes))
+}
+
+/// Call a tool: its first text, joined when it came in pages, and the notes after it.
+pub fn read(
+    client: &mut ControlClient,
+    name: &str,
+    args: Value,
+    token: &str,
+) -> Result<(String, Vec<String>), String> {
     let result = request(client, name, args)?;
     let mut first = None;
     let mut notes = Vec::new();
@@ -104,15 +117,14 @@ pub fn call(
         )?;
         Ok(text_blocks(&page).collect::<Vec<_>>().join("\n"))
     })?;
-    let value = serde_json::from_str(&full).unwrap_or(Value::String(full));
-    Ok(with_notes(value, notes))
+    Ok((full, notes))
 }
 
 /// The blocks after the first (a `[popup]` or dialog note) are part of the result, so
 /// an agent that reads only stdout sees them: after the text, in the order the tool
 /// gave them, or under `notes` in a JSON result so it still parses. They went to stderr
 /// before (the Node revb kept stdout parseable that way), where agents missed them.
-fn with_notes(value: Value, notes: Vec<String>) -> Value {
+pub fn with_notes(value: Value, notes: Vec<String>) -> Value {
     if notes.is_empty() {
         return value;
     }

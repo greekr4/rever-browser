@@ -3,14 +3,18 @@
 //! fence rule: out-of-scope URLs are refused, and while the fence is active a
 //! state-changing request is recorded instead of sent.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rever_scope::fence::{
     fence_reason, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
 };
 use rever_scope::ip_guard;
+use rever_scope::own_send::{Outgoing, admit};
 use rever_scope::scope::{same_site, scope_block_for_url};
+use rever_tools_api::caller::is_scans;
 
 use crate::request_spec::RequestSpec;
 
@@ -19,6 +23,33 @@ thread_local! {
     /// socket. A probe runs on one thread, so a caller that reads it before and
     /// after a probe knows how many requests that probe made.
     static SENT: Cell<u64> = const { Cell::new(0) };
+
+    /// Why a gate held a request of this thread ([`take_held`]).
+    static HELD: RefCell<Option<String>> = const { RefCell::new(None) };
+
+    /// Once it is set this thread sends nothing more ([`stop_on`]).
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Why a request did not go out whose thread was told to stop ([`stop_on`]).
+pub const STOPPED: &str = "the scan was stopped before this request";
+
+/// Lets this thread send nothing more once `stop` is set: a check in the middle of its
+/// requests ends without the rest. It holds for as long as the thread lives.
+pub fn stop_on(stop: Arc<AtomicBool>) {
+    STOP.set(Some(stop));
+}
+
+/// [`STOPPED`] once this thread was told to stop. The two transports ask before all else.
+pub(crate) fn not_stopped() -> Result<(), String> {
+    let stopped = STOP.with_borrow(|stop| {
+        stop.as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    });
+    if stopped {
+        return Err(STOPPED.to_owned());
+    }
+    Ok(())
 }
 
 /// Requests this thread has sent through [`send`] and [`send_raw_over_socket`].
@@ -34,6 +65,18 @@ pub(crate) fn count_send() {
 /// Returned body is capped so a huge response can't blow up probe memory; the
 /// probes only read status, headers, and a bounded slice of the body.
 const MAX_BODY_BYTES: usize = 512 * 1024;
+
+/// Why the last request of this thread did not go out that the scope, the fence or the rule
+/// of a proven site held, since this was last asked. A probe often drops the error of one
+/// send among many, and its answer then reads as if it had looked.
+pub fn take_held() -> Option<String> {
+    HELD.take()
+}
+
+/// Keeps `reason` for [`take_held`]. The two transports call this for what they hold.
+pub(crate) fn note_held(reason: &str) {
+    HELD.set(Some(reason.to_owned()));
+}
 
 /// The outcome of one send. A request that never went out (scope refusal, fence
 /// block, transport error) has `status` 0 (or 204 for a fence block) and says
@@ -60,6 +103,15 @@ impl SendOutcome {
                 .error
                 .as_deref()
                 .is_none_or(|error| error.starts_with(BODY_BROKE_OFF))
+    }
+
+    /// A request that a gate held. The thread keeps the reason ([`take_held`]).
+    fn held(status: u16, reason: String) -> Self {
+        note_held(&reason);
+        SendOutcome {
+            status,
+            ..Self::refused(reason)
+        }
     }
 
     fn refused(error: String) -> Self {
@@ -151,20 +203,22 @@ async fn send_gated(
     verify_tls: bool,
     redirects: Redirects,
 ) -> SendOutcome {
+    if let Err(stopped) = not_stopped() {
+        return SendOutcome::held(0, stopped);
+    }
     if let Some(block) = scope_block_for_url(Some(&spec.url)) {
-        return SendOutcome::refused(block);
+        return SendOutcome::held(0, block);
     }
     if is_fence_active()
         && let Some(reason) = fence_reason(&spec.method, &spec.url)
     {
         record_fence_block(&spec.method, &spec.url, reason);
-        return SendOutcome {
-            status: 204,
-            error: Some(format!(
+        return SendOutcome::held(
+            204,
+            format!(
                 "fence active: {reason:?} request recorded, not sent (capture-not-send). Mark the host a lab target to let it through."
-            )),
-            ..SendOutcome::default()
-        };
+            ),
+        );
     }
     // IP-level backstop, mirroring the page-load path in rever's intercept:
     // a scoped host that resolves only to forbidden addresses (DNS rebinding
@@ -176,15 +230,25 @@ async fn send_gated(
         && let Some(reason) = ip_guard::block_reason(&spec.url)
     {
         record_fence_block(&spec.method, &spec.url, reason);
-        return SendOutcome {
-            status: 204,
-            error: Some(format!(
+        return SendOutcome::held(
+            204,
+            format!(
                 "fence active: {reason:?} request recorded, not sent (host resolves only to forbidden addresses)"
-            )),
-            ..SendOutcome::default()
-        };
+            ),
+        );
     }
-    send_unfenced(spec, timeout, verify_tls, redirects).await
+    // What a person sends by hand is theirs, and so is what they ask an agent for.
+    if verify_tls || !is_scans() {
+        return send_unfenced(spec, timeout, verify_tls, redirects).await;
+    }
+    let body = spec.body.as_deref();
+    let admitted = match admit(&Outgoing::new(&spec.method, &spec.url, &spec.headers, body)) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return SendOutcome::held(0, refusal),
+    };
+    let outcome = send_unfenced(spec, timeout, verify_tls, redirects).await;
+    admitted.answered(outcome.status);
+    outcome
 }
 
 /// The transport, with no scope/fence check — keep this private so the gate
@@ -279,7 +343,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::request_spec::RequestSpec;
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -294,14 +358,133 @@ mod tests {
 
     /// Scope and fence are process-wide; cargo runs tests in parallel, so the
     /// ones touching that global state run one at a time and start clean.
-    fn serial() -> MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
         let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         rever_scope::scope::clear_scope();
         while rever_scope::fence::is_fence_active() {
             rever_scope::fence::release_fence();
         }
+        rever_scope::fence::set_own_site_scan(None);
+        rever_scope::fence::clear_owned_hosts();
         guard
+    }
+
+    #[test]
+    fn a_thread_that_was_told_to_stop_sends_nothing_more() {
+        let _serial = serial();
+        // A thread of its own: the stop holds for as long as it lives.
+        let stopped = std::thread::spawn(|| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let port = server.local_addr().unwrap().port();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let second = Duration::from_secs(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            stop_on(stop.clone());
+            assert_eq!(not_stopped(), Ok(()));
+            stop.store(true, Ordering::Relaxed);
+            let page = spec(&format!("http://127.0.0.1:{port}/"), "GET");
+            let sent = runtime.block_on(send(&page, second));
+            let why = [sent.error, take_held()];
+            let payload = b"GET / HTTP/1.1\r\n\r\n";
+            let raw =
+                crate::raw_http::send_raw_over_socket("127.0.0.1", port, payload, false, second);
+            assert!(server.accept().is_err(), "a request came");
+            (why, [raw.err(), take_held()], sent_on_this_thread())
+        });
+        let why = || [Some(STOPPED.to_owned()), Some(STOPPED.to_owned())];
+        assert_eq!(stopped.join().unwrap(), (why(), why(), 0));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn no_sender_carries_a_write_a_red_team_scan_may_not_send() {
+        use crate::{grpc_call::GrpcCall, raw_http::RawHttp, repeater::RepeaterSend};
+        use rever_scope::fence::{OwnSiteScan, judge_tools, set_own_site_scan, tool_writes};
+        use rever_scope::own_send::NOT_SENT;
+        use rever_tools_api::tool::{Tool, ToolContext};
+        use serde_json::json;
+
+        let _serial = serial();
+        let host = "own-site.invalid";
+        rever_scope::fence::set_owned_hosts(&[host]);
+        let ctx = ToolContext::for_tests();
+        let second = Duration::from_secs(1);
+        let post = |path: &str| spec(&format!("https://{host}{path}"), "POST");
+        let before = sent_on_this_thread();
+        for rule in [
+            OwnSiteScan::Held,
+            OwnSiteScan::Forms(format!("https://{host}/")),
+        ] {
+            set_own_site_scan(Some(rule));
+            judge_tools();
+            let order = json!({ "url": post("/orders").url, "method": "POST" });
+            let raw = json!({ "host": host, "port": 443, "tls": true, "method": "POST", "path": "/orders" });
+            let grpc = json!({ "target": format!("{host}:443"), "path": "/shop.Orders/Place", "fields": [], "tls": true });
+            let calls: [(&dyn Tool, _); 3] = [
+                (&RepeaterSend, json!({ "modifications": order })),
+                (&RawHttp, raw),
+                (&GrpcCall, grpc),
+            ];
+            for (tool, args) in calls {
+                let answer = serde_json::to_string(&tool.call(&ctx, args).await).unwrap();
+                assert!(answer.contains(NOT_SENT), "{}: {answer}", tool.def().name);
+            }
+            // A method that reads goes also without a yes, and it is no write.
+            let get = json!({ "target": format!("{host}:443"), "path": "/shop.Orders/GetOrder", "fields": [], "tls": true });
+            let answer = format!("{:?}", GrpcCall.call(&ctx, get).await);
+            assert!(!answer.contains(NOT_SENT), "{answer}");
+            // The checks send this way.
+            take_held();
+            let out = send(&post("/orders"), second).await;
+            assert!(!out.answered() && out.error.as_ref().unwrap().starts_with(NOT_SENT));
+            assert_eq!(take_held(), out.error);
+        }
+        assert_eq!((sent_on_this_thread(), tool_writes().0.len()), (before, 0));
+
+        // The yes lets a write go that the list allows, and the report has it.
+        let sent = send(&post("/notes"), second).await;
+        assert!(!sent.error.unwrap().contains(NOT_SENT));
+        assert_eq!(sent_on_this_thread(), before + 1);
+        assert_eq!(tool_writes().0[0].write.url, post("/notes").url);
+
+        // What the user sends by hand is not the scan's, and neither is what they ask
+        // another agent for: that of the app's chat or an outside one.
+        use rever_tools_api::caller::{AgentId, add_scan_session, as_external, as_own_agent};
+        let order = post("/orders");
+        let by_hand = send_verified(&order, second).await;
+        let chat = AgentId::own("pid:900012:7");
+        let asked = async || {
+            let raw = json!({ "host": host, "port": 443, "tls": true, "method": "POST", "path": "/orders" });
+            let grpc = json!({ "target": format!("{host}:443"), "path": "/shop.Orders/Place", "fields": [], "tls": true });
+            let args = json!({ "modifications": { "url": order.url, "method": "POST" } });
+            [
+                format!("{:?}", send(&order, second).await),
+                format!("{:?}", RawHttp.call(&ctx, raw).await),
+                format!("{:?}", GrpcCall.call(&ctx, grpc).await),
+                format!("{:?}", RepeaterSend.call(&ctx, args).await),
+            ]
+        };
+        let chats = as_own_agent(chat, asked()).await;
+        let outside = as_external(asked()).await;
+        add_scan_session(900_011);
+        let session = as_own_agent(AgentId::own("pid:900011:7"), asked()).await;
+        assert!(!by_hand.error.unwrap().contains(NOT_SENT));
+        for (answers, held) in [(chats, false), (outside, false), (session, true)] {
+            for answer in answers {
+                assert_eq!(answer.contains(NOT_SENT), held, "{answer}");
+            }
+        }
+        assert_eq!(tool_writes().0.len(), 1);
+        set_own_site_scan(None);
+        rever_scope::fence::clear_owned_hosts();
     }
 
     #[tokio::test]

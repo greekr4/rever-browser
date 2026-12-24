@@ -882,4 +882,25 @@ globalThis.document = doc
   globalThis.document = doc
 }
 
+// ---- fields that only show their text ---------------------------------------
+
+{
+  const input = (label, attrs, props) => el('input', {
+    attrs: { type: 'text', 'aria-label': label, ...attrs }, rect: [0, 0, 200, 20], props: { type: 'text', value: 'x', ...props }
+  })
+  globalThis.document = makeDocument('Share', 'https://shop.test/share', win, el('html', { rect: [0, 0, 1000, 800] },
+    el('body', { rect: [0, 0, 1000, 800] }, input('Name', {}, { readOnly: false }), input('Link', {}, { readOnly: true }),
+      input('Total', { 'aria-readonly': 'true' }), input('Note', { 'aria-readonly': 'false' }))))
+  out.readOnly = script('capture', limits)
+
+  // Typing into a field nobody can type into: the text stays and the page hears nothing.
+  const kept = [input('Link', {}, { readOnly: true }), input('Off', {}, { disabled: true }), input('Name', {}, { readOnly: false })]
+  const kid = el('body', { rect: [0, 0, 1000, 800] }, ...kept)
+  globalThis.document = makeDocument('Share', 'https://shop.test/share', win, el('html', { rect: [0, 0, 1000, 800] }, kid))
+  script('capture', limits)
+  script('setRefs', { r1: id(kept[0]), r2: id(kept[1]), r3: id(kept[2]) })
+  out.typedOver = kept.map((field, i) => [act({ ref: 'r' + (i + 1) }, 'setValue', 'new'), field.value, field.events.length])
+  globalThis.document = doc
+}
+
 process.stdout.write(JSON.stringify(out))

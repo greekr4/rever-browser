@@ -163,6 +163,7 @@ mod tests {
                     ("cookie", "NID_AUT=s3cr3t-nid; li_at=s3cr3t-li"),
                     ("x-session", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"),
                     ("authorization", "Basic s3cr3t-basic"),
+                    ("x-auth-key", "s3cr3t-key"),
                 ])),
                 // Codegen's own list misses `otp_code`; the body rule does not.
                 request_post_data: Some(r#"{"otp_code":"s3cr3t-otp","n":1}"#.into()),
@@ -194,6 +195,7 @@ mod tests {
         let save = json!({ "name": "mine", "headers": {
             "Authorization": "Bearer s3cr3t-bearer",
             "X-Session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+            "X-Auth-Key": "s3cr3t-key",
             "X-A": "1"
         } });
         assert!(!run(&crate::headers::HeaderPresetSave, &ctx, save).await.0);
@@ -201,7 +203,7 @@ mod tests {
         assert!(inside.contains("s3cr3t-bearer"), "{inside}");
         let (_, outside) =
             as_external(run(&crate::headers::HeaderPresetList, &ctx, json!({}))).await;
-        assert!(!outside.contains("s3cr3t-bearer"), "{outside}");
+        assert!(!outside.contains("s3cr3t"), "{outside}");
         assert!(!outside.contains("eyJzdWIiOiIxIn0"), "{outside}");
         assert!(outside.contains("\"X-A\": \"1\""), "{outside}");
     }

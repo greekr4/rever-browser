@@ -3,6 +3,7 @@
 //! Twenty parallel scan workers each record the same public endpoint; without
 //! a key the export report repeats one endpoint once per tab that saw it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -167,8 +168,21 @@ static VULN_CLASS_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new
     .collect()
 });
 
+/// The title without the parameter a machine check names in it (`Machine probe fired: xss in
+/// csp (GET /a)`). The site picks that name, and `csp` or `csrf_token` is no weakness.
+pub fn title_without_param(f: &DedupableFinding) -> Cow<'_, str> {
+    let check = f.extra.get("machineCheck").and_then(|check| check.as_str());
+    let shorter = check.and_then(|check| {
+        let title = f.title.strip_prefix("Machine probe ")?;
+        let (state, rest) = title.split_once(&format!(": {check} in "))?;
+        let (_, endpoint) = rest.rsplit_once(" (")?;
+        Some(format!("Machine probe {state}: {check} ({endpoint}"))
+    });
+    shorter.map_or(Cow::Borrowed(&f.title), Cow::Owned)
+}
+
 fn vuln_class_of(f: &DedupableFinding) -> Option<&'static str> {
-    let text = format!("{} {}", f.title, f.tags.join(" ")).to_ascii_lowercase();
+    let text = format!("{} {}", title_without_param(f), f.tags.join(" ")).to_ascii_lowercase();
     VULN_CLASS_PATTERNS
         .iter()
         .find(|(_, re)| re.is_match(&text))

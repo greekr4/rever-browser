@@ -8,6 +8,8 @@ description = "Tools over captured traffic: requests, bodies, HAR, diff, WebSock
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
+# fetch_body asks whether a scan may repeat the request.
+rever-scope = { path = "../rever-scope" }
 # endpoints, har_build and request_diff: the helpers the TypeScript tools import.
 rever-analysis = { path = "../rever-analysis" }
 serde = { version = "1", features = ["derive"] }

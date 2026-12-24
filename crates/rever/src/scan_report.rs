@@ -15,12 +15,14 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 use rever_analysis::endpoints::site_of;
 use rever_analysis::source_scan::{ID, SourceFindings, SourceSecret, UNKNOWN_METHOD, scan_sources};
-use rever_api_export::bundle::{ApiBundle, Auth, AuthMode, swept};
+use rever_api_export::bundle::{ApiBundle, Auth, SentWith, credentials_sent, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli, looks_like_value};
 use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
 use rever_core::address::normalize_address;
 use rever_core::call_kind::{CallKind, call_kind};
-use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request};
+use rever_core::secret_scan::{
+    PII_PATTERNS, SECRET_PATTERNS, is_sensitive_field, scan_request, without_key_bodies,
+};
 use rever_core::sweep::{ABSENT_MARKER, is_sweep_path};
 pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 #[cfg(test)]
@@ -33,14 +35,6 @@ use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 use crate::scan_params::map_row;
 use crate::scan_summary::Summaries;
 use rever_ui_kit::i18n::Lang;
-
-/// The credential headers a sign-in carries, each with the environment variable a
-/// runner reads it from when the export does not carry it.
-pub(crate) const CREDENTIALS: [(&str, &str); 3] = [
-    ("cookie", "REVER_API_COOKIE"),
-    ("authorization", "REVER_API_AUTHORIZATION"),
-    ("x-api-key", "REVER_API_X_API_KEY"),
-];
 
 /// The header of the report. `target` is what was typed into the dialog.
 pub(crate) fn report_meta(
@@ -154,6 +148,7 @@ pub(crate) fn report_input(
         sent: None,
         credentials: None,
         notice: None,
+        analysis: Default::default(),
     }
 }
 
@@ -816,6 +811,7 @@ fn page_calls(shelf: &[ShelfSite], since: u64) -> Vec<ShelfSite> {
             numbered_members: site.numbered_members.clone(),
             version: site.version,
             saved: Vec::new(),
+            dropped: site.dropped,
         })
         .collect()
 }
@@ -942,6 +938,7 @@ pub(crate) fn api_report_input(
         sent: None,
         credentials: None,
         notice: None,
+        analysis: Default::default(),
     }
 }
 
@@ -971,15 +968,26 @@ pub(crate) fn source_rows(
     snapshot
         .iter()
         .filter(|row| same_site(target, &row.url) && scan_origin(target, calls, &row.url))
-        .map(|row| StoredRequest {
-            url: row.url.clone(),
-            resource_type: row.resource_type.clone(),
-            started_at: row.started_at,
-            request_headers: row.request_headers.clone(),
-            request_post_data: cut(&row.request_post_data),
-            response_body: cut(&row.response_body),
-            response_body_base64: row.response_body_base64,
-            ..StoredRequest::default()
+        .map(|row| {
+            let request_post_data = cut(&row.request_post_data);
+            let response_body = cut(&row.response_body);
+            let size = |body: &Option<String>| body.as_ref().map(String::len);
+            let whole = size(&response_body) == size(&row.response_body);
+            StoredRequest {
+                url: row.url.clone(),
+                resource_type: row.resource_type.clone(),
+                started_at: row.started_at,
+                request_headers: row.request_headers.clone(),
+                request_post_data,
+                response_body,
+                response_body_base64: row.response_body_base64,
+                response_body_truncated: if whole {
+                    row.response_body_truncated
+                } else {
+                    Some(true)
+                },
+                ..StoredRequest::default()
+            }
         })
         .collect()
 }
@@ -1097,7 +1105,7 @@ fn tighten(masked: &str) -> String {
 }
 
 /// [`tighten`] over the shared mask of a whole value.
-fn report_mask(value: &str) -> String {
+pub(crate) fn report_mask(value: &str) -> String {
     tighten(&rever_core::secret_scan::mask(value))
 }
 
@@ -1116,7 +1124,7 @@ pub(crate) fn scrub(text: &str) -> String {
             .expect("constant pattern")
     });
     let mut out = USERINFO
-        .replace_all(text, "${scheme}${user}:****@")
+        .replace_all(&without_key_bodies(text), "${scheme}${user}:****@")
         .into_owned();
     for pattern in SECRET_PATTERNS.iter().chain(PII_PATTERNS.iter()) {
         out = pattern
@@ -1175,7 +1183,7 @@ fn bare_path(url: &str) -> &str {
 /// of the map matches any segment (`:id.json` any with that ending), and so does what the
 /// script computes ([`ID`]) next to the text it spells out. [`UNKNOWN_METHOD`] matches
 /// any method.
-fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+pub(crate) fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     let fits = |theirs: &str, ours: &str| {
         if let Some(ending) = theirs.strip_prefix(":id") {
             return ours.ends_with(ending);
@@ -1501,7 +1509,7 @@ fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summar
 }
 
 /// Model-written text as Markdown shows it: no code span, link, tag or emphasis of its own.
-fn md_text(text: &str) -> String {
+pub(crate) fn md_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if "\\`*_[]()<>#|".contains(c) {
@@ -1521,32 +1529,17 @@ pub(crate) fn api_bundle(
     generator: &str,
     summaries: &Record<rever_api_export::bundle::Summary>,
 ) -> ApiBundle {
-    let mut bundle = ApiBundle::from_site(site, summaries);
-    bundle.generator = generator.to_owned();
-    let sent = credentials_sent(captured, &site.base_url);
-    if !sent.is_empty() {
-        bundle.auth = Auth {
-            mode: AuthMode::Env,
-            env: Some(
-                CREDENTIALS
-                    .iter()
-                    .filter(|(name, _)| sent.contains(name))
-                    .map(|(name, variable)| ((*name).to_owned(), (*variable).to_owned()))
-                    .collect(),
-            ),
-            file: None,
-        };
+    ApiBundle {
+        generator: generator.to_owned(),
+        auth: Auth::from_env(credentials_of(captured, &site.base_url)),
+        ..ApiBundle::from_site(site, summaries)
     }
-    bundle
 }
 
-/// The credential headers the captured calls to `origin` sent.
-fn credentials_sent(captured: &[StoredRequest], origin: &str) -> Vec<&'static str> {
-    CREDENTIALS
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| of_origin(captured, origin).any(|row| header(row, name).is_some()))
-        .collect()
+/// The credential headers the captured calls to `origin` sent ([`credentials_sent`]).
+fn credentials_of(captured: &[StoredRequest], origin: &str) -> Record<Option<SentWith>> {
+    let calls = of_origin(captured, origin);
+    credentials_sent(calls.map(|row| (row.status, row.request_headers.iter().flatten())))
 }
 
 /// The user's sign-in for `origin`: the newest captured value of each credential header
@@ -1558,9 +1551,8 @@ pub(crate) fn sign_in_headers(
     session_headers: &[String],
     cookie: Option<String>,
 ) -> Record<String> {
-    let names = CREDENTIALS
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
+    let names = credentials_of(captured, origin)
+        .into_keys()
         .chain(session_headers.iter().map(|name| name.to_lowercase()));
     let mut headers: Record<String> = Record::new();
     for name in names {
@@ -1598,6 +1590,7 @@ fn header<'a>(row: &'a StoredRequest, name: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use rever_api_export::bundle::AuthMode;
     use rever_cli_spec::cli_spec::{CliCommand, CliEffect, Record};
 
     use super::*;
@@ -1932,6 +1925,8 @@ api(`/api/carts/${id}`);"
             "/api/items?page=2&api_key=****"
         );
         assert_eq!(scrub("next=made-up-long-value-01"), "next=ma…01 (21 chars)");
+        let key = "-----BEGIN RSA PRIVATE KEY-----\nAb0/Ab0/\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(scrub(key), "‹private-key:--…-- (31 chars)›");
     }
 
     /// What the pages of `target` called, read from every row of `store` as one scan tab.
@@ -2114,17 +2109,8 @@ api(`/api/carts/${id}`);"
 
     pub(crate) fn site(base_url: &str, endpoints: Vec<ShelfEndpoint>) -> ShelfSite {
         ShelfSite {
-            version: 1,
-            base_url: base_url.to_owned(),
-            // As the shelf names a site: its origin without the scheme.
-            title: base_url
-                .split_once("://")
-                .map_or(base_url, |(_, host)| host)
-                .to_owned(),
             endpoints,
-            numbered_members: Default::default(),
-            saved: Vec::new(),
-            updated_at: 0,
+            ..ShelfSite::new(base_url, 0)
         }
     }
 
@@ -4493,6 +4479,143 @@ api(`/api/carts/${id}`);"
             let named: Vec<(&str, &str)> =
                 env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             assert_eq!(named, [("authorization", "REVER_API_AUTHORIZATION")]);
+        }
+
+        #[test]
+        fn api_key_header_is_named_and_its_value_is_not_in_the_export() {
+            use rever_api_export::folder::{Export, SignIn};
+            let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
+            let captured = [
+                request(
+                    &format!("{ORIGIN}/api/cart"),
+                    &[
+                        ("X-Api-Key", "SECRET-1"),
+                        ("X-Auth-Token", "SECRET-2"),
+                        ("X-CSRF-Token", "SECRET-3"),
+                        ("X-Tenant", "SECRET-4"),
+                    ],
+                ),
+                request(&format!("{API}/x"), &[("apikey", "SECRET-5")]),
+            ];
+            let export = |sign_in: Option<SignIn>| {
+                Export::of_bundle(
+                    api_bundle(&shelf, &captured, "", &Record::new()),
+                    0,
+                    std::path::Path::new("/exports"),
+                    std::path::Path::new("rever"),
+                    sign_in,
+                )
+            };
+            let plain = export(None);
+            assert_eq!(plain.secrets, None);
+            for name in ["`REVER_API_X_API_KEY`", "`REVER_API_X_AUTH_TOKEN`"] {
+                let readme = &plain.files.readme;
+                assert!(readme.contains(name), "{name}: {readme}");
+            }
+            let headers = sign_in_headers(&captured, ORIGIN, &[], None);
+            let got: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [("x-api-key", "SECRET-1"), ("x-auth-token", "SECRET-2")]
+            );
+            let signed = export(Some(SignIn {
+                headers,
+                captured_at: 0,
+            }));
+            for (name, text) in plain
+                .files
+                .entries()
+                .into_iter()
+                .chain(signed.files.entries())
+            {
+                assert!(!text.contains("SECRET-"), "{name}: {text}");
+            }
+        }
+
+        /// Values that look like plain words: only the name of the header hides them.
+        #[test]
+        fn no_value_of_a_sign_in_header_reaches_an_export_or_the_prompt_of_a_model() {
+            use rever_api_export::folder::Export;
+            let names = [
+                "Ocp-Apim-Subscription-Key",
+                "Access-Key",
+                "Session-Key",
+                "X-Auth-Key",
+                "X-Functions-Key",
+                "X-JWT",
+                "csrf_token",
+            ];
+            let mut row = request(&format!("{ORIGIN}/api/cart"), &[]);
+            row.request_id = "1".to_owned();
+            row.resource_type = "XHR".to_owned();
+            row.status = Some(200);
+            for name in names {
+                let headers = row.request_headers.as_mut().unwrap();
+                headers.insert(name.to_owned(), "plainword".to_owned());
+            }
+            // An answer that says the value back, as the name of a field.
+            row.response_body = Some(r#"{"plainword":1,"items":[]}"#.to_owned());
+            row.mime_type = Some("application/json".to_owned());
+            let mut shelf = rever_cli_spec::shelf::Shelf::default();
+            shelf.ingest(&[rever_api_export::capture::captured_call(&row)], 1);
+            let site = shelf.sites()[0].clone();
+            assert_eq!(site.endpoints[0].command.session_headers, ["csrf_token"]);
+            let captured = [row];
+            let bundle = api_bundle(&site, &captured, "", &Record::new());
+            let env = bundle.auth.env.clone().unwrap_or_default();
+            for name in &names[..6] {
+                assert!(env.contains_key(&name.to_lowercase()), "{name}: {env:?}");
+            }
+            let folder = std::path::Path::new("/exports");
+            let export = Export::of_bundle(bundle, 0, folder, std::path::Path::new("rever"), None);
+            let endpoint = EndpointRow {
+                host: "127.0.0.1:8780".to_owned(),
+                method: "GET".to_owned(),
+                path: "/api/cart".to_owned(),
+                shelf: Some(site.endpoints[0].clone()),
+                ..EndpointRow::default()
+            };
+            let items = crate::scan_summary::items(&[endpoint], &captured);
+            let prompt = crate::scan_summary::prompt(&items, Lang::En);
+            for text in [&export.files.api_curl_sh, &export.files.readme, &prompt] {
+                assert!(!text.contains("plainword"), "{text}");
+            }
+            // The compiler lists the fields of an answer: no header value but the site's
+            // own word for one.
+            let api_json = export.files.api_json.replace("\"/plainword\"", "");
+            assert!(!api_json.contains("plainword"), "{api_json}");
+        }
+
+        #[test]
+        fn a_cookie_that_some_captured_calls_lack_is_not_called_optional() {
+            let shelf = site(ORIGIN, vec![structure("GET", "/api/cart")]);
+            let served = |path: &str, headers: &[(&str, &str)]| StoredRequest {
+                status: Some(200),
+                ..request(&format!("{ORIGIN}{path}"), headers)
+            };
+            let token = ("X-Auth-Token", "t");
+            let session = ("X-Session-Id", "s");
+            let captured = [
+                served("/api/cart", &[("Cookie", "sid=1"), token, session]),
+                served("/api/me", &[token]),
+            ];
+            let auth = api_bundle(&shelf, &captured, "", &Record::new()).auth;
+            assert_eq!(auth.env.map_or(0, |env| env.len()), 3);
+            let sent: Vec<(&str, SentWith)> = auth
+                .sent
+                .iter()
+                .map(|(name, with)| (name.as_str(), *with))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    ("x-auth-token", SentWith::Every),
+                    ("x-session-id", SentWith::Part)
+                ]
+            );
         }
 
         #[test]

@@ -6,6 +6,7 @@ pub mod icons;
 pub mod locales;
 pub mod preview;
 pub mod scrollbar;
+pub mod tail_list;
 pub mod text_area;
 pub mod text_input;
 pub mod theme;

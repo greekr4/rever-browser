@@ -9,12 +9,13 @@
 //! what zustand persisted: `{"state":{"workflows":[…]},"version":0}`.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use regex::{Captures, Regex};
 use rever_cli_spec::cli_spec::{CliCommand, CliData, parse_extract};
+use rever_core::kept_file;
 use rever_tools_api::tool::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -64,9 +65,9 @@ struct PersistedState {
 #[derive(Default)]
 pub struct WorkflowStore(Mutex<()>);
 
-// A file that exists but cannot be read is an error rather than an empty list:
-// the next save would otherwise replace every saved workflow.
-fn load(path: &Path) -> Result<Vec<Workflow>, String> {
+/// A file that exists but cannot be read is an error rather than an empty list:
+/// the next save would otherwise replace every saved workflow.
+pub fn load(path: &Path) -> Result<Vec<Workflow>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -74,27 +75,25 @@ fn load(path: &Path) -> Result<Vec<Workflow>, String> {
     };
     let persisted: Persisted = serde_json::from_str(&text)
         .map_err(|e| format!("{WORKFLOWS_FILE} is not a saved workflow list: {e}"))?;
-    Ok(persisted.state.workflows)
+    match persisted.version {
+        0 => Ok(persisted.state.workflows),
+        // The panel lists nothing of it, and `save` writes version 0.
+        version => Err(format!(
+            "{WORKFLOWS_FILE} is not a saved workflow list: it has the version {version}"
+        )),
+    }
 }
 
-// Through a temporary file and a rename, so a crash mid-write leaves the
-// previous file intact.
 fn save(path: &Path, workflows: Vec<Workflow>) -> Result<(), String> {
     let persisted = Persisted {
         state: PersistedState { workflows },
         version: 0,
     };
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(serde_json::to_string(&persisted)?.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    };
-    write().map_err(|e| format!("cannot write {WORKFLOWS_FILE}: {e}"))
+    // `load` read the file, or there is none.
+    let write = || kept_file::save(path, &serde_json::to_vec(&persisted)?, false);
+    write()
+        .map(drop)
+        .map_err(|e: std::io::Error| format!("cannot write {WORKFLOWS_FILE}: {e}"))
 }
 
 /// `askRenderer(op, payload)` for the `macro:*` and `cli:*` operations.
@@ -623,7 +622,12 @@ mod tests {
         let ctx = context();
         fs::create_dir_all(&ctx.data_dir).unwrap();
         let path = ctx.data_dir.join(WORKFLOWS_FILE);
-        for broken in ["{ not json", "[]", r#"{"state":{"workflows":[{"id":5}]}}"#] {
+        for broken in [
+            "{ not json",
+            "[]",
+            r#"{"state":{"workflows":[{"id":5}]}}"#,
+            r#"{"state":{"workflows":[]},"version":1}"#,
+        ] {
             fs::write(&path, broken).unwrap();
             let error = ask(&ctx, "macro:create", json!({ "name": "m", "steps": [] })).unwrap_err();
             assert!(
