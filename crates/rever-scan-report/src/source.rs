@@ -12,14 +12,14 @@ pub(crate) const CSS: &str = r#"
 .src.seen { background:#e8f5ec; color:#1d7a3e; }
 .src.unsent { background:#f1f1f4; color:#5b5b66; border:1px dashed #b9b9c4; }
 .src.commented { background:#fdf3e4; color:#9a5b00; }
-#source h3 { font-size:14px; margin:16px 0 6px; }
-#source { overflow-x:auto; }
+#source h3, #suspected h3 { font-size:14px; margin:16px 0 6px; }
+#source, #suspected { overflow-x:auto; }
 "#;
 
 /// `http://h:1/static/api.js` as `/static/api.js`. An inline script, whose URL ends
 /// in `#inline-script-<n>-L<start>`, as the page line of `line`. The query is left
 /// out: it can carry a token.
-fn location(script: &str, line: usize) -> String {
+pub fn location(script: &str, line: usize) -> String {
     let path = script
         .split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
@@ -42,7 +42,7 @@ fn location(script: &str, line: usize) -> String {
 /// Rows one table shows. A generated client can name thousands of paths.
 const MAX_ROWS: usize = 300;
 
-fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String>>) {
+pub(crate) fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String>>) {
     if rows.is_empty() {
         return;
     }
@@ -67,7 +67,7 @@ fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String
     }
 }
 
-fn mono(text: &str) -> String {
+pub(crate) fn mono(text: &str) -> String {
     format!("<td class=\"m\">{}</td>", esc(text))
 }
 

@@ -622,7 +622,7 @@ const NEVER_PRESSED: &str = "Skipped: a scan never sends a message or mail, pays
 ///
 /// A list or settings word ("결제 내역", "Purchase history") lifts only a pay noun.
 /// It never lifts a send, a leave or a pay verb: "계정 관리 탈퇴하기" still leaves.
-fn sends_pays_or_leaves(name: &str) -> bool {
+pub(crate) fn sends_pays_or_leaves(name: &str) -> bool {
     const SENDS_OR_LEAVES: [&str; 3] = ["send", "logout", "signout"];
     const SEND_OR_LEAVE_PARTS: [&str; 14] = [
         "sign out",
@@ -715,7 +715,7 @@ gesture_tool!(
         if ctx.state::<ExploreShare>().is_worker(tab.index)
             && let Some(entry) = snapshotter_for(ctx, Some(tab.index)).ref_entry(r)
             // Pressing a field only puts the caret in it.
-            && !matches!(entry.role.as_str(), "textbox" | "searchbox")
+            && !(crate::explore_ledger::is_field(&entry.role) || entry.role == "searchbox")
             && sends_pays_or_leaves(&entry.name)
         {
             return Ok(NEVER_PRESSED.into());

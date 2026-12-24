@@ -3,8 +3,12 @@
 //! the same document or press the same button learn it here instead of doing the
 //! work twice.
 //!
-//! The ledger holds keys and small records only and every table is capped, so it
-//! stays under about 4MB however large the site is. The caller shares one ledger
+//! It also keeps which controls each page showed ([`ExploreLedger::saw`]), so that
+//! [`ExploreLedger::open_leads`] can name what nobody used: a form that was never sent
+//! and a control that was never pressed.
+//!
+//! The ledger holds keys and small records only and every table is capped, so its size
+//! has a bound however large the site is. The caller shares one ledger
 //! between workers behind a lock; each claim checks and records in one call, so
 //! two workers asking at the same moment cannot both win.
 //!
@@ -12,7 +16,8 @@
 //! the app crate that runs the scan already depends on this one.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -31,6 +36,16 @@ pub const ENDPOINTS_PER_ACTION: usize = 8;
 /// How long a claimed action without a result holds off other workers. A worker cut
 /// off between its claim and its result leaves such a claim behind.
 pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Controls remembered per page at most.
+const CONTROLS_PER_PAGE: usize = 150;
+/// Bytes of a label kept for a lead: as much of a name as a snapshot prints (80
+/// characters).
+const SHOWN_BYTES: usize = 260;
+/// Controls in one lead at most: as many as a second look may try without a result.
+pub const CONTROLS_PER_LEAD: usize = 6;
+/// A control on this many pages is part of the site's menu: one press anywhere is enough.
+const MENU_PAGES: usize = 3;
 
 /// A worker, named by the scan tab it drives.
 pub type Worker = usize;
@@ -194,6 +209,277 @@ struct Action {
     endpoints: Vec<String>,
 }
 
+/// A control a snapshot showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Control {
+    /// Its role and accessible name, as a press names it.
+    pub label: String,
+    /// The form or dialog it stands in: the line of the snapshot that opens it, and
+    /// what the line says.
+    pub form: Option<(usize, String)>,
+}
+
+/// Where a page keeps a control it showed, for [`ExploreLedger::used`].
+pub type Place = usize;
+
+/// What the ledger knows of a control on one page.
+#[derive(Debug)]
+struct Shown {
+    /// Its label as the snapshot printed it, up to [`SHOWN_BYTES`].
+    label: String,
+    /// [`label_shape`] of the label.
+    shape: String,
+    /// Its form's place in [`Screen::forms`].
+    form: Option<usize>,
+    /// The press on the same page that came before the control first showed.
+    after: Option<String>,
+    /// A worker pressed it or filled it in.
+    used: bool,
+    /// What a worker did with it called the server.
+    called: bool,
+}
+
+/// A form or a dialog of a page.
+#[derive(Debug)]
+struct Form {
+    /// The [`label_shape`] of its line.
+    says: String,
+    /// It was given out as a lead.
+    opened: bool,
+}
+
+/// The fields of one page that are filled in together.
+struct Fields<'a> {
+    /// Their form. `None` for fields without one around them.
+    form: Option<usize>,
+    fields: Vec<&'a Shown>,
+    /// The controls beside them that can send them.
+    ways: Vec<&'a Shown>,
+    sent: bool,
+    /// The key of a form that stands on every page, like a sign up in the footer: one
+    /// agent on any page is enough.
+    site_wide: Option<String>,
+}
+
+/// The controls of one page, in the order they first showed.
+#[derive(Debug, Default)]
+struct Screen {
+    /// An address that opens the page.
+    url: String,
+    shown: Vec<Shown>,
+    forms: Vec<Form>,
+    /// Pairs of forms that one snapshot showed side by side: they are never one form.
+    apart: HashSet<(usize, usize)>,
+}
+
+impl Screen {
+    /// The place in [`Self::forms`] of each form a snapshot shows, by its line. A form the
+    /// page showed before is known by its fields: it is the one with most of them among
+    /// those whose line says the same. Rows of a list, each a form with the same fields,
+    /// are one form. A step of a form in steps shares no field with the step before, so it
+    /// is a form of its own. A long form is seen in parts, so a snapshot can tell that two
+    /// forms kept apart so far are one.
+    fn place_forms(&mut self, controls: &[Control]) -> HashMap<usize, usize> {
+        // What each line says, and the fields below it.
+        let mut lines: BTreeMap<usize, (String, BTreeSet<String>)> = BTreeMap::new();
+        for control in controls {
+            let Some((line, says)) = &control.form else {
+                continue;
+            };
+            let (_, fields) = lines
+                .entry(*line)
+                .or_insert_with(|| (label_shape(says), BTreeSet::new()));
+            if is_field(&control.label) {
+                fields.insert(label_shape(&control.label));
+            }
+        }
+        let mut given: Vec<(usize, &(String, BTreeSet<String>))> = Vec::new();
+        let mut places = HashMap::new();
+        for (line, form) in &lines {
+            let same = given.iter().find(|(_, other)| *other == form);
+            let place = match same {
+                Some((place, _)) => *place,
+                None => {
+                    let known = (0..self.forms.len())
+                        .filter(|place| given.iter().all(|(at, _)| at != place))
+                        .filter_map(|place| Some((self.likeness(place, form)?, Reverse(place))))
+                        .max();
+                    let place = match known {
+                        Some((_, Reverse(place))) => place,
+                        None => {
+                            self.forms.push(Form {
+                                says: form.0.clone(),
+                                opened: false,
+                            });
+                            self.forms.len() - 1
+                        }
+                    };
+                    given.push((place, form));
+                    place
+                }
+            };
+            places.insert(*line, place);
+        }
+        for (at, (one, _)) in given.iter().enumerate() {
+            let others = given[at + 1..].iter();
+            self.apart
+                .extend(others.map(|(other, _)| pair(*one, *other)));
+        }
+        for (place, form) in given {
+            for part in 0..self.forms.len() {
+                let shares = |(shared, _): (usize, _)| shared > 0;
+                if part != place
+                    && !self.apart.contains(&pair(part, place))
+                    && self.likeness(part, form).is_some_and(shares)
+                {
+                    self.merge(part, place);
+                }
+            }
+        }
+        places
+    }
+
+    /// How much the form at `place` is like the one a snapshot shows: the fields they
+    /// share, and the fewer others it has the better. `None` when it is another one.
+    fn likeness(
+        &self,
+        place: usize,
+        (says, fields): &(String, BTreeSet<String>),
+    ) -> Option<(usize, Reverse<usize>)> {
+        if self.forms[place].says != *says {
+            return None;
+        }
+        let own: HashSet<&str> = self
+            .shown
+            .iter()
+            .filter(|s| s.form == Some(place) && is_field(&s.label))
+            .map(|s| s.shape.as_str())
+            .collect();
+        let shared = own.iter().filter(|shape| fields.contains(**shape)).count();
+        let others = own.len() - shared;
+        (shared > 0 || (fields.is_empty() && others == 0)).then_some((shared, Reverse(others)))
+    }
+
+    /// The form at `part` is a part of the one at `into`.
+    fn merge(&mut self, part: usize, into: usize) {
+        let own = |place: usize| if place == part { into } else { place };
+        for shown in &mut self.shown {
+            shown.form = shown.form.map(own);
+        }
+        self.forms[into].opened |= self.forms[part].opened;
+        self.apart = self
+            .apart
+            .iter()
+            .map(|(a, b)| pair(own(*a), own(*b)))
+            .collect();
+    }
+
+    /// The place of the control `label` in `form`, new or known. `None` once the page has
+    /// [`CONTROLS_PER_PAGE`].
+    fn place(&mut self, label: &str, form: Option<usize>, after: Option<&str>) -> Option<Place> {
+        let shape = label_shape(label);
+        let known = self
+            .shown
+            .iter()
+            .position(|s| s.form == form && s.shape == shape);
+        if known.is_some() || self.shown.len() >= CONTROLS_PER_PAGE {
+            return known;
+        }
+        self.shown.push(Shown {
+            label: cut_to(label, SHOWN_BYTES).to_owned(),
+            shape,
+            form,
+            after: after.map(|label| cut_to(label, SHOWN_BYTES).to_owned()),
+            used: false,
+            called: false,
+        });
+        Some(self.shown.len() - 1)
+    }
+
+    /// What the line of `form` says. Empty for the page itself.
+    fn says(&self, form: Option<usize>) -> &str {
+        form.map_or("", |form| &self.forms[form].says)
+    }
+
+    /// The fields of the page, form by form. `everywhere` tells a field that stands on
+    /// every page, by what its form says and its shape.
+    fn fillable(&self, everywhere: impl Fn(&str, &str) -> bool) -> Vec<Fields<'_>> {
+        let mut met = HashSet::new();
+        let forms = self.shown.iter().map(|s| s.form);
+        forms
+            .filter(|form| met.insert(*form))
+            .filter_map(|form| {
+                let says = self.says(form);
+                let inside: Vec<&Shown> = self.shown.iter().filter(|s| s.form == form).collect();
+                let mut shapes = HashSet::new();
+                let mut fields: Vec<&Shown> = inside
+                    .iter()
+                    .copied()
+                    .filter(|s| is_field(&s.label) && shapes.insert(&s.shape))
+                    .collect();
+                let first = fields.first()?;
+                let site_wide = fields
+                    .iter()
+                    .all(|s| everywhere(says, &s.shape))
+                    .then(|| format!("form {says} {}", first.shape));
+                let ways: Vec<&Shown> = inside.into_iter().filter(|s| can_send(&s.label)).collect();
+                let sent = if form.is_some() {
+                    ways.iter().any(|s| s.called || self.uncovered(s))
+                } else {
+                    // Nothing says which control sends fields without a form around them.
+                    if site_wide.is_none() {
+                        fields.retain(|s| !everywhere(says, &s.shape));
+                    }
+                    fields.iter().any(|s| s.used)
+                };
+                Some(Fields {
+                    form,
+                    fields,
+                    ways,
+                    sent,
+                    site_wide,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a press of the control showed others, like the next step of a form.
+    fn uncovered(&self, control: &Shown) -> bool {
+        let after = |s: &Shown| s.after.as_deref().map(label_shape);
+        control.used
+            && self
+                .shown
+                .iter()
+                .any(|s| after(s).as_ref() == Some(&control.shape))
+    }
+}
+
+/// The two forms in one order.
+fn pair(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+/// Something the workers saw on a page and did not use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lead {
+    /// An address that opens the page.
+    pub url: String,
+    pub kind: LeadKind,
+    /// The labels of the form's fields, or of the controls nobody pressed.
+    pub controls: Vec<String>,
+    /// The press after which the first of them showed. `None` when the page shows it
+    /// as it opens.
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadKind {
+    /// A form nobody sent.
+    Form,
+    /// Controls nobody pressed.
+    Controls,
+}
+
 /// The shared record of one exploring scan. See the module comment.
 #[derive(Debug, Default)]
 pub struct ExploreLedger {
@@ -206,6 +492,12 @@ pub struct ExploreLedger {
     pressed_on: HashMap<String, String>,
     /// The pages any worker recorded a press on.
     worked: HashSet<String>,
+    /// What each page showed, by page key.
+    screens: HashMap<String, Screen>,
+    /// The page keys in the order they were first seen.
+    screen_order: Vec<String>,
+    /// The leads given out, by key: each goes out once. A form keeps it on itself.
+    opened: HashSet<String>,
 }
 
 impl ExploreLedger {
@@ -327,6 +619,205 @@ impl ExploreLedger {
         ActionClaim::Won
     }
 
+    /// [`Self::claim_action`] for a worker that comes back to a page others explored: a
+    /// press they made does not hold it off, and its own takes the place of theirs. One
+    /// that is still going does.
+    pub fn retake_action(
+        &mut self,
+        page: &str,
+        label: &str,
+        worker: Worker,
+        now: Instant,
+    ) -> ActionClaim {
+        if let Some(action) = self.actions.get_mut(&action_key(page, label))
+            && action.outcome.is_some()
+        {
+            (action.worker, action.at, action.outcome) = (worker, now, None);
+            return ActionClaim::Won;
+        }
+        self.claim_action(page, label, worker, now)
+    }
+
+    /// A worker's snapshot of the page `page`, opened with `url`, showed `controls`.
+    /// `after` is the worker's last press on the page. Returns the place of each control,
+    /// for [`Self::used`].
+    pub fn saw(
+        &mut self,
+        page: &str,
+        url: &str,
+        controls: &[Control],
+        after: Option<&str>,
+    ) -> Vec<Option<Place>> {
+        if !self.screens.contains_key(page) {
+            if self.screens.len() >= PAGE_CAP {
+                return vec![None; controls.len()];
+            }
+            self.screen_order.push(page.to_owned());
+        }
+        let screen = self.screens.entry(page.to_owned()).or_default();
+        if screen.url.is_empty() {
+            screen.url = url.to_owned();
+        }
+        let forms = screen.place_forms(controls);
+        controls
+            .iter()
+            .map(|control| {
+                let line = control.form.as_ref().map(|(line, _)| line);
+                let form = line.and_then(|line| forms.get(line).copied());
+                screen.place(&control.label, form, after)
+            })
+            .collect()
+    }
+
+    /// A worker pressed the control at `place` of the page `page` or filled it in.
+    /// `called`: that called the server.
+    pub fn used(&mut self, page: &str, place: Place, called: bool) {
+        let screen = self.screens.get_mut(page);
+        if let Some(shown) = screen.and_then(|screen| screen.shown.get_mut(place)) {
+            shown.used = true;
+            shown.called |= called;
+        }
+    }
+
+    /// What the workers saw and did not use, each given out once in a scan: first the
+    /// forms nobody sent, then the controls nobody pressed, [`CONTROLS_PER_LEAD`] of a
+    /// page in one lead. `never` names the controls no scan may press.
+    ///
+    /// A form is sent when a press in it called the server or showed the next step. A
+    /// press that did neither ended at a wrong value or closed the form.
+    ///
+    /// Left out: links (the scan follows their addresses), a sign in form, a form that
+    /// only a control of `never` sends, and a control of the site's menu ([`MENU_PAGES`])
+    /// that was pressed on any page. A form on every page is given out once.
+    pub fn open_leads(&mut self, never: impl Fn(&str) -> bool) -> Vec<Lead> {
+        let mut pages_with: HashMap<&str, usize> = HashMap::new();
+        let mut pages_with_field: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut used_anywhere: HashSet<&str> = HashSet::new();
+        for screen in self.screens.values() {
+            let shapes: HashSet<&str> = screen.shown.iter().map(|s| s.shape.as_str()).collect();
+            for shape in shapes {
+                *pages_with.entry(shape).or_default() += 1;
+            }
+            let fields = screen.shown.iter().filter(|s| is_field(&s.label));
+            let fields: HashSet<(&str, &str)> = fields
+                .map(|s| (screen.says(s.form), s.shape.as_str()))
+                .collect();
+            for field in fields {
+                *pages_with_field.entry(field).or_default() += 1;
+            }
+            let used = screen.shown.iter().filter(|s| s.used);
+            used_anywhere.extend(used.map(|s| s.shape.as_str()));
+        }
+        let is_menu = |shape: &str| pages_with.get(shape).is_some_and(|n| *n >= MENU_PAGES);
+        // Forms of a few pages can have the same fields and still save different things.
+        let pages = self.screens.len();
+        let everywhere = |says: &str, shape: &str| {
+            let on = pages_with_field.get(&(says, shape));
+            on.is_some_and(|n| *n >= MENU_PAGES && 2 * n >= pages)
+        };
+        let sent_anywhere: HashSet<String> = self
+            .screens
+            .values()
+            .flat_map(|screen| screen.fillable(everywhere))
+            .filter(|form| form.sent)
+            .filter_map(|form| form.site_wide)
+            .collect();
+
+        let mut opened: HashSet<String> = HashSet::new();
+        let mut opened_forms: Vec<(String, usize)> = Vec::new();
+        let (mut forms, mut controls) = (Vec::new(), Vec::new());
+        for page in &self.screen_order {
+            let Some(screen) = self.screens.get(page) else {
+                continue;
+            };
+            // The forms whose controls are not the second look's.
+            let mut kept_apart: HashSet<usize> = HashSet::new();
+            for Fields {
+                form,
+                fields,
+                ways,
+                sent,
+                site_wide,
+            } in screen.fillable(everywhere)
+            {
+                // A form with a name and a password at most signs in.
+                let signs_in =
+                    fields.len() <= 2 && fields.iter().any(|s| names_a_password(&s.label));
+                let refused = !ways.is_empty() && ways.iter().all(|s| never(&s.label));
+                let sent = match &site_wide {
+                    Some(key) => sent_anywhere.contains(key),
+                    None => sent,
+                };
+                if sent && !signs_in && !refused {
+                    continue;
+                }
+                kept_apart.extend(form);
+                if signs_in || refused {
+                    continue;
+                }
+                match (site_wide, form) {
+                    (None, Some(form)) if screen.forms[form].opened => continue,
+                    (None, Some(form)) => opened_forms.push((page.clone(), form)),
+                    (key, _) => {
+                        let key = key.unwrap_or_else(|| format!("fields {page}"));
+                        if self.opened.contains(&key) || !opened.insert(key) {
+                            continue;
+                        }
+                    }
+                }
+                forms.push(Lead {
+                    url: screen.url.clone(),
+                    kind: LeadKind::Form,
+                    controls: fields.iter().map(|s| s.label.clone()).collect(),
+                    after: fields.first().and_then(|first| first.after.clone()),
+                });
+            }
+            let used = screen.shown.iter().filter(|s| s.used);
+            let used: HashSet<&str> = used.map(|s| s.shape.as_str()).collect();
+            let mut left: Vec<&Shown> = Vec::new();
+            for shown in &screen.shown {
+                let (label, shape) = (&shown.label, shown.shape.as_str());
+                let menu = is_menu(shape);
+                if !is_pressable(label)
+                    || never(label)
+                    || shown.form.is_some_and(|form| kept_apart.contains(&form))
+                    || used.contains(shape)
+                    || menu && used_anywhere.contains(shape)
+                {
+                    continue;
+                }
+                let key = if menu {
+                    format!("control {shape}")
+                } else {
+                    format!("control {page} {shape}")
+                };
+                if !self.opened.contains(&key) && opened.insert(key) {
+                    left.push(shown);
+                }
+            }
+            // What one press uncovers is tried together.
+            left.sort_by(|a, b| a.after.cmp(&b.after));
+            controls.extend(
+                left.chunk_by(|a, b| a.after == b.after)
+                    .flat_map(|same| same.chunks(CONTROLS_PER_LEAD))
+                    .map(|part| Lead {
+                        url: screen.url.clone(),
+                        kind: LeadKind::Controls,
+                        controls: part.iter().map(|s| s.label.clone()).collect(),
+                        after: part[0].after.clone(),
+                    }),
+            );
+        }
+        self.opened.extend(opened);
+        for (page, form) in opened_forms {
+            if let Some(screen) = self.screens.get_mut(&page) {
+                screen.forms[form].opened = true;
+            }
+        }
+        forms.append(&mut controls);
+        forms
+    }
+
     /// Give back a claim that came to nothing (the element was gone), so another
     /// worker may press it. Only the worker holding a claim without a result can.
     pub fn release_action(&mut self, page: &str, label: &str, worker: Worker) {
@@ -408,6 +899,70 @@ impl ExploreLedger {
             result_of(Outcome::Pressed, &action.endpoints)
         ))
     }
+}
+
+/// The role a label starts with: `button` of `button "Save"`.
+fn role_of(label: &str) -> &str {
+    label.split(' ').next().unwrap_or(label)
+}
+
+/// A field a form is filled in with. A search box is no form: it is pressed.
+pub(crate) fn is_field(label: &str) -> bool {
+    matches!(
+        role_of(label),
+        "textbox" | "spinbutton" | "Date" | "DateTime" | "InputTime"
+    )
+}
+
+/// Whether a press of the control can send the form around it. A control that sets a value
+/// cannot, and a link mostly leads away: a form sent by one goes out once more.
+fn can_send(label: &str) -> bool {
+    !is_field(label)
+        && !matches!(
+            role_of(label),
+            "checkbox"
+                | "combobox"
+                | "link"
+                | "listbox"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "radio"
+                | "scroller"
+                | "slider"
+                | "switch"
+        )
+}
+
+/// Whether a second look presses the control. A link's address is in the scan's queue.
+fn is_pressable(label: &str) -> bool {
+    !is_field(label) && !matches!(role_of(label), "link" | "option" | "scroller")
+}
+
+fn names_a_password(label: &str) -> bool {
+    let label = label.to_lowercase();
+    ["password", "passcode", "\u{be44}\u{bc00}\u{bc88}\u{d638}"]
+        .iter()
+        .any(|word| label.contains(word))
+}
+
+/// `label` with each number in it as one `#` and without the count of a repeated label
+/// (`button "Edit" #2`): the rows of a list that differ in no more are one control.
+/// Read from the first [`SHOWN_BYTES`].
+fn label_shape(label: &str) -> String {
+    let label = cut_to(label, SHOWN_BYTES);
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('#') {
+            out.push('#');
+        }
+    }
+    if out.ends_with(" #") {
+        out.truncate(out.len() - 2);
+    }
+    out
 }
 
 /// What the tool says instead of acting on `label` when `claim` went to another

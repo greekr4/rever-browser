@@ -509,6 +509,12 @@ impl Browser {
                     .child(div().w(px(54.0)).child(self.views.redteam_pages.clone()))
                     .child(
                         div()
+                            .text_color(rgb(CRT_DIM))
+                            .child(lang.t("scan.bar.agents")),
+                    )
+                    .child(div().w(px(36.0)).child(self.views.scan_agents.clone()))
+                    .child(
+                        div()
                             .id("redteam-start")
                             .px(px(14.0))
                             .py(px(6.0))

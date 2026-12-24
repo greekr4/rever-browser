@@ -145,6 +145,7 @@ pub(crate) fn report_input(
         framework_label: String::new(),
         credentials: None,
         notice: None,
+        analysis: Default::default(),
     }
 }
 
@@ -932,6 +933,7 @@ pub(crate) fn api_report_input(
         framework_label: String::new(),
         credentials: None,
         notice: None,
+        analysis: Default::default(),
     }
 }
 
@@ -1086,7 +1088,7 @@ fn tighten(masked: &str) -> String {
 }
 
 /// [`tighten`] over the shared mask of a whole value.
-fn report_mask(value: &str) -> String {
+pub(crate) fn report_mask(value: &str) -> String {
     tighten(&rever_core::secret_scan::mask(value))
 }
 
@@ -1164,7 +1166,7 @@ fn bare_path(url: &str) -> &str {
 /// of the map matches any segment (`:id.json` any with that ending), and so does what the
 /// script computes ([`ID`]) next to the text it spells out. [`UNKNOWN_METHOD`] matches
 /// any method.
-fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
+pub(crate) fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     let fits = |theirs: &str, ours: &str| {
         if let Some(ending) = theirs.strip_prefix(":id") {
             return ours.ends_with(ending);
@@ -1490,7 +1492,7 @@ fn host_section(out: &mut String, host: &ApiHost, since: u64, summaries: &Summar
 }
 
 /// Model-written text as Markdown shows it: no code span, link, tag or emphasis of its own.
-fn md_text(text: &str) -> String {
+pub(crate) fn md_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if "\\`*_[]()<>#|".contains(c) {

@@ -796,6 +796,7 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("scan.ask.skip", "skip", "skip"),
     ("scan.ask.yes", "explore", "explore"),
+    ("scan.bar.agents", "agents", "agents"),
     ("scan.bar.label", "Scan", "스캔"),
     ("scan.bar.pages", "pages", "pages"),
     (

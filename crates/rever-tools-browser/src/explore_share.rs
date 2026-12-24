@@ -15,7 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::explore_ledger::{
-    ActionClaim, ExploreLedger, Outcome, PageClaim, PageState, Worker, action_key, page_key,
+    ActionClaim, Control, ExploreLedger, Lead, Outcome, PageClaim, PageState, Place, Worker,
+    action_key, page_key,
 };
 
 /// Claim events kept between two [`ExploreShare::take_events`]. The scan drains them
@@ -48,8 +49,14 @@ struct Shared {
     ledger: ExploreLedger,
     /// The scan's tabs.
     workers: HashSet<Worker>,
+    /// The scan's tabs whose worker comes back to what others explored
+    /// ([`ExploreShare::revisit`]).
+    revisiting: HashSet<Worker>,
     /// What each worker's last snapshot showed.
     seen: HashMap<Worker, Seen>,
+    /// Each worker's last press, and the page it was on. A press that led to another
+    /// page explains nothing the tab shows there.
+    pressed: HashMap<Worker, Held>,
     /// Claim decisions not yet taken by the scan, at most [`EVENT_CAP`].
     events: Vec<ClaimEvent>,
 }
@@ -89,18 +96,20 @@ impl Shared {
     }
 }
 
-/// A worker's last snapshot: its page key and the label of each ref.
+/// A worker's last snapshot: its page key, and the label and the place of each ref.
 #[derive(Debug)]
 struct Seen {
     page: String,
-    labels: HashMap<String, String>,
+    refs: HashMap<String, (String, Option<Place>)>,
 }
 
-/// A claim a tab won: the page it was made on and the element's label.
+/// A claim a tab won: the page it was made on, the element's label and where the ledger
+/// keeps the element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Held {
     page: String,
     pub(crate) label: String,
+    place: Option<Place>,
 }
 
 impl ExploreShare {
@@ -142,6 +151,28 @@ impl ExploreShare {
         }
     }
 
+    /// The worker in the tab takes up what the others left open (`on`), or explores a
+    /// page of its own again. A revisiting worker may go to any page and press what
+    /// others pressed: it has to, to reach the one thing it is there for.
+    pub fn revisit(&self, tab: Worker, on: bool) {
+        if let Some(shared) = self.lock().as_mut() {
+            if on {
+                shared.revisiting.insert(tab);
+            } else {
+                shared.revisiting.remove(&tab);
+            }
+            // The tab opens its page anew: no press led to what it shows first.
+            shared.pressed.remove(&tab);
+        }
+    }
+
+    /// What the workers saw and did not use ([`ExploreLedger::open_leads`]). Empty
+    /// while stopped.
+    pub fn open_leads(&self) -> Vec<Lead> {
+        self.with(|ledger| ledger.open_leads(crate::browser::sends_pays_or_leaves))
+            .unwrap_or_default()
+    }
+
     /// The claim decisions since the last call, oldest first. Empty while stopped.
     pub fn take_events(&self) -> Vec<ClaimEvent> {
         self.lock()
@@ -167,6 +198,10 @@ impl ExploreShare {
         let shared = guard
             .as_mut()
             .filter(|shared| shared.workers.contains(&tab))?;
+        // It passes through: a page nobody explored still waits for its explorer.
+        if shared.revisiting.contains(&tab) {
+            return None;
+        }
         match shared.claim_page(tab, &page_key(url)?) {
             PageClaim::Taken(PageState::Exploring(by)) => Some(format!(
                 "Skipped: worker {by} is exploring {url}. Pick another element."
@@ -207,10 +242,12 @@ impl ExploreShare {
         // shortcut: the count is within this outline, which the viewport filter
         // cuts, so a scroll can renumber; count in document order if that bites.
         let mut counts: HashMap<String, usize> = HashMap::new();
-        let mut labels = HashMap::new();
+        let mut refs: Vec<&str> = Vec::new();
+        let mut controls: Vec<(usize, String)> = Vec::new();
         let marked = tree
             .split('\n')
-            .map(|line| {
+            .enumerate()
+            .map(|(at, line)| {
                 let Some((r, base)) = crate::ui_crawl::ref_of_line(line)
                     .and_then(|r| label_of(r).map(|label| (r, label)))
                 else {
@@ -224,7 +261,8 @@ impl ExploreShare {
                     format!("{base} #{count}")
                 };
                 let mark = shared.ledger.mark(&page, &label, tab, now);
-                labels.insert(r.to_owned(), label);
+                controls.push((at, label));
+                refs.push(r);
                 match mark {
                     Some(mark) => format!("{line} {mark}"),
                     None => line.to_owned(),
@@ -232,7 +270,17 @@ impl ExploreShare {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        shared.seen.insert(tab, Seen { page, labels });
+        let after = shared.pressed.get(&tab).filter(|held| held.page == page);
+        let controls = in_forms(tree, controls);
+        let after = after.map(|held| held.label.as_str());
+        let places = shared.ledger.saw(&page, url, &controls, after);
+        let labels = controls.into_iter().map(|control| control.label);
+        let refs = refs
+            .into_iter()
+            .map(str::to_owned)
+            .zip(labels.zip(places))
+            .collect();
+        shared.seen.insert(tab, Seen { page, refs });
         Some(marked)
     }
 
@@ -243,13 +291,27 @@ impl ExploreShare {
         let mut guard = self.lock();
         let shared = guard.as_mut()?;
         let seen = shared.seen.get(&tab)?;
+        let (label, place) = seen.refs.get(r)?.clone();
         let held = Held {
             page: seen.page.clone(),
-            label: seen.labels.get(r)?.clone(),
+            label,
+            place,
         };
-        let claim = shared
-            .ledger
-            .claim_action(&held.page, &held.label, tab, Instant::now());
+        let now = Instant::now();
+        let claim = if shared.revisiting.contains(&tab) {
+            shared
+                .ledger
+                .retake_action(&held.page, &held.label, tab, now)
+        } else {
+            shared
+                .ledger
+                .claim_action(&held.page, &held.label, tab, now)
+        };
+        if claim == ActionClaim::Won {
+            // Known before the press: the snapshot that shows what it uncovered comes
+            // before its result is recorded.
+            shared.pressed.insert(tab, held.clone());
+        }
         let (result, by) = match &claim {
             ActionClaim::Won => ("won", None),
             ActionClaim::Pressing { by } => ("pressing", Some(*by)),
@@ -286,8 +348,52 @@ impl ExploreShare {
             shared
                 .ledger
                 .record_action(&held.page, &held.label, tab, outcome, endpoints);
+            if let Some(place) = held.place {
+                let called = outcome == Outcome::Held || !endpoints.is_empty();
+                shared.ledger.used(&held.page, place, called);
+            }
         }
     }
+}
+
+/// The controls of the outline `tree`, each `(line, label)`, with the form or the
+/// dialog around it. The outer one counts: the buttons of a dialog can stand beside
+/// the form in it.
+fn in_forms(tree: &str, controls: Vec<(usize, String)>) -> Vec<Control> {
+    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    // The form the walk is in: its depth, its line and what the line says.
+    let mut form: Option<(usize, usize, &str)> = None;
+    let mut around: HashMap<usize, (usize, &str)> = HashMap::new();
+    for (at, line) in tree.split('\n').enumerate() {
+        if form.is_some_and(|(outer, ..)| depth(line) <= outer) {
+            form = None;
+        }
+        let body = line
+            .trim_start_matches(' ')
+            .strip_prefix("- ")
+            .unwrap_or("");
+        let says = body.split(" [").next().unwrap_or(body);
+        if form.is_none()
+            && matches!(
+                says.split(' ').next(),
+                Some("form" | "dialog" | "alertdialog")
+            )
+        {
+            form = Some((depth(line), at, says));
+        }
+        if let Some((_, opens, says)) = form {
+            around.insert(at, (opens, says));
+        }
+    }
+    controls
+        .into_iter()
+        .map(|(at, label)| Control {
+            label,
+            form: around
+                .get(&at)
+                .map(|(opens, says)| (*opens, (*says).to_owned())),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -468,5 +574,350 @@ mod tests {
         share.start();
         share.add_worker(1);
         assert_eq!(claim(&share, 1, "r1"), None);
+    }
+
+    /// `role "name"` of each line with a ref, as the snapshotter would give it.
+    fn label_in(tree: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |r| {
+            let tag = format!(" [ref={r}]");
+            let line = tree.lines().find(|line| line.contains(&tag))?;
+            Some(
+                line.trim_start_matches([' ', '-'])
+                    .split(" [")
+                    .next()?
+                    .to_owned(),
+            )
+        }
+    }
+
+    fn show(share: &ExploreShare, tab: Worker, url: &str, tree: &'static str) {
+        share.annotate(tab, url, tree, label_in(tree));
+    }
+
+    fn press(share: &ExploreShare, tab: Worker, r: &str) {
+        press_calling(share, tab, r, &[]);
+    }
+
+    /// A press that sends the form around it.
+    fn send(share: &ExploreShare, tab: Worker, r: &str) {
+        press_calling(share, tab, r, &["POST https://b.test/api".to_owned()]);
+    }
+
+    fn press_calling(share: &ExploreShare, tab: Worker, r: &str, endpoints: &[String]) {
+        let (held, claim) = share.claim(tab, r).unwrap();
+        assert_eq!(claim, ActionClaim::Won);
+        share.record(tab, &held, Outcome::Pressed, endpoints);
+    }
+
+    /// Each open lead as `after > kind: controls`.
+    fn leads(share: &ExploreShare) -> Vec<String> {
+        share
+            .open_leads()
+            .into_iter()
+            .map(|lead| {
+                let after = lead.after.map(|after| format!("{after} > "));
+                format!(
+                    "{}{:?}: {}",
+                    after.unwrap_or_default(),
+                    lead.kind,
+                    lead.controls.join(", ")
+                )
+            })
+            .collect()
+    }
+
+    const CHECKOUT: &str = "- button \"Coupon\" [ref=r1]\n\
+        - form \"Order\"\n  - textbox \"Name\" [ref=r2]\n  - spinbutton \"Count\" [ref=r3]\n  \
+        - button \"Next\" [ref=r4]\n- link \"Home\" [ref=r5]";
+
+    #[test]
+    fn a_form_nobody_sent_and_a_control_nobody_pressed_are_open_once() {
+        let share = started();
+        show(&share, 1, "https://b.test/order", CHECKOUT);
+        press(&share, 1, "r2");
+        let first = leads(&share);
+        assert_eq!(
+            (first, leads(&share)),
+            (
+                vec![
+                    "Form: textbox \"Name\", spinbutton \"Count\"".to_owned(),
+                    "Controls: button \"Coupon\"".to_owned(),
+                ],
+                Vec::new()
+            )
+        );
+    }
+
+    #[test]
+    fn a_form_whose_button_called_the_server_is_not_open() {
+        let share = started();
+        show(&share, 1, "https://b.test/order", CHECKOUT);
+        send(&share, 1, "r4");
+        press(&share, 1, "r1");
+        assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_form_whose_button_did_nothing_is_open() {
+        let share = started();
+        show(&share, 1, "https://b.test/order", CHECKOUT);
+        press(&share, 1, "r4");
+        press(&share, 1, "r1");
+        assert_eq!(
+            leads(&share),
+            ["Form: textbox \"Name\", spinbutton \"Count\""]
+        );
+    }
+
+    #[test]
+    fn two_forms_that_share_a_field_stay_two() {
+        let share = started();
+        let tree = "- form\n  - textbox \"Email\" [ref=r1]\n  - button \"Subscribe\" [ref=r2]\n\
+            - form\n  - textbox \"Name\" [ref=r3]\n  - textbox \"Email\" [ref=r4]\n  \
+              - button \"Submit\" [ref=r5]";
+        show(&share, 1, "https://b.test/", tree);
+        show(&share, 1, "https://b.test/", tree);
+        send(&share, 1, "r2");
+        assert_eq!(
+            leads(&share),
+            ["Form: textbox \"Name\", textbox \"Email\" #2"]
+        );
+    }
+
+    #[test]
+    fn a_sign_in_form_beside_another_form_is_still_left_out() {
+        let share = started();
+        let tree = "- form\n  - textbox \"Email\" [ref=r1]\n  - textbox \"Password\" [ref=r2]\n\
+            - form\n  - textbox \"Email\" [ref=r3]\n  - button \"Subscribe\" [ref=r4]";
+        show(&share, 1, "https://b.test/", tree);
+        show(&share, 1, "https://b.test/", tree);
+        assert_eq!(leads(&share), ["Form: textbox \"Email\" #2"]);
+    }
+
+    #[test]
+    fn the_rows_of_a_list_are_one_form() {
+        let share = started();
+        let tree = "- form\n  - spinbutton \"Count\" [ref=r1]\n  - button \"Update\" [ref=r2]\n\
+            - form\n  - spinbutton \"Count\" [ref=r3]\n  - button \"Update\" [ref=r4]";
+        show(&share, 1, "https://b.test/cart", tree);
+        show(&share, 1, "https://b.test/cart", tree);
+        assert_eq!(leads(&share), ["Form: spinbutton \"Count\""]);
+    }
+
+    #[test]
+    fn the_press_counts_for_the_form_the_button_stands_in() {
+        let share = started();
+        show(
+            &share,
+            1,
+            "https://b.test/settings",
+            "- form\n  - textbox \"Name\" [ref=r1]\n  - button \"Save\" [ref=r2]\n\
+             - form\n  - textbox \"City\" [ref=r3]\n  - button \"Save\" [ref=r4]",
+        );
+        // The first form is scrolled out, so the button of the second has no number now.
+        show(
+            &share,
+            1,
+            "https://b.test/settings",
+            "- form\n  - textbox \"City\" [ref=r1]\n  - button \"Save\" [ref=r2]",
+        );
+        send(&share, 1, "r2");
+        assert_eq!(leads(&share), ["Form: textbox \"Name\""]);
+    }
+
+    /// Shows the same footer form on `pages` pages.
+    fn footers(share: &ExploreShare, pages: usize) {
+        for n in 0..pages {
+            show(
+                share,
+                1,
+                &format!("https://b.test/{}", ["a", "b", "c", "d"][n]),
+                "- form\n  - textbox \"Email\" [ref=r1]\n  - button \"Subscribe\" [ref=r2]",
+            );
+        }
+    }
+
+    #[test]
+    fn a_form_on_every_page_is_given_out_once() {
+        let share = started();
+        footers(&share, 4);
+        assert_eq!(leads(&share), ["Form: textbox \"Email\""]);
+    }
+
+    #[test]
+    fn a_form_on_every_page_that_was_sent_on_one_is_not_open() {
+        let share = started();
+        footers(&share, 4);
+        send(&share, 1, "r2");
+        assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_form_that_only_sends_a_message_is_left_out() {
+        let share = started();
+        show(
+            &share,
+            1,
+            "https://b.test/contact",
+            "- form\n  - textbox \"Message\" [ref=r1]\n  - checkbox \"Copy\" [ref=r2]\n  \
+             - button \"Send message\" [ref=r3]",
+        );
+        assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_long_name_is_given_out_as_the_page_prints_it() {
+        let share = started();
+        let tree: &'static str =
+            Box::leak(format!("- button \"{}\" [ref=r1]", "\u{ac00}".repeat(60)).into_boxed_str());
+        show(&share, 1, "https://b.test/", tree);
+        assert_eq!(
+            leads(&share),
+            [format!("Controls: button \"{}\"", "\u{ac00}".repeat(60))]
+        );
+    }
+
+    #[test]
+    fn two_revisiting_workers_do_not_press_the_same_control_at_once() {
+        let share = started();
+        for tab in [1, 2] {
+            share.revisit(tab, true);
+            show(&share, tab, "https://b.test/", TREE);
+        }
+        let first = claim(&share, 1, "r1");
+        assert_eq!(
+            (first, claim(&share, 2, "r1")),
+            (
+                Some(ActionClaim::Won),
+                Some(ActionClaim::Pressing { by: 1 })
+            )
+        );
+    }
+
+    #[test]
+    fn the_next_step_of_a_form_is_a_form_of_its_own() {
+        let share = started();
+        show(&share, 1, "https://b.test/order", CHECKOUT);
+        press(&share, 1, "r1");
+        let (held, _) = share.claim(1, "r4").unwrap();
+        // The answer to a press shows the page before the press has its result.
+        show(
+            &share,
+            1,
+            "https://b.test/order",
+            "- form \"Order\"\n  - textbox \"City\" [ref=r1]\n  - button \"Finish\" [ref=r2]",
+        );
+        share.record(1, &held, Outcome::Pressed, &[]);
+        assert_eq!(leads(&share), ["button \"Next\" > Form: textbox \"City\""]);
+    }
+
+    #[test]
+    fn a_long_form_seen_in_parts_is_one_form() {
+        let share = started();
+        let url = "https://b.test/order";
+        show(
+            &share,
+            1,
+            url,
+            "- form\n  - textbox \"Name\" [ref=r1]\n  - textbox \"Mail\" [ref=r2]",
+        );
+        show(
+            &share,
+            1,
+            url,
+            "- form\n  - textbox \"City\" [ref=r1]\n  - button \"Save\" [ref=r2]",
+        );
+        show(
+            &share,
+            1,
+            url,
+            "- form\n  - textbox \"Name\" [ref=r1]\n  - textbox \"Mail\" [ref=r2]\n  \
+             - textbox \"City\" [ref=r3]\n  - button \"Save\" [ref=r4]",
+        );
+        send(&share, 1, "r4");
+        assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sign_in_form_and_a_control_no_scan_presses_are_left_out() {
+        let share = started();
+        show(
+            &share,
+            1,
+            "https://b.test/",
+            "- form\n  - textbox \"Mail\" [ref=r1]\n  - textbox \"Password\" [ref=r2]\n  \
+             - button \"Sign in\" [ref=r3]\n- button \"Sign out\" [ref=r4]\n- button \"Pay now\" [ref=r5]",
+        );
+        assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_menu_control_pressed_on_one_page_is_not_open_on_the_others() {
+        let share = started();
+        let tree = "- button \"Alerts\" [ref=r1]\n- button \"Help\" [ref=r2]";
+        for page in ["a", "b", "c"] {
+            show(&share, 1, &format!("https://b.test/{page}"), tree);
+        }
+        press(&share, 1, "r1");
+        assert_eq!(leads(&share), ["Controls: button \"Help\""]);
+    }
+
+    #[test]
+    fn rows_that_differ_in_their_number_are_one_control() {
+        let share = started();
+        show(
+            &share,
+            1,
+            "https://b.test/",
+            "- button \"Open 1001\" [ref=r1]\n- button \"Open 1002\" [ref=r2]\n\
+             - button \"Edit\" [ref=r3]\n- button \"Edit\" [ref=r4]",
+        );
+        press(&share, 1, "r4");
+        assert_eq!(leads(&share), ["Controls: button \"Open 1001\""]);
+    }
+
+    #[test]
+    fn a_revisiting_worker_may_press_what_another_pressed() {
+        let share = started();
+        show(&share, 1, "https://b.test/", TREE);
+        press(&share, 1, "r1");
+        show(&share, 2, "https://b.test/", TREE);
+        let held_off = claim(&share, 2, "r1");
+        share.revisit(2, true);
+        let again = claim(&share, 2, "r1");
+        share.revisit(2, false);
+        assert_eq!(
+            (held_off, again),
+            (
+                Some(ActionClaim::Done {
+                    by: 1,
+                    outcome: Outcome::Pressed,
+                    endpoints: Vec::new()
+                }),
+                Some(ActionClaim::Won)
+            )
+        );
+    }
+
+    #[test]
+    fn a_revisiting_worker_may_go_to_a_page_another_explored() {
+        let share = started();
+        let page = page_key("https://b.test/orders").unwrap();
+        share.claim_page(1, &page);
+        let held_off = share.claim_move(2, "https://b.test/orders").is_some();
+        share.revisit(2, true);
+        assert_eq!(
+            (held_off, share.claim_move(2, "https://b.test/orders")),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn a_page_a_revisiting_worker_passes_stays_free() {
+        let share = started();
+        share.revisit(2, true);
+        share.claim_move(2, "https://b.test/orders");
+        let page = page_key("https://b.test/orders").unwrap();
+        assert_eq!(share.claim_page(1, &page), Some(PageClaim::Won));
     }
 }

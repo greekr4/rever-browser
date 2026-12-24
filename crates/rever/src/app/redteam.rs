@@ -462,6 +462,11 @@ impl Browser {
         self.refresh_pages_placeholder(cx);
     }
 
+    /// How many agents the user wants at once. `None` for an empty field.
+    fn typed_agents(&self, cx: &Context<Self>) -> Option<usize> {
+        self.views.scan_agents.read(cx).text().trim().parse().ok()
+    }
+
     pub fn start_redteam(&mut self, cx: &mut Context<Self>) {
         self.start_scan(false, cx);
     }
@@ -526,6 +531,7 @@ impl Browser {
             // "redteam" is the setup page's name for the orchestrator's "full".
             crate::scan::orchestrator_intensity(self.redteam_intensity),
         );
+        scan.set_agents(self.typed_agents(cx));
         // The explorers go as far as the site does unless the user typed a number.
         scan.plan_explore(explore, confirmed, typed);
         // The explorers use the pages as the user does, also on a site that keeps its sign
@@ -602,6 +608,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
+        scan.set_agents(self.typed_agents(cx));
         scan.set_explore(explore, confirmed);
         // A scan without model workers takes a limit of its own: the field shows it.
         let taken = scan
@@ -812,6 +819,7 @@ impl Browser {
             let snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
             let rows = crate::scan_report::source_rows(target, &snapshot, &scan.site_calls);
             drop(snapshot);
+            input.analysis = scan.analysis.clone();
             input.source = Some(crate::scan_report::api_source(
                 target,
                 &rows,
@@ -923,6 +931,8 @@ impl Browser {
         if let Some(scan) = self.scan.as_mut() {
             // An API scan's summary step is skipped, or ended with what it has.
             self.scan_summary.stop(scan.since_ms);
+            self.scan_source.stop();
+            self.scan_analysts.stop();
             scan.stop();
         }
         self.pump_scan(cx);
@@ -946,6 +956,9 @@ impl Browser {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        if let Some(answers) = self.scan_source.take(scan.since_ms) {
+            scan.analysts_ended("Source analyst", answers);
+        }
         // The target's links are read once its page loaded, not at a fixed time.
         if let Some(slot) = scan.start_tab_unloaded() {
             let ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
@@ -1125,8 +1138,10 @@ impl Browser {
                         },
                         self.lang,
                     );
+                    let suspected = crate::scan_analysts::markdown(&scan.analysis);
+                    let parts = crate::scan_params::markdown(hosts, tables, credentials, self.lang);
                     Ok(crate::scan_credentials::with_notice(
-                        map + &crate::scan_params::markdown(hosts, tables, credentials, self.lang),
+                        map + &suspected + &parts,
                         credentials,
                         self.lang,
                     ))
@@ -1216,6 +1231,7 @@ impl Browser {
                     self.stores.traffic.lock().unwrap().keep(ids);
                 }
                 crate::scan::ScanAction::CollectLinks(tab) => self.collect_scan_links(tab, cx),
+                crate::scan::ScanAction::ReadSource => self.read_scan_source(&scan),
                 crate::scan::ScanAction::LoadInTab(tab, url) => self.load_scan_tab(tab, url, cx),
             }
         }
@@ -1432,6 +1448,11 @@ impl Browser {
         }
         let since = scan.since_ms;
         if !self.scan_summary.started(since) {
+            // A scan that ends early does not wait for the scripts.
+            self.scan_source.stop();
+            if let Some(answers) = self.scan_source.take(since) {
+                scan.analysts_ended("Source analyst", answers);
+            }
             // Freeze the map and the references together. No body copies or
             // parsing under the traffic lock.
             let (live, kept, tabs) = {
@@ -1467,7 +1488,31 @@ impl Browser {
                 &hosts,
                 since,
             );
+            let masked = crate::scan_summary::credential_names(&input.endpoints, &captured);
             let items = crate::scan_summary::report_items(&mut input.endpoints, &captured);
+            if !self.scan_summary.stopped(since) {
+                let mut questions = crate::scan_analysts::api_questions(&items, self.lang);
+                questions.extend(crate::scan_analysts::server_questions(
+                    crate::scan_analysts::server_answers(
+                        &target,
+                        &input.endpoints,
+                        &captured,
+                        &masked,
+                    ),
+                    self.lang,
+                ));
+                let (agents, model, wake) =
+                    (scan.agent_slots(), self.text_model(), self.wake.clone());
+                self.scan_analysts.start(
+                    since,
+                    move |stop, answers| {
+                        crate::scan_analysts::ask(questions, agents, &model, stop, answers);
+                    },
+                    move || {
+                        let _ = wake.unbounded_send(());
+                    },
+                );
+            }
             input
                 .endpoints
                 .extend(self.api_framework_rows(scan, &hosts, cx));
@@ -1489,14 +1534,6 @@ impl Browser {
             if (!items.is_empty() || !reused.is_empty()) && !self.scan_summary.stopped(since) {
                 scan.note(crate::scan_summary::start_line(total, now, reused.len()));
             }
-            // The scan's own model, through the same CLI its workers ran on, in a
-            // session without tools: the endpoint lines are the site's text.
-            let scratch = data_dir().join("agent-scratch");
-            let model = self
-                .redteam_model
-                .as_ref()
-                .map(|(id, _)| id.clone())
-                .filter(|model| model != "default");
             let label = Some(
                 self.redteam_model
                     .as_ref()
@@ -1506,18 +1543,7 @@ impl Browser {
                         |(_, name)| name.clone(),
                     ),
             );
-            let env = self.redteam_cli_env.clone();
-            let agent = crate::scan_summary::AgentModel {
-                spawn: move |wake: crate::scan_summary::Wake| {
-                    crate::agent::AgentSession::spawn_text(
-                        &scratch,
-                        model.as_deref(),
-                        &env,
-                        move || wake(),
-                    )
-                    .map(|session| Box::new(session) as Box<dyn crate::agent::ChatAgent>)
-                },
-            };
+            let agent = self.text_model()();
             let wake = self.wake.clone();
             self.scan_summary
                 .start(since, label, items, reused, agent, move || {
@@ -1527,10 +1553,91 @@ impl Browser {
         let Some(outcome) = self.scan_summary.outcome(since) else {
             return false;
         };
+        // The analysts work beside the summaries. The report waits for both.
+        if self.scan_analysts.started(since) {
+            let Some(answers) = self.scan_analysts.take(since) else {
+                return false;
+            };
+            scan.analysts_ended("Analysts", answers);
+        }
         if outcome.asked > 0 {
             scan.note(outcome.log_line());
         }
         true
+    }
+
+    /// Starts the scan's own model for a session without tools, through the same CLI its
+    /// workers run on: what such a session reads is the site's text.
+    fn text_model(&self) -> impl Fn() -> crate::scan_summary::TextModel + Send + Sync + use<> {
+        let scratch = data_dir().join("agent-scratch");
+        let model = self
+            .redteam_model
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .filter(|model| model != "default");
+        let env = self.redteam_cli_env.clone();
+        move || {
+            let (scratch, model, env) = (scratch.clone(), model.clone(), env.clone());
+            crate::scan_summary::AgentModel {
+                spawn: Box::new(move |wake: crate::scan_summary::Wake| {
+                    crate::agent::AgentSession::spawn_text(
+                        &scratch,
+                        model.as_deref(),
+                        &env,
+                        move || wake(),
+                    )
+                    .map(|session| Box::new(session) as Box<dyn crate::agent::ChatAgent>)
+                }),
+            }
+        }
+    }
+
+    /// Read the scripts the scan's pages loaded, on a thread: which calls they name that
+    /// no page made ([`crate::scan_analysts::read_scripts`]).
+    fn read_scan_source(&mut self, scan: &crate::scan::ScanRun) {
+        // The rows are copied out first, so the network tap does not wait on the
+        // traffic lock.
+        let mut snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
+        // The script files are code whoever loaded them. What a page of the user's own tabs
+        // holds and where the user went is not the scan's.
+        let tabs = scan.capture.lock().unwrap().tabs.clone();
+        let of_scan = |row: &rever_core::traffic::StoredRequest| {
+            crate::scan_params::scan_row(row, scan.since_ms, &tabs)
+        };
+        snapshot.retain(|row| !row.url.contains("#inline-script-") || of_scan(row));
+        let referer = |row: &rever_core::traffic::StoredRequest| {
+            let headers = row.request_headers.as_ref()?;
+            let (_, page) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("referer"))?;
+            Some((row.url.clone(), page.clone()))
+        };
+        let scripts = crate::scan_analysts::Scripts {
+            target: scan.target().to_owned(),
+            rows: crate::scan_report::source_rows(scan.target(), &snapshot, &scan.site_calls),
+            // The newest row comes first, and of two the map keeps the last.
+            loaded_by: snapshot
+                .iter()
+                .rev()
+                .filter(|row| row.resource_type == "Script" && of_scan(row))
+                .filter_map(|row| referer(row))
+                .collect(),
+            seen: scan.api_seen(),
+            calls: scan.site_calls.clone(),
+            read: scan.scripts_read.clone(),
+        };
+        drop(snapshot);
+        let (agents, lang, model) = (scan.agent_slots(), self.lang, self.text_model());
+        let wake = self.wake.clone();
+        self.scan_source.start(
+            scan.since_ms,
+            move |stop, answers| {
+                crate::scan_analysts::read_scripts(&scripts, agents, lang, &model, stop, answers);
+            },
+            move || {
+                let _ = wake.unbounded_send(());
+            },
+        );
     }
 
     /// The summaries the API scan `scan` ended with. None before its step ended.

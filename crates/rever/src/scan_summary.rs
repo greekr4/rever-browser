@@ -91,7 +91,7 @@ pub(crate) fn items(rows: &[EndpointRow], captured: &[StoredRequest]) -> Vec<Ite
 }
 
 /// Preserve fixed segments and :id. An extension is not part of the credential.
-fn mask_path(path: &mut String, masked: &HashSet<String>) {
+pub(crate) fn mask_path(path: &mut String, masked: &HashSet<String>) {
     // Work backwards so replacing a segment leaves earlier offsets intact.
     let mut end = path.len();
     while let Some(slash) = path[..end].rfind('/') {
@@ -107,17 +107,25 @@ fn mask_path(path: &mut String, masked: &HashSet<String>) {
     }
 }
 
-/// The endpoints to summarize, one item each: the endpoints of this scan in report
-/// order, then those of an earlier session. When the bound is reached, the earlier
-/// ones are the ones left out. A framework file or a preflight is never one.
-pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+/// The names and path segments of `rows` that are credentials in `captured`.
+pub(crate) fn credential_names(
+    rows: &[EndpointRow],
+    captured: &[StoredRequest],
+) -> HashSet<String> {
     let paths = rows
         .iter()
         .flat_map(|row| row.path.split('/'))
         .filter(|s| s.len() > 40)
         .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
         .collect();
-    let masked = crate::scan_credentials::summary_credentials(captured, &paths);
+    crate::scan_credentials::summary_credentials(captured, &paths)
+}
+
+/// The endpoints to summarize, one item each: the endpoints of this scan in report
+/// order, then those of an earlier session. When the bound is reached, the earlier
+/// ones are the ones left out. A framework file or a preflight is never one.
+pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest]) -> Vec<Item> {
+    let masked = credential_names(rows, captured);
     for row in rows.iter_mut() {
         mask_path(&mut row.path, &masked);
     }
@@ -226,7 +234,7 @@ fn summary_name(name: &str, masked: &HashSet<String>) -> String {
 
 /// The keys and types of the endpoint's newest captured JSON response, or else the
 /// response keys the compiler kept. Never a value.
-fn response_shape(
+pub(crate) fn response_shape(
     row: &EndpointRow,
     captured: &[StoredRequest],
     masked: &HashSet<String>,
@@ -596,6 +604,10 @@ pub(crate) fn by_name(
 pub(crate) struct AgentModel<F> {
     pub(crate) spawn: F,
 }
+
+/// [`AgentModel`] over the CLI the scan's workers run on.
+pub(crate) type TextModel =
+    AgentModel<Box<dyn FnMut(Wake) -> Result<Box<dyn ChatAgent>, String> + Send>>;
 
 /// Starts an agent session. The argument wakes the caller when there is news.
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;

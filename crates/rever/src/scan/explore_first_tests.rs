@@ -5,10 +5,10 @@ use rever_core::traffic::{RequestPatch, TrafficStore};
 
 use super::*;
 
-const LAB: &str = "http://127.0.0.1:8099/";
+pub(super) const LAB: &str = "http://127.0.0.1:8099/";
 const PUBLIC: &str = "https://shop.example.test/";
 
-fn page(name: &str) -> String {
+pub(super) fn page(name: &str) -> String {
     format!("{LAB}{name}")
 }
 
@@ -25,8 +25,8 @@ fn call(id: &str, method: &str, url: &str, status: u16) -> CapturedRequest {
 
 /// The app's side of a scan without the app: it answers every action at once and
 /// writes down what the scan asked for.
-struct Stage {
-    scan: ScanRun,
+pub(super) struct Stage {
+    pub(super) scan: ScanRun,
     captured: Vec<CapturedRequest>,
     asked: Vec<String>,
     next_tab: usize,
@@ -34,11 +34,17 @@ struct Stage {
     fences: bool,
     /// What each probe answers.
     probe: Result<String, String>,
+    /// The calls that every reading of the site's scripts names.
+    pub(super) named: Vec<NamedCall>,
+    /// What each session was asked.
+    pub(super) prompts: Vec<String>,
+    /// Every tab a page is to load in is gone, and no new one opens.
+    pub(super) no_tabs: bool,
 }
 
 impl Stage {
     /// A scan whose discovery just named `links`.
-    fn discovered(mut scan: ScanRun, links: &[String]) -> Self {
+    pub(super) fn discovered(mut scan: ScanRun, links: &[String]) -> Self {
         let mut discovery = live_turn(LAB);
         discovery.url = None;
         discovery.job = None;
@@ -46,6 +52,10 @@ impl Stage {
         discovery.outcome.final_text = serde_json::to_string(links).unwrap();
         scan.phase = Phase::Discovery;
         scan.turn = Some(discovery);
+        Self::of(scan)
+    }
+
+    pub(super) fn of(scan: ScanRun) -> Self {
         Self {
             scan,
             captured: Vec::new(),
@@ -53,6 +63,9 @@ impl Stage {
             next_tab: 1,
             fences: true,
             probe: Ok("{}".to_owned()),
+            named: Vec::new(),
+            prompts: Vec::new(),
+            no_tabs: false,
         }
     }
 
@@ -61,13 +74,20 @@ impl Stage {
     fn step(&mut self) {
         // The waits of a real scan are over.
         self.scan.pause_until = None;
+        if self.scan.phase == Phase::ApiDiscover && !self.asked.is_empty() {
+            self.scan.set_links("");
+        }
         let before = Instant::now().checked_sub(QUIET_CAP).unwrap();
         if let Some(quiet) = self.scan.quiet.as_mut() {
             quiet.restart(before);
         }
         self.scan.tabs_closed = self.scan.tabs_closed.map(|_| before);
         let started = self.scan.missions.len();
-        let mut spawn = |_: &str| Err("no session in a test".to_owned());
+        let prompts = &mut self.prompts;
+        let mut spawn = |prompt: &str| {
+            prompts.push(prompt.to_owned());
+            Err("no session in a test".to_owned())
+        };
         let actions = self.scan.pump(&mut spawn, &self.captured);
         let started = self.scan.missions[started..].iter();
         self.asked
@@ -111,15 +131,30 @@ impl Stage {
                     self.asked
                         .push(format!("keep {}", Vec::from_iter(ids).join(" ")));
                 }
-                ScanAction::LoadInTab(..)
-                | ScanAction::PersistFindings(_)
-                | ScanAction::ExportReport => {}
+                ScanAction::LoadInTab(tab, url) => {
+                    self.asked.push(format!("load {}", path_of(&url)));
+                    if self.no_tabs {
+                        self.scan.open_failed = true;
+                        self.scan.tab_lost(&url);
+                    } else {
+                        self.scan.tab_opened(&url, Some(tab));
+                    }
+                }
+                ScanAction::ReadSource => {
+                    self.asked.push("read scripts".to_owned());
+                    let answers = crate::scan_analysts::Answers {
+                        named: self.named.clone(),
+                        ..Default::default()
+                    };
+                    self.scan.analysts_ended("Source analyst", answers);
+                }
+                ScanAction::PersistFindings(_) | ScanAction::ExportReport => {}
             }
         }
     }
 
     /// Pump until the scan is in its report.
-    fn run(&mut self) -> &[String] {
+    pub(super) fn run(&mut self) -> &[String] {
         for _ in 0..60 {
             if self.scan.phase == Phase::Report {
                 return &self.asked;

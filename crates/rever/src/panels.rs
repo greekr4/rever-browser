@@ -57,6 +57,10 @@ const APIMAP_VIEW: &str = "rev:apimap-view";
 // switch started off, so it is ignored.
 const APIMAP_HIDE_STATIC: &str = "rev:apimap-hide-static-v2";
 
+/// How many agents of a scan run at once, as the user last typed it. Empty is the number
+/// a scan starts with.
+const SCAN_AGENTS: &str = "rev:scan-agents";
+
 /// The folder of the data dir the Client shelf keeps one file per site in.
 const CLIENT_SHELF_DIR: &str = "client-shelf";
 
@@ -153,6 +157,7 @@ pub(crate) struct Views {
     pub redteam_target: Entity<TextInput>,
     /// The page-budget field of the Red Team dialog.
     pub redteam_pages: Entity<TextInput>,
+    pub scan_agents: Entity<TextInput>,
     pub traffic: Entity<TrafficList>,
     pub drawer: Entity<DetailDrawer>,
     pub console: Entity<ConsolePanel>,
@@ -225,6 +230,17 @@ impl Views {
                 cx,
             )
         });
+
+        let scan_agents = cx.new(|cx| {
+            let mut input = TextInput::new(crate::scan::AGENTS_PLACEHOLDER, cx);
+            input.set_text(stores.storage.get(SCAN_AGENTS).unwrap_or_default(), cx);
+            input
+        });
+        cx.subscribe(&scan_agents, |this, input, _: &Edited, cx| {
+            let typed = input.read(cx).text().trim().to_owned();
+            save(this.stores.storage.as_ref(), SCAN_AGENTS, &typed);
+        })
+        .detach();
 
         let (store, state) = (stores.traffic.clone(), stores.traffic_state.clone());
         let traffic =
@@ -366,6 +382,7 @@ impl Views {
             queue_editor,
             redteam_target,
             redteam_pages,
+            scan_agents,
             traffic,
             drawer,
             console,
