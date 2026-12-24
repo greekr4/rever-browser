@@ -117,7 +117,7 @@ fn within(some: &[String], all: &[String]) -> bool {
 
 /// Whether all answers of `side` have a value at `place` that none of `other` has.
 fn own_value(side: &[Answer], other: &[Answer], place: &str) -> bool {
-    let has = |answer: &Answer, value| answer.at(place).contains(value);
+    let has = |answer: &Answer, value| answer.at(place).binary_search(value).is_ok();
     side.first().is_some_and(|first| {
         first.at(place).iter().any(|value| {
             side.iter().all(|answer| has(answer, value))
@@ -126,14 +126,29 @@ fn own_value(side: &[Answer], other: &[Answer], place: &str) -> bool {
     })
 }
 
+/// Whether the answers of a side have as many values at `place` as each other and not as many
+/// as the other side, with a value of its own on one of them: rows next to a clock, and the
+/// clock alone. The value alone proves nothing: a page that picks its cards at random often
+/// has one that is only in the answers of one side.
+fn count_follows(yes: &[Answer], no: &[Answer], place: &str) -> bool {
+    let count = |side: &[Answer]| {
+        let first = side.first()?.at(place).len();
+        let same = side.iter().all(|answer| answer.at(place).len() == first);
+        same.then_some(first)
+    };
+    matches!((count(yes), count(no)), (Some(yes), Some(no)) if yes != no)
+        && (own_value(yes, no, place) || own_value(no, yes, place))
+}
+
 /// The first place where the answers follow the condition they were asked under. `yes` and
 /// `no` hold the answers to the true and to the false one, in the order they came.
 ///
 /// A place follows it when the answers to the same condition agree there and the two sides
 /// differ. They agree when nothing went away since the one before: a list that every call
 /// adds to only grows. It also follows when every answer of one side has the place and none
-/// of the other, or when each side has a value of its own there (`12 results in 0.03 s`).
-/// A value that changes by itself does none of it.
+/// of the other, when each side has a value of its own there (`12 results in 0.03 s`), or
+/// when the number of values does ([`count_follows`]). A value that changes by itself does
+/// none of it.
 fn place_that_follows(yes: &[Answer], no: &[Answer]) -> Option<String> {
     let agree = |side: &[Answer], place: &str| {
         side.windows(2)
@@ -151,6 +166,7 @@ fn place_that_follows(yes: &[Answer], no: &[Answer]) -> Option<String> {
                 || (no.iter().all(has) && yes.iter().all(lacks));
             only_one_side
                 || (own_value(yes, no, place) && own_value(no, yes, place))
+                || count_follows(yes, no, place)
                 || (agree(yes, place)
                     && agree(no, place)
                     && !(within(first_yes.at(place), last_no.at(place))
@@ -289,7 +305,7 @@ mod tests {
         };
         assert_eq!(asked(|call, _, _| list(0, call)), (4, None));
         let (calls, found) = asked(|call, _, _| list(call.saturating_sub(1), call));
-        assert_eq!((calls, found), (3, None));
+        assert_eq!((calls, found), (4, None));
         // The same cards in another order.
         let cards = |call: usize, _: bool, _: &str| {
             ["<i>a</i><i>b</i>", "<i>b</i><i>a</i>"][call % 2].to_owned()
@@ -360,6 +376,34 @@ mod tests {
                 .collect()
         };
         assert_eq!(asked(growing), (6, Some("li".to_owned())));
+    }
+
+    #[test]
+    fn rows_that_follow_the_condition_count_next_to_a_clock_of_the_same_kind() {
+        // The true condition shows two rows and the clock, the false one the clock alone.
+        let page = |call: usize, truth: bool, _: &str| {
+            let rows = if truth {
+                "<td>mug</td><td>tee</td>"
+            } else {
+                ""
+            };
+            format!("{rows}<td>08:00:0{call}</td>")
+        };
+        assert_eq!(asked(page), (6, Some("td".to_owned())));
+    }
+
+    #[test]
+    fn cards_that_a_page_picks_at_random_follow_nothing() {
+        // The mug is in each answer to the true condition and in none to the false one, as
+        // it happens in one of a hundred pages for each of the cards.
+        let picks = [
+            "mug tee", "cap pen", "pen bag", "mug pen", "bag cap", "mug bag",
+        ];
+        let page = |call: usize, _: bool, _: &str| {
+            let cards = picks[call].split(' ');
+            cards.map(|card| format!("<li>{card}</li>")).collect()
+        };
+        assert_eq!(asked(page).1, None);
     }
 
     #[test]
