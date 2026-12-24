@@ -453,11 +453,13 @@ pub fn own_cli_parts(command: &str) -> Option<Vec<&str>> {
 
 /// Whether the app may run this shell line by itself. Every part of it has to be a
 /// `revb` command that runs without asking ([`OPEN_SUBCOMMANDS`]), an `echo` of plain
-/// words or a `cd` to a plain folder, and one of them a `revb` command. The wrappers the CLI's own guidance puts around a command
-/// make no difference: at the end a harmless redirection, or a pipe into a program
-/// that only reads that pipe ([`Reader`]). Inside quotes a character is only itself, so a
-/// finding's body may have line breaks. Anything else — a program that acts, a file, a
-/// heredoc — is a shell the user has to approve.
+/// words or a `cd` to a plain folder, and one of them a `revb` command. The wrappers the
+/// CLI's own guidance puts around a command make no difference: at the end a harmless
+/// redirection, or a pipe into a program that only reads that pipe ([`Reader`]). Inside
+/// quotes a character is only itself, so the JSON of a call may stand on several lines.
+/// A line break inside one of its strings has to be written `\n`: a raw one is not JSON,
+/// and a call that cannot be read is the user's to approve. So is anything else: a
+/// program that acts, a file, a heredoc.
 pub fn own_cli_line(command: &str) -> bool {
     own_cli_parts(command)
         .is_some_and(|parts| parts.iter().any(|part| part_revb_command(part).is_some()))
@@ -555,7 +557,7 @@ fn is_reader(text: &str) -> bool {
 }
 
 /// The words of `text` as the shell hands them to a program: `'-o'` and `-\o` are both
-/// `-o`. Only for a text that [`mask_quotes`] could read.
+/// `-o`. Exact for a text that [`mask_quotes`] could read, a guess for any other.
 fn shell_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
@@ -651,6 +653,16 @@ fn call_of(command: &str) -> Option<(String, Option<Value>)> {
     Some((tool.clone(), args))
 }
 
+/// The tool of the first `revb call` among the words of a line, also of a line the user
+/// has to approve, whose words are then a guess ([`shell_words`]). A `revb call` inside
+/// one word, as in a search pattern, is none.
+pub fn called_tool(line: &str) -> Option<String> {
+    revb_words(line).windows(3).find_map(|words| match words {
+        [program, call, tool] if program.ends_with("revb") && call == "call" => Some(tool.clone()),
+        _ => None,
+    })
+}
+
 /// `text` without one pair of matching quotes around it.
 fn without_quotes(text: &str) -> &str {
     text.strip_prefix('"')
@@ -703,8 +715,35 @@ pub fn gated_tool_name(req: &Value) -> Option<&'static str> {
         .find(|t| hay.contains(t))
 }
 
+/// Whether a yes may only be for this one request: it is for a gated tool, or it has
+/// `revb` in it. Codex keeps an "always" as a rule for every line that begins the
+/// same way, and a call of a gated tool can be one of those.
 pub fn is_gated_tool_request(req: &Value) -> bool {
-    gated_tool_name(req).is_some()
+    gated_tool_name(req).is_some() || risky_haystack(req).contains("revb")
+}
+
+/// Whether the request is for more than its shell line: codex-acp puts the wider sandbox
+/// permissions a line asks for, or the address of a network approval, beside `command`.
+pub fn asks_for_more_than_the_line(req: &Value) -> bool {
+    raw_input_of(req).is_some_and(|input| {
+        ["additionalPermissions", "url"]
+            .into_iter()
+            .any(|field| input.get(field).is_some_and(|value| !value.is_null()))
+    })
+}
+
+/// The gated tool that "allow for this session" covers on this request: the request is
+/// one call of that tool and nothing else. For a shell line that means its only `revb`
+/// command ([`own_cli_command`]). `None` for every other line, and for one that comes with
+/// [more](asks_for_more_than_the_line): it is asked about each time.
+pub fn session_grant_tool(req: &Value) -> Option<&'static str> {
+    let tool = gated_tool_name(req)?;
+    let called = match raw_input_of(req).and_then(shell_command_of) {
+        Some(_) if asks_for_more_than_the_line(req) => return None,
+        Some(line) => call_of(own_cli_command(line)?)?.0,
+        None => template_text(tool_call_of(req)?.get("title")),
+    };
+    (called == tool).then_some(tool)
 }
 
 fn options(req: &Value) -> &[Value] {
@@ -743,13 +782,22 @@ pub fn find_reject_option(req: &Value) -> String {
 // The allow option to use when approving: allow_once for gated tools,
 // otherwise allow_always (so ordinary tools don't re-prompt every call).
 pub fn choose_allow_option(req: &Value) -> String {
-    let preferred = if is_gated_tool_request(req) {
-        option_of_kind(req, "allow_once")
+    if is_gated_tool_request(req) {
+        allow_once_option(req)
     } else {
-        option_of_kind(req, "allow_always")
-    };
+        allow_option(req, "allow_always")
+    }
+}
+
+/// The allow option for this one request. Codex keeps an "always" as a rule for every
+/// line that begins the same way, and those lines are not asked about any more.
+pub fn allow_once_option(req: &Value) -> String {
+    allow_option(req, "allow_once")
+}
+
+fn allow_option(req: &Value, preferred: &str) -> String {
     // An empty id is falsy in the TypeScript and falls through too.
-    match preferred {
+    match option_of_kind(req, preferred) {
         Some(id) if !id.is_empty() => id.to_owned(),
         _ => option_with_prefix(req, "allow"),
     }
@@ -1031,6 +1079,20 @@ mod tests {
     }
 
     #[test]
+    fn a_session_grant_leaves_out_a_call_that_asks_for_more() {
+        let line = "revb call payload_probe '{}'";
+        let tool = |input: Value| session_grant_tool(&req_with("x", line, input)).is_some();
+        assert!(tool(json!({ "command": line, "cwd": "/tmp/w" })));
+        let more = json!({ "network": { "enabled": true }, "fileSystem": null });
+        assert!(!tool(
+            json!({ "command": line, "additionalPermissions": more })
+        ));
+        assert!(!tool(
+            json!({ "command": line, "url": "https://example.com" })
+        ));
+    }
+
+    #[test]
     fn regular_tools_pick_allow_always_as_before() {
         assert_eq!(
             choose_allow_option(&req("x", "list_requests")),
@@ -1044,6 +1106,21 @@ mod tests {
             sanitize_selection(&req("x", "burst_send"), "allow_always"),
             "allow"
         );
+    }
+
+    #[test]
+    fn a_yes_to_a_line_of_the_apps_cli_is_never_a_lasting_one() {
+        for line in [
+            "revb run steps.json",
+            "cd /a && 'revb' upgrade",
+            "re\"vb\" run a",
+        ] {
+            let r = bash(line);
+            assert!(is_gated_tool_request(&r), "{line}");
+            assert_eq!(sanitize_selection(&r, "allow_always"), "allow", "{line}");
+        }
+        let other = bash("npm test");
+        assert_eq!(sanitize_selection(&other, "allow_always"), "allow_always");
     }
 
     #[test]

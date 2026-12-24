@@ -9,7 +9,7 @@
 Sign in to your sites once and leave Rever open.<br />
 Your coding agent browses them through `revb` and reads the API calls behind each page.
 
-<sub>[한국어](./README.ko.md)</sub>
+<sub>[한국어](./README.ko.md) · [简体中文](./README.zh-CN.md)</sub>
 
 <br />
 
