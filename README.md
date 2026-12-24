@@ -65,11 +65,13 @@ Rever opens an HTML report in a new tab. It counts reads and writes apart and sh
 
 <img src="./docs/media/readme/export-run.png" alt="A terminal listing the exported Wikipedia CLI and running its title search command, which returns three matching articles." width="800" />
 
-**Export CLI** in the Scan panel saves `api.json` with one command per endpoint, and `rever`, the binary inside the app, runs them. Or ask your AI agent to build one from `api.json`.
+**Export CLI** in the Scan panel saves `api.json` with one command per endpoint, and `rever`, the binary inside the app, runs them. Or ask your AI agent to build one from `api.json`. It also saves `openapi.json`, the same API in the OpenAPI 3.1 format.
 
 ```bash
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 ```
+
+`rever api diff <old> <new>` shows what changed between two exports.
 
 ### What does Google Translate send when you translate a sentence?
 

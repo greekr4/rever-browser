@@ -65,11 +65,13 @@ Rever가 HTML 리포트를 새 탭에 엽니다. 리포트는 읽기와 쓰기�
 
 <img src="./docs/media/readme/export-run.png" alt="내보낸 위키백과 CLI를 터미널에서 보고 제목 검색 명령을 실행해 문서 3개를 받은 화면입니다." width="800" />
 
-Scan 패널의 **Export CLI**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`가 실행합니다. 또는 AI 에이전트에게 `api.json`을 바탕으로 만들어 달라고 해도 됩니다.
+Scan 패널의 **Export CLI**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`가 실행합니다. 또는 AI 에이전트에게 `api.json`을 바탕으로 만들어 달라고 해도 됩니다. 같은 API를 OpenAPI 3.1 형식으로 적은 `openapi.json`도 함께 저장합니다.
 
 ```bash
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 ```
+
+`rever api diff <이전> <새것>`은 내보낸 결과 두 개에서 달라진 점을 보여 줍니다.
 
 ### 구글 번역은 문장을 번역할 때 무엇을 보낼까?
 
