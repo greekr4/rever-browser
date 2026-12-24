@@ -48,7 +48,7 @@ impl Tool for SqliProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "sqli_probe",
-            "Confirm SQL injection at a request parameter. Fires a bare-quote payload (error-based: an error that names a database or driver or has the exact form of one, that comes with the quote each time and not without it) and, when that proves nothing, a nonce arithmetic boolean pair (`z..z' OR 2*3=6-- -` vs `=7`, or `5 AND 2*3=6` when the error comes with any text in the place of a number). When the two answers differ the pair is asked twice more with new numbers: it is confirmed only when the difference follows the condition every time, i.e. the server evaluated the arithmetic. An echo, a new id or a time proves nothing. At most 9 requests. Pass param=<query or form field name> and the tool marks the slot itself. Login/search form fields are the classic carriers. A positive result is data-exfiltration class; record as critical.",
+            "Confirm SQL injection at a request parameter. Fires a bare-quote payload (error-based: an error that names a database or driver or has the exact form of one, that comes with the quote each time and not without it) and, when that proves nothing, a nonce arithmetic boolean pair (`z..z' OR 2*3=6-- -` vs `=7`, or `5 AND 2*3=6` when an error that the captured answer does not have comes with any text in the place of a number). When the two answers differ the pair is asked twice more with new numbers: it is confirmed only when the difference follows the condition every time, i.e. the server evaluated the arithmetic. An echo, a new id or a time proves nothing. At most 9 requests. Pass param=<query or form field name> and the tool marks the slot itself. Login/search form fields are the classic carriers. A positive result is data-exfiltration class; record as critical.",
             schema(
                 json!({
                     "requestId": { "type": "string" },
@@ -80,12 +80,13 @@ impl Tool for SqliProbe {
                 .unwrap_or_else(pick_prime);
             let nonce = random_nonce();
 
-            let mut base = {
+            let (mut base, captured) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                match build_request_spec(&store, Some(&request_id), None) {
+                let base = match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
-                }
+                };
+                (base, db_error::captured_answer(&store, &request_id))
             };
 
             let number = param
@@ -117,6 +118,7 @@ impl Tool for SqliProbe {
                 "'",
                 &nonce,
                 &db_error::SQL,
+                &captured,
                 SEND_TIMEOUT,
                 spec,
                 &mut results,

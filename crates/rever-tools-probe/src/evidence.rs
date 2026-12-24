@@ -349,6 +349,31 @@ async fn an_error_of_a_database_that_comes_only_with_the_quote_is_an_injection()
     assert_eq!(site.sent(), 3);
 }
 
+/// What a query `WHERE id = '<value>'` finds: the mug for its number, or for a condition
+/// that holds.
+fn quoted_lookup(id: &str) -> &'static str {
+    if id == "5" || condition_of(id) == Some(true) {
+        "<h1>Mug</h1>"
+    } else {
+        "<h1>Not found</h1>"
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_names_its_database_anyway_does_not_hide_a_blind_injection() {
+    let page = |id: &str| format!("{}<footer>Runs on MySQL</footer>", quoted_lookup(id));
+    let site = Site::new(move |asked| (200, page(field(asked, "id").as_str().unwrap())));
+    site.captured("r", "POST /product", Some(r#"{"id":"5"}"#), &page("5"));
+    let args = json!({ "requestId": "r", "param": "id" });
+    let result = site.check("sqli_probe", args).await;
+    assert_eq!(result["sqli"], true, "{result}");
+    assert_eq!(result["contexts"], json!(["boolean"]));
+    // The footer is no error, so nothing is asked about the record 5 itself.
+    let seen = site.seen.lock().unwrap();
+    assert!(!seen.iter().any(|asked| asked.body.contains("5 AND")));
+    assert_eq!(seen.len(), 7);
+}
+
 // ── race: the action has to take effect more than once ───────────────────────
 
 /// How a site handles a call to its action.

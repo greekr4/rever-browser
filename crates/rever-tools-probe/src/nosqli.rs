@@ -94,12 +94,13 @@ impl Tool for NosqliProbe {
 
             // Lock the store only long enough to build the spec; the sends below
             // must not hold it.
-            let base = {
+            let (base, captured) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                match build_request_spec(&store, Some(&request_id), None) {
+                let base = match build_request_spec(&store, Some(&request_id), None) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
-                }
+                };
+                (base, db_error::captured_answer(&store, &request_id))
             };
 
             if !query_has(&base.url, &param) && base.body.is_none() {
@@ -115,6 +116,7 @@ impl Tool for NosqliProbe {
                 BREAKER,
                 &nonce,
                 &db_error::NOSQL,
+                &captured,
                 SEND_TIMEOUT,
                 spec,
                 &mut results,

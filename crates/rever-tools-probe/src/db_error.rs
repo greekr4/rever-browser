@@ -3,13 +3,15 @@
 //! A word like `syntax error` is no sign of a database: a search box with a parser of its
 //! own says it too. So a signature names a database or a driver or has the exact form of
 //! the error of one, and it counts only when it comes each time the breaking character is
-//! sent and not when the same call is sent without it.
+//! sent and not when the same call is sent without it. What the page of the captured call
+//! says already (a footer that names its database) is no error.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
+use rever_core::traffic::TrafficStore;
 use rever_tools_http::{RequestSpec, SendOutcome, send};
 use serde_json::{Value, json};
 
@@ -96,23 +98,33 @@ pub fn preview(signature: &Regex, body: &str) -> String {
     text[from..].chars().take(120).collect()
 }
 
+/// The answer that the captured call got, empty when it was not kept.
+pub fn captured_answer(store: &TrafficStore, request_id: &str) -> String {
+    let captured = store.get(request_id);
+    captured
+        .and_then(|call| call.response_body.clone())
+        .unwrap_or_default()
+}
+
 /// When an error of a database comes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comes {
     Never,
     /// Each time with the breaker and not without it: the value is part of the query.
     WithBreaker,
-    /// With any other text too: the value has no quotes around it, or its type is checked.
+    /// With any other text too, and not in the captured answer: the value has no quotes
+    /// around it, or its type is checked.
     WithAnyText,
 }
 
-/// When an error that `signature` knows comes. `spec` puts a text into the call. One
-/// request, and up to two more when the first answer has a sign: without the breaker, and
-/// with it again.
+/// When an error that `signature` knows comes. `captured` is the answer the call got when
+/// it was captured, and `spec` puts a text into the call. One request, and up to two more
+/// when the first answer has a sign: without the breaker, and with it again.
 pub async fn when(
     breaker: &str,
     nonce: &str,
     signature: &Regex,
+    captured: &str,
     timeout: Duration,
     spec: impl Fn(&str) -> Result<RequestSpec, String>,
     results: &mut Vec<Value>,
@@ -127,6 +139,8 @@ pub async fn when(
     };
     let out = send(&spec(&format!("{nonce}{breaker}"))?, timeout).await;
     let mut found = asked("error", out);
+    let shown = signs(signature, captured);
+    found.retain(|sign| !shown.contains(sign));
     if found.is_empty() {
         return Ok(Comes::Never);
     }
