@@ -69,6 +69,17 @@ impl Finding {
             .unwrap_or(0.0)
     }
 
+    /// When a scan last had something to say for it: a finding about a token takes in what a
+    /// later scan finds.
+    fn seen_at(&self) -> f64 {
+        let seen = self.0.get("seenAt").and_then(Value::as_f64);
+        seen.unwrap_or(0.0).max(self.created_at())
+    }
+
+    fn seen_again(&mut self) {
+        self.0.insert("seenAt".into(), json!(now_ms()));
+    }
+
     /// The typed view the dedupe logic and the report work on. Fields it does
     /// not name (`reproCommand`, `origin`, …) ride along in `extra`.
     fn view(&self) -> DedupableFinding {
@@ -391,8 +402,9 @@ pub struct MachineFinding {
     pub token_kind: Option<String>,
 }
 
-/// The stored finding about a token of `kind` on this site. A finding that does not say
-/// its kind is about any token of the site.
+/// The stored finding about a token of `kind` on this site. One that does not say its kind,
+/// stored or new, goes with the only other one of the site: next to several it is not clear
+/// which of them it is about, and it stays alone.
 fn token_finding<'a>(
     findings: &'a mut [Finding],
     origin: Option<&str>,
@@ -408,21 +420,20 @@ fn token_finding<'a>(
         canonical_origin_key(f.origin()).as_ref() == Some(&origin)
             && (known(f).is_some() || is_token_claim(&f.view()))
     };
-    let at = findings
-        .iter()
-        .position(|f| of_site(f) && known(f).as_deref() == kind)
-        .or_else(|| {
-            findings
-                .iter()
-                .position(|f| of_site(f) && (kind.is_none() || known(f).is_none()))
-        })?;
-    findings.get_mut(at)
+    let mut rows: Vec<&mut Finding> = findings.iter_mut().filter(|f| of_site(f)).collect();
+    let same = rows.iter().position(|f| known(f).as_deref() == kind);
+    let at = same.or_else(|| {
+        let [only] = rows.as_slice() else {
+            return None;
+        };
+        (kind.is_none() || known(only).is_none()).then_some(0)
+    })?;
+    Some(rows.swap_remove(at))
 }
 
 /// Adds a second finding about a token to the stored one, so that both texts stay. The row
 /// goes by the one that stands higher: proven before unproven, then the severity.
-/// `false` when the row says it all already.
-fn absorb_token_finding(row: &mut Finding, new: &Finding) -> bool {
+fn absorb_token_finding(row: &mut Finding, new: &Finding) {
     let standing = |f: &Finding| {
         let bucket = report_bucket(f.text("category"), f.text("severity"), f.text("status"));
         (
@@ -433,7 +444,7 @@ fn absorb_token_finding(row: &mut Finding, new: &Finding) -> bool {
     let leads = standing(new) > standing(row);
     let said = format!("{}\n{}", row.text("title"), row.text("body"));
     if !leads && said.contains(new.text("title")) && said.contains(new.text("body")) {
-        return false;
+        return;
     }
     let (first, second) = if leads { (new, &*row) } else { (&*row, new) };
     let body = format!(
@@ -471,7 +482,6 @@ fn absorb_token_finding(row: &mut Finding, new: &Finding) -> bool {
     row.0.insert("body".into(), json!(body));
     row.0.insert("tags".into(), tags);
     row.0.insert("evidenceIds".into(), evidence);
-    true
 }
 
 /// The kind of the first token in the captured requests a finding cites.
@@ -552,8 +562,10 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
                 // The tags name the issues: the same ones at another address are no news.
                 let tags = row.list("tags");
                 if !item.tags.iter().all(|tag| tags.contains(tag)) {
-                    changed |= absorb_token_finding(row, &new);
+                    absorb_token_finding(row, &new);
                 }
+                row.seen_again();
+                changed = true;
                 continue;
             }
             findings.push(new);
@@ -931,14 +943,15 @@ impl Tool for FindingAdd {
                     }
                     let site = new.origin().map(str::to_owned);
                     if let Some(row) = token_finding(findings, site.as_deref(), kind.as_deref()) {
-                        let changed = absorb_token_finding(row, &new);
+                        absorb_token_finding(row, &new);
+                        row.seen_again();
                         let told = format!(
                             "added to finding #{} (now {}, {}): a site has one finding per kind of token. Nothing else to record.",
                             row.text("id"),
                             row.text("severity"),
                             row.text("status")
                         );
-                        return (ok(told), changed);
+                        return (ok(told), true);
                     }
                 }
                 findings.push(new);
@@ -1082,7 +1095,7 @@ fn of_scan(
     let site = origin_of(Some(target));
     findings.retain(|f| match f.origin() {
         Some(origin) if site.as_deref() == Some(origin) => true,
-        origin => f.created_at() >= since_ms as f64 && origin.is_none_or(&in_scope),
+        origin => f.seen_at() >= since_ms as f64 && origin.is_none_or(&in_scope),
     });
     findings
 }
@@ -1990,6 +2003,84 @@ mod tests {
         );
         assert!(!add("BOLA on /orders", "jwt", "a", "candidate").await.0);
         assert_eq!(list_findings(&ctx).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_token_finding_seen_again_belongs_to_the_scan_that_saw_it() {
+        let _serial = isolated();
+        set_scope(&["localhost:8080", "localhost:8099"]);
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        // An earlier scan stored it for the API on another port than the target.
+        let hit = || token_hit("/me", USER_A, "jwt_exp_missing");
+        persist_machine_findings(&ctx, vec![hit()]);
+        let age = || {
+            let mut row = list_findings(&ctx).remove(0);
+            row.0.insert("createdAt".into(), json!(5));
+            row.0.remove("seenAt");
+            let store = serde_json::to_string(&[row]).unwrap();
+            std::fs::write(dir.path().join(STORE_FILE), store).unwrap();
+        };
+        let reported = || scan_findings(&dir.ctx(None), "http://localhost:8080/", 10).len();
+        age();
+        assert_eq!(reported(), 0);
+        // The same issue, a new one, and a finding of a session.
+        persist_machine_findings(&dir.ctx(None), vec![hit()]);
+        assert_eq!(reported(), 1);
+        age();
+        let kid = token_hit("/kid", USER_B, "jwt_kid_injection");
+        persist_machine_findings(&dir.ctx(None), vec![kid]);
+        assert_eq!(reported(), 1);
+        age();
+        let args = json!({
+            "title": "Token never ends", "body": "no exp", "category": "vuln",
+            "severity": "medium", "tags": ["jwt"], "url": "http://localhost:8099/me"
+        });
+        call(&FindingAdd, &dir.ctx(None), args).await;
+        assert_eq!(reported(), 1);
+        assert_eq!(list_findings(&dir.ctx(None))[0].created_at(), 5.0);
+    }
+
+    #[tokio::test]
+    async fn a_token_finding_without_a_kind_joins_one_only_when_the_site_has_no_other() {
+        let args = json!({
+            "title": "Token never ends", "body": "no exp", "category": "vuln",
+            "severity": "medium", "tags": ["jwt"], "url": "http://127.0.0.1:8099/me"
+        });
+        let user = || token_hit("/me", USER_A, "jwt_exp_missing");
+        let staff = || token_hit("/admin", OTHER_KIND, "jwt_sensitive_claims");
+        for (stored, rows) in [(vec![user()], 1), (vec![user(), staff()], 3)] {
+            let dir = TempDir::new();
+            let ctx = dir.ctx(None);
+            persist_machine_findings(&ctx, stored);
+            call(&FindingAdd, &ctx, args.clone()).await;
+            assert_eq!(list_findings(&ctx).len(), rows);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_machine_has_proven_about_a_token_leads_the_guess_of_a_session() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let guess = json!({
+            "title": "alg none may be accepted", "body": "not tried", "category": "vuln",
+            "severity": "critical", "tags": ["jwt"], "url": "http://127.0.0.1:8099/me"
+        });
+        call(&FindingAdd, &ctx, guess).await;
+        let mut secret = token_hit("/me", USER_A, "jwt_weak_secret");
+        secret.severity = "high".to_owned();
+        secret.confirmed = true;
+        persist_machine_findings(&ctx, vec![secret]);
+        let all = list_findings(&ctx);
+        let [row] = all.as_slice() else {
+            panic!("{all:?}");
+        };
+        assert!(row.text("title").contains("jwt"), "{row:?}");
+        assert_eq!(
+            (row.text("status"), row.text("severity")),
+            ("confirmed", "high")
+        );
+        assert!(row.text("body").contains("alg none may be accepted"));
     }
 
     #[tokio::test]

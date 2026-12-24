@@ -2563,7 +2563,8 @@ impl ScanRun {
         let mut new = false;
         for (kind, tags, part) in by_token_kind(result) {
             let hit = probe_fired(&part) == Some(true);
-            let mut finding = machine_finding("jwt", method, url, &part, hit, false);
+            // Only what the check has proven is a hit, so that is confirmed.
+            let mut finding = machine_finding("jwt", method, url, &part, hit, hit);
             finding.tags.extend(tags);
             finding.token_kind = Some(kind.clone());
             self.pending_machine_findings.push(finding);
@@ -6113,6 +6114,18 @@ mod tests {
         scan.set_probe_outcomes(vec![token_result("user", "jwt_kid_injection"); 3]);
         assert!(queued(&scan).is_empty());
         assert_eq!(scan.pending_machine_findings.len(), 6);
+        assert!(scan.pending_machine_findings.iter().all(|f| !f.confirmed));
+
+        // A recovered secret is proven: its record leads what a page worker guessed.
+        scan.queue.clear();
+        scan.probe_plan = plan();
+        scan.phase = Phase::Probing;
+        let secret = json!({
+            "vulnerable": true,
+            "findings": [{ "tag": "jwt_weak_secret", "severity": "critical", "status": "validated", "title": "secret recovered", "kind": "user" }],
+        });
+        scan.set_probe_outcomes(vec![Ok(secret.to_string())]);
+        assert!(scan.pending_machine_findings[6].confirmed);
     }
 
     #[test]
