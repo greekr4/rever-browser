@@ -1,7 +1,7 @@
 //! 대량 전송 (Intruder): a Burp-Intruder-style tool. Load one captured request,
-//! mark ONE position by wrapping a substring in `§…§`, give a payload list (one
-//! per line) or a numeric range, and the tool fires one request per payload
-//! through the SAME page-`fetch` path the Repeater uses (so it carries the tab's
+//! mark what varies by wrapping it in `§…§`, give a payload list (one per line) or
+//! a numeric range, and the tool fires one request per payload, in every marked place,
+//! through the SAME page-`fetch` path the Repeater uses (so it carries that tab's
 //! cookies/TLS). Results land in a sortable table; rows whose status or length
 //! differ from the majority are highlighted — the signal a tester looks for.
 //!
@@ -19,9 +19,15 @@ use rever_ui_repeater::text_area::TextArea;
 
 use crate::app::Browser;
 
-/// The position marker. A substring wrapped in a pair of these is replaced by
-/// each payload (Burp's `§`).
-pub(crate) const MARK: char = '§';
+/// The position markers, of which one tool uses one. Each substring wrapped in a pair of
+/// it is replaced by the payload. Burp's `§` comes first.
+const MARKS: [char; 4] = ['§', '¤', '¦', '†'];
+
+/// The marker for a request with this text: one that is no character of its own.
+pub(crate) fn mark_for(text: &str) -> char {
+    let free = MARKS.into_iter().find(|mark| !text.contains(*mark));
+    free.unwrap_or(MARKS[0])
+}
 
 /// How payloads are produced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,8 +61,14 @@ pub(crate) struct IntruderRow {
 /// The open 대량 전송 tool. The request/payload text and the numeric range live in
 /// their own input entities; `results` fill in as sends complete.
 pub(crate) struct Intruder {
-    /// The editable raw request, with `§…§` around the varied position.
+    /// The page that sent the captured request it was opened with. `None` without one.
+    pub source: Option<rever_ui_repeater::Source>,
+    /// The editable raw request, with `§…§` around each varied position.
     pub request: Entity<TextArea>,
+    /// What stands for `§` in it.
+    pub mark: char,
+    /// The captured form has LF alone between its parts ([`parse_editable`]).
+    pub lf_form: bool,
     /// Payload list, one per line (List mode).
     pub payloads: Entity<TextArea>,
     pub mode: PayloadMode,
@@ -73,9 +85,12 @@ pub(crate) struct Intruder {
 
 // ── overlay ──────────────────────────────────────────────────────────────────
 
-/// A small boxed input field, like the Decoder's.
-fn input_box(theme: &Theme, child: impl IntoElement) -> gpui::Div {
+/// A small boxed input field, like the Decoder's. A column, as a text area takes its height
+/// from the column it is in.
+pub(super) fn input_box(theme: &Theme, child: impl IntoElement) -> gpui::Div {
     div()
+        .flex()
+        .flex_col()
         .px(px(6.0))
         .py(px(4.0))
         .bg(theme.surface_2)
@@ -130,10 +145,10 @@ impl Browser {
                     .child(lang.t("intr.request")),
             )
             .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_dim)
-                    .child(lang.t("intr.markHint")),
+                div().text_size(px(11.0)).text_color(theme.text_dim).child(
+                    lang.t("intr.markHint")
+                        .replace(MARKS[0], &it.mark.to_string()),
+                ),
             )
             .child(
                 input_box(theme, it.request.clone())
@@ -278,11 +293,6 @@ impl Browser {
             .map(|&i| {
                 let r = &it.results[i];
                 let flagged = flags[i];
-                let status_text = if let Some(err) = &r.error {
-                    err.clone()
-                } else {
-                    r.status.to_string()
-                };
                 div()
                     .id(("intr-row", i))
                     .flex()
@@ -310,28 +320,17 @@ impl Browser {
                             .px(px(6.0))
                             .child(r.payload.clone()),
                     )
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .flex_none()
-                            .truncate()
-                            .px(px(6.0))
-                            .child(status_text),
-                    )
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .flex_none()
-                            .px(px(6.0))
-                            .child(r.length.to_string()),
-                    )
-                    .child(
-                        div()
-                            .w(px(70.0))
-                            .flex_none()
-                            .px(px(6.0))
-                            .child(format!("{}", r.ms)),
-                    )
+                    .map(|row| {
+                        let cell = |width: f32| div().w(px(width)).flex_none().px(px(6.0));
+                        match &r.error {
+                            // The whole reason, where the numbers of an answer would be.
+                            Some(error) => row.child(cell(330.0).child(error.clone())),
+                            None => row
+                                .child(cell(180.0).child(r.status.to_string()))
+                                .child(cell(80.0).child(r.length.to_string()))
+                                .child(cell(70.0).child(r.ms.to_string())),
+                        }
+                    })
                     .into_any_element()
             })
             .collect();
@@ -474,65 +473,107 @@ pub(crate) fn raw_from_stored(req: &StoredRequest) -> String {
         }
     }
     out.push('\n');
-    if let Some(body) = &req.request_post_data {
-        out.push_str(body);
+    if let Some(body) = req.request_text() {
+        out.push_str(&body);
     }
     out
 }
 
+/// The text the tool opens with for a captured request. One whose body the capture cut is
+/// another request, so the text says that in its place.
+pub(crate) fn opened_with(req: &StoredRequest) -> String {
+    match req.check_body_is_whole() {
+        Ok(()) => raw_from_stored(req),
+        Err(why) => format!("# {why}"),
+    }
+}
+
+/// A captured request as it is sent again without an edit in between: with the bytes of
+/// its body, also when they are no text.
+pub(crate) fn spec_from_stored(req: &StoredRequest) -> Result<RequestSpec, String> {
+    req.check_body_is_whole()?;
+    let head = raw_from_stored(&StoredRequest {
+        request_post_data: None,
+        ..req.clone()
+    });
+    let spec = parse_editable(&head, false)?;
+    Ok(match req.request_bytes().filter(|body| !body.is_empty()) {
+        Some(body) => spec.with_bytes(body.into_owned()),
+        None => spec,
+    })
+}
+
 /// Parse the editable text back into a `RequestSpec`. The first non-empty line is
 /// `METHOD URL`; following lines are `Name: Value` headers until a blank line;
-/// everything after the blank line is the body.
-pub(crate) fn parse_editable(text: &str) -> Result<RequestSpec, String> {
-    let mut lines = text.lines();
-    let request_line = lines
-        .by_ref()
-        .find(|line| !line.trim().is_empty())
+/// everything after the blank line is the body, byte for byte. The one exception is a form
+/// that was typed or pasted: the field has LF alone for it, and the parts stand between
+/// CRLF. `lf_form`: the form was captured with LF alone.
+pub(crate) fn parse_editable(text: &str, lf_form: bool) -> Result<RequestSpec, String> {
+    let mut rest = text;
+    let mut next_line = || {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        let there = !rest.is_empty();
+        rest = after;
+        there.then_some(line.trim())
+    };
+    let request_line = std::iter::from_fn(&mut next_line)
+        .find(|line| !line.is_empty())
         .ok_or("empty request")?;
     let (method, url) = request_line
-        .trim()
         .split_once(char::is_whitespace)
         .ok_or("request line must be 'METHOD URL'")?;
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("request line is missing a URL".to_owned());
-    }
     let mut headers = rever_core::traffic::Headers::new();
-    for line in lines.by_ref() {
-        if line.trim().is_empty() {
-            break;
-        }
+    while let Some(line) = next_line().filter(|line| !line.is_empty()) {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| format!("header line is not 'Name: Value': {line}"))?;
         headers.insert(name.trim().to_owned(), value.trim().to_owned());
     }
-    let body: String = lines.collect::<Vec<_>>().join("\n");
+    let mut body = rest.to_owned();
+    let parts = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value.to_ascii_lowercase().starts_with("multipart/")
+    });
+    if parts && !lf_form && !body.contains('\r') {
+        body = body.replace('\n', "\r\n");
+    }
+    // What a body that is no text shows for its bytes. The server would get other ones.
+    if body.contains('\u{fffd}') {
+        return Err("the body is not text, so it cannot be sent from here".to_owned());
+    }
     Ok(RequestSpec {
-        url: url.to_owned(),
-        method: method.trim().to_uppercase(),
+        url: url.trim().to_owned(),
+        method: method.to_uppercase(),
         headers,
         body: (!body.is_empty()).then_some(body),
+        binary_body: None,
     })
 }
 
-/// Replace the first `§…§` span (markers included) with `payload`. `None` when the
-/// text has no complete marker pair.
-pub(crate) fn apply_payload(template: &str, payload: &str) -> Option<String> {
-    let start = template.find(MARK)?;
-    let after = start + MARK.len_utf8();
-    let rel_end = template[after..].find(MARK)?;
-    let end = after + rel_end + MARK.len_utf8();
-    let mut out = String::with_capacity(template.len());
-    out.push_str(&template[..start]);
-    out.push_str(payload);
-    out.push_str(&template[end..]);
-    Some(out)
+/// Whether the body of a captured request has LF for each of its line ends.
+pub(crate) fn has_lf_body(req: &StoredRequest) -> bool {
+    let body = req.request_text();
+    body.is_some_and(|body| body.contains('\n') && !body.contains('\r'))
 }
 
-/// Whether the text carries a complete `§…§` marker pair.
-pub(crate) fn has_marker(text: &str) -> bool {
-    apply_payload(text, "").is_some()
+/// Replace every span between two of `mark` (markers included) with `payload`. `None` when
+/// the text has no complete marker pair.
+pub(crate) fn apply_payload(template: &str, mark: char, payload: &str) -> Option<String> {
+    let mut marks = template.match_indices(mark).map(|(at, _)| at);
+    let mut out = String::with_capacity(template.len());
+    let mut done = 0;
+    while let (Some(start), Some(end)) = (marks.next(), marks.next()) {
+        out.push_str(&template[done..start]);
+        out.push_str(payload);
+        done = end + mark.len_utf8();
+    }
+    // A last mark without its partner stays what it is.
+    (done > 0).then(|| out + &template[done..])
+}
+
+/// Whether the text carries a complete pair of `mark`.
+pub(crate) fn has_marker(text: &str, mark: char) -> bool {
+    apply_payload(text, mark, "").is_some()
 }
 
 /// The hard cap on how many payloads one run expands to, so a huge range or list
@@ -569,29 +610,23 @@ pub(crate) fn expand_range(from: i64, to: i64, step: i64) -> Vec<String> {
     out
 }
 
-/// Flag the rows whose status OR response length differs from the majority
-/// (mode) value — the anomaly a tester scans for. All-equal columns flag nothing;
-/// with fewer than three rows nothing is flagged (no reliable majority).
+/// Flag the rows whose status OR response length differs from the one that most rows have:
+/// the anomaly a tester scans for. A column without a value that more than half of the rows
+/// share flags nothing, and so do fewer than three rows.
 pub(crate) fn outlier_flags(rows: &[IntruderRow]) -> Vec<bool> {
-    if rows.len() < 3 {
-        return vec![false; rows.len()];
+    fn common<T: Ord + Copy>(mut values: Vec<T>) -> Option<T> {
+        values.sort_unstable();
+        // What more than half of them share is in the middle.
+        let middle = *values.get(values.len() / 2)?;
+        let count = values.iter().filter(|value| **value == middle).count();
+        (values.len() > 2 && 2 * count > values.len()).then_some(middle)
     }
-    let mode_of = |vals: &[i64]| -> Option<i64> {
-        use std::collections::HashMap;
-        let mut counts: HashMap<i64, usize> = HashMap::new();
-        for &v in vals {
-            *counts.entry(v).or_default() += 1;
-        }
-        counts.into_iter().max_by_key(|&(_, c)| c).map(|(v, _)| v)
-    };
-    let statuses: Vec<i64> = rows.iter().map(|r| i64::from(r.status)).collect();
-    let lengths: Vec<i64> = rows.iter().map(|r| r.length as i64).collect();
-    let status_mode = mode_of(&statuses);
-    let length_mode = mode_of(&lengths);
+    let status = common(rows.iter().map(|row| row.status).collect());
+    let length = common(rows.iter().map(|row| row.length).collect());
     rows.iter()
-        .map(|r| {
-            status_mode.is_some_and(|m| i64::from(r.status) != m)
-                || length_mode.is_some_and(|m| r.length as i64 != m)
+        .map(|row| {
+            status.is_some_and(|status| row.status != status)
+                || length.is_some_and(|length| row.length != length)
         })
         .collect()
 }
@@ -629,10 +664,32 @@ mod tests {
         }
     }
 
+    /// The box of a text area in a column of 200.
+    struct Boxed(Entity<TextArea>);
+
+    impl gpui::Render for Boxed {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::resolve(Default::default(), gpui::WindowAppearance::Light);
+            let field = input_box(&theme, self.0.clone()).flex_1().min_h(px(150.0));
+            div().h(px(200.0)).flex().flex_col().child(field)
+        }
+    }
+
+    #[gpui::test]
+    fn a_text_area_fills_its_box(cx: &mut gpui::TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| Boxed(cx.new(|cx| TextArea::new("METHOD URL", cx))));
+        cx.run_until_parked();
+        let field = view.read_with(cx, |view, _| view.0.clone());
+        let bounds = field.read_with(cx, |field, _| field.bounds()).unwrap();
+        // Without the padding and the border of the box.
+        assert_eq!(f32::from(bounds.size.height), 190.0);
+    }
+
     #[test]
     fn raw_round_trips_through_parse() {
         let raw = raw_from_stored(&stored());
-        let spec = parse_editable(&raw).unwrap();
+        let spec = parse_editable(&raw, false).unwrap();
         assert_eq!(spec.method, "POST");
         assert_eq!(spec.url, "http://localhost:3000/login?x=1");
         assert_eq!(
@@ -643,33 +700,113 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_a_bad_request_line() {
-        assert!(parse_editable("GET\n\n").is_err());
-        assert!(parse_editable("   \n").is_err());
+    fn a_request_whose_body_was_cut_is_not_there_to_send() {
+        let mut row = stored();
+        assert_eq!(opened_with(&row), raw_from_stored(&row));
+        row.request_post_data_truncated = Some(true);
+        let text = opened_with(&row);
+        assert!(text.starts_with("# the body of request") && !text.contains("admin"));
     }
 
     #[test]
-    fn apply_payload_replaces_the_marked_span_only() {
+    fn a_captured_body_goes_out_byte_for_byte_but_for_the_marked_places() {
+        let bodies = [
+            "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\none\ntwo\r\n--b--\r\n",
+            "--b\n\nhi\n--b--",
+            "\r\n\n a=1 \n\n",
+            "a\rb",
+            // A sign of its own is no mark.
+            "note=\u{a7} 312 BGB und \u{a7} 355 BGB, \u{a4}&",
+        ];
+        for body in bodies {
+            let mut row = stored();
+            let form = "multipart/form-data; boundary=b".to_owned();
+            row.request_headers = Some([("Content-Type".to_owned(), form)].into_iter().collect());
+            row.request_post_data = Some(body.to_owned());
+            let (raw, lf_form) = (raw_from_stored(&row), has_lf_body(&row));
+            let sent = parse_editable(&raw, lf_form).unwrap().body;
+            assert_eq!(sent.as_deref(), Some(body));
+            // The user marks two places of it.
+            let mark = mark_for(&raw);
+            let marked = raw.replacen("login", &format!("{mark}login{mark}"), 1);
+            let sent = apply_payload(&format!("{marked}{mark}x{mark}"), mark, "42").unwrap();
+            let spec = parse_editable(&sent, lf_form).unwrap();
+            assert_eq!(spec.url, "http://localhost:3000/42?x=1");
+            assert_eq!(spec.body, Some(format!("{body}42")));
+        }
+        assert_eq!(mark_for("GET http://h/"), '§');
+    }
+
+    #[test]
+    fn the_parts_of_a_typed_form_stand_between_crlf() {
+        let sent = |kind: &str| {
+            let text = format!("POST https://a.test/f\nContent-Type: {kind}\n\n--b\n\nhi\n--b--");
+            parse_editable(&text, false).unwrap().body
+        };
+        let form = sent("Multipart/form-data; boundary=b");
+        assert_eq!(form.as_deref(), Some("--b\r\n\r\nhi\r\n--b--"));
+        assert_eq!(sent("text/plain").as_deref(), Some("--b\n\nhi\n--b--"));
+    }
+
+    #[test]
+    fn a_binary_body_is_sent_as_its_bytes_or_not_at_all() {
+        let bytes = b"--b\r\nname=\"f\"\r\n\r\n\x89PNG\0\xff\r\n--b--";
+        let kept = rever_core::traffic::encode_request_body(bytes.to_vec());
+        let mut row = StoredRequest {
+            request_post_data: Some(kept.text),
+            request_post_data_base64: Some(kept.base64),
+            ..stored()
+        };
+        let spec = spec_from_stored(&row).unwrap();
+        assert_eq!(spec.body_bytes(), Some(&bytes[..]));
+        assert_eq!(spec.url, "http://localhost:3000/login?x=1");
+        // In the editor it is there to read, and it does not go out changed.
+        let raw = raw_from_stored(&row);
+        assert!(raw.contains("name=\"f\""), "{raw}");
+        assert!(parse_editable(&raw, false).is_err());
+        row.request_post_data_truncated = Some(true);
+        assert!(spec_from_stored(&row).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_a_bad_request_line() {
+        for bad in ["GET\n\n", "   \n", "", "GET http://h/\nno header\n\n"] {
+            assert!(parse_editable(bad, false).is_err(), "{bad:?}");
+        }
+        let bare = parse_editable("\n get http://h/ ", false).unwrap();
+        assert_eq!(
+            (bare.method.as_str(), bare.url.as_str()),
+            ("GET", "http://h/")
+        );
+    }
+
+    #[test]
+    fn apply_payload_replaces_every_marked_span_and_nothing_else() {
         let t = "POST http://h/\n\n{\"u\":\"§admin§\"}";
         assert_eq!(
-            apply_payload(t, "root"),
+            apply_payload(t, '§', "root"),
             Some("POST http://h/\n\n{\"u\":\"root\"}".into())
         );
         // A marked position in the URL works too.
         let u = "GET http://h/user/§1§?x=1\n\n";
         assert_eq!(
-            apply_payload(u, "99"),
+            apply_payload(u, '§', "99"),
             Some("GET http://h/user/99?x=1\n\n".into())
         );
+        let two = apply_payload("user=§a§&pass=§b§&note=", '§', "x§y");
+        assert_eq!(two.as_deref(), Some("user=x§y&pass=x§y&note="));
+        // A mark without its partner stays what it is.
+        let lone = apply_payload("a=§1§&law=§ 5", '§', "2");
+        assert_eq!(lone.as_deref(), Some("a=2&law=§ 5"));
     }
 
     #[test]
     fn apply_payload_is_none_without_a_marker_pair() {
-        assert!(apply_payload("GET http://h/\n\nno marker", "x").is_none());
+        assert!(apply_payload("GET http://h/\n\nno marker", '§', "x").is_none());
         // A single marker is not a pair.
-        assert!(apply_payload("GET http://h/§only\n\n", "x").is_none());
-        assert!(has_marker("a §x§ b"));
-        assert!(!has_marker("a b"));
+        assert!(apply_payload("GET http://h/§only\n\n", '§', "x").is_none());
+        assert!(has_marker("a §x§ b", '§'));
+        assert!(!has_marker("a b", '§'));
     }
 
     #[test]
@@ -708,6 +845,23 @@ mod tests {
         assert_eq!(outlier_flags(&rows), [false, false, true]);
         // Fewer than three rows: no reliable majority, nothing flagged.
         assert_eq!(outlier_flags(&[row(200, 1), row(500, 2)]), [false, false]);
+        assert!(outlier_flags(&[]).is_empty());
+    }
+
+    #[test]
+    fn without_a_clear_majority_there_are_no_outliers() {
+        // Every answer has a length of its own. The status alone tells one from the others.
+        let mut rows: Vec<IntruderRow> = (0..9).map(|n| row(200, 100 + n)).collect();
+        assert!(!outlier_flags(&rows).contains(&true));
+        rows[4].status = 500;
+        let flagged = |rows: &[IntruderRow]| -> Vec<usize> {
+            let flags = outlier_flags(rows).into_iter().enumerate();
+            flags.filter(|(_, flag)| *flag).map(|(at, _)| at).collect()
+        };
+        assert_eq!(flagged(&rows), [4]);
+        // Two statuses tie, and half of the rows is not most of them.
+        let tie = [row(200, 1), row(403, 1), row(200, 1), row(403, 1)];
+        assert!(flagged(&tie).is_empty());
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! auth-bearing headers (Cookie, Authorization, User-Agent, Referer, Origin)
 //! that carry the session, and drop only the few headers the client must own.
 
-use rever_core::traffic::{Headers, StoredRequest, TrafficStore};
+use std::borrow::Cow;
+
+use rever_core::traffic::{Headers, StoredRequest, TrafficStore, body_bytes};
 use serde_json::Value;
 
 /// The safe subset of repeater.ts's `RepeaterModifications`: field overrides a
@@ -34,6 +36,51 @@ pub struct RequestSpec {
     pub method: String,
     pub headers: Headers,
     pub body: Option<String>,
+    /// The bytes behind a `body` that is no text: `body` has U+FFFD for them then, for a
+    /// check to read. They go out as long as it is left as it was.
+    pub binary_body: Option<Vec<u8>>,
+}
+
+impl RequestSpec {
+    /// The bytes that go out as the body.
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        match &self.binary_body {
+            Some(bytes) if !self.has_new_body() => Some(bytes),
+            _ => self.body.as_deref().map(str::as_bytes),
+        }
+    }
+
+    /// Whether a check put a text of its own in the place of the captured bytes.
+    fn has_new_body(&self) -> bool {
+        self.binary_body
+            .as_deref()
+            .is_some_and(|bytes| self.body.as_deref() != Some(&*String::from_utf8_lossy(bytes)))
+    }
+
+    /// The headers that go out: a new body is not in the encoding the captured one had.
+    pub fn sent_headers(&self) -> impl Iterator<Item = (&String, &String)> {
+        let new_body = self.has_new_body();
+        let headers = self.headers.iter();
+        headers
+            .filter(move |(name, _)| !(new_body && name.eq_ignore_ascii_case("content-encoding")))
+    }
+
+    /// This request with these bytes as its body.
+    pub fn with_bytes(self, bytes: Vec<u8>) -> Self {
+        Self {
+            body: Some(String::from_utf8_lossy(&bytes).into_owned()),
+            binary_body: Some(bytes),
+            ..self
+        }
+    }
+
+    /// This request with a body as an editor holds it: text, or the base64 of the bytes.
+    pub fn with_body(self, body: Option<String>, base64: bool) -> Result<Self, String> {
+        match body {
+            Some(body) if base64 => Ok(self.with_bytes(body_bytes(&body, true)?.into_owned())),
+            body => Ok(Self { body, ..self }),
+        }
+    }
 }
 
 /// Headers `reqwest` sets itself; a stale captured copy would contradict the
@@ -83,6 +130,7 @@ pub fn replay_spec(
             .filter(|(name, _)| !client_owned(name))
             .collect(),
         body,
+        binary_body: None,
     }
 }
 
@@ -125,7 +173,25 @@ pub fn build_request_spec(
     if mods.is_none_or(|m| m.body.is_none()) {
         stored.check_body_is_whole()?;
     }
+    Ok(spec_of(stored, mods))
+}
 
+/// [`build_request_spec`] of a captured request for a tool that never sends its body: it
+/// sends none or one of its own. So a body the store cut or left out is no error here, and
+/// what is there of it comes along to read.
+pub fn build_spec_ignoring_body(
+    store: &TrafficStore,
+    request_id: &str,
+) -> Result<RequestSpec, String> {
+    base_request(store, Some(request_id), None).map(|stored| spec_of(stored, None))
+}
+
+fn spec_of(stored: StoredRequest, mods: Option<&Mods>) -> RequestSpec {
+    let captured_body = mods.is_none_or(|m| m.body.is_none());
+    let binary_body = match stored.request_post_data_base64 {
+        Some(true) if captured_body => stored.request_bytes().map(Cow::into_owned),
+        _ => None,
+    };
     let url = mods.and_then(|m| m.url.clone()).unwrap_or(stored.url);
     let method = mods
         .and_then(|m| m.method.clone())
@@ -139,9 +205,11 @@ pub fn build_request_spec(
         .as_ref()
         .map(keep_client_safe)
         .unwrap_or_default();
-    // A captured body is stored as text, so neither that text nor a body a caller puts
-    // in its place is in the encoding the capture names. One set below is sent.
-    remove_ci(&mut headers, "content-encoding");
+    // A text is not in the encoding the capture names, whether it was captured or a caller
+    // puts it there. The bytes of a captured body are. One set below is sent.
+    if binary_body.is_none() {
+        remove_ci(&mut headers, "content-encoding");
+    }
 
     if let Some(remove) = mods.and_then(|m| m.remove_headers.as_ref()) {
         for name in remove {
@@ -161,15 +229,19 @@ pub fn build_request_spec(
     let body = match mods.map(|m| &m.body) {
         Some(Some(body)) => body.clone(),
         // Modifications without `body` leave the captured body alone.
-        Some(None) | None => stored.request_post_data,
+        Some(None) | None => match &binary_body {
+            Some(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            None => stored.request_post_data,
+        },
     };
 
-    Ok(RequestSpec {
+    RequestSpec {
         url,
         method,
         headers,
         body,
-    })
+        binary_body,
+    }
 }
 
 /// A `§` marker typed into a page URL is captured percent-encoded (`%c2%a7`,
@@ -187,6 +259,7 @@ pub fn restore_marker(spec: RequestSpec) -> RequestSpec {
             .map(|(name, value)| (name.clone(), restore_in(value)))
             .collect(),
         body: spec.body.as_deref().map(restore_in),
+        binary_body: spec.binary_body,
     }
 }
 
@@ -360,6 +433,61 @@ mod tests {
     }
 
     #[test]
+    fn a_captured_binary_body_stays_bytes_until_a_caller_replaces_it() {
+        let bytes = b"\x1f\x8b\x08\0gzip\xff";
+        let kept = rever_core::traffic::encode_request_body(bytes.to_vec());
+        let mut store = TrafficStore::default();
+        let patch = RequestPatch {
+            request_id: "r1".to_owned(),
+            url: Some("https://api.example.com/v1/x".to_owned()),
+            method: Some("POST".to_owned()),
+            request_headers: Some(headers(&[("Content-Encoding", "gzip")])),
+            request_post_data: Some(kept.text),
+            request_post_data_base64: Some(kept.base64),
+            ..RequestPatch::default()
+        };
+        store.upsert(patch, 1);
+        let spec = |mods: Value| build_request_spec(&store, Some("r1"), parse_mods(&mods).as_ref());
+        let captured = spec(json!({ "method": "PUT" })).unwrap();
+        assert_eq!(captured.body_bytes(), Some(&bytes[..]));
+        // The bytes are in the encoding the capture names. A new text is not.
+        assert_eq!(captured.headers, headers(&[("Content-Encoding", "gzip")]));
+        assert_eq!(restore_marker(captured.clone()), captured);
+        let given = spec(json!({ "body": "{}" })).unwrap();
+        assert_eq!(given.body_bytes(), Some(&b"{}"[..]));
+        assert!(given.binary_body.is_none() && given.headers.is_empty());
+        let cleared = spec(json!({ "body": null })).unwrap();
+        assert_eq!(cleared.body_bytes(), None);
+        // A check reads what is text in it. One that sets a body of its own, or none, sends
+        // that, and not in the encoding of the captured one.
+        assert!(captured.body.as_deref().unwrap().contains("gzip"));
+        assert_eq!(captured.sent_headers().count(), 1);
+        for body in [Some("payload"), None] {
+            let check = RequestSpec {
+                body: body.map(str::to_owned),
+                ..captured.clone()
+            };
+            assert_eq!(check.body_bytes(), body.map(str::as_bytes));
+            assert_eq!(check.sent_headers().count(), 0);
+        }
+    }
+
+    #[test]
+    fn the_base64_of_an_editor_goes_out_as_its_bytes() {
+        let spec =
+            |body: &str, base64| RequestSpec::default().with_body(Some(body.to_owned()), base64);
+        assert_eq!(
+            spec("iVD/", true).unwrap().body_bytes(),
+            Some(&b"\x89P\xff"[..])
+        );
+        assert_eq!(
+            spec("iVD/", false).unwrap().body_bytes(),
+            Some(&b"iVD/"[..])
+        );
+        assert!(spec("no base64!", true).is_err());
+    }
+
+    #[test]
     fn replay_spec_keeps_session_headers_and_drops_client_owned_ones() {
         let typed = [
             ("Host", "captured.example"),
@@ -471,6 +599,7 @@ mod tests {
             method: "GET".to_owned(),
             headers: headers(&[("X-Mark", "%C2%A7")]),
             body: Some("b=%c2%A7".to_owned()),
+            binary_body: None,
         };
         let restored = restore_marker(spec);
         assert_eq!(restored.url, "https://x.test/a?q=§");

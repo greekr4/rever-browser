@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 use url::{Url, form_urlencoded};
 
 use crate::cli_spec::{
-    CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions, Record,
-    compile_shaped, fetched_asset, fold_values, observed, path_params, slugify, stored_effect,
+    BodyKind, CapturedCall, CliBody, CliCommand, CliEffect, CliParam, CliParamKind, CompileOptions,
+    Record, compile_shaped, fetched_asset, fold_values, observed, path_params, slugify,
     template_of,
 };
 use crate::messages::Messages;
@@ -36,6 +36,9 @@ pub struct ShelfRequest {
     pub headers: Record<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// `body` is the base64 of a body that is no text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_base64: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,10 +106,12 @@ impl ShelfEndpoint {
                 kind,
                 messages: None,
                 also_called: false,
-                also_scripted: false,
                 multipart: false,
+                upload_fields: Record::default(),
+                body_types: Default::default(),
                 params: path_params(&path),
                 path,
+                origin: None,
                 effect: CliEffect::Unknown,
                 desc: String::new(),
                 evidence_request_ids: Vec::new(),
@@ -129,7 +134,7 @@ impl ShelfEndpoint {
 
     /// A request to start from when no captured call is at hand: the path template on
     /// the base URL, every known query field without a value, and a body holding every
-    /// known field at the empty value of its kind.
+    /// known field at the empty value of a type it was seen with, a text before a number.
     pub fn skeleton(&self, base_url: &str) -> ShelfRequest {
         let command = &self.command;
         let empty_pairs = |fields: &Record<CliParam>| {
@@ -151,23 +156,24 @@ impl ShelfEndpoint {
             let object: Map<String, Value> = fields
                 .iter()
                 .map(|(name, param)| {
-                    let empty = match param.kind {
-                        CliParamKind::String => Value::from(""),
-                        CliParamKind::Int => Value::from(0),
-                        CliParamKind::Bool => Value::from(false),
-                        CliParamKind::Object => Value::Object(Map::new()),
-                        CliParamKind::Array => Value::Array(Vec::new()),
+                    let empty = match param.seen().iter().next() {
+                        Some(CliParamKind::String) | None => Value::from(""),
+                        Some(CliParamKind::Int) => Value::from(0),
+                        Some(CliParamKind::Bool) => Value::from(false),
+                        Some(CliParamKind::Object) => Value::Object(Map::new()),
+                        Some(CliParamKind::Array) => Value::Array(Vec::new()),
+                        Some(CliParamKind::Null) => Value::Null,
                     };
                     (name.clone(), empty)
                 })
                 .collect();
             (
-                Some("application/json"),
+                Some(command.content_type(BodyKind::Json)),
                 Some(Value::Object(object).to_string()),
             )
         } else if let Some(fields) = form {
             (
-                Some("application/x-www-form-urlencoded"),
+                Some(command.content_type(BodyKind::Form)),
                 Some(empty_pairs(&fields)),
             )
         } else {
@@ -181,6 +187,7 @@ impl ShelfEndpoint {
                 .into_iter()
                 .collect(),
             body,
+            body_base64: false,
         }
     }
 
@@ -214,8 +221,11 @@ impl ShelfEndpoint {
 
     fn merge(&mut self, newer: CliCommand) {
         let answers = self.command.answers() || newer.answers();
-        let scripted = |command: &CliCommand| command.also_scripted || !command.routed();
-        let scripted = scripted(&self.command) || scripted(&newer);
+        let mut body_types = self.command.sent_as();
+        for (media, kinds) in newer.sent_as() {
+            let known = body_types.entry(media).or_default();
+            *known = known.with(kinds);
+        }
         if let Some(messages) = newer.messages {
             self.note_messages(messages);
         }
@@ -223,8 +233,10 @@ impl ShelfEndpoint {
         command.kind = command.kind.max(newer.kind);
         command.also_called = command.kind.is_open_ended() && answers;
         command.multipart |= newer.multipart;
+        for (name, file) in newer.upload_fields {
+            *command.upload_fields.entry(name).or_default() |= file;
+        }
         union(&mut command.query, newer.query);
-        command.also_scripted = scripted && command.routed();
         union(&mut command.headers, newer.headers);
         for (name, value) in newer.fixed_headers {
             command.fixed_headers.entry(name).or_insert(value);
@@ -238,6 +250,7 @@ impl ShelfEndpoint {
             union_optional(&mut known.json, body.json);
             union_optional(&mut known.form, body.form);
         }
+        command.set_body_types(body_types);
         for pointer in newer.response_pointers {
             if command.response_pointers.len() < MAX_POINTERS
                 && !command.response_pointers.contains(&pointer)
@@ -251,18 +264,21 @@ impl ShelfEndpoint {
             }
         }
         command.session_headers.sort();
-        // One observed write is enough: a later read-looking call never clears it.
-        if newer.effect == CliEffect::Write {
-            command.effect = CliEffect::Write;
+        // One observed write is enough: a later read-looking call never clears it. And one
+        // that nobody could judge is no read.
+        if newer.effect != CliEffect::Read && command.effect != CliEffect::Write {
+            command.effect = newer.effect;
         }
         command.evidence_request_ids = newer.evidence_request_ids;
     }
 }
 
-/// Adds the fields `into` lacks. A field it has keeps its kind.
+/// Adds the fields `into` lacks, and the types a field of both was seen with in `from`.
 fn union(into: &mut Record<CliParam>, from: Record<CliParam>) {
     for (name, param) in from {
-        into.entry(name).or_insert(param);
+        into.entry(name)
+            .and_modify(|known| known.see(param))
+            .or_insert(param);
     }
 }
 
@@ -513,6 +529,8 @@ impl ShelfSite {
     /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
     /// route joins the one it belongs to, and a saved request follows it. The older one
     /// also read the parts of a multipart form as fields, whose names hold line breaks.
+    /// The effect of a command stays what the record says: the record does not say what the
+    /// calls were it was judged on, and a write that loads as a read runs unasked.
     pub fn tidy(&mut self) {
         let mut moved: Vec<(String, String, String)> = Vec::new();
         for mut endpoint in std::mem::take(&mut self.endpoints) {
@@ -534,12 +552,6 @@ impl ShelfSite {
                 if form.is_empty() {
                     command.body = command.body.take().filter(|body| body.json.is_some());
                 }
-            }
-            // The record does not say more of the script's own call, so what was judged stays.
-            if !command.also_scripted {
-                let query: Vec<&str> = command.query.keys().map(String::as_str).collect();
-                command.effect =
-                    stored_effect(&command.method, &command.path, &query, command.effect);
             }
             let path = template_of(&command.path);
             if path != command.path {
@@ -1195,6 +1207,52 @@ mod tests {
                 Some(r#"{"title":"","done":false,"count":0}"#),
             )
         );
+        let mut endpoint = shelf.sites()[0].endpoints[0].clone();
+        let mut saved = serde_json::to_value(&endpoint.command).expect("serializes");
+        saved["bodyTypes"] = serde_json::json!({ "application/vnd.api+json": ["object"] });
+        endpoint.command = serde_json::from_value(saved).expect("reads");
+        assert_eq!(
+            endpoint.skeleton("https://a.test").headers["Content-Type"],
+            "application/vnd.api+json"
+        );
+    }
+
+    #[test]
+    fn a_later_capture_adds_the_media_types_and_the_upload_fields_it_saw() {
+        let mut shelf = Shelf::default();
+        let mut send = |now: u64, content_type: &str, body: &str| {
+            let mut post = call(&now.to_string(), "POST", "https://a.test/items");
+            let header = ("Content-Type".to_owned(), content_type.to_owned());
+            post.request_headers = Some([header].into_iter().collect());
+            post.request_post_data = Some(body.to_owned());
+            shelf.ingest(&[post], now);
+            let command = &shelf.sites()[0].endpoints[0].command;
+            let saved = serde_json::to_value(command).expect("serializes");
+            ["bodyTypes", "uploadFields"].map(|key| saved[key].clone())
+        };
+        let nothing = Value::Null;
+        let fields = r#"{"a":1}"#;
+        assert_eq!(
+            send(1_000, "application/json", fields),
+            [nothing.clone(), nothing.clone()]
+        );
+        let both = serde_json::json!({ "application/json": ["object"], "text/plain": ["object"] });
+        assert_eq!(
+            send(2_000, "text/plain", fields),
+            [both.clone(), nothing.clone()]
+        );
+        let part = |head: &str| {
+            format!("--x\r\nContent-Disposition: form-data; {head}\r\n\r\n1\r\n--x--\r\n")
+        };
+        let form = "multipart/form-data; boundary=x";
+        assert_eq!(
+            send(3_000, form, &part("name=\"photo\"")),
+            [both.clone(), serde_json::json!({ "photo": false })]
+        );
+        assert_eq!(
+            send(4_000, form, &part("name=\"photo\"; filename=\"a.png\"")),
+            [both, serde_json::json!({ "photo": true })]
+        );
     }
 
     #[test]
@@ -1290,6 +1348,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             body: None,
+            body_base64: false,
         }
     }
 
@@ -1514,6 +1573,80 @@ mod tests {
         assert_eq!(reloaded, expected);
     }
 
+    /// A page first sends a field as null and later with a value, in two refreshes of the
+    /// Client tab and in two sessions.
+    #[test]
+    fn a_field_that_was_null_first_takes_the_type_of_a_later_call() {
+        let post = |id: &str, body: &str| CapturedCall {
+            request_post_data: Some(body.to_owned()),
+            ..call(id, "POST", "https://a.test/items")
+        };
+        let types = |shelf: &Shelf| -> Vec<String> {
+            let body = shelf.sites()[0].endpoints[0].command.body.clone();
+            let fields = body.and_then(|body| body.json).expect("a JSON body");
+            let line = |(name, param): (&String, &CliParam)| format!("{name} {}", param.seen());
+            fields.iter().map(line).collect()
+        };
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[post("1", r#"{"parent":null,"filter":null}"#)], 1_000);
+        assert_eq!(types(&shelf), ["parent null", "filter null"]);
+        let skeleton = shelf.sites()[0].endpoints[0].skeleton("https://a.test");
+        assert_eq!(
+            skeleton.body.as_deref(),
+            Some(r#"{"parent":null,"filter":null}"#)
+        );
+        let file = serde_json::to_string(shelf.sites()).unwrap();
+        let mut shelf = Shelf::from_saved(serde_json::from_str(&file).unwrap());
+        shelf.ingest(&[post("2", r#"{"parent":12,"filter":{"tag":"a"}}"#)], 2_000);
+        let known = ["parent int|null", "filter object|null"];
+        assert_eq!(types(&shelf), known);
+        shelf.ingest(&[post("3", r#"{"parent":13}"#)], 3_000);
+        assert_eq!(types(&shelf), known);
+    }
+
+    /// A Rever before 0.3.9 does not know `types`. What is left of a file without them is a
+    /// file it reads, with a type of its own for each field.
+    #[test]
+    fn an_older_rever_reads_a_file_with_the_types_of_a_field() {
+        fn without_types(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    map.shift_remove("types");
+                    map.values_mut().for_each(without_types);
+                }
+                Value::Array(items) => items.iter_mut().for_each(without_types),
+                _ => {}
+            }
+        }
+        let mut shelf = Shelf::default();
+        for (id, body) in [
+            ("1", r#"{"parent":null,"n":1,"only":null}"#),
+            ("2", r#"{"parent":12,"n":"a"}"#),
+        ] {
+            let mut post = call(id, "POST", &format!("https://a.test/items?page={id}"));
+            post.request_post_data = Some(body.to_owned());
+            shelf.ingest(&[post], 1_000);
+        }
+        let mut file = serde_json::to_value(&shelf.sites()[0]).unwrap();
+        let body = |file: &Value| file["endpoints"][0]["command"]["body"]["json"].clone();
+        let field = |kind: &str| serde_json::json!({ "kind": kind, "required": false });
+        let mut parent = field("int");
+        parent["types"] = serde_json::json!(["int", "null"]);
+        assert_eq!(body(&file)["parent"], parent);
+        // A field with one type is written as before.
+        let query = file["endpoints"][0]["command"]["query"].clone();
+        assert_eq!(query, serde_json::json!({ "page": field("int") }));
+
+        without_types(&mut file);
+        assert_eq!(
+            body(&file),
+            serde_json::json!({ "parent": field("int"), "n": field("int"), "only": field("string") })
+        );
+        let read: ShelfSite = serde_json::from_value(file).unwrap();
+        assert_eq!(read.endpoints.len(), 1);
+        assert_eq!(read.endpoints[0].calls, 2);
+    }
+
     #[test]
     fn a_saved_shelf_drops_the_parts_of_a_multipart_form_read_as_fields() {
         let mut shelf = Shelf::default();
@@ -1645,32 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reloaded_get_marked_write_by_a_page_word_is_a_read_again() {
-        let mut shelf = Shelf::default();
-        shelf.ingest(
-            &[
-                call("1", "GET", "https://a.test/portfolio/create"),
-                call("2", "GET", "https://a.test/users/delete"),
-                call("3", "GET", "https://a.test/login?_rsc=1a2b3"),
-                call("4", "GET", "https://a.test/login/device?code=1a2b3"),
-            ],
-            1_000,
-        );
-        let mut site = shelf.sites()[0].clone();
-        for endpoint in &mut site.endpoints {
-            endpoint.command.effect = CliEffect::Write;
-        }
-        let reloaded = Shelf::from_saved(vec![site]);
-        let effects: Vec<CliEffect> = reloaded.sites()[0]
-            .endpoints
-            .iter()
-            .map(|e| e.command.effect)
-            .collect();
-        let (read, write) = (CliEffect::Read, CliEffect::Write);
-        assert_eq!(effects, [read, write, read, write]);
-    }
-
-    #[test]
     fn a_write_of_a_page_a_script_sent_too_is_a_write_after_a_reload() {
         let page = call("1", "GET", "https://a.test/login?_rsc=1a2b3");
         for own in ["https://a.test/login", "https://a.test/login?next=/home"] {
@@ -1694,15 +1801,74 @@ mod tests {
                 assert_eq!(login.effect, CliEffect::Write, "{captures:?}");
             }
         }
-        // Only the router fetched it: no word of a script in the file, as in an old one.
+    }
+
+    /// What the file of 0.3.7 says of a page of the router: a query made it a write, sent by
+    /// the router or by a script. The file does not say which.
+    #[test]
+    fn a_command_keeps_the_effect_its_file_has() {
         let mut shelf = Shelf::default();
-        shelf.ingest(&[page], 1_000);
-        let saved = serde_json::to_string(shelf.sites()).unwrap();
-        assert!(!saved.contains("alsoScripted"), "{saved}");
-        let old = saved.replace(r#""effect":"read""#, r#""effect":"write""#);
-        assert_ne!(old, saved);
-        let shelf = Shelf::from_saved(serde_json::from_str(&old).unwrap());
-        let login = &shelf.sites()[0].endpoints[0].command;
-        assert_eq!(login.effect, CliEffect::Read);
+        shelf.ingest(
+            &[
+                call("1", "GET", "https://a.test/login?_rsc=1a2b3"),
+                call(
+                    "2",
+                    "GET",
+                    "https://a.test/checkout?_rsc=1a2b3&next=%2Fhome",
+                ),
+                call("3", "GET", "https://a.test/posts/create"),
+                call("4", "GET", "https://a.test/cart/add/"),
+                call("5", "GET", "https://a.test/_next/data/b1/login.json"),
+                call("6", "HEAD", "https://a.test/files/7"),
+                call("7", "TRACE", "https://a.test/files/7"),
+            ],
+            1_000,
+        );
+        for effect in [CliEffect::Write, CliEffect::Unknown, CliEffect::Read] {
+            let mut site = shelf.sites()[0].clone();
+            assert_eq!(site.endpoints.len(), 7);
+            for endpoint in &mut site.endpoints {
+                endpoint.command.effect = effect;
+            }
+            let file = serde_json::to_string(&site).unwrap();
+            let mut loaded = Shelf::from_saved(vec![serde_json::from_str(&file).unwrap()]);
+            let effects = |shelf: &Shelf| -> Vec<CliEffect> {
+                let endpoints = shelf.sites()[0].endpoints.iter();
+                endpoints.map(|endpoint| endpoint.command.effect).collect()
+            };
+            assert_eq!(effects(&loaded), [effect; 7]);
+            // The router comes by again. That says nothing of what a script did before.
+            if effect == CliEffect::Write {
+                let again = call("8", "GET", "https://a.test/login?_rsc=9f8e7");
+                loaded.ingest(&[again], 2_000);
+                assert_eq!(effects(&loaded), [effect; 7]);
+            }
+        }
+    }
+
+    /// Two records of one route in a file: the stricter word of the two counts.
+    #[test]
+    fn joined_records_are_never_more_of_a_read_than_one_of_them() {
+        use CliEffect::{Read, Unknown, Write};
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[call("1", "GET", "https://a.test/posts/41")], 1_000);
+        for (first, second, joined) in [
+            (Read, Unknown, Unknown),
+            (Unknown, Read, Unknown),
+            (Unknown, Write, Write),
+            (Write, Unknown, Write),
+            (Write, Read, Write),
+            (Read, Read, Read),
+        ] {
+            let mut site = shelf.sites()[0].clone();
+            let mut other = site.endpoints[0].clone();
+            site.endpoints[0].command.effect = first;
+            other.command.effect = second;
+            other.command.path = "/posts/42".to_owned();
+            site.endpoints.push(other);
+            site.tidy();
+            assert_eq!(site.endpoints.len(), 1);
+            assert_eq!(site.endpoints[0].command.effect, joined, "{first} {second}");
+        }
     }
 }

@@ -5,10 +5,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, BoxShadow, Context, Div, ElementId, Entity, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, Rgba, SharedString, Stateful, Window, deferred, div, point, prelude::*, px,
-    relative, rgb, rgba,
+    AnyElement, AnyView, App, BoxShadow, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, Window, deferred, div, point,
+    prelude::*, px, relative, rgb, rgba,
 };
+use rever_core::kept_list::KeptList;
+use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 
@@ -148,6 +150,30 @@ pub(crate) fn fill(template: &str, vars: &[(&str, &str)]) -> String {
         out = replace_all_js(&out, &format!("{{{name}}}"), value);
     }
     out
+}
+
+/// A line for each saved entry that cannot be read, by its name: nobody shall think that it
+/// is gone.
+pub(crate) fn unread_lines(names: Vec<String>, lang: Lang, t: &Tokens) -> Vec<AnyElement> {
+    let line = |(index, name): (usize, String)| {
+        text(11.0)
+            .flex_none()
+            .debug_selector(move || format!("unread-{index}"))
+            .text_color(t.error)
+            .child(html_text(&fill(
+                lang.t("kept.unread"),
+                &[("name", name.as_str())],
+            )))
+            .into_any_element()
+    };
+    names.into_iter().enumerate().map(line).collect()
+}
+
+/// Why nothing runs of a list with an entry that cannot be read: the others alone would do
+/// something else.
+pub(crate) fn unread_run(kept: &KeptList, lang: Lang) -> String {
+    let name = kept.unread().into_iter().next().unwrap_or_default();
+    fill(lang.t("kept.unreadRun"), &[("name", name.as_str())])
 }
 
 /// Text for a one-line slot. `white-space: nowrap` lays line breaks out as spaces;

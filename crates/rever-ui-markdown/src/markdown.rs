@@ -2633,6 +2633,17 @@ mod selection_tests {
         text: &'static str,
         width: f32,
     ) -> (u64, &'a mut VisualTestContext) {
+        let (_, cx) = open_view(cx, id, text, width);
+        (crate::selection::key(&ElementId::from(id)), cx)
+    }
+
+    /// [`open_as`] for a test that changes the message.
+    fn open_view<'a>(
+        cx: &'a mut TestAppContext,
+        id: &'static str,
+        text: &'static str,
+        width: f32,
+    ) -> (gpui::Entity<Host>, &'a mut VisualTestContext) {
         // The app binds this at startup before any window opens.
         cx.update(|cx: &mut gpui::App| {
             cx.bind_keys([gpui::KeyBinding::new(
@@ -2641,11 +2652,13 @@ mod selection_tests {
                 Some("MarkdownSelection"),
             )]);
         });
-        let (_view, cx) = cx.add_window_view(|_window: &mut Window, _cx: &mut Context<Host>| {
-            Host { id, text, width }
+        let (view, cx) = cx.add_window_view(|_window: &mut Window, _cx: &mut Context<Host>| Host {
+            id,
+            text,
+            width,
         });
         cx.run_until_parked();
-        (crate::selection::key(&ElementId::from(id)), cx)
+        (view, cx)
     }
 
     fn drag(cx: &mut VisualTestContext, start: Point<gpui::Pixels>, end: Point<gpui::Pixels>) {
@@ -2806,6 +2819,62 @@ mod selection_tests {
                 Some(expected),
                 "dragging across {source:?}"
             );
+        }
+    }
+
+    /// The stars of a bold text go once its end is written, and what follows them moves.
+    #[gpui::test]
+    fn a_selection_ends_when_the_reply_changes_its_text(cx: &mut TestAppContext) {
+        for (id, before, after, from, to, kept) in [
+            (
+                "moved-korean",
+                "이 값은 **중요",
+                "이 값은 **중요**",
+                7,
+                9,
+                None,
+            ),
+            ("moved-ascii", "a **bold", "a **bold**", 4, 8, None),
+            (
+                "grown",
+                "이 값은 **중",
+                "이 값은 **중요",
+                0,
+                4,
+                Some("이 값은"),
+            ),
+            (
+                "in-front",
+                "이 값은 **중요",
+                "이 값은 **중요**",
+                0,
+                1,
+                Some("이"),
+            ),
+        ] {
+            let owner = crate::selection::key(&ElementId::from(id));
+            let (view, cx) = open_view(cx, id, before, 600.0);
+            let carets = crate::selection::carets(owner);
+            // A pixel short of a caret still selects the glyph before it.
+            drag(
+                cx,
+                on(&carets, from),
+                carets[to] + gpui::point(px(-1.0), px(2.0)),
+            );
+            assert!(crate::selection::selected_text(owner).is_some(), "{id}");
+            view.update(cx, |host, cx| {
+                host.text = after;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                crate::selection::highlight(owner).is_empty(),
+                kept.is_none(),
+                "{id}"
+            );
+            cx.simulate_keystrokes("cmd-c");
+            let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(clipboard.as_deref(), kept, "{id}");
         }
     }
 

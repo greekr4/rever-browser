@@ -1161,6 +1161,20 @@ window.first = "loaded";
         assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
         assert_eq!(finder.go_on(page), "Ok(Null)");
 
+        // A form gives its fields for the names of what every node has.
+        page.open(
+            "<!doctype html><form>In the form<input name=localName><input name=childNodes>\
+            <input name=parentElement><p>In the note</p><input name=parentNode>\
+            <input name=nodeType></form><script>window.first = 'loaded'</script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        for piece in [PIECE, 0] {
+            let mut finder = Finder::new(piece);
+            assert_eq!(finder.find(page, "in the form", 0), (1, 1));
+            assert_eq!(finder.find(page, "in the note", 0), (1, 1));
+            finder.end(page, "in the note");
+        }
+
         finds_what_is_there_at_the_end_of_a_search_in_pieces(page);
     }
 

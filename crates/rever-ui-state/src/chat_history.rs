@@ -3,11 +3,12 @@
 
 use std::io;
 
+use rever_core::kept_list::KeptList;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::constants::AcpAgentId;
-use crate::storage::{Storage, list_field, load_persisted, save_persisted};
+use crate::storage::{Storage, forget_unread, list_field, load_persisted, save_persisted};
 use crate::{js_trim, random_suffix, to_base36, utf16_cut};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,14 +71,27 @@ fn derive_title(messages: &[Value]) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ChatHistory {
     conversations: Vec<ChatConversation>,
+    /// The saved ones that cannot be read, of an agent only a newer version has.
+    #[serde(skip)]
+    kept: KeptList,
 }
 
 impl ChatHistory {
     pub fn load(storage: &dyn Storage) -> Self {
         let state = load_persisted(storage, NAME);
+        let (conversations, kept) = list_field(&state, "conversations");
         Self {
-            conversations: list_field(&state, "conversations").unwrap_or_default(),
+            conversations,
+            kept,
         }
+    }
+
+    fn persist(&self, storage: &dyn Storage) -> io::Result<()> {
+        if self.kept.is_empty() {
+            return save_persisted(storage, NAME, self);
+        }
+        let conversations = self.kept.write(&self.conversations)?;
+        save_persisted(storage, NAME, &json!({ "conversations": conversations }))
     }
 
     pub fn conversations(&self) -> &[ChatConversation] {
@@ -116,17 +130,18 @@ impl ChatHistory {
             );
             self.conversations.truncate(MAX_CONVERSATIONS);
         }
-        save_persisted(storage, NAME, self)
+        self.persist(storage)
     }
 
     pub fn remove(&mut self, storage: &dyn Storage, id: &str) -> io::Result<()> {
         self.conversations.retain(|c| c.id != id);
-        save_persisted(storage, NAME, self)
+        self.persist(storage)
     }
 
     pub fn clear(&mut self, storage: &dyn Storage) -> io::Result<()> {
-        self.conversations.clear();
-        save_persisted(storage, NAME, self)
+        *self = Self::default();
+        forget_unread(storage, NAME)?;
+        self.persist(storage)
     }
 }
 
@@ -413,5 +428,36 @@ mod tests {
 
         storage.set("rev:chat-history", "{broken").unwrap();
         assert!(ChatHistory::load(&storage).conversations().is_empty());
+    }
+
+    #[test]
+    fn a_conversation_that_cannot_be_read_stays_until_the_chats_are_cleared() {
+        let storage = MemoryStorage::new();
+        let mut newer = json!({
+            "id": "g", "agentId": "gemini", "messages": [{ "role": "user", "parts": [] }],
+            "title": "t", "createdAt": 1, "updatedAt": 2
+        });
+        let list = json!({ "state": { "conversations": [newer] }, "version": 0 });
+        storage.set(NAME, &list.to_string()).unwrap();
+        let mut history = ChatHistory::load(&storage);
+        let message = json!({ "role": "user", "parts": [{ "type": "text", "text": "hi" }] });
+        history
+            .save(&storage, "c1", AcpAgentId::Grok, vec![message], 5)
+            .unwrap();
+        history.remove(&storage, "c1").unwrap();
+        assert_eq!(storage.get(NAME), Some(list.to_string()));
+
+        // The user wants the chats gone: also one of a list that did not read at all.
+        storage.set(NAME, "{broken").unwrap();
+        let mut history = ChatHistory::load(&storage);
+        assert!(storage.get("rev:chat-history.unread-1").is_some());
+        history.clear(&storage).unwrap();
+        assert_eq!(storage.get("rev:chat-history.unread-1"), None);
+        newer["id"] = json!("h");
+        let list = json!({ "state": { "conversations": [newer] }, "version": 0 });
+        storage.set(NAME, &list.to_string()).unwrap();
+        ChatHistory::load(&storage).clear(&storage).unwrap();
+        let empty = r#"{"state":{"conversations":[]},"version":0}"#;
+        assert_eq!(storage.get(NAME).as_deref(), Some(empty));
     }
 }

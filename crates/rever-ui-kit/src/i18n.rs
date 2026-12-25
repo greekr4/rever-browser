@@ -443,8 +443,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("intr.from", "From", "시작"),
     (
         "intr.markHint",
-        "Wrap the varied position in § … § (e.g. user=§admin§)",
-        "변경할 위치를 § … § 로 감싸세요 (예: user=§admin§)",
+        "Wrap what varies in § … § (e.g. user=§admin§). Each payload goes into every marked place",
+        "변경할 위치를 § … § 로 감싸세요 (예: user=§admin§). 표시한 모든 위치에 같은 값이 들어갑니다",
     ),
     ("intr.modeList", "List", "목록"),
     ("intr.modeRange", "Range", "범위"),
@@ -483,14 +483,14 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("scope.exclude", "Exclude", "제외"),
     (
         "scope.excludeHint",
-        "Globs removed from scope, e.g. example.com/logout*",
-        "스코프에서 제외할 글로브. 예: example.com/logout*",
+        "Agents and scans never send to these, e.g. example.com/logout*",
+        "에이전트와 스캔은 여기에 보내지 않습니다. 예: example.com/logout*",
     ),
     ("scope.include", "Include", "포함"),
     (
         "scope.includeHint",
-        "Host or host/path globs, space-separated, e.g. *.example.com api.example.com/v1/*",
-        "호스트 또는 호스트/경로 글로브를 공백으로 구분. 예: *.example.com api.example.com/v1/*",
+        "Agents and scans send only to these. Hosts or host/path globs, e.g. *.example.com api.example.com/v1/*",
+        "에이전트와 스캔은 여기에만 보냅니다. 호스트 또는 호스트/경로 글로브. 예: *.example.com api.example.com/v1/*",
     ),
     ("scope.save", "Save scope", "스코프 저장"),
     ("scope.title", "Scope", "Scope"),
@@ -533,8 +533,8 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "seq.flag.sequential",
-        "Sequential / incrementing",
-        "순차 증가 패턴",
+        "A counter or a time",
+        "카운터 또는 시각 값",
     ),
     ("seq.length", "Length", "길이"),
     ("seq.perToken", "Per token", "토큰당"),
@@ -542,6 +542,11 @@ const PORT_STRINGS: &[(&str, &str, &str)] = &[
     ("seq.times", "× times", "× 횟수"),
     ("seq.title", "Sequencer", "Sequencer"),
     ("seq.tokens", "Tokens", "토큰"),
+    (
+        "seq.verdict.few",
+        "{n} of {enough} tokens, too few to judge",
+        "토큰 {n}개. 판정하려면 {enough}개가 필요합니다",
+    ),
     ("seq.verdict.none", "No tokens yet", "토큰이 없습니다"),
     (
         "seq.verdict.strong",

@@ -25,7 +25,7 @@ use std::time::Duration;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, send};
+use rever_tools_http::{RequestSpec, build_request_spec, build_spec_ignoring_body, send};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -283,7 +283,12 @@ impl Tool for CachePoisonProbe {
             // One lock: build the base spec and read the captured response.
             let (base, response_headers, response_body) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                let base = match build_request_spec(&store, Some(&request_id), None) {
+                let base = if want_active {
+                    build_request_spec(&store, Some(&request_id), None)
+                } else {
+                    build_spec_ignoring_body(&store, &request_id)
+                };
+                let base = match base {
                     Ok(spec) => spec,
                     Err(error) => return err(error),
                 };

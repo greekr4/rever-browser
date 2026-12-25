@@ -8,12 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rever_scope::fence::{
-    fence_reason, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
-};
+use rever_core::secret_scan::{is_sensitive_header, is_sign_in_key};
+use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
 use rever_scope::ip_guard;
-use rever_scope::own_send::{Outgoing, admit};
-use rever_scope::scope::{same_site, scope_block_for_url};
+use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_scope::scope::{same_site, scope_block_for_url, site_block};
 use rever_tools_api::caller::is_scans;
 
 use crate::request_spec::RequestSpec;
@@ -23,6 +22,8 @@ thread_local! {
     /// socket. A probe runs on one thread, so a caller that reads it before and
     /// after a probe knows how many requests that probe made.
     static SENT: Cell<u64> = const { Cell::new(0) };
+    /// See [`unanswered_on_this_thread`].
+    static UNANSWERED: Cell<u64> = const { Cell::new(0) };
 
     /// Why a gate held a request of this thread ([`take_held`]).
     static HELD: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -57,9 +58,24 @@ pub fn sent_on_this_thread() -> u64 {
     SENT.with(Cell::get)
 }
 
+/// Requests of this thread that no server had an answer for: refused by the scope or the
+/// fence, not connected, closed or broken off without a whole reply, or turned away because
+/// the server had no time (429, 502 to 504). A probe that has one of these cannot say that
+/// something is not there, and most of them do not tell in their result.
+pub fn unanswered_on_this_thread() -> u64 {
+    UNANSWERED.with(Cell::get)
+}
+
 /// Counts one request as it leaves. Only the two transports call this.
 pub(crate) fn count_send() {
     SENT.with(|sent| sent.set(sent.get() + 1));
+}
+
+/// Counts what came back for one request: its status, 0 for none, and whether it is whole.
+pub(crate) fn count_answer(status: u16, whole: bool) {
+    if !whole || matches!(status, 0 | 429 | 502..=504) {
+        UNANSWERED.with(|unanswered| unanswered.set(unanswered.get() + 1));
+    }
 }
 
 /// Returned body is capped so a huge response can't blow up probe memory; the
@@ -149,11 +165,33 @@ pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
     send_gated(spec, timeout, false, Redirects::SameSite).await
 }
 
+/// [`send`] that follows no redirect: the answer to a form is the 3xx itself.
+pub async fn send_once(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    send_gated(spec, timeout, false, Redirects::None).await
+}
+
 /// [`send`] for a request a person sends by hand to any site: the same scope and
-/// fence gates, and the server certificate is checked. A self-signed host fails
-/// with a TLS error.
+/// fence gates without the rules of the Scope editor, which are for agents, and the server
+/// certificate is checked. A self-signed host fails with a TLS error. It follows a redirect
+/// to any site, but for a request with a login in a header that the client would take along
+/// (`X-Api-Key`).
 pub async fn send_verified(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
-    send_gated(spec, timeout, true, Redirects::Any).await
+    // The client leaves these out for another host itself.
+    let left_out = |name: &str| {
+        ["authorization", "cookie", "proxy-authorization"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+    };
+    let goes_along = spec
+        .headers
+        .keys()
+        .any(|name| (is_sensitive_header(name) || is_sign_in_key(name)) && !left_out(name));
+    let redirects = if goes_along {
+        Redirects::SameSite
+    } else {
+        Redirects::Any
+    };
+    send_gated(spec, timeout, true, redirects).await
 }
 
 /// [`send_verified`] that follows a redirect only to the scheme, host and port of
@@ -163,32 +201,58 @@ pub async fn send_verified_same_origin(spec: &RequestSpec, timeout: Duration) ->
     send_gated(spec, timeout, true, Redirects::SameOrigin).await
 }
 
+/// [`send_verified_same_origin`] for the call that signs in. It follows only a redirect that
+/// repeats the call (307, 308). The answer to a form is often a 302 or a 303 to a page, and
+/// it is the one with the cookies: a client that goes on to the page shows none of them.
+pub async fn send_verified_sign_in(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    send_gated(spec, timeout, true, Redirects::Repeated).await
+}
+
 /// The most redirects one send follows.
 const MAX_REDIRECTS: usize = 20;
 
 /// Which redirects a send follows.
 #[derive(Clone, Copy)]
 enum Redirects {
+    None,
     /// Up to [`MAX_REDIRECTS`], to any host.
     Any,
     /// Up to [`MAX_REDIRECTS`], to the origin of the first URL only.
     SameOrigin,
+    /// [`Redirects::SameOrigin`], and only those that send the same request again.
+    Repeated,
     /// Up to [`MAX_REDIRECTS`], on the site of the first URL only.
     SameSite,
 }
 
 impl Redirects {
-    fn policy(self) -> reqwest::redirect::Policy {
+    /// `admitted` judges each one on the site as it did the request.
+    fn policy(self, admitted: Admitted) -> reqwest::redirect::Policy {
         let stays: fn(&reqwest::Url, &reqwest::Url) -> bool = match self {
-            Self::Any => return reqwest::redirect::Policy::limited(MAX_REDIRECTS),
-            Self::SameOrigin => |first, next| first.origin() == next.origin(),
+            Self::None => return reqwest::redirect::Policy::none(),
+            Self::Any => {
+                return reqwest::redirect::Policy::custom(|attempt| {
+                    if ip_guard::refusal("REDIRECT", attempt.url().as_str()).is_some() {
+                        attempt.stop()
+                    } else {
+                        reqwest::redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt)
+                    }
+                });
+            }
+            Self::SameOrigin | Self::Repeated => |first, next| first.origin() == next.origin(),
             Self::SameSite => |first, next| same_site(first.as_str(), next.as_str()),
         };
         reqwest::redirect::Policy::custom(move |attempt| {
-            let first = attempt.previous().first();
-            if attempt.previous().len() >= MAX_REDIRECTS {
+            let (first, next) = (attempt.previous().first(), attempt.url());
+            let status = attempt.status().as_u16();
+            let another = matches!(self, Self::Repeated) && !matches!(status, 307 | 308);
+            if another {
+                attempt.stop()
+            } else if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
-            } else if first.is_some_and(|first| stays(first, attempt.url())) {
+            } else if first.is_some_and(|first| stays(first, next))
+                && admitted.follows(status, next.as_str())
+            {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -203,10 +267,26 @@ async fn send_gated(
     verify_tls: bool,
     redirects: Redirects,
 ) -> SendOutcome {
+    let outcome = send_if_allowed(spec, timeout, verify_tls, redirects).await;
+    count_answer(outcome.status, outcome.error.is_none());
+    outcome
+}
+
+async fn send_if_allowed(
+    spec: &RequestSpec,
+    timeout: Duration,
+    verify_tls: bool,
+    redirects: Redirects,
+) -> SendOutcome {
     if let Err(stopped) = not_stopped() {
         return SendOutcome::held(0, stopped);
     }
-    if let Some(block) = scope_block_for_url(Some(&spec.url)) {
+    let blocked = if verify_tls {
+        site_block(&spec.url)
+    } else {
+        scope_block_for_url(Some(&spec.url))
+    };
+    if let Some(block) = blocked {
         return SendOutcome::held(0, block);
     }
     if is_fence_active()
@@ -224,29 +304,24 @@ async fn send_gated(
     // a scoped host that resolves only to forbidden addresses (DNS rebinding
     // into internal ranges or cloud metadata) must not be sent to either.
     // Loopback and lab hosts are exempt by name in fence_reason already.
-    if is_fence_active()
-        && !is_loopback_host(&spec.url)
-        && !is_lab_host(&spec.url)
-        && let Some(reason) = ip_guard::block_reason(&spec.url)
-    {
-        record_fence_block(&spec.method, &spec.url, reason);
-        return SendOutcome::held(
-            204,
-            format!(
-                "fence active: {reason:?} request recorded, not sent (host resolves only to forbidden addresses)"
-            ),
-        );
+    if let Some(refusal) = ip_guard::refusal(&spec.method, &spec.url) {
+        return SendOutcome::held(204, refusal);
     }
     // What a person sends by hand is theirs, and so is what they ask an agent for.
-    if verify_tls || !is_scans() {
-        return send_unfenced(spec, timeout, verify_tls, redirects).await;
-    }
-    let body = spec.body.as_deref();
-    let admitted = match admit(&Outgoing::new(&spec.method, &spec.url, &spec.headers, body)) {
+    let admitted = if verify_tls {
+        Ok(Admitted::by_hand())
+    } else if !is_scans() {
+        Ok(Admitted::default())
+    } else {
+        let body = spec.body.as_deref();
+        admit(Outgoing::new(&spec.method, &spec.url, &spec.headers, body))
+    };
+    let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => return SendOutcome::held(0, refusal),
     };
-    let outcome = send_unfenced(spec, timeout, verify_tls, redirects).await;
+    let policy = redirects.policy(admitted.clone());
+    let outcome = send_unfenced(spec, timeout, verify_tls, policy).await;
     admitted.answered(outcome.status);
     outcome
 }
@@ -257,7 +332,7 @@ async fn send_unfenced(
     spec: &RequestSpec,
     timeout: Duration,
     verify_tls: bool,
-    redirects: Redirects,
+    redirects: reqwest::redirect::Policy,
 ) -> SendOutcome {
     let started = Instant::now();
     let method = match reqwest::Method::from_bytes(spec.method.as_bytes()) {
@@ -266,7 +341,7 @@ async fn send_unfenced(
     };
 
     let mut header_map = reqwest::header::HeaderMap::new();
-    for (name, value) in &spec.headers {
+    for (name, value) in spec.sent_headers() {
         // Skip a header reqwest can't represent rather than failing the whole
         // send — a probe tolerates a dropped header, not a dead request.
         if let (Ok(name), Ok(value)) = (
@@ -285,7 +360,7 @@ async fn send_unfenced(
     // AcceptAnyCert. A hand-sent request goes to any site, so it verifies.
     let client = match reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_tls)
-        .redirect(redirects.policy())
+        .redirect(redirects)
         .timeout(timeout)
         .build()
     {
@@ -294,8 +369,8 @@ async fn send_unfenced(
     };
 
     let mut request = client.request(method, &spec.url).headers(header_map);
-    if let Some(body) = &spec.body {
-        request = request.body(body.clone());
+    if let Some(body) = spec.body_bytes() {
+        request = request.body(body.to_vec());
     }
 
     count_send();
@@ -474,7 +549,7 @@ pub(crate) mod tests {
         };
         let chats = as_own_agent(chat, asked()).await;
         let outside = as_external(asked()).await;
-        add_scan_session(900_011);
+        add_scan_session(900_011, Some(7));
         let session = as_own_agent(AgentId::own("pid:900011:7"), asked()).await;
         assert!(!by_hand.error.unwrap().contains(NOT_SENT));
         for (answers, held) in [(chats, false), (outside, false), (session, true)] {
@@ -500,6 +575,121 @@ pub(crate) mod tests {
         assert!(out.error.as_deref().unwrap_or("").contains("Out of scope"));
         assert!(!out.answered());
         rever_scope::scope::clear_scope();
+    }
+
+    /// The hosts of `scope_set` hold for a sender that opens a socket itself as they do for
+    /// the others.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_raw_request_and_a_grpc_call_stay_on_the_hosts_that_were_set() {
+        let _serial = serial();
+        let (port, asked) = site(|_, _| "200 OK".to_owned());
+        let context = rever_tools_api::tool::ToolContext::for_tests();
+        let mut went = Vec::new();
+        for scope in ["allowed.test", &format!("http://localhost:{port}/")] {
+            rever_scope::scope::set_scope(&[scope]);
+            let raw = serde_json::json!({ "host": "127.0.0.1", "port": port, "path": "/raw" });
+            let raw = rever_tools_api::tool::Tool::call(&crate::raw_http::RawHttp, &context, raw);
+            let raw = raw.await;
+            let grpc = serde_json::json!({
+                "target": format!("127.0.0.1:{port}"), "path": "/a.B/Get", "fields": [], "timeoutMs": 200,
+            });
+            let grpc =
+                rever_tools_api::tool::Tool::call(&crate::grpc_call::GrpcCall, &context, grpc);
+            let grpc = grpc.await;
+            let refused = |answer: &rever_tools_api::utils::ToolResult| {
+                format!("{:?}", answer.content)
+                    .contains("not within the allowed scope [allowed.test]")
+            };
+            went.push([refused(&raw), refused(&grpc)]);
+        }
+        rever_scope::scope::clear_scope();
+        assert_eq!(went, [[true, true], [false, false]]);
+        // The server speaks no HTTP/2, so of the gRPC call it saw the connection at most.
+        let asked = asked.lock().unwrap();
+        let lines = asked.iter().filter(|text| text.starts_with("GET /raw "));
+        assert_eq!(lines.count(), 1);
+    }
+
+    /// Whatever way a request takes, a rule of the Scope editor holds for it. Only what the
+    /// user sends by hand goes out.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn every_sender_keeps_to_the_rules_of_the_user_and_the_user_does_not() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _serial = serial();
+        let (port, asked) = site(|_, path| match path {
+            "/moved" => "302 Found\r\nLocation: /kept/x".to_owned(),
+            _ => "200 OK".to_owned(),
+        });
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec![format!("localhost:{port}/kept*")],
+        });
+        let second = Duration::from_secs(2);
+        let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let kept = send(&spec(&url("/kept"), "GET"), second).await;
+        let moved = send(&spec(&url("/moved"), "GET"), second).await;
+        let raw = |line: &str| {
+            let bytes = format!("{line}\r\nHost: a\r\n\r\n");
+            crate::raw_http::send_raw_over_socket(
+                "127.0.0.1",
+                port,
+                bytes.as_bytes(),
+                false,
+                second,
+            )
+        };
+        let raws = [
+            raw("GET /kept/1 HTTP/1.1"),
+            raw("GET /%6bept HTTP/1.1"),
+            // A second request in the body of the first.
+            raw("POST /open HTTP/1.1\r\n\r\nGET /kept HTTP/1.1"),
+            // Not every server resolves the dots, and the oldest HTTP has no version.
+            raw("GET /kept/../open HTTP/1.1"),
+            raw("GET /kept"),
+            raw("GET /open HTTP/1.1"),
+        ];
+        let context = rever_tools_api::tool::ToolContext::for_tests();
+        let mut grpc = Vec::new();
+        // The second one would be judged as an address of another host.
+        for path in ["/kept/Get", "@a.test/open"] {
+            let args = serde_json::json!({
+                "target": format!("127.0.0.1:{port}"), "path": path, "fields": [], "timeoutMs": 200,
+            });
+            let tool = &crate::grpc_call::GrpcCall;
+            grpc.push(rever_tools_api::tool::Tool::call(tool, &context, args).await);
+        }
+        let by_hand = send_verified(&spec(&url("/kept/hand"), "GET"), second).await;
+        clear_rules();
+        assert!(
+            kept.error
+                .is_some_and(|error| error.contains("Out of scope"))
+        );
+        assert_eq!((kept.status, moved.status), (0, 302));
+        let refused = raws.map(|raw| raw.is_err_and(|error| error.contains("scope")));
+        assert_eq!(refused, [true, true, true, true, true, false]);
+        assert!(grpc.iter().all(|answer| answer.is_error));
+        assert_eq!(by_hand.status, 200);
+        let asked = asked.lock().unwrap();
+        let lines: Vec<&str> = asked
+            .iter()
+            .filter_map(|text| text.lines().next())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /moved HTTP/1.1",
+                "GET /open HTTP/1.1",
+                "GET /kept/hand HTTP/1.1"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -690,7 +880,129 @@ pub(crate) mod tests {
             let out = send_verified(&request, Duration::from_secs(5)).await;
             assert_eq!((out.status, out.redirect()), (200, None));
             assert_eq!(reached.lock().unwrap().len(), 1);
+            // Not with a login that would go along.
+            request
+                .headers
+                .insert("X-Api-Key".to_owned(), "k".to_owned());
+            let out = send_verified(&request, Duration::from_secs(5)).await;
+            assert_eq!((out.status, out.redirect()), (status, Some(away.as_str())));
+            assert_eq!(reached.lock().unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_redirect_of_a_check_is_judged_before_it_is_followed() {
+        use rever_scope::fence::{OwnSiteScan, judge_tools, set_own_site_scan, tool_writes};
+        let _serial = serial();
+        let (port, asked) = site(|_, path| {
+            let (line, to) = match path {
+                "/notes" => ("307 Temporary Redirect", "/orders"),
+                "/leave" => ("302 Found", "/logout"),
+                "/drafts" => ("307 Temporary Redirect", "/drafts/new"),
+                _ => return "200 OK".to_owned(),
+            };
+            format!("{line}\r\nLocation: {to}")
+        });
+        // An address of this computer that no rule takes for loopback.
+        let host = format!("[::ffff:7f00:1]:{port}");
+        let base = format!("http://{host}");
+        rever_scope::fence::set_owned_hosts(&[host]);
+        set_own_site_scan(Some(OwnSiteScan::Forms(base.clone())));
+        judge_tools();
+        let mut answers = Vec::new();
+        for (method, path) in [("POST", "/notes"), ("GET", "/leave"), ("POST", "/drafts")] {
+            let request = spec(&format!("{base}{path}"), method);
+            let out = send(&request, Duration::from_secs(5)).await;
+            answers.push((out.status, out.redirect().map(str::to_owned)));
+        }
+        let writes = tool_writes().0.into_iter();
+        let writes: Vec<_> = writes.map(|sent| (sent.write.url, sent.status)).collect();
+        set_own_site_scan(None);
+        rever_scope::fence::clear_owned_hosts();
+        let to = |path: &str| Some(path.to_owned());
+        assert_eq!(
+            answers,
+            [(307, to("/orders")), (302, to("/logout")), (200, None)]
+        );
+        let asked = asked.lock().unwrap();
+        let asked: Vec<&str> = asked
+            .iter()
+            .filter_map(|request| request.split(" HTTP").next())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "POST /notes",
+                "GET /leave",
+                "POST /drafts",
+                "POST /drafts/new"
+            ]
+        );
+        let kept = [("/notes", 307), ("/drafts", 307), ("/drafts/new", 200)];
+        assert_eq!(
+            writes,
+            kept.map(|(path, status)| (format!("{base}{path}"), Some(status)))
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_request_without_an_answer_is_counted() {
+        let _serial = serial();
+        let (port, _) = site(|_, path| match path {
+            "/busy" => "503 Service Unavailable".to_owned(),
+            "/broken" => "500 Internal Server Error".to_owned(),
+            _ => "200 OK".to_owned(),
+        });
+        // Takes the connection and closes it.
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closes = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || closing.incoming().for_each(drop));
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = gone.local_addr().unwrap().port();
+        drop(gone);
+        let wait = Duration::from_secs(5);
+        for (port, path, unanswered) in [
+            (port, "/", 0),
+            (port, "/broken", 0),
+            (port, "/busy", 1),
+            (closes, "/", 1),
+            (nobody, "/", 1),
+        ] {
+            let before = unanswered_on_this_thread();
+            let url = format!("http://127.0.0.1:{port}{path}");
+            send(&spec(&url, "GET"), wait).await;
+            assert_eq!(unanswered_on_this_thread(), before + unanswered, "{path}");
+            let raw = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+            let _ = crate::send_raw_over_socket("127.0.0.1", port, raw.as_bytes(), false, wait);
+            let both = before + 2 * unanswered;
+            assert_eq!(unanswered_on_this_thread(), both, "raw {path}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_request_that_is_sent_once_follows_no_redirect() {
+        let _serial = serial();
+        let (port, asked) = site(|_, path| match path {
+            "/form" => "303 See Other\r\nLocation: /done".to_owned(),
+            _ => "200 OK".to_owned(),
+        });
+        let request = spec(&format!("http://127.0.0.1:{port}/form"), "POST");
+        let out = send_once(&request, Duration::from_secs(5)).await;
+        assert_eq!((out.status, out.header("location")), (303, Some("/done")));
+        assert_eq!((out.answered(), &out.error), (true, &None));
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     /// A throwaway self-signed certificate for 127.0.0.1 and its key, DER in
@@ -765,7 +1077,11 @@ pub(crate) mod tests {
     )]
     async fn verified_send_keeps_the_fence() {
         let _serial = serial();
+        let (port, _) = site(|_, _| "302 Found\r\nLocation: http://192.0.2.1/".to_owned());
         rever_scope::fence::acquire_fence();
+        // It goes on to any host, but to no address that no request may reach.
+        let start = spec(&format!("http://127.0.0.1:{port}/start"), "GET");
+        let led = send_verified(&start, Duration::from_secs(2)).await;
         let out = send_verified(
             &spec("https://api.example.com/x", "DELETE"),
             Duration::from_secs(1),
@@ -779,6 +1095,7 @@ pub(crate) mod tests {
                 .unwrap_or("")
                 .contains("recorded, not sent")
         );
+        assert_eq!((led.status, led.error), (302, None));
         // A held request is a 204 that never left: it is not an answer.
         assert!(!out.answered());
     }

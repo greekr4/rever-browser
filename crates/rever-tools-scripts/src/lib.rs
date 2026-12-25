@@ -7,6 +7,7 @@ use rever_core::traffic::TrafficStore;
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Serialize;
+use serde_json::Value;
 
 mod args;
 pub mod crypto_trace;
@@ -56,6 +57,23 @@ fn ok_pretty(value: &impl Serialize) -> ToolResult {
         Ok(text) => ok(text),
         Err(e) => err(e.to_string()),
     }
+}
+
+/// What an answer about a script says when [`rever_analysis::script_analysis::is_cut`].
+const CUT: &str = "the store kept only the first 8 MiB of this script";
+
+/// Say in an answer that its script was cut.
+fn mark_cut(answer: &mut Value) {
+    answer["truncated"] = true.into();
+    answer["note"] = CUT.into();
+}
+
+/// An answer with a line after it that says what it leaves out: a list has no place for it.
+fn with_note(mut result: ToolResult, note: Option<String>) -> ToolResult {
+    result
+        .content
+        .extend(note.map(|text| rever_tools_api::utils::Content::Text { text }));
+    result
 }
 
 /// `Date.now()`.

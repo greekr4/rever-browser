@@ -2,12 +2,11 @@
 //! the caller's thread, and the error for a search that overran its budget.
 //!
 //! The TypeScript evaluates a worker script and terminates it on timeout. Here
-//! the search is the plain function `exec_regex`; `script_analysis` runs it on a
+//! the search is a plain loop over `exec_all`; `script_analysis` runs it on a
 //! `std::thread` with the timeout. A thread cannot be terminated, so the search
 //! checks a cancel flag between matches instead.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::{Match, Regex};
 
@@ -20,16 +19,6 @@ use regex::{Match, Regex};
 
 /// Wall-clock budget of one search, in milliseconds.
 pub const GREP_TIMEOUT_MS: u64 = 5000;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawMatch {
-    /// Offset in UTF-16 code units, as JavaScript's `match.index`.
-    pub index: usize,
-    /// The same position as a byte offset into the body.
-    pub byte_index: usize,
-    /// The matched text (`match` in the TypeScript).
-    pub text: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrepTimeoutError {
@@ -93,93 +82,55 @@ impl<'b> Utf16Offsets<'b> {
     }
 }
 
-/// Collects up to `max` raw matches of `regex` in `body`; the caller does the
-/// cheap dedup / snippet slicing (dedup happens later, so pass a generous
-/// multiple of the caller's real limit). Stops early once `cancelled` is set.
-pub fn exec_regex(body: &str, regex: &Regex, max: usize, cancelled: &AtomicBool) -> Vec<RawMatch> {
-    let mut out = Vec::new();
-    let mut offsets = Utf16Offsets::new(body);
-    for m in exec_all(body, regex) {
-        if out.len() >= max || cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        if m.is_empty() {
-            continue;
-        }
-        out.push(RawMatch {
-            index: offsets.at(m.start()),
-            byte_index: m.start(),
-            text: m.as_str().to_owned(),
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run(body: &str, pattern: &str, max: usize) -> Vec<RawMatch> {
-        exec_regex(
-            body,
-            &Regex::new(pattern).unwrap(),
-            max,
-            &AtomicBool::new(false),
-        )
+    /// Every match that is not empty: its UTF-16 offset, its byte offset and its text.
+    fn run(body: &str, pattern: &str) -> Vec<(usize, usize, String)> {
+        let regex = Regex::new(pattern).unwrap();
+        let mut offsets = Utf16Offsets::new(body);
+        exec_all(body, &regex)
+            .filter(|m| !m.is_empty())
+            .map(|m| (offsets.at(m.start()), m.start(), m.as_str().to_owned()))
+            .collect()
     }
 
-    fn texts(matches: &[RawMatch]) -> Vec<&str> {
-        matches.iter().map(|m| m.text.as_str()).collect()
+    fn texts(matches: &[(usize, usize, String)]) -> Vec<&str> {
+        matches.iter().map(|(_, _, text)| text.as_str()).collect()
     }
 
     #[test]
     fn collects_all_matches_in_order() {
-        let found = run("abcTOKENdefTOKENghi", "TOKEN", 10);
+        let found = run("abcTOKENdefTOKENghi", "TOKEN");
         assert_eq!(texts(&found), ["TOKEN", "TOKEN"]);
-        assert_eq!(found[0].index, 3);
-        assert_eq!(found[1].index, 11);
-    }
-
-    #[test]
-    fn stops_collecting_at_max() {
-        assert_eq!(run("a a a a a", "a", 3).len(), 3);
-        assert_eq!(run("a a a", "a", 0).len(), 0);
+        assert_eq!(found[0].0, 3);
+        assert_eq!(found[1].0, 11);
     }
 
     #[test]
     fn skips_empty_matches_advancing_one_char() {
         // /x*/g matches the empty string at every other position.
-        assert_eq!(texts(&run("abxxcx", "x*", 10)), ["xx", "x"]);
-        assert_eq!(run("가나다", "x*", 10), []);
-        assert_eq!(run("", "x*", 10), []);
+        assert_eq!(texts(&run("abxxcx", "x*")), ["xx", "x"]);
+        assert_eq!(run("가나다", "x*"), []);
+        assert_eq!(run("", "x*"), []);
     }
 
     #[test]
     fn index_is_utf16_units_and_byte_index_is_bytes() {
         // "가" is one UTF-16 unit and three bytes, "😀" two units and four bytes.
-        let found = run("가😀TOKEN나TOKEN", "TOKEN", 10);
-        assert_eq!(
-            found
-                .iter()
-                .map(|m| (m.index, m.byte_index))
-                .collect::<Vec<_>>(),
-            [(3, 7), (9, 15)]
-        );
+        let found = run("가😀TOKEN나TOKEN", "TOKEN");
+        assert_eq!((found[0].0, found[0].1), (3, 7));
+        assert_eq!((found[1].0, found[1].1), (9, 15));
     }
 
     #[test]
     fn patterns_reading_preceding_context_match_correctly_as_position_moves() {
         // \b after the first match must still see the preceding character.
         assert_eq!(
-            texts(&run("useA useB xuseC", r"\buse[A-Z]", 10)),
+            texts(&run("useA useB xuseC", r"\buse[A-Z]")),
             ["useA", "useB"]
         );
-    }
-
-    #[test]
-    fn stops_searching_once_cancel_flag_is_set() {
-        let regex = Regex::new("a").unwrap();
-        assert_eq!(exec_regex("a a a", &regex, 10, &AtomicBool::new(true)), []);
     }
 
     #[test]

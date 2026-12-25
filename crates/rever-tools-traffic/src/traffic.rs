@@ -189,7 +189,7 @@ tool!(
     ListEndpoints,
     ToolDef::new(
         "list_endpoints",
-        "Map of the API endpoints seen so far: captured requests of scripts, form posts, downloads, event streams and WebSockets grouped by method + origin + path (numeric/hex/uuid segments become :id), one line each with call count, status codes and the latest requestId. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests. Call this first to find the API, then get_request the last=# id.",
+        "Map of the API endpoints seen so far: answered requests of scripts, form posts, downloads, event streams and WebSockets grouped by method + origin + path as the Client tab and an export group them (an id such as 7, a UUID or KIT-1 becomes :id), one line each with call count, status codes and the latest requestId. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests. Call this first to find the API, then get_request the last=# id.",
         schema(
             json!({
                 "host": prop(
@@ -221,10 +221,9 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
     };
 
     let store = store(ctx);
-    // The live ring buffer holds 500 entries, so this scans all of it.
     let rows = store.list(&ListFilter {
         host: host.map(str::to_owned),
-        limit: Some(500),
+        limit: Some(store.len()),
         tab_id,
         ..ListFilter::default()
     });
@@ -272,6 +271,9 @@ struct LargeEntrySummary<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     encoded_data_length: Option<u64>,
     response_body_base64: bool,
+    /// The store has only the start of the body, or nothing any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_body_truncated: Option<bool>,
     body_chars: usize,
     response_body_top_keys: Option<Vec<String>>,
     hint: &'static str,
@@ -281,7 +283,7 @@ tool!(
     GetRequest,
     ToolDef::new(
         "get_request",
-        "Return a captured request/response incl. headers and body. Small entries come back in full; large ones come back as a compact SUMMARY (method, url, status, content-type, body size, top-level JSON keys) — then pass full=true to page the complete entry via tool_result_more. full=false always returns the summary. If the body is base64-encoded, responseBodyBase64=true.",
+        "Return a captured request/response incl. headers and body. Small entries come back in full; large ones come back as a compact SUMMARY (method, url, status, content-type, body size, top-level JSON keys) — then pass full=true to page the complete entry via tool_result_more. full=false always returns the summary. If a body is base64-encoded, requestPostDataBase64 or responseBodyBase64 is true.",
         schema(
             json!({
                 "requestId": { "type": "string", "description": "requestId returned by list_requests" },
@@ -318,6 +320,9 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
                 rever_core::secret_scan::mask_secret_named_headers(headers);
             }
         }
+        if let Some(sent) = rever_core::secret_scan::masked_request_body(entry) {
+            value["requestPostData"] = sent.into();
+        }
         // The URL, Referer and Location carry the same credentials in a query,
         // and the request and response bodies their secret fields.
         rever_core::secret_scan::mask_urls_in(&mut value);
@@ -335,6 +340,7 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         mime_type: entry.mime_type.as_deref(),
         encoded_data_length: entry.encoded_data_length,
         response_body_base64: entry.response_body_base64.unwrap_or(false),
+        response_body_truncated: entry.response_body_truncated,
         body_chars: entry.response_body.as_deref().map_or(0, utf16_len),
         response_body_top_keys: top_level_json_keys(entry),
         hint: "entry too large for one response — call get_request with full=true to page headers and body",
@@ -855,27 +861,25 @@ mod tests {
             page_url: page_url.map(str::to_owned),
             ..FakeBrowser::default()
         }));
-        put(
-            &ctx,
-            request("1", "https://api.shop.test/items/1", "GET", "XHR"),
-            100,
-        );
-        put(
-            &ctx,
-            request("2", "https://api.shop.test/items/2", "GET", "XHR"),
-            200,
-        );
-        put(
-            &ctx,
-            request("3", "https://other.test/track", "POST", "Fetch"),
-            300,
-        );
-        put(
-            &ctx,
-            request("4", "https://www.shop.test/", "GET", "Document"),
-            400,
-        );
+        for (at, (id, url, method, kind)) in [
+            ("1", "https://api.shop.test/items/1", "GET", "XHR"),
+            ("2", "https://api.shop.test/items/2", "GET", "XHR"),
+            ("3", "https://other.test/track", "POST", "Fetch"),
+            ("4", "https://www.shop.test/", "GET", "Document"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&ctx, answered(id, url, method, kind), 100 * (at as u64 + 1));
+        }
         ctx
+    }
+
+    fn answered(id: &str, url: &str, method: &str, kind: &str) -> RequestPatch {
+        RequestPatch {
+            status: Some(200),
+            ..request(id, url, method, kind)
+        }
     }
 
     #[tokio::test]
@@ -884,7 +888,7 @@ mod tests {
         assert_eq!(
             call(&ListEndpoints, &ctx, json!({})).await.unwrap(),
             "1 endpoint(s) on site shop.test, most-called first. get_request the last=# id for details.\n\
-             GET https://api.shop.test/items/:id ×2 last=#2\n\
+             GET https://api.shop.test/items/:id ×2 [200] last=#2\n\
              (1 endpoint(s) on other sites hidden — pass all=true to include them)"
         );
     }
@@ -897,15 +901,15 @@ mod tests {
                 .await
                 .unwrap(),
             "2 endpoint(s), most-called first. get_request the last=# id for details.\n\
-             GET https://api.shop.test/items/:id ×2 last=#2\n\
-             POST https://other.test/track ×1 last=#3"
+             GET https://api.shop.test/items/:id ×2 [200] last=#2\n\
+             POST https://other.test/track ×1 [200] last=#3"
         );
         assert_eq!(
             call(&ListEndpoints, &ctx, json!({ "host": "other" }))
                 .await
                 .unwrap(),
             "1 endpoint(s), most-called first. get_request the last=# id for details.\n\
-             POST https://other.test/track ×1 last=#3"
+             POST https://other.test/track ×1 [200] last=#3"
         );
         // An empty host is falsy in the TypeScript: the site default still applies.
         let scoped = call(&ListEndpoints, &ctx, json!({ "host": "" }))
@@ -1028,6 +1032,18 @@ mod tests {
         assert_eq!(summary["bodyChars"], 6);
         assert_eq!(summary["responseBodyTopKeys"], Value::Null);
         assert_eq!(summary.get("status"), None);
+        assert_eq!(summary.get("responseBodyTruncated"), None);
+    }
+
+    #[tokio::test]
+    async fn the_summary_says_that_only_a_part_of_the_body_was_kept() {
+        let ctx = ToolContext::for_tests();
+        let mut patch = with_body(request("1", "https://a.test/x", "GET", "XHR"), "AAAA");
+        patch.response_body_truncated = Some(true);
+        put(&ctx, patch, 100);
+        let asked = json!({ "requestId": "1", "full": false });
+        let summary = call_json(&GetRequest, &ctx, asked).await;
+        assert_eq!(summary["responseBodyTruncated"], true);
     }
 
     #[tokio::test]
@@ -1192,7 +1208,7 @@ mod tests {
     async fn list_endpoints_masks_path_tokens_for_external_callers() {
         let ctx = ToolContext::for_tests();
         let url = "https://a.test/api/reset-password/k3j9x2m8q7w1e5r6t4y0";
-        put(&ctx, request("1", url, "POST", "XHR"), 0);
+        put(&ctx, answered("1", url, "POST", "XHR"), 0);
         let outside = assert_masked_outside(
             &ListEndpoints,
             &ctx,
@@ -1246,5 +1262,90 @@ mod tests {
         )
         .await;
         assert!(har.contains("username"), "{har}");
+    }
+
+    /// base64 would carry the password between the parts of an upload past the mask.
+    #[tokio::test]
+    async fn a_binary_upload_with_a_password_is_hidden_from_external_callers() {
+        let ctx = ToolContext::for_tests();
+        let part = "--b\r\nContent-Disposition: form-data; name=";
+        let upload = |name: &str, value: &str| {
+            let text = format!("{part}\"{name}\"\r\n\r\n{value}\r\n{part}\"f\"\r\n\r\n");
+            let body = [text.as_bytes(), b"\x89PNG\0\xff\r\n--b--"].concat();
+            rever_core::traffic::encode_request_body(body).text
+        };
+        let other_ctx = ToolContext::for_tests();
+        let (secret, plain) = (upload("password", "s3cr3t-pw"), upload("note", "hello"));
+        let typed = |kind: &str| ("Content-Type".to_owned(), kind.to_owned());
+        for (id, body) in [("secret", &secret), ("plain", &plain)] {
+            let mut patch = request(id, "https://a.test/up", "POST", "XHR");
+            patch.request_post_data = Some(body.clone());
+            patch.request_post_data_base64 = Some(true);
+            patch.request_headers = Some([typed("multipart/form-data; boundary=b")].into());
+            put(&ctx, patch, 1);
+        }
+        let shown = json!({ "requestId": "secret" });
+        assert_masked_outside(&GetRequest, &ctx, shown, &[&secret]).await;
+        // What nobody can judge by its names: zlib that says it is text, a body in brotli.
+        let packed = rever_core::traffic::encode_request_body(b"\x78\x9c\xce\0s3cr3t".to_vec());
+        let mut patch = request("packed", "https://a.test/up", "POST", "XHR");
+        patch.request_post_data = Some(packed.text.clone());
+        patch.request_post_data_base64 = Some(true);
+        patch.request_headers = Some([typed("text/plain")].into());
+        put(&ctx, patch.clone(), 1);
+        let other = rever_core::traffic::encode_request_body(b"\xceother packing".to_vec());
+        patch.request_id = "encoded".to_owned();
+        patch.request_post_data = Some(other.text.clone());
+        let encoding = ("Content-Encoding".to_owned(), "br".to_owned());
+        patch.request_headers = Some([typed("application/json"), encoding].into());
+        put(&ctx, patch, 1);
+        let hidden = [secret.as_str(), &packed.text, &other.text];
+        let har = assert_masked_outside(&crate::har::HarExport, &ctx, json!({}), &hidden).await;
+        assert!(har.contains(&plain), "{har}");
+        // A type without names is no reason to hide one. A token in it is, and a gRPC
+        // message that says that it is compressed.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.c2lnbmF0dXJlLWZha2U";
+        for (kind, body, shown) in [
+            (
+                "application/x-protobuf",
+                b"\x08\x96\x01\x12\x03abc\xff".to_vec(),
+                true,
+            ),
+            ("", b"\x82\xa4name\xff".to_vec(), true),
+            (
+                "application/grpc-web+proto",
+                b"\0\0\0\0\x02\x08\x96".to_vec(),
+                true,
+            ),
+            (
+                "application/grpc-web+proto",
+                b"\x01\0\0\0\x02\x08\x96".to_vec(),
+                false,
+            ),
+            (
+                "application/x-protobuf",
+                [&b"\x0a\xff"[..], jwt.as_bytes()].concat(),
+                false,
+            ),
+        ] {
+            let sent = rever_core::traffic::encode_request_body(body);
+            let mut patch = request("typed", "https://a.test/up", "POST", "XHR");
+            patch.request_post_data = Some(sent.text.clone());
+            patch.request_post_data_base64 = Some(true);
+            patch.request_headers = Some([typed(kind)].into());
+            put(&other_ctx, patch, 1);
+            let args = json!({ "requestId": "typed" });
+            let outside = rever_tools_api::caller::as_external(call(&GetRequest, &other_ctx, args));
+            let outside = outside.await.unwrap();
+            assert_eq!(outside.contains(&sent.text), shown, "{kind}: {outside}");
+        }
+        // What is hidden is not taken over as the body.
+        let har: serde_json::Value = serde_json::from_str(&har).unwrap();
+        let rows = rever_core::har_import::har_to_entries(&har, "a").unwrap();
+        let whole = rows
+            .entries
+            .iter()
+            .map(|row| row.check_body_is_whole().is_ok());
+        assert_eq!(whole.collect::<Vec<_>>(), [false, false, true, false]);
     }
 }

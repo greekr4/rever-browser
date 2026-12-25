@@ -9,6 +9,7 @@ use gpui::{App, ClipboardItem, Context, Entity, Task, prelude::*};
 use rever_core::address::address_or_search;
 use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_formats::console_format::EvalReply;
+use rever_tools_api::tool::{TabInfo, TabOwner};
 use rever_ui_apimap::api_map_panel::{ApiMapEvent, ApiMapPanel, MapView};
 use rever_ui_client::{ClientHost, ClientPanel, ClientStore, ShelfFiles};
 use rever_ui_console::console_panel::{ConsolePanel, Evaluate};
@@ -26,7 +27,7 @@ use rever_ui_menus::page_event_toast::{PageEvent, UserFile};
 use rever_ui_repeater::repeater_panel::{RepeaterPanel, RepeaterSender};
 use rever_ui_repeater::text_area::TextArea;
 use rever_ui_repeater::ws_repeater_panel::WsRepeaterPanel;
-use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse, RepeaterStore};
+use rever_ui_repeater::{RepeaterRequestSpec, RepeaterResponse, RepeaterStore, Source};
 use rever_ui_state::{FileStorage, MemoryStorage, Storage};
 use rever_ui_storage::cookies_panel::CookiesPanel;
 use rever_ui_traffic::detail_drawer::{DetailDrawer, DetailDrawerEvent};
@@ -81,6 +82,31 @@ fn open_storage(persist: bool, tell: Tell) -> Rc<dyn Storage> {
     Rc::new(Watched::new(storage, UserFile::Settings, tell))
 }
 
+/// The files of the Client shelf in `dir`.
+fn shelf_files(dir: std::path::PathBuf, tell: Tell) -> ShelfFiles {
+    ShelfFiles::new(dir).on_set_aside(move |file| {
+        let what = UserFile::Requests;
+        tell(PageEvent::Unreadable { what, file });
+    })
+}
+
+/// Tells what went wrong with the list of verified hosts, at the start and at a change.
+pub(crate) fn tell_hosts<T>(
+    tell: &Tell,
+    hosts: &rever_scope::owned::OwnedHostStore,
+    changed: std::io::Result<T>,
+) {
+    if let Some(file) = hosts.take_set_aside() {
+        let what = UserFile::Hosts;
+        tell(PageEvent::Unreadable { what, file });
+    }
+    if let Err(error) = changed {
+        tell(PageEvent::NotSaved {
+            error: error.to_string(),
+        });
+    }
+}
+
 /// A storage that tells the user what goes wrong with its file. Most of its callers have
 /// nowhere to show an error.
 struct Watched<S> {
@@ -128,6 +154,10 @@ impl<S: Storage> Storage for Watched<S> {
     fn remove(&self, key: &str) -> std::io::Result<()> {
         self.told(self.storage.remove(key))
     }
+
+    fn opened_unreadable(&self) -> bool {
+        self.storage.opened_unreadable()
+    }
 }
 
 /// The API Map's "Hide static" switch: on unless the user turned it off. Only the API
@@ -172,6 +202,8 @@ pub(crate) struct Stores {
     pub client: Entity<ClientStore>,
     /// The request the Client shelf's editor holds, and its responses.
     pub client_editor: Entity<RepeaterStore>,
+    /// The same for the Repeater. "Send to repeater" loads a request here.
+    pub repeater: Entity<RepeaterStore>,
 }
 
 impl Stores {
@@ -180,7 +212,8 @@ impl Stores {
     pub fn new(traffic: Arc<Mutex<TrafficStore>>, persist: bool, tell: Tell, cx: &mut App) -> Self {
         let storage = open_storage(persist, tell.clone());
         let boxed = || Box::new(HistoryStorage(storage.clone()));
-        let shelf_files = persist.then(|| ShelfFiles::new(data_dir().join(CLIENT_SHELF_DIR)));
+        let shelf_files =
+            persist.then(|| shelf_files(data_dir().join(CLIENT_SHELF_DIR), tell.clone()));
         Self {
             traffic,
             traffic_state: cx.new(|_| TrafficState::default()),
@@ -190,6 +223,7 @@ impl Stores {
             tell,
             client: cx.new(|_| ClientStore::new(shelf_files)),
             client_editor: cx.new(|_| RepeaterStore::new()),
+            repeater: cx.new(|_| RepeaterStore::new()),
         }
     }
 }
@@ -216,8 +250,6 @@ pub(crate) struct Views {
     pub storage: Entity<CookiesPanel>,
     pub apimap: Entity<ApiMapPanel>,
     pub repeater: Entity<RepeaterPanel>,
-    /// Kept so "send to repeater" can load a request the panel then syncs from.
-    pub repeater_store: Entity<RepeaterStore>,
     pub wsrepeater: Entity<WsRepeaterPanel>,
     pub client: Entity<ClientPanel>,
     pub workflows: Entity<WorkflowPanel>,
@@ -400,12 +432,12 @@ impl Views {
             }
         })
         .detach();
-        let repeater_store = cx.new(|_| RepeaterStore::new());
         let repeater = {
+            let store = stores.repeater.clone();
             let sender = Arc::new(RepeaterBridge {
                 browser: browser.clone(),
             });
-            cx.new(|cx| RepeaterPanel::new(repeater_store.clone(), sender, lang, theme_mode, cx))
+            cx.new(|cx| RepeaterPanel::new(store, sender, lang, theme_mode, cx))
         };
         let wsrepeater = cx.new(|cx| {
             WsRepeaterPanel::new(stores.traffic.clone(), page_sockets, lang, theme_mode, cx)
@@ -454,7 +486,6 @@ impl Views {
             storage,
             apimap,
             repeater,
-            repeater_store,
             wsrepeater,
             client,
             workflows,
@@ -515,7 +546,7 @@ struct WorkflowsFile {
     path: std::path::PathBuf,
     /// Where the panel kept the list before it shared the file.
     earlier: Rc<dyn rever_ui_state::Storage>,
-    /// The panel lists what it can read. The file held more than that when it read it.
+    /// The file could not be read when the panel asked for it, so the panel is without it.
     unreadable: Cell<bool>,
     /// The name an unreadable file got, until the user was told.
     set_aside: RefCell<Option<String>>,
@@ -525,9 +556,13 @@ impl rever_ui_state::Storage for WorkflowsFile {
     fn get(&self, key: &str) -> Option<String> {
         let read = rever_tools_automation::store::load(&self.path);
         self.unreadable.set(read.is_err());
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .or_else(|| self.earlier.get(key))
+        std::fs::read_to_string(&self.path).ok().or_else(|| {
+            let earlier = self.earlier.get(key)?;
+            if let Err(error) = rever_tools_automation::store::adopt(&self.path, &earlier) {
+                eprintln!("rever: the earlier workflows: {error}");
+            }
+            Some(earlier)
+        })
     }
 
     fn set(&self, _: &str, value: &str) -> std::io::Result<()> {
@@ -734,8 +769,8 @@ impl WorkflowHost for WorkflowTools {
     }
 }
 
-/// The repeater panel's sender: replays a request through the active tab's
-/// `fetch` (the same engine path as the `repeater_send` tool), so it carries the
+/// The repeater panel's sender: replays a request through the `fetch` of the tab that
+/// sent it (the same engine path as the `repeater_send` tool), so it carries the
 /// page's cookies/TLS. `send_raw` runs on a background thread, so blocking on
 /// the bridge future is fine.
 struct RepeaterBridge {
@@ -743,15 +778,30 @@ struct RepeaterBridge {
 }
 
 impl RepeaterSender for RepeaterBridge {
-    fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+    fn sends_header(&self, name: &str) -> bool {
+        rever_tools_http::page_sends_header(name)
+    }
+
+    fn is_page(&self) -> bool {
+        true
+    }
+
+    fn send_raw(
+        &self,
+        spec: RepeaterRequestSpec,
+        source: Option<&Source>,
+    ) -> Result<RepeaterResponse, String> {
         let request = rever_tools_http::RequestSpec {
             url: spec.url,
             method: spec.method,
             headers: spec.headers.entries().iter().cloned().collect(),
-            body: spec.body,
-        };
+            ..Default::default()
+        }
+        .with_body(spec.body, spec.body_base64)?;
         PageReplay {
             browser: self.browser.clone(),
+            source: source.cloned(),
+            by_hand: true,
         }
         .send(request)
     }
@@ -766,13 +816,33 @@ impl RepeaterSender for RepeaterBridge {
 struct NativeSender;
 
 impl RepeaterSender for NativeSender {
-    fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+    fn sends_header(&self, name: &str) -> bool {
+        !rever_tools_http::client_owned(name)
+    }
+
+    fn send_raw(
+        &self,
+        spec: RepeaterRequestSpec,
+        _: Option<&Source>,
+    ) -> Result<RepeaterResponse, String> {
+        // The transport would leave such a row out without a word.
+        for (name, value) in spec.headers.entries() {
+            use reqwest::header::{HeaderName, HeaderValue};
+            let fits = HeaderName::from_bytes(name.as_bytes()).is_ok()
+                && HeaderValue::from_str(value).is_ok();
+            if !fits && self.sends_header(name) {
+                return Err(format!(
+                    "the header {name:?} cannot be sent: HTTP has no such name or value"
+                ));
+            }
+        }
         let request = rever_tools_http::replay_spec(
             spec.url,
             &spec.method,
             spec.headers.entries().iter().cloned(),
-            spec.body,
-        );
+            None,
+        )
+        .with_body(spec.body, spec.body_base64)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -786,8 +856,8 @@ impl RepeaterSender for NativeSender {
 }
 
 impl ClientHost for NativeSender {
-    fn sends_header(&self, name: &str) -> bool {
-        !rever_tools_http::client_owned(name)
+    fn generator(&self) -> String {
+        format!("rever {}", env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -812,23 +882,108 @@ fn native_response(outcome: rever_tools_http::SendOutcome) -> RepeaterResponse {
         body_truncated: false,
         time_ms: outcome.elapsed_ms,
         error: outcome.error,
+        sent_from: None,
     }
 }
 
-/// Replays one request through the active tab's `fetch` (the Repeater's send
+/// The origin of a URL, when it has one.
+fn origin_of(url: &str) -> Option<String> {
+    let origin = url::Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// The origin of the page that sent `row`, by its own `Origin` or `Referer`. Of a page load
+/// these name the page before it, which is not the one that is shown.
+pub(crate) fn page_of(row: &StoredRequest) -> Option<String> {
+    if row.resource_type.eq_ignore_ascii_case("document") {
+        return None;
+    }
+    let named = |wanted: &str| {
+        let mut headers = row.request_headers.iter().flatten();
+        let (_, value) = headers.find(|(name, _)| name.eq_ignore_ascii_case(wanted))?;
+        origin_of(value)
+    };
+    named("origin").or_else(|| named("referer"))
+}
+
+/// The tab a request to `url` is sent again from. Its page has the origin of the page that
+/// made the request, or that of the request: from another one the browser refuses the send or
+/// answers it for that page. The tab that sent it comes first, then the one in front, then any
+/// other of the user's. A request that no page sent goes from the tab in front, whatever that
+/// shows. `Err` says which address to open.
+fn sending_tab<'a>(
+    tabs: &'a [TabInfo],
+    source: Option<&Source>,
+    url: &str,
+) -> Result<&'a TabInfo, String> {
+    let front = tabs.iter().find(|tab| tab.active);
+    let Some(source) = source else {
+        return front.ok_or_else(|| "no tab is open to send it from".to_owned());
+    };
+    let page = source.page.clone();
+    let mut origins: Vec<String> = page.into_iter().chain(origin_of(url)).collect();
+    origins.dedup();
+    let sender = source
+        .tab
+        .and_then(|number| tabs.iter().find(|tab| tab.number == number));
+    let users = tabs
+        .iter()
+        .filter(|tab| tab.opened_by == TabOwner::User && !tab.in_scan);
+    let tab = sender
+        .into_iter()
+        .chain(front)
+        .chain(users)
+        .find(|tab| origin_of(&tab.url).is_some_and(|shown| origins.contains(&shown)));
+    tab.ok_or_else(|| {
+        let gone = match (source.tab, sender) {
+            (Some(number), Some(tab)) => format!(
+                "tab t{number}, which sent this request, shows {} now",
+                origin_of(&tab.url).as_deref().unwrap_or("no site")
+            ),
+            (Some(number), None) => {
+                format!("tab t{number}, which sent this request, is closed")
+            }
+            (None, _) => "Rever knows no open tab that sent this request".to_owned(),
+        };
+        let address = origins.first().map_or(url, String::as_str);
+        let wanted = match origins.is_empty() {
+            true => url.to_owned(),
+            false => origins.join(" or "),
+        };
+        format!("{gone}, and no tab of yours shows {wanted}. Open {address} and send again.")
+    })
+}
+
+/// Replays one request through the `fetch` of a tab ([`sending_tab`], the Repeater's send
 /// path), so it carries the page's cookies/TLS. Shared by the Repeater panel and
 /// the Intruder (대량 전송) / Sequencer tools; `send` blocks, so callers run it off
 /// the main thread. It does NOT check scope or the mass-send fence — the Intruder
 /// gates each target with `rever_scope::fence::active_send_block` before calling.
 pub(crate) struct PageReplay {
     pub(crate) browser: Arc<dyn rever_tools_api::tool::Browser>,
+    /// The page that sent the request, `None` for one that was typed.
+    pub(crate) source: Option<Source>,
+    /// The user pressed Send for this one request. The rules of the Scope editor are for
+    /// what sends by itself.
+    pub(crate) by_hand: bool,
 }
+
+/// What the engine answers a script for a page that has no document yet: a tab that slept
+/// and wakes for this send. It says the same when a page goes while its script runs, so
+/// only a script that sends nothing may be asked again.
+const NO_DOCUMENT: [&str; 2] = ["DocumentNotFound", "WebViewNotReady"];
+/// How long a send waits for the first document of a tab.
+const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl PageReplay {
     pub(crate) fn send(
         &self,
         spec: rever_tools_http::RequestSpec,
     ) -> Result<RepeaterResponse, String> {
+        let tabs = block_on_timers(self.browser.tabs())?;
+        let from = sending_tab(&tabs, self.source.as_ref(), &spec.url)?;
+        let page = self.browser.for_tab_number(from.number);
+        let page = page.ok_or_else(|| format!("tab t{} is closed", from.number))?;
         let request = rever_tools_http::RequestSpec {
             // Match & Replace URL rules rewrite the replayed target here, where the
             // app sets the URL itself; header rules ride the shared network editor.
@@ -836,8 +991,38 @@ impl PageReplay {
             ..spec
         };
         let expression = rever_tools_http::repeater::build_eval_expression(&request);
-        let value = block_on_timers(self.browser.evaluate(&expression))?;
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        let value = block_on_timers(async {
+            let started = std::time::Instant::now();
+            while started.elapsed() < WAKE_WAIT
+                && matches!(page.evaluate("1").await, Err(error) if NO_DOCUMENT.contains(&error.as_str()))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            // A tab that slept has a page of its own by now, with an id of its own.
+            let tabs = self.browser.tabs().await?;
+            let shown = tabs.iter().find(|tab| tab.number == from.number);
+            let id = shown.map_or(from.id, |tab| tab.id);
+            // The hook judges where a redirect leads: the page would read its 204 as an answer.
+            let fetch = if self.by_hand {
+                // An agent may have worked in this page.
+                rever_scope::fence::user_acts(id);
+                rever_scope::scope::PageFetch::by_hand(id, &request.url)
+            } else {
+                rever_scope::scope::PageFetch::new(id, &request.url)
+            };
+            let answer = page.evaluate(&expression).await;
+            match fetch.stopped() {
+                Some(error) => Ok(serde_json::json!({ "status": 0, "error": error })),
+                None => answer,
+            }
+        })?;
+        let mut response: RepeaterResponse =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let site = rever_core::traffic::host_of(&from.url);
+        // An empty tab has no site.
+        let from = format!("t{} {site}", from.number);
+        response.sent_from = Some(from.trim_end().to_owned());
+        Ok(response)
     }
 }
 
@@ -889,6 +1074,11 @@ impl WsHost for PageSockets {
     }
 
     fn send(&self, request: SendRequest) -> SendOutcome {
+        // The user presses Send. An agent may have worked in this page.
+        let tabs = block_on_timers(self.browser.tabs()).unwrap_or_default();
+        if let Some(tab) = tabs.iter().find(|tab| tab.active) {
+            rever_scope::fence::user_acts(tab.id);
+        }
         let expression = rever_tools_traffic::websocket::send_by_url_expression(
             &request.url,
             &request.payload,
@@ -1018,6 +1208,84 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The settings hold the scope too, so without the file nobody knows whether there was one.
+    #[test]
+    fn a_scope_lost_with_the_settings_file_is_unread_at_each_start_until_the_user_saves_one() {
+        use crate::page_settings::{SCOPE_KEY, saved_scope};
+        use rever_scope::scope_rules::ScopeRules;
+        let dir = scratch("lost-scope");
+        let file = dir.join(STORAGE_FILE);
+        let start = || {
+            let (tell, told) = notices();
+            (
+                Watched::new(FileStorage::open(&file), UserFile::Settings, tell),
+                told,
+            )
+        };
+        assert_eq!(saved_scope(&start().0), None);
+        std::fs::write(&file, "{\"rev:tabs\":\"[]\",\"rev:size\":1}").unwrap();
+        let (storage, told) = start();
+        // Something else is saved before the scope is asked for.
+        storage.set("rev:tabs", "[1]").unwrap();
+        let unread = |scope: Option<(ScopeRules, bool)>| {
+            scope.is_some_and(|(rules, whole)| !whole && rules.unread().is_some())
+        };
+        assert!(unread(saved_scope(&storage)));
+        assert_eq!(told.borrow().len(), 1);
+        let (storage, told) = start();
+        assert!(unread(saved_scope(&storage)));
+        // There is nothing to keep of it.
+        assert_eq!(storage.get("rever.scope.unread-1"), None);
+        let empty = r#"{"include":[],"exclude":[]}"#;
+        storage.set(SCOPE_KEY, empty).unwrap();
+        for storage in [storage, start().0] {
+            assert_eq!(saved_scope(&storage), Some((Default::default(), true)));
+        }
+        assert!(told.borrow().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The panel and the tools of an agent change one file by turns.
+    #[test]
+    fn a_workflow_that_cannot_be_read_stays_in_the_file_and_the_file_keeps_its_name() {
+        let entry = json!({
+            "id": "a", "kind": "macro", "name": "m", "data": {}, "createdAt": 1, "updatedAt": 1
+        });
+        let newer = json!({ "id": 5, "kind": "graph", "name": "Night run" });
+        let dir = scratch("kept-workflow");
+        let path = dir.join("workflows.json");
+        let file = json!({ "state": { "workflows": [entry, newer] }, "version": 0 });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let (tell, told) = notices();
+        let file = WorkflowsFile {
+            path: path.clone(),
+            earlier: Rc::new(MemoryStorage::new()),
+            unreadable: Cell::default(),
+            set_aside: RefCell::default(),
+        };
+        let storage = Rc::new(Watched::new(file, UserFile::Workflows, tell));
+        let mut store = WorkflowsStore::new(storage);
+        assert_eq!(store.unread(), ["Night run"]);
+        store.remove("a").unwrap();
+
+        let agent = rever_tools_api::tool::ToolContext::new(
+            Arc::default(),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            dir.clone(),
+        );
+        let saved = json!({ "name": "agent's", "steps": [] });
+        rever_tools_automation::store::ask(&agent, "macro:create", saved).unwrap();
+        store.reload();
+        assert_eq!(store.workflows().len(), 1);
+        assert_eq!(store.unread(), ["Night run"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let list = &serde_json::from_str::<serde_json::Value>(&text).unwrap()["state"]["workflows"];
+        assert_eq!(list[0], newer);
+        assert!(told.take().is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     // The panel once wrote its list over a file it could not read, or not all of.
     #[test]
     fn an_unreadable_workflow_file_gets_another_name_before_the_first_save() {
@@ -1030,7 +1298,6 @@ mod tests {
         };
         for (broken, listed, mode) in [
             ("{\"state\":".to_owned(), 0, 0o644),
-            (list(json!([entry, { "id": 5 }]), 0), 1, 0o644),
             (list(json!([entry]), 1), 0, 0o644),
             // It cannot be opened when the panel reads it, and is fine at the save.
             (list(json!([entry]), 0), 0, 0o000),
@@ -1069,6 +1336,99 @@ mod tests {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    // The list of an earlier version is in the settings. An agent's first workflow made the
+    // file without it, and the panel then listed the agent's alone.
+    #[test]
+    fn earlier_workflows_stay_when_an_agent_saves_the_first_one() {
+        use rever_tools_automation::store::{WORKFLOWS_FILE, ask, load};
+        use rever_ui_workflows::core::store::STORAGE_KEY;
+        let dir = std::env::temp_dir().join(format!("rever-earlier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(WORKFLOWS_FILE);
+        let earlier = Rc::new(MemoryStorage::new());
+        let list = r#"{"state":{"workflows":[{"id":"w1","kind":"macro","name":"mine","steps":[],"createdAt":1,"updatedAt":1}]},"version":0}"#;
+        earlier.set(STORAGE_KEY, list).unwrap();
+        let open = || {
+            WorkflowsStore::new(Rc::new(WorkflowsFile {
+                path: path.clone(),
+                earlier: earlier.clone(),
+                unreadable: Cell::default(),
+                set_aside: RefCell::default(),
+            }))
+        };
+        assert_eq!(open().workflows().len(), 1);
+
+        let agent = rever_tools_api::tool::ToolContext::new(
+            Arc::default(),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            dir.clone(),
+        );
+        let saved = json!({ "name": "agent's", "steps": [{ "tool": "browser_reload" }] });
+        ask(&agent, "macro:create", saved).unwrap();
+        let names: Vec<String> = load(&path).unwrap().into_iter().map(|w| w.name).collect();
+        assert_eq!(names, ["agent's", "mine"]);
+        assert_eq!(open().workflows().len(), 2);
+
+        // A list the user emptied is not filled again.
+        std::fs::write(&path, r#"{"state":{"workflows":[]},"version":0}"#).unwrap();
+        assert!(open().workflows().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_user_hears_of_verified_hosts_and_saved_requests_that_could_not_be_read() {
+        use rever_scope::owned::{OwnedHostStore, VerifyMethod};
+        // The verified hosts of the process are cleared at the end.
+        let _hosts = crate::scan::own_hosts_for_test(&[]);
+        let dir = scratch("hosts-and-requests");
+        let (tell, told) = notices();
+        let heard = |what: UserFile, name: &str| {
+            let told = told.take();
+            let [PageEvent::Unreadable { what: said, file }] = told.as_slice() else {
+                panic!("{told:?}");
+            };
+            assert_eq!(*said, what);
+            assert!(file.starts_with(name), "{file}");
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "{ not");
+        };
+
+        std::fs::write(dir.join("trusted-hosts.json"), "{ not").unwrap();
+        let hosts = OwnedHostStore::new(&dir);
+        let changed = hosts.add("own.test", VerifyMethod::WellKnown, 1);
+        tell_hosts(&tell, &hosts, changed);
+        heard(UserFile::Hosts, "trusted-hosts.json.broken-");
+        tell_hosts(&tell, &hosts, hosts.remove("own.test"));
+        // At a start: only the one that finds the file tells it.
+        std::fs::write(dir.join("trusted-hosts.json"), "{ not").unwrap();
+        let hosts = OwnedHostStore::new(&dir);
+        tell_hosts(&tell, &hosts, hosts.load_into_fence());
+        heard(UserFile::Hosts, "trusted-hosts.json.broken-");
+        let hosts = OwnedHostStore::new(&dir);
+        tell_hosts(&tell, &hosts, hosts.load_into_fence());
+        assert!(told.borrow().is_empty());
+        tell_hosts::<()>(&tell, &hosts, Err(std::io::Error::other("disk full")));
+        assert!(matches!(
+            told.take().as_slice(),
+            [PageEvent::NotSaved { .. }]
+        ));
+
+        std::fs::write(dir.join("https_a.test.json"), "{ not").unwrap();
+        let files = shelf_files(dir.clone(), tell);
+        let mut shelf = ClientStore::new(Some(files));
+        let request = rever_cli_spec::shelf::ShelfRequest {
+            url: "https://a.test/x".to_owned(),
+            method: "GET".to_owned(),
+            headers: Default::default(),
+            body: None,
+            body_base64: false,
+        };
+        shelf.save_request(request.clone(), 1).unwrap();
+        heard(UserFile::Requests, "https_a.test.json.broken-");
+        shelf.save_request(request, 2).unwrap();
+        assert!(told.take().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1202,6 +1562,304 @@ mod tests {
             (response.status, response.error.as_deref()),
             (204, Some("fence active: request recorded, not sent"))
         );
+    }
+
+    /// Tabs whose pages answer every `fetch` with a 200, and the numbers of the ones asked.
+    struct Tabs {
+        open: Vec<TabInfo>,
+        asked: Arc<Mutex<Vec<u32>>>,
+        /// The scripts that come before there is a document.
+        waking: Arc<Mutex<u32>>,
+        /// The tab this handle is of.
+        number: u32,
+    }
+
+    impl rever_tools_api::tool::Browser for Tabs {
+        fn tabs(&self) -> rever_tools_api::tool::BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let open = self.open.clone();
+            Box::pin(async move { Ok(open) })
+        }
+
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn rever_tools_api::tool::Browser>> {
+            Some(Arc::new(Self {
+                open: self.open.clone(),
+                asked: self.asked.clone(),
+                waking: self.waking.clone(),
+                number,
+            }))
+        }
+
+        fn evaluate<'a>(
+            &'a self,
+            script: &'a str,
+        ) -> rever_tools_api::tool::BoxFuture<'a, Result<serde_json::Value, String>> {
+            if script.contains("fetch(") {
+                self.asked.lock().unwrap().push(self.number);
+                // What the hook does when a rule holds the address of a redirect.
+                let (first, next) = ("https://a.test/moved", "https://b.test/x?key=made-up");
+                let id = self.open.first().map(|tab| tab.id);
+                rever_scope::scope::stops_page_fetch(id, first, next, true);
+            }
+            let mut waking = self.waking.lock().unwrap();
+            let answer = if *waking > 0 {
+                *waking -= 1;
+                Err("DocumentNotFound".to_owned())
+            } else {
+                Ok(json!({ "status": 200 }))
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// Tab 3 sent the request. The tab in front is another one.
+    #[test]
+    fn a_replay_goes_from_the_tab_of_its_request_or_from_one_of_the_same_origin() {
+        let tab = |number: u32, url: &str, active: bool| TabInfo {
+            number,
+            url: url.to_owned(),
+            active,
+            ..TabInfo::default()
+        };
+        let sent = |open: Vec<TabInfo>, source: Option<&Source>| {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let bridge = RepeaterBridge {
+                browser: Arc::new(Tabs {
+                    open,
+                    asked: asked.clone(),
+                    waking: Arc::default(),
+                    number: 0,
+                }),
+            };
+            let spec = RepeaterRequestSpec {
+                url: "https://api.a.test/orders".into(),
+                method: "GET".into(),
+                // What stands in the editor is not sent and decides nothing.
+                headers: [("Origin", "https://b.test")].into_iter().collect(),
+                ..Default::default()
+            };
+            let from = bridge.send_raw(spec, source);
+            let asked = asked.lock().unwrap().clone();
+            (from.map(|answer| answer.sent_from), asked)
+        };
+        let other = || tab(5, "https://b.test/", true);
+        let source = Source {
+            tab: Some(3),
+            page: Some("https://www.a.test".to_owned()),
+        };
+        let source = Some(&source);
+
+        let open = vec![tab(3, "https://www.a.test/cart", false), other()];
+        assert_eq!(
+            sent(open, source),
+            (Ok(Some("t3 www.a.test".to_owned())), vec![3])
+        );
+        // It went on to another site: the tab in front, when that shows the page's origin or
+        // the request's own.
+        let moved = || tab(3, "https://news.test/", false);
+        for front in ["https://www.a.test/", "https://api.a.test/docs"] {
+            for open in [
+                vec![tab(7, front, true)],
+                vec![moved(), tab(7, front, true)],
+            ] {
+                let (from, asked) = sent(open, source);
+                assert!(from.is_ok() && asked == [7], "{front}: {from:?}");
+            }
+        }
+        // Else another one of the user, and none of an agent or of a scan.
+        let behind = |number| tab(number, "https://www.a.test/", false);
+        let of_agent = TabInfo {
+            opened_by: TabOwner::Agent,
+            ..behind(8)
+        };
+        let of_scan = TabInfo {
+            in_scan: true,
+            ..behind(9)
+        };
+        let open = vec![moved(), other(), of_agent, of_scan];
+        let (from, asked) = sent([open.clone(), vec![behind(7)]].concat(), source);
+        assert!(from.is_ok() && asked == [7], "{from:?}");
+        assert_eq!(
+            sent(open, source),
+            (
+                Err("tab t3, which sent this request, shows https://news.test now, and no tab of yours shows https://www.a.test or https://api.a.test. Open https://www.a.test and send again.".to_owned()),
+                Vec::new()
+            )
+        );
+        let (from, _) = sent(vec![other()], source);
+        assert!(
+            from.unwrap_err()
+                .starts_with("tab t3, which sent this request, is closed, ")
+        );
+        // From a HAR file: nobody knows the tab.
+        let (from, asked) = sent(vec![other()], Some(&Source::default()));
+        assert_eq!(
+            from,
+            Err("Rever knows no open tab that sent this request, and no tab of yours shows https://api.a.test. Open https://api.a.test and send again.".to_owned())
+        );
+        assert!(asked.is_empty());
+    }
+
+    #[test]
+    fn a_typed_request_goes_from_the_tab_in_front_whatever_it_shows() {
+        for (url, named) in [
+            ("https://www.a.test/", "t5 www.a.test"),
+            ("about:blank", "t5"),
+        ] {
+            let tab = |number: u32, url: &str, active: bool| TabInfo {
+                number,
+                url: url.to_owned(),
+                active,
+                ..TabInfo::default()
+            };
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let replay = PageReplay {
+                browser: Arc::new(Tabs {
+                    open: vec![tab(3, "https://api.b.test/", false), tab(5, url, true)],
+                    asked: asked.clone(),
+                    waking: Arc::default(),
+                    number: 0,
+                }),
+                source: None,
+                by_hand: true,
+            };
+            let typed = rever_tools_http::RequestSpec {
+                url: "https://api.b.test/login".to_owned(),
+                method: "POST".to_owned(),
+                ..Default::default()
+            };
+            let answer = replay.send(typed).unwrap();
+            assert_eq!(answer.sent_from.as_deref(), Some(named));
+            assert_eq!(*asked.lock().unwrap(), [5]);
+        }
+    }
+
+    #[test]
+    fn a_replay_waits_for_the_document_of_a_tab_that_slept_and_goes_once() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let waking = Arc::new(Mutex::new(2));
+        let replay = PageReplay {
+            browser: Arc::new(Tabs {
+                open: vec![TabInfo {
+                    number: 3,
+                    url: "https://a.test/".to_owned(),
+                    ..TabInfo::default()
+                }],
+                asked: asked.clone(),
+                waking: waking.clone(),
+                number: 0,
+            }),
+            source: Some(Source {
+                tab: Some(3),
+                page: None,
+            }),
+            by_hand: true,
+        };
+        let order = rever_tools_http::RequestSpec {
+            url: "https://a.test/orders".to_owned(),
+            method: "POST".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(replay.send(order).map(|answer| answer.status), Ok(200));
+        assert_eq!(*asked.lock().unwrap(), [3]);
+        assert_eq!(*waking.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_redirect_that_was_held_is_said_and_is_no_empty_answer() {
+        let _serial = crate::intercept::fence_serial();
+        let replay = PageReplay {
+            browser: Arc::new(Tabs {
+                open: vec![TabInfo {
+                    id: 900_072,
+                    number: 3,
+                    url: "https://a.test/".to_owned(),
+                    active: true,
+                    ..TabInfo::default()
+                }],
+                asked: Arc::default(),
+                waking: Arc::default(),
+                number: 0,
+            }),
+            source: None,
+            by_hand: true,
+        };
+        let sent = |url: &str| {
+            let answer = replay.send(rever_tools_http::RequestSpec {
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                ..Default::default()
+            });
+            answer.map(|answer| (answer.status, answer.error)).unwrap()
+        };
+        assert_eq!(sent("https://a.test/here"), (200, None));
+        let said = "The site redirects to https://b.test/x, and that was not followed.";
+        assert_eq!(sent("https://a.test/moved"), (0, Some(said.to_owned())));
+    }
+
+    #[test]
+    fn the_page_of_a_request_is_named_by_its_own_headers_but_for_a_page_load() {
+        let row = |kind: &str, headers: &[(&str, &str)]| StoredRequest {
+            resource_type: kind.to_owned(),
+            request_headers: Some(
+                headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            ),
+            ..StoredRequest::default()
+        };
+        let referer = ("referer", "https://www.a.test/cart?x=1");
+        let page = Some("https://www.a.test".to_owned());
+        assert_eq!(page_of(&row("Fetch", &[referer])), page);
+        assert_eq!(
+            page_of(&row("XHR", &[referer, ("Origin", "https://b.test")])).as_deref(),
+            Some("https://b.test")
+        );
+        // A page without an origin of its own says `null`.
+        assert_eq!(page_of(&row("Fetch", &[("Origin", "null")])), None);
+        assert_eq!(page_of(&row("Document", &[referer])), None);
+    }
+
+    #[test]
+    fn the_client_says_which_header_it_cannot_send() {
+        let spec = |name: &str| RepeaterRequestSpec {
+            url: "http://127.0.0.1:9/".into(),
+            method: "GET".into(),
+            headers: [(name, "abc")].into_iter().collect(),
+            ..Default::default()
+        };
+        let refused = NativeSender.send_raw(spec("X Session"), None);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("\"X Session\" cannot be sent")
+        );
+    }
+
+    #[test]
+    fn the_repeater_marks_what_the_browser_sets_and_the_client_what_its_transport_does() {
+        let bridge = RepeaterBridge {
+            browser: Arc::new(SocketsBrowser(serde_json::Value::Null)),
+        };
+        let marked = |sender: &dyn RepeaterSender| -> Vec<&'static str> {
+            [
+                "Cookie",
+                "Origin",
+                "Referer",
+                "User-Agent",
+                "Host",
+                "Accept",
+            ]
+            .into_iter()
+            .filter(|name| !sender.sends_header(name))
+            .collect()
+        };
+        assert_eq!(
+            marked(&bridge),
+            ["Cookie", "Origin", "Referer", "User-Agent", "Host"]
+        );
+        assert_eq!(marked(&NativeSender), ["Host"]);
+        assert!(bridge.is_page() && !NativeSender.is_page());
     }
 
     #[test]

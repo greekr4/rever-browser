@@ -1,22 +1,26 @@
-//! JavaScript snippets saved per host glob
-//! and registered as init scripts, plus a one-shot run in the current page.
+//! JavaScript snippets saved per host glob, plus a one-shot run in the current page.
 //!
-//! The TypeScript registered [`load_and_apply_injections`] as a hook the page layer
-//! ran on every attach. There is no hook registry here: the app calls it itself.
+//! Every page gets the snippets that are on as init scripts ([`page_scripts`]), in every tab
+//! and after a restart: a page is told its scripts before its first document, and nobody
+//! knows then where a redirect will end. So each one looks at the host of its document
+//! itself.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use regex::Regex;
+use rever_core::approval::SITE_LIMIT;
 use rever_core::kept_file;
+use rever_core::kept_list::KeptList;
+use rever_scope::scope_rules::{ScopeRules, get_rules};
+use rever_tools_api::handoff::{APPROVAL_TIMEOUT, Approval, ApprovalDetail, approval_tab};
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use url::Url;
 use uuid::Uuid;
 
-use crate::{no_args, pretty, schema};
+use crate::site_data::DENY_HOLD;
+use crate::{js_str, no_args, pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
     registry.register(InjectAdd);
@@ -40,12 +44,11 @@ pub struct Snippet {
 
 #[derive(Default)]
 pub struct InjectState {
-    /// Snippet id → init script id. The TypeScript kept one such map per tab;
-    /// `Browser` addresses a single tab.
-    script_ids: Mutex<HashMap<String, String>>,
     /// Held while the snippets file is read, changed and written back. The TypeScript
     /// did that synchronously, so two calls could never interleave and lose a snippet.
     file: Mutex<()>,
+    /// When the user last said no to a snippet ([`ask_for_own_tabs`]).
+    denied: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,15 +66,29 @@ fn snippets_path(ctx: &ToolContext) -> PathBuf {
 /// A missing file is an empty list. One that is there and cannot be read is an error, or the
 /// next save would take its place.
 fn read_snippets(path: &Path) -> std::io::Result<Vec<Snippet>> {
-    kept_file::read_json(path).map(Option::unwrap_or_default)
+    read_list(path).map(|(snippets, _)| snippets)
+}
+
+/// [`read_snippets`], and the entries that cannot be read: they go back with the next save.
+fn read_list(path: &Path) -> std::io::Result<(Vec<Snippet>, KeptList)> {
+    let list = kept_file::read_json::<Vec<Value>>(path)?;
+    Ok(KeptList::read(list.unwrap_or_default()))
 }
 
 /// A missing or unreadable file is an empty list.
-fn load_snippets(ctx: &ToolContext) -> Vec<Snippet> {
-    read_snippets(&snippets_path(ctx)).unwrap_or_else(|error| {
+fn load_snippets(data_dir: &Path) -> Vec<Snippet> {
+    read_snippets(&data_dir.join(SNIPPETS_FILE)).unwrap_or_else(|error| {
         eprintln!("[inject] cannot read {SNIPPETS_FILE}: {error}");
         Vec::new()
     })
+}
+
+/// What `inject_list` says of the entries that cannot be read.
+fn unread(ctx: &ToolContext) -> impl Iterator<Item = Value> {
+    const WHY: &str = "This version cannot read it, so it runs nowhere. It stays saved as it is.";
+    let (_, kept) = read_list(&snippets_path(ctx)).unwrap_or_default();
+    let names = kept.unread().into_iter();
+    names.map(|name| json!({ "name": name, "unreadable": WHY }))
 }
 
 /// Load the snippets, apply `change`, and save them unless it failed. A file that could not
@@ -84,27 +101,29 @@ fn change_snippets(
     let state = ctx.state::<InjectState>();
     let _guard = lock(&state.file);
     let path = snippets_path(ctx);
-    let read = read_snippets(&path);
+    let read = read_list(&path);
     let broken = read.is_err();
-    let mut snippets = read.unwrap_or_default();
+    let (mut snippets, kept) = read.unwrap_or_default();
     change(&mut snippets)?;
-    let text = serde_json::to_string_pretty(&snippets).map_err(|error| error.to_string())?;
+    let text = kept
+        .write(&snippets)
+        .and_then(|list| serde_json::to_string_pretty(&list))
+        .map_err(|error| error.to_string())?;
     kept_file::save(&path, text.as_bytes(), broken)
         .map_err(|error| format!("cannot write {SNIPPETS_FILE}: {error}"))
 }
 
 /// The glob as the JavaScript regex the TypeScript built from it: `*` is any run of
-/// characters, the characters it escaped are literal, and — because it did not
-/// escape `?` — a `?` makes the character before it optional (or the `*` or `?`
-/// before it lazy). A `?` with nothing to repeat made `new RegExp` throw there; the
-/// regex crate would accept it, so such a glob is caught here and matches nothing.
-fn host_matches(host_glob: &str, host: &str) -> bool {
+/// characters, the characters it escaped are literal, and because it did not escape `?`, a
+/// `?` makes the character before it optional (or the `*` or `?` before it lazy). `None` for a `?` with nothing to repeat, which `new RegExp` throws at:
+/// such a glob matches nothing.
+fn host_pattern(host_glob: &str) -> Option<String> {
     // What a `?` would apply to: nothing (0), an atom (1), or a quantifier (2).
     let mut repeatable = 0;
     let mut pattern = String::from("^");
     for ch in host_glob.chars() {
         match ch {
-            '?' if repeatable == 0 => return false,
+            '?' if repeatable == 0 => return None,
             '?' => {
                 repeatable = if repeatable == 1 { 2 } else { 0 };
                 pattern.push('?');
@@ -114,9 +133,8 @@ fn host_matches(host_glob: &str, host: &str) -> bool {
                 pattern.push('\\');
                 pattern.push(ch);
             }
-            // JavaScript's `.` stops at these line terminators.
             '*' => {
-                pattern.push_str(r"[^\n\r\u{2028}\u{2029}]*");
+                pattern.push_str(".*");
                 repeatable = 2;
                 continue;
             }
@@ -125,49 +143,98 @@ fn host_matches(host_glob: &str, host: &str) -> bool {
         repeatable = 1;
     }
     pattern.push('$');
-    Regex::new(&pattern).is_ok_and(|regex| regex.is_match(host))
+    Some(pattern)
 }
 
-/// `new URL(url).host`, or nothing for a URL that does not parse.
-fn host_of(url: &str) -> String {
-    let Ok(url) = Url::parse(url) else {
-        return String::new();
-    };
-    match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) => format!("{host}:{port}"),
-        (Some(host), None) => host.to_owned(),
-        (None, _) => String::new(),
+/// The snippet as every page gets it. It runs only on a matching host, and there in a
+/// function of its own: a page of another site must not find a name that it declared.
+fn page_script(snippet: &Snippet) -> Option<String> {
+    let pattern = host_pattern(&snippet.host_glob).filter(|_| snippet.enabled)?;
+    Some(format!(
+        "if (new RegExp({}).test(location.host)) (() => {{\n{}\n}})();",
+        js_str(&pattern),
+        snippet.code
+    ))
+}
+
+/// The snippets saved in `data_dir` that are on, as the scripts every page gets.
+pub fn page_scripts(data_dir: &Path) -> Vec<String> {
+    let snippets = load_snippets(data_dir);
+    snippets.iter().filter_map(page_script).collect()
+}
+
+/// The list changed: from their next document on the pages run what is on it now.
+async fn apply(ctx: &ToolContext) {
+    let scripts = page_scripts(&ctx.data_dir);
+    if let Err(error) = ctx.browser.set_page_scripts(scripts).await {
+        eprintln!("[inject] the pages did not get the snippets: {error}");
     }
 }
 
-async fn current_host(ctx: &ToolContext) -> String {
-    match ctx.browser.page().await {
-        Ok(page) => host_of(&page.url),
-        Err(_) => String::new(),
-    }
-}
+const NOTHING: &str = "Nothing was saved or turned on.";
 
-/// Register every enabled snippet whose glob matches the current page's host. Meant
-/// to run each time the page is (re)attached.
-pub async fn load_and_apply_injections(ctx: &ToolContext) {
-    let snippets = load_snippets(ctx);
-    let host = current_host(ctx).await;
+/// Ask the user before a snippet of an agent runs in their own tabs while they have rules in
+/// the Scope editor. Nobody can tell what it sends there from what the page or the user does,
+/// so the rules do not hold for it. Without rules there is nothing to ask about.
+async fn ask_for_own_tabs(ctx: &ToolContext, snippet: &Snippet) -> Result<(), String> {
+    // One that is off, or whose glob matches nothing, runs nowhere.
+    if get_rules() == ScopeRules::default() || page_script(snippet).is_none() {
+        return Ok(());
+    }
+    let hosts = &snippet.host_glob;
+    let of_a_host = |byte: u8| byte.is_ascii_alphanumeric() || b"-._:[]*?".contains(&byte);
+    if hosts.is_empty() || hosts.len() > SITE_LIMIT || !hosts.bytes().all(of_a_host) {
+        return Err(format!(
+            "The user has scope rules and is asked about the hosts of a snippet: name them in at most {SITE_LIMIT} characters of a host name, * and ?. {NOTHING}"
+        ));
+    }
+    // The user says yes to these hosts only.
+    if !check_parses(ctx, &snippet.code).await? {
+        return Err(format!(
+            "The user has scope rules and is asked about a snippet once a page has read its code, and no page answered. {NOTHING} Open a page and try again."
+        ));
+    }
     let state = ctx.state::<InjectState>();
-    for snippet in snippets {
-        if !snippet.enabled || !host_matches(&snippet.host_glob, &host) {
-            continue;
+    if lock(&state.denied).is_some_and(|at| at.elapsed() < DENY_HOLD) {
+        return Err(format!(
+            "The user said no to a snippet less than 5 minutes ago and was not asked again. {NOTHING}"
+        ));
+    }
+    let tab = approval_tab(&ctx.browser.tabs().await?)
+        .ok_or_else(|| format!("No visible tab can show the user the question. {NOTHING}"))?;
+    let detail = ApprovalDetail::PageScript {
+        hosts: hosts.clone(),
+    };
+    let answer = ctx
+        .browser
+        .request_user_approval(tab, detail, APPROVAL_TIMEOUT);
+    match answer.await? {
+        Approval::Allowed => Ok(()),
+        Approval::Denied => {
+            *lock(&state.denied) = Some(Instant::now());
+            Err(format!(
+                "The user did not allow the snippet to run in their own tabs on {hosts}, where their scope rules do not hold for it. {NOTHING} Do not ask again for this task."
+            ))
         }
-        // Remove an earlier registration first, so re-attaching does not pile up duplicates.
-        let previous = lock(&state.script_ids).remove(&snippet.id);
-        if let Some(previous) = previous {
-            let _ = ctx.browser.remove_init_script(&previous).await;
-        }
-        match ctx.browser.add_init_script(&snippet.code).await {
-            Ok(script_id) => {
-                lock(&state.script_ids).insert(snippet.id, script_id);
-            }
-            Err(error) => eprintln!("[inject] failed to register snippet {} {error}", snippet.id),
-        }
+        Approval::TimedOut => Err(format!(
+            "The user did not answer in 2 minutes whether the snippet may run in their own tabs on {hosts}. {NOTHING}"
+        )),
+    }
+}
+
+/// How long [`check_parses`] waits for a page. One that hangs may be what the snippet is for.
+const PARSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether a page took `code` for the body of one function. Every page of every site would
+/// report a snippet that does not parse, and one that ends its function and goes on behind it
+/// (`})(); x(); (() => {`) would run past the look at the host. In a list no statement ends.
+async fn check_parses(ctx: &ToolContext, code: &str) -> Result<bool, String> {
+    let script = format!("void [() => {{\n{code}\n}}]");
+    match tokio::time::timeout(PARSE_WAIT, ctx.browser.evaluate(&script)).await {
+        Ok(Err(error)) if error == "CompilationFailure" => Err(format!(
+            "the code is not valid JavaScript for the body of one function. {NOTHING}"
+        )),
+        answer => Ok(matches!(answer, Ok(Ok(_)))),
     }
 }
 
@@ -175,7 +242,7 @@ tool!(
     InjectAdd,
     ToolDef::new(
         "inject_add",
-        "Add a persistent JavaScript snippet that will be injected on every page load for matching hosts. Optionally registers immediately on the current page.",
+        "Add a persistent JavaScript snippet that will be injected on every page load for matching hosts. Optionally registers immediately on the current page. While the user has rules in the Scope editor they are asked first, for what the snippet sends in their own tabs is not held by the rules.",
         schema(
             json!({
                 "name": { "type": "string", "description": "Human-readable name for this snippet" },
@@ -200,31 +267,23 @@ tool!(
             code: args.str("code").to_owned(),
             enabled: args.opt_bool("enabled").unwrap_or(true),
         };
+        // Without a page that answers it is saved as it is.
+        check_parses(ctx, &snippet.code).await?;
+        ask_for_own_tabs(ctx, &snippet).await?;
         // Only here: in an unreadable list there is no snippet to remove or to toggle.
         let aside = change_snippets(ctx, |snippets| {
             snippets.push(snippet.clone());
             Ok(())
         })?;
 
-        // Register immediately if current host matches
-        if snippet.enabled {
-            let host = current_host(ctx).await;
-            if !host.is_empty() && host_matches(&snippet.host_glob, &host) {
-                match ctx.browser.add_init_script(&snippet.code).await {
-                    Ok(script_id) => {
-                        lock(&ctx.state::<InjectState>().script_ids)
-                            .insert(snippet.id.clone(), script_id);
-                    }
-                    Err(error) => eprintln!("[inject] immediate register failed: {error}"),
-                }
-            }
-        }
+        apply(ctx).await;
 
         let mut added = json!({
             "id": snippet.id,
             "name": snippet.name,
             "hostGlob": snippet.host_glob,
             "enabled": snippet.enabled,
+            "note": "Runs before the scripts of the page, from the next load on: in every tab, on matching hosts, also after a restart. It is in a function of its own: keep on window what you want to read later.",
         });
         if let Some(name) = aside {
             added["warning"] = json!(format!(
@@ -243,7 +302,7 @@ tool!(
         no_args()
     ),
     |ctx, _args| {
-        let snippets = load_snippets(ctx);
+        let snippets = load_snippets(&ctx.data_dir);
         Ok(pretty(&Value::Array(
             snippets
                 .iter()
@@ -255,6 +314,7 @@ tool!(
                         "enabled": snippet.enabled,
                     })
                 })
+                .chain(unread(ctx))
                 .collect(),
         )))
     }
@@ -281,11 +341,7 @@ tool!(
             Ok(())
         })?;
 
-        // Remove from current target if registered
-        let script_id = lock(&ctx.state::<InjectState>().script_ids).remove(id);
-        if let Some(script_id) = script_id {
-            let _ = ctx.browser.remove_init_script(&script_id).await;
-        }
+        apply(ctx).await;
 
         Ok(format!("snippet {id} removed"))
     }
@@ -295,7 +351,7 @@ tool!(
     InjectToggle,
     ToolDef::new(
         "inject_toggle",
-        "Enable or disable an injection snippet.",
+        "Enable or disable an injection snippet. While the user has rules in the Scope editor they are asked before one is enabled, for what the snippet sends in their own tabs is not held by the rules.",
         schema(
             json!({
                 "id": { "type": "string", "description": "Snippet ID from inject_list" },
@@ -306,6 +362,15 @@ tool!(
     ),
     |ctx, args| {
         let (id, enabled) = (args.str("id"), args.opt_bool("enabled").unwrap_or(false));
+        let saved = load_snippets(&ctx.data_dir);
+        // One that is on runs already.
+        if let Some(off) = saved.iter().find(|saved| saved.id == id && !saved.enabled) {
+            let turned = Snippet {
+                enabled,
+                ..off.clone()
+            };
+            ask_for_own_tabs(ctx, &turned).await?;
+        }
         change_snippets(ctx, |snippets| {
             let snippet = snippets
                 .iter_mut()
@@ -314,6 +379,7 @@ tool!(
             snippet.enabled = enabled;
             Ok(())
         })?;
+        apply(ctx).await;
         let state = if enabled { "enabled" } else { "disabled" };
         Ok(format!("snippet {id} {state}"))
     }
@@ -341,16 +407,27 @@ tool!(
 mod tests {
     use std::fs;
 
+    use regex::Regex;
     use serde_json::json;
 
     use super::*;
     use crate::test_support::{FakeBrowser, call, context, invalid};
 
-    fn on_page(url: &str) -> FakeBrowser {
-        FakeBrowser {
-            url: url.to_owned(),
-            ..FakeBrowser::default()
-        }
+    /// What `new RegExp(host_pattern(glob)).test(host)` answers in a page: there `.` stands
+    /// for no line break of any kind.
+    fn host_matches(glob: &str, host: &str) -> bool {
+        host_pattern(glob).is_some_and(|pattern| {
+            let pattern = pattern.replace(".*", r"[^\n\r\u2028\u2029]*");
+            Regex::new(&pattern).unwrap().is_match(host)
+        })
+    }
+
+    /// What the pages were given last.
+    fn given(browser: &FakeBrowser) -> Vec<String> {
+        let calls = browser.calls();
+        let mut last = calls.iter().rev();
+        let last = last.find_map(|call| call.strip_prefix("set_page_scripts:"));
+        serde_json::from_str(last.expect("the pages were given scripts")).unwrap()
     }
 
     fn seed(ctx: &ToolContext, snippets: &str) {
@@ -438,116 +515,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_equals_javascript_url_host() {
-        assert_eq!(host_of("https://API.Example.com/x?y#z"), "api.example.com");
-        assert_eq!(host_of("http://localhost:8777/a.html"), "localhost:8777");
-        // A default port is not part of the host.
-        assert_eq!(host_of("https://example.com:443/"), "example.com");
-        assert_eq!(host_of("http://[::1]:8080/"), "[::1]:8080");
-        assert_eq!(host_of("about:blank"), "");
-        assert_eq!(host_of("not a url"), "");
-        assert_eq!(host_of(""), "");
-        // Answers of `new URL(url).host` under node.
-        for (url, host) in [
-            ("http://user:pass@host:8080/", "host:8080"),
-            ("HTTP://EXAMPLE.com:80/", "example.com"),
-            ("http://bücher.de/", "xn--bcher-kva.de"),
-            ("file:///a/b", ""),
-            ("view-source:https://a.test/", ""),
-            ("chrome://settings/", "settings"),
-            ("blob:https://a.test/uuid", ""),
-            ("http://a.test:0/", "a.test:0"),
-            ("https://a.test./", "a.test."),
-            ("http://1.1/", "1.0.0.1"),
-            ("javascript:void(0)", ""),
-            ("http://[::1]/", "[::1]"),
-            ("ws://a.test:443/", "a.test:443"),
-            ("https://a.test:80/", "a.test:80"),
-            ("data:text/html,hi", ""),
-            ("  https://a.test/  ", "a.test"),
-            ("https://a.test:65536/", ""),
-            ("custom://Host:99/x", "Host:99"),
-            ("http://a%20b.test/", ""),
-        ] {
-            assert_eq!(host_of(url), host, "{url}");
-        }
-    }
-
+    // It was given to the tab in front alone, and only when the host of that page matched.
     #[tokio::test]
-    async fn saves_snippet_and_registers_it_at_once_when_host_matches() {
-        let (browser, ctx) = context(on_page("https://api.example.com/x"));
+    async fn a_new_snippet_goes_to_every_page_and_looks_at_the_host_there() {
+        let (browser, ctx) = context(FakeBrowser::default());
         let args = json!({ "name": "hook", "hostGlob": "*.example.com", "code": "window.x = 1" });
         let text = call(&InjectAdd, &ctx, args).await.unwrap();
-        let id = serde_json::from_str::<Value>(&text).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        let id = answer["id"].as_str().unwrap().to_owned();
         // crypto.randomUUID(): a lowercase version 4 UUID.
         assert_eq!(
             Uuid::parse_str(&id).map(|uuid| uuid.get_version_num()),
             Ok(4)
         );
         assert_eq!(id, id.to_lowercase());
-        assert_eq!(
-            text,
-            format!(
-                "{{\n  \"id\": \"{id}\",\n  \"name\": \"hook\",\n  \"hostGlob\": \"*.example.com\",\n  \"enabled\": true\n}}"
-            )
-        );
+        assert_eq!(answer["name"], "hook");
+        assert_eq!(answer["hostGlob"], "*.example.com");
+        assert_eq!(answer["enabled"], true);
+        assert!(answer["note"].as_str().unwrap().contains("next load"));
         assert_eq!(
             saved(&ctx),
             format!(
                 "[\n  {{\n    \"id\": \"{id}\",\n    \"name\": \"hook\",\n    \"hostGlob\": \"*.example.com\",\n    \"code\": \"window.x = 1\",\n    \"enabled\": true\n  }}\n]"
             )
         );
-        assert_eq!(browser.calls(), ["add_init_script:window.x = 1"]);
+        let script = r#"if (new RegExp("^.*\\.example\\.com$").test(location.host)) (() => {
+window.x = 1
+})();"#;
+        assert_eq!(given(&browser), [script]);
+        // The next start of the app gives the pages the same.
+        assert_eq!(page_scripts(&ctx.data_dir), [script]);
 
-        // The registration is remembered: removing the snippet unregisters it.
         assert_eq!(
             call(&InjectRemove, &ctx, json!({ "id": id })).await,
             Ok(format!("snippet {id} removed"))
         );
-        assert_eq!(
-            browser.calls().last().map(String::as_str),
-            Some("remove_init_script:script-1")
-        );
+        assert!(given(&browser).is_empty());
         assert_eq!(saved(&ctx), "[]");
         cleanup(&ctx);
     }
 
+    // `inject_toggle` changed the file and nothing else.
     #[tokio::test]
-    async fn only_saves_when_host_differs_or_disabled_or_no_page() {
-        for (browser, enabled) in [
-            (on_page("https://other.test/"), true),
-            (on_page("https://api.example.com/"), false),
-            (FakeBrowser::default(), true),
-            (on_page("about:blank"), true),
-        ] {
-            let (browser, ctx) = context(browser);
-            let args = json!({ "name": "n", "hostGlob": "*.example.com", "code": "c", "enabled": enabled });
-            let text = call(&InjectAdd, &ctx, args).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&text).unwrap()["enabled"],
-                json!(enabled)
-            );
-            assert!(browser.calls().is_empty());
-            assert_eq!(load_snippets(&ctx).len(), 1);
-            cleanup(&ctx);
+    async fn a_snippet_that_is_off_is_saved_and_reaches_the_pages_when_it_is_turned_on() {
+        let (browser, ctx) = context(FakeBrowser::default());
+        let args = json!({ "name": "n", "hostGlob": "a.test", "code": "c", "enabled": false });
+        let text = call(&InjectAdd, &ctx, args).await.unwrap();
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["enabled"], false);
+        assert_eq!(load_snippets(&ctx.data_dir).len(), 1);
+        assert!(given(&browser).is_empty());
+
+        for (enabled, count) in [(true, 1), (false, 0)] {
+            let args = json!({ "id": answer["id"], "enabled": enabled });
+            call(&InjectToggle, &ctx, args).await.unwrap();
+            assert_eq!(given(&browser).len(), count);
         }
+        cleanup(&ctx);
+    }
+
+    // `new RegExp` throws at such a glob, in every page.
+    #[test]
+    fn a_snippet_with_a_glob_that_matches_nothing_reaches_no_page() {
+        let snippet = |glob: &str| Snippet {
+            host_glob: glob.to_owned(),
+            enabled: true,
+            ..Snippet::default()
+        };
+        assert_eq!(page_script(&snippet("?.test")), None);
+        assert!(page_script(&snippet("a?.test")).is_some());
     }
 
     #[tokio::test]
-    async fn snippet_is_saved_even_when_immediate_registration_fails() {
+    async fn a_snippet_that_does_not_parse_is_refused_and_not_saved() {
+        let answers = [Err("CompilationFailure".to_owned())];
+        let (browser, ctx) = context(FakeBrowser::answering(answers));
+        let args = json!({ "name": "n", "hostGlob": "*", "code": "let = ;" });
+        let refused = call(&InjectAdd, &ctx, args).await.unwrap_err();
+        assert!(refused.contains("not valid JavaScript"), "{refused}");
+        assert_eq!(browser.calls(), ["evaluate:void [() => {\nlet = ;\n}]"]);
+        assert!(!snippets_path(&ctx).exists());
+
+        // No page answers: that says nothing about the snippet.
+        let answers = [Err("the tab is closed".to_owned())];
+        let (_, ctx) = context(FakeBrowser::answering(answers));
+        let args = json!({ "name": "n", "hostGlob": "*", "code": "c" });
+        assert!(call(&InjectAdd, &ctx, args).await.is_ok());
+        cleanup(&ctx);
+    }
+
+    #[tokio::test]
+    async fn snippet_is_saved_even_when_the_pages_do_not_get_it() {
         let (_, ctx) = context(FakeBrowser {
             fail_init_scripts: true,
-            ..on_page("https://api.example.com/")
+            ..FakeBrowser::default()
         });
         let args = json!({ "name": "n", "hostGlob": "*", "code": "c" });
         assert!(call(&InjectAdd, &ctx, args).await.is_ok());
-        assert_eq!(load_snippets(&ctx).len(), 1);
-        // Nothing was registered, so there is nothing to unregister on removal.
-        assert!(lock(&ctx.state::<InjectState>().script_ids).is_empty());
+        assert_eq!(load_snippets(&ctx.data_dir).len(), 1);
         cleanup(&ctx);
     }
 
@@ -616,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn broken_snippet_file_counts_as_empty_list() {
         let (_, ctx) = context(FakeBrowser::default());
-        for broken in ["{not json", "{}", "[1, 2]"] {
+        for broken in ["{not json", "{}", "5"] {
             seed(&ctx, broken);
             assert_eq!(
                 call(&InjectList, &ctx, json!({})).await,
@@ -626,12 +691,45 @@ mod tests {
         // An entry with fields missing still loads; what is missing is empty or false.
         seed(&ctx, r#"[{"id":"x","code":"c"}]"#);
         assert_eq!(
-            load_snippets(&ctx),
+            load_snippets(&ctx.data_dir),
             [Snippet {
                 id: "x".to_owned(),
                 code: "c".to_owned(),
                 ..Snippet::default()
             }]
+        );
+        cleanup(&ctx);
+    }
+
+    /// One such entry once turned every other snippet off, and the next save began a new list.
+    #[tokio::test]
+    async fn a_snippet_that_cannot_be_read_is_listed_and_stays_through_every_change() {
+        let (_, ctx) = context(FakeBrowser::default());
+        let newer = json!({ "id": 7, "name": "newer", "hosts": ["a.test"] });
+        let on = json!({ "id": "a", "name": "on", "hostGlob": "*", "code": "c", "enabled": true, "world": "page" });
+        let off =
+            json!({ "id": "b", "name": "off", "hostGlob": "*", "code": "c", "enabled": true });
+        seed(&ctx, &json!([newer, on, off]).to_string());
+        let listed = call(&InjectList, &ctx, json!({})).await.unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(3));
+        assert_eq!(listed[2]["name"], "newer");
+        assert!(listed[2]["unreadable"].is_string());
+
+        let args = json!({ "name": "n", "hostGlob": "*", "code": "c", "enabled": false });
+        let added = call(&InjectAdd, &ctx, args).await.unwrap();
+        assert!(!added.contains("warning"), "{added}");
+        let id = serde_json::from_str::<Value>(&added).unwrap()["id"].take();
+        let turned_off = json!({ "id": "b", "enabled": false });
+        call(&InjectToggle, &ctx, turned_off).await.unwrap();
+        call(&InjectRemove, &ctx, json!({ "id": id }))
+            .await
+            .unwrap();
+        let mut expected = json!([newer, on, off]);
+        expected[2]["enabled"] = json!(false);
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved(&ctx)).unwrap(),
+            expected
         );
         cleanup(&ctx);
     }
@@ -642,7 +740,7 @@ mod tests {
         const BROKEN: &str = r#"[{"id":"x","code":"c"}"#;
         let (_, ctx) = context(FakeBrowser::default());
         seed(&ctx, BROKEN);
-        assert!(load_snippets(&ctx).is_empty());
+        assert!(load_snippets(&ctx.data_dir).is_empty());
         let unknown = call(&InjectRemove, &ctx, json!({ "id": "x" })).await;
         assert_eq!(unknown, Err("unknown snippet id: x".to_owned()));
         assert_eq!(saved(&ctx), BROKEN);
@@ -664,7 +762,7 @@ mod tests {
         );
         let warning = serde_json::from_str::<Value>(&told).unwrap()["warning"].clone();
         assert!(warning.as_str().unwrap().contains(aside), "{told}");
-        assert_eq!(load_snippets(&ctx).len(), 1);
+        assert_eq!(load_snippets(&ctx.data_dir).len(), 1);
 
         let told = call(&InjectAdd, &ctx, snippet).await.unwrap();
         assert!(!told.contains("warning"), "{told}");
@@ -680,7 +778,7 @@ mod tests {
         fs::hard_link(snippets_path(&ctx), &old).unwrap();
         let removed = call(&InjectRemove, &ctx, json!({ "id": "b" })).await;
         assert!(removed.is_ok());
-        assert_eq!(load_snippets(&ctx).len(), 2);
+        assert_eq!(load_snippets(&ctx.data_dir).len(), 2);
         assert_eq!(fs::read_to_string(&old).unwrap(), THREE);
         cleanup(&ctx);
     }
@@ -714,10 +812,13 @@ mod tests {
             call(&InjectRemove, &ctx, json!({ "id": "b" })).await,
             Ok("snippet b removed".to_owned())
         );
-        let left: Vec<String> = load_snippets(&ctx).into_iter().map(|s| s.id).collect();
+        let left: Vec<String> = load_snippets(&ctx.data_dir)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
         assert_eq!(left, ["a", "c"]);
-        // Never registered on this page: nothing to unregister.
-        assert!(browser.calls().is_empty());
+        // The others stay in the pages: "a", and "c" for its own host.
+        assert_eq!(given(&browser).len(), 2);
 
         let before = saved(&ctx);
         assert_eq!(
@@ -734,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn enables_and_disables_snippet() {
-        let (browser, ctx) = context(on_page("https://api.example.com/"));
+        let (browser, ctx) = context(FakeBrowser::default());
         seed(&ctx, THREE);
         assert_eq!(
             call(&InjectToggle, &ctx, json!({ "id": "b", "enabled": true })).await,
@@ -744,10 +845,14 @@ mod tests {
             call(&InjectToggle, &ctx, json!({ "id": "a", "enabled": false })).await,
             Ok("snippet a disabled".to_owned())
         );
-        let enabled: Vec<bool> = load_snippets(&ctx).into_iter().map(|s| s.enabled).collect();
+        let enabled: Vec<bool> = load_snippets(&ctx.data_dir)
+            .into_iter()
+            .map(|s| s.enabled)
+            .collect();
         assert_eq!(enabled, [false, true, true]);
-        // Toggling only changes the saved state; it registers nothing by itself.
-        assert!(browser.calls().is_empty());
+        let given = given(&browser);
+        assert!(given[0].contains("\nB()\n") && given[1].contains("\nC()\n"));
+        assert_eq!(given.len(), 2);
 
         assert_eq!(
             call(&InjectToggle, &ctx, json!({ "id": "zz", "enabled": true })).await,
@@ -784,49 +889,5 @@ mod tests {
             call(&InjectRunNow, &ctx, json!({ "code": 1 })).await,
             invalid("inject_run_now", "code", "string", "number")
         );
-    }
-
-    #[tokio::test]
-    async fn on_attach_registers_only_enabled_snippets_with_matching_host() {
-        let (browser, ctx) = context(on_page("https://api.example.com/"));
-        seed(&ctx, THREE);
-        load_and_apply_injections(&ctx).await;
-        assert_eq!(browser.calls(), ["add_init_script:A()"]);
-
-        // Attaching again replaces the earlier registration instead of adding a second.
-        load_and_apply_injections(&ctx).await;
-        assert_eq!(
-            browser.calls(),
-            [
-                "add_init_script:A()",
-                "remove_init_script:script-1",
-                "add_init_script:A()"
-            ]
-        );
-        assert_eq!(
-            lock(&ctx.state::<InjectState>().script_ids).get("a"),
-            Some(&"script-2".to_owned())
-        );
-        cleanup(&ctx);
-    }
-
-    #[tokio::test]
-    async fn keeps_trying_other_snippets_when_registration_fails_on_attach() {
-        let (browser, ctx) = context(FakeBrowser {
-            fail_init_scripts: true,
-            ..on_page("https://x.test/")
-        });
-        seed(
-            &ctx,
-            r#"[{"id":"a","hostGlob":"*","code":"A()","enabled":true},
-                {"id":"b","hostGlob":"x.test","code":"B()","enabled":true}]"#,
-        );
-        load_and_apply_injections(&ctx).await;
-        assert_eq!(
-            browser.calls(),
-            ["add_init_script:A()", "add_init_script:B()"]
-        );
-        assert!(lock(&ctx.state::<InjectState>().script_ids).is_empty());
-        cleanup(&ctx);
     }
 }

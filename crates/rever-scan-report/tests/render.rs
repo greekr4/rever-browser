@@ -6,16 +6,10 @@ use rever_tools_redteam::findings::Finding;
 use serde_json::json;
 
 fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
-    let params: Record<CliParam> = [(
-        "id0".to_owned(),
-        CliParam {
-            kind: CliParamKind::String,
-            required: true,
-        },
-    )]
-    .into_iter()
-    .filter(|_| path.contains("{id0}"))
-    .collect();
+    let params: Record<CliParam> = [("id0".to_owned(), CliParam::new(CliParamKind::String, true))]
+        .into_iter()
+        .filter(|_| path.contains("{id0}"))
+        .collect();
     ShelfEndpoint {
         report_only: false,
         command: CliCommand {
@@ -24,6 +18,7 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             desc: desc.to_owned(),
             method: method.to_owned(),
             path: path.to_owned(),
+            origin: None,
             effect: if method == "GET" {
                 CliEffect::Read
             } else {
@@ -40,8 +35,9 @@ fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
             kind: CallKind::Call,
             messages: None,
             also_called: false,
-            also_scripted: false,
             multipart: false,
+            upload_fields: Record::default(),
+            body_types: Default::default(),
         },
         tag: "api".to_owned(),
         calls: 3,
@@ -586,15 +582,9 @@ fn api_report_escapes_names_flags_and_headers() {
     let mut ep = row("GET", "/api/<b>&\"x");
     let command = &mut ep.shelf.as_mut().unwrap().command;
     command.name = "get-<script>alert(1)</script>".to_owned();
-    command.query = [(
-        "q<\"&".to_owned(),
-        CliParam {
-            kind: CliParamKind::Int,
-            required: false,
-        },
-    )]
-    .into_iter()
-    .collect();
+    command.query = [("q<\"&".to_owned(), CliParam::new(CliParamKind::Int, false))]
+        .into_iter()
+        .collect();
     command.session_headers = vec!["x-<csrf>\"&".to_owned()];
     ep.summary = Some(Summary {
         purpose: "<img src=x onerror=alert(1)> & \"quoted\"".to_owned(),

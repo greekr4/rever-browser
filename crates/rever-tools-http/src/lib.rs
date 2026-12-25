@@ -13,15 +13,17 @@ pub mod request_spec;
 pub mod send;
 
 pub use raw_http::{
-    RawResponse, build_raw_request, parse_raw_response, send_raw_over_socket,
+    RawResponse, build_raw_request, parse_raw_response, raw_request_of, send_raw_over_socket,
     send_raw_until_headers,
 };
+pub use repeater::page_sends_header;
 pub use request_spec::{
-    Mods, RequestSpec, build_request_spec, client_owned, replay_spec, restore_marker,
+    Mods, RequestSpec, build_request_spec, build_spec_ignoring_body, client_owned, replay_spec,
+    restore_marker,
 };
 pub use send::{
-    STOPPED, SendOutcome, send, send_verified, send_verified_same_origin, sent_on_this_thread,
-    stop_on, take_held,
+    STOPPED, SendOutcome, send, send_once, send_verified, send_verified_same_origin,
+    send_verified_sign_in, sent_on_this_thread, stop_on, take_held, unanswered_on_this_thread,
 };
 
 /// Registers the tools in catalog order.

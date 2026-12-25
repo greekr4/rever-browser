@@ -20,7 +20,7 @@ use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_traffic::json_view::{JsonView, parse_json, stringify_pretty};
 
 use crate::repeater::{
-    Headers, HistoryEntry, RepeaterRequestSpec, RepeaterResponse, RepeaterStore,
+    Headers, HistoryEntry, RepeaterRequestSpec, RepeaterResponse, RepeaterStore, Source,
 };
 use crate::text_area::TextArea;
 use crate::ui::{
@@ -37,9 +37,25 @@ pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
 /// `window.rev.repeater.sendRaw`: sends the request from the page and answers with what
 /// came back. It may block; the panel calls it off the main thread. A send that reached
 /// no response is still `Ok`, with status 0 and `error` set; `Err` is the call itself
-/// failing (the IPC rejecting).
+/// failing (the IPC rejecting), or why nothing was sent.
 pub trait RepeaterSender: Send + Sync + 'static {
-    fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String>;
+    /// `source` is the page that sent the request, as far as it is known, and `None` for a
+    /// request that was typed.
+    fn send_raw(
+        &self,
+        spec: RepeaterRequestSpec,
+        source: Option<&Source>,
+    ) -> Result<RepeaterResponse, String>;
+
+    /// Whether a header goes out as it is typed. The sender sets the others itself, and the
+    /// panel says so at their rows.
+    fn sends_header(&self, name: &str) -> bool;
+
+    /// Whether a page sends the request. The browser then adds headers of its own, the
+    /// cookies among them, and a GET or a HEAD has no body.
+    fn is_page(&self) -> bool {
+        false
+    }
 }
 
 // ── header table edits ──────────────────────────────────────────────────────
@@ -138,12 +154,18 @@ pub fn format_bytes(n: u64) -> String {
 }
 
 /// The body field's placeholder.
-pub fn body_placeholder(method: &str) -> &'static str {
-    if method == "GET" || method == "HEAD" {
-        "(no body for GET/HEAD)"
+pub fn body_placeholder(method: &str, lang: Lang) -> &'static str {
+    lang.t(if method == "GET" || method == "HEAD" {
+        "repeater.bodyNone"
     } else {
-        "Request body…"
-    }
+        "repeater.bodyPlaceholder"
+    })
+}
+
+/// "Headers (3)", over the headers of the request and of the response.
+fn headers_caption(count: usize, lang: Lang) -> String {
+    lang.t("repeater.headers")
+        .replace("{n}", &count.to_string())
 }
 
 /// The response headers as the `<pre>` lists them.
@@ -234,7 +256,7 @@ impl RepeaterPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let url = cx.new(|cx| TextArea::single_line("", cx));
-        let body = cx.new(|cx| TextArea::new(body_placeholder(""), cx));
+        let body = cx.new(|cx| TextArea::new(body_placeholder("", lang), cx));
         let response_headers = cx.new(TextArea::read_only);
         let response_text = cx.new(TextArea::read_only);
         let subscriptions = vec![
@@ -311,11 +333,14 @@ impl RepeaterPanel {
         };
         set_field(&self.url, &active.url, cx);
         let body = active.body.as_deref().unwrap_or_default();
+        let (page, lang) = (self.sender.is_page(), self.lang);
         self.body.update(cx, |field, cx| {
             if field.text() != body {
                 field.set_text(body, cx);
             }
-            field.set_placeholder(body_placeholder(&active.method), cx);
+            // Only a page leaves the body of a GET out.
+            let method = if page { active.method.as_str() } else { "" };
+            field.set_placeholder(body_placeholder(method, lang), cx);
         });
         let entries = active.headers.entries();
         self.header_rows.truncate(entries.len());
@@ -426,10 +451,13 @@ impl RepeaterPanel {
         if url != active.url {
             next.url = url.to_owned();
         }
+        let shown = active.body.as_deref().unwrap_or_default();
         let body = self.body.read(cx).text();
-        if body != active.body.as_deref().unwrap_or_default() {
+        if body != shown {
             // `e.target.value || undefined`
             next.body = (!body.is_empty()).then(|| body.to_owned());
+            // An emptied field takes whatever is typed next as text.
+            next.body_base64 &= next.body.is_some();
         }
         for (index, (row, (key, value))) in self
             .header_rows
@@ -488,11 +516,12 @@ impl RepeaterPanel {
             return;
         };
         let (sender, store) = (self.sender.clone(), self.store.downgrade());
+        let source = self.store.read(cx).source().cloned();
         cx.spawn(async move |_, cx| {
             let spec = request.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { sender.send_raw(spec) })
+                .spawn(async move { sender.send_raw(spec, source.as_ref()) })
                 .await;
             let _ = store.update(cx, |store, cx| {
                 store.finish_send(request, result, now_ms());
@@ -534,7 +563,19 @@ impl RepeaterPanel {
             .border_color(t.theme.border)
             .text_size(px(11.0))
             .line_height(px(LINE_HEIGHT))
-            .child(div().flex_none().opacity(0.6).child("source:"))
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.6)
+                    .child(lang.t("repeater.source")),
+            )
+            .children(store.source().and_then(|source| source.tab).map(|tab| {
+                div()
+                    .debug_selector(|| "repeater-tab".into())
+                    .flex_none()
+                    .font_family(MONO)
+                    .child(format!("t{tab}"))
+            }))
             .child(
                 // A label longer than its room scrolls sideways instead of being cut. The
                 // text is an item kept at its own width, so the line knows how far.
@@ -649,6 +690,19 @@ impl RepeaterPanel {
         wrap.child(deferred(menu).with_priority(1))
     }
 
+    /// What is said under a header or the body that does not go out as it stands there.
+    fn note(selector: &'static str, text: &'static str, t: &Tokens) -> Div {
+        div()
+            .debug_selector(move || selector.into())
+            .px(px(7.0))
+            .pb(px(2.0))
+            .font_family(SANS)
+            .text_size(px(10.0))
+            .line_height(px(LINE_HEIGHT))
+            .text_color(t.theme.status_warn)
+            .child(text)
+    }
+
     fn header_table(&self, t: &Tokens, cx: &Context<Self>) -> Div {
         let lang = self.lang;
         let cell = |id: (&'static str, usize), field: &Entity<TextArea>| {
@@ -666,7 +720,8 @@ impl RepeaterPanel {
             .text_size(px(11.0))
             .line_height(px(LINE_HEIGHT))
             .children(self.header_rows.iter().enumerate().map(|(index, row)| {
-                div()
+                let sent = self.sender.sends_header(row.key.read(cx).text());
+                let fields = div()
                     .flex()
                     .items_center()
                     .child(
@@ -701,13 +756,41 @@ impl RepeaterPanel {
                                 },
                             )),
                         ),
-                    )
+                    );
+                div().child(fields).when(!sent, |row| {
+                    let text = lang.t("repeater.headerNotSent");
+                    row.child(Self::note("repeater-header-not-sent", text, t))
+                })
             }))
+            // A header that is not listed goes out all the same.
+            .when(self.sender.is_page(), |table| {
+                let text = lang.t("repeater.browserAdds");
+                table.child(Self::note("repeater-browser-adds", text, t).pt(px(2.0)))
+            })
+    }
+
+    /// What to say of a body that does not go out as it stands there: the selector of the
+    /// note and the key of its text.
+    fn body_note(
+        &self,
+        active: &RepeaterRequestSpec,
+        cx: &Context<Self>,
+    ) -> Option<(&'static str, &'static str)> {
+        if self.store.read(cx).body_cut() {
+            return Some(("repeater-body-cut", "repeater.bodyMissing"));
+        }
+        let left_out = self.sender.is_page() && matches!(active.method.as_str(), "GET" | "HEAD");
+        (left_out && active.body.is_some()).then_some(("repeater-no-body", "repeater.noBody"))
     }
 
     /// `RequestEditor`
     fn request_editor(&self, active: &RepeaterRequestSpec, t: &Tokens, cx: &Context<Self>) -> Div {
         let lang = self.lang;
+        let body_title = match active.body_base64 {
+            true => lang.t("repeater.bodyBase64"),
+            false => lang.t("repeater.body"),
+        };
+        let body_title = body_title.to_owned();
         div()
             .flex_1()
             .min_w_0()
@@ -716,7 +799,7 @@ impl RepeaterPanel {
             .flex_col()
             .border_r_1()
             .border_color(t.theme.border)
-            .child(Self::section_title("Request", t))
+            .child(Self::section_title(lang.t("drawer.request"), t))
             .child(
                 div()
                     .flex()
@@ -757,7 +840,7 @@ impl RepeaterPanel {
                             .mb(px(4.0))
                             .flex()
                             .items_center()
-                            .child(Self::caption(format!("Headers ({})", active.headers.len())))
+                            .child(Self::caption(headers_caption(active.headers.len(), lang)))
                             .child(div().flex_1())
                             .child(
                                 // The button sits inside the caption's div: it is
@@ -781,7 +864,11 @@ impl RepeaterPanel {
                             ),
                     )
                     .child(self.header_table(t, cx))
-                    .child(Self::caption("Body".to_owned()).mt(px(12.0)).mb(px(4.0)))
+                    .child(Self::caption(body_title).mt(px(12.0)).mb(px(4.0)))
+                    .children(
+                        self.body_note(active, cx)
+                            .map(|(selector, key)| Self::note(selector, lang.t(key), t)),
+                    )
                     .child(
                         // The `<textarea>`: 120px high with its padding and border. A
                         // longer text makes the box as high as it is. The pane then
@@ -824,6 +911,7 @@ impl RepeaterPanel {
 
     /// The newest response: status line, collapsible headers, body.
     fn response_block(&self, latest: &HistoryEntry, t: &Tokens, cx: &Context<Self>) -> Div {
+        let lang = self.lang;
         let response = &latest.response;
         let open = self.headers_open;
         let block = div()
@@ -848,7 +936,14 @@ impl RepeaterPanel {
                         "{}ms · {}",
                         response.time_ms,
                         format_bytes(response.body_byte_length)
-                    ))),
+                    )))
+                    .children(response.sent_from.as_ref().map(|tab| {
+                        div()
+                            .debug_selector(|| "repeater-sent-from".into())
+                            .ml(px(10.0))
+                            .opacity(0.6)
+                            .child(lang.t("repeater.sentFrom").replace("{tab}", tab))
+                    })),
             )
             .child(
                 // `<details>`
@@ -859,9 +954,9 @@ impl RepeaterPanel {
                             .opacity(0.7)
                             .cursor_pointer()
                             .child(format!(
-                                "{} Headers ({})",
+                                "{} {}",
                                 if open { "▾" } else { "▸" },
-                                response.headers.len()
+                                headers_caption(response.headers.len(), lang)
                             ))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.headers_open = !this.headers_open;
@@ -903,8 +998,18 @@ impl RepeaterPanel {
                             .flex()
                             .gap(px(4.0))
                             .mb(px(4.0))
-                            .child(mode("repeater-response-text", "Text", !tree, false))
-                            .child(mode("repeater-response-tree", "Tree", tree, true)),
+                            .child(mode(
+                                "repeater-response-text",
+                                lang.t("repeater.text"),
+                                !tree,
+                                false,
+                            ))
+                            .child(mode(
+                                "repeater-response-tree",
+                                lang.t("repeater.tree"),
+                                tree,
+                                true,
+                            )),
                     )
                 })
                 .child(if in_field && !tree {
@@ -913,15 +1018,21 @@ impl RepeaterPanel {
                 } else {
                     view.clone().into_any_element()
                 }),
-            _ => block.child(div().opacity(0.5).child("(empty)")),
+            _ => block.child(div().opacity(0.5).child(lang.t("repeater.emptyBody"))),
         };
         block.when(response.body_truncated, |block| {
-            block.child(div().mt(px(4.0)).opacity(0.6).child("[truncated…]"))
+            block.child(
+                div()
+                    .mt(px(4.0))
+                    .opacity(0.6)
+                    .child(lang.t("drawer.truncated")),
+            )
         })
     }
 
     /// `ResponseViewer`
     fn response_viewer(&self, store: &RepeaterStore, t: &Tokens, cx: &Context<Self>) -> Div {
+        let lang = self.lang;
         let loading = store.loading();
         let latest = store.history().first();
         // An empty error text shows nothing, as an empty string is falsy in the component.
@@ -939,15 +1050,17 @@ impl RepeaterPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(Self::section_title("Response", t))
+            .child(Self::section_title(lang.t("drawer.response"), t))
             .child(Self::scrolled(
                 &self.response_scroll,
                 t,
                 clickable("repeater-response-scroll")
                     .p(px(10.0))
-                    .when(loading, |area| area.child(note(0.6, "Sending…")))
+                    .when(loading, |area| {
+                        area.child(note(0.6, lang.t("repeater.sending")))
+                    })
                     .when(!loading && latest.is_none() && error.is_none(), |area| {
-                        area.child(note(0.4, "No response yet — press Send."))
+                        area.child(note(0.4, lang.t("repeater.noResponse")))
                     })
                     .when_some(error.filter(|_| !loading), |area, error| {
                         area.child(
@@ -958,7 +1071,7 @@ impl RepeaterPanel {
                                 .font_family(MONO)
                                 .text_size(px(11.0))
                                 .line_height(px(LINE_HEIGHT))
-                                .child(format!("error: {error}")),
+                                .child(lang.t("drawer.error").replace("{error}", error)),
                         )
                     })
                     .when_some(latest.filter(|_| !loading), |area, latest| {
@@ -985,7 +1098,13 @@ impl RepeaterPanel {
             .py(px(6.0))
             .text_size(px(11.0))
             .line_height(px(LINE_HEIGHT))
-            .child(Self::caption(format!("History ({})", history.len())).mb(px(4.0)))
+            .child(
+                Self::caption(
+                    lang.t("repeater.history")
+                        .replace("{n}", &history.len().to_string()),
+                )
+                .mb(px(4.0)),
+            )
             .children(history.iter().enumerate().map(|(index, entry)| {
                 let url: SharedString = entry.request.url.clone().into();
                 div()
@@ -1297,12 +1416,12 @@ mod tests {
 
     #[test]
     fn body_placeholder_says_no_body_only_for_get_and_head() {
-        assert_eq!(body_placeholder("GET"), "(no body for GET/HEAD)");
-        assert_eq!(body_placeholder("HEAD"), "(no body for GET/HEAD)");
-        assert_eq!(body_placeholder("POST"), "Request body…");
+        assert_eq!(body_placeholder("GET", Lang::En), "(no body for GET/HEAD)");
+        assert_eq!(body_placeholder("HEAD", Lang::En), "(no body for GET/HEAD)");
+        assert_eq!(body_placeholder("POST", Lang::En), "Request body…");
         // 대소문자를 가린다.
-        assert_eq!(body_placeholder("get"), "Request body…");
-        assert_eq!(body_placeholder(""), "Request body…");
+        assert_eq!(body_placeholder("get", Lang::En), "Request body…");
+        assert_eq!(body_placeholder("", Lang::En), "Request body…");
     }
 
     #[test]
@@ -1326,6 +1445,9 @@ mod tests {
     /// The page side: records what was sent and answers with what the test put in.
     struct FakeSender {
         sent: Mutex<Vec<RepeaterRequestSpec>>,
+        tabs: Mutex<Vec<Option<u32>>>,
+        /// It is a page, and not the transport of the Client tab.
+        page: std::sync::atomic::AtomicBool,
         answer: Mutex<Result<RepeaterResponse, String>>,
     }
 
@@ -1333,6 +1455,8 @@ mod tests {
         fn answering(answer: Result<RepeaterResponse, String>) -> Arc<Self> {
             Arc::new(Self {
                 sent: Mutex::new(Vec::new()),
+                tabs: Mutex::new(Vec::new()),
+                page: Default::default(),
                 answer: Mutex::new(answer),
             })
         }
@@ -1343,9 +1467,25 @@ mod tests {
     }
 
     impl RepeaterSender for FakeSender {
-        fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+        fn send_raw(
+            &self,
+            spec: RepeaterRequestSpec,
+            source: Option<&Source>,
+        ) -> Result<RepeaterResponse, String> {
             self.sent.lock().unwrap().push(spec);
+            self.tabs
+                .lock()
+                .unwrap()
+                .push(source.and_then(|source| source.tab));
             self.answer.lock().unwrap().clone()
+        }
+
+        fn sends_header(&self, name: &str) -> bool {
+            !["cookie", "origin"].contains(&name.to_ascii_lowercase().as_str())
+        }
+
+        fn is_page(&self) -> bool {
+            self.page.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -1359,6 +1499,7 @@ mod tests {
             body_byte_length: 11,
             time_ms: 42,
             error: None,
+            sent_from: None,
         }
     }
 
@@ -1944,6 +2085,130 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_edited_body_keeps_the_line_ends_it_had(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        let body = "--b\r\n\r\nhi\nthere\r\n--b--";
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| request.body = Some(body.to_owned()))
+        });
+        stage.cx.run_until_parked();
+        stage.click("repeater-body");
+        stage.cx.simulate_keystrokes("cmd-a right");
+        stage.cx.simulate_input("!");
+        assert_eq!(stage.active().body, Some(format!("{body}!")));
+    }
+
+    #[gpui::test]
+    fn a_header_the_browser_sets_itself_says_so_at_its_row(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        assert!(!stage.shown("repeater-header-not-sent"));
+        assert!(!stage.shown("repeater-browser-adds"));
+        // The name decides, also one that is typed.
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| {
+                request.headers = set_header_key(&request.headers, 1, "Cookie");
+            })
+        });
+        stage.cx.run_until_parked();
+        assert!(stage.shown("repeater-header-not-sent"));
+        let row = stage.cx.debug_bounds("repeater-header-value-1").unwrap();
+        let note = stage.cx.debug_bounds("repeater-header-not-sent").unwrap();
+        let below = f32::from(note.top() - row.bottom());
+        assert!((0.0..8.0).contains(&below), "{below}");
+    }
+
+    /// Without a Cookie row the cookies go out all the same.
+    #[gpui::test]
+    fn a_page_says_what_the_browser_adds_and_leaves_out(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), false);
+        stage
+            .sender
+            .page
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        stage.load();
+        assert!(stage.shown("repeater-browser-adds"));
+        assert!(!stage.shown("repeater-no-body"));
+        stage
+            .panel
+            .update(stage.cx, |panel, cx| panel.set_method("GET", cx));
+        stage.cx.run_until_parked();
+        assert!(stage.shown("repeater-no-body"));
+    }
+
+    #[gpui::test]
+    fn send_goes_from_the_tab_of_the_request_and_says_which(cx: &mut TestAppContext) {
+        let answer = RepeaterResponse {
+            sent_from: Some("t3 api.test".into()),
+            ..ok_response()
+        };
+        let mut stage = open(cx, Ok(answer), true);
+        assert!(!stage.shown("repeater-tab"));
+        stage.store.update(stage.cx, |store, cx| {
+            store.set_source(Some(Source {
+                tab: Some(3),
+                page: None,
+            }));
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        assert!(stage.shown("repeater-tab"));
+        stage.click("repeater-send");
+        assert_eq!(*stage.sender.tabs.lock().unwrap(), [Some(3)]);
+        assert!(stage.shown("repeater-sent-from"));
+    }
+
+    #[gpui::test]
+    fn a_body_the_capture_cut_is_asked_for_and_not_sent(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), false);
+        let cut = StoredRequest {
+            request_post_data_truncated: Some(true),
+            ..stored()
+        };
+        stage.store.update(stage.cx, |store, cx| {
+            store.load_from_traffic("r1", Some(&cut));
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        assert!(stage.shown("repeater-body-cut"));
+        stage.click("repeater-send");
+        assert!(stage.sender.sent().is_empty());
+        assert!(stage.shown("repeater-error"));
+        stage.click("repeater-body");
+        stage.cx.simulate_input("{}");
+        stage.click("repeater-send");
+        let sent = stage.sender.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body.as_deref(), Some("{}"));
+    }
+
+    #[gpui::test]
+    fn an_emptied_binary_body_takes_text_again(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        stage.panel.update(stage.cx, |panel, cx| {
+            panel.patch(cx, |request| {
+                request.body = Some("iVD/".into());
+                request.body_base64 = true;
+            })
+        });
+        stage.cx.run_until_parked();
+        stage.click("repeater-body");
+        stage.cx.simulate_keystrokes("end");
+        stage.cx.simulate_input("iVD/");
+        let active = stage.active();
+        assert_eq!(
+            (active.body.as_deref(), active.body_base64),
+            (Some("iVD/iVD/"), true)
+        );
+        stage.cx.simulate_keystrokes("cmd-a backspace");
+        stage.cx.simulate_input("a=1");
+        let active = stage.active();
+        assert_eq!(
+            (active.body.as_deref(), active.body_base64),
+            (Some("a=1"), false)
+        );
+    }
+
+    #[gpui::test]
     fn send_sends_edited_request_and_shows_response_and_history(cx: &mut TestAppContext) {
         let mut stage = open(cx, Ok(ok_response()), true);
         stage.click("repeater-url");
@@ -2081,6 +2346,20 @@ mod tests {
         // 다시 불러오면 필드가 새로 채워진다.
         stage.load();
         assert_eq!(stage.header_fields().len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_body_the_store_cut_says_so_before_it_is_sent(cx: &mut TestAppContext) {
+        let mut stage = open(cx, Ok(ok_response()), true);
+        assert!(!stage.shown("repeater-body-cut"));
+        let mut request = stored();
+        request.request_post_data_truncated = Some(true);
+        stage.store.update(stage.cx, |store, cx| {
+            store.load_from_traffic("r1", Some(&request));
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        assert!(stage.shown("repeater-body-cut"));
     }
 
     #[gpui::test]

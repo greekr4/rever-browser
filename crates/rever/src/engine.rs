@@ -2,6 +2,7 @@
 //! for frames as images and forwards input; everything here stays on the main thread.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,7 +96,7 @@ fn enable_web_features(prefs: &mut servo::Preferences) {
     prefs.layout_css_aspect_ratio_enabled = true;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct TabId(pub u32);
 
 /// What happened inside the engine since the last [`Engine::pump`].
@@ -122,6 +123,8 @@ pub enum EngineEvent {
         level: String,
         message: String,
     },
+    /// A tab was asked for typed text ([`Engine::ask_for_text`]) and has none.
+    NoText,
     /// A page showed a notification (it was allowed to: see [`Engine::set_notifications`]).
     Notification {
         title: String,
@@ -201,64 +204,506 @@ type Events = Rc<RefCell<Vec<EngineEvent>>>;
 pub type MemoryReport = Vec<(String, u64)>;
 /// What the pages asked the interface to show: dialogs, file pickers, select lists.
 type Controls = Rc<RefCell<Vec<(TabId, EmbedderControl)>>>;
-/// The id of the input-method control Servo is showing, set while an `<input>` or
-/// `<textarea>` is focused and cleared on blur. A `contenteditable` focus shows no
-/// such control, so `None` means the input method is composing somewhere the engine
-/// cannot (a contenteditable editing host), and preedit text must not be inserted.
-type ImeControl = Rc<Cell<Option<EmbedderControlId>>>;
 
-/// Whether a page holds text somebody typed, which is lost with the page. Shared by the
-/// page, which sees the input, and its delegate, which hears of the page.
+/// Whether a tab holds text somebody typed, which is lost with its page. Shared by the
+/// page, which sees the input, and its delegate, which hears from Servo.
+///
+/// The document that was typed into remembers where the text went (typed_text.js), so the
+/// mark goes and comes back with it, whatever the tab shows in between. It is asked whether
+/// the text is still there only when the tab would go to sleep ([`Engine::ask_for_text`]).
 #[derive(Default)]
 struct Typing {
-    /// The text field of this page that has the focus. [`ImeControl`] is one for all tabs:
-    /// a field in another tab takes its place, while the one here keeps the focus.
+    /// The `<input>` or `<textarea>` of this page that has the focus: Servo shows an
+    /// input-method control for it until it loses the focus. Each page has its own, a field
+    /// in another tab changes nothing here. A `contenteditable` shows no such control, so
+    /// `None` means the input method is composing where the engine cannot.
     field: Cell<Option<EmbedderControlId>>,
-    /// Text went into a field of the document shown.
+    /// Text went into a document of this tab.
     typed: Cell<bool>,
-    /// The document before this one held typed text. Servo keeps it for going back.
-    left: Cell<bool>,
-    /// Where the document shown is in the history of the tab.
-    at: Cell<usize>,
+    /// What was sent to the page, until Servo says what became of it.
+    waiting: RefCell<Vec<Waiting>>,
+    /// Text came, and the document has yet to note where it went. `lost`: the focus has moved
+    /// since. `inserted`: some of it by Servo, and not by the page alone, which may have done
+    /// something else with the key. `noted`: it did, and the focus is where it was.
+    to_note: Cell<bool>,
+    lost: Cell<bool>,
+    inserted: Cell<bool>,
+    noted: Cell<bool>,
+    /// Notes the document has not confirmed. Until then nobody knows where the text is.
+    open_notes: Cell<u32>,
+    asked: Cell<Asked>,
+    /// Counts what may change the answer: input, and another document or address.
+    changes: Cell<u32>,
+    documents: Cell<u32>,
 }
+
+/// What the page said when it was asked for typed text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Asked {
+    /// Not since something changed.
+    #[default]
+    No,
+    /// It has text, or has not answered.
+    Yes,
+    /// It has none.
+    Empty,
+}
+
+/// A key that may bring text, or something else that was pressed ([`Text::None`]) and may
+/// move the focus. Servo reports them in the order they were sent, often several at once.
+struct Waiting {
+    id: InputEventId,
+    text: Text,
+    in_field: bool,
+    /// The document has noted the place it goes to.
+    noted: bool,
+    /// The document it was sent to.
+    document: u32,
+}
+
+/// Events that wait for Servo's answer at most. A page that answers none of so many hangs.
+const EVENTS_WAITING: usize = 256;
 
 impl Typing {
-    fn input(&self, event: &InputEvent) {
-        if counts_as_typing(event, self.field.get().is_some()) {
-            self.typed.set(true);
+    /// A key that brings `text`, or something that may move the focus, went to the page as
+    /// `id`.
+    fn sent(&self, id: InputEventId, text: Text) {
+        self.changed();
+        let settled = !self.waits(|sent| sent.text == Text::None);
+        if text == Text::None {
+            self.moved();
+        }
+        // Noted before the page sees the key, which may move the focus on to the next field.
+        // Without a field a letter is a shortcut of the page, unless it goes into a
+        // contenteditable. Only Servo knows. Nor is it known behind a click that waits.
+        let in_field = self.field.get().is_some() && settled && text != Text::None;
+        if in_field {
+            self.took_text(true);
+        }
+        let noted = settled && (in_field || self.noted.get());
+        let document = self.documents.get();
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.len() < EVENTS_WAITING {
+            waiting.push(Waiting {
+                id,
+                text,
+                in_field,
+                noted,
+                document,
+            });
+        } else if text != Text::None {
+            drop(waiting);
+            self.lost_text();
         }
     }
 
-    /// Another document is shown: what was typed stays in the one before it.
+    /// Whether the page shown has yet to answer such an event.
+    fn waits(&self, such: impl Fn(&Waiting) -> bool) -> bool {
+        let waiting = self.waiting.borrow();
+        let mut here = waiting
+            .iter()
+            .filter(|sent| sent.document == self.documents.get());
+        here.any(such)
+    }
+
+    /// The page is done with event `id`: it took it for itself (`prevented`), or Servo did
+    /// something with it (`consumed`).
+    fn handled(&self, id: InputEventId, prevented: bool, consumed: bool) {
+        let at = self.waiting.borrow().iter().position(|sent| sent.id == id);
+        let Some(at) = at else {
+            return;
+        };
+        let key = self.waiting.borrow_mut().remove(at);
+        let is_text = match key.text {
+            Text::None => return,
+            // Servo does not tell when the page puts it in by itself.
+            Text::Pasted => true,
+            Text::Typed => key.in_field || prevented || consumed,
+            // It scrolls.
+            Text::Space => key.in_field || prevented,
+        };
+        if !is_text {
+            return;
+        }
+        if key.noted {
+            self.typed.set(true);
+        } else if self.waits(|sent| sent.text == Text::None) {
+            // Done as well by now, and told after this one.
+            self.lost_text();
+        } else {
+            self.took_text(consumed && key.text != Text::Space);
+        }
+    }
+
+    fn lost_text(&self) {
+        self.lost.set(true);
+        self.to_note.set(true);
+        self.typed.set(true);
+    }
+
+    fn took_text(&self, inserted: bool) {
+        self.typed.set(true);
+        if !self.noted.get() {
+            self.to_note.set(true);
+            self.inserted.set(self.inserted.get() || inserted);
+        }
+    }
+
+    fn changed(&self) {
+        self.changes.set(self.changes.get().wrapping_add(1));
+        self.asked.set(Asked::No);
+    }
+
+    /// The focus may be elsewhere.
+    fn moved(&self) {
+        self.noted.set(false);
+    }
+
+    /// Another document began.
     fn started(&self) {
-        self.left.set(self.typed.take());
+        self.changed();
+        self.moved();
+        self.to_note.set(false);
+        self.lost.set(false);
+        self.inserted.set(false);
+        self.open_notes.set(0);
+        // Those sent last may have been for this one already.
+        let before = self.documents.get();
+        self.waiting
+            .borrow_mut()
+            .retain(|sent| sent.document == before);
+        self.documents.set(before.wrapping_add(1));
     }
 
-    /// Going back may show the kept document with its text again, which no start reports.
-    /// One that was not kept starts, and has no text then.
-    fn history(&self, at: usize) {
-        if at < self.at.replace(at) && self.left.get() {
-            self.typed.set(true);
+    fn holds_text(&self) -> bool {
+        let typed = self.typed.get() || self.waits(|sent| sent.text != Text::None);
+        typed && self.asked.get() != Asked::Empty
+    }
+
+    /// The document began a note. Gives what [`Self::noted`] needs.
+    fn notes(&self) -> u32 {
+        self.noted.set(!self.waits(|sent| sent.text == Text::None));
+        self.open_notes.set(self.open_notes.get() + 1);
+        self.documents.get()
+    }
+
+    /// The note of `document` is done. One that failed stays open.
+    fn noted(&self, document: u32) {
+        if document == self.documents.get() {
+            let open = self.open_notes.get();
+            self.open_notes.set(open.saturating_sub(1));
         }
+    }
+
+    /// Whether the document is asked now. Not twice when nothing changed, and not when it
+    /// may not know of a text.
+    fn asks(&self) -> bool {
+        let knows = self.open_notes.get() == 0 && !self.waits(|sent| sent.text != Text::None);
+        let asks = self.typed.get() && self.asked.get() == Asked::No && knows;
+        if asks {
+            self.asked.set(Asked::Yes);
+        }
+        asks
+    }
+
+    /// The page has no text, as an answer to the question put to it at `changes`. Whether
+    /// that still holds.
+    fn is_empty(&self, changes: u32) -> bool {
+        let holds = self.changes.get() == changes;
+        if holds {
+            self.asked.set(Asked::Empty);
+        }
+        holds
     }
 }
 
-/// Whether `event` puts text into the focused field of a page: a character key that is no
-/// shortcut, or what an input method composes.
-fn counts_as_typing(event: &InputEvent, in_text_field: bool) -> bool {
-    in_text_field
-        && match event {
-            InputEvent::Keyboard(key) => {
-                let key = &key.event;
-                key.state == KeyState::Down
-                    && matches!(key.key, Key::Character(_))
-                    && !key
-                        .modifiers
-                        .intersects(Modifiers::CONTROL | Modifiers::META)
+/// typed_text.js, with what it asks: `{ note: true }`, with `lost` when the focus has moved
+/// since and `taken` when only the page did something with the key, or `{ echoed }` for the
+/// answer to a form or not.
+fn typed_text(asks: &str) -> String {
+    include_str!("typed_text.js").replace("ASKS", asks)
+}
+
+/// What an input event may bring into a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Text {
+    /// A character key that is no shortcut, or what an input method composes.
+    Typed,
+    Space,
+    /// Cmd+V or Ctrl+V.
+    Pasted,
+    None,
+}
+
+fn text_of(event: &InputEvent) -> Text {
+    match event {
+        InputEvent::Keyboard(key) if key.event.state == KeyState::Down => {
+            let Key::Character(typed) = &key.event.key else {
+                return Text::None;
+            };
+            let shortcut = Modifiers::CONTROL | Modifiers::META;
+            if !key.event.modifiers.intersects(shortcut) {
+                if typed == " " {
+                    Text::Space
+                } else {
+                    Text::Typed
+                }
+            } else if typed.eq_ignore_ascii_case("v") {
+                Text::Pasted
+            } else {
+                Text::None
             }
-            InputEvent::Ime(ImeEvent::Composition(composed)) => !composed.data.is_empty(),
-            _ => false,
         }
+        InputEvent::Ime(ImeEvent::Composition(composed)) if !composed.data.is_empty() => {
+            Text::Typed
+        }
+        _ => Text::None,
+    }
+}
+
+/// A press of the mouse or of a key: somebody does something in the page.
+fn is_press(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Keyboard(key) => key.event.state == KeyState::Down,
+        InputEvent::MouseButton(button) => button.action == servo::MouseButtonAction::Down,
+        _ => false,
+    }
+}
+
+/// Whether the focus may be elsewhere after this event: a click, Tab, Enter, an arrow key or
+/// a shortcut. Not after the keys that go with the typing.
+fn moves_focus(event: &InputEvent) -> bool {
+    use servo::NamedKey::{Alt, AltGraph, Backspace, CapsLock, Control, Delete, Meta, Shift};
+    let stays = matches!(event, InputEvent::Keyboard(key) if matches!(
+        key.event.key,
+        Key::Named(Alt | AltGraph | Backspace | CapsLock | Control | Delete | Meta | Shift)
+    ));
+    is_press(event) && !stays
+}
+
+/// Where a tab is in its history, for the way back from a download
+/// ([`Engine::leave_download`]). Shared by the page and its delegate.
+#[derive(Default)]
+struct Steps {
+    at: Cell<usize>,
+    shown: RefCell<Option<Url>>,
+    /// The last page that was asked for was added after the one shown then, and did not
+    /// take its place.
+    added: Cell<bool>,
+    /// The address that was asked for last, before any redirect, and whether with a form.
+    /// Taken by the entry it leads to.
+    asked: RefCell<String>,
+    asking: Cell<Option<bool>>,
+    /// Of each entry, whether its page is the answer to a form that was sent. Servo cannot
+    /// send one a second time: it shows an error in the place of a page it did not keep, and
+    /// does not say which ones it keeps. So there is no way back to such a page.
+    sent: RefCell<Vec<bool>>,
+    back: RefCell<Back>,
+    /// The entry of the download the tab left, which is ahead of it now. A step forward
+    /// would lead to "Unknown content type", or save the file once more.
+    left: Cell<Option<usize>>,
+    /// The tab stays on what Servo made of a download: it has no page to go back to.
+    on_file: Cell<bool>,
+}
+
+/// The way back from a download, which nobody asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Back {
+    #[default]
+    No,
+    /// From the download that was asked for at `file`, with what the tools count as shown
+    /// ([`crate::page_loads::PageLoads::stayed`]). Servo reports the step at once, and with
+    /// the address `from` of the download when it has to load the page `again`: the tab is
+    /// back when another address is shown.
+    Going {
+        file: String,
+        from: Option<Url>,
+        shown: u64,
+        again: bool,
+    },
+    /// The tab is back `since` then. A page that was loaded `again` may start the same
+    /// download again by script: round and round. Its request is answered with nothing for
+    /// [`STARTS_AGAIN`], or until somebody presses something. A page that Servo kept runs on,
+    /// and what it asks for is wanted. But Servo also shows one that it does not keep when the
+    /// tab is back before that page has ended, and then the page loads itself again.
+    There {
+        file: String,
+        shown: u64,
+        again: bool,
+        since: std::time::Instant,
+    },
+}
+
+/// Whether two addresses differ in their fragment at most.
+pub fn same_document(one: &str, other: &str) -> bool {
+    one.split('#').next() == other.split('#').next()
+}
+
+/// How long after it was loaded a page starts its download by itself at the latest. What
+/// comes later is a script that asks for the file once more, as an agent's does.
+const STARTS_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Steps {
+    fn shows(&self, at: usize, url: &Option<Url>) -> bool {
+        self.at.get() == at && *self.shown.borrow() == *url
+    }
+
+    /// The tab shows entry `at` of its history, `url`. Gives what the tools count as shown
+    /// when that is the way back from a download.
+    fn history(&self, at: usize, url: Option<Url>) -> Option<u64> {
+        if self.shows(at, &url) {
+            return self.loaded_again();
+        }
+        let before = self.at.replace(at);
+        self.shown.replace(url);
+        if at < before {
+            // A page that was loaded again asked last, and got no entry of its own.
+            self.asking.take();
+        }
+        self.added.set(at == before + 1);
+        // Another entry took the place of the download, also one the page made without a
+        // request: a link to a part of it, or an address it gave itself.
+        self.left.set(self.left.get().filter(|left| *left > at));
+        self.on_file.set(false);
+        let mut entries = self.sent.borrow_mut();
+        if let Some(sent) = self.asking.take() {
+            entries.truncate(at);
+            entries.resize(at, true);
+            entries.push(sent);
+        } else if at >= entries.len() {
+            // Another address the page gave itself.
+            let sent = entries.last().copied().unwrap_or(true);
+            entries.resize(at + 1, sent);
+        }
+        let mut back = self.back.borrow_mut();
+        let Back::Going {
+            file,
+            from,
+            shown,
+            again,
+        } = back.clone()
+        else {
+            return None;
+        };
+        if *self.shown.borrow() == from {
+            return None;
+        }
+        *back = Back::There {
+            file,
+            shown,
+            again,
+            since: std::time::Instant::now(),
+        };
+        Some(shown)
+    }
+
+    /// A document began, or its entry in the history is told once more. What the tools count
+    /// as shown when it is the page the tab went back to, which was loaded again.
+    fn loaded_again(&self) -> Option<u64> {
+        let mut back = self.back.borrow_mut();
+        let Back::There {
+            shown,
+            again: true,
+            since,
+            ..
+        } = &mut *back
+        else {
+            return None;
+        };
+        *since = std::time::Instant::now();
+        Some(*shown)
+    }
+
+    /// The tab asks for a page at `url`. Whether that is refused: a form would be sent a
+    /// second time, or a download start again, and nobody asked for either.
+    fn asks(&self, method: &str, url: &str) -> bool {
+        self.added.set(false);
+        let reads = matches!(method, "GET" | "HEAD");
+        // A form that is redirected counts as sent.
+        let hop = self.asking.get().filter(|_| *self.asked.borrow() == url);
+        let shown = self.shown.borrow();
+        let is_page = shown
+            .as_ref()
+            .is_some_and(|shown| same_document(shown.as_str(), url));
+        let mut back = self.back.borrow_mut();
+        let refused = match &mut *back {
+            Back::No => false,
+            // Requests and steps reach the app on two ways: the page that was loaded again may
+            // ask for the file before its step is told.
+            Back::Going { file, again, .. } if *again && reads => file == url,
+            Back::Going { again, .. } => {
+                *again = true;
+                !reads
+            }
+            Back::There { since, .. } if since.elapsed() >= STARTS_AGAIN => {
+                *back = Back::No;
+                false
+            }
+            Back::There { again, .. } if reads && is_page => {
+                *again = true;
+                false
+            }
+            Back::There { file, again, .. } => {
+                let circle = *again && reads && file == url;
+                if !circle {
+                    *back = Back::No;
+                }
+                circle
+            }
+        };
+        if !refused {
+            self.on_file.set(false);
+            url.clone_into(&mut self.asked.borrow_mut());
+            self.asking.set(Some(!reads || hop == Some(true)));
+        } else if !reads {
+            // The tab stays on the download.
+            *back = Back::No;
+        }
+        refused
+    }
+
+    /// The tab goes back from the download that was asked for last.
+    fn leave(&self, shown: u64) {
+        *self.back.borrow_mut() = Back::Going {
+            file: self.asked.borrow().clone(),
+            from: self.shown.borrow().clone(),
+            shown,
+            again: false,
+        };
+        self.left.set(Some(self.at.get()));
+    }
+
+    /// Somebody goes back or forward by hand.
+    fn by_hand(&self) {
+        self.back.take();
+        self.asking.take();
+    }
+
+    /// Whether the document shown is the answer to a form, as far as is known.
+    fn is_answer(&self) -> bool {
+        let sent = self.sent.borrow().get(self.at.get()).copied();
+        sent.unwrap_or(true)
+    }
+
+    /// Whether the entry shown was added after a page the tab can go back to.
+    fn has_way_back(&self) -> bool {
+        let before = self.at.get().checked_sub(1);
+        let sent = |at: usize| self.sent.borrow().get(at).copied().unwrap_or(true);
+        self.added.get() && before.is_some_and(|before| !sent(before))
+    }
+
+    /// Whether the next entry is a download the tab has left.
+    fn download_ahead(&self) -> bool {
+        self.left.get() == Some(self.at.get() + 1)
+    }
+
+    /// Somebody does something in the page: what it asks for now is wanted.
+    fn pressed(&self) {
+        let mut back = self.back.borrow_mut();
+        if matches!(*back, Back::There { .. }) {
+            *back = Back::No;
+        }
+    }
 }
 
 /// Decides each HTTP request before it is sent; dropping the load sends it.
@@ -287,8 +732,8 @@ struct Delegate {
     loads: LoadHook,
     page_loads: PageLoads,
     notifications: Rc<Cell<bool>>,
-    ime_control: ImeControl,
     typing: Rc<Typing>,
+    steps: Rc<Steps>,
 }
 
 impl Delegate {
@@ -319,7 +764,7 @@ impl WebViewDelegate for Delegate {
         let Some(scripts) = parent.user_content_manager() else {
             return;
         };
-        let typing = Rc::<Typing>::default();
+        let (typing, steps) = (Rc::<Typing>::default(), Rc::<Steps>::default());
         let webview = request
             .builder(context.clone())
             .user_content_manager(scripts.clone())
@@ -334,15 +779,13 @@ impl WebViewDelegate for Delegate {
                 loads: self.loads.clone(),
                 page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
-                ime_control: self.ime_control.clone(),
                 typing: typing.clone(),
+                steps: steps.clone(),
             }))
             .build();
         // A scan tab's window is the scan's from its first request on: the app hears of
         // the window only after Servo may have sent that request.
-        if rever_scope::fence::is_scan_tab(webview_key(parent.id())) {
-            rever_scope::fence::add_scan_tab(webview_key(webview.id()));
-        }
+        rever_scope::fence::add_scan_window(webview_key(webview.id()), webview_key(parent.id()));
         self.page_loads.opened(webview_key(webview.id()));
         self.opened.borrow_mut().push(Page {
             id,
@@ -354,6 +797,7 @@ impl WebViewDelegate for Delegate {
             frames,
             input_at: Cell::new(None),
             typing,
+            steps,
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
@@ -366,6 +810,23 @@ impl WebViewDelegate for Delegate {
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         self.page_loads
             .sent(webview_key(webview.id()), &load.request);
+        let request = &load.request;
+        let page = request.is_for_main_frame && format!("{:?}", request.destination) == "Document";
+        // The hook hears of each address of a chain of redirects. The way back goes by the
+        // one that was asked for: a signed address behind it is another one each time.
+        let first = request
+            .headers
+            .get(net::request_interceptor::FIRST_URL_HEADER);
+        let first = first.and_then(|first| first.to_str().ok());
+        let asked = first.unwrap_or(request.url.as_str());
+        if page && self.steps.asks(request.method.as_str(), asked) {
+            let nothing = crate::intercept::Decision::Fulfill {
+                status: 204,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            return crate::intercept::answer(load, nothing);
+        }
         if let Some(hook) = self.loads.borrow_mut().as_mut() {
             hook(Some(webview_key(webview.id())), load);
         }
@@ -380,8 +841,8 @@ impl WebViewDelegate for Delegate {
         // composes text there, so rever forwards the preedit. Remember it so a composition
         // elsewhere (a contenteditable, which shows no such control) is handled differently.
         if let EmbedderControl::InputMethod(ref ime) = control {
-            self.ime_control.set(Some(ime.id()));
             self.typing.field.set(Some(ime.id()));
+            self.typing.moved();
         }
         // Dropping a control answers it with "dismissed", so it is kept for the app.
         self.controls.borrow_mut().push((self.tab, control));
@@ -389,11 +850,10 @@ impl WebViewDelegate for Delegate {
 
     fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
         // The focused text control was blurred: later composition is in a contenteditable.
-        for focused in [&*self.ime_control, &self.typing.field] {
-            if focused.get() == Some(id) {
-                focused.set(None);
-            }
+        if self.typing.field.get() == Some(id) {
+            self.typing.field.set(None);
         }
+        self.typing.moved();
     }
 
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
@@ -408,6 +868,9 @@ impl WebViewDelegate for Delegate {
     fn notify_load_status_changed(&self, webview: WebView, status: servo::LoadStatus) {
         self.page_loads.status(webview_key(webview.id()), status);
         if matches!(status, servo::LoadStatus::Started) {
+            if let Some(shown) = self.steps.loaded_again() {
+                self.page_loads.stayed(webview_key(webview.id()), shown);
+            }
             self.typing.started();
             self.push(EngineEvent::LoadStarted(self.tab));
         }
@@ -419,6 +882,9 @@ impl WebViewDelegate for Delegate {
         event: InputEventId,
         result: InputEventResult,
     ) {
+        let prevented = result.contains(InputEventResult::DefaultPrevented);
+        let consumed = result.contains(InputEventResult::Consumed);
+        self.typing.handled(event, prevented, consumed);
         self.page_loads
             .handled(webview_key(webview.id()), event, result);
     }
@@ -428,8 +894,13 @@ impl WebViewDelegate for Delegate {
         self.push(EngineEvent::Url(self.tab, url.into()));
     }
 
-    fn notify_history_changed(&self, _: WebView, _: Vec<Url>, at: usize) {
-        self.typing.history(at);
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, at: usize) {
+        let shown = entries.into_iter().nth(at);
+        self.typing.changed();
+        self.typing.moved();
+        if let Some(shown) = self.steps.history(at, shown) {
+            self.page_loads.stayed(webview_key(webview.id()), shown);
+        }
     }
 
     // Only the notification permission is answered here; any other request is dropped,
@@ -690,10 +1161,29 @@ struct Page {
     /// When the page last got input, of the user or of an agent.
     input_at: Cell<Option<std::time::Instant>>,
     typing: Rc<Typing>,
+    steps: Rc<Steps>,
     /// Frames handed to the window as they are, newest last. Kept until the window can
     /// no longer be drawing them, then given back to the swap chain to draw in again.
     #[cfg(target_os = "macos")]
     shown: std::cell::RefCell<std::collections::VecDeque<surfman::Surface>>,
+}
+
+impl Page {
+    /// Hand `event` to the page.
+    fn send(&self, event: InputEvent) -> InputEventId {
+        if is_press(&event) {
+            self.steps.pressed();
+        }
+        let text = text_of(&event);
+        let moves = moves_focus(&event);
+        let id = self.webview.notify_input_event(event);
+        if text != Text::None || moves {
+            self.typing.sent(id, text);
+        } else {
+            self.typing.changed();
+        }
+        id
+    }
 }
 
 /// How many frames a page keeps for the window: the one shown, and the ones the GPU
@@ -731,10 +1221,22 @@ fn evaluation_error(error: JavaScriptEvaluationError) -> String {
     }
 }
 
+/// A script that runs in every new document of some tabs, also after they slept.
+struct InitScript {
+    /// What it was handed out under: Servo removes one only by the handle it was added with.
+    id: String,
+    tabs: Vec<TabId>,
+    script: Rc<UserScript>,
+}
+
 pub struct Engine {
     devtools: Devtools,
     servo: Servo,
     pages: Vec<Page>,
+    /// The tab of every page there was, by its [`webview_key`].
+    page_tabs: HashMap<u64, TabId>,
+    /// The tabs an agent acted in last and not the user, each with the id of the agent.
+    agents: RefCell<HashMap<TabId, Option<String>>>,
     events: Events,
     scale: f32,
     next_id: Rc<Cell<u32>>,
@@ -747,15 +1249,12 @@ pub struct Engine {
     load_status: Option<generic_channel::GenericSender<WebDriverLoadStatusMessage>>,
     /// Pages may show notifications (the menu's switch).
     notifications: Rc<Cell<bool>>,
-    /// Set while a native text control (`<input>`/`<textarea>`) is focused; see
-    /// [`ImeControl`].
-    ime_control: ImeControl,
     /// What the engine called itself at start, to go back to from mobile mode.
     desktop_user_agent: String,
-    /// Init scripts by the id they were handed out under: Servo removes one only
-    /// by the handle it was added with.
-    init_scripts: Vec<(String, TabId, Rc<UserScript>)>,
+    init_scripts: Vec<InitScript>,
     next_script: u32,
+    /// The scripts every page gets ([`Engine::set_page_scripts`]).
+    page_scripts: Vec<Rc<UserScript>>,
     /// Whether pages are told the color scheme is dark (`prefers-color-scheme`).
     dark: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -765,11 +1264,13 @@ pub struct Engine {
     logins: LoginCopies,
 }
 
+const COOKIE_JAR: &str = "cookie_jar.json";
+
 /// What Servo keeps the user logged in with, and where a copy of it waits while it is
 /// written. Servo writes these in place when it ends, so a full disk or a forced quit in
 /// that moment leaves half a file.
 fn login_files(profile_dir: &std::path::Path) -> [(std::path::PathBuf, std::path::PathBuf); 2] {
-    ["cookie_jar.json", "auth_cache.json"].map(|name| {
+    [COOKIE_JAR, "auth_cache.json"].map(|name| {
         let copy = profile_dir.join(format!("{name}.before-quit"));
         (profile_dir.join(name), copy)
     })
@@ -812,11 +1313,22 @@ pub fn keep_unreadable_logins(profile_dir: &std::path::Path) -> Vec<String> {
 }
 
 /// The copies of the login files, there only while Servo ends.
-struct LoginCopies(std::path::PathBuf);
+struct LoginCopies {
+    profile_dir: std::path::PathBuf,
+    /// When Servo was about to start.
+    started: std::time::SystemTime,
+}
 
 impl LoginCopies {
+    fn new(profile_dir: std::path::PathBuf) -> Self {
+        Self {
+            profile_dir,
+            started: std::time::SystemTime::now(),
+        }
+    }
+
     fn make(&self) {
-        for (file, copy) in login_files(&self.0) {
+        for (file, copy) in login_files(&self.profile_dir) {
             // Without a file there is nothing to lose yet.
             let _ = std::fs::copy(file, copy);
         }
@@ -825,10 +1337,13 @@ impl LoginCopies {
 
 impl Drop for LoginCopies {
     fn drop(&mut self) {
-        for (file, copy) in login_files(&self.0) {
+        for (file, copy) in login_files(&self.profile_dir) {
             let on_disk = || std::fs::File::open(&file).and_then(|file| file.sync_all());
             if is_whole(&file) && on_disk().is_ok() {
                 let _ = std::fs::remove_file(copy);
+                if file.ends_with(COOKIE_JAR) {
+                    crate::profile_windows::jar_is_written(&file, self.started);
+                }
             }
         }
     }
@@ -856,7 +1371,7 @@ impl Engine {
         // Servo's TLS stack needs a process-wide crypto provider; GPUI may have installed one already.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let _ = std::fs::create_dir_all(&profile_dir);
-        let logins = LoginCopies(profile_dir.clone());
+        let logins = LoginCopies::new(profile_dir.clone());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let proxy = crate::profile_windows::engine_proxy().unwrap_or_default();
         // `mask-image` parses only with this on; icon sets (Wikipedia's among them) draw
@@ -914,6 +1429,8 @@ impl Engine {
             devtools,
             servo,
             pages: Vec::new(),
+            page_tabs: HashMap::new(),
+            agents: RefCell::default(),
             events: Events::default(),
             scale,
             next_id: Rc::new(Cell::new(1)),
@@ -923,10 +1440,10 @@ impl Engine {
             load_status: page_loads.listen(),
             page_loads,
             notifications: Rc::default(),
-            ime_control: Rc::default(),
             desktop_user_agent: servo::prefs::get().user_agent.clone(),
             init_scripts: Vec::new(),
             next_script: 1,
+            page_scripts: Vec::new(),
             dark: false,
             wake,
             memory: Arc::default(),
@@ -985,7 +1502,12 @@ impl Engine {
             rever_inject::visualizer::VISUALIZER_INIT_SCRIPT.to_owned(),
             None,
         )));
-        let typing = Rc::<Typing>::default();
+        let own = self.init_scripts.iter();
+        let own = own.filter(|init| init.tabs.contains(&id));
+        for script in self.page_scripts.iter().chain(own.map(|init| &init.script)) {
+            scripts.add_script(script.clone());
+        }
+        let (typing, steps) = (Rc::<Typing>::default(), Rc::<Steps>::default());
         let mut builder = WebViewBuilder::new(&self.servo, context.clone());
         // Asked of Servo before the page: no script of it runs ahead of the copy.
         if let Some(source) = session_of.and_then(|tab| self.page(tab)) {
@@ -1005,12 +1527,13 @@ impl Engine {
                 loads: self.loads.clone(),
                 page_loads: self.page_loads.clone(),
                 notifications: self.notifications.clone(),
-                ime_control: self.ime_control.clone(),
                 typing: typing.clone(),
+                steps: steps.clone(),
             }))
             .build();
         webview.notify_theme_change(page_theme(self.dark));
         self.page_loads.opened(webview_key(webview.id()));
+        self.page_tabs.insert(webview_key(webview.id()), id);
         self.watch_loads(&webview);
         self.pages.push(Page {
             id,
@@ -1022,9 +1545,11 @@ impl Engine {
             frames,
             input_at: Cell::new(None),
             typing,
+            steps,
             #[cfg(target_os = "macos")]
             shown: Default::default(),
         });
+        self.mark_agents_page(id);
         Ok(())
     }
 
@@ -1109,9 +1634,21 @@ impl Engine {
         let _ = id;
     }
 
+    /// End the tab's page for good: what was added for the tab goes too.
     pub fn close(&mut self, id: TabId) {
+        self.sleep(id);
+        self.agents.get_mut().remove(&id);
+        self.init_scripts.retain_mut(|init| {
+            init.tabs.retain(|tab| *tab != id);
+            !init.tabs.is_empty()
+        });
+    }
+
+    /// End the tab's page until [`Engine::open_as`] opens it again.
+    pub fn sleep(&mut self, id: TabId) {
         if let Some(page) = self.webview_u64(id) {
             self.page_loads.closed(page);
+            rever_scope::fence::user_acts(page);
         }
         self.pages.retain(|page| page.id != id);
     }
@@ -1140,6 +1677,35 @@ impl Engine {
         }
     }
 
+    /// An agent acts in the tab: what its page sends next is the agent's, and the rules of
+    /// the Scope editor hold for it ([`rever_scope::fence::rule_hold_reason`]).
+    pub fn agent_acts(&self, id: TabId, by: Option<&rever_tools_api::caller::AgentId>) {
+        let by = by.map(|by| by.as_str().to_owned());
+        self.agents.borrow_mut().insert(id, by);
+        self.mark_agents_page(id);
+    }
+
+    /// Tell the request hook of the page of a tab an agent acts in: a tab that slept has a new
+    /// one when it wakes.
+    fn mark_agents_page(&self, id: TabId) {
+        if let Some(by) = self.agents.borrow().get(&id)
+            && let Some(page) = self.page(id)
+        {
+            let shows = page.webview.url();
+            let shows = shows.as_ref().map(|url| url.as_str());
+            let key = webview_key(page.webview.id());
+            rever_scope::fence::agent_acts(key, shows, by.as_deref());
+        }
+    }
+
+    /// The user acts in the tab: what its page sends next is theirs.
+    pub fn user_acts(&self, id: TabId) {
+        self.agents.borrow_mut().remove(&id);
+        if let Some(key) = self.webview_u64(id) {
+            rever_scope::fence::user_acts(key);
+        }
+    }
+
     /// Whether the tab's page finished loading, or its load was stopped. A tab that is
     /// gone has not.
     pub fn loaded(&self, id: TabId) -> bool {
@@ -1151,10 +1717,59 @@ impl Engine {
         })
     }
 
-    /// Whether somebody typed text into a field of the document the tab shows: closing
-    /// the page would lose it.
+    /// Whether the tab holds text somebody typed, as far as is known: closing its page
+    /// would lose it.
     pub fn typed(&self, id: TabId) -> bool {
-        self.page(id).is_some_and(|page| page.typing.typed.get())
+        self.page(id).is_some_and(|page| page.typing.holds_text())
+    }
+
+    /// Have the document remember where the text went that somebody just typed.
+    fn note_typing(&self, page: &Page) {
+        if !page.typing.to_note.take() {
+            return;
+        }
+        let typing = page.typing.clone();
+        let document = typing.notes();
+        let (lost, taken) = (typing.lost.take(), !typing.inserted.take());
+        let note = typed_text(&format!("{{ note: true, lost: {lost}, taken: {taken} }}"));
+        self.evaluate(page.id, note, move |answer| {
+            if matches!(answer, Ok(JSValue::Boolean(true))) {
+                typing.noted(document);
+            }
+        });
+    }
+
+    /// The tab would go to sleep but for its typed text: ask the document whether that is
+    /// still there. [`EngineEvent::NoText`] says that it is not. False when there is nothing
+    /// to ask, or nothing changed since the last time.
+    pub fn ask_for_text(&self, id: TabId) -> bool {
+        let Some(page) = self.page(id).filter(|page| page.typing.asks()) else {
+            return false;
+        };
+        let (typing, events) = (page.typing.clone(), self.events.clone());
+        let changes = typing.changes.get();
+        let question = typed_text(&format!("{{ echoed: {} }}", page.steps.is_answer()));
+        self.evaluate(id, question, move |answer| {
+            if matches!(answer, Ok(JSValue::Boolean(false))) && typing.is_empty(changes) {
+                events.borrow_mut().push(EngineEvent::NoText);
+            }
+        });
+        true
+    }
+
+    /// Something was pasted into the page through its context menu.
+    pub fn pasted(&self, id: TabId) {
+        if let Some(page) = self.page(id) {
+            page.typing.changed();
+            page.typing.took_text(true);
+            self.note_typing(page);
+        }
+    }
+
+    /// The tab whose page has this [`webview_key`], or had it before the tab slept. The tab
+    /// can be closed.
+    pub fn tab_ever_of(&self, key: u64) -> Option<TabId> {
+        self.page_tabs.get(&key).copied()
     }
 
     /// The tab whose page has this [`webview_key`].
@@ -1166,6 +1781,42 @@ impl Engine {
         Some(page.id)
     }
 
+    /// The address the tab shows.
+    pub fn url(&self, id: TabId) -> Option<String> {
+        Some(self.page(id)?.webview.url()?.into())
+    }
+
+    /// Whether the tab shows what Servo made of the download at `url`, behind the page it
+    /// was asked for on. Not when it took the place of that page in the history.
+    pub fn shows_download(&self, id: TabId, url: &str) -> bool {
+        self.page(id).is_some_and(|page| page.steps.has_way_back())
+            && self.url(id).is_some_and(|shown| same_document(&shown, url))
+    }
+
+    /// The download at `url` has no page to go back to: the tab stays on it, once it is shown.
+    pub fn stay_on_download(&self, id: TabId, url: &str) {
+        if self.url(id).is_some_and(|shown| same_document(&shown, url))
+            && let Some(page) = self.page(id)
+        {
+            page.steps.on_file.set(true);
+        }
+    }
+
+    /// Whether the tab stays on a download. Its address asks for the file once more.
+    pub fn is_on_download(&self, id: TabId) -> bool {
+        self.page(id).is_some_and(|page| page.steps.on_file.get())
+    }
+
+    /// Go back from the page Servo made of a download to the one it was asked for on. The
+    /// tab stays when there is none.
+    pub fn leave_download(&self, id: TabId) {
+        if let Some(page) = self.page(id).filter(|page| page.webview.can_go_back()) {
+            let key = webview_key(page.webview.id());
+            page.steps.leave(self.page_loads.shown_before(key));
+            page.webview.go_back(1);
+        }
+    }
+
     fn page(&self, id: TabId) -> Option<&Page> {
         self.pages.iter().find(|page| page.id == id)
     }
@@ -1175,10 +1826,26 @@ impl Engine {
         self.servo.spin_event_loop();
         // A window a page opened has not been told the color scheme yet.
         for page in self.opened.borrow().iter() {
+            let key = webview_key(page.webview.id());
+            self.page_tabs.insert(key, page.id);
             page.webview.notify_theme_change(page_theme(self.dark));
             self.watch_loads(&page.webview);
+            // It shares the scripts of the page that opened it, and has them back after it
+            // slept.
+            for init in &mut self.init_scripts {
+                let mut openers = self
+                    .pages
+                    .iter()
+                    .filter(|open| init.tabs.contains(&open.id));
+                if openers.any(|open| Rc::ptr_eq(&open.scripts, &page.scripts)) {
+                    init.tabs.push(page.id);
+                }
+            }
         }
         self.pages.append(&mut self.opened.borrow_mut());
+        for page in &self.pages {
+            self.note_typing(page);
+        }
         let mut events = std::mem::take(&mut *self.events.borrow_mut());
         for event in &events {
             if let EngineEvent::FrameReady(id) = event
@@ -1258,12 +1925,13 @@ impl Engine {
         std::mem::take(&mut *self.controls.borrow_mut())
     }
 
-    /// Whether the focused editable is a native text control (`<input>`/`<textarea>`),
-    /// where the engine composes text. `false` means the input method is composing in a
-    /// `contenteditable` editing host, where composition is unsupported and preedit text
-    /// must be withheld until the input method commits it. See [`ImeControl`].
-    pub fn ime_is_form_control(&self) -> bool {
-        self.ime_control.get().is_some()
+    /// Whether the focused editable of the tab is a native text control
+    /// (`<input>`/`<textarea>`), where the engine composes text. `false` means the input
+    /// method is composing in a `contenteditable` editing host, where composition is
+    /// unsupported and preedit text must be withheld until the input method commits it.
+    pub fn ime_is_form_control(&self, id: TabId) -> bool {
+        self.page(id)
+            .is_some_and(|page| page.typing.field.get().is_some())
     }
 
     /// Let a tab that is not on screen take in the frames it has built. WebRender
@@ -1479,18 +2147,24 @@ impl Engine {
 
     pub fn load(&self, id: TabId, url: Url) {
         if let Some(page) = self.page(id) {
+            page.steps.back.take();
             page.webview.load(url);
         }
     }
 
     pub fn back(&self, id: TabId) {
         if let Some(page) = self.page(id).filter(|page| page.webview.can_go_back()) {
+            page.steps.by_hand();
             page.webview.go_back(1);
         }
     }
 
     pub fn forward(&self, id: TabId) {
-        if let Some(page) = self.page(id).filter(|page| page.webview.can_go_forward()) {
+        if let Some(page) = self
+            .page(id)
+            .filter(|page| page.webview.can_go_forward() && !page.steps.download_ahead())
+        {
+            page.steps.by_hand();
             page.webview.go_forward(1);
         }
     }
@@ -1499,7 +2173,8 @@ impl Engine {
         if let Some(page) = self.page(id) {
             self.page_loads.reloads(webview_key(page.webview.id()));
             // Servo does not report the next document as started then.
-            page.typing.typed.set(false);
+            page.typing.started();
+            page.steps.back.take();
             page.webview.reload();
         }
     }
@@ -1531,6 +2206,12 @@ impl Engine {
                 .find(|z| *z < current - 0.001),
         };
         if let Some(zoom) = next {
+            page.webview.set_page_zoom(zoom);
+        }
+    }
+
+    pub fn set_page_zoom(&self, id: TabId, zoom: f32) {
+        if let Some(page) = self.page(id) {
             page.webview.set_page_zoom(zoom);
         }
     }
@@ -1674,10 +2355,19 @@ impl Engine {
     /// Returns the id to remove the script with; `None` when the tab is gone.
     pub fn add_init_script(&mut self, id: TabId, source: String) -> Option<String> {
         let script = Rc::new(UserScript::new(source, None));
-        self.page(id)?.scripts.add_script(script.clone());
+        let scripts = &self.page(id)?.scripts;
+        scripts.add_script(script.clone());
+        // A window the page opened shares them.
+        let sharing = self.pages.iter();
+        let sharing = sharing.filter(|page| Rc::ptr_eq(&page.scripts, scripts));
+        let tabs = sharing.map(|page| page.id).collect();
         let script_id = self.next_script.to_string();
         self.next_script += 1;
-        self.init_scripts.push((script_id.clone(), id, script));
+        self.init_scripts.push(InitScript {
+            id: script_id.clone(),
+            tabs,
+            script,
+        });
         // A kept page was made without the script.
         self.drop_kept_documents();
         Some(script_id)
@@ -1685,27 +2375,53 @@ impl Engine {
 
     /// False when no script has this id.
     pub fn remove_init_script(&mut self, script_id: &str) -> bool {
-        let Some(at) = self
-            .init_scripts
-            .iter()
-            .position(|(id, ..)| id == script_id)
-        else {
+        let mut scripts = self.init_scripts.iter();
+        let Some(at) = scripts.position(|init| init.id == script_id) else {
             return false;
         };
-        let (_, tab, script) = self.init_scripts.remove(at);
-        if let Some(page) = self.page(tab) {
-            page.scripts.remove_script(script);
+        let init = self.init_scripts.remove(at);
+        for page in &self.pages {
+            if init.tabs.contains(&page.id) {
+                page.scripts.remove_script(init.script.clone());
+            }
         }
         self.drop_kept_documents();
         true
     }
 
+    /// Run `sources` in every new document of every page, those that are open and those
+    /// that open later, before the page's own scripts. They take the place of the ones of
+    /// the last call.
+    pub fn set_page_scripts(&mut self, sources: Vec<String>) {
+        let sources = sources.into_iter();
+        let new = sources.map(|source| Rc::new(UserScript::new(source, None)));
+        let old = std::mem::replace(&mut self.page_scripts, new.collect());
+        let mut done: Vec<&Rc<UserContentManager>> = Vec::new();
+        for page in &self.pages {
+            // A window shares them with the page that opened it.
+            if done
+                .iter()
+                .any(|scripts| Rc::ptr_eq(scripts, &page.scripts))
+            {
+                continue;
+            }
+            for script in &old {
+                page.scripts.remove_script(script.clone());
+            }
+            for script in &self.page_scripts {
+                page.scripts.add_script(script.clone());
+            }
+            done.push(&page.scripts);
+        }
+        self.drop_kept_documents();
+    }
+
     pub fn input(&self, id: TabId, event: InputEvent) {
         if let Some(page) = self.page(id) {
             page.input_at.set(Some(std::time::Instant::now()));
-            page.typing.input(&event);
             page.frames.set_slow(false);
-            page.webview.notify_input_event(event);
+            page.send(event);
+            self.note_typing(page);
         }
     }
 
@@ -1716,13 +2432,13 @@ impl Engine {
             let sent = events
                 .into_iter()
                 .map(|event| {
-                    page.typing.input(&event);
                     let press = matches!(&event, InputEvent::MouseButton(button)
                         if button.action == servo::MouseButtonAction::Down);
-                    (page.webview.notify_input_event(event), press)
+                    (page.send(event), press)
                 })
                 .collect();
             self.page_loads.input(webview_key(page.webview.id()), sent);
+            self.note_typing(page);
         }
     }
 }
@@ -1825,7 +2541,7 @@ pub(crate) mod tests {
             names
         };
         let quit = |written: &str| {
-            let copies = LoginCopies(dir.clone());
+            let copies = LoginCopies::new(dir.clone());
             copies.make();
             std::fs::write(&jar, written).unwrap();
         };
@@ -1852,7 +2568,7 @@ pub(crate) mod tests {
         assert_eq!(names().len(), 2);
 
         // The app was killed before Servo wrote: the file is the newer or the same one.
-        LoginCopies(dir.clone()).make();
+        LoginCopies::new(dir.clone()).make();
         assert_eq!(names().len(), 2);
         std::fs::copy(&jar, dir.join("cookie_jar.json.before-quit")).unwrap();
         assert!(keep_unreadable_logins(&dir).is_empty());
@@ -1900,9 +2616,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_text_that_goes_into_a_field_counts_as_typing() {
-        let letter = || Key::Character("c".to_owned());
-        let down = |held| key_event(KeyState::Down, letter(), held);
+    fn a_key_brings_text_unless_it_is_a_shortcut() {
+        let key = |state, name: &str, held| key_event(state, Key::Character(name.into()), held);
+        let down = |name, held| key(KeyState::Down, name, held);
         let composes = |state, data: &str| {
             InputEvent::Ime(ImeEvent::Composition(servo::CompositionEvent {
                 state,
@@ -1910,37 +2626,289 @@ pub(crate) mod tests {
             }))
         };
         let arrow = Key::Named(servo::NamedKey::ArrowLeft);
-        for (what, event, counts) in [
-            ("a letter", down(Modifiers::empty()), true),
-            ("Shift and a letter", down(Modifiers::SHIFT), true),
-            ("a letter with an accent", down(Modifiers::ALT), true),
-            ("Cmd+C", down(Modifiers::META), false),
-            ("Ctrl+C", down(Modifiers::CONTROL), false),
+        let none = Modifiers::empty();
+        for (what, event, text) in [
+            ("a letter", down("c", none), Text::Typed),
+            ("a space", down(" ", none), Text::Space),
             (
-                "a key let go",
-                key_event(KeyState::Up, letter(), Modifiers::empty()),
-                false,
+                "Shift and a letter",
+                down("C", Modifiers::SHIFT),
+                Text::Typed,
             ),
+            ("an accent", down("c", Modifiers::ALT), Text::Typed),
+            ("Cmd+C", down("c", Modifiers::META), Text::None),
+            ("Ctrl+C", down("c", Modifiers::CONTROL), Text::None),
+            ("Cmd+V", down("v", Modifiers::META), Text::Pasted),
+            (
+                "Ctrl+Shift+V",
+                down("V", Modifiers::CONTROL | Modifiers::SHIFT),
+                Text::Pasted,
+            ),
+            ("a key let go", key(KeyState::Up, "c", none), Text::None),
             (
                 "an arrow key",
-                key_event(KeyState::Down, arrow, Modifiers::empty()),
-                false,
+                key_event(KeyState::Down, arrow, none),
+                Text::None,
             ),
             (
-                "text of an input method",
+                "an input method",
                 composes(servo::CompositionState::Update, "\u{d558}"),
-                true,
+                Text::Typed,
             ),
             (
                 "an input method that starts",
                 composes(servo::CompositionState::Start, ""),
-                false,
+                Text::None,
             ),
         ] {
-            assert_eq!(counts_as_typing(&event, true), counts, "{what}");
-            // Without a field a letter is a shortcut of the page.
-            assert!(!counts_as_typing(&event, false), "{what}, no field");
+            assert_eq!(text_of(&event), text, "{what}");
         }
+    }
+
+    #[test]
+    fn the_keys_that_go_with_the_typing_leave_the_focus_where_it_is() {
+        use servo::NamedKey::{ArrowDown, Backspace, Enter, Shift, Tab};
+        for (key, moves) in [
+            (Key::Named(Tab), true),
+            (Key::Named(Enter), true),
+            (Key::Named(ArrowDown), true),
+            (Key::Named(Shift), false),
+            (Key::Named(Backspace), false),
+        ] {
+            let press = |state| key_event(state, key.clone(), Modifiers::empty());
+            assert_eq!(moves_focus(&press(KeyState::Down)), moves, "{key:?}");
+            assert!(!moves_focus(&press(KeyState::Up)), "{key:?}");
+        }
+        let click = rever_tools_api::tool::Input::MouseDown { x: 9.0, y: 9.0 };
+        let click = crate::bridge::input_events(&click, 1.0);
+        assert!(click.iter().any(moves_focus));
+    }
+
+    #[test]
+    fn a_tab_holds_text_the_page_took_until_the_page_says_it_is_gone() {
+        let next = || {
+            let tab = Key::Named(servo::NamedKey::Tab);
+            let event = key_event(KeyState::Down, tab, Modifiers::empty());
+            servo::InputEventAndId::from(event).id
+        };
+        let types = |typing: &Typing, text, prevented, consumed| {
+            let key = next();
+            typing.sent(key, text);
+            typing.handled(key, prevented, consumed);
+        };
+        // Without a field in use only what the page takes is text.
+        for (text, prevented, consumed, is_text) in [
+            (Text::Typed, false, false, false),
+            (Text::Typed, false, true, true),
+            (Text::Typed, true, false, true),
+            // Pasted by the page itself, which Servo does not tell.
+            (Text::Pasted, false, false, true),
+            (Text::Pasted, false, true, true),
+            // It scrolls, unless the page draws it.
+            (Text::Space, false, true, false),
+            (Text::Space, true, false, true),
+            (Text::None, true, true, false),
+        ] {
+            let typing = Typing::default();
+            types(&typing, text, prevented, consumed);
+            let holds = (typing.holds_text(), typing.to_note.get());
+            assert_eq!(holds, (is_text, is_text), "{text:?} {prevented} {consumed}");
+            // Servo has put it in, or only the page did something with it.
+            assert_eq!(typing.inserted.get(), is_text && consumed, "{text:?}");
+        }
+
+        // The document notes where the text goes: once, until the focus may be elsewhere.
+        let typing = Typing::default();
+        types(&typing, Text::Typed, false, true);
+        assert!(typing.to_note.take());
+        let document = typing.notes();
+        assert!(!typing.asks(), "the document may not know of the text yet");
+        typing.noted(document);
+        types(&typing, Text::Typed, false, true);
+        assert!(!typing.to_note.get(), "the same place twice");
+        typing.moved();
+        types(&typing, Text::Typed, false, true);
+        assert!(typing.to_note.take(), "another place");
+        // The page was slow: several keys at once, and one of them moved the focus on.
+        typing.noted(typing.notes());
+        for (second, lost) in [(Text::Typed, false), (Text::None, true)] {
+            typing.moved();
+            let keys = [(next(), Text::Typed), (next(), second)];
+            for (key, text) in keys {
+                typing.sent(key, text);
+            }
+            assert!(typing.holds_text() && !typing.asks(), "keys wait");
+            for (key, _) in keys {
+                typing.handled(key, false, true);
+            }
+            assert!(typing.to_note.take());
+            assert_eq!(typing.lost.take(), lost, "{second:?}");
+            typing.noted(typing.notes());
+        }
+        // The place was noted before: a word and Enter at once are no loss.
+        let keys = [(next(), Text::Typed), (next(), Text::None)];
+        for (key, text) in keys {
+            typing.sent(key, text);
+        }
+        for (key, _) in keys {
+            typing.handled(key, false, true);
+        }
+        assert!(!typing.to_note.get() && !typing.lost.get());
+        types(&typing, Text::Typed, false, true);
+        assert!(typing.to_note.take(), "Enter may have moved the focus");
+        // Another document has nothing to note, and does not speak for this one.
+        let document = typing.notes();
+        typing.moved();
+        types(&typing, Text::Typed, false, true);
+        typing.started();
+        assert!(!typing.to_note.get());
+        let other = typing.notes();
+        typing.noted(document);
+        assert!(!typing.asks());
+        typing.noted(other);
+
+        assert!(typing.asks());
+        assert!(!typing.asks(), "asked twice");
+        assert!(typing.holds_text(), "no answer is no");
+        let asked = typing.changes.get();
+        assert!(typing.is_empty(asked));
+        assert!(!typing.holds_text());
+        // Something was pressed, or another page is shown: the answer is an old one.
+        typing.sent(next(), Text::None);
+        assert!(typing.holds_text());
+        assert!(!typing.is_empty(asked));
+        assert!(typing.holds_text());
+    }
+
+    #[test]
+    fn only_a_page_that_was_added_to_the_history_is_left_for_the_one_before_it() {
+        let url = |path: &str| Some(Url::parse(&format!("http://a.test/{path}")).unwrap());
+        let steps = Steps::default();
+        steps.history(0, url("form"));
+        assert!(!steps.added.get());
+        // Said twice.
+        for _ in 0..2 {
+            steps.history(1, url("file"));
+            assert!(steps.added.get());
+        }
+        // One with the same address, and one with another, in the place of the page.
+        for path in ["file", "in-its-place"] {
+            steps.asks("GET", "http://a.test/");
+            steps.history(1, url(path));
+            assert!(!steps.added.get(), "{path}");
+        }
+        steps.history(2, url("next"));
+        assert!(steps.added.get());
+        steps.history(1, url("in-its-place"));
+        assert!(!steps.added.get());
+    }
+
+    #[test]
+    fn the_way_back_from_a_download_sends_no_form_and_starts_no_download() {
+        const FILE: &str = "http://a.test/file";
+        let url = |url: &str| Some(Url::parse(url).unwrap());
+        // A tab that shows the download, one step behind its page.
+        let on_a_download = |methods: &[&str]| {
+            let steps = Steps::default();
+            for method in methods {
+                steps.asks(method, "http://a.test/page");
+            }
+            steps.history(0, url("http://a.test/page"));
+            assert!(!steps.asks("GET", FILE));
+            steps.history(1, url("http://cdn.test/moved"));
+            steps
+        };
+        let leaves = || {
+            let steps = on_a_download(&["GET"]);
+            assert!(steps.has_way_back());
+            steps.leave(7);
+            steps
+        };
+        // Servo kept the page: it runs on, and what it asks for is wanted.
+        let steps = leaves();
+        assert_eq!(steps.history(0, url("http://a.test/page")), Some(7));
+        assert!(steps.download_ahead(), "a step forward saves it again");
+        assert!(!steps.asks("GET", FILE));
+        steps.history(1, url("http://a.test/next"));
+        assert!(!steps.download_ahead());
+        // A link to a part of the page asks for nothing, and takes the place of the download.
+        let steps = leaves();
+        steps.history(0, url("http://a.test/page"));
+        steps.history(1, url("http://a.test/page#part"));
+        steps.history(0, url("http://a.test/page"));
+        assert!(!steps.download_ahead(), "no way forward to the part");
+        // It loads the page again, which starts the download by script. The step is told
+        // at once, while the download is still shown.
+        let steps = leaves();
+        assert_eq!(steps.history(0, url("http://cdn.test/moved")), None);
+        assert!(!steps.asks("GET", "http://a.test/page"));
+        assert!(steps.asks("GET", FILE), "asked for before the step is told");
+        assert_eq!(steps.history(0, url("http://a.test/page")), Some(7));
+        assert_eq!(steps.history(0, url("http://a.test/page#top")), None);
+        assert!(steps.asks("GET", FILE));
+        let back = |since| Back::There {
+            file: FILE.to_owned(),
+            shown: 7,
+            again: true,
+            since,
+        };
+        let now = std::time::Instant::now();
+        *steps.back.borrow_mut() = back(now - STARTS_AGAIN);
+        assert!(!steps.asks("GET", FILE), "a script asks for it later");
+        *steps.back.borrow_mut() = back(now);
+        steps.pressed();
+        assert!(!steps.asks("GET", FILE));
+        // The tab was back before the page had ended: it is shown, and loads itself again.
+        let steps = leaves();
+        assert_eq!(steps.history(0, url("http://a.test/page")), Some(7));
+        assert_eq!(
+            steps.loaded_again(),
+            None,
+            "it was kept, as far as is known"
+        );
+        assert!(!steps.asks("GET", "http://a.test/page"));
+        assert_eq!(steps.loaded_again(), Some(7), "the tools see no other page");
+        assert_eq!(steps.history(0, url("http://a.test/page")), Some(7));
+        assert!(steps.asks("GET", FILE), "round and round");
+        assert!(!steps.asks("GET", "http://a.test/other"));
+        assert_eq!(steps.loaded_again(), None, "another page");
+        assert!(!steps.asks("GET", FILE), "which wants the file too");
+        // The page was the answer to a form, also behind a redirect: the tab stays.
+        assert!(!on_a_download(&["POST"]).has_way_back());
+        assert!(!on_a_download(&["POST", "GET"]).has_way_back());
+        // Should a form be sent on the way back all the same, a press changes nothing.
+        let steps = leaves();
+        steps.history(0, url("http://cdn.test/moved"));
+        steps.pressed();
+        assert!(steps.asks("POST", "http://a.test/page"));
+        assert!(!steps.asks("POST", "http://a.test/page"), "the user's own");
+    }
+
+    #[test]
+    fn the_answer_to_a_form_stays_one_when_another_page_is_loaded_again() {
+        let url = |url: &str| Some(Url::parse(url).unwrap());
+        let loads = |steps: &Steps, method, at, page: &str| {
+            assert!(!steps.asks(method, page));
+            steps.history(at, url(page));
+        };
+        let (first, second) = ("http://a.test/first", "http://a.test/second");
+        let steps = Steps::default();
+        loads(&steps, "POST", 0, first);
+        assert!(steps.is_answer());
+        loads(&steps, "GET", 1, second);
+        loads(&steps, "GET", 1, second);
+        assert!(!steps.is_answer());
+        steps.history(0, url(first));
+        assert!(steps.is_answer(), "on the way back");
+
+        let steps = Steps::default();
+        loads(&steps, "GET", 0, first);
+        loads(&steps, "POST", 1, second);
+        steps.history(0, url(first));
+        loads(&steps, "GET", 0, first);
+        steps.by_hand();
+        steps.history(1, url(second));
+        assert!(steps.is_answer(), "on the way forward");
     }
 
     #[test]
@@ -2034,12 +3002,17 @@ pub(crate) mod tests {
     /// Pages as the app runs them, but without a window: Servo is pumped and every
     /// frame it reports is painted. Servo starts once in a process, so one test owns this.
     pub(crate) struct Headless {
-        engine: Engine,
+        pub(crate) engine: Engine,
         /// The page the frames and the scripts are of: the one opened last.
-        tab: TabId,
+        pub(crate) tab: TabId,
+        /// The one that comes to the front when another tab is selected.
+        pub(crate) behind: Option<TabId>,
         /// The last frame Servo reported, which is what the window would show.
         pub(crate) shown: Option<RgbaImage>,
         cursor_events: usize,
+        /// The downloads on their way, and those that broke off.
+        arriving: crate::arriving::Arriving,
+        cut: Vec<crate::arriving::File>,
         /// Files for the next file picker, and whether one took the last ones.
         armed: Vec<std::path::PathBuf>,
         taken: bool,
@@ -2063,8 +3036,11 @@ pub(crate) mod tests {
             Self {
                 engine: Engine::new(|| {}, 1.0, dir.join("profile"), PageLoads::default()),
                 tab: TabId(0),
+                behind: None,
                 shown: None,
                 cursor_events: 0,
+                arriving: crate::arriving::Arriving::new(|| {}),
+                cut: Vec::new(),
                 armed: Vec::new(),
                 taken: false,
                 dir: TempDir(dir),
@@ -2077,6 +3053,10 @@ pub(crate) mod tests {
             let url = Url::from_file_path(&file).unwrap();
             self.tab = self.engine.open(url, PhysicalSize::new(400, 300)).unwrap();
             self.shown = None;
+        }
+
+        pub(crate) fn loads(&self) -> PageLoads {
+            self.engine.page_loads.clone()
         }
 
         /// Pump until `done`, for ten seconds at most. True when `done`.
@@ -2101,6 +3081,8 @@ pub(crate) mod tests {
                     _ => {}
                 }
             }
+            self.cut
+                .extend(self.arriving.settle(&self.engine, |_| true));
             if !self.armed.is_empty() {
                 for (_, control) in self.engine.take_controls() {
                     if let EmbedderControl::FilePicker(mut picker) = control {
@@ -2116,7 +3098,7 @@ pub(crate) mod tests {
         /// Run `work` on a thread of its own with a browser that sends its commands
         /// here, as the tools' calls reach the app's main thread, and answer them
         /// from this engine until it ends.
-        fn through_bridge<T, F>(
+        pub(crate) fn through_bridge<T, F>(
             &mut self,
             work: impl FnOnce(Arc<dyn rever_tools_api::tool::Browser>) -> F,
         ) -> T
@@ -2152,13 +3134,19 @@ pub(crate) mod tests {
         }
 
         /// The commands the page tools send, answered as the app does for one tab.
-        fn answer(&mut self, command: crate::bridge::Command) {
+        pub(crate) fn answer(&mut self, command: crate::bridge::Command) {
             use crate::bridge::Command;
             match command {
                 Command::ByAgent(command, ..) => self.answer(*command),
                 Command::EvaluateIn(_, frame, script, answer) => {
                     self.engine
                         .evaluate_in(self.tab, frame, script, move |result| {
+                            let _ = answer.send(result);
+                        })
+                }
+                Command::FrameOf(_, parent, element, answer) => {
+                    self.engine
+                        .frame_of(self.tab, parent, element, move |result| {
                             let _ = answer.send(result);
                         })
                 }
@@ -2180,6 +3168,11 @@ pub(crate) mod tests {
                     let cookies = cookies.iter().map(crate::bridge::from_engine_cookie);
                     let _ = answer.send(Ok(cookies.collect()));
                 }
+                Command::SetCookie(url, cookie, answer) => {
+                    let cookie = crate::bridge::to_engine_cookie(&cookie);
+                    self.engine.set_cookie(Url::parse(&url).unwrap(), cookie);
+                    let _ = answer.send(Ok(()));
+                }
                 Command::Viewport(answer) => {
                     let size = self.engine.size(self.tab).unwrap_or_default();
                     let _ = answer.send(Ok((size.width, size.height)));
@@ -2192,6 +3185,21 @@ pub(crate) mod tests {
                         ..Default::default()
                     };
                     let _ = answer.send(Ok(vec![tab]));
+                }
+                Command::AddInitScript(source, answer) => {
+                    let added = self.engine.add_init_script(self.tab, source);
+                    let _ = answer.send(added.ok_or_else(|| "no page".to_owned()));
+                }
+                Command::SetPageScripts(sources, answer) => {
+                    self.engine.set_page_scripts(sources);
+                    let _ = answer.send(Ok(()));
+                }
+                Command::SelectTab(_, answer) => {
+                    let front = self.behind.expect("one tab alone is open");
+                    self.engine.set_painting(self.tab, false);
+                    self.behind = Some(std::mem::replace(&mut self.tab, front));
+                    self.engine.set_painting(self.tab, true);
+                    let _ = answer.send(Ok(()));
                 }
                 Command::ArmFiles(_, paths, _, answer) => {
                     self.armed = paths.into_iter().map(Into::into).collect();
@@ -2210,6 +3218,16 @@ pub(crate) mod tests {
                 });
             self.spin(|_| answer.borrow().is_some());
             answer.borrow_mut().take().unwrap_or_default()
+        }
+
+        /// Ask the page as the app does before the tab would sleep. False when there was
+        /// nothing to ask.
+        fn ask_for_text(&mut self) -> bool {
+            // The page answers one after the other: its notes before, and this after.
+            self.evaluate("0");
+            let asked = self.engine.ask_for_text(self.tab);
+            self.evaluate("0");
+            asked
         }
 
         fn shown_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -2303,7 +3321,7 @@ pub(crate) mod tests {
     }
 
     /// The ref of the first snapshot line that names `role`.
-    fn ref_of(snapshot: &str, role: &str) -> String {
+    pub(crate) fn ref_of(snapshot: &str, role: &str) -> String {
         let line = snapshot
             .lines()
             .find(|line| line.contains(role) && line.contains("[ref="))
@@ -2471,9 +3489,9 @@ pub(crate) mod tests {
         assert_eq!(run_page_tools(page, &site), expected("ran"), "no CSP");
     }
 
-    /// Text typed into a field marks its tab and no other one, until the tab shows
-    /// another document.
-    fn a_new_page_clears_the_typed_mark(page: &mut Headless) {
+    /// Text typed into a tab marks it and no other one, for as long as the page says that
+    /// some of it is there.
+    fn a_tab_is_marked_while_its_page_holds_typed_text(page: &mut Headless) {
         let site = Url::parse(&csp_site("")).unwrap();
         let open = |page: &mut Headless| {
             let size = PhysicalSize::new(400, 300);
@@ -2487,18 +3505,13 @@ pub(crate) mod tests {
         };
         // The page takes a key with its next frame. Without a field in use it is a shortcut,
         // and has to be over before a field gets the focus, or it goes there.
-        let press_shortcut = |page: &mut Headless| {
+        let press = |page: &mut Headless| {
             page.engine.tool_input(page.tab, letter().into());
             let handled = |page: &Headless| {
                 let key = page.engine.webview_u64(page.tab)?;
                 Some(!page.engine.page_loads.get(key)?.input_waits)
             };
             assert!(page.spin(|page| handled(page) == Some(true)), "key lost");
-        };
-        let type_letter = |page: &mut Headless| {
-            for event in letter() {
-                page.engine.input(page.tab, event);
-            }
         };
         let field_focused = |page: &Headless| {
             let shown = page.engine.page(page.tab);
@@ -2508,17 +3521,25 @@ pub(crate) mod tests {
             page.evaluate("document.getElementById('q').focus()");
             assert!(page.spin(field_focused), "no field took the focus");
         };
+        let still_typed = |page: &mut Headless| {
+            page.ask_for_text();
+            page.engine.typed(page.tab)
+        };
+        let touched = |page: &mut Headless| {
+            let point = servo::WebViewPoint::Page(euclid::Point2D::new(1.0, 1.0));
+            let moved = servo::MouseMoveEvent::new(point);
+            page.engine.input(page.tab, InputEvent::MouseMove(moved));
+        };
         const VALUE: &str = "document.getElementById('q').value";
 
         let first = open(page);
-        press_shortcut(page);
-        assert!(!page.engine.typed(first));
+        press(page);
+        assert!(!page.engine.typed(first), "a shortcut counted");
+        assert!(!page.ask_for_text(), "asked for nothing");
         focus(page);
-        assert!(!page.engine.typed(first));
-
         // Another tab has a field in use for a while. The one here keeps the focus.
         let second = open(page);
-        press_shortcut(page);
+        press(page);
         assert!(!page.engine.typed(second), "a field of another tab counted");
         focus(page);
         page.evaluate("document.activeElement.blur()");
@@ -2527,34 +3548,761 @@ pub(crate) mod tests {
             "the field kept the focus"
         );
         page.tab = first;
-        type_letter(page);
-        assert!(page.engine.typed(first));
+        press(page);
+        assert!(still_typed(page));
         assert!(!page.engine.typed(second));
         answers(page, VALUE, "a").unwrap();
         page.engine.close(second);
-        assert!(!page.engine.typed(second));
+        // Asked once, until something happens in the tab.
+        assert!(!page.ask_for_text());
 
-        // Another address, and later the same page again: only one is reported as a start.
+        // Another page holds none. Servo kept the first one, and the text in it.
         page.engine.load(first, site.join("/next").unwrap());
-        assert!(
-            page.spin(|page| !page.engine.typed(first)),
-            "the next page has text of the one before it"
-        );
         let next = "document.readyState + location.pathname";
         answers(page, next, "complete/next").unwrap();
-        assert!(!page.engine.typed(first));
-        // Back to the page that was left: Servo kept it, and the text in it.
+        assert!(
+            !still_typed(page),
+            "the next page has text of the one before it"
+        );
         page.engine.back(first);
         answers(page, VALUE, "a").unwrap();
         assert!(
-            page.spin(|page| page.engine.typed(first)),
+            page.engine.typed(first),
             "the text that came back is not known"
         );
+        assert!(still_typed(page));
+
+        // The same with a page that writes what is typed into the default, when the next one
+        // was loaded again in between.
+        page.evaluate(
+            "(() => { const q = document.getElementById('q'); q.defaultValue = q.value })()",
+        );
+        page.engine.load(first, site.join("/other").unwrap());
+        answers(page, next, "complete/other").unwrap();
+        page.evaluate("window.mark = 'before'");
         page.engine.reload(first);
-        assert!(!page.engine.typed(first));
+        answers(
+            page,
+            "String(window.mark) + document.readyState",
+            "undefinedcomplete",
+        )
+        .unwrap();
+        assert!(
+            !still_typed(page),
+            "the page that was loaded again has text"
+        );
+        page.engine.back(first);
+        answers(page, VALUE, "a").unwrap();
+        assert!(still_typed(page), "a draft counts as the page's own text");
+
+        // Sent: the page empties the field.
+        page.evaluate("document.getElementById('q').value = ''");
+        assert!(page.engine.typed(first));
+        touched(page);
+        assert!(!still_typed(page), "a sent message keeps the tab awake");
+        page.evaluate("document.getElementById('q').blur()");
+        page.evaluate("document.getElementById('q').focus()");
+        press(page);
+        assert!(still_typed(page));
+        page.engine.reload(first);
         answers(page, VALUE, "").unwrap();
-        assert!(!page.engine.typed(first));
+        assert!(!still_typed(page), "the reloaded page has text");
+        // A letter and a space with no field in use are not typed into it, a new address is
+        // no step back to the typing, and the page's own text is no draft.
+        page.evaluate(
+            "document.getElementById('q').value = 'its own'; history.pushState(null, '', '/later')",
+        );
+        let space = key_event(
+            KeyState::Down,
+            Key::Character(" ".into()),
+            Modifiers::empty(),
+        );
+        page.engine.tool_input(first, vec![space]);
+        press(page);
+        answers(page, next, "complete/later").unwrap();
+        assert!(
+            !still_typed(page),
+            "a page that came later keeps the tab awake"
+        );
+        // The page has shortcuts of its own, and the focus is in no field.
+        page.evaluate("addEventListener('keydown', (key) => key.preventDefault()); 1");
+        press(page);
+        assert!(!still_typed(page), "a shortcut keeps the tab awake");
         page.engine.close(first);
+
+        page.open(
+            "<!doctype html><title>Chat</title><style>body { margin: 0 }\
+            #box { height: 100px }</style><div id=box contenteditable></div>\
+            <input id=one maxlength=1 oninput=\"document.getElementById('two').focus()\">\
+            <input id=two><script>window.first = 'loaded'</script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        assert!(page.spin(|page| page.shown.is_some()), "never painted");
+        page.evaluate("document.getElementById('box').focus()");
+        use rever_tools_api::tool::Input;
+        for click in [
+            Input::MouseDown { x: 9.0, y: 9.0 },
+            Input::MouseUp { x: 9.0, y: 9.0 },
+        ] {
+            let events = crate::bridge::input_events(&click, 1.0);
+            page.engine.tool_input(page.tab, events);
+        }
+        press(page);
+        answers(page, "document.getElementById('box').textContent", "a").unwrap();
+        assert!(
+            page.engine.typed(page.tab),
+            "a contenteditable is not known"
+        );
+        assert!(still_typed(page));
+        page.evaluate("document.getElementById('box').innerHTML = '<p><br></p>'");
+        touched(page);
+        assert!(!still_typed(page), "a sent message keeps the tab awake");
+        // A code in several boxes: each letter moves the focus on to the next one.
+        page.evaluate("document.getElementById('one').focus()");
+        assert!(page.spin(field_focused), "no field took the focus");
+        press(page);
+        let boxes = "document.getElementById('one').value + document.activeElement.id";
+        answers(page, boxes, "atwo").unwrap();
+        assert!(still_typed(page), "the text is in the box before this one");
+        // The next step of a form took the place of this one.
+        page.evaluate("document.getElementById('one').remove()");
+        touched(page);
+        assert!(still_typed(page), "the form has the text still");
+        page.engine.close(page.tab);
+    }
+
+    /// What the page says when it is asked for typed text.
+    fn a_page_knows_the_text_that_would_be_lost(page: &mut Headless) {
+        page.open(
+            "<!doctype html><title>Forms</title><div id=root></div>\
+            <script>window.first = 'loaded'</script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        const INPUT: &str = "<input id=a><input id=b value='its own'>";
+        const RICH: &str = "<div id=a contenteditable></div>";
+        const X: &str = "a.focus(); a.value = 'x'";
+        const RICH_X: &str = "a.focus(); a.textContent = 'x'";
+        // A component that keeps its fields to itself.
+        const CLOSED: &str = "const root = a.attachShadow({ mode: 'closed' }); \
+            root.innerHTML = '<input>'; root.firstChild.focus(); root.firstChild.value = 'x'";
+        const OPEN: &str = "a.attachShadow({ mode: 'open' }).innerHTML = '<input>'; \
+            a.shadowRoot.firstChild.focus(); a.shadowRoot.firstChild.value = 'x'";
+        // Editors that take the keys from a field and keep the text themselves.
+        const MIRROR: &str = "<div id=a class=CodeMirror><textarea></textarea></div>";
+        const ACE: &str = "<div id=a class=ace_editor><textarea></textarea></div>";
+        const MONACO: &str = "<div id=a class=monaco-editor><textarea></textarea></div>";
+        const KEYS: &str = "a.querySelector('textarea').focus()";
+        let mut wrong: Vec<String> = [
+            // (the page, what is typed, what happens then, has text)
+            (INPUT, X, "", true),
+            ("<textarea id=a></textarea>", X, "", true),
+            (INPUT, X, "a.value = ''", false),
+            (INPUT, X, "a.value = ' '", false),
+            // As React does.
+            (INPUT, X, "a.defaultValue = 'x'", true),
+            (INPUT, X, "a.style.display = 'none'", true),
+            (INPUT, X, "a.remove()", true),
+            (RICH, RICH_X, "", true),
+            // Without a height of its own.
+            (RICH, "a.focus()", "", false),
+            (RICH, RICH_X, "a.innerHTML = '<img src=x>'", true),
+            // What editors leave in an empty box.
+            (
+                RICH,
+                RICH_X,
+                "a.innerHTML = '<p>\u{feff}<img class=separator><br></p>'",
+                false,
+            ),
+            (INPUT, "a.focus()", "document.getElementById('b').focus()", false),
+            ("<x-box id=a></x-box><input id=b>", CLOSED, "", true),
+            (
+                "<x-box id=a></x-box><input id=b>",
+                CLOSED,
+                "document.getElementById('b').focus()",
+                true,
+            ),
+            ("<div id=a></div>", OPEN, "", true),
+            (
+                "<div id=a></div>",
+                OPEN,
+                "a.shadowRoot.firstChild.value = ''",
+                false,
+            ),
+            // A letter chooses in a list. Whatever else took it may have it.
+            ("<select id=a><option>x</select>", "a.focus()", "", false),
+            ("<button id=a>x</button>", "a.focus()", "", true),
+            ("<iframe id=a srcdoc='<input>'></iframe>", "a.focus()", "", true),
+            ("<canvas></canvas>", "", "", true),
+            // The form gives its field for `form.parentElement`, on the way up from the text.
+            (
+                "<form><textarea id=a></textarea><input name=parentElement></form>",
+                "a.focus()",
+                "",
+                false,
+            ),
+            // A field nobody can read is that of an editor.
+            (
+                "<textarea id=a style='width: 1px; height: 1px; padding: 0; border: 0'></textarea>",
+                "a.focus()",
+                "",
+                true,
+            ),
+            (
+                "<div style='width: 1px; height: 1px; overflow: hidden'><textarea id=a></textarea></div>",
+                "a.focus()",
+                "",
+                true,
+            ),
+            ("<textarea id=a style='opacity: 0'></textarea>", "a.focus()", "", true),
+            (
+                "<textarea id=a style='position: absolute; left: -9999px'></textarea>",
+                "a.focus()",
+                "",
+                true,
+            ),
+            // Only one that is known can say that it has none, or that it is saved.
+            (MIRROR, KEYS, "", true),
+            (
+                MIRROR,
+                KEYS,
+                "a.CodeMirror = { getValue: () => 'x', isClean: () => false }",
+                true,
+            ),
+            (
+                MIRROR,
+                KEYS,
+                "a.CodeMirror = { getValue: () => 'x', isClean: () => true }",
+                false,
+            ),
+            (
+                MIRROR,
+                KEYS,
+                "a.CodeMirror = { getValue: () => '', isClean: () => false }",
+                false,
+            ),
+            (
+                ACE,
+                KEYS,
+                "a.env = { editor: { getValue: () => 'x', session: { \
+                getUndoManager: () => ({ isClean: () => false }) } } }",
+                true,
+            ),
+            (
+                ACE,
+                KEYS,
+                "a.env = { editor: { getValue: () => 'x', session: { \
+                getUndoManager: () => ({ isClean: () => true }) } } }",
+                false,
+            ),
+            (MONACO, KEYS, "", true),
+            (
+                MONACO,
+                KEYS,
+                "window.monaco = { editor: { getModels: () => [{ \
+                getAlternativeVersionId: () => 2, getValue: () => 'x' }] } }",
+                true,
+            ),
+            (
+                MONACO,
+                KEYS,
+                "window.monaco = { editor: { getModels: () => [{ \
+                getAlternativeVersionId: () => 1, getValue: () => 'x' }] } }",
+                false,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(html, typed, then, has)| {
+            let set = page.evaluate(&format!(
+                "delete window.monaco; delete window[Symbol.for('rever.typed')]; \
+                document.getElementById('root').innerHTML = {html:?}; \
+                (() => {{ const a = document.getElementById('a'); {typed} }})(); 'set'"
+            ));
+            let noted = page.evaluate(&typed_text("{ note: true, lost: false }"));
+            let happened = page.evaluate(&format!(
+                "(() => {{ const a = document.getElementById('a'); {then} }})(); 'set'"
+            ));
+            let answer = page.evaluate(&typed_text("{ echoed: false }"));
+            let right = set.contains("\"set\"")
+                && noted == "Ok(Boolean(true))"
+                && happened.contains("\"set\"")
+                && answer == format!("Ok(Boolean({has}))");
+            (!right).then(|| {
+                format!("{html} {typed} {then}: {set}, {noted}, {happened}, {answer}")
+            })
+        })
+        .collect();
+        // The focus had moved on when the key was told, or the page took the key for itself.
+        for (html, focus, lost, taken, has) in [
+            ("<input id=a>", "a.focus()", true, false, true),
+            (
+                "<p id=a>x</p>",
+                "document.activeElement.blur()",
+                false,
+                true,
+                false,
+            ),
+            (
+                "<p id=a>x</p>",
+                "document.activeElement.blur()",
+                false,
+                false,
+                true,
+            ),
+            (
+                "<p id=a>x</p>",
+                "document.activeElement.blur()",
+                true,
+                true,
+                true,
+            ),
+            (
+                "<iframe id=a srcdoc='<input>'></iframe>",
+                "a.focus()",
+                false,
+                true,
+                true,
+            ),
+            ("<x-box id=a></x-box>", CLOSED, false, true, true),
+        ] {
+            page.evaluate(&format!(
+                "delete window[Symbol.for('rever.typed')]; \
+                document.getElementById('root').innerHTML = {html:?}; \
+                (() => {{ const a = document.getElementById('a'); {focus} }})()"
+            ));
+            let note = format!("{{ note: true, lost: {lost}, taken: {taken} }}");
+            page.evaluate(&typed_text(&note));
+            let answer = page.evaluate(&typed_text("{ echoed: false }"));
+            if answer != format!("Ok(Boolean({has}))") {
+                wrong.push(format!("{html} {focus} {note}: {answer}"));
+            }
+        }
+        // Nothing was typed into this one. The answer to a form may have the text that was
+        // sent in its fields again, in those somebody can change.
+        for (html, echoed, has) in [
+            ("<input value=x>", false, false),
+            ("<input value=x>", true, true),
+            ("<textarea>x</textarea>", true, true),
+            ("<input value=x readonly><input>", true, false),
+            (
+                "<input type=range value=7><input type=checkbox checked>",
+                true,
+                false,
+            ),
+        ] {
+            page.evaluate(&format!(
+                "delete window[Symbol.for('rever.typed')]; \
+                document.getElementById('root').innerHTML = {html:?}"
+            ));
+            let answer = page.evaluate(&typed_text(&format!("{{ echoed: {echoed} }}")));
+            if answer != format!("Ok(Boolean({has}))") {
+                wrong.push(format!("{html}, the answer to a form: {echoed}: {answer}"));
+            }
+        }
+        page.engine.close(page.tab);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The downloads of the running test, fed by the tap as the app's are.
+    struct Files {
+        store: Mutex<rever_core::traffic::TrafficStore>,
+        saved: rever_tools_page::downloads::DownloadState,
+        arriving: crate::arriving::Arriving,
+    }
+
+    static FILES: std::sync::OnceLock<Files> = std::sync::OnceLock::new();
+
+    /// The editors of the network stack stay those of the first call in a process, so each
+    /// test that needs them sets the same ones.
+    fn install_editors() {
+        crate::intercept::install_editors(Arc::default(), Arc::default(), |url, headers| {
+            if let Some(files) = FILES.get() {
+                files.arriving.headers_came(&files.store, url, headers);
+            }
+        });
+    }
+
+    /// Hand the app's own `record` a tapped event, which cannot be cloned.
+    fn keep_file(event: &net::tap::NetworkTapEvent) {
+        use net::tap::NetworkTapEvent::{Request, Response};
+        let Some(files) = FILES.get() else {
+            return;
+        };
+        let mut copy = match event {
+            Request {
+                id,
+                url,
+                method,
+                headers,
+                body,
+                body_truncated,
+                destination,
+                webview_id,
+            } => Request {
+                id: id.clone(),
+                url: url.clone(),
+                method: method.clone(),
+                headers: headers.clone(),
+                body: body.clone(),
+                body_truncated: *body_truncated,
+                destination: destination.clone(),
+                webview_id: *webview_id,
+            },
+            Response {
+                id,
+                url,
+                status,
+                headers,
+                body,
+            } => Response {
+                id: id.clone(),
+                url: url.clone(),
+                status: *status,
+                headers: headers.clone(),
+                body: body.clone(),
+            },
+            _ => return,
+        };
+        files.arriving.tapped(&files.store, &mut copy);
+        crate::app::record(&files.store, &Default::default(), &files.saved, copy);
+    }
+
+    /// A site with downloads. `/form` has a form that is sent to `/paid`, a page that cannot
+    /// be kept, and `/self` one that is sent to its own address and answered with a file.
+    /// `/file` may be kept in the cache, `/moved` leads to it, and `/auto`, which cannot be
+    /// kept, starts it by itself. `/signed` leads to it at another address each time, and
+    /// `/auto-signed` starts that one and is slow to end. `/cut` breaks off, and `/slow` and
+    /// `/refused` end when they are let go. These are longer than what Servo reads before it
+    /// makes a page of a download. `/refused` is an error page that carries the header of a
+    /// download.
+    struct DownloadSite {
+        url: Url,
+        /// Method and path of each request.
+        asked: Arc<Mutex<Vec<String>>>,
+        let_go: Arc<AtomicBool>,
+    }
+
+    impl DownloadSite {
+        fn new() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let let_go = Arc::new(AtomicBool::new(false));
+            let (seen, go) = (asked.clone(), let_go.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (seen, go) = (seen.clone(), go.clone());
+                    std::thread::spawn(move || Self::answer(stream, &seen, &go));
+                }
+            });
+            Self {
+                url: Url::parse(&format!("http://{address}/")).unwrap(),
+                asked,
+                let_go,
+            }
+        }
+
+        fn answer(mut stream: std::net::TcpStream, asked: &Mutex<Vec<String>>, go: &AtomicBool) {
+            use std::io::{Read, Write};
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let mut words = request.split([' ', '?']);
+            let method = words.next().unwrap_or_default();
+            let path = words.next().unwrap_or_default();
+            let what = format!("{method} {path}");
+            asked.lock().unwrap().push(what.clone());
+            let page = |more: &str| {
+                format!(
+                    "<!doctype html><title>{path}</title><input id=q>{more}\
+                    <script>window.first = 'loaded'</script>"
+                )
+            };
+            let form = |to: &str| page(&format!("<form id=f method=post action='{to}'></form>"));
+            const HTML: &str = "Content-Type: text/html";
+            const FILE: &str = "Content-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=report.txt";
+            let not_kept = format!("{HTML}\r\nCache-Control: no-store");
+            let (status, headers, body) = match what.as_str() {
+                "GET /form" => ("200 OK", HTML.to_owned(), form("/paid")),
+                "GET /self" => ("200 OK", HTML.to_owned(), form("/self")),
+                "GET /file" | "POST /self" => {
+                    let kept = "Cache-Control: max-age=600\r\nETag: \"1\"";
+                    ("200 OK", format!("{FILE}\r\n{kept}"), "whole".to_owned())
+                }
+                "GET /moved" => ("302 Found", "Location: /file".to_owned(), String::new()),
+                "GET /cut" | "GET /slow" => ("200 OK", FILE.to_owned(), "x".repeat(6000)),
+                "GET /refused" => {
+                    let headers = FILE.replace("application/octet-stream", "text/html");
+                    let page = page("<p>You may not have this file.");
+                    (
+                        "403 Forbidden",
+                        headers,
+                        format!("{page}{}", " ".repeat(6000)),
+                    )
+                }
+                "GET /signed" => {
+                    let turn = asked.lock().unwrap().len();
+                    let signed = format!("Location: /file?signed={turn}");
+                    ("302 Found", signed, String::new())
+                }
+                "GET /auto" | "GET /auto-signed" => {
+                    let file = path.replace("/auto-", "/").replace("/auto", "/file");
+                    // The tab is back before this one has ended, and it loads itself again.
+                    let slow = "<script>addEventListener('pagehide', () => { \
+                        const from = Date.now(); while (Date.now() - from < 500); })</script>";
+                    let slow = if path == "/auto-signed" { slow } else { "" };
+                    let start = "<script>onload = () => setTimeout(() => { \
+                        window.asked = 'file'; location.href = 'FILE' }, 100)</script>";
+                    let start = start.replace("FILE", &file);
+                    ("200 OK", not_kept, page(&format!("{slow}{start}")))
+                }
+                "POST /paid" => ("200 OK", not_kept, page("")),
+                "GET /framed" => (
+                    "200 OK",
+                    HTML.to_owned(),
+                    page("<iframe src=/cut></iframe>"),
+                ),
+                _ => ("404 Not Found", HTML.to_owned(), page("")),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\n\
+                Connection: close\r\n\r\n",
+                body.len()
+            );
+            let (now, later) = match path {
+                "/cut" | "/slow" | "/refused" => body.split_at(3000),
+                _ => (body.as_str(), ""),
+            };
+            let _ = stream.write_all(format!("{head}{now}").as_bytes());
+            if matches!(path, "/slow" | "/refused") {
+                let started = std::time::Instant::now();
+                while !go.load(Ordering::Relaxed) && started.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = stream.write_all(later.as_bytes());
+            }
+        }
+
+        fn at(&self, path: &str) -> Url {
+            self.url.join(path).unwrap()
+        }
+
+        /// How often `what` was asked for.
+        fn count(&self, what: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|asked| *asked == what).count()
+        }
+    }
+
+    /// A download leaves the tab on the page it was asked for on, is saved each time, and
+    /// one that breaks off is known too.
+    fn a_download_is_saved_each_time_and_leaves_its_page_alone(page: &mut Headless) {
+        let site = DownloadSite::new();
+        let folder = page.dir.0.join("files");
+        let files = FILES.get_or_init(|| Files {
+            store: Mutex::default(),
+            saved: rever_tools_page::downloads::DownloadState::in_dir(folder),
+            arriving: page.arriving.clone(),
+        });
+        install_editors();
+        const VALUE: &str = "document.getElementById('q').value";
+        let shows = |page: &Headless, path: &str| {
+            page.engine.url(page.tab).as_deref() == Some(site.at(path).as_str())
+        };
+        let open = |page: &mut Headless, path: &str| {
+            let size = PhysicalSize::new(400, 300);
+            page.tab = page.engine.open(site.at(path), size).unwrap();
+        };
+        let load = |page: &mut Headless, path: &str| page.engine.load(page.tab, site.at(path));
+        let saved = || files.saved.list(50);
+        // `count` files are there, none is on its way, and the tab shows `path`.
+        let settled = |page: &mut Headless, count: usize, path: &str| {
+            let done = page.spin(|page| {
+                page.arriving.is_empty() && saved().len() == count && shows(page, path)
+            });
+            let (shown, asked) = (page.engine.url(page.tab), site.asked.lock().unwrap());
+            assert!(done, "{path}: {:?} {shown:?} {asked:?}", saved());
+        };
+        let broke_off = |page: &mut Headless| {
+            assert!(page.spin(|page| !page.cut.is_empty()), "nobody noticed");
+            let file = page.cut.remove(0);
+            assert_eq!((file.incoming().filename, file.size), ("report.txt", 6000));
+            assert!(page.cut.is_empty(), "{:?}", page.cut);
+        };
+        open(page, "/form");
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        page.evaluate(&format!("{VALUE} = 'typed'"));
+
+        // The second one is in the cache, if the first was let in.
+        for turn in 1..=2 {
+            load(page, "/file");
+            settled(page, turn, "/form");
+            answers(page, VALUE, "typed").unwrap();
+        }
+        assert_eq!(site.count("GET /file"), 2);
+        assert!(!page.engine.is_on_download(page.tab), "it is back");
+        for file in saved() {
+            assert_eq!(file.state, "completed");
+            assert_eq!(std::fs::read(&file.save_path).unwrap(), b"whole");
+            assert_eq!(file.tab, page.engine.webview_u64(page.tab));
+        }
+        // The user sees what the site said, not what was changed for the cache.
+        let rows = files.store.lock().unwrap().live_snapshot();
+        let row = rows.iter().find(|row| row.url == site.at("/file").as_str());
+        let headers = row.unwrap().response_headers.as_ref().unwrap();
+        assert_eq!(headers["cache-control"], "max-age=600");
+        load(page, "/moved");
+        settled(page, 3, "/form");
+        assert_eq!(site.count("GET /file"), 3);
+
+        // A step forward would lead to what Servo made of the file, or save it once more.
+        page.engine.forward(page.tab);
+        wait(page, 200);
+        assert!(shows(page, "/form"), "{:?}", page.engine.url(page.tab));
+        assert_eq!(saved().len(), 3);
+
+        // The tab is back while the file still comes in.
+        load(page, "/slow");
+        assert!(
+            page.spin(|page| !page.arriving.is_empty()),
+            "no download began"
+        );
+        assert!(
+            page.spin(|page| shows(page, "/form")),
+            "still on the download"
+        );
+        answers(page, VALUE, "typed").unwrap();
+        wait(page, 300);
+        assert!(page.cut.is_empty(), "{:?}", page.cut);
+        assert_eq!(saved().len(), 3);
+        site.let_go.store(true, Ordering::Relaxed);
+        settled(page, 4, "/form");
+        assert_eq!(saved()[3].received_bytes, 6000);
+
+        load(page, "/cut");
+        broke_off(page);
+        settled(page, 4, "/form");
+        answers(page, VALUE, "typed").unwrap();
+
+        // An error page stays, whatever its header says. It is known for one at its end.
+        site.let_go.store(false, Ordering::Relaxed);
+        load(page, "/refused");
+        assert!(page.spin(|page| shows(page, "/refused")), "no error page");
+        wait(page, 200);
+        assert!(shows(page, "/refused"), "left before its status was known");
+        site.let_go.store(true, Ordering::Relaxed);
+        settled(page, 4, "/refused");
+        wait(page, 200);
+        assert!(shows(page, "/refused") && page.cut.is_empty());
+        page.engine.back(page.tab);
+        answers(page, VALUE, "typed").unwrap();
+
+        // Sent once, whatever Servo does to get the page back: then the tab stays.
+        page.evaluate("document.getElementById('f').submit()");
+        assert!(page.spin(|page| shows(page, "/paid")), "not sent");
+        answers(
+            page,
+            "document.readyState + location.pathname",
+            "complete/paid",
+        )
+        .unwrap();
+        page.evaluate("location.href = '/file'");
+        assert!(page.spin(|_| saved().len() == 5), "not saved");
+        wait(page, 500);
+        assert_eq!(site.count("POST /paid"), 1, "the form was sent again");
+        assert!(shows(page, "/file"), "{:?}", page.engine.url(page.tab));
+
+        // A form that is answered with a file at its own address: Servo puts the file in the
+        // place of the page, and the one before that is not the one it was asked for on.
+        load(page, "/self");
+        answers(
+            page,
+            "document.readyState + location.pathname",
+            "complete/self",
+        )
+        .unwrap();
+        page.evaluate("document.getElementById('f').submit()");
+        assert!(page.spin(|_| saved().len() == 6), "not saved");
+        wait(page, 500);
+        assert_eq!(site.count("POST /self"), 1);
+        assert!(shows(page, "/self"), "{:?}", page.engine.url(page.tab));
+
+        // In a frame, and in a tab that has no page to go back to.
+        load(page, "/framed");
+        broke_off(page);
+        assert!(shows(page, "/framed"));
+        page.engine.close(page.tab);
+        open(page, "/cut");
+        broke_off(page);
+        page.engine.close(page.tab);
+
+        // The file comes when its tab is closed.
+        site.let_go.store(false, Ordering::Relaxed);
+        open(page, "/form");
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        load(page, "/slow");
+        assert!(
+            page.spin(|page| !page.arriving.is_empty()),
+            "no download began"
+        );
+        page.engine.close(page.tab);
+        wait(page, 200);
+        site.let_go.store(true, Ordering::Relaxed);
+        assert!(page.spin(|_| saved().len() == 7), "lost with its tab");
+        assert_eq!(saved()[6].state, "completed");
+
+        // The page is loaded again on the way back, and may not start it again by itself.
+        open(page, "/auto");
+        let before = site.count("GET /file");
+        assert!(
+            page.spin(|page| page.arriving.is_empty() && saved().len() == 8),
+            "not saved"
+        );
+        assert!(
+            page.spin(|page| shows(page, "/auto")),
+            "still on the download"
+        );
+        assert!(page.spin(|_| site.count("GET /auto") == 2), "not loaded");
+        answers(page, "String(window.asked)", "file").unwrap();
+        wait(page, 300);
+        assert!(shows(page, "/auto"));
+        assert_eq!(site.count("GET /file"), before + 1, "round in circles");
+        // Somebody presses something: it is asked for again.
+        let shift = Key::Named(servo::NamedKey::Shift);
+        let pressed = key_event(KeyState::Down, shift, Modifiers::empty());
+        page.engine.input(page.tab, pressed);
+        page.evaluate("location.href = '/file'");
+        assert!(page.spin(|_| saved().len() == 9), "not again");
+        page.engine.close(page.tab);
+
+        // The same when a redirect leads to the file, at another address each time, and the
+        // page has not ended when the tab is back.
+        open(page, "/auto-signed");
+        assert!(
+            page.spin(|_| site.count("GET /auto-signed") == 2),
+            "not loaded"
+        );
+        answers(page, "String(window.asked)", "file").unwrap();
+        wait(page, 300);
+        assert_eq!(site.count("GET /signed"), 1, "round in circles");
+        assert_eq!(saved().len(), 10);
+        assert!(shows(page, "/auto-signed"));
+        page.engine.close(page.tab);
+
+        // A tab with no page to go back to stays on the file. When it wakes, or the app
+        // starts again, the file is not asked for.
+        open(page, "/file");
+        assert!(
+            page.spin(|page| saved().len() == 11 && page.engine.is_on_download(page.tab)),
+            "the tab does not know of its file"
+        );
+        let before = site.count("GET /file");
+        crate::app::tests::a_tab_on_a_file_wakes_without_it(page, site.at("/file").as_str());
+        wait(page, 300);
+        assert_eq!(site.count("GET /file"), before, "saved once more");
+        assert_eq!(saved().len(), 11);
+        page.engine.close(page.tab);
+        assert!(page.cut.is_empty(), "{:?}", page.cut);
     }
 
     /// A tab that has just opened has no document for a script yet. That answers as
@@ -3001,6 +4749,25 @@ pub(crate) mod tests {
         Arc::new(config)
     }
 
+    /// The answer that opens the WebSocket a request asks for.
+    fn accept_socket(request: &str) -> Option<String> {
+        use base64::Engine as _;
+        let key = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("sec-websocket-key")
+                .then_some(value)
+        })?;
+        let accept = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        );
+        let accept = base64::engine::general_purpose::STANDARD.encode(accept);
+        Some(format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+            Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        ))
+    }
+
     /// An HTTPS site on one port of 127.0.0.1 and ::1. Its page asks for a script, for data
     /// and for a WebSocket, at the address in its query or else at its own, and says in
     /// `window.first` what came. Every answer asks for HTTPS only from then on (HSTS).
@@ -3035,25 +4802,8 @@ pub(crate) mod tests {
                 return;
             };
             let request = String::from_utf8_lossy(&request[..read]);
-            let socket_key = request.lines().find_map(|line| {
-                let (name, value) = line.split_once(": ")?;
-                name.eq_ignore_ascii_case("sec-websocket-key")
-                    .then_some(value)
-            });
-            if let Some(key) = socket_key {
-                use base64::Engine as _;
-                let accept = aws_lc_rs::digest::digest(
-                    &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
-                    format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-                );
-                let accept = base64::engine::general_purpose::STANDARD.encode(accept);
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
-                        Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                );
+            if let Some(accept) = accept_socket(&request) {
+                let _ = stream.write_all(accept.as_bytes());
                 // One text frame.
                 let _ = stream.write_all(b"\x81\x04came");
                 let _ = stream.read(&mut [0; 64]);
@@ -3202,10 +4952,12 @@ pub(crate) mod tests {
         an_animation_shorter_than_a_frame_keeps_moving(&mut page);
         a_beacon_and_a_custom_method_are_held_under_the_strict_fence(&mut page);
         a_server_action_is_a_call_of_its_own_sent_and_held(&mut page);
+        a_held_request_is_let_go_by_time_rule_page_and_tab(&mut page);
         a_form_that_deletes_is_held_in_a_tab_of_the_scan(&mut page);
         a_redirect_is_judged_by_the_address_it_leads_to(&mut page);
         a_page_write_is_judged_by_what_it_carries(&mut page);
         a_tab_is_the_scans_once_a_session_of_it_acts_there(&mut page);
+        an_agent_does_not_click_past_the_rules_of_the_user(&mut page);
         a_page_that_opened_a_database_is_freed_after_it_is_left(&mut page);
         going_back_shows_the_page_that_was_left(&mut page);
         going_back_ends_the_load_under_way(&mut page);
@@ -3220,9 +4972,15 @@ pub(crate) mod tests {
         a_page_left_for_good_is_closed(&mut page);
         clearing_one_origin_keeps_the_storage_of_another_port(&mut page);
         the_storage_panel_reads_and_changes_the_page(&mut page);
+        scripts_stay_with_their_tab_and_snippets_reach_every_page(&mut page);
+        the_socket_list_says_that_nothing_holds_the_sockets(&mut page);
+        a_socket_that_was_open_before_is_held_from_its_next_message_on(&mut page);
         clearing_cookies_of_one_host_takes_its_own_and_parent_cookies(&mut page);
+        page.through_bridge(crate::storage_host::tests::use_a_real_jar);
         page_tools_run_under_a_strict_csp(&mut page);
-        a_new_page_clears_the_typed_mark(&mut page);
+        a_tab_is_marked_while_its_page_holds_typed_text(&mut page);
+        a_page_knows_the_text_that_would_be_lost(&mut page);
+        a_download_is_saved_each_time_and_leaves_its_page_alone(&mut page);
         the_first_gesture_in_a_page_enters_its_target_and_nothing_else(&mut page);
         a_scrolled_page_shows_the_text_on_the_screen(&mut page);
         an_upload_is_seen_where_no_input_of_the_page_holds_the_file(&mut page);
@@ -3232,6 +4990,9 @@ pub(crate) mod tests {
         a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
         a_texture_upload_reads_only_its_bytes_from_the_offset(&mut page);
         crate::shell::find::tests::finds_text_on_a_page(&mut page);
+        crate::shell::page::tests::hangul_goes_to_the_tab_it_was_typed_in(&mut page);
+        crate::app::tests::a_tab_that_wakes_has_its_zoom_and_is_no_new_visit(&mut page);
+        crate::page_press_tests::presses_and_keys_of_an_agent(&mut page);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3247,12 +5008,35 @@ pub(crate) mod tests {
         let jar = profile.join("cookie_jar.json");
         std::fs::write(&jar, "{}").unwrap();
         std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Brought from another browser and taken in at the start of this window.
+        let brought = rever_tools_api::tool::Cookie {
+            name: "brought".to_owned(),
+            value: "in".to_owned(),
+            domain: "brought.test".to_owned(),
+            path: "/".to_owned(),
+            expires: Some(4_000_000_000.0),
+            ..Default::default()
+        };
+        crate::profile_windows::leave_cookies(&dir.0, std::slice::from_ref(&brought)).unwrap();
+        let mut left = std::fs::File::options();
+        let left = left.write(true).open(dir.0.join("import-cookies.json"));
+        let left = left.unwrap();
+        left.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        engine.set_cookie(
+            Url::parse("https://brought.test/").unwrap(),
+            crate::bridge::to_engine_cookie(&brought),
+        );
         drop(engine);
         assert_ne!(std::fs::read_to_string(&jar).unwrap(), "{}");
         let mode = std::fs::metadata(&jar).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // Servo has ended by then, so the copy is not needed any more.
         assert!(!profile.join("cookie_jar.json.before-quit").exists());
+        // Nor are the cookies that were brought: the jar has them.
+        let written = std::fs::read_to_string(&jar).unwrap();
+        assert!(written.contains("brought.test"), "{written}");
+        assert!(crate::profile_windows::left_cookies(&dir.0).is_empty());
     }
 
     /// A site whose `/db` page opens an IndexedDB database and then says `open` in
@@ -3482,7 +5266,7 @@ pub(crate) mod tests {
     }
 
     /// Wait until the page answers `wanted` to `script`; says what it answered last.
-    fn answers(page: &mut Headless, script: &str, wanted: &str) -> Result<(), String> {
+    pub(crate) fn answers(page: &mut Headless, script: &str, wanted: &str) -> Result<(), String> {
         let wanted = format!("Ok(String({wanted:?}))");
         let mut seen = String::new();
         let started = std::time::Instant::now();
@@ -4126,6 +5910,217 @@ pub(crate) mod tests {
         }
     }
 
+    /// A script given to a tab was gone after the tab slept, and a saved snippet ran in the
+    /// one tab it was added in.
+    fn scripts_stay_with_their_tab_and_snippets_reach_every_page(page: &mut Headless) {
+        use serde_json::json;
+        // What the page set, the snippet, the tab's own script, and whether the page finds
+        // the name that the snippet declared.
+        const MARKS: &str = "[window.first, window.snippet, window.own, typeof helper].join(' ')";
+        let marks = |page: &mut Headless, wanted: &str| answers(page, MARKS, wanted).unwrap();
+        let site = || Url::parse(&format!("{}/set", storage_site())).unwrap();
+        let open = |page: &mut Headless, url: &Url| {
+            let size = PhysicalSize::new(400, 300);
+            page.tab = page.engine.open(url.clone(), size).unwrap();
+            page.tab
+        };
+        let sleep_and_wake = |page: &mut Headless, url: &Url| {
+            let size = PhysicalSize::new(400, 300);
+            page.engine.sleep(page.tab);
+            page.engine.open_as(page.tab, url.clone(), size).unwrap();
+        };
+        let (here, other) = (site(), site());
+        let first = open(page, &here);
+        marks(page, "set   undefined");
+
+        let folder = page.dir.0.join("snippets");
+        let glob = here[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
+        // While the user has scope rules they are asked first.
+        let serial = crate::intercept::fence_serial();
+        let added = page.through_bridge(move |browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_page::register(&mut registry);
+            let ctx = rever_tools_api::tool::ToolContext::new(Arc::default(), browser, folder);
+            let mut added = Vec::new();
+            for code in [
+                "const = 1",
+                // It ends its function, and the rest would run on every host.
+                "})(); window.snippet = 'out'; (() => {",
+                "const helper = 1; window.snippet = 'ran'",
+            ] {
+                let args = json!({ "name": "n", "hostGlob": glob, "code": code });
+                let tool = registry.find("inject_add").unwrap();
+                added.push(!tool.call(&ctx, args).await.is_error);
+            }
+            added
+        });
+        drop(serial);
+        assert_eq!(added, [false, false, true]);
+        let script = page
+            .engine
+            .add_init_script(first, "window.own = 'own'".to_owned());
+
+        // Another tab, and one that comes to the host later.
+        let second = open(page, &here);
+        marks(page, "set ran  undefined");
+        let third = open(page, &other);
+        marks(page, "set   undefined");
+        load(page, &here);
+        marks(page, "set ran  undefined");
+
+        page.tab = first;
+        sleep_and_wake(page, &here);
+        marks(page, "set ran own undefined");
+        assert!(page.engine.remove_init_script(&script.unwrap()));
+        load(page, &here.join("/removed").unwrap());
+        marks(page, "set ran  undefined");
+
+        // A window has the scripts of the page that opened it, and keeps them.
+        let script = page
+            .engine
+            .add_init_script(first, "window.own = 'own'".to_owned());
+        page.evaluate("window.open('/window'); 1");
+        let last = |page: &Headless| page.engine.pages.last().map(|page| page.id);
+        assert!(page.spin(|page| last(page) != Some(first)), "no window");
+        let window = last(page).unwrap();
+        page.tab = window;
+        marks(page, "set ran own undefined");
+        page.engine.close(first);
+        sleep_and_wake(page, &here);
+        marks(page, "set ran own undefined");
+        page.engine.close(window);
+        assert!(!page.engine.remove_init_script(&script.unwrap()));
+
+        page.engine.set_page_scripts(Vec::new());
+        page.tab = second;
+        load(page, &here.join("/without").unwrap());
+        marks(page, "set   undefined");
+        for tab in [second, third] {
+            page.engine.close(tab);
+        }
+    }
+
+    /// `ws_capture_list` said `[]` for a page whose sockets nobody holds. The WebSocket panel
+    /// hid that: it put the wrapper into every page as long as the app ran.
+    fn the_socket_list_says_that_nothing_holds_the_sockets(page: &mut Headless) {
+        let site = Url::parse(&format!("{}/set", storage_site())).unwrap();
+        let size = PhysicalSize::new(400, 300);
+        page.tab = page.engine.open(site, size).unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        let told = page.through_bridge(|browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_traffic::register(&mut registry);
+            let folder = std::env::temp_dir();
+            let ctx = rever_tools_api::tool::ToolContext::new(Arc::default(), browser, folder);
+            let mut told = Vec::new();
+            for name in ["ws_capture_list", "ws_capture_enable", "ws_capture_list"] {
+                let tool = registry.find(name).unwrap();
+                let result = tool.call(&ctx, serde_json::json!({})).await;
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                told.push((result.is_error, text.clone()));
+            }
+            told
+        });
+        assert!(
+            told[0].0 && told[0].1.contains("ws_capture_enable first"),
+            "{told:?}"
+        );
+        assert!(!told[1].0, "{told:?}");
+        assert_eq!(told[2], (false, "[]".to_owned()));
+        page.engine.close(page.tab);
+    }
+
+    /// A page opens its socket while it loads, before anything holds it. The WebSocket panel
+    /// said that none is open while its frames came in, and a send of the panel or of an agent
+    /// opened a second one.
+    fn a_socket_that_was_open_before_is_held_from_its_next_message_on(page: &mut Headless) {
+        use rever_tools_traffic::websocket::{send_by_url_expression, sockets_expression};
+        use std::io::{Read, Write};
+        const PAGE: &str = "<!doctype html><script>\
+            const socket = new WebSocket('ws://' + location.host);\
+            socket.onmessage = (event) => { window.first = 'set'; window.said = event.data; };\
+            </script>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut sockets = 0;
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let Some(accept) = accept_socket(&request) else {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                            Content-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                            PAGE.len()
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                };
+                sockets += 1;
+                // It says again and again which socket it is, and whether it was sent anything.
+                std::thread::spawn(move || {
+                    let pause = std::time::Duration::from_millis(50);
+                    stream.set_read_timeout(Some(pause)).unwrap();
+                    let mut open = stream.write_all(accept.as_bytes()).is_ok();
+                    let mut heard = false;
+                    while open {
+                        heard |= stream.read(&mut [0; 64]).is_ok_and(|read| read > 0);
+                        let said = format!("{sockets} {heard}");
+                        let frame = [&[0x81, said.len() as u8], said.as_bytes()].concat();
+                        open = stream.write_all(&frame).is_ok();
+                    }
+                });
+            }
+        });
+        let site = Url::parse(&format!("http://{host}/")).unwrap();
+        let size = PhysicalSize::new(400, 300);
+        page.tab = page.engine.open(site.clone(), size).unwrap();
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        // An agent sends, with the address the capture has.
+        let address = format!("ws://{host}/");
+        let url = address.clone();
+        let told = page.through_bridge(|browser| async move {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_traffic::register(&mut registry);
+            let folder = std::env::temp_dir();
+            let ctx = rever_tools_api::tool::ToolContext::new(Arc::default(), browser, folder);
+            let mut told = Vec::new();
+            for (url, reconnect) in [(url.clone(), true), (format!("{url}none"), false)] {
+                let args = serde_json::json!({
+                    "url": url, "payload": "hi", "reconnect": reconnect
+                });
+                let result = registry.find("ws_send").unwrap().call(&ctx, args).await;
+                let rever_tools_api::utils::Content::Text { text } = &result.content[0];
+                told.push((result.is_error, text.clone()));
+            }
+            told
+        });
+        assert_eq!(told[0], (false, "sent on the page socket".to_owned()));
+        assert!(
+            told[1].0 && told[1].1.contains("nothing was sent"),
+            "{told:?}"
+        );
+        answers(page, "window.said", "1 true").unwrap();
+
+        // The panel asks, in the next page.
+        load(page, &site.join("/next").unwrap());
+        assert_eq!(first_read(page), r#"Ok(String("set"))"#);
+        let started = std::time::Instant::now();
+        while !page.evaluate(&sockets_expression()).contains(&address) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the socket is not in the list"
+            );
+        }
+        let send = send_by_url_expression(&address, "hi", false, false);
+        assert_eq!(page.evaluate(&send), r#"Ok(String("ok"))"#);
+        answers(page, "window.said", "2 true").unwrap();
+        page.engine.close(page.tab);
+    }
+
     /// The cookie names the engine sends to `url`, sorted.
     fn cookie_names(page: &Headless, url: &str) -> Vec<String> {
         let mut names: Vec<String> = page
@@ -4171,7 +6166,7 @@ pub(crate) mod tests {
         );
         for cookie in page.engine.cookies(Url::parse(mail).unwrap()) {
             let cookie = crate::bridge::from_engine_cookie(&cookie);
-            let (path, expired) = rever_tools_page::site_data::expiry("mail.example.test", &cookie);
+            let (path, expired) = rever_tools_page::site_data::expiry(&cookie);
             page.engine.set_cookie(
                 Url::parse(&format!("https://mail.example.test{path}")).unwrap(),
                 crate::bridge::to_engine_cookie(&expired),
@@ -4505,6 +6500,7 @@ pub(crate) mod tests {
     /// Keep a tapped request in [`SEEN`] as a row of the traffic store. The first tap a
     /// process sets stays its only one, so the tests that read a tap share it.
     fn keep_row(event: &net::tap::NetworkTapEvent) {
+        keep_file(event);
         match event {
             net::tap::NetworkTapEvent::Request {
                 id,
@@ -4632,7 +6628,7 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|row| rever_api_export::capture::is_api_call(row))
             {
-                map.observe(&crate::scan_params::map_row(row), &mut Vec::new());
+                map.observe(row, &mut Vec::new());
             }
             let action = crate::scan_report::api_seen(map.sorted(), 0)
                 .into_iter()
@@ -4654,6 +6650,138 @@ pub(crate) mod tests {
             assert_eq!(sent.get("next-action").map(String::as_str), Some("7f3a"));
             assert_eq!(row.request_id.starts_with(crate::intercept::HOOK_ID), held);
         }
+    }
+
+    /// A site on this computer that keeps the path of every request it gets.
+    fn listening_site() -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut part = [0; 4096];
+                    let read = stream.read(&mut part).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&part[..read]).into_owned();
+                    if let Some(path) = head.split(' ').nth(1) {
+                        seen.lock().unwrap().push(path.to_owned());
+                    }
+                    let answer =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(answer);
+                });
+            }
+        });
+        (address, paths)
+    }
+
+    /// What a modify rule holds does not wait for ever: it goes on after a while and with
+    /// its rule, and it is cancelled with its page and its tab. Nothing of it is left.
+    fn a_held_request_is_let_go_by_time_rule_page_and_tab(page: &mut Headless) {
+        use crate::intercept::{Decision, HOLD, Held, on_load};
+        use rever_core::traffic::TrafficStore;
+        use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
+        use std::time::Instant;
+        let _serial = crate::intercept::fence_serial();
+        let (site, arrived) = listening_site();
+        let state = Arc::new(InterceptState::default());
+        state.set_rules(vec![InterceptRule {
+            id: "hold".to_owned(),
+            url_pattern: format!("{site}/held/*"),
+            mode: Mode::Modify,
+            stage: Stage::Request,
+            modify_headers: None,
+            replace_body: None,
+        }]);
+        let traffic = Rc::new(Mutex::new(TrafficStore::default()));
+        let rows = traffic.clone();
+        let held = Held::new(page.engine.page_loads.clone());
+        page.engine
+            .on_resource_load(on_load(state.clone(), held.clone(), move |patch| {
+                rows.lock().unwrap().upsert(patch, 1);
+            }));
+        let sends = |paths: &[&str]| {
+            let calls = paths.iter().map(|path| {
+                format!(
+                    "fetch('{site}/held/{path}', {{ mode: 'no-cors' }}).catch(function () {{}});"
+                )
+            });
+            format!(
+                "<!doctype html><script>{}</script>",
+                calls.collect::<String>()
+            )
+        };
+        page.open(&sends(&["decided", "late", "left"]));
+        assert!(
+            page.spin(|_| state.pending().len() == 3),
+            "{:?}",
+            state.pending()
+        );
+        let id_of = |path: &str| {
+            let pending = state.pending();
+            let found = pending.iter().find(|held| held.url.ends_with(path));
+            found.map(|held| held.request_id.clone())
+        };
+        let decided = |id: &str, decision| held.decide(&state, &traffic, id, decision);
+        // In time, with the page there, all of them wait.
+        assert!(held.overdue(Instant::now()).is_empty());
+        let id = id_of("decided").unwrap();
+        let kept_back = || traffic.lock().unwrap().get(&id).unwrap().kept_back();
+        assert!(kept_back());
+        assert!(decided(&id, Decision::Continue));
+        assert!(!decided(&id, Decision::Continue), "it was held twice");
+        assert!(!kept_back(), "its row waits for what the engine sends");
+        // Nobody decided for a minute.
+        let due = held.overdue(Instant::now() + HOLD);
+        assert_eq!(due.len(), 2);
+        let goes_on = |(_, what): &(String, Decision)| matches!(what, Decision::Continue);
+        assert!(due.iter().all(goes_on));
+        assert!(decided(&id_of("late").unwrap(), Decision::Continue));
+        let came = |path: &str| arrived.lock().unwrap().iter().any(|p| p.ends_with(path));
+        assert!(
+            page.spin(|_| came("decided") && came("late")),
+            "{arrived:?}"
+        );
+
+        // Another page in the tab: what the one before it sent goes with it.
+        let next = page.dir.0.join("held-next.html");
+        std::fs::write(&next, sends(&["of-the-next"])).unwrap();
+        page.engine
+            .load(page.tab, Url::from_file_path(&next).unwrap());
+        page.spin(|_| id_of("of-the-next").is_some() && !held.overdue(Instant::now()).is_empty());
+        let left = id_of("left").unwrap();
+        let of_page = held.overdue(Instant::now());
+        assert!(
+            matches!(&of_page[..], [(id, Decision::Fail)] if *id == left),
+            "{} due",
+            of_page.len()
+        );
+        assert!(decided(&left, Decision::Fail));
+
+        // And the tab.
+        page.engine.close(page.tab);
+        let of_tab = held.overdue(Instant::now());
+        assert!(
+            matches!(&of_tab[..], [(_, Decision::Fail)]),
+            "{} due",
+            of_tab.len()
+        );
+        for (id, decision) in of_tab {
+            assert!(decided(&id, decision));
+        }
+        assert!(held.overdue(Instant::now() + HOLD).is_empty() && state.pending().is_empty());
+        // A request made after them has arrived: they would have too.
+        let free =
+            format!("<!doctype html><script>fetch('{site}/free', {{ mode: 'no-cors' }});</script>");
+        page.open(&free);
+        assert!(page.spin(|_| came("/free")), "{arrived:?}");
+        assert!(!came("left") && !came("of-the-next"), "{arrived:?}");
+        page.engine.close(page.tab);
+        state.set_rules(Vec::new());
+        page.engine.on_resource_load(|_, _| {});
     }
 
     /// Forms as Rails and Laravel write them, and a link that its script sends as a form.
@@ -4683,7 +6811,7 @@ pub(crate) mod tests {
         use rever_tools_debug::intercept::{InterceptRule, InterceptState, Mode, Stage};
         let _serial = crate::intercept::fence_serial();
         let _own = crate::scan::own_hosts_for_test(&["forms.test"]);
-        crate::intercept::install_editors(Arc::default(), Arc::default());
+        install_editors();
         // The hosts never resolve: a rule answers what the fence lets go.
         let rules = Arc::new(InterceptState::default());
         let rule = |site: &str| InterceptRule {
@@ -4860,6 +6988,7 @@ pub(crate) mod tests {
                 "/notes" => format!("307 Moved\r\nLocation: /orders?{kind}"),
                 "/leave" => format!("302 Found\r\nLocation: /logout?{kind}"),
                 "/drafts" => format!("307 Moved\r\nLocation: /drafts/new?{kind}"),
+                "/away" => format!("302 Found\r\nLocation: {kind}"),
                 _ => "200 OK\r\nContent-Type: text/html".to_owned(),
             };
             let page = "<!doctype html><title>made-up</title>";
@@ -4889,7 +7018,7 @@ pub(crate) mod tests {
         let (site, hits) = plain_site();
         let own = rever_scope::owned::owned_key(&site).unwrap();
         let own = crate::scan::own_hosts_for_test(&[&own]);
-        crate::intercept::install_editors(Arc::default(), Arc::default());
+        install_editors();
         page.engine.on_resource_load(crate::intercept::on_load(
             Arc::default(),
             crate::intercept::Held::default(),
@@ -4948,10 +7077,17 @@ pub(crate) mod tests {
             let hit = hits.iter().find(|(hit, _)| hit == line);
             hit.map(|(_, body)| body.clone())
         };
+        // The time that the hook waits for a body is not the time of the other requests.
         page.evaluate(
-            "const post = (path, body, headers) => fetch(path, { method: 'POST', body, headers, \
+            "window.post = (path, body, headers) => fetch(path, { method: 'POST', body, headers, \
               duplex: 'half' }).catch(function () {});\
-            const form = new FormData(); form.append('title', 'made-up');\
+            post('/endless', new ReadableStream({ start() {} }));\
+            setTimeout(() => fetch('/meanwhile').catch(function () {}), 200); 1",
+        );
+        let meanwhile = page.spin(|_| came("GET /meanwhile").is_some());
+        let meanwhile = meanwhile && block_of(&format!("{site}endless")).is_none();
+        page.evaluate(
+            "const form = new FormData(); form.append('title', 'made-up');\
             const gone = new FormData(); gone.append('_method', 'delete');\
             const deletes = JSON.stringify({ query: 'mutation { deleteAccount }' });\
             post('/login?call', new URLSearchParams({ user: 'made-up', password: 'x' }));\
@@ -4962,7 +7098,11 @@ pub(crate) mod tests {
             post('/notes/8', gone);\
             post('/api/query', deletes);\
             post('/graphql?named', deletes, { 'x-apollo-operation-name': 'Save' });\
-            post('/endless', new ReadableStream({ start() {} }));\
+            let drops = 0;\
+            post('/drops', new ReadableStream({ async pull(body) {\
+              await new Promise((done) => setTimeout(done, 500));\
+              if (++drops > 10) body.close(); else body.enqueue(new Uint8Array([97]));\
+            } }));\
             const xhr = new XMLHttpRequest(); xhr.open('POST', '/blocking', false);\
             xhr.send('made-up'); 1",
         );
@@ -4973,6 +7113,7 @@ pub(crate) mod tests {
             "api/query",
             "graphql?named",
             "endless",
+            "drops",
         ];
         let calls = page.spin(|_| {
             sent.iter()
@@ -4981,17 +7122,18 @@ pub(crate) mod tests {
                     .iter()
                     .all(|path| block_of(&format!("{site}{path}")).is_some())
         });
-        submit(page, "/notes/9", URLENCODED, &[("_method", "delete")]);
-        submit(
-            page,
-            "/notes/10",
-            MULTIPART,
-            &[("a", "b"), ("_method", "DELETE")],
-        );
-        let forms = page.spin(|_| {
-            ["notes/9", "notes/10"]
-                .iter()
-                .all(|path| block_of(&format!("{site}{path}")).is_some())
+        // One after the other: a second submit takes the place of one that is not judged yet.
+        let forms = [
+            ("notes/9", URLENCODED, vec![("_method", "delete")]),
+            (
+                "notes/10",
+                MULTIPART,
+                vec![("a", "b"), ("_method", "DELETE")],
+            ),
+        ]
+        .map(|(path, kind, fields)| {
+            submit(page, &format!("/{path}"), kind, &fields);
+            page.spin(|_| block_of(&format!("{site}{path}")).is_some())
         });
         let kinds = [("/login?plain", URLENCODED), ("/login?parts", MULTIPART)];
         let signed_in = kinds.map(|(path, kind)| {
@@ -5015,10 +7157,11 @@ pub(crate) mod tests {
             .map(|hit| hit.0.clone())
             .collect();
         assert!(
-            calls && forms,
-            "{lines:#?} {:#?}",
+            calls && forms == [true; 2],
+            "{forms:?} {lines:#?} {:#?}",
             fence::get_fence_blocks()
         );
+        assert!(meanwhile, "a body that has no end held up another request");
         for path in [held.as_slice(), &["notes/9", "notes/10"]].concat() {
             assert!(!lines.contains(&format!("POST /{path}")), "{path} went out");
             let post = Some(("POST".to_owned(), fence::FenceReason::Mutation));
@@ -5062,7 +7205,7 @@ pub(crate) mod tests {
         fence::set_own_site_scan(None);
         fence::set_own_site_scan(Some(fence::OwnSiteScan::Held));
         fence::judge_tools();
-        add_scan_session(900_021);
+        add_scan_session(900_021, Some(7));
         let session = AgentId::own("pid:900021:7");
         let chat = AgentId::own("pid:900022:7");
         let script = {
@@ -5089,6 +7232,17 @@ pub(crate) mod tests {
         let chats = posts(page, "chats");
         works(page, &session);
         let sessions = posts(page, "sessions");
+        // So does a window that page opens, where the session did not act yet.
+        let last = |page: &Headless| page.engine.pages.last().map(|page| page.id);
+        let (opener, before) = (page.tab, last(page));
+        page.evaluate("window.open('/window'); 1");
+        assert!(page.spin(|page| last(page) != before), "no window");
+        page.tab = last(page).unwrap();
+        let key = page.engine.webview_u64(page.tab).unwrap();
+        wait_for_load(page, key);
+        let window = posts(page, "from-window");
+        page.engine.close(page.tab);
+        page.tab = opener;
         let heard = [&session, &chat].map(|agent| held_since(0, agent.as_str()).len());
         // A tab it opens is the scan's from its first page on.
         let old = page.tab;
@@ -5109,8 +7263,11 @@ pub(crate) mod tests {
         page.engine.close(old);
         page.engine.close(page.tab);
         let (went, held) = ((true, false), (false, true));
-        assert_eq!([users, chats, sessions, opened], [went, went, held, held]);
-        assert_eq!(heard, [1, 0]);
+        assert_eq!(
+            [users, chats, sessions, window, opened],
+            [went, went, held, held, held]
+        );
+        assert_eq!(heard, [2, 0]);
     }
 
     /// The hook sees where a redirect leads, for a call of a page and for the page itself: a
@@ -5136,6 +7293,23 @@ pub(crate) mod tests {
                 && held("orders?call").is_some()
                 && held("logout?call").is_some()
         });
+        // What a tool fetches from the page stays in the scope. The page itself goes anywhere.
+        let (other, others) = plain_site();
+        let fetch = format!("{site}away?{other}tool");
+        let fetch = rever_scope::scope::PageFetch::new(key, &fetch);
+        let sign_out = rever_scope::scope::PageFetch::new(key, &format!("{site}leave?tool"));
+        rever_scope::scope::set_scope(&[&site]);
+        page.evaluate(&format!(
+            "for (const path of ['/away?{other}tool', '/away?{other}page', '/leave?tool'])\
+              fetch(path).catch(function () {{}}); 1"
+        ));
+        let went = |line: &str| others.lock().unwrap().iter().any(|hit| hit.0 == line);
+        let led = page.spin(|_| {
+            fetch.stopped().is_some() && sign_out.stopped().is_some() && went("GET /page")
+        });
+        let (stopped, signs_out) = (fetch.stopped(), sign_out.stopped());
+        rever_scope::scope::clear_scope();
+        let left_the_scope = went("GET /tool");
         submit(page, "/notes?page", FORM, &[("a", "made-up")]);
         let posted = page.spin(|_| held("orders?page").is_some());
         page.evaluate("location.href = '/leave?page'; 1");
@@ -5156,6 +7330,11 @@ pub(crate) mod tests {
         page.engine.on_resource_load(|_, _| {});
         let lines = hits.lock().unwrap().clone();
         assert!(calls && posted && left && moved, "{blocks:?} {lines:#?}");
+        assert!(led && !left_the_scope, "{stopped:?} {signs_out:?}");
+        let said = |to: String| format!("The site redirects to {to}, and that was not followed.");
+        let start = said(format!("{other}tool")) + " Out of scope: ";
+        assert!(stopped.unwrap().starts_with(&start));
+        assert_eq!(signs_out, Some(said(format!("{site}logout"))));
         let order = Some(("POST".to_owned(), fence::FenceReason::Mutation));
         let sign_out = Some(("GET".to_owned(), fence::FenceReason::AuthInvalidation));
         assert_eq!(blocks, [(); 2].map(|()| (order.clone(), sign_out.clone())));
@@ -5179,6 +7358,57 @@ pub(crate) mod tests {
         // Both addresses of the last page were the page's own, which a tool waits for.
         assert_eq!(asked, 2);
         page.engine.close(page.tab);
+    }
+
+    /// What an agent sets off in a page stays out of what the user excluded, also behind a
+    /// redirect and in a window of the page. The user goes there as before.
+    fn an_agent_does_not_click_past_the_rules_of_the_user(page: &mut Headless) {
+        use rever_scope::fence::{self, FenceReason};
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _serial = crate::intercept::fence_serial();
+        let (_, site, hits, own) = scan_of_a_plain_site(page);
+        // No scan: the tab is the user's, and the agent of the chat works in it.
+        fence::set_own_site_scan(None);
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["*/logout*".to_owned()],
+        });
+        let last = |page: &Headless| page.engine.pages.last().map(|page| page.id);
+        let before = last(page);
+        let clicks = [
+            ("location.href = '/logout?goes'; 1", "logout?goes"),
+            ("fetch('/leave?led').catch(function () {}); 1", "logout?led"),
+            ("window.open('/logout?window'); 1", "logout?window"),
+            ("new Image().src = '/logout?picture'; 1", "logout?picture"),
+            ("navigator.sendBeacon('/logout?beacon'); 1", "logout?beacon"),
+        ];
+        let held = clicks.map(|(script, path)| {
+            let url = format!("{site}{path}");
+            page.engine.agent_acts(page.tab, None);
+            page.evaluate(script);
+            page.spin(|_| block_of(&url).is_some());
+            block_of(&url).map(|(_, reason)| reason)
+        });
+        page.engine.user_acts(page.tab);
+        page.evaluate("fetch('/logout?user').catch(function () {}); 1");
+        let users = || {
+            let hits = hits.lock().unwrap();
+            hits.iter().any(|hit| hit.0 == "GET /logout?user")
+        };
+        let users = page.spin(|_| users());
+        clear_rules();
+        drop(own);
+        page.engine.on_resource_load(|_, _| {});
+        if let Some(window) = last(page).filter(|_| last(page) != before) {
+            page.engine.close(window);
+        }
+        page.engine.close(page.tab);
+        assert_eq!(held, [Some(FenceReason::OutOfScope); 5]);
+        assert!(users, "{:?}", hits.lock().unwrap());
+        let sent = hits.lock().unwrap().clone();
+        for (_, path) in clicks {
+            assert!(!sent.iter().any(|hit| hit.0.contains(path)), "{sent:?}");
+        }
     }
 
     fn cursor_none_is_reported(page: &mut Headless) {

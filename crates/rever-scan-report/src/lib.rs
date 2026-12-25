@@ -677,7 +677,7 @@ pub(crate) fn flag_chips(c: &CliCommand) -> Vec<String> {
                 format!(
                     "<span class=\"chip\"><b>{kind}</b>{} {}</span>",
                     esc(name),
-                    param.kind
+                    param.seen()
                 )
             })
         })
@@ -810,6 +810,7 @@ section { padding-top:30px; }
 h2 { margin:0 0 4px; font-size:17px; }
 .note { color:var(--dim); font-size:12.5px; margin:0 0 14px; }
 .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; }
+.tiles + .note { margin-top:14px; }
 .tile { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
 .tile b { display:block; font-size:22px; font-weight:600; }
 .tile span { color:var(--dim); font-size:12px; }

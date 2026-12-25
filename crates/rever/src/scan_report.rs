@@ -32,7 +32,6 @@ use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
-use crate::scan_params::map_row;
 use crate::scan_summary::Summaries;
 use rever_ui_kit::i18n::Lang;
 
@@ -293,7 +292,7 @@ pub(crate) fn report_hosts(
             rever_api_export::capture::is_api_call(r)
                 && !hidden_endpoint(kind_of(r), &r.method, &r.url)
         })
-        .filter_map(|r| rever_analysis::endpoints::endpoint_key(&map_row(r)))
+        .filter_map(rever_analysis::endpoints::endpoint_key)
         .collect();
     for ep in seen {
         if !samples.contains(&ep.key)
@@ -466,8 +465,7 @@ impl SiteCalls {
             if !self.read.insert(row.request_id.clone()) || !site_call(row, target, since, tabs) {
                 continue;
             }
-            let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(row))
-            else {
+            let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(row) else {
                 continue;
             };
             let method = row.method.to_ascii_uppercase();
@@ -979,6 +977,7 @@ pub(crate) fn source_rows(
                 started_at: row.started_at,
                 request_headers: row.request_headers.clone(),
                 request_post_data,
+                request_post_data_base64: row.request_post_data_base64,
                 response_body,
                 response_body_base64: row.response_body_base64,
                 response_body_truncated: if whole {
@@ -2084,6 +2083,7 @@ api(`/api/carts/${id}`);"
                 desc: format!("Observed {method} {path}"),
                 method: method.to_owned(),
                 path: path.to_owned(),
+                origin: None,
                 effect: CliEffect::Read,
                 evidence_request_ids: Vec::new(),
                 params: Record::default(),
@@ -2096,8 +2096,9 @@ api(`/api/carts/${id}`);"
                 kind: CallKind::Call,
                 messages: None,
                 also_called: false,
-                also_scripted: false,
                 multipart: false,
+                upload_fields: Record::default(),
+                body_types: Default::default(),
             },
             tag: "api".to_owned(),
             calls: 9,
@@ -2309,6 +2310,11 @@ api(`/api/carts/${id}`);"
     fn meta_names_the_target_by_host_and_port() {
         let meta = report_meta("127.0.0.1:8780/shop", "full", 8, 1574, false, 0);
         assert_eq!(meta.target, "127.0.0.1:8780");
+        // As the endpoints, the findings and the scope name it.
+        let meta = report_meta("\u{d55c}\u{ae00}.kr/shop", "full", 8, 1574, false, 0);
+        assert_eq!(meta.target, "xn--bj0bj06e.kr");
+        let key = rever_scope::scope::entry_of("\u{d55c}\u{ae00}.kr");
+        assert_eq!(key.as_deref(), Some(meta.target.as_str()));
     }
 
     #[test]
@@ -4685,7 +4691,7 @@ api(`/api/carts/${id}`);"
             let (mut map, mut arrivals) = (EndpointMap::uncapped(), Vec::new());
             for row in &rows {
                 assert!(rever_api_export::capture::is_api_call(row));
-                map.observe(&map_row(row), &mut arrivals);
+                map.observe(row, &mut arrivals);
             }
             let seen = api_seen(map.sorted(), 0);
             let mut shelf = rever_cli_spec::shelf::Shelf::default();

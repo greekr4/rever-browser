@@ -4,6 +4,8 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rever_core::kept_list::{KeptList, set_fields};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +25,31 @@ pub struct Workflow {
     /// Milliseconds since the Unix epoch (`Date.now()`).
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// The entries of the list `key` in the `data` of a workflow that have their kind's shape,
+/// and the others for [`write_list`].
+pub(crate) fn read_list<T: DeserializeOwned + Serialize>(
+    data: &Value,
+    key: &str,
+) -> (Vec<T>, KeptList) {
+    KeptList::read_field(data.get(key))
+}
+
+/// Sets the `fields` an editor changed in the `data` of a workflow. In the list `key` the
+/// entries of `kept` stay beside `items`, and so do the fields of `data` that this version
+/// does not know.
+pub(crate) fn write_list<T: Serialize>(
+    data: &mut Value,
+    mut fields: Value,
+    key: &str,
+    items: &[T],
+    kept: &KeptList,
+) {
+    if let Ok(list) = kept.write(items) {
+        fields[key] = Value::Array(list);
+    }
+    set_fields(data, fields);
 }
 
 /// `Date.now()`.

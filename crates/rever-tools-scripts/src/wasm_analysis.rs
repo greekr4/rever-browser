@@ -25,7 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use encoding_rs::Encoding;
 use regex::Regex;
 use rever_analysis::script_analysis::{GrepOptions, ScriptFilter, grep_body, list_scripts};
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Serialize;
 use wasmparser::{
@@ -134,7 +134,7 @@ pub fn list_wasm<'a>(store: &'a TrafficStore, host: Option<&str>) -> Vec<&'a Sto
     let mut rows: Vec<&StoredRequest> = store
         .list(&ListFilter {
             host: host.map(str::to_owned),
-            limit: Some(200),
+            limit: Some(MAX_ENTRIES),
             ..ListFilter::default()
         })
         .into_iter()
@@ -726,7 +726,13 @@ pub struct ExportXref {
     pub export: String,
     pub referenced: bool,
     pub hits: Vec<XrefHit>,
+    /// A script has more places than the [`XREF_HITS`] shown of it.
+    #[serde(rename = "moreHits", skip_serializing_if = "std::ops::Not::not")]
+    pub more_hits: bool,
 }
+
+/// How many places of one script are shown for an export.
+const XREF_HITS: usize = 5;
 
 /// Bridge WASM ↔ JS: for each exported function, grep the captured script
 /// bodies for its name so the agent sees where (and whether) the module is
@@ -740,13 +746,12 @@ pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<Export
     let scripts = list_scripts(
         store,
         &ScriptFilter {
-            limit: Some(200),
             show_held: !rever_tools_api::caller::is_external(),
             ..ScriptFilter::default()
         },
     );
     let opts = GrepOptions {
-        max: 5,
+        max: XREF_HITS + 1,
         before: 40,
         after: 40,
     };
@@ -757,11 +762,14 @@ pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<Export
             let re = Regex::new(&format!(r"(?-u:\b){}(?-u:\b)", regex::escape(&name)))
                 .map_err(|e| e.to_string())?;
             let mut hits = Vec::new();
+            let mut more_hits = false;
             for script in &scripts {
                 let Some(body) = script.response_body.as_deref().filter(|b| !b.is_empty()) else {
                     continue;
                 };
-                for hit in grep_body(body, &re, &opts) {
+                let found = grep_body(body, &re, &opts);
+                more_hits |= found.len() > XREF_HITS;
+                for hit in found.into_iter().take(XREF_HITS) {
                     hits.push(XrefHit {
                         request_id: script.request_id.clone(),
                         url: script.url.clone(),
@@ -773,6 +781,7 @@ pub fn xref_exports(store: &TrafficStore, request_id: &str) -> Result<Vec<Export
                 export: name,
                 referenced: !hits.is_empty(),
                 hits,
+                more_hits,
             })
         })
         .collect()
@@ -965,6 +974,18 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["a", "d"]);
+    }
+
+    #[test]
+    fn a_module_from_the_start_of_the_page_is_listed_after_many_requests() {
+        let mut store = store_with_w1();
+        for n in 0..400 {
+            let id = format!("r{n}");
+            store.upsert(patch(&id, "https://a.test/api", "Fetch", None), 2);
+        }
+        let rows = list_wasm(&store, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].request_id, "w1");
     }
 
     #[test]
@@ -1386,8 +1407,26 @@ mod tests {
                 export: "checksum".into(),
                 referenced: false,
                 hits: vec![],
+                more_hits: false,
             }]
         );
+    }
+
+    #[test]
+    fn xref_says_when_a_script_has_more_places_than_it_shows() {
+        for (places, more) in [(5, false), (6, true)] {
+            let mut store = store_with_checksum_module();
+            let call = format!("checksum(1);{}", " ".repeat(300));
+            store.upsert(
+                RequestPatch {
+                    response_body: Some(call.repeat(places)),
+                    ..patch("app", "http://h/app.js", "Script", None)
+                },
+                3,
+            );
+            let res = xref_exports(&store, "w1").unwrap();
+            assert_eq!((res[0].hits.len(), res[0].more_hits), (5, more));
+        }
     }
 
     #[test]

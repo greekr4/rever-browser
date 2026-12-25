@@ -8,7 +8,7 @@ use rever_cli_spec::cli_spec::{CliParam, Record};
 use url::Url;
 
 use crate::bundle::{ApiBundle, ApiEndpoint};
-use crate::openapi::{json_type, shape, text_type};
+use crate::openapi::{json_types, shape, text_types};
 
 /// The sign-in headers an export from before 0.3.8 names. Of any other it says nothing.
 const FIRST_NAMED: [&str; 3] = ["cookie", "authorization", "x-api-key"];
@@ -46,12 +46,16 @@ pub fn compare(old: &ApiBundle, new: &ApiBundle) -> ApiDiff {
         diff.hosts = Some(hosts);
         vec![None; new.endpoints.len()]
     };
+    // The Client tab signs its exports from that version on, so one without a version is older.
+    let every_type = [old, new]
+        .iter()
+        .all(|bundle| version(bundle).is_some_and(|it| it >= [0, 3, 9]));
     for (endpoint, partner) in new.endpoints.iter().zip(&partners) {
         let Some(older) = partner.map(|at| &old.endpoints[at]) else {
             diff.new.push(line(endpoint));
             continue;
         };
-        let changes = changes(older, endpoint);
+        let changes = changes(older, endpoint, every_type);
         if !changes.is_empty() {
             diff.changed.push((line(endpoint), changes));
         } else if older.calls == endpoint.calls {
@@ -79,7 +83,7 @@ pub fn compare(old: &ApiBundle, new: &ApiBundle) -> ApiDiff {
     };
     match (names(old), names(new)) {
         (Some(mut before), Some(mut now)) => {
-            if before_0_3_8(old) || before_0_3_8(new) {
+            if written_before(old, [0, 3, 8]) || written_before(new, [0, 3, 8]) {
                 let (had, has) = (before.clone(), now.clone());
                 let compared = |name: &String| {
                     FIRST_NAMED.contains(&name.as_str())
@@ -168,15 +172,20 @@ impl fmt::Display for ApiDiff {
     }
 }
 
-/// Whether a Rever before 0.3.8 wrote `bundle`, by the `rever 0.3.7` it is signed with.
-fn before_0_3_8(bundle: &ApiBundle) -> bool {
-    let version = bundle.generator.strip_prefix("rever ").unwrap_or_default();
-    let numbers: Vec<u32> = version
+/// The version of the Rever that wrote `bundle`, by the `rever 0.3.7` it is signed with.
+fn version(bundle: &ApiBundle) -> Option<[u32; 3]> {
+    let signed = bundle.generator.strip_prefix("rever ")?;
+    let numbers: Vec<u32> = signed
         .split(['.', '-', '+'])
         .map_while(|part| part.parse().ok())
         .take(3)
         .collect();
-    numbers.len() == 3 && numbers.as_slice() < [0, 3, 8].as_slice()
+    numbers.try_into().ok()
+}
+
+/// Whether `bundle` is signed by a Rever before `than`.
+fn written_before(bundle: &ApiBundle, than: [u32; 3]) -> bool {
+    version(bundle).is_some_and(|it| it < than)
 }
 
 /// `host[:port]` of a base URL, without the scheme: a site that moved to https has the
@@ -232,18 +241,44 @@ fn line(endpoint: &ApiEndpoint) -> String {
     ))
 }
 
-/// What the endpoint `new` does otherwise than `old`, a line for each.
-fn changes(old: &ApiEndpoint, new: &ApiEndpoint) -> Vec<String> {
+/// Whether two exports say the same of the types of a flag. One from before Rever 0.3.9
+/// has only the first type that was seen, and `string` for a null: without `every_type`
+/// that is no other type than the ones the newer export names.
+fn same_types(was: &[&str], now: &[&str], every_type: bool) -> bool {
+    let among = |few: &[&str], all: &[&str]| {
+        few.iter()
+            .all(|kind| all.contains(kind) || (*kind == "string" && all.contains(&"null")))
+    };
+    was == now || (!every_type && (among(was, now) || among(now, was)))
+}
+
+/// What the endpoint `new` does otherwise than `old`, a line for each. `every_type` says
+/// that both exports name each type a flag was seen with, and the form beside a JSON body.
+fn changes(old: &ApiEndpoint, new: &ApiEndpoint, every_type: bool) -> Vec<String> {
     let mut changes = Vec::new();
     let (before, now) = (old.command.effect, new.command.effect);
     if before != now {
         changes.push(format!("effect: {now}, was {before}"));
     }
-    let (before, now) = (flags(old), flags(new));
-    for (flag, kind) in &now {
+    let (mut before, mut now) = (flags(old), flags(new));
+    // A Rever before 0.3.9 wrote no form for a call that also takes JSON.
+    let has =
+        |flags: &Record<_>, place: &str| flags.keys().any(|flag: &String| flag.starts_with(place));
+    if !every_type
+        && has(&before, "json ")
+        && has(&now, "json ")
+        && has(&before, "form ") != has(&now, "form ")
+    {
+        for flags in [&mut before, &mut now] {
+            flags.retain(|flag, _| !flag.starts_with("form "));
+        }
+    }
+    for (flag, types) in &now {
+        let kind = types.join(" or ");
         match before.get(flag) {
             None => changes.push(format!("new flag: {flag} {kind}")),
-            Some(was) if was != kind => {
+            Some(was) if !same_types(was, types, every_type) => {
+                let was = was.join(" or ");
                 // A capture has the type of a JSON field. Of any other flag it has text.
                 let read = match flag.starts_with("json ") {
                     true => "",
@@ -254,7 +289,8 @@ fn changes(old: &ApiEndpoint, new: &ApiEndpoint) -> Vec<String> {
             Some(_) => {}
         }
     }
-    for (flag, kind) in before.iter().filter(|(flag, _)| !now.contains_key(*flag)) {
+    for (flag, types) in before.iter().filter(|(flag, _)| !now.contains_key(*flag)) {
+        let kind = types.join(" or ");
         changes.push(format!("flag not in the new export: {flag} {kind}"));
     }
     let names = |endpoint: &ApiEndpoint| {
@@ -265,9 +301,9 @@ fn changes(old: &ApiEndpoint, new: &ApiEndpoint) -> Vec<String> {
     changes
 }
 
-/// The flags of `endpoint` by where they go and their name, each with its type. The path
+/// The flags of `endpoint` by where they go and their name, each with its types. The path
 /// has none here: its slots are the same whatever they are named, and every one is text.
-fn flags(endpoint: &ApiEndpoint) -> Record<&'static str> {
+fn flags(endpoint: &ApiEndpoint) -> Record<Vec<&'static str>> {
     let command = &endpoint.command;
     let body = command.body.as_ref();
     let groups = [
@@ -279,18 +315,18 @@ fn flags(endpoint: &ApiEndpoint) -> Record<&'static str> {
     let mut flags = Record::new();
     for (place, fields) in groups {
         for (name, param) in fields.into_iter().flatten() {
-            let kind = kind(endpoint, place, name, param);
-            flags.insert(format!("{place} --{}", plain(name)), kind);
+            let types = types(endpoint, place, name, param);
+            flags.insert(format!("{place} --{}", plain(name)), types);
         }
     }
     flags
 }
 
-/// The JSON Schema type of a flag that goes to `place`.
-fn kind(endpoint: &ApiEndpoint, place: &str, name: &str, param: &CliParam) -> &'static str {
+/// The JSON Schema types of a flag that goes to `place`.
+fn types(endpoint: &ApiEndpoint, place: &str, name: &str, param: &CliParam) -> Vec<&'static str> {
     match place {
-        "json" => json_type(endpoint, name, param),
-        _ => text_type(param.kind),
+        "json" => json_types(endpoint, name, param),
+        _ => text_types(param),
     }
 }
 
@@ -467,6 +503,68 @@ mod tests {
             compare(&bundle_with(SITE, old), &bundle_with(SITE, new)),
             expected
         );
+    }
+
+    /// The field `parent` of a site as an export of `generator` has it.
+    fn parent(generator: &str, field: Value) -> ApiBundle {
+        let body = json!({ "json": { "parent": field } });
+        let mut bundle = bundle_with(SITE, vec![with(item(3), "/command/body", body)]);
+        bundle.generator = generator.to_owned();
+        bundle
+    }
+
+    /// An export of Rever 0.3.8 has the first type of a field alone. That the new one names
+    /// more is no change of the site.
+    #[rstest]
+    #[case::one_of_the_types("rever 0.3.8", flag("int"), &["int", "null"], None)]
+    #[case::a_null_was_written_as_a_string("rever 0.3.8", flag("string"), &["int", "null"], None)]
+    #[case::a_field_that_was_only_null("rever 0.3.8", flag("string"), &["null"], None)]
+    #[case::another_type(
+        "rever 0.3.8",
+        flag("bool"),
+        &["int", "null"],
+        Some("flag type: json --parent number or null, was boolean")
+    )]
+    #[case::an_export_of_the_client_tab_without_a_version("", flag("int"), &["int", "null"], None)]
+    #[case::two_exports_that_name_every_type(
+        "rever 0.3.9",
+        flag("int"),
+        &["int", "null"],
+        Some("flag type: json --parent number or null, was number")
+    )]
+    fn an_older_export_that_names_one_type_shows_no_change(
+        #[case] generator: &str,
+        #[case] old: Value,
+        #[case] types: &[&str],
+        #[case] change: Option<&str>,
+    ) {
+        let old = parent(generator, old);
+        let new = json!({ "kind": "int", "required": false, "types": types });
+        let new = parent("rever 0.3.9", new);
+        let expected = change.map_or_else(
+            || ApiDiff {
+                not_called_again: 1,
+                ..ApiDiff::default()
+            },
+            |line| changed(&[line]),
+        );
+        assert_eq!(compare(&old, &new), expected);
+    }
+
+    #[rstest]
+    #[case::an_older_export_has_the_json_alone("rever 0.3.8", true)]
+    #[case::both_would_name_the_form("rever 0.3.9", false)]
+    fn a_form_beside_a_json_body_is_no_new_flag_of_the_site(
+        #[case] generator: &str,
+        #[case] same: bool,
+    ) {
+        let old = parent(generator, flag("string"));
+        let mut new = parent("rever 0.3.9", flag("string"));
+        let body = new.endpoints[0].command.body.as_mut().expect("a body");
+        body.form = body.json.clone();
+        for (old, new) in [(&old, &new), (&new, &old)] {
+            assert_eq!(compare(old, new).is_same(), same);
+        }
     }
 
     #[rstest]

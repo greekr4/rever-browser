@@ -685,6 +685,7 @@ async fn send_variant(
             method: base.method.clone(),
             headers,
             body: Some(new_body),
+            binary_body: base.binary_body.clone(),
         },
         SEND_TIMEOUT,
     )
@@ -715,8 +716,7 @@ async fn send_variant(
                     &RequestSpec {
                         url: stored_url,
                         method: "GET".to_owned(),
-                        headers: Headers::new(),
-                        body: None,
+                        ..RequestSpec::default()
                     },
                     SEND_TIMEOUT,
                 )

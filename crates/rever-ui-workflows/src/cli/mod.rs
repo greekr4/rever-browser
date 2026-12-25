@@ -33,8 +33,8 @@ fn create() -> Workflow {
 pub fn kind() -> WorkflowKind {
     WorkflowKind {
         id: "cli",
-        label: "CLI",
-        description: "Commands compiled from the API calls you actually made.",
+        label: "workflow.kind.cli",
+        description: "workflow.kind.cli.hint",
         create,
         editor: cli_editor::open,
         action_label: None,
@@ -64,7 +64,7 @@ mod tests {
     fn list_has_no_action_button() {
         let kind = kind();
         assert_eq!(kind.id, "cli");
-        assert_eq!(kind.label, "CLI");
+        assert_eq!(kind.label, "workflow.kind.cli");
         assert!(kind.action.is_none());
     }
 }

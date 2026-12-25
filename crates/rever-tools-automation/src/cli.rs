@@ -117,7 +117,7 @@ tool!(
             Some("stop") => ArmAction::Stop,
             _ => ArmAction::List,
         };
-        Ok(pretty(&arm_cli(ctx, action)))
+        Ok(pretty(&arm_cli(ctx, action).await))
     }
 );
 
@@ -137,7 +137,7 @@ tool!(
                 "name": { "description": "Name shown in the Workflows panel", "type": "string" },
                 "site": { "description": "Site slug. Defaults to the host", "type": "string" },
                 "title": { "type": "string" },
-                "baseUrl": { "description": "Origin to keep. Other origins are dropped", "type": "string" },
+                "baseUrl": { "description": "Origin to keep. Other origins are dropped. Without it each command goes to the origin of its own call", "type": "string" },
                 "names": {
                     "description": "Command name per requestId, named for what it does, e.g. { \"123.4\": \"search\" }. Omit for names derived from the path",
                     "type": "object",
@@ -251,7 +251,7 @@ tool!(
     CliRunTool,
     ToolDef::new(
         "cli_run",
-        "Run one saved CLI command inside the logged-in tab. Cookies stay in the tab. Read commands send immediately. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
+        "Run one saved CLI command inside an open tab of its site, with the login there. With no such tab nothing is sent: open the site with browser_tabs first. Cookies stay in the tab. Read commands send immediately. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
         schema(
             json!({
                 "id": cli_id(),
@@ -300,14 +300,14 @@ tool!(
             let matched = result.matched.unwrap_or_else(|| items.len().into());
             out.insert("matched".to_owned(), Value::Number(matched));
             out.insert("items".to_owned(), json!(items));
-            if let Some(note) = result.note.filter(|note| !note.is_empty()) {
-                out.insert("note".to_owned(), json!(note));
-            }
         } else {
             out.insert("body".to_owned(), json!(result.body.unwrap_or_default()));
-            if result.body_cut {
-                out.insert("note".to_owned(), json!(RAW_HTML_NOTE));
-            }
+        }
+        let cut = result.body_cut.then(|| RAW_HTML_NOTE.to_owned());
+        let notes = result.note.into_iter().chain(cut);
+        let notes: Vec<String> = notes.filter(|note| !note.is_empty()).collect();
+        if !notes.is_empty() {
+            out.insert("note".to_owned(), json!(notes.join(" ")));
         }
         Ok(pretty(&out))
     }
@@ -359,14 +359,16 @@ pub fn register(registry: &mut ToolRegistry) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rever_cli_spec::cli_spec::{OUTCOME_UNKNOWN, WRITES_DISABLED};
 
     use super::*;
     use crate::cli_exec::SendResponse;
     use crate::lock;
     use crate::test_support::{
-        FakeBrowser, FakeSender, TestContext, call, call_json, capture, capture_shop, context,
-        context_on,
+        FakeBrowser, FakeSender, Led, TestContext, call, call_json, capture, capture_shop, context,
+        context_on, shop_tab,
     };
 
     /// Compiles the shop's four captured calls and returns the CLI's id.
@@ -380,7 +382,7 @@ mod tests {
     }
 
     async fn shop() -> (TestContext, String) {
-        let ctx = context();
+        let ctx = shop_tab();
         let id = compiled(&ctx).await;
         (ctx, id)
     }
@@ -644,6 +646,22 @@ mod tests {
         assert_eq!(keys, ["status", "body", "note"]);
         assert_eq!(result["note"], RAW_HTML_NOTE);
         assert_eq!(result["body"].as_str().map(str::len), Some(1_500));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_that_was_not_followed_is_named_in_the_note() {
+        let (first, next) = ("https://shop.test/moved", "https://shop.test/logout");
+        let held = true;
+        let ctx = context_on(Arc::new(Led { first, next, held }));
+        capture(&ctx, "moved", "GET", first, |_| {});
+        let saved = json!({ "requestIds": ["moved"], "names": { "moved": "moved" } });
+        let saved = call_json(&CliCompile, &ctx, saved).await;
+        let run = json!({ "id": saved["id"], "command": "moved" });
+        let note = "The site redirects to https://shop.test/logout, and that was not followed.";
+        assert_eq!(
+            call_json(&CliRunTool, &ctx, run).await,
+            json!({ "body": "", "note": note })
+        );
     }
 
     #[tokio::test]

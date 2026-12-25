@@ -20,6 +20,7 @@ impl Tab {
         if other_site(&self.url, &url) {
             self.typed_address = None;
         }
+        self.no_visit &= self.url == url;
         self.url = url;
     }
 }

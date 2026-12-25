@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rever_core::kept_file;
+use rever_core::kept_list::KeptList;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -23,6 +24,11 @@ pub trait Storage {
     /// The name that a save gave to the old file because it could not be read. Told once.
     fn take_set_aside(&self) -> Option<String> {
         None
+    }
+    /// Whether the file was there and could not be read when it was opened. Nobody knows
+    /// what it held, also after a save gave the old file another name.
+    fn opened_unreadable(&self) -> bool {
+        false
     }
 }
 
@@ -66,6 +72,7 @@ impl Storage for MemoryStorage {
 #[derive(Debug)]
 pub struct FileStorage {
     path: PathBuf,
+    opened_unreadable: bool,
     content: Mutex<Content>,
 }
 
@@ -85,12 +92,17 @@ impl FileStorage {
         let path = path.into();
         let read = kept_file::read_json(&path)
             .inspect_err(|error| eprintln!("rever: {}: {error}", path.display()));
+        let opened_unreadable = read.is_err();
         let content = Mutex::new(Content {
-            unreadable: read.is_err(),
+            unreadable: opened_unreadable,
             entries: read.ok().flatten().unwrap_or_default(),
             set_aside: None,
         });
-        Self { path, content }
+        Self {
+            path,
+            opened_unreadable,
+            content,
+        }
     }
 
     fn write(&self, content: &mut Content) -> io::Result<()> {
@@ -137,6 +149,10 @@ impl Storage for FileStorage {
     fn take_set_aside(&self) -> Option<String> {
         lock(&self.content).set_aside.take()
     }
+
+    fn opened_unreadable(&self) -> bool {
+        self.opened_unreadable
+    }
 }
 
 #[derive(Serialize)]
@@ -159,23 +175,61 @@ pub(crate) fn save_persisted<T: Serialize>(
 /// Reads back what `persist` would merge over a store's defaults: the fields
 /// of the stored `state` object. Anything unreadable gives no fields, and so
 /// does a numeric version other than 0 — none of the stores define a
-/// `migrate`, and without one zustand discards the stored state.
+/// `migrate`, and without one zustand discards the stored state. Here it is kept
+/// ([`keep_unread`]), since the next save takes its place.
 pub(crate) fn load_persisted(storage: &dyn Storage, name: &str) -> Map<String, Value> {
     let Some(raw) = storage.get(name) else {
         return Map::new();
     };
-    let Ok(Value::Object(mut envelope)) = serde_json::from_str::<Value>(&raw) else {
-        return Map::new();
+    persisted_state(&raw).unwrap_or_else(|| {
+        keep_unread(storage, name, &raw);
+        Map::new()
+    })
+}
+
+fn persisted_state(raw: &str) -> Option<Map<String, Value>> {
+    let Ok(Value::Object(mut envelope)) = serde_json::from_str::<Value>(raw) else {
+        return None;
     };
     if let Some(Value::Number(version)) = envelope.get("version")
         && version.as_f64() != Some(0.0)
     {
-        return Map::new();
+        return None;
     }
     match envelope.remove("state") {
-        Some(Value::Object(state)) => state,
-        _ => Map::new(),
+        Some(Value::Object(state)) => Some(state),
+        _ => None,
     }
+}
+
+/// The names [`keep_unread`] gives the values it keeps of `key`.
+fn kept_names(key: &str) -> impl Iterator<Item = String> {
+    (1..).map(move |number| format!("{key}.unread-{number}"))
+}
+
+/// Keeps `raw`, the value of `key`, under another name beside it: this version cannot read
+/// it, and the next save of `key` takes its place. A newer version may have written it.
+pub fn keep_unread(storage: &dyn Storage, key: &str, raw: &str) {
+    if matches!(raw.trim(), "" | "null") {
+        return;
+    }
+    // Never over an earlier one, and the same one once.
+    let name = kept_names(key).find(|name| storage.get(name).is_none_or(|kept| kept == raw));
+    let Some(name) = name.filter(|name| storage.get(name).is_none()) else {
+        return;
+    };
+    match storage.set(&name, raw) {
+        Ok(()) => eprintln!("rever: {key} could not be read. It is kept as {name}"),
+        Err(error) => eprintln!("rever: {key} could not be read, nor kept: {error}"),
+    }
+}
+
+/// Removes what [`keep_unread`] kept of `key`: the user cleared it.
+pub(crate) fn forget_unread(storage: &dyn Storage, key: &str) -> io::Result<()> {
+    for name in kept_names(key).take_while(|name| storage.get(name).is_some()) {
+        storage.remove(&name)?;
+    }
+    Ok(())
 }
 
 /// One persisted field, or `None` (keep the default) when it is missing or
@@ -184,19 +238,13 @@ pub(crate) fn field<T: DeserializeOwned>(state: &Map<String, Value>, key: &str) 
     state.get(key).and_then(|value| T::deserialize(value).ok())
 }
 
-/// A persisted array field. Entries that do not have the expected shape are
-/// dropped instead of discarding the whole list with them.
-pub(crate) fn list_field<T: DeserializeOwned>(
+/// A persisted array field, and its entries that do not have the expected shape: the store
+/// saves them with the others.
+pub(crate) fn list_field<T: DeserializeOwned + Serialize>(
     state: &Map<String, Value>,
     key: &str,
-) -> Option<Vec<T>> {
-    let items = state.get(key)?.as_array()?;
-    Some(
-        items
-            .iter()
-            .filter_map(|item| T::deserialize(item).ok())
-            .collect(),
-    )
+) -> (Vec<T>, KeptList) {
+    KeptList::read_field(state.get(key))
 }
 
 #[cfg(test)]
@@ -267,6 +315,7 @@ mod tests {
             storage.set("c", "3").unwrap();
             assert_eq!(storage.take_set_aside(), None);
             let reopened = FileStorage::open(&path);
+            assert!(storage.opened_unreadable() && !reopened.opened_unreadable());
             assert_eq!(reopened.get("b").as_deref(), Some("2"));
             assert_eq!(reopened.get("c").as_deref(), Some("3"));
         }
@@ -346,7 +395,37 @@ mod tests {
         let state = load_persisted(&storage, "k");
         assert_eq!(field::<bool>(&state, "collapsed"), None);
         assert_eq!(field::<bool>(&state, "missing"), None);
-        assert_eq!(list_field::<u32>(&state, "items"), Some(vec![1, 2]));
-        assert_eq!(list_field::<u32>(&state, "collapsed"), None);
+        assert_eq!(list_field::<u32>(&state, "items").0, [1, 2]);
+        assert!(list_field::<u32>(&state, "collapsed").0.is_empty());
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_kept_beside_the_next_one() {
+        let storage = MemoryStorage::new();
+        let newer = r#"{"state":{"folders":[1]},"version":1}"#;
+        // Every start finds the same one, until something is saved.
+        for _ in 0..2 {
+            storage.set("k", newer).unwrap();
+            assert!(load_persisted(&storage, "k").is_empty());
+        }
+        storage.set("k", "{broken").unwrap();
+        assert!(load_persisted(&storage, "k").is_empty());
+        save_persisted(&storage, "k", &[1]).unwrap();
+        assert_eq!(storage.get("k.unread-1").as_deref(), Some(newer));
+        assert_eq!(storage.get("k.unread-2").as_deref(), Some("{broken"));
+        assert_eq!(storage.get("k.unread-3"), None);
+        // Nothing to keep.
+        for raw in ["", "null", r#"{"state":{},"version":0}"#] {
+            storage.set("empty", raw).unwrap();
+            load_persisted(&storage, "empty");
+            assert_eq!(storage.get("empty.unread-1"), None, "{raw}");
+        }
+
+        forget_unread(&storage, "k").unwrap();
+        assert_eq!(
+            storage.get("k.unread-1").or(storage.get("k.unread-2")),
+            None
+        );
+        assert!(storage.get("k").is_some());
     }
 }

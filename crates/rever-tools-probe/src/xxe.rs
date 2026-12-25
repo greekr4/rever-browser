@@ -26,7 +26,7 @@ use std::time::Duration;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, send};
+use rever_tools_http::{RequestSpec, build_spec_ignoring_body, send};
 use serde_json::{Value, json};
 
 use crate::args::{text, validate};
@@ -302,10 +302,12 @@ impl Tool for XxeProbe {
 
             // One lock: read the base spec. Drop it before any send so the store
             // is not held across awaits.
-            let base = {
+            let (base, whole_body) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                match build_request_spec(&store, Some(&request_id), None) {
-                    Ok(spec) => spec,
+                let stored = store.get(&request_id);
+                let whole_body = stored.map_or(Ok(()), |stored| stored.check_body_is_whole());
+                match build_spec_ignoring_body(&store, &request_id) {
+                    Ok(spec) => (spec, whole_body),
                     Err(error) => return err(error),
                 }
             };
@@ -316,6 +318,14 @@ impl Tool for XxeProbe {
                 .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
                 .map(|(_, value)| value.clone());
             let is_xml = is_xml_endpoint(content_type.as_deref(), base.body.as_deref());
+            // The start of a body tells whether it is XML. With none of it left, "accepts no
+            // XML" would be a guess.
+            if !is_xml
+                && base.body.is_none()
+                && let Err(error) = whole_body
+            {
+                return err(error);
+            }
 
             let mut active: Vec<SendView> = Vec::new();
             if want_active && is_xml {

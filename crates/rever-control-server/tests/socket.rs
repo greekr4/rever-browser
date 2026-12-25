@@ -7,14 +7,14 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_control_server::{ServerOptions, start_with};
+use rever_control_server::{ServerOptions, in_tool_call, start_with};
 use rever_tools_api::caller::{AgentId, is_external, sender};
 use rever_tools_api::handoff::{ControlState, USER_HAS_CONTROL};
 use rever_tools_api::tool::{
     BoxFuture, Browser, DialogAnswer, DialogRecord, NoBrowser, PopupReceipt, TabInfo, TabOwner,
-    Tool, ToolContext, ToolDef, ToolRegistry,
+    TabRef, Tool, ToolContext, ToolDef, ToolRegistry,
 };
 use rever_tools_api::utils::{ToolResult, ok};
 use serde_json::{Value, json};
@@ -243,8 +243,15 @@ impl Browser for CancelledConfirm {
                 answer: Some(answer),
                 tab: 1,
                 user_held: false,
+                for_caller: true,
             };
-            Ok((true, vec![dialog]))
+            // One of another agent, answered in the same moment.
+            let other = DialogRecord {
+                message: "Pay the order of somebody else?".to_owned(),
+                for_caller: false,
+                ..dialog.clone()
+            };
+            Ok((true, vec![dialog, other]))
         })
     }
 }
@@ -270,6 +277,8 @@ fn an_outside_agent_is_told_its_confirm_was_cancelled() {
         !note.lines().any(|line| line.starts_with("[popup]")),
         "{reply}"
     );
+    // It did not cause the dialog of another agent, so it is not told to repeat that action.
+    assert!(!reply.to_string().contains("somebody else"), "{reply}");
     // The app's own agent gets no such note.
     let inside = Fixture::with_browser("ic", ServerOptions::default(), Arc::new(CancelledConfirm));
     let reply = inside.call("browser_click", json!({ "ref": "e1" }));
@@ -335,6 +344,7 @@ impl Browser for HeldPage {
                 answer: Some(answer),
                 tab: 1,
                 user_held: true,
+                for_caller: true,
             };
             Ok((true, vec![dialog]))
         })
@@ -409,6 +419,8 @@ struct UserTabAndPopup {
     popup_told: Mutex<bool>,
     /// Who took the popups last.
     popup_asked_by: Mutex<Option<AgentId>>,
+    /// The tab each call that took the popups had named.
+    popup_asked_in: Mutex<Vec<Option<TabRef>>>,
 }
 
 impl Browser for UserTabAndPopup {
@@ -432,8 +444,9 @@ impl Browser for UserTabAndPopup {
         })
     }
 
-    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+    fn take_popups(&self, tab: Option<TabRef>) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
         *self.popup_asked_by.lock().unwrap() = sender();
+        self.popup_asked_in.lock().unwrap().push(tab);
         Box::pin(async {
             let mut told = self.popup_told.lock().unwrap();
             if std::mem::replace(&mut *told, true) {
@@ -458,13 +471,15 @@ impl Browser for UserTabAndPopup {
     }
 
     fn close_tab(&self, number: u32) -> BoxFuture<'_, Result<(), String>> {
+        let owner = if number == 1 {
+            TabOwner::User
+        } else {
+            TabOwner::Agent
+        };
+        // Who asks counts at the moment of the question, as in the app.
+        let refusal = owner.close_refusal(in_tool_call() && is_external());
         Box::pin(async move {
-            let owner = if number == 1 {
-                TabOwner::User
-            } else {
-                TabOwner::Agent
-            };
-            if let Some(refusal) = owner.close_refusal(is_external()) {
+            if let Some(refusal) = refusal {
                 return Err(refusal.to_owned());
             }
             self.closed.lock().unwrap().push(number);
@@ -473,7 +488,8 @@ impl Browser for UserTabAndPopup {
     }
 }
 
-/// `browser_tabs` reduced to its close action: closes the tab number in `tab`.
+/// `browser_tabs` reduced to two actions: says it opened the tab number in `tab`, or
+/// closes it.
 struct CloseTab;
 
 impl Tool for CloseTab {
@@ -484,6 +500,9 @@ impl Tool for CloseTab {
     fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let number = args["tab"].as_u64().unwrap_or(0) as u32;
+            if args["action"] == "open" {
+                return ok(format!("opened background tab t{number}: https://a.test/"));
+            }
             match ctx.browser.close_tab(number).await {
                 Ok(()) => ok(format!("closed t{number}")),
                 Err(error) => rever_tools_api::utils::err(error),
@@ -543,6 +562,87 @@ fn an_outside_agent_cannot_close_a_user_tab() {
     assert_eq!(*browser.closed.lock().unwrap(), [2]);
 }
 
+/// Asks again until `done`, for what the server does on a thread of its own.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `revb md` asks for this: it may be killed before it closes its tab.
+#[test]
+fn a_temporary_tab_closes_when_its_client_goes_and_a_tab_of_the_user_stays() {
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let browser = Arc::new(UserTabAndPopup::default());
+    let server = tab_server("tmp", browser.clone(), outside);
+    // t1 is the user's by now. t4 was opened to stay.
+    for (number, temporary) in [(4, false), (1, true), (3, true)] {
+        let mut stream = UnixStream::connect(server.url.as_str()).unwrap();
+        let args = json!({ "action": "open", "tab": number });
+        let line = json!({ "token": server.token, "tool": "browser_tabs", "args": args, "temporary": temporary });
+        writeln!(stream, "{line}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply).unwrap();
+        assert!(reply.contains("opened background tab"), "{reply}");
+        assert!(browser.closed.lock().unwrap().is_empty(), "still connected");
+    }
+    wait_until("t3 closes", || !browser.closed.lock().unwrap().is_empty());
+    assert_eq!(*browser.closed.lock().unwrap(), [3]);
+}
+
+/// A wait without an end that counts its starts and its ends.
+struct Endless(&'static str, Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+struct CountsDrop(Arc<AtomicUsize>);
+
+impl Drop for CountsDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Tool for Endless {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(self.0, "Never answers.", json!({ "type": "object" }))
+    }
+
+    fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            let _ended = CountsDrop(self.2.clone());
+            self.1.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        })
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_call_stops_once_its_client_hung_up() {
+    let (started, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut registry = ToolRegistry::default();
+    registry.register(Endless("browser_wait_for", started.clone(), ended.clone()));
+    let context = ToolContext::new(Arc::default(), Arc::new(NoBrowser), data_dir("hup"));
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let server = start_with(Arc::new(registry), Arc::new(context), outside).unwrap();
+    let mut stream = UnixStream::connect(server.url.as_str()).unwrap();
+    let line = json!({ "token": server.token, "tool": "browser_wait_for", "args": {} });
+    writeln!(stream, "{line}").unwrap();
+    wait_until("the call starts", || started.load(Ordering::SeqCst) == 1);
+    // Longer than the time between two looks at the client.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "its client still waits");
+    drop(stream);
+    wait_until("the call stops", || ended.load(Ordering::SeqCst) == 1);
+}
+
 #[test]
 fn an_outside_agent_is_told_its_action_opened_a_popup() {
     let outside = ServerOptions {
@@ -572,6 +672,18 @@ fn an_outside_agent_is_told_its_action_opened_a_popup() {
     // Told once: the next call carries no note.
     let reply = call_on(&server, "browser_click", json!({ "ref": "e1" }));
     assert!(reply["result"]["content"][1].is_null(), "{reply}");
+    // The app learns which tab a call named, also when that tab is closed by then: it
+    // tells of the windows of an agent's tab there.
+    let reply = call_on(
+        &server,
+        "browser_click",
+        json!({ "ref": "e1", "tab": "t5" }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        *browser.popup_asked_in.lock().unwrap(),
+        [None, None, Some(TabRef::Number(5))]
+    );
 }
 
 /// The browser hands a window only to a worker of a scan, and it knows one by the
@@ -982,6 +1094,55 @@ fn writes_socket_and_token_to_endpoint_file() {
     assert_eq!(endpoint["version"], env!("CARGO_PKG_VERSION"));
     drop(fixture.server);
     assert!(!file.exists(), "닫으면 발행한 파일을 지운다");
+}
+
+// The window of an incognito profile had no tools for a user whose home folder has a name of
+// 9 bytes: its data folder is the longest one, and the system refused the socket in it.
+#[test]
+fn a_data_folder_too_deep_for_a_socket_has_a_server_all_the_same() {
+    let fixture = Fixture::new(&"d".repeat(100));
+    let file = fixture.dir.join("control-endpoint.json");
+    let endpoint: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    // revb reads where it is, the app's own agents are told.
+    assert_eq!(endpoint["socket"], fixture.server.url.as_str());
+    let reply = fixture.call("echo", json!({ "text": "hi" }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let socket = PathBuf::from(&fixture.server.url);
+    drop(fixture.server);
+    assert!(!socket.parent().unwrap().exists() && !file.exists());
+}
+
+/// A window that notes what it is asked to show.
+#[derive(Default)]
+struct Shows(Mutex<Vec<Option<String>>>);
+
+impl Browser for Shows {
+    fn show_window<'a>(&'a self, url: Option<&'a str>) -> BoxFuture<'a, Result<(), String>> {
+        self.0.lock().unwrap().push(url.map(str::to_owned));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn a_second_start_shows_the_window_and_an_agent_does_not() {
+    let shows = Arc::new(Shows::default());
+    let outside = ServerOptions {
+        trusted_root: None,
+        ..ServerOptions::default()
+    };
+    let window = Fixture::with_browser("show", outside, shows.clone());
+    for args in [json!({}), json!({ "url": "https://a.test/" })] {
+        assert_eq!(window.call("__show", args)["ok"], true);
+    }
+    let asked = std::mem::take(&mut *shows.0.lock().unwrap());
+    assert_eq!(asked, [None, Some("https://a.test/".to_owned())]);
+
+    // `revb call __show` would open pages in the user's own tabs, past what a scan allows.
+    let revb = json!({ "token": window.server.token, "tool": "__show", "agent": "pid:42:7" });
+    assert_eq!(window.send(&revb.to_string())["ok"], false);
+    let own = Fixture::with_browser("own", ServerOptions::default(), shows.clone());
+    assert_eq!(own.call("__show", json!({}))["ok"], false);
+    assert!(shows.0.lock().unwrap().is_empty());
 }
 
 #[test]

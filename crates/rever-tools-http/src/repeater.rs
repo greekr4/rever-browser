@@ -7,12 +7,14 @@
 //! capture-not-send fence to the in-page fetch automatically; this tool only
 //! adds the up-front scope check, as the TypeScript's `repeaterSendRaw` did.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use rever_scope::own_send::{Outgoing, refusal};
-use rever_scope::scope::{same_origin, scope_block_for_url};
+use rever_scope::scope::{PageFetch, same_origin, scope_block_for_url, site_of};
 use rever_tools_api::caller::is_scans;
-use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
+use rever_tools_api::tool::{BoxFuture, Browser, TabInfo, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ResultStore, ToolResult, err, ok};
 use serde_json::{Value, json};
 
@@ -28,12 +30,14 @@ const TOOL_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// AbortController fires first and frees the connection slot.
 const FETCH_TIMEOUT_MS: u64 = 15_000;
 
-/// fetch refuses to set these; strip them from copied + caller headers so the
-/// page-side fetch doesn't throw. (`credentials:'include'` re-adds Cookie etc.
-/// from the jar.) Mirrors repeater.ts's FORBIDDEN_HEADER_RE.
-fn forbidden_fetch_header(name: &str) -> bool {
+/// Whether the page's `fetch` sends this header as it is given. The browser sets the others
+/// itself (Cookie from its jar, through `credentials: 'include'`), so they are left out of
+/// what the page is asked to send, and the Repeater says so at their rows. The list is the
+/// one of the fetch standard as the engine has it, and User-Agent. Mirrors repeater.ts's
+/// FORBIDDEN_HEADER_RE.
+pub fn page_sends_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    const EXACT: [&str; 19] = [
+    const SET_BY_THE_BROWSER: [&str; 23] = [
         "host",
         "connection",
         "content-length",
@@ -43,7 +47,10 @@ fn forbidden_fetch_header(name: &str) -> bool {
         "keep-alive",
         "te",
         "expect",
+        "cookie",
         "cookie2",
+        "set-cookie",
+        "dnt",
         "date",
         "origin",
         "referer",
@@ -52,9 +59,10 @@ fn forbidden_fetch_header(name: &str) -> bool {
         "accept-encoding",
         "access-control-request-headers",
         "access-control-request-method",
+        "access-control-request-private-network",
         "via",
     ];
-    EXACT.contains(&n.as_str()) || n.starts_with("sec-") || n.starts_with("proxy-")
+    !SET_BY_THE_BROWSER.contains(&n.as_str()) && !n.starts_with("sec-") && !n.starts_with("proxy-")
 }
 
 /// Build the in-page fetch expression. Placeholders are replaced rather than
@@ -74,15 +82,22 @@ pub fn build_eval_expression_with(
     max_body_bytes: usize,
 ) -> String {
     let headers: serde_json::Map<String, Value> = spec
-        .headers
-        .iter()
-        .filter(|(name, _)| !forbidden_fetch_header(name))
+        .sent_headers()
+        .filter(|(name, _)| page_sends_header(name))
         .map(|(name, value)| (name.clone(), json!(value)))
         .collect();
-    let has_body = spec.body.is_some() && spec.method != "GET" && spec.method != "HEAD";
-    let body_line = match &spec.body {
-        Some(body) if has_body => format!("init.body = {}", json_str(body)),
-        _ => String::new(),
+    let body = spec
+        .body_bytes()
+        .map(|bytes| (std::str::from_utf8(bytes), bytes));
+    let body_line = match body {
+        _ if spec.method == "GET" || spec.method == "HEAD" => String::new(),
+        None => String::new(),
+        Some((Ok(text), _)) => format!("init.body = {}", json_str(text)),
+        // A string would leave the page as UTF-8.
+        Some((Err(_), bytes)) => format!(
+            "init.body = Uint8Array.from(atob({}), (c) => c.charCodeAt(0))",
+            json_str(&BASE64.encode(bytes))
+        ),
     };
     TEMPLATE
         .replace("__TIMEOUT__", &FETCH_TIMEOUT_MS.to_string())
@@ -193,6 +208,32 @@ fn outside_spec(
     }
 }
 
+/// The page a request to `url` leaves from: a loaded one of its site, by the sites of cookies.
+/// Any other could read the token of the login, and could not tell whether a write arrived.
+/// A page of the very address needs no permission of the site, so it goes first. Then the tab
+/// of the caller, the one in front, any other. With the id of its tab.
+pub async fn page_of_site(ctx: &ToolContext, url: &str) -> Result<(u64, Arc<dyn Browser>), String> {
+    let tabs = ctx.browser.tabs().await?;
+    let site = site_of(url);
+    let own = |tab: &TabInfo| tab.held || tab.mine();
+    tabs.iter()
+        // A sleeping tab has no id and no page.
+        .filter(|tab| tab.id != 0 && site.is_some() && site_of(&tab.url) == site)
+        .min_by_key(|tab| (!same_origin(&tab.url, url), !own(tab), !tab.active))
+        .and_then(|tab| {
+            let page = ctx.browser.for_tab_number(tab.number);
+            let page = page.or_else(|| tab.active.then(|| ctx.browser.clone()))?;
+            Some((tab.id, page))
+        })
+        .ok_or_else(|| {
+            let origin = reqwest::Url::parse(url)
+                .map_or_else(|_| url.to_owned(), |url| url.origin().ascii_serialization());
+            format!(
+                "Not sent: no tab with a loaded page of this site is open. Open {origin} in a tab and try again."
+            )
+        })
+}
+
 /// Why `modifications` cannot be sent as given: a name `def` does not list. It would be
 /// dropped, and `headers` for `setHeaders` then sends the captured credentials the caller
 /// meant to take out.
@@ -261,7 +302,7 @@ impl Tool for RepeaterSend {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "repeater_send",
-            "Send an HTTP request from the active tab (cookies, TLS, HTTP/2 — behaves like the real browser): replay a captured request (requestId) with optional modifications, OR omit requestId and give modifications.url (+ method/setHeaders/body) to send to a URL that was never captured. Use this instead of curl. The fetch runs in the active tab, so navigate to the target origin first to avoid CORS. Returns status, headers, and body (first 64KB). Forbidden fetch headers (Cookie, Host, User-Agent, Origin, Referer, sec-*) are stripped — Cookie is auto-attached from the browser jar.",
+            "Send an HTTP request from an open tab of its site (cookies, TLS, HTTP/2 — behaves like the real browser): replay a captured request (requestId) with optional modifications, OR omit requestId and give modifications.url (+ method/setHeaders/body) to send to a URL that was never captured. Use this instead of curl. The fetch runs in a loaded page of the target's site, so open one first: without it nothing is sent. A redirect out of the scope is not followed, and the answer says where it led. Returns status, headers, and body (first 64KB). Forbidden fetch headers (Cookie, Host, User-Agent, Origin, Referer, sec-*) are stripped — Cookie is auto-attached from the browser jar.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "requestId from list_requests. Omit to send a fresh request to modifications.url" },
@@ -312,11 +353,18 @@ impl Tool for RepeaterSend {
             {
                 return err(refusal);
             }
+            let (tab, page) = match page_of_site(ctx, &spec.url).await {
+                Ok(found) => found,
+                Err(error) => return err(error),
+            };
             // The page cannot show where a redirect goes, so an outside caller's
             // capture follows none: its headers could reach another origin.
             let expression =
                 build_eval_expression_with(&spec, !(external && carried), TOOL_BODY_BYTES);
-            match ctx.browser.evaluate(&expression).await {
+            let fetch = PageFetch::new(tab, &spec.url);
+            let answer = page.evaluate(&expression).await;
+            // What the page got then is no answer of the site.
+            match fetch.stopped().map_or(answer, Err) {
                 Ok(mut response) => {
                     // As replay_request does, and before the cut: what is kept to read on
                     // is masked too.
@@ -355,29 +403,27 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect::<Headers>(),
             body: body.map(str::to_owned),
+            binary_body: None,
         }
     }
 
     #[test]
-    fn detects_forbidden_headers() {
+    fn a_page_sends_no_header_the_browser_sets_itself() {
         for h in [
             "Host",
+            "Cookie",
             "cookie2",
+            "Origin",
+            "referer",
             "User-Agent",
             "Sec-Fetch-Mode",
             "Proxy-Authorization",
             "accept-encoding",
         ] {
-            assert!(forbidden_fetch_header(h), "{h} should be forbidden");
+            assert!(!page_sends_header(h), "{h} is the browser's");
         }
-        for h in [
-            "Accept",
-            "Authorization",
-            "Cookie",
-            "Content-Type",
-            "X-Custom",
-        ] {
-            assert!(!forbidden_fetch_header(h), "{h} should be allowed");
+        for h in ["Accept", "Authorization", "Content-Type", "X-Custom"] {
+            assert!(page_sends_header(h), "{h} goes as it is given");
         }
     }
 
@@ -491,10 +537,101 @@ mod tests {
         assert!(tool.contains("total > 4194304") && !tool.contains("65536"));
     }
 
+    fn tab(number: u32, url: &str, active: bool) -> TabInfo {
+        TabInfo {
+            url: url.to_owned(),
+            id: 900_070 + u64::from(number),
+            number,
+            active,
+            ..TabInfo::default()
+        }
+    }
+
+    /// Open tabs whose site sends `/moved` on to another one, which the request hook holds,
+    /// and the numbers of those that ran a script.
+    #[derive(Default)]
+    struct Tabs {
+        open: Vec<TabInfo>,
+        number: u32,
+        ran: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl Browser for Tabs {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            Box::pin(async { Ok(self.open.clone()) })
+        }
+
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            Some(Arc::new(Self {
+                number,
+                ran: self.ran.clone(),
+                ..Self::default()
+            }))
+        }
+
+        fn evaluate<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            self.ran.lock().unwrap().push(self.number);
+            let (first, next) = ("https://api.test/moved", "https://files.test/b?key=made-up");
+            let id = tab(self.number, "", false).id;
+            let moved = script.contains(first)
+                && rever_scope::scope::stops_page_fetch(Some(id), first, next, true);
+            let status = if moved { 204 } else { 200 };
+            Box::pin(async move { Ok(json!({ "status": status, "body": "" })) })
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_request_leaves_from_a_page_of_its_site_and_says_where_a_held_redirect_led() {
+        let _serial = crate::send::tests::serial();
+        let send = async |open: Vec<TabInfo>, url: &str| {
+            let page = Arc::new(Tabs {
+                open,
+                ..Tabs::default()
+            });
+            let ctx = ToolContext::new(Arc::default(), page.clone(), std::env::temp_dir());
+            let args = json!({ "modifications": { "url": url } });
+            let result = RepeaterSend.call(&ctx, args).await;
+            let Some(rever_tools_api::utils::Content::Text { text }) = result.content.first()
+            else {
+                panic!("no text");
+            };
+            let ran = page.ran.lock().unwrap().clone();
+            (text.clone(), ran)
+        };
+        let news = || tab(1, "https://news.test/today", true);
+        let behind = || tab(2, "https://api.test/docs", false);
+        // Not from the page in front, which is of another site.
+        let (text, ran) = send(vec![news(), behind()], "https://api.test/x").await;
+        assert!(
+            text.contains("\"status\": 200") && ran == [2],
+            "{text} {ran:?}"
+        );
+        let asleep = TabInfo { id: 0, ..behind() };
+        let (text, ran) = send(vec![news(), asleep], "https://api.test/x").await;
+        assert!(ran.is_empty() && !text.contains("news.test"), "{text}");
+        assert!(text.contains("Open https://api.test in a tab"), "{text}");
+
+        let (text, ran) = send(vec![news(), behind()], "https://api.test/moved").await;
+        let said: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((ran, &said["status"]), (vec![2], &json!(0)));
+        assert_eq!(
+            said["error"],
+            "The site redirects to https://files.test/b, and that was not followed."
+        );
+    }
+
     /// Answers every script with one response, as the page's `fetch` would, and counts them.
     struct Answers(Value, std::sync::atomic::AtomicUsize);
 
-    impl rever_tools_api::tool::Browser for Answers {
+    impl Browser for Answers {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            Box::pin(async { Ok(vec![tab(1, "https://allowed.test/", true)]) })
+        }
+
         fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(self.0.clone()) })
@@ -672,5 +809,10 @@ mod tests {
         assert!(!get.contains("init.body"));
         let post = build_eval_expression(&spec("POST", Some("x=1"), &[]));
         assert!(post.contains("init.body = \"x=1\""));
+        // A string leaves the page as UTF-8, so the bytes of an upload go as bytes.
+        let upload = spec("POST", None, &[]).with_bytes(b"\x89P\xff".to_vec());
+        let upload = build_eval_expression(&upload);
+        let bytes = "init.body = Uint8Array.from(atob(\"iVD/\"), (c) => c.charCodeAt(0))";
+        assert!(upload.contains(bytes), "{upload}");
     }
 }

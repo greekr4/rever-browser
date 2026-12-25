@@ -102,7 +102,8 @@ impl Render for Tooltip {
 impl Render for BookmarkBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bookmarks = self.store.read(cx).bookmarks();
-        if bookmarks.is_empty() {
+        let unread = self.store.read(cx).unread();
+        if bookmarks.is_empty() && unread.is_empty() {
             // On by default and empty, the bar must still be a visible strip: a blank
             // `Empty` has no height, so toggling it (Cmd+Shift+B) would look like nothing
             // happened. A faint hint keeps the same height as a bar of chips and shows
@@ -158,6 +159,24 @@ impl Render for BookmarkBar {
             f32::from(line.width)
         };
 
+        // What cannot be read is still saved, so it keeps a place in the bar.
+        let unread = unread.into_iter().enumerate().map(|(index, name)| {
+            let says = |key| self.lang.t(key).replace("{name}", &name);
+            div()
+                .id(("bookmark-unread", index))
+                .debug_selector(|| format!("bookmark-unread-{index}"))
+                .h(px(24.0))
+                .px(px(8.0))
+                .flex()
+                .flex_none()
+                .items_center()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(theme.text_dim)
+                .tooltip(tooltip(says("kept.unread").into()))
+                .child(says("kept.unreadShort"))
+                .into_any_element()
+        });
         let chips: Vec<AnyElement> = bookmarks
             .iter()
             .enumerate()
@@ -254,6 +273,7 @@ impl Render for BookmarkBar {
             .pb(px(4.0))
             .overflow_x_scroll()
             .children(chips)
+            .children(unread)
             .into_any_element()
     }
 }
@@ -310,7 +330,7 @@ mod tests {
 #[cfg(test)]
 mod view_tests {
     use super::*;
-    use crate::storage::MemoryStorage;
+    use crate::storage::{MemoryStorage, Storage};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     fn open<'a>(
@@ -331,6 +351,19 @@ mod view_tests {
             move |_, cx| BookmarkBar::new(store, Lang::En, ThemeMode::Light, cx)
         });
         (store, bar, cx)
+    }
+
+    #[gpui::test]
+    fn a_bookmark_that_cannot_be_read_has_a_place_in_the_bar(cx: &mut TestAppContext) {
+        let mut storage = MemoryStorage::default();
+        let list = r#"{"state":{"bookmarks":[{"id":7,"title":"Work"}]}}"#;
+        storage.set(crate::bookmarks::STORAGE_KEY, list);
+        let store = cx.new(|_| BookmarksStore::new(Box::new(storage)));
+        let (_, cx) = cx.add_window_view({
+            move |_, cx| BookmarkBar::new(store, Lang::En, ThemeMode::Light, cx)
+        });
+        assert!(cx.debug_bounds("bookmark-unread-0").is_some());
+        assert!(cx.debug_bounds("bookmark-chip-0").is_none());
     }
 
     fn center(selector: &'static str, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {

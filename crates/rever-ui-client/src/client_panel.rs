@@ -74,17 +74,19 @@ fn dragged_width(x: f32, room: f32, rest: f32) -> f32 {
 
 /// What the shelf asks of the app: the transport its editor sends through
 /// ([`RepeaterSender::send_raw`]), which is this process and not the page, so no CORS
-/// rule applies and the captured session headers go out as typed.
+/// rule applies and the captured session headers go out as typed. It writes `Host`,
+/// `Content-Length` and a few more itself ([`RepeaterSender::sends_header`]), so a captured
+/// request is loaded without them: an edit to one would change nothing.
 pub trait ClientHost: RepeaterSender {
-    /// Whether the transport sends a request header as typed. It writes `Host`,
-    /// `Content-Length` and a few more itself, so the editor leaves those out: an edit
-    /// to one would change nothing.
-    fn sends_header(&self, name: &str) -> bool;
-
     /// The folder an export is written under. The app keeps its reports in
     /// `~/Downloads`, and an export goes to a folder of its own in it.
     fn exports_dir(&self) -> PathBuf {
         rever_api_export::folder::default_root()
+    }
+
+    /// Who signs an export, `rever 0.3.9`. Empty for a host without a version.
+    fn generator(&self) -> String {
+        String::new()
     }
 
     /// Shows `path` where the user keeps files, selected in its folder. Finder on
@@ -140,6 +142,7 @@ fn editor_request(request: &ShelfRequest) -> RepeaterRequestSpec {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
         body: request.body.clone(),
+        body_base64: request.body_base64,
     }
 }
 
@@ -149,6 +152,7 @@ fn shelf_request(request: &RepeaterRequestSpec) -> ShelfRequest {
         method: request.method.clone(),
         headers: request.headers.entries().iter().cloned().collect(),
         body: request.body.clone(),
+        body_base64: request.body_base64,
     }
 }
 
@@ -187,7 +191,12 @@ fn parameter_rows(command: &CliCommand) -> Vec<(&'static str, &str, String, bool
     .into_iter()
     .flat_map(|(place, fields)| {
         fields.into_iter().flatten().map(move |(name, param)| {
-            (place, name.as_str(), param.kind.to_string(), param.required)
+            (
+                place,
+                name.as_str(),
+                param.seen().to_string(),
+                param.required,
+            )
         })
     })
     .chain(messages)
@@ -337,7 +346,14 @@ impl ClientPanel {
 
     /// "Save request": keeps the request now in the editor, values included.
     fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.editor_store.read(cx).active().map(shelf_request) else {
+        let editor = self.editor_store.read(cx);
+        // Saved without its body it would be another request, and nothing would say so.
+        if let Some(why) = editor.missing_body() {
+            self.notice = Some(Notice::NotSaved(why.to_owned()));
+            cx.notify();
+            return;
+        }
+        let Some(request) = editor.active().map(shelf_request) else {
             return;
         };
         let saved = self.store.update(cx, |store, cx| {
@@ -363,7 +379,8 @@ impl ClientPanel {
             return;
         };
         let rever = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rever"));
-        let mut export = Export::of_site(&site, now_ms(), &self.host.exports_dir(), &rever);
+        let (generator, dir) = (self.host.generator(), self.host.exports_dir());
+        let mut export = Export::of_site(&site, generator, now_ms(), &dir, &rever);
         if let Ok(traffic) = self.traffic.lock() {
             let rows = traffic.live_snapshot();
             export.note_released(released_count(
@@ -404,6 +421,12 @@ impl ClientPanel {
             method: row.method.clone(),
             request_headers: row.request_headers.as_ref().map(sent),
             request_post_data: row.request_post_data.clone(),
+            request_post_data_base64: row.request_post_data_base64,
+            // The row says more of its body than this copy could.
+            request_post_data_truncated: row.check_body_is_whole().is_err().then_some(true),
+            // An answer of the fence says that a request without a body had none.
+            status: row.status,
+            let_go: row.let_go,
             ..StoredRequest::default()
         })
     }
@@ -742,7 +765,14 @@ impl ClientPanel {
                             .gap(px(8.0))
                             .child(cell(44.0, self.lang.t(place).into(), theme.text_dim))
                             .child(div().flex_1().min_w_0().truncate().child(name))
-                            .child(cell(48.0, kind.into(), theme.text_2))
+                            .child(
+                                // As wide as it is: a field can have several types.
+                                div()
+                                    .min_w(px(48.0))
+                                    .flex_none()
+                                    .text_color(theme.text_2)
+                                    .child(kind),
+                            )
                             .when(required, |row| {
                                 row.child(
                                     div()
@@ -888,6 +918,7 @@ impl ClientPanel {
             })
             .replace("{n}", &site.endpoints.len().to_string());
         let groups = site.grouped(self.search.read(cx).text());
+        let unread = self.store.read(cx).unread();
         Self::column(widths.1, theme)
             .child(
                 div()
@@ -942,6 +973,11 @@ impl ClientPanel {
                             .child(self.search.clone()),
                     ),
             )
+            .when(!unread.is_empty(), |column| {
+                let says = self.lang.t("kept.unread");
+                let says = says.replace("{name}", &unread.join("”, “"));
+                column.child(Self::note("client-unread", says, theme.text_dim))
+            })
             .when(self.skeleton && picked.is_some(), |column| {
                 column.child(Self::note(
                     "client-skeleton",
@@ -1091,7 +1127,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use rever_api_export::bundle::ApiBundle;
     use rever_core::traffic::RequestPatch;
-    use rever_ui_repeater::RepeaterResponse;
+    use rever_ui_repeater::{RepeaterResponse, Source};
 
     use super::*;
     use crate::shelf_files::ShelfFiles;
@@ -1108,7 +1144,11 @@ mod tests {
     }
 
     impl RepeaterSender for FakeHost {
-        fn send_raw(&self, spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+        fn send_raw(
+            &self,
+            spec: RepeaterRequestSpec,
+            _: Option<&Source>,
+        ) -> Result<RepeaterResponse, String> {
             self.sent.lock().unwrap().push(spec);
             Ok(RepeaterResponse {
                 status: 200,
@@ -1116,13 +1156,13 @@ mod tests {
                 ..RepeaterResponse::default()
             })
         }
-    }
 
-    impl ClientHost for FakeHost {
         fn sends_header(&self, name: &str) -> bool {
             !name.eq_ignore_ascii_case("host")
         }
+    }
 
+    impl ClientHost for FakeHost {
         fn exports_dir(&self) -> PathBuf {
             self.exports_dir.clone()
         }
@@ -1334,6 +1374,30 @@ mod tests {
         open_with(cx, patches, None, Arc::default())
     }
 
+    #[gpui::test]
+    fn an_endpoint_that_cannot_be_read_is_named_with_the_others(cx: &mut TestAppContext) {
+        let dir = temp_dir("unread");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shelf = rever_cli_spec::shelf::Shelf::default();
+        let call = rever_cli_spec::cli_spec::CapturedCall {
+            request_id: "1".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://api.test/users".to_owned(),
+            status: Some(200),
+            ..Default::default()
+        };
+        shelf.ingest(&[call], 1_000);
+        let mut site = serde_json::to_value(&shelf.sites()[0]).unwrap();
+        let newer = serde_json::json!({ "command": { "name": "stream-all" } });
+        site["endpoints"].as_array_mut().unwrap().push(newer);
+        std::fs::write(dir.join("https_api.test.json"), site.to_string()).unwrap();
+        let files = Some(ShelfFiles::new(&dir));
+        let mut stage = open_with(cx, vec![], files, Arc::default());
+        assert!(stage.shown("client-unread"));
+        let names = stage.store.read_with(stage.cx, |store, _| store.unread());
+        assert_eq!(names, ["stream-all"]);
+    }
+
     /// The panel over `patches`, exporting into `dir`.
     fn open_exporting(
         cx: &mut TestAppContext,
@@ -1472,6 +1536,38 @@ mod tests {
         );
     }
 
+    /// The capture kept a part of the body. Neither Send nor Save takes it for the request.
+    #[gpui::test]
+    fn a_call_whose_body_was_cut_is_not_sent_and_not_saved_without_one(cx: &mut TestAppContext) {
+        let mut cut = users_call();
+        cut.request_post_data = Some(r#"{"name":"Mi"#.to_owned());
+        cut.request_post_data_truncated = Some(true);
+        let mut stage = open(cx, vec![cut]);
+        stage.click("client-endpoint-post-users");
+        assert!(stage.shown("repeater-body-cut"));
+        stage.click("repeater-send");
+        stage.click("client-save");
+        assert!(stage.host.sent.lock().unwrap().is_empty());
+        assert!(stage.shown("repeater-error") && stage.shown("client-notice"));
+        let saved = |stage: &mut Stage<'_>| {
+            let count = |store: &ClientStore, _: &gpui::App| store.sites()[0].saved.len();
+            stage.store.read_with(stage.cx, count)
+        };
+        assert_eq!(saved(&mut stage), 0);
+
+        stage.editor_store.update(stage.cx, |store, cx| {
+            let mut request = store.active().cloned().unwrap();
+            request.body = Some(r#"{"name":"Mina"}"#.to_owned());
+            store.set_active(request);
+            cx.notify();
+        });
+        stage.cx.run_until_parked();
+        stage.click("repeater-send");
+        stage.click("client-save");
+        assert_eq!(stage.host.sent.lock().unwrap().len(), 1);
+        assert_eq!(saved(&mut stage), 1);
+    }
+
     #[gpui::test]
     fn send_hands_the_edited_request_to_the_host_transport(cx: &mut TestAppContext) {
         let mut stage = open(cx, vec![users_call()]);
@@ -1605,6 +1701,7 @@ mod tests {
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect(),
             body: None,
+            body_base64: false,
         };
         assert_eq!(
             masked_credentials(&request),
@@ -1816,6 +1913,7 @@ mod tests {
                         method: "GET".to_owned(),
                         headers: Default::default(),
                         body: None,
+                        body_base64: false,
                     },
                     6_000,
                 )

@@ -242,9 +242,12 @@ pub fn compile_rules<R: HasUrlPattern>(rules: Vec<R>) -> Vec<CompiledRule<R>> {
 }
 
 /// First rule whose pattern matches `url`, or None.
-pub fn find_matching_rule<'a, R>(compiled: &'a [CompiledRule<R>], url: &str) -> Option<&'a R> {
+pub fn find_matching_rule<'a, R>(
+    compiled: impl IntoIterator<Item = &'a CompiledRule<R>>,
+    url: &str,
+) -> Option<&'a R> {
     compiled
-        .iter()
+        .into_iter()
         .find(|c| c.re.is_match(url))
         .map(|c| &c.rule)
 }

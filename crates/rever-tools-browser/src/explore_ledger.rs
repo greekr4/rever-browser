@@ -22,6 +22,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use rever_analysis::endpoint_template::template_path;
+use rever_core::endpoint_path::endpoint_path;
 use rever_scope::fence::takes_many_operations;
 use serde_json::Value;
 use url::{Url, form_urlencoded};
@@ -142,7 +143,7 @@ pub fn endpoint_key(method: &str, url: &str) -> Option<String> {
         "{} {}{}",
         method.to_ascii_uppercase(),
         parsed.origin().ascii_serialization(),
-        template_path(parsed.path())
+        endpoint_path(parsed.path())
     ))
 }
 

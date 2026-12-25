@@ -241,14 +241,15 @@ mod tests {
 
     /// Tools whose description this build rewrites. The fixture keeps what
     /// `debugger.ts` registered; these six described Electron's debugger and are
-    /// wrong here (a breakpoint freezes the tab).
-    const REWRITTEN_DESCRIPTIONS: [&str; 6] = [
+    /// wrong here (a breakpoint freezes the tab). `intercept_add` says how long it holds.
+    const REWRITTEN_DESCRIPTIONS: [&str; 7] = [
         "bp_add",
         "bp_eval_in_frame",
         "bp_resume",
         "bp_step_into",
         "bp_step_out",
         "bp_step_over",
+        "intercept_add",
     ];
 
     #[test]

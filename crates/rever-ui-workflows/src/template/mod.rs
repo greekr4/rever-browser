@@ -45,11 +45,11 @@ fn action(workflow: &Workflow) -> Result<WorkflowAction, String> {
 pub fn kind() -> WorkflowKind {
     WorkflowKind {
         id: "template",
-        label: "Template",
-        description: "Reusable prompt inserted into the agent chat input.",
+        label: "workflow.kind.template",
+        description: "workflow.kind.template.hint",
         create,
         editor: template_editor::open,
-        action_label: Some("Use"),
+        action_label: Some("template.use"),
         action: Some(action),
     }
 }
@@ -82,8 +82,8 @@ mod tests {
     fn kind_name_and_action_label() {
         let kind = kind();
         assert_eq!(kind.id, "template");
-        assert_eq!(kind.label, "Template");
-        assert_eq!(kind.action_label, Some("Use"));
+        assert_eq!(kind.label, "workflow.kind.template");
+        assert_eq!(kind.action_label, Some("template.use"));
         assert!(kind.action.is_some());
     }
 

@@ -15,6 +15,7 @@ use rever_agent::acp_models::model_state_from_session;
 use rever_agent::agent_env::agent_env;
 use rever_agent::claude_cli::ClaudeCliFinder;
 use rever_chat_core::acp_permission::RequestPermissionResponse;
+use rever_chat_core::format_error::unfinished;
 use rever_tool_profile::risky_tools::allow_once_option;
 use serde_json::{Value, json};
 
@@ -87,8 +88,8 @@ struct AcpState {
     model: Option<String>,
     model_config_id: Option<String>,
     tool_names: HashMap<String, String>,
-    /// The chat's auto-approve setting. A session that is not told of it (a step of a
-    /// workflow) keeps the mode the agent starts in.
+    /// The chat's auto-approve setting. With it on the session keeps the mode the agent
+    /// starts in.
     auto_approve: bool,
     /// The modes the agent offered when the session opened, with the one it started in.
     modes: Value,
@@ -205,7 +206,7 @@ impl AcpState {
             (Some("session/request_permission"), Some(id)) => {
                 let params = &message["params"];
                 let reply = |id: &Value, outcome: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } });
-                if !line_runs_without_asking(params) {
+                if !line_runs_without_asking(params, self.auto_approve) {
                     let (outbox, id) = (self.outbox.clone(), id.clone());
                     events.push(AgentEvent::Permission(PermissionAsk {
                         request: params.clone(),
@@ -318,9 +319,11 @@ impl AcpState {
             self.session_id = Some(session_id);
         } else if id.is_some() && id == self.prompt_id {
             self.prompt_id = None;
-            events.push(match failure {
-                Some(error) => AgentEvent::Failed(error),
-                None => AgentEvent::Done,
+            let reason = message["result"]["stopReason"].as_str();
+            events.push(match (failure, reason.and_then(unfinished)) {
+                (Some(error), _) => AgentEvent::Failed(error),
+                (None, Some(why)) => AgentEvent::Unfinished(why.to_owned()),
+                (None, None) => AgentEvent::Done,
             });
         } else if let Some(mode) = id.and_then(|id| self.mode_requests.remove(&id))
             && let Some(error) = failure
@@ -458,6 +461,11 @@ impl ChatAgent for AcpSession {
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), String> {
+        // The picker's own name for "whatever the agent is set to", which no agent knows. A
+        // new session starts with that model.
+        if model == "default" {
+            return Err("only a new session goes back to the agent's own model".to_owned());
+        }
         self.state.model = Some(model.to_owned());
         let Some(session_id) = self.state.session_id.clone() else {
             return Ok(());
@@ -533,6 +541,38 @@ mod tests {
         let done =
             json!({ "jsonrpc": "2.0", "id": out[2]["id"], "result": { "stopReason": "end_turn" } });
         assert_eq!(state.handle(&done).1, [AgentEvent::Done]);
+    }
+
+    #[test]
+    fn a_turn_the_agent_stopped_early_is_no_finished_one() {
+        for (reason, end) in [
+            ("end_turn", None),
+            ("cancelled", None),
+            ("max_tokens", Some("the reply hit the output limit")),
+            (
+                "max_turn_requests",
+                Some("the agent reached its limit of steps for one message"),
+            ),
+            ("refusal", Some("the model declined this request")),
+        ] {
+            let mut state = state();
+            let prompt = state.prompt("s1", "hi");
+            let answer =
+                json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": { "stopReason": reason } });
+            let end = end.map_or(AgentEvent::Done, |why| AgentEvent::Unfinished(why.into()));
+            assert_eq!(state.handle(&answer).1, [end], "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_running_session_takes_a_model_and_not_the_pickers_default() {
+        let folder = crate::scan::Scratch::new("acp-default");
+        let mut session =
+            AcpSession::spawn("cat", &[], &[], folder.path(), Some("gpt-6"), || {}).unwrap();
+        assert!(session.set_model("gpt-7").is_ok());
+        // The chat then starts a new session, which leaves the model to the agent.
+        assert!(session.set_model("default").is_err());
+        assert_eq!(session.state.model.as_deref(), Some("gpt-7"));
     }
 
     #[test]
@@ -615,6 +655,28 @@ mod tests {
                 out[0]["result"]["outcome"]["optionId"], "allow_once",
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn on_ask_every_time_codex_asks_before_the_app_does_something() {
+        for (line, does) in [
+            ("revb list", false),
+            ("revb call list_requests '{}'", false),
+            ("revb call cookie_delete '{\"name\":\"a\"}'", true),
+            (
+                "revb call browser_navigate '{\"url\":\"https://a.test/\"}'",
+                true,
+            ),
+        ] {
+            for auto_approve in [false, true] {
+                let mut state = state();
+                state.set_auto_approve(auto_approve);
+                let (out, events) = state.handle(&codex_ask(line));
+                let asked = matches!(events.as_slice(), [AgentEvent::Permission(_)]);
+                assert_eq!(asked, does && !auto_approve, "{line}");
+                assert_eq!(out.is_empty(), asked, "{line}");
+            }
         }
     }
 

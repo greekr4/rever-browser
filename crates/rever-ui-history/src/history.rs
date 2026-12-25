@@ -7,10 +7,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rever_core::kept_list::KeptList;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-use crate::storage::{Storage, decode_list, load_state, save_state};
+use crate::storage::{Storage, decode_list, load_state, save_list};
 
 /// The `name` of the persisted store.
 pub const STORAGE_KEY: &str = "rev:history";
@@ -37,6 +37,8 @@ pub struct NewHistoryEntry {
 
 pub struct HistoryStore {
     entries: Vec<HistoryEntry>,
+    /// The saved ones that cannot be read. They go when the history is cleared.
+    kept: KeptList,
     storage: Box<dyn Storage>,
 }
 
@@ -44,8 +46,12 @@ impl HistoryStore {
     /// Starts from what `storage` holds, as zustand's hydration does. A list longer than
     /// [`MAX_ENTRIES`] is kept whole until the next [`push`](Self::push) trims it.
     pub fn new(storage: Box<dyn Storage>) -> Self {
-        let entries = decode_list(load_state(storage.as_ref(), STORAGE_KEY), "entries");
-        Self { entries, storage }
+        let (entries, kept) = decode_list(load_state(storage.as_ref(), STORAGE_KEY), "entries");
+        Self {
+            entries,
+            kept,
+            storage,
+        }
     }
 
     /// Oldest first.
@@ -108,17 +114,15 @@ impl HistoryStore {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.kept = KeptList::default();
         self.persist();
     }
 
     // Unlike zustand's persist, only a change is written: a page that sets its title
     // over and over rewrote the whole storage file each time.
     fn persist(&mut self) {
-        save_state(
-            self.storage.as_mut(),
-            STORAGE_KEY,
-            json!({ "entries": self.entries }),
-        );
+        let (storage, entries) = (self.storage.as_mut(), &self.entries);
+        save_list(storage, STORAGE_KEY, "entries", entries, &self.kept);
     }
 }
 
@@ -156,6 +160,7 @@ pub(crate) fn new_id(prefix: char, now_ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::storage::{MemoryStorage, SharedStorage};
+    use serde_json::json;
     use std::collections::HashSet;
 
     fn visit(tab_id: &str, url: &str, title: &str) -> NewHistoryEntry {
@@ -412,6 +417,27 @@ mod tests {
                 url: "https://a.test/".into(),
                 ..Default::default()
             }]
+        );
+    }
+
+    #[test]
+    fn a_visit_that_cannot_be_read_stays_until_the_history_is_cleared() {
+        let shared = SharedStorage::default();
+        let newer = json!({ "id": 5, "url": { "host": "a.test" } });
+        let list = json!({ "state": { "entries": [newer] }, "version": 0 });
+        shared.clone().set(STORAGE_KEY, &list.to_string());
+        let mut store = HistoryStore::new(Box::new(shared.clone()));
+        store.push_at(visit("t", "https://b.test/", "B"), 5);
+        assert!(
+            shared
+                .get(STORAGE_KEY)
+                .unwrap()
+                .contains(&newer.to_string())
+        );
+        store.clear();
+        assert_eq!(
+            shared.get(STORAGE_KEY).as_deref(),
+            Some(r#"{"state":{"entries":[]},"version":0}"#)
         );
     }
 

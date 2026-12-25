@@ -110,6 +110,10 @@ pub(crate) mod test_support {
 
     use super::lock;
 
+    /// The scope is one for the process: a test that sets it, or whose sender asks it, waits
+    /// for the others.
+    pub(crate) static SCOPE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A browser that answers from canned values and records what it was asked.
     #[derive(Default)]
     pub(crate) struct FakeBrowser {

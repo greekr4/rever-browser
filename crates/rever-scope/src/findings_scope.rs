@@ -68,7 +68,9 @@ pub struct ExportScope {
 }
 
 /// Scope for finding_export: an explicit `site` wins (the scan knows its target
-/// even when no tab is attached anymore), then the active page's URL. Neither →
+/// even when no tab is attached anymore), as an address or a bare host, and one that
+/// names no host is an error and not the site of another page. Then the active page's
+/// URL. Neither →
 /// error instead of a whole-store dump: the store spans months of sites and a
 /// scopeless export once hit 343KB / 392 findings, which the agent cannot even
 /// ingest.
@@ -80,12 +82,23 @@ pub fn resolve_export_scope(
     if all {
         return ExportScope::default();
     }
-    match origin_of(site).or_else(|| origin_of(active_url)) {
-        Some(scope) => ExportScope {
+    let given = site.filter(|site| !site.trim().is_empty());
+    let scope = match given {
+        Some(site) => origin_of(given).or_else(|| canonical_origin_key(scope_key(site).as_deref())),
+        None => origin_of(active_url),
+    };
+    match (scope, given) {
+        (Some(scope), _) => ExportScope {
             scope: Some(scope),
             error: None,
         },
-        None => ExportScope {
+        (None, Some(site)) => ExportScope {
+            scope: None,
+            error: Some(format!(
+                "no scope: site \"{site}\" names no host. Pass the scanned URL (e.g. site: \"http://localhost:1337\") or all=true."
+            )),
+        },
+        (None, None) => ExportScope {
             scope: None,
             error: Some(
                 "no scope: pass site with the scanned URL (e.g. site: \"http://localhost:1337\") or all=true — otherwise I cannot tell which site the report covers."
@@ -258,6 +271,25 @@ mod tests {
                 false
             ),
             scoped("arqoven.com")
+        );
+    }
+
+    #[test]
+    fn a_bare_host_is_a_site_and_what_names_none_is_an_error() {
+        let tab = Some("http://other:8080/");
+        for (site, key) in [
+            ("arqoven.com", "arqoven.com"),
+            ("127.0.0.1:1337", "localhost:1337"),
+            ("\u{d55c}\u{ae00}.kr", "xn--bj0bj06e.kr"),
+            ("", "other"),
+        ] {
+            assert_eq!(resolve_export_scope(Some(site), tab, false), scoped(key));
+        }
+        let none = resolve_export_scope(Some("about:blank"), tab, false);
+        assert_eq!(none.scope, None);
+        assert!(
+            none.error
+                .is_some_and(|error| error.contains("about:blank"))
         );
     }
 

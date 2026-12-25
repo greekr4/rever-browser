@@ -7,6 +7,7 @@
 use std::io;
 use std::rc::Rc;
 
+use rever_core::kept_list::KeptList;
 use rever_ui_state::Storage;
 use serde_json::{Value, json};
 
@@ -18,23 +19,32 @@ pub const MAX_WORKFLOWS: usize = 200;
 
 pub struct WorkflowsStore {
     workflows: Vec<Workflow>,
+    /// The entries that are no workflow this version can read.
+    kept: KeptList,
     storage: Rc<dyn Storage>,
 }
 
 impl WorkflowsStore {
     /// Starts from what `storage` holds, as zustand's hydration does: unreadable JSON
     /// and a numeric version other than 0 (there is no `migrate`) give an empty list.
-    /// An entry that is not a workflow is skipped rather than losing the list with it.
+    /// An entry that is not a workflow stays in the storage ([`Self::unread`]).
     pub fn new(storage: Rc<dyn Storage>) -> Self {
+        let (workflows, kept) = load(storage.as_ref());
         Self {
-            workflows: load(storage.as_ref()),
+            workflows,
+            kept,
             storage,
         }
     }
 
     /// Read the list again: something else (the agent's macro tools) wrote the storage.
     pub fn reload(&mut self) {
-        self.workflows = load(self.storage.as_ref());
+        (self.workflows, self.kept) = load(self.storage.as_ref());
+    }
+
+    /// The names of the saved entries that cannot be read. They are saved with the others.
+    pub fn unread(&self) -> Vec<String> {
+        self.kept.unread()
     }
 
     /// Newest first.
@@ -42,18 +52,28 @@ impl WorkflowsStore {
         &self.workflows
     }
 
+    /// Whether the workflow `id` can be saved: it is in the list, or a new one fits.
+    pub fn has_room_for(&self, id: &str) -> bool {
+        self.workflows.len() < MAX_WORKFLOWS || self.workflows.iter().any(|w| w.id == id)
+    }
+
     /// Insert or replace by id, keeping the list newest-first. The list is changed
-    /// even when the write fails (`setItem` throwing), as with `persist`.
+    /// even when the write fails (`setItem` throwing), as with `persist`. A new workflow
+    /// that does not fit is an error and changes nothing.
     pub fn upsert(&mut self, workflow: Workflow) -> io::Result<()> {
         self.upsert_at(workflow, now_ms())
     }
 
     /// [`upsert`](Self::upsert) with the clock passed in.
     pub fn upsert_at(&mut self, mut workflow: Workflow, now_ms: u64) -> io::Result<()> {
+        if !self.has_room_for(&workflow.id) {
+            return Err(io::Error::other(format!(
+                "there are {MAX_WORKFLOWS} saved workflows already"
+            )));
+        }
         self.workflows.retain(|other| other.id != workflow.id);
         workflow.updated_at = now_ms;
         self.workflows.insert(0, workflow);
-        self.workflows.truncate(MAX_WORKFLOWS);
         self.persist()
     }
 
@@ -64,34 +84,23 @@ impl WorkflowsStore {
 
     // zustand's persist writes after every `set`, including one that changes nothing.
     fn persist(&self) -> io::Result<()> {
-        let envelope = json!({ "state": { "workflows": self.workflows }, "version": 0 });
+        let workflows = self.kept.write(&self.workflows)?;
+        let envelope = json!({ "state": { "workflows": workflows }, "version": 0 });
         self.storage.set(STORAGE_KEY, &envelope.to_string())
     }
 }
 
-fn load(storage: &dyn Storage) -> Vec<Workflow> {
-    let Some(raw) = storage.get(STORAGE_KEY) else {
-        return Vec::new();
-    };
-    let Ok(Value::Object(mut envelope)) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
+fn load(storage: &dyn Storage) -> (Vec<Workflow>, KeptList) {
+    let envelope = storage
+        .get(STORAGE_KEY)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_default();
     if let Some(Value::Number(version)) = envelope.get("version")
         && version.as_f64() != Some(0.0)
     {
-        return Vec::new();
+        return Default::default();
     }
-    let Some(Value::Array(items)) = envelope
-        .get_mut("state")
-        .and_then(|state| state.get_mut("workflows"))
-        .map(Value::take)
-    else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value(item).ok())
-        .collect()
+    KeptList::read_field(envelope.pointer("/state/workflows"))
 }
 
 #[cfg(test)]
@@ -161,16 +170,20 @@ mod tests {
     }
 
     #[test]
-    fn drops_oldest_first_beyond_two_hundred() {
+    fn a_new_one_beyond_two_hundred_is_refused_and_none_is_lost() {
         let (_, mut store) = store();
-        for n in 0..=MAX_WORKFLOWS {
+        for n in 0..MAX_WORKFLOWS {
             store
                 .upsert_at(workflow(&format!("w{n}"), "x"), n as u64)
                 .unwrap();
         }
+        assert!(store.upsert_at(workflow("more", "x"), 900).is_err());
         assert_eq!(store.workflows().len(), MAX_WORKFLOWS);
-        assert_eq!(store.workflows()[0].id, "w200");
-        assert_eq!(store.workflows()[MAX_WORKFLOWS - 1].id, "w1");
+        assert_eq!(store.workflows()[MAX_WORKFLOWS - 1].id, "w0");
+        // One of the 200 can still be changed.
+        store.upsert_at(workflow("w0", "y"), 901).unwrap();
+        assert_eq!(store.workflows().len(), MAX_WORKFLOWS);
+        assert_eq!(store.workflows()[0].name, "y");
     }
 
     #[test]
@@ -237,6 +250,35 @@ mod tests {
             storage.set(STORAGE_KEY, raw).unwrap();
             assert_eq!(ids(&WorkflowsStore::new(storage)), ["a", "c"], "{raw}");
         }
+    }
+
+    #[test]
+    fn an_entry_that_is_no_workflow_stays_through_every_change() {
+        let storage = Rc::new(MemoryStorage::new());
+        let newer =
+            json!({ "id": 7, "kind": "graph", "name": "Night run", "data": { "nodes": {} } });
+        let file = json!({
+            "state": { "workflows": [workflow("a", "A"), newer, 5, workflow("b", "B")] },
+            "version": 0
+        });
+        storage.set(STORAGE_KEY, &file.to_string()).unwrap();
+        let mut store = WorkflowsStore::new(storage.clone());
+        assert_eq!(ids(&store), ["a", "b"]);
+        assert_eq!(store.unread(), ["Night run", "#3"]);
+
+        let saved = || {
+            let raw = storage.get(STORAGE_KEY).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["state"]["workflows"].take()
+        };
+        store.remove("no such one").unwrap();
+        assert_eq!(saved(), file["state"]["workflows"]);
+        store.upsert_at(workflow("c", "C"), 10).unwrap();
+        store.remove("a").unwrap();
+        store.remove("b").unwrap();
+        store.remove("c").unwrap();
+        assert_eq!(saved(), json!([newer, 5]));
+        store.reload();
+        assert_eq!(store.unread(), ["Night run", "#2"]);
     }
 
     /// A storage whose writes fail, as `localStorage.setItem` does over quota.

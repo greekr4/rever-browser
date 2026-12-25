@@ -8,7 +8,6 @@ description = "The storage panel: cookies, local and session storage"
 [dependencies]
 gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
-rever-core = { path = "../rever-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # `new URL(origin).hostname` for a new cookie's domain.

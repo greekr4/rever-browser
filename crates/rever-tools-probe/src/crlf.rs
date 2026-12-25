@@ -48,6 +48,7 @@ fn substitute(base: &RequestSpec, payload: &str) -> RequestSpec {
                 body.replace('§', payload)
             }
         }),
+        binary_body: base.binary_body.clone(),
     }
 }
 
@@ -212,6 +213,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect::<Headers>(),
             body: body.map(str::to_owned),
+            binary_body: None,
         }
     }
 

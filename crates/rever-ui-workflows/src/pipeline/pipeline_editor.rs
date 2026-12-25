@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Entity, Rgba, Window, div, prelude::*, px,
 };
+use rever_core::kept_list::KeptList;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::ThemeMode;
@@ -17,24 +18,17 @@ use rever_ui_kit::theme::ThemeMode;
 use super::resolve::resolve_pipeline;
 use super::types::{CondOn, CondOp, PipeCond, PipeNode, PipelineData, node_id};
 use crate::core::registry::{EditorProps, OnChange};
-use crate::core::types::Workflow;
+use crate::core::types::{Workflow, read_list, write_list};
 use crate::host::{BranchTaken, PipeProgress, PipeStatus, ToolInfo, WorkflowHost};
 use crate::js::utf16_prefix;
 use crate::text_area::TextArea;
 use crate::ui::{
     ButtonKind, MONO, SANS, SelectOption, Tokens, area_box, button, field_label, html_text,
-    input_box, new_area, new_input, select, text, tooltip,
+    input_box, new_area, new_input, select, text, tooltip, unread_lines, unread_run,
 };
 
-// Inline English in the component (not dictionary keys), kept as it is there.
-const LOADING_TOOLS: &str = "Loading tools…";
-const SELECT_TOOL: &str = "Select a tool…";
 const TOOL_PLACEHOLDER: &str = r#"{ "url": "https://..." }"#;
-const VARS_LABEL: &str = "Variables (JSON, optional) — reference as {{name}} in tool inputs";
 const VARS_PLACEHOLDER: &str = r#"{ "host": "example.com" }"#;
-const RUN_PIPELINE: &str = "▶ Run pipeline";
-const RUN_HINT: &str = "Runs on the active tab. Branches evaluate the previous tool's result.";
-const EMPTY_PIPELINE: &str = "Pipeline is empty";
 
 // ── The tree ────────────────────────────────────────────────────────────────
 
@@ -146,27 +140,40 @@ fn new_if() -> PipeNode {
 }
 
 /// The line under a tool node while and after it runs.
-pub fn progress_line(progress: &PipeProgress) -> String {
+pub fn progress_line(progress: &PipeProgress, lang: Lang) -> String {
     match progress.status {
-        PipeStatus::Running => "● running…".to_owned(),
+        PipeStatus::Running => format!("● {}", lang.t("workflow.progress.running")),
         PipeStatus::Done => {
             let output = utf16_prefix(progress.output.as_deref().unwrap_or_default(), 200);
-            format!("✓ {}", if output.is_empty() { "done" } else { output })
+            format!(
+                "✓ {}",
+                if output.is_empty() {
+                    lang.t("workflow.progress.done")
+                } else {
+                    output
+                }
+            )
         }
-        PipeStatus::Error => format!("✕ {}", progress.error.as_deref().unwrap_or("failed")),
+        PipeStatus::Error => format!(
+            "✕ {}",
+            progress
+                .error
+                .as_deref()
+                .unwrap_or_else(|| lang.t("workflow.progress.failed"))
+        ),
         PipeStatus::Branch => String::new(),
     }
 }
 
 /// The line under an if node once it has chosen.
-pub fn branch_line(progress: &PipeProgress) -> Option<String> {
+pub fn branch_line(progress: &PipeProgress, lang: Lang) -> Option<String> {
     (progress.status == PipeStatus::Branch).then(|| {
         let taken = match progress.taken {
-            Some(BranchTaken::Then) => "then",
-            Some(BranchTaken::Else) => "else",
-            None => "undefined",
+            Some(BranchTaken::Then) => lang.t("pipeline.then").to_lowercase(),
+            Some(BranchTaken::Else) => lang.t("pipeline.else").to_lowercase(),
+            None => "undefined".to_owned(),
         };
-        format!("→ took “{taken}”")
+        lang.t("pipeline.took").replace("{branch}", &taken)
     })
 }
 
@@ -183,6 +190,22 @@ fn op_name(op: CondOp) -> &'static str {
         CondOp::Equals => "equals",
         CondOp::Matches => "matches",
         CondOp::Always => "always",
+    }
+}
+
+fn on_label(on: CondOn) -> &'static str {
+    match on {
+        CondOn::Output => "pipeline.on.output",
+        CondOn::Error => "pipeline.on.error",
+    }
+}
+
+fn op_label(op: CondOp) -> &'static str {
+    match op {
+        CondOp::Contains => "pipeline.op.contains",
+        CondOp::Equals => "pipeline.op.equals",
+        CondOp::Matches => "pipeline.op.matches",
+        CondOp::Always => "pipeline.op.always",
     }
 }
 
@@ -224,6 +247,8 @@ enum NodeField {
 pub struct PipelineEditor {
     workflow: Workflow,
     data: PipelineData,
+    /// The saved nodes that cannot be read.
+    kept: KeptList,
     on_change: OnChange,
     host: Rc<dyn WorkflowHost>,
     lang: Lang,
@@ -277,6 +302,7 @@ impl PipelineEditor {
         .detach();
 
         let mut editor = Self {
+            kept: read_list::<PipeNode>(&props.workflow.data, "nodes").1,
             workflow: props.workflow,
             data,
             on_change: props.on_change,
@@ -307,7 +333,8 @@ impl PipelineEditor {
 
     /// The nodes or the variables changed: write them into the working copy.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.workflow.data = self.data.to_value();
+        let (data, fields) = (&mut self.workflow.data, self.data.to_value());
+        write_list(data, fields, "nodes", &self.data.nodes, &self.kept);
         self.changed(cx);
     }
 
@@ -429,7 +456,8 @@ impl PipelineEditor {
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
         let nodes = match resolve_pipeline(&self.data.nodes, &self.data.vars) {
-            Ok(nodes) if nodes.is_empty() => Err(EMPTY_PIPELINE.to_owned()),
+            _ if !self.kept.unread().is_empty() => Err(unread_run(&self.kept, self.lang)),
+            Ok(nodes) if nodes.is_empty() => Err(self.lang.t("pipeline.empty").to_owned()),
             other => other,
         };
         let nodes = match nodes {
@@ -543,8 +571,8 @@ impl PipelineEditor {
             .child(
                 // text-transform: uppercase; GPUI has no letter-spacing (0.4px).
                 Self::control_label(t).child(match node {
-                    PipeNode::If { .. } => "IF",
-                    PipeNode::Tool { .. } => "TOOL",
+                    PipeNode::If { .. } => lang.t("pipeline.if"),
+                    PipeNode::Tool { .. } => lang.t("pipeline.tool"),
                 }),
             )
             .child(
@@ -600,7 +628,7 @@ impl PipelineEditor {
             PipeNode::Tool { tool, .. } => {
                 let mut options = Vec::with_capacity(self.tools.len() + 1);
                 if tool.is_empty() {
-                    options.push(SelectOption::new("", SELECT_TOOL));
+                    options.push(SelectOption::new("", lang.t("workflow.selectTool")));
                 }
                 options.extend(
                     self.tools
@@ -649,7 +677,7 @@ impl PipelineEditor {
                     text(11.0)
                         .debug_selector(move || format!("pipe-progress-{id}"))
                         .text_color(color)
-                        .child(html_text(&progress_line(progress)))
+                        .child(html_text(&progress_line(progress, lang)))
                 });
                 card.child(tool_select)
                     .children(input)
@@ -668,7 +696,7 @@ impl PipelineEditor {
                     on_name(cond.on),
                     ON_VALUES
                         .iter()
-                        .map(|on| SelectOption::plain(on_name(*on)))
+                        .map(|on| SelectOption::new(on_name(*on), lang.t(on_label(*on))))
                         .collect(),
                     24.0,
                     t,
@@ -695,7 +723,7 @@ impl PipelineEditor {
                     op_name(cond.op),
                     OP_VALUES
                         .iter()
-                        .map(|op| SelectOption::plain(op_name(*op)))
+                        .map(|op| SelectOption::new(op_name(*op), lang.t(op_label(*op))))
                         .collect(),
                     24.0,
                     t,
@@ -740,13 +768,15 @@ impl PipelineEditor {
                     .child(on_select.w(px(78.0)).flex_none())
                     .child(op_select.w(px(92.0)).flex_none())
                     .children(value);
-                let took = progress.and_then(branch_line).map(|line| {
-                    let id = id.clone();
-                    text(11.0)
-                        .debug_selector(move || format!("pipe-branch-{id}"))
-                        .text_color(t.accent_text)
-                        .child(line)
-                });
+                let took = progress
+                    .and_then(|progress| branch_line(progress, lang))
+                    .map(|line| {
+                        let id = id.clone();
+                        text(11.0)
+                            .debug_selector(move || format!("pipe-branch-{id}"))
+                            .text_color(t.accent_text)
+                            .child(line)
+                    });
 
                 let mut then_path = path.clone();
                 then_path.push((index, Branch::Then));
@@ -755,13 +785,13 @@ impl PipelineEditor {
                 card.child(condition)
                     .children(took)
                     .child(Self::branch(
-                        "THEN",
+                        lang.t("pipeline.then"),
                         t.chip_ok_border,
                         self.render_list(then, &then_path, t, cx),
                         t,
                     ))
                     .child(Self::branch(
-                        "ELSE",
+                        lang.t("pipeline.else"),
                         t.chip_warn_border,
                         self.render_list(otherwise, &else_path, t, cx),
                         t,
@@ -814,7 +844,7 @@ impl PipelineEditor {
                     .child(
                         button(
                             gpui::ElementId::Name(format!("pipe-add-tool-{key}").into()),
-                            "+ Tool",
+                            self.lang.t("pipeline.addTool"),
                             ButtonKind::Plain,
                             has_tools,
                             t,
@@ -828,7 +858,7 @@ impl PipelineEditor {
                     .child(
                         button(
                             gpui::ElementId::Name(format!("pipe-add-if-{key}").into()),
-                            "+ If",
+                            self.lang.t("pipeline.addIf"),
                             ButtonKind::Plain,
                             true,
                             t,
@@ -858,7 +888,7 @@ impl Render for PipelineEditor {
                 .flex_none()
                 .text_color(dim)
                 .italic()
-                .child(LOADING_TOOLS)
+                .child(self.lang.t("workflow.loadingTools"))
                 .into_any_element()
         } else {
             self.render_list(&self.data.nodes, &ListPath::new(), &t, cx)
@@ -874,10 +904,16 @@ impl Render for PipelineEditor {
             )
             .on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.cancel(cx)))
         } else {
-            button("pipe-run", RUN_PIPELINE, ButtonKind::Primary, has_nodes, &t)
-                .when(has_nodes, |run| {
-                    run.on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.run(cx)))
-                })
+            button(
+                "pipe-run",
+                self.lang.t("pipeline.run"),
+                ButtonKind::Primary,
+                has_nodes,
+                &t,
+            )
+            .when(has_nodes, |run| {
+                run.on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.run(cx)))
+            })
         };
 
         text(12.0)
@@ -890,13 +926,16 @@ impl Render for PipelineEditor {
             .font_family(SANS)
             .text_color(t.theme.text)
             .child(
-                field_label(&t).child("Name").child(
-                    input_box(&self.name, 28.0, 8.0, &t).debug_selector(|| "pipe-name".into()),
-                ),
+                field_label(&t)
+                    .child(self.lang.t("workflow.cli.name"))
+                    .child(
+                        input_box(&self.name, 28.0, 8.0, &t).debug_selector(|| "pipe-name".into()),
+                    ),
             )
             .child(flow)
+            .children(unread_lines(self.kept.unread(), self.lang, &t))
             .child(
-                field_label(&t).child(VARS_LABEL).child(
+                field_label(&t).child(self.lang.t("pipeline.vars")).child(
                     area_box(&self.vars, 2, 11.0, 6.0, t.theme.surface_2, &t)
                         .debug_selector(|| "pipe-vars".into()),
                 ),
@@ -917,7 +956,12 @@ impl Render for PipelineEditor {
                     .items_center()
                     .gap(px(6.0))
                     .child(run_button)
-                    .child(Self::control_label(&t).flex_1().min_w_0().child(RUN_HINT)),
+                    .child(
+                        Self::control_label(&t)
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.lang.t("pipeline.runHint")),
+                    ),
             )
     }
 }
@@ -925,6 +969,14 @@ impl Render for PipelineEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn progress_line(progress: &PipeProgress) -> String {
+        super::progress_line(progress, Lang::En)
+    }
+
+    fn branch_line(progress: &PipeProgress) -> Option<String> {
+        super::branch_line(progress, Lang::En)
+    }
 
     fn tool(id: &str) -> PipeNode {
         PipeNode::Tool {
@@ -1125,6 +1177,10 @@ mod tests {
             ..progress(PipeStatus::Branch)
         };
         assert_eq!(branch_line(&then), Some("→ took “then”".to_owned()));
+        assert_eq!(
+            super::branch_line(&then, Lang::Ko),
+            Some("→ “맞으면” 쪽으로 갔습니다.".to_owned())
+        );
         assert_eq!(branch_line(&progress(PipeStatus::Done)), None);
     }
 
@@ -1247,6 +1303,28 @@ mod view_tests {
         assert!(matches!(otherwise.as_slice(), [PipeNode::If { .. }]));
         let saved = PipelineData::from_value(&changes.borrow().last().unwrap().data);
         assert_eq!(saved.nodes, nodes);
+    }
+
+    #[gpui::test]
+    fn a_node_that_cannot_be_read_is_shown_and_stays_and_nothing_runs_without_it(
+        cx: &mut TestAppContext,
+    ) {
+        let host = Rc::new(host());
+        // The condition is of a kind this version has, and a node inside of it is not.
+        let inside = json!([{ "id": "n3", "type": "loop", "times": 3 }]);
+        let newer = if_node("n2", inside, json!([tool_node("n4")]));
+        let nodes = json!([tool_node("n1"), newer, tool_node("n5")]);
+        let (editor, changes, cx) = open(&host, json!({ "nodes": nodes, "vars": "" }), cx);
+        assert_eq!(tree(&editor, cx), "n1 n5");
+        assert!(shown(cx, "unread-0") && !shown(cx, "unread-1"));
+
+        click(cx, "pipe-run");
+        let error = editor.read_with(cx, |e, _| e.run_error.clone());
+        assert!(error.is_some_and(|error| error.contains("“n2” cannot be read")));
+
+        retype(cx, "pipe-vars", "{}");
+        let saved = changes.borrow().last().unwrap().data.clone();
+        assert_eq!(saved, json!({ "nodes": nodes, "vars": "{}" }));
     }
 
     #[gpui::test]
@@ -1398,8 +1476,14 @@ mod view_tests {
         );
         let seen = editor.read_with(cx, |editor, _| {
             (
-                editor.progress.get("n1").map(progress_line),
-                editor.progress.get("n2").and_then(branch_line),
+                editor
+                    .progress
+                    .get("n1")
+                    .map(|p| progress_line(p, Lang::En)),
+                editor
+                    .progress
+                    .get("n2")
+                    .and_then(|p| branch_line(p, Lang::En)),
                 editor.progress.contains_key("n3"),
                 editor.running,
                 editor.run_error.clone(),

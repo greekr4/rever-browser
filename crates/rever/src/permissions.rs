@@ -3,11 +3,14 @@
 //! The app's own tools follow the shared risky-tool rules (`rever_tool_profile`). A
 //! tool from outside the app — the CLI's shell, its file tools — acts on this machine
 //! rather than on the page, so it is risky too. Auto-approve answers risky calls like
-//! any other. With it off every call is asked about.
+//! any other. With it off every call that comes here is asked about: what only reads does
+//! not ([`rever_tool_profile::asking`]).
 
 use rever_chat_core::RiskyTools;
+use rever_chat_core::acp_permission::{AUTO_APPROVE_STORAGE_KEY, PermissionStore};
 use rever_tool_profile::risky_tools::{allow_once_option, is_own_cli};
 use rever_ui_chat::permission_prompt::ToolRules;
+use rever_ui_state::storage::Storage;
 use serde_json::Value;
 
 use crate::agent::SESSION_ID;
@@ -72,15 +75,41 @@ impl RiskyTools for ChatRules {
     }
 }
 
+/// The chat's queue with the auto-approve setting the profile was left with. It is on until
+/// the user turns it off.
+// shortcut: the approvals are not written to the audit log yet; connect
+// `ApprovalAuditStore` when the log's panel is ported.
+pub(crate) fn open_queue(storage: &dyn Storage) -> PermissionStore<ChatRules> {
+    let mut queue = PermissionStore::new(ChatRules, |_| {});
+    let stored = storage.get(AUTO_APPROVE_STORAGE_KEY);
+    queue.set_acp_auto_approve(stored.as_deref() != Some("off"));
+    queue
+}
+
+/// Switch auto-approve, for the next start too. What it is from now on.
+pub(crate) fn toggle_auto_approve(
+    queue: &mut PermissionStore<ChatRules>,
+    storage: &dyn Storage,
+) -> bool {
+    let on = !queue.acp_auto_approve();
+    queue.set_acp_auto_approve(on);
+    let stored = if on { "on" } else { "off" };
+    if let Err(error) = storage.set(AUTO_APPROVE_STORAGE_KEY, stored) {
+        eprintln!("rever: {AUTO_APPROVE_STORAGE_KEY} was not saved: {error}");
+    }
+    on
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use rever_agent::claude_cli_protocol::to_permission_request;
     use rever_chat_core::acp_permission::{
-        ApproveOptions, PermissionStore, RequestPermissionOutcome, RequestPermissionResponse,
+        ApproveOptions, RequestPermissionOutcome, RequestPermissionResponse,
     };
     use rever_chat_core::red_team_mode::RedTeamMode;
+    use rever_ui_state::storage::MemoryStorage;
     use serde_json::json;
 
     use super::*;
@@ -109,6 +138,17 @@ mod tests {
             .is_some();
         let answer = answer.lock().unwrap().take();
         (waits, answer)
+    }
+
+    #[test]
+    fn a_profile_keeps_whether_the_chat_asks_every_time() {
+        let profile = MemoryStorage::new();
+        // A new profile starts with auto-approve.
+        assert!(open_queue(&profile).acp_auto_approve());
+        for on in [false, true] {
+            assert_eq!(toggle_auto_approve(&mut open_queue(&profile), &profile), on);
+            assert_eq!(open_queue(&profile).acp_auto_approve(), on);
+        }
     }
 
     #[test]

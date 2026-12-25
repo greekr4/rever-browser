@@ -109,6 +109,99 @@ fn run(mut command: Command) -> Ran {
     }
 }
 
+/// A start with a HOME of its own, which it has to leave empty: no window opened, no
+/// profile was made.
+fn run_at_an_empty_home(args: &[&str]) -> Ran {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "rever-home-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&home).expect("makes the folder");
+    let mut command = rever(args);
+    command.env("HOME", &home);
+    for elsewhere in ["REVER_USER_DATA_DIR", "XDG_CONFIG_HOME", "APPDATA"] {
+        command.env_remove(elsewhere);
+    }
+    let ran = run(command);
+    let left: Vec<_> = std::fs::read_dir(&home).expect("the folder").collect();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(left.is_empty(), "{args:?} left {left:?}");
+    ran
+}
+
+#[test]
+fn version_and_help_print_and_end() {
+    let ran = run_at_an_empty_home(&["--version"]);
+    let version = format!("rever {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        (ran.code, ran.stdout, ran.stderr),
+        (Some(0), version, String::new())
+    );
+    let ran = run_at_an_empty_home(&["--help"]);
+    assert_eq!((ran.code, ran.stderr.as_str()), (Some(0), ""));
+    assert!(ran.stdout.starts_with("usage: rever [options] [address]\n"));
+}
+
+#[test]
+fn an_unknown_option_is_refused_with_the_known_ones() {
+    for word in ["--nope", "-v", "--panel"] {
+        let ran = run_at_an_empty_home(&[word]);
+        assert_eq!((ran.code, ran.stdout.as_str()), (Some(2), ""), "{word}");
+        assert!(
+            ran.stderr
+                .starts_with(&format!("rever: unknown option {word}\n")),
+            "{}",
+            ran.stderr
+        );
+        for known in [
+            "--version",
+            "--help",
+            "--panel=",
+            "--say=",
+            "--self-check=",
+            "--ui-shot=",
+        ] {
+            assert!(ran.stderr.contains(known), "{known}");
+        }
+    }
+}
+
+// It ended without a word and with status 0: nobody saw a window, and the address was lost.
+#[test]
+fn a_second_start_hands_its_address_over_or_ends_with_a_status_of_its_own() {
+    use rever_control::socket::{Access, Call, Client, Reply, serve};
+    let data = std::env::temp_dir().join(format!("rever-second-{}", std::process::id()));
+    std::fs::create_dir_all(&data).expect("makes the folder");
+    // This test is the app that runs. As long as it has the lock no window opens.
+    let lock = std::fs::File::create(data.join("rever-instance.lock")).expect("the lock");
+    lock.try_lock().expect("nobody has it");
+    let start = || {
+        let mut command = rever(&["a.test/?q=1"]);
+        command.env("HOME", &data).env("REVER_USER_DATA_DIR", &data);
+        run(command)
+    };
+    let (seen, asked) = mpsc::channel();
+    let handler = std::sync::Arc::new(move |call: Call, _: Access, _: &Client| {
+        let _ = seen.send((call.tool, call.args));
+        Reply::result(json!(true))
+    });
+    let server = serve(&data.join("control.sock"), "t", None, handler).expect("a socket");
+    let endpoint = json!({ "socket": server.path(), "token": "t" }).to_string();
+    std::fs::write(data.join("control-endpoint.json"), endpoint).expect("writes the file");
+    let ran = start();
+    assert_eq!((ran.code, ran.stderr.as_str()), (Some(0), ""));
+    let address = json!({ "url": "https://a.test/?q=1" });
+    assert_eq!(asked.try_recv(), Ok(("__show".to_owned(), address)));
+
+    server.close();
+    let ran = start();
+    assert_eq!(ran.code, Some(3), "{}", ran.stderr);
+    assert!(ran.stderr.contains("did not take over"), "{}", ran.stderr);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 #[test]
 fn api_list_shows_the_command_without_sending_a_request() {
     let bundle = Bundle::write();

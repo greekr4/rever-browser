@@ -8,6 +8,8 @@ description = "Red Team scope, fence and findings logic"
 [dependencies]
 # How a file of the user is saved without losing the old one.
 rever-core = { path = "../rever-core" }
+# Which tools get the note that no scope is set.
+rever-tool-profile = { path = "../rever-tool-profile" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Linear-time matching for the patterns run over agent-written finding text.
@@ -16,5 +18,8 @@ regex = "1"
 url = "2"
 # Decodes a path and query the way the server reads them.
 percent-encoding = "2"
+# The site of an address, by the same public suffix list as clear_site_data and
+# import_browser_cookies.
+psl = "2.1"
 # Unguessable ownership-verification challenge tokens (crate::owned).
 getrandom = "0.3"

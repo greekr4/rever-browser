@@ -11,6 +11,7 @@ use markup5ever_rcdom::{NodeData, RcDom};
 use rever_html2md::{Dom, NodeKind};
 use serde_json::Value;
 
+use crate::browser::SECRET_KIND_JS;
 use crate::cdp_eval::eval_in_page;
 use rever_tools_api::tool::Browser;
 
@@ -18,23 +19,38 @@ use rever_tools_api::tool::Browser;
 /// result budget after it.
 const MARKDOWN_CAP: usize = 24_000;
 
-/// The page's body text as Markdown, truncated to [`MARKDOWN_CAP`].
-pub(crate) fn html_to_markdown(html: &str) -> String {
-    let tree = Tree::parse(html);
+/// The page's body text as Markdown, truncated to [`MARKDOWN_CAP`]. `live` is what
+/// [`page_call`] read from its fields.
+fn html_to_markdown(html: &str, live: &[Value]) -> String {
+    let mut tree = Tree::parse(html);
+    tree.fill_in(live);
     let root = tree.body_root();
     let markdown = rever_html2md::convert(&tree, root);
     truncate(&markdown)
+}
+
+/// Reads the page: its HTML, and for each `input` and `textarea` in it what it holds now,
+/// since the HTML has only what it held at first. A text or whether it is ticked, and null
+/// for a secret field.
+fn page_call() -> String {
+    format!(
+        "JSON.stringify([document.documentElement.outerHTML, \
+         Array.from(document.documentElement.querySelectorAll('input, textarea'), (el) => \
+         ({SECRET_KIND_JS})(el) ? null : /^(checkbox|radio)$/.test(el.type) ? el.checked : el.value)])"
+    )
 }
 
 /// The section `browser_snapshot` appends for `markdown=true`. The active
 /// tab's serialized document, converted; empty when evaluation fails so a
 /// busy page costs the snapshot nothing extra.
 pub(crate) async fn markdown_section(browser: &dyn Browser) -> String {
-    let html = match eval_in_page(browser, "document.documentElement.outerHTML").await {
-        Ok(Value::String(html)) => html,
-        _ => return String::new(),
+    let Ok(Value::String(page)) = eval_in_page(browser, &page_call()).await else {
+        return String::new();
     };
-    let markdown = html_to_markdown(&html);
+    let Ok((html, live)) = serde_json::from_str::<(String, Vec<Value>)>(&page) else {
+        return String::new();
+    };
+    let markdown = html_to_markdown(&html, &live);
     let markdown = if rever_tools_api::caller::is_external() {
         mask_link_targets(&markdown)
     } else {
@@ -98,6 +114,8 @@ struct Node {
     tag: Option<String>,
     text: Option<String>,
     attrs: Vec<(String, String)>,
+    /// The text a field holds now.
+    live: Option<String>,
     first: Option<usize>,
     next: Option<usize>,
 }
@@ -137,6 +155,7 @@ impl Tree {
                 tag,
                 text,
                 attrs,
+                live: None,
                 first: None,
                 next: None,
             });
@@ -158,6 +177,30 @@ impl Tree {
             );
         }
         Self { nodes, body }
+    }
+
+    /// Give each field what it holds now, in page order. Left out when the parser read
+    /// another number of fields than the page has.
+    fn fill_in(&mut self, live: &[Value]) {
+        let nodes = self.nodes.iter_mut();
+        let fields: Vec<&mut Node> = nodes
+            .filter(|node| matches!(node.tag.as_deref(), Some("input" | "textarea")))
+            .collect();
+        if fields.len() != live.len() {
+            return;
+        }
+        for (node, live) in fields.into_iter().zip(live) {
+            match live {
+                Value::String(text) => node.live = Some(text.clone()),
+                Value::Bool(ticked) => {
+                    node.attrs.retain(|(name, _)| name != "checked");
+                    if *ticked {
+                        node.attrs.push(("checked".to_owned(), String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `body` when the parse produced one, else the document node.
@@ -191,6 +234,10 @@ impl Dom for Tree {
         self.nodes[node].next
     }
 
+    fn control_value(&self, node: usize) -> Option<&str> {
+        self.nodes[node].live.as_deref()
+    }
+
     fn attribute(&self, node: usize, name: &str) -> Option<&str> {
         self.nodes[node]
             .attrs
@@ -201,12 +248,14 @@ impl Dom for Tree {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn converts_headings_and_emphasis_to_markdown() {
         let html = "<html><body><h1>보고서</h1><p>첫 줄 <b>강조</b> 그리고 <a href='/x'>링크</a></p></body></html>";
-        let markdown = html_to_markdown(html);
+        let markdown = html_to_markdown(html, &[]);
         assert!(markdown.contains("# 보고서"), "{markdown}");
         assert!(markdown.contains("**강조**"), "{markdown}");
         assert!(markdown.contains("[링크](/x)"), "{markdown}");
@@ -215,22 +264,43 @@ mod tests {
     #[test]
     fn converts_tables_to_markdown_tables() {
         let html = "<table><tr><th>이름</th><th>값</th></tr><tr><td>a</td><td>1</td></tr></table>";
-        let markdown = html_to_markdown(html);
+        let markdown = html_to_markdown(html, &[]);
         assert!(markdown.contains("| 이름 |"), "{markdown}");
         assert!(markdown.contains("| a | 1 |"), "{markdown}");
     }
 
     #[test]
     fn converts_whole_document_without_body() {
-        let markdown = html_to_markdown("<p>조각 텍스트</p>");
+        let markdown = html_to_markdown("<p>조각 텍스트</p>", &[]);
         assert!(markdown.contains("조각 텍스트"), "{markdown}");
     }
 
     #[test]
     fn truncates_long_output_and_leaves_marker() {
         let html = format!("<p>{}</p>", "긴글".repeat(20_000));
-        let markdown = html_to_markdown(&html);
+        let markdown = html_to_markdown(&html, &[]);
         assert!(markdown.contains("[markdown truncated"), "{markdown}");
+    }
+
+    /// What was ticked and typed since the page came, and not what its HTML began with.
+    #[test]
+    fn fields_say_what_they_hold_now() {
+        let html = "<input type=checkbox checked> Mail<br><input type=checkbox> News<br>\
+            <input value=Old><input value=Gone><textarea>Draft</textarea><input value=Same>";
+        let live = [
+            json!(false),
+            json!(true),
+            json!("New"),
+            json!(""),
+            json!("Final"),
+            Value::Null,
+        ];
+        let now = html_to_markdown(html, &live);
+        let words: Vec<&str> = now.split_whitespace().collect();
+        assert_eq!(words.join(" "), "☐ Mail ☑ News New Final Same", "{now}");
+        // Another number of fields than the parser found: nobody knows which is which.
+        let first = html_to_markdown(html, &live[1..]);
+        assert!(first.contains("Old") && first.contains("Draft"), "{first}");
     }
 
     /// A `)` escaped inside an address, or a non-ASCII space, does not end it early.
@@ -240,10 +310,8 @@ mod tests {
         use rever_tools_api::caller::as_external;
         let html = "<p><a href='https://x.test/a_(1)?token=t1'>one</a> \
             <a href='https://x.test/b\u{a0}c?q=1&amp;token=t2' title='T'>two</a></p>";
-        let browser = FakeBrowser::answering([
-            Ok(Value::String(html.into())),
-            Ok(Value::String(html.into())),
-        ]);
+        let page = Value::from(json!([html, []]).to_string());
+        let browser = FakeBrowser::answering([Ok(page.clone()), Ok(page)]);
         let outside = as_external(markdown_section(&browser)).await;
         assert!(
             outside.contains("[one](https://x.test/a_\\(1\\)?token=****)"),
@@ -267,10 +335,8 @@ mod tests {
         use crate::test_support::FakeBrowser;
         use rever_tools_api::caller::as_external;
         let html = "<p><a href='https://a.test/p?q=x&token=t1'>go</a></p>";
-        let browser = FakeBrowser::answering([
-            Ok(Value::String(html.into())),
-            Ok(Value::String(html.into())),
-        ]);
+        let page = Value::from(json!([html, []]).to_string());
+        let browser = FakeBrowser::answering([Ok(page.clone()), Ok(page)]);
         let outside = as_external(markdown_section(&browser)).await;
         assert!(
             outside.contains("[go](https://a.test/p?q=x&token=****)"),

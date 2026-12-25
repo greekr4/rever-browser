@@ -155,6 +155,9 @@ fn cli_summary(workflow: &Workflow, data: &CliData) -> Value {
                 "path": command.path,
                 "effect": command.effect,
             });
+            if let Some(origin) = &command.origin {
+                row["origin"] = json!(origin);
+            }
             if let (Some(extract), Some(row)) = (&command.extract, row.as_object_mut()) {
                 let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
                 row.insert("extract".to_owned(), json!(names.join(", ")));

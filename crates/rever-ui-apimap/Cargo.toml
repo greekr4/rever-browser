@@ -9,16 +9,16 @@ description = "The API map panel"
 gpui = { workspace = true }
 rever-ui-kit = { path = "../rever-ui-kit" }
 rever-core = { path = "../rever-core" }
-# Use the same request classifier as scan capture.
-rever-api-export = { path = "../rever-api-export" }
 # Groups captured requests into endpoints by method, origin and path template.
 rever-analysis = { path = "../rever-analysis" }
-# The value-sibling rule the Client shelf and the scan report fold endpoints by.
+# Which calls the Client shelf counts, and the shape it folds endpoints by.
 rever-cli-spec = { path = "../rever-cli-spec" }
 
 [dev-dependencies]
 # TestAppContext: clicks and hover are tested against a real window tree.
 gpui = { workspace = true, features = ["test-support"] }
+# The Client shelf of the same capture, which has to have as many endpoints.
+rever-api-export = { path = "../rever-api-export" }
 
 [[example]]
 name = "preview_apimap"

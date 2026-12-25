@@ -165,7 +165,7 @@ pub const ACP_AGENTS: &[AcpAgentDef] = &[
         // Driven directly over stream-json (src/main/providers/claude-cli-provider.ts).
         provider: Some(AcpProvider::ClaudeCli),
         install_hint: "npm i -g @anthropic-ai/claude-code",
-        login_hint: Some("claude login"),
+        login_hint: Some("claude auth login"),
         icon: "C",
     },
     AcpAgentDef {
@@ -436,7 +436,7 @@ mod tests {
                 "acpSupported": true,
                 "provider": "claude-cli",
                 "installHint": "npm i -g @anthropic-ai/claude-code",
-                "loginHint": "claude login",
+                "loginHint": "claude auth login",
                 "icon": "C"
             })
         );
@@ -492,7 +492,7 @@ mod tests {
                 r#"{"id":"grok","name":"Grok (API)","command":"","args":[],"acpSupported":true,"provider":"grok","installHint":"Add an xAI API key in settings","loginHint":"grok login","icon":"G"},"#,
                 r#"{"id":"glm","name":"GLM (API)","command":"","args":[],"acpSupported":true,"provider":"glm","installHint":"Add a Z.ai API key in settings","icon":"Z"},"#,
                 r#"{"id":"deepseek","name":"DeepSeek (API)","command":"","args":[],"acpSupported":true,"provider":"deepseek","installHint":"Add a DeepSeek API key in settings","icon":"D"},"#,
-                r#"{"id":"claude-code","name":"Claude Code","command":"claude","args":[],"acpSupported":true,"provider":"claude-cli","installHint":"npm i -g @anthropic-ai/claude-code","loginHint":"claude login","icon":"C"},"#,
+                r#"{"id":"claude-code","name":"Claude Code","command":"claude","args":[],"acpSupported":true,"provider":"claude-cli","installHint":"npm i -g @anthropic-ai/claude-code","loginHint":"claude auth login","icon":"C"},"#,
                 r#"{"id":"codex","name":"Codex","command":"codex-acp","args":[],"acpSupported":true,"installHint":"npm i -g @agentclientprotocol/codex-acp","loginHint":"codex login","icon":"X"},"#,
                 r#"{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"],"acpSupported":true,"installHint":"curl -fsSL https://opencode.ai/install | bash","loginHint":"opencode auth login","icon":"O"},"#,
                 r#"{"id":"kimi","name":"Kimi","command":"kimi","args":["acp"],"acpSupported":true,"installHint":"curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash","loginHint":"kimi login","icon":"K"},"#,

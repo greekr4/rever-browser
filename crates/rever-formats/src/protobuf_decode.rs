@@ -63,7 +63,8 @@ pub type ProtobufMessage = IndexMap<String, ProtobufField>;
 #[serde(rename_all = "camelCase")]
 pub struct ProtobufFrame {
     pub byte_length: usize,
-    /// gRPC frame flag byte (0 = data, 1 = trailer). Absent when unframed.
+    /// gRPC frame flag byte: see [`FLAG_TRAILER`] and [`FLAG_COMPRESSED`]. Absent when
+    /// unframed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,6 +72,9 @@ pub struct ProtobufFrame {
     /// Trailer frames carry ASCII metadata (e.g. `grpc-status: 0`), not protobuf.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailer_text: Option<String>,
+    /// The frame is compressed. It is not unpacked here, which `error` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<ProtobufMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,8 +258,13 @@ fn interpret(slice: &[u8], depth: usize, max_depth: usize) -> ProtobufValue {
     }
 }
 
-/// gRPC / gRPC-web framing: each frame is a 1-byte flag (0 = data, 1 = trailer)
-/// plus a 4-byte big-endian length. Returns None when the buffer is not an exact
+/// The frame carries trailers and no message (gRPC-web).
+const FLAG_TRAILER: u8 = 0x80;
+/// The frame is compressed, in the format the `grpc-encoding` header names.
+const FLAG_COMPRESSED: u8 = 0x01;
+
+/// gRPC / gRPC-web framing: each frame is a 1-byte flag ([`FLAG_TRAILER`],
+/// [`FLAG_COMPRESSED`]) plus a 4-byte big-endian length. Returns None when the buffer is not an exact
 /// sequence of frames (i.e. it is a bare protobuf message).
 pub fn split_grpc_frames(buf: &[u8]) -> Option<Vec<GrpcFrame<'_>>> {
     let mut frames = Vec::new();
@@ -263,7 +272,7 @@ pub fn split_grpc_frames(buf: &[u8]) -> Option<Vec<GrpcFrame<'_>>> {
     while !rest.is_empty() {
         let (header, tail) = rest.split_first_chunk::<5>()?;
         let [flag, len @ ..] = *header;
-        if flag > 1 {
+        if flag & !(FLAG_TRAILER | FLAG_COMPRESSED) != 0 {
             return None;
         }
         let len = usize::try_from(u32::from_be_bytes(len)).ok()?;
@@ -293,8 +302,17 @@ pub fn decode_protobuf(buf: &[u8], options: ProtobufDecodeOptions) -> ProtobufDe
             flag,
             ..Default::default()
         };
-        if flag == Some(1) {
-            frame.trailer = Some(true);
+        let is = |bit: u8| flag.is_some_and(|flag| flag & bit != 0);
+        frame.trailer = is(FLAG_TRAILER).then_some(true);
+        if is(FLAG_COMPRESSED) {
+            frame.compressed = Some(true);
+            frame.error = Some(
+                "compressed (flag 0x01) and not unpacked: the grpc-encoding header names the format"
+                    .into(),
+            );
+            return frame;
+        }
+        if is(FLAG_TRAILER) {
             frame.trailer_text = Some(String::from_utf8_lossy(body).into_owned());
             return frame;
         }
@@ -399,7 +417,7 @@ mod tests {
     }
 
     fn trailer_frame() -> Vec<u8> {
-        grpc_frame(1, b"grpc-status:0\r\n")
+        grpc_frame(0x80, b"grpc-status:0\r\n")
     }
 
     // wire types
@@ -533,9 +551,33 @@ mod tests {
             json!({ "#1": { "kind": "varint", "value": 150, "signed": 75 } })
         );
         let trailer = json(&res.frames[1]);
-        assert_eq!(trailer["flag"], 1);
+        assert_eq!(trailer["flag"], 0x80);
         assert_eq!(trailer["trailer"], true);
         assert_eq!(trailer["trailerText"], "grpc-status:0\r\n");
+    }
+
+    #[test]
+    fn a_compressed_frame_is_called_compressed_and_not_a_trailer() {
+        // A gzip header, as it stands in a frame that says it is compressed.
+        let gzip = [0x1f, 0x8b, 0x08, 0x00];
+        let buf = [
+            grpc_frame(1, &gzip),
+            grpc_frame(0x81, &gzip),
+            trailer_frame(),
+        ]
+        .concat();
+        let res = decode(&buf);
+        assert!(res.grpc_web);
+        for (at, trailer) in [(0, Value::Null), (1, json!(true))] {
+            let frame = json(&res.frames[at]);
+            assert_eq!(frame["compressed"], true);
+            assert_eq!(frame["trailer"], trailer);
+            assert_eq!(frame["trailerText"], Value::Null);
+            assert!(frame["error"].as_str().unwrap().contains("not unpacked"));
+        }
+        assert_eq!(json(&res.frames[2])["trailerText"], "grpc-status:0\r\n");
+        // Any other flag is no frame.
+        assert_eq!(split_grpc_frames(&grpc_frame(2, b"x")), None);
     }
 
     #[test]

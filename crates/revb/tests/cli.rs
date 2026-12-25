@@ -77,7 +77,7 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
         endpoint.to_string(),
     )
     .unwrap();
-    let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access| {
+    let server = socket::serve(&path, SECRET, trusted_root, Arc::new(|call, access, _: &socket::Client| {
         let args = call.args;
         let text = match call.tool.as_str() {
             // Real tool names meet the server's own rule for an outside caller.
@@ -103,6 +103,8 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
             "browser_navigate" => "ok".into(),
             "plain" => "{ not json".into(),
             "number" => "3".into(),
+            "version" => "1.10".into(),
+            "order" => "{\"order\": 123456789012345678901, \"price\": 12.50}".into(),
             "bad_image" => return Reply::result(json!({"content":[
                 {"type":"text","text":"data:image/png;base64,A"},
                 {"type":"text","text":"already clicked"}
@@ -174,6 +176,23 @@ fn help_describes_auto_start_and_skill_never_launches() {
 }
 
 #[test]
+fn version_prints_and_touches_no_file() {
+    let releases = tempfile::tempdir().unwrap();
+    let newer = release_fixture(releases.path(), "v99.0.0", None);
+    let on = [
+        ("REVER_NO_UPDATE_CHECK", ""),
+        ("REVER_RELEASE_URL", newer.as_str()),
+    ];
+    for words in [&["--version"][..], &["--no-launch", "--version"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, err) = run_env(&dir, words, "", true, &on);
+        let version = concat!("revb ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!((out.as_str(), err.as_str()), (version, ""));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn full_guide_finishes_even_when_the_catalog_is_offline() {
     let dir = tempfile::tempdir().unwrap();
     let (guide, err) = run(&dir, &["skill", "--full"], "", true);
@@ -203,7 +222,7 @@ fn failed_step_prints_completed_results_and_redacts_secrets() {
     let (out, err) = run(&dir, &["run", "-"], &steps.to_string(), false);
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap(),
-        json!([{"clicked":true,"note":"[redacted]"},3])
+        json!([{"clicked":true,"note":"[redacted]"},"3"])
     );
     assert!(err.contains("step 3 (fail): refused"));
 }
@@ -225,22 +244,34 @@ fn exposes_only_public_endpoint_fields_and_lists_the_catalog() {
     assert!(tool.contains("inputSchema"));
     assert_eq!(
         run(&dir, &["call", "echo", "--tab=2"], "", true).0,
-        "{\n  \"tab\": 2\n}\n"
+        "{\"tab\":2}\n"
     );
     // The app judges a line by the last of two equal keys, so revb has to take it too.
     assert_eq!(
         run(&dir, &["call", "echo", r#"{"tab":1,"tab":2}"#], "", true).0,
-        "{\n  \"tab\": 2\n}\n"
+        "{\"tab\":2}\n"
     );
+}
+
+#[test]
+fn prints_what_the_tool_said_letter_for_letter() {
+    let (dir, _server) = fixture();
+    let order = "{\"order\": 123456789012345678901, \"price\": 12.50}";
+    for (tool, said) in [("version", "1.10"), ("order", order), ("number", "3")] {
+        assert_eq!(run(&dir, &["call", tool], "", true).0, format!("{said}\n"));
+        let steps = json!([{"tool":"echo"},{"tool":tool}]).to_string();
+        let last = run(&dir, &["run", "--last", "-"], &steps, true).0;
+        assert_eq!(last, format!("{said}\n"));
+    }
+    let steps = json!([{"tool":"version"},{"tool":"order"}]).to_string();
+    let all = run(&dir, &["run", "-"], &steps, true).0;
+    assert_eq!(all, format!("[\n\"1.10\",\n{order}\n]\n"));
 }
 
 #[test]
 fn handles_pages_images_and_errors() {
     let (dir, _server) = fixture();
-    assert_eq!(
-        run(&dir, &["call", "long"], "", true).0,
-        "[\n  1,\n  2\n]\n"
-    );
+    assert_eq!(run(&dir, &["call", "long"], "", true).0, "[1,2]\n");
     assert!(
         run(&dir, &["call", "expired"], "", false)
             .1
@@ -364,7 +395,7 @@ impl OutsideApp {
         .unwrap();
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = calls.clone();
-        let answer = move |call: socket::Call, _: Access| {
+        let answer = move |call: socket::Call, _: Access, _: &socket::Client| {
             let args = call.args;
             log.lock().unwrap().push((call.tool.clone(), args.clone()));
             let text = |text: String| json!({"content":[{"type":"text","text":text}]});
@@ -556,7 +587,7 @@ fn preserves_text_and_formats_json_scalars() {
     assert_eq!(run(&dir, &["call", "plain"], "", true).0, "{ not json\n");
     assert_eq!(run(&dir, &["call", "number"], "", true).0, "3\n");
     let (out, _) = run(&dir, &["call", "echo", r#"{"x":true}"#], "", true);
-    assert_eq!(out, "{\n  \"x\": true\n}\n");
+    assert_eq!(out, "{\"x\":true}\n");
 }
 
 #[test]
@@ -641,7 +672,7 @@ fn a_refused_call_inside_a_step_file_stops_the_run_with_status_3() {
         &[("REVER_NO_LAUNCH", "1")],
     );
     assert_eq!(code, 3, "{out} {err}");
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([3]));
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!(["3"]));
     assert!(
         err.contains("step 2 (console_eval): console_eval is not open to outside agents"),
         "{err}"
@@ -851,11 +882,11 @@ fn run_last_prints_only_the_final_result_or_the_failed_step() {
     let (dir, _server) = fixture();
     let steps = json!([{"tool":"number"}, {"tool":"echo","args":{"done":true}}]);
     let out = run(&dir, &["run", "--last", "-"], &steps.to_string(), true).0;
-    assert_eq!(out, "{\n  \"done\": true\n}\n");
+    assert_eq!(out, "{\"done\":true}\n");
     let file = dir.path().join("steps.json");
     std::fs::write(&file, steps.to_string()).unwrap();
     let out = run(&dir, &["run", file.to_str().unwrap(), "--last"], "", true).0;
-    assert_eq!(out, "{\n  \"done\": true\n}\n");
+    assert_eq!(out, "{\"done\":true}\n");
 
     let failing = json!([{"tool":"number"}, {"tool":"fail"}, {"tool":"echo"}]);
     let (code, out, err) = run_code(&dir, &["run", "--last"], &failing.to_string(), &[]);

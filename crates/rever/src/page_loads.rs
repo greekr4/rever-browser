@@ -36,8 +36,12 @@ struct Page {
     started: bool,
     /// The last navigation ended.
     ended: bool,
+    /// Goes up when a document arrives, for one of them maybe twice.
+    documents: u64,
     /// The address of the document the last navigation asked for first.
     document: Option<String>,
+    /// [`LoadState::shown`] when the last navigation asked for its document.
+    shown_before: u64,
     /// The tools' input events the page has not handled yet, and whether each one is a
     /// press.
     waiting: Vec<(InputEventId, bool)>,
@@ -46,6 +50,7 @@ struct Page {
 impl Page {
     /// The document of the last navigation is there.
     fn arrived(&mut self) {
+        self.documents += 1;
         self.state.pending = false;
         self.state.awaited = None;
         // The page before it takes its open requests with it, and Servo drops the
@@ -69,6 +74,12 @@ impl PageLoads {
 
     pub fn get(&self, page: u64) -> Option<LoadState> {
         self.pages().get(&page).map(|page| page.state.clone())
+    }
+
+    /// A number that changes when the page shows another document. `None` when the page is
+    /// closed.
+    pub fn documents(&self, page: u64) -> Option<u64> {
+        self.pages().get(&page).map(|page| page.documents)
     }
 
     /// Where Servo sends the navigations of the pages it is asked to watch. A thread of
@@ -167,6 +178,17 @@ impl PageLoads {
         });
     }
 
+    /// The page went to a download and came back by itself. For who waits for the page it
+    /// stayed where it was, as with an answer that opens no page.
+    pub fn stayed(&self, page: u64, shown_before: u64) {
+        self.with(page, |page| page.state.shown = shown_before);
+    }
+
+    /// What [`LoadState::shown`] was before the last navigation asked for its document.
+    pub fn shown_before(&self, page: u64) -> u64 {
+        self.pages().get(&page).map_or(0, |page| page.shown_before)
+    }
+
     /// The page is loaded again. Servo takes its status for `Started` from here on.
     pub fn reloads(&self, page: u64) {
         self.with(page, |page| page.started = true);
@@ -214,6 +236,7 @@ impl PageLoads {
             page.state.changed_at = Some(Instant::now());
             if document && page.document.as_ref().is_none_or(|first| *first == url) {
                 page.document = Some(url.clone());
+                page.shown_before = page.state.shown;
                 page.state.asked += 1;
                 page.state.awaited = Some((url, at_ms));
                 // A late status of the page before it may have said the page is there.
@@ -318,6 +341,25 @@ mod tests {
         assert_eq!(now(&loads), (2, false, true));
         loads.navigation(7, WebDriverLoadStatus::Complete);
         assert_eq!(now(&loads), (2, false, false));
+    }
+
+    #[test]
+    fn a_page_that_came_back_from_a_download_counts_as_the_one_that_stayed() {
+        let loads = loaded();
+        let before = loads.get(7).unwrap();
+        loads.navigation(7, WebDriverLoadStatus::NavigationStart);
+        asks(&loads, "https://a.test/file");
+        loads.shows(7, &url("https://a.test/file"));
+        loads.status(7, LoadStatus::Started);
+        let shown = loads.shown_before(7);
+        // The way back.
+        loads.navigation(7, WebDriverLoadStatus::NavigationStart);
+        loads.shows(7, &url("https://a.test/"));
+        assert_ne!(loads.get(7).unwrap().shown, before.shown);
+        loads.stayed(7, shown);
+        let after = loads.get(7).unwrap();
+        assert_eq!(after.shown, before.shown);
+        assert!(after.asked > before.asked);
     }
 
     #[test]

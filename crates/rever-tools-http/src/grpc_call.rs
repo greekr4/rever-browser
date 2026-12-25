@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_scope::scope::socket_block;
 use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -189,7 +190,10 @@ async fn send_grpc(
     tls: bool,
     timeout: Duration,
 ) -> Result<GrpcReply, String> {
-    crate::raw_http::within_scan(target, tls)?;
+    let scheme = if tls { "https" } else { "http" };
+    if let Some(block) = socket_block(&format!("{scheme}://{target}{path}")) {
+        return Err(block);
+    }
     let call = async {
         let tcp = tokio::net::TcpStream::connect(target)
             .await
@@ -358,6 +362,10 @@ impl Tool for GrpcCall {
             let Some(path) = args["path"].as_str().map(str::to_owned) else {
                 return err("path is required");
             };
+            // Behind the port anything else would be read as a part of the host.
+            if !path.starts_with('/') {
+                return err("path starts with a slash, like /package.Service/Method");
+            }
             let fields: Vec<ProtoField> = match serde_json::from_value(args["fields"].clone()) {
                 Ok(fields) => fields,
                 Err(e) => return err(format!("bad fields: {e}")),
@@ -373,7 +381,7 @@ impl Tool for GrpcCall {
             // A call that reads is a POST on the wire too: its name tells.
             let method = if reads(&path) { "GET" } else { "POST" };
             let admitted = if is_scans() {
-                match admit(&Outgoing::new::<str>(method, url, [], None)) {
+                match admit(Outgoing::new::<str>(method, url, [], None)) {
                     Ok(admitted) => admitted,
                     Err(refusal) => return err(refusal),
                 }
@@ -523,9 +531,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
     async fn sends_request_over_h2c_and_reads_grpc_status_from_trailers() {
         use tokio::net::TcpListener;
 
+        let _serial = crate::send::tests::serial();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // A tiny gRPC-over-h2c server: echo the request's first string field back

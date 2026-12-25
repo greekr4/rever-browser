@@ -80,11 +80,12 @@ pub fn filter_entries<'a>(
 }
 
 /// `Traffic (12)`, or `Traffic (12 / 40)` while a filter hides rows.
-pub fn count_label(shown: usize, total: usize) -> String {
+pub fn count_label(shown: usize, total: usize, lang: Lang) -> String {
+    let title = lang.t("panel.traffic");
     if shown == total {
-        format!("Traffic ({shown})")
+        format!("{title} ({shown})")
     } else {
-        format!("Traffic ({shown} / {total})")
+        format!("{title} ({shown} / {total})")
     }
 }
 
@@ -165,6 +166,9 @@ pub fn sync(state: &mut TrafficState, store: &TrafficStore) {
         limit: Some(MAX_ENTRIES),
         ..ListFilter::default()
     });
+    // The store decides what stays: a socket that is open outlives newer rows there.
+    state.order.retain(|id| store.get(id).is_some());
+    state.entries.retain(|id, _| store.get(id).is_some());
     for stored in live.into_iter().rev() {
         let events = pending_events(stored, state.entries.get(&stored.request_id));
         if events.is_empty() {
@@ -274,7 +278,7 @@ impl TrafficList {
     fn on_checkbox(&mut self, id: &str, shift: bool, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             if shift {
-                state.select_range(id);
+                state.select_range(&self.visible, id);
             } else {
                 state.toggle_select(id);
             }
@@ -330,11 +334,11 @@ impl TrafficList {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(count_label(self.visible.len(), total)),
-                    )
+                    .child(div().font_weight(FontWeight::BOLD).child(count_label(
+                        self.visible.len(),
+                        total,
+                        lang,
+                    )))
                     .child(div().flex_1())
                     .child(
                         button("traffic-clear", lang.t("common.clear"), t)
@@ -398,7 +402,7 @@ impl TrafficList {
                                 cx.notify();
                             }))
                             .child(checkbox("hide-static-box", self.hide_static, t))
-                            .child("hide static"),
+                            .child(lang.t("traffic.hideStatic")),
                     ),
             )
     }
@@ -584,13 +588,15 @@ impl TrafficList {
             // The rows under the bar must not take its clicks.
             .occlude()
             .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("{count} selected")),
+                div().font_weight(FontWeight::BOLD).child(
+                    self.lang
+                        .t("traffic.selected")
+                        .replace("{n}", &count.to_string()),
+                ),
             )
             .child(div().flex_1())
             .child(
-                primary_button("traffic-ask", "Ask about", t)
+                primary_button("traffic-ask", self.lang.t("traffic.askAbout"), t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.on_ask_about(cx))),
             )
             .child(
@@ -623,7 +629,12 @@ impl Render for TrafficList {
                 shown.retain(|entry| rever_scope::scope_rules::url_in_scope(&entry.url));
             }
             self.visible = shown.into_iter().cloned().collect();
-            (full.len(), state.selected.len())
+            let total = full.len();
+            let selected = self.state.update(cx, |state, _| {
+                state.keep_selected(&self.visible);
+                state.selected.len()
+            });
+            (total, selected)
         };
         // Only the rows in view are built, so a full 500-entry buffer costs a couple
         // dozen rows per frame.
@@ -666,7 +677,7 @@ impl Render for TrafficList {
                                 .py(px(24.0))
                                 .text_size(px(11.0))
                                 .text_color(t.theme.text_dim)
-                                .child("Open a page — traffic will appear here."),
+                                .child(self.lang.t("traffic.empty")),
                         )
                     })
                     .child(self.column_header(&t))
@@ -876,9 +887,9 @@ mod tests {
 
     #[test]
     fn title_shows_filtered_and_total_counts() {
-        assert_eq!(count_label(0, 0), "Traffic (0)");
-        assert_eq!(count_label(12, 12), "Traffic (12)");
-        assert_eq!(count_label(3, 40), "Traffic (3 / 40)");
+        assert_eq!(count_label(0, 0, Lang::En), "Traffic (0)");
+        assert_eq!(count_label(12, 12, Lang::En), "Traffic (12)");
+        assert_eq!(count_label(3, 40, Lang::En), "Traffic (3 / 40)");
     }
 
     #[test]
@@ -1075,6 +1086,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_open_socket_keeps_its_place_when_the_capture_is_full() {
+        use rever_core::traffic::{WsDirection, WsFrame};
+        let mut store = TrafficStore::default();
+        let mut state = TrafficState::default();
+        let patch = |id: String, kind: &str| RequestPatch {
+            request_id: id,
+            url: Some("wss://a.test/live".into()),
+            method: Some("GET".into()),
+            resource_type: Some(kind.into()),
+            ..RequestPatch::default()
+        };
+        store.upsert(patch("socket".into(), "WebSocket"), 1);
+        let frame = WsFrame {
+            direction: WsDirection::Received,
+            opcode: 1,
+            payload_data: "tick".into(),
+            timestamp: 1,
+            mask: None,
+        };
+        store.append_ws_frame("socket", frame);
+        for n in 0..MAX_ENTRIES + 20 {
+            store.upsert(patch(format!("r{n}"), "Document"), 2);
+            sync(&mut state, &store);
+        }
+        assert_eq!(state.order.len(), MAX_ENTRIES);
+        assert_eq!(state.entries.len(), MAX_ENTRIES);
+        // The oldest row, as in the capture, and not one that just came.
+        assert_eq!(state.order[0], "socket");
+        assert_eq!(state.order[1], "r21");
+    }
+
     // ── The view, in a test window ──────────────────────────────────────────
 
     use gpui::{Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point};
@@ -1200,9 +1243,41 @@ mod tests {
         t.click("traffic-check-0");
         let last = t.center("traffic-check-2");
         t.cx.simulate_click(last, Modifiers::shift());
-        // The range runs over the capture order, so the hidden image row is taken too.
-        assert_eq!(t.selected(), ["doc", "api", "img", "js"]);
+        // Not the image between them, which the list hides.
+        assert_eq!(t.selected(), ["doc", "api", "js"]);
         assert_eq!(t.detail(), None);
+    }
+
+    #[gpui::test]
+    fn a_filter_or_an_eviction_takes_a_row_out_of_the_selection(cx: &mut TestAppContext) {
+        let mut t = open(&FOUR, cx);
+        for check in ["traffic-check-0", "traffic-check-1", "traffic-check-2"] {
+            t.click(check);
+        }
+        t.click("XHR");
+        assert_eq!(t.selected(), ["api"]);
+        t.click("XHR");
+        assert_eq!(t.selected(), ["api"]);
+        t.click("traffic-check-2");
+        assert_eq!(t.selected(), ["api", "js"]);
+        // Newer requests push the older one out of the capture.
+        {
+            let mut store = t.store.lock().unwrap();
+            for n in 0..MAX_ENTRIES - 2 {
+                let id = format!("n{n}");
+                store.upsert(capture(&id, "https://a.test/x", "Fetch"), 100);
+            }
+            assert!(store.get("api").is_none() && store.get("js").is_some());
+        }
+        t.list.update(t.cx, |list, cx| list.refresh(cx));
+        t.cx.run_until_parked();
+        assert_eq!(t.selected(), ["js"]);
+        t.click("traffic-ask");
+        let events = t.events.borrow();
+        let [TrafficListEvent::PushDraft(draft)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert!(draft.contains("(id: js)") && !draft.contains("(id: api)"));
     }
 
     #[gpui::test]

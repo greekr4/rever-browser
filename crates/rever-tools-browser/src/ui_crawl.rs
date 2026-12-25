@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use rever_analysis::triggered_requests::ActionWindows;
 use rever_scope::fence::{acquire_fence, fence_reason, release_fence};
-use rever_scope::scope::{get_scope, scope_block_for_url};
+use rever_scope::scope::holds_writes;
 use rever_snapshot::snapshot::SnapshotOptions;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry, unsupported};
 use serde_json::json;
@@ -160,9 +160,7 @@ pub fn endpoint_sig(method: &str, url: &str) -> String {
 // Whether a triggered request was (or would be) held by the fence — the same
 // decision the network layer applies: in-scope + mutating.
 pub(crate) fn was_blocked(method: &str, url: &str) -> bool {
-    get_scope().enabled
-        && scope_block_for_url(Some(url)).is_none()
-        && fence_reason(method, url).is_some()
+    holds_writes(url) && fence_reason(method, url).is_some()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -270,6 +268,8 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
             endpoints: eps,
         });
     }
+    // The answer names no refs, so an older r5 must not press the r5 of the last look here.
+    snapshotter(ctx).forget_refs();
     result
 }
 
@@ -310,6 +310,34 @@ pub fn format_crawl(tab: Option<f64>, r: &CrawlResult) -> String {
     )
 }
 
+/// The fence of one crawl. When the call is dropped halfway its last click may still send
+/// something, so the fence stays for as long as a click gets to settle.
+struct Fence {
+    settled: bool,
+}
+
+impl Fence {
+    fn hold() -> Self {
+        acquire_fence();
+        Self { settled: false }
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if !self.settled => {
+                runtime.spawn(async {
+                    let settle = Duration::from_millis(Settle::default().timeout_ms);
+                    tokio::time::sleep(settle).await;
+                    release_fence();
+                });
+            }
+            _ => release_fence(),
+        }
+    }
+}
+
 tool!(
     UiCrawl,
     ToolDef::new(
@@ -335,16 +363,9 @@ tool!(
             ));
         }
         let budget = click_budget(args.opt_number("maxElements"));
-        // Released when this goes out of scope, also if the call is abandoned midway.
-        struct Fence;
-        impl Drop for Fence {
-            fn drop(&mut self) {
-                release_fence();
-            }
-        }
-        acquire_fence();
-        let _fence = Fence;
+        let mut fence = Fence::hold();
         let result = crawl(ctx, budget).await;
+        fence.settled = true;
         Ok(format_crawl(None, &result))
     }
 );
@@ -352,6 +373,7 @@ tool!(
 #[cfg(test)]
 mod tests {
     use rever_core::traffic::RequestPatch;
+    use rever_scope::fence::is_fence_active;
     use serde_json::Value;
 
     use super::*;
@@ -637,7 +659,20 @@ mod tests {
         }
         // Nothing was clicked, and the fence was not left held.
         assert!(browser.calls().is_empty() && browser.inputs().is_empty());
-        assert!(!rever_scope::fence::is_fence_active());
+        assert!(!is_fence_active());
+
+        // A crawl that is cut off keeps it until its last click has settled. In this test
+        // because the fence is one for the whole process.
+        let crawl = tokio::spawn(async {
+            let _fence = Fence::hold();
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        crawl.abort();
+        assert!(crawl.await.unwrap_err().is_cancelled());
+        assert!(is_fence_active());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!is_fence_active());
     }
 
     fn page(buttons: &[&str]) -> Value {

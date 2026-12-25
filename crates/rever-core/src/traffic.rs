@@ -6,9 +6,13 @@
 //! "now" is passed in. Body sizes are counted in UTF-16 code units, as
 //! JavaScript's `string.length` does, so the limits cut where the TypeScript cuts.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -16,6 +20,9 @@ use crate::call_kind::{CallKind, call_kind};
 use crate::secret_scan::mask_body_secrets;
 
 pub const MAX_ENTRIES: usize = 500;
+/// The rows held while a scan runs: the machine checks of a Red Team scan read the calls of
+/// all its pages at the end. The budgets for bodies and frames stay as they are.
+pub const SCAN_ENTRIES: usize = 5_000;
 /// Per-body ceiling. 8MB sits above webcrack's 5MB deobfuscation limit, so large
 /// JS bundles survive intact; longer bodies are truncated and flagged.
 pub const MAX_BODY_CHARS: usize = 8 * 1024 * 1024;
@@ -40,6 +47,14 @@ pub const MAX_TOTAL_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// What the frames may hold after the system reported memory pressure: see
 /// [`TrafficStore::release_bodies`].
 pub const PRESSURE_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// How long the row of a request that was let go waits for the engine to report it. One
+/// that got no answer would take the next request to its address for itself.
+const LET_GO_MS: u64 = 2 * 60 * 1000;
+/// How many sockets that still get frames keep their row when the ring is full. Their
+/// frames stay within [`MAX_TOTAL_WS_FRAME_BYTES`] as before.
+const LIVE_SOCKETS: usize = 8;
+/// A socket that got a frame within this time is taken for open.
+const LIVE_SOCKET_MS: u64 = 10 * 60 * 1000;
 pub const MAX_CONSOLE: usize = 1000;
 /// A longer console line is cut to this many bytes; its end says how long it was.
 pub const MAX_CONSOLE_TEXT_BYTES: usize = 64 * 1024;
@@ -86,8 +101,14 @@ pub struct StoredRequest {
     pub encoded_data_length: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_headers: Option<Headers>,
+    /// Text as-is, or base64 when `request_post_data_base64` is set. To read or search it
+    /// take [`StoredRequest::request_text`], to send it again
+    /// [`StoredRequest::request_bytes`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_post_data: Option<String>,
+    /// Set when the request body is no UTF-8 text: a file upload, protobuf, EUC-KR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_post_data_base64: Option<bool>,
     /// Set when the request body was cut: at [`MAX_BODY_CHARS`], at the engine's cap for a
     /// request it answered itself, or dropped by the body budget. Only the API scan's parameter tables read
     /// it so far.
@@ -117,19 +138,114 @@ pub struct StoredRequest {
     /// outside caller sees no bodies, headers or query of it. Never cleared.
     #[serde(skip)]
     pub user_held: bool,
+    /// Whether an intercept rule held it and let it go.
+    #[serde(skip)]
+    pub let_go: LetGo,
+}
+
+/// What became of a request that an intercept rule held. The hook gave it an id of its own
+/// ([`HOOK_ID`]), and the engine reports it under another one when it is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LetGo {
+    /// It was not held, or it still is, or it got its answer here.
+    #[default]
+    No,
+    /// It goes out since that time (epoch milliseconds), and the engine has not reported
+    /// it. The engine does so when the answer begins, and never when there is none.
+    OnItsWay(u64),
+    /// The engine reported it: the row is about what was sent.
+    Sent,
 }
 
 impl StoredRequest {
-    /// An error when the store cut or left out the request body: sent without it, or with a
-    /// part of it, this would be another request, and the answer no answer to this one.
+    /// Whether the app answered this request itself, or holds it, so that it never went out.
+    pub fn kept_back(&self) -> bool {
+        self.request_id.starts_with(HOOK_ID) && self.let_go == LetGo::No
+    }
+
+    /// Whether only the request hook saw this request: the row has neither the body nor
+    /// what the engine adds when it sends one, the cookies.
+    pub fn seen_by_the_hook_only(&self) -> bool {
+        self.request_id.starts_with(HOOK_ID) && self.let_go != LetGo::Sent
+    }
+
+    /// Whether the page sent a body that the capture has nothing of. The answer of an
+    /// intercept rule leaves only the type of it. The scan's fence, which answers 204, has
+    /// the body read first: none means none.
+    pub fn body_left_out(&self) -> bool {
+        self.seen_by_the_hook_only()
+            && self.status != Some(204)
+            && self.request_post_data.is_none()
+            && !["GET", "HEAD"].contains(&self.method.as_str())
+            && self
+                .request_headers
+                .iter()
+                .flat_map(|headers| headers.keys())
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
+    }
+
+    /// The request body as text to read or to search. A binary one has U+FFFD where its
+    /// bytes are no text, so it never goes out like this.
+    pub fn request_text(&self) -> Option<Cow<'_, str>> {
+        let body = self.request_post_data.as_deref()?;
+        Some(body_text(body, self.request_post_data_base64 == Some(true)))
+    }
+
+    /// The request body byte for byte as it was sent.
+    pub fn request_bytes(&self) -> Option<Cow<'_, [u8]>> {
+        let body = self.request_post_data.as_deref()?;
+        // The store wrote the base64 itself, and an import checked what it took over.
+        body_bytes(body, self.request_post_data_base64 == Some(true)).ok()
+    }
+
+    /// The bytes of the request body here against the `content-length` it was sent with:
+    /// `Less` when the answer came before the whole body was sent, which leaves the start of
+    /// it. `Equal` when no header names a length. The engine reports the headers and the body
+    /// of what went out together, so a request that a rule changed agrees with itself.
+    pub fn body_by_its_length(&self) -> Ordering {
+        let mut headers = self.request_headers.iter().flatten();
+        let length = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let Some(sent) = length.and_then(|(_, length)| length.parse::<usize>().ok()) else {
+            return Ordering::Equal;
+        };
+        self.request_bytes().map_or(0, |body| body.len()).cmp(&sent)
+    }
+
+    /// [`StoredRequest::request_text`] when the capture has the whole body: for what is made
+    /// of its fields and sent later.
+    pub fn whole_request_text(&self) -> Option<Cow<'_, str>> {
+        self.request_text()
+            .filter(|_| self.check_body_is_whole().is_ok())
+    }
+
+    /// An error when the store cut or left out the request body, or got only the start of it,
+    /// or a HAR file wrote U+FFFD for bytes that are no text: sent without it, or with a part
+    /// of it, this would be another request, and the answer no answer to this one.
     pub fn check_body_is_whole(&self) -> Result<(), String> {
-        if self.request_post_data_truncated != Some(true) {
+        let id = &self.request_id;
+        let length = self.body_by_its_length();
+        let short = length.is_lt();
+        let lost = || {
+            self.request_post_data_base64 != Some(true)
+                && self
+                    .request_post_data
+                    .as_ref()
+                    .is_some_and(|body| body.contains('\u{fffd}'))
+        };
+        let what = if self.request_post_data_truncated == Some(true) || self.body_left_out() {
+            format!("the body of request {id} was not kept whole")
+        } else if short && self.request_post_data.is_some() {
+            format!("the capture has only the start of the body of request {id}")
+        } else if short {
+            format!("the capture has nothing of the body of request {id}")
+        } else if length.is_gt() && lost() {
+            format!("the capture has lost bytes of the body of request {id}")
+        } else {
             return Ok(());
-        }
+        };
         Err(format!(
-            "the body of request {} was not kept whole, so it cannot be sent again as it was: \
-             pass a body of your own if this tool takes one, or pick another request",
-            self.request_id
+            "{what}, so it cannot be sent again as it was: \
+             pass a body of your own if this tool takes one, or pick another request"
         ))
     }
 }
@@ -150,6 +266,7 @@ pub struct RequestPatch {
     pub encoded_data_length: Option<u64>,
     pub request_headers: Option<Headers>,
     pub request_post_data: Option<String>,
+    pub request_post_data_base64: Option<bool>,
     pub request_post_data_truncated: Option<bool>,
     pub response_headers: Option<Headers>,
     pub response_body: Option<String>,
@@ -162,6 +279,7 @@ pub struct RequestPatch {
     pub initiator_url: Option<String>,
     /// Set to `Some(true)` only: see [`StoredRequest::user_held`].
     pub user_held: Option<bool>,
+    pub let_go: Option<LetGo>,
 }
 
 /// Which store `list` reads.
@@ -267,6 +385,9 @@ pub struct RuntimeException {
     /// Added while the user held a tab: a caller outside the app never sees it.
     #[serde(skip)]
     pub user_held: bool,
+    /// Which exception of this run it is, from 1: two can be equal in everything else.
+    #[serde(skip)]
+    pub number: u64,
 }
 
 /// What the store has of one socket's frames.
@@ -306,13 +427,25 @@ pub type EvictionObserver = Box<dyn Fn(Arc<StoredRequest>, bool) + Send + Sync>;
 #[derive(Default)]
 pub struct TrafficStore {
     before_eviction: Option<EvictionObserver>,
+    /// See [`TrafficStore::set_scanning`].
+    scanning: bool,
     order: VecDeque<String>,
+    /// The rows at the front of `order` that were looked at and are calls or pages: see
+    /// [`TrafficStore::next_to_go`].
+    old_calls: usize,
     entries: HashMap<String, Arc<StoredRequest>>,
     // In UTF-16 code units, like the per-body cap.
     total_body_bytes: usize,
     ws_frames: HashMap<String, SocketFrames>,
+    /// The held requests that were let go and that the engine has not reported yet
+    /// ([`LetGo::OnItsWay`]), oldest first.
+    on_their_way: Vec<String>,
+    /// The row of each held request that was let go, by the id the engine gave it.
+    rows_of_let_go: HashMap<String, String>,
     console_logs: VecDeque<ConsoleEntry>,
     runtime_exceptions: VecDeque<RuntimeException>,
+    /// The number of the newest one.
+    last_exception: u64,
     /// Set while the user holds any tab: see [`TrafficStore::set_console_held`].
     console_held: bool,
     // Imported captures are kept apart from the live ring buffer so loading a
@@ -330,12 +463,26 @@ impl TrafficStore {
         self.before_eviction = observer;
     }
 
+    /// The store holds [`SCAN_ENTRIES`] rows while a scan runs, and the newest
+    /// [`MAX_ENTRIES`] of them once it ended.
+    pub fn set_scanning(&mut self, scanning: bool, now_ms: u64) {
+        self.scanning = scanning;
+        self.evict(now_ms);
+    }
+
     /// Take references under the traffic lock. Copy and inspect bodies after
     /// releasing it. Only a concurrent patch needs copy-on-write.
     pub fn live_snapshot(&self) -> Vec<Arc<StoredRequest>> {
+        self.newest(usize::MAX)
+    }
+
+    /// The first `rows` of [`Self::live_snapshot`]: what is read many times a second takes
+    /// [`MAX_ENTRIES`], also while a scan makes the store hold more.
+    pub fn newest(&self, rows: usize) -> Vec<Arc<StoredRequest>> {
         self.order
             .iter()
             .rev()
+            .take(rows)
             .filter_map(|id| self.entries.get(id).cloned())
             .collect()
     }
@@ -355,6 +502,50 @@ impl TrafficStore {
             .or_else(|| self.imported.get(request_id))
     }
 
+    /// The row of what the engine calls `engine_id`: that id, but for a request an
+    /// intercept rule held. That one has a row since then, which is the one the tools and
+    /// the lists know.
+    pub fn row_of<'a>(&'a self, engine_id: &'a str) -> &'a str {
+        self.rows_of_let_go
+            .get(engine_id)
+            .map_or(engine_id, String::as_str)
+    }
+
+    /// The engine reports the request `sent`: when it is one that a rule let go, its id
+    /// stands for the row of that one from here on. The oldest comes first.
+    pub fn find_let_go(&mut self, engine_id: &str, sent: (&str, &str, Option<u64>), now_ms: u64) {
+        // This runs for every request, and hardly ever is one on its way.
+        if self.on_their_way.is_empty() {
+            return;
+        }
+        // One the app answered has the id of its row, and a later hop goes to its first one.
+        let known =
+            self.entries.contains_key(engine_id) || self.rows_of_let_go.contains_key(engine_id);
+        if known || engine_id.starts_with(HOOK_ID) {
+            return;
+        }
+        let entries = &self.entries;
+        self.on_their_way.retain(|id| {
+            let row = entries.get(id);
+            row.is_some_and(|row| {
+                matches!(row.let_go, LetGo::OnItsWay(at) if at.saturating_add(LET_GO_MS) >= now_ms)
+            })
+        });
+        let (method, url, tab) = sent;
+        let Some(at) = self.on_their_way.iter().position(|id| {
+            entries
+                .get(id)
+                .is_some_and(|row| row.method == method && row.url == url && row.tab_id == tab)
+        }) else {
+            return;
+        };
+        let id = self.on_their_way.remove(at);
+        if let Some(row) = self.entries.get_mut(&id) {
+            Arc::make_mut(row).let_go = LetGo::Sent;
+        }
+        self.rows_of_let_go.insert(engine_id.to_owned(), id);
+    }
+
     /// Drops the live capture; console logs, exceptions and imports stay.
     pub fn clear(&mut self) {
         if let Some(observe) = &self.before_eviction {
@@ -365,8 +556,11 @@ impl TrafficStore {
             }
         }
         self.order.clear();
+        self.old_calls = 0;
         self.entries.clear();
         self.ws_frames.clear();
+        self.on_their_way.clear();
+        self.rows_of_let_go.clear();
         self.pending_extra_response_headers.clear();
         self.total_body_bytes = 0;
     }
@@ -382,6 +576,9 @@ impl TrafficStore {
         }
         if !self.entries.contains_key(&patch.request_id) {
             self.order.push_back(patch.request_id.clone());
+        }
+        if let Some(LetGo::OnItsWay(_)) = patch.let_go {
+            self.on_their_way.push(patch.request_id.clone());
         }
         let entry = self
             .entries
@@ -414,6 +611,9 @@ impl TrafficStore {
             let old = entry.request_post_data.as_ref().map_or(0, String::len);
             self.total_body_bytes = self.total_body_bytes.saturating_sub(old) + body.len();
             entry.request_post_data = Some(body);
+            // The marks are about this body and not about one it replaces.
+            entry.request_post_data_base64 = patch.request_post_data_base64;
+            entry.request_post_data_truncated = patch.request_post_data_truncated;
         }
         macro_rules! merge {
             ($($field:ident),*) => { $( if let Some(value) = patch.$field { entry.$field = value.into(); } )* };
@@ -437,14 +637,63 @@ impl TrafficStore {
             initiator_type,
             initiator_stack,
             initiator_url,
-            user_held
+            user_held,
+            let_go
         );
-        self.evict();
+        self.evict(now_ms);
     }
 
-    fn evict(&mut self) {
-        while self.order.len() > MAX_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+    /// The sockets whose rows stay in a full ring: the ones that got a frame last, at
+    /// most [`LIVE_SOCKETS`], each within [`LIVE_SOCKET_MS`]. The engine does not say when
+    /// a socket closes. Without its row the frames to come would be lost.
+    fn live_sockets(&self, now_ms: u64) -> HashSet<String> {
+        let mut live: Vec<(u64, &String)> = self
+            .ws_frames
+            .iter()
+            .filter_map(|(id, socket)| Some((socket.frames.back()?.timestamp, id)))
+            .filter(|(at, _)| at.saturating_add(LIVE_SOCKET_MS) >= now_ms)
+            .collect();
+        live.sort_unstable_by(|a, b| b.cmp(a));
+        live.truncate(LIVE_SOCKETS);
+        live.into_iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// The place in `order` of the row that goes first: the oldest that is neither a call nor
+    /// a page (a picture, a style, a script), and without one the oldest of all. The newest
+    /// [`MAX_ENTRIES`] rows are not looked at: the answer can change what a row is, and it may
+    /// still be on its way. The rows of `live` ([`Self::live_sockets`]) stay either way.
+    fn next_to_go(&mut self, live: &HashSet<String>) -> usize {
+        let old = self.order.len().saturating_sub(MAX_ENTRIES);
+        while self.old_calls < old {
+            let id = &self.order[self.old_calls];
+            let stays = self
+                .entries
+                .get(id)
+                .is_some_and(|row| site_call(row).is_some() || row.resource_type == "Document");
+            if !stays && !live.contains(id) {
+                return self.old_calls;
+            }
+            self.old_calls += 1;
+        }
+        let oldest = self.order.iter().position(|id| !live.contains(id));
+        let at = oldest.unwrap_or_default();
+        if at < self.old_calls {
+            self.old_calls -= 1;
+        }
+        at
+    }
+
+    fn evict(&mut self, now_ms: u64) {
+        let room = if self.scanning {
+            SCAN_ENTRIES
+        } else {
+            MAX_ENTRIES
+        };
+        let mut live = None;
+        while self.order.len() > room {
+            let live = live.get_or_insert_with(|| self.live_sockets(now_ms));
+            let at = self.next_to_go(live);
+            let Some(oldest) = self.order.remove(at) else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
@@ -458,6 +707,7 @@ impl TrafficStore {
             // Free any WebSocket frames keyed by this request id — otherwise the
             // frame map grows forever as requests churn through the ring buffer.
             self.ws_frames.remove(&oldest);
+            self.rows_of_let_go.retain(|_, row| *row != oldest);
         }
         self.empty_bodies(MAX_TOTAL_BODY_BYTES, false);
     }
@@ -515,6 +765,9 @@ impl TrafficStore {
                 if let Some(body) = body.take_if(|body| !body.is_empty()) {
                     self.total_body_bytes = self.total_body_bytes.saturating_sub(body.len());
                     *truncated = Some(true);
+                    if requests {
+                        entry.request_post_data_base64 = None;
+                    }
                     emptied += 1;
                     if pressure {
                         entry.response_body_error = Some(RELEASED_BODY.to_owned());
@@ -657,6 +910,8 @@ impl TrafficStore {
 
     pub fn append_exception(&mut self, mut entry: RuntimeException) {
         entry.user_held |= self.console_held;
+        self.last_exception += 1;
+        entry.number = self.last_exception;
         self.runtime_exceptions.push_back(entry);
         if self.runtime_exceptions.len() > MAX_EXCEPTIONS {
             self.runtime_exceptions.pop_front();
@@ -722,6 +977,9 @@ impl TrafficStore {
                 } else {
                     *body = None;
                     *truncated = Some(true);
+                    if requests {
+                        entry.request_post_data_base64 = None;
+                    }
                     left_out += 1;
                 }
             }
@@ -1229,26 +1487,76 @@ pub fn is_static_request(row: &StoredRequest) -> bool {
     }
 }
 
+/// A body as the store keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedBody {
+    pub text: String,
+    /// `text` is the base64 of the bytes.
+    pub base64: bool,
+    /// Only the first [`MAX_BINARY_BODY_BYTES`] of a binary body are in `text`. A text
+    /// body is cut by the store, which says so itself.
+    pub cut: bool,
+}
+
 /// How a response body is stored: text bodies as-is, everything else base64 (cut to
-/// [`MAX_BINARY_BODY_BYTES`] first). Returns the stored string and whether it is base64.
-pub fn encode_body(body: Vec<u8>, mime: &str) -> (String, bool) {
+/// [`MAX_BINARY_BODY_BYTES`] first).
+pub fn encode_body(body: Vec<u8>, mime: &str) -> EncodedBody {
     let textual = mime.starts_with("text/")
         || ["json", "javascript", "xml", "x-www-form-urlencoded"]
             .iter()
             .any(|kind| mime.contains(kind));
     if textual {
-        match String::from_utf8(body) {
-            Ok(text) => return (text, false),
-            Err(error) => return encode_binary(error.as_bytes()),
-        }
+        encode_request_body(body)
+    } else {
+        encode_binary(&body)
     }
-    encode_binary(&body)
 }
 
-fn encode_binary(body: &[u8]) -> (String, bool) {
-    use base64::Engine as _;
-    let cut = &body[..body.len().min(MAX_BINARY_BODY_BYTES)];
-    (base64::engine::general_purpose::STANDARD.encode(cut), true)
+/// How a request body is stored: as text when its bytes are text, whatever its type
+/// says, and as base64 otherwise.
+pub fn encode_request_body(body: Vec<u8>) -> EncodedBody {
+    match String::from_utf8(body) {
+        Ok(text) => EncodedBody {
+            text,
+            base64: false,
+            cut: false,
+        },
+        Err(error) => encode_binary(error.as_bytes()),
+    }
+}
+
+fn encode_binary(body: &[u8]) -> EncodedBody {
+    let kept = &body[..body.len().min(MAX_BINARY_BODY_BYTES)];
+    EncodedBody {
+        text: BASE64.encode(kept),
+        base64: true,
+        cut: kept.len() < body.len(),
+    }
+}
+
+/// The bytes of a body that is kept as `text`, or as their base64.
+pub fn body_bytes(text: &str, base64: bool) -> Result<Cow<'_, [u8]>, String> {
+    if !base64 {
+        return Ok(Cow::Borrowed(text.as_bytes()));
+    }
+    BASE64
+        .decode(text.trim())
+        .map(Cow::Owned)
+        .map_err(|error| format!("the body is marked as base64 and does not decode: {error}"))
+}
+
+/// A body that is kept as `text`, or as the base64 of its bytes, to read or to search:
+/// U+FFFD stands for what is no text. A copy that was cut reads up to its end.
+pub fn body_text(text: &str, base64: bool) -> Cow<'_, str> {
+    if !base64 {
+        return Cow::Borrowed(text);
+    }
+    // Four characters of base64 are three bytes.
+    let whole = text.floor_char_boundary(text.len() / 4 * 4);
+    match body_bytes(&text[..whole], true) {
+        Ok(bytes) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(_) => Cow::Borrowed(text),
+    }
 }
 
 /// `host[:port]` of a URL, or empty when it has none.
@@ -1579,6 +1887,13 @@ mod tests {
         }
     }
 
+    /// What [`encode_body`] makes of a body that fits, and whether that is base64.
+    fn encoded(body: &[u8], mime: &str) -> (String, bool) {
+        let stored = encode_body(body.to_vec(), mime);
+        assert!(!stored.cut);
+        (stored.text, stored.base64)
+    }
+
     #[test]
     fn new_requests_are_stored_with_defaults_and_listed_newest_first() {
         let mut store = TrafficStore::default();
@@ -1633,6 +1948,101 @@ mod tests {
         assert_eq!(store.len(), MAX_ENTRIES);
         assert!(store.get("r2").is_none());
         assert!(store.get("r3").is_some());
+    }
+
+    /// Puts in a call or a picture, each with an address of its own.
+    fn sent(store: &mut TrafficStore, kind: &str, id: usize) {
+        let mut row = request(
+            &format!("{kind}{id}"),
+            &format!("https://a.test/{id}"),
+            "GET",
+        );
+        row.resource_type = Some(kind.into());
+        store.upsert(row, id as u64);
+    }
+
+    fn stored(store: &TrafficStore, kind: &str) -> usize {
+        let rows = store.live_snapshot();
+        rows.iter().filter(|row| row.resource_type == kind).count()
+    }
+
+    #[test]
+    fn a_scan_gets_more_rows_and_gives_them_back_at_its_end() {
+        let mut store = TrafficStore::default();
+        store.set_scanning(true, 0);
+        for id in 0..SCAN_ENTRIES {
+            sent(&mut store, if id % 2 == 0 { "Image" } else { "Fetch" }, id);
+        }
+        assert_eq!(store.len(), SCAN_ENTRIES);
+        store.set_scanning(false, SCAN_ENTRIES as u64);
+        let left: Vec<u64> = store.live_snapshot().iter().map(|r| r.started_at).collect();
+        let newest = (SCAN_ENTRIES - MAX_ENTRIES) as u64..SCAN_ENTRIES as u64;
+        assert_eq!(left, newest.rev().collect::<Vec<_>>());
+        sent(&mut store, "Fetch", SCAN_ENTRIES);
+        assert_eq!(store.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn the_oldest_files_of_the_pages_go_before_a_call_or_a_page_of_a_scan() {
+        // An inline script has the address of its page and no file ending.
+        for file in ["Image", "Stylesheet", "Font", "Script"] {
+            let mut store = TrafficStore::default();
+            store.set_scanning(true, 0);
+            sent(&mut store, "Document", 0);
+            for id in 1..SCAN_ENTRIES {
+                sent(&mut store, if id % 10 == 0 { file } else { "Fetch" }, id);
+            }
+            let (files, calls) = (stored(&store, file), stored(&store, "Fetch"));
+            for id in 0..40 {
+                sent(&mut store, "Fetch", SCAN_ENTRIES + id);
+            }
+            assert_eq!(store.len(), SCAN_ENTRIES);
+            assert_eq!(stored(&store, "Document"), 1, "{file}");
+            assert_eq!(stored(&store, "Fetch"), calls + 40, "{file}");
+            assert_eq!(stored(&store, file), files - 40);
+            let there = |id: usize| store.get(&format!("{file}{id}")).is_some();
+            assert!(!there(400) && there(410), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_just_asked_for_stays_until_its_answer_and_the_oldest_call_goes() {
+        let mut store = TrafficStore::default();
+        store.set_scanning(true, 0);
+        for id in 0..SCAN_ENTRIES {
+            sent(&mut store, "Fetch", id);
+        }
+        sent(&mut store, "Image", SCAN_ENTRIES);
+        assert_eq!(stored(&store, "Image"), 1);
+        assert!(store.get("Fetch0").is_none() && store.get("Fetch1").is_some());
+        // It is a file of the pages like the others once it is old.
+        for id in 1..=MAX_ENTRIES {
+            sent(&mut store, "Fetch", SCAN_ENTRIES + id);
+        }
+        assert_eq!(stored(&store, "Image"), 0);
+        assert_eq!(store.len(), SCAN_ENTRIES);
+    }
+
+    #[test]
+    fn a_socket_in_use_keeps_its_row_through_a_scan_and_its_end() {
+        let mut store = TrafficStore::default();
+        store.set_scanning(true, NOW);
+        // By its kind this row is no call, so it would go before all the others.
+        store.upsert(request("live", "wss://a.test/live", "GET"), NOW);
+        store.append_ws_frame("live", frame(WsDirection::Received, "tick", NOW));
+        let calls = SCAN_ENTRIES + 40;
+        for id in 0..calls {
+            sent(&mut store, "Fetch", id);
+        }
+        assert_eq!(store.len(), SCAN_ENTRIES);
+        assert!(store.get("live").is_some());
+        assert!(store.get("Fetch40").is_none() && store.get("Fetch41").is_some());
+        store.set_scanning(false, NOW);
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert_eq!(store.ws_frames("live", None).len(), 1);
+        let left = calls + 1 - MAX_ENTRIES;
+        assert!(store.get(&format!("Fetch{}", left - 1)).is_none());
+        assert!(store.get(&format!("Fetch{left}")).is_some());
     }
 
     fn body(id: &str, text: String) -> RequestPatch {
@@ -1904,12 +2314,15 @@ mod tests {
 
     #[test]
     fn binary_bodies_are_cut_before_base64() {
-        let (stored, base64) = encode_body(
+        let stored = encode_body(
             vec![0u8; MAX_BINARY_BODY_BYTES + 3_000],
             "application/octet-stream",
         );
-        assert!(base64);
-        assert_eq!(stored.len(), MAX_BINARY_BODY_BYTES / 3 * 4);
+        assert!(stored.base64 && stored.cut);
+        assert_eq!(stored.text.len(), MAX_BINARY_BODY_BYTES / 3 * 4);
+        // A whole one that fills the limit is not cut.
+        let whole = encode_body(vec![0u8; MAX_BINARY_BODY_BYTES], "application/wasm");
+        assert!(whole.base64 && !whole.cut);
     }
 
     #[test]
@@ -1979,18 +2392,12 @@ mod tests {
     #[test]
     fn stores_text_bodies_as_is_and_others_as_base64() {
         assert_eq!(
-            encode_body(b"{\"n\":1}".to_vec(), "application/json"),
+            encoded(b"{\"n\":1}", "application/json"),
             ("{\"n\":1}".into(), false)
         );
-        assert_eq!(
-            encode_body(vec![0x89, 0x50], "image/png"),
-            ("iVA=".into(), true)
-        );
+        assert_eq!(encoded(&[0x89, 0x50], "image/png"), ("iVA=".into(), true));
         // 텍스트 mime이어도 UTF-8이 아니면 깨뜨리지 않고 base64로 둔다.
-        assert_eq!(
-            encode_body(vec![0xff, 0xfe], "text/plain"),
-            ("//4=".into(), true)
-        );
+        assert_eq!(encoded(&[0xff, 0xfe], "text/plain"), ("//4=".into(), true));
         let headers = Headers::from([("Content-Type".into(), "Text/HTML; charset=utf-8".into())]);
         assert_eq!(mime_of(&headers), "text/html");
     }
@@ -2448,6 +2855,212 @@ mod tests {
     }
 
     #[test]
+    fn an_open_socket_keeps_its_row_and_its_frames_in_a_full_ring() {
+        let mut store = TrafficStore::default();
+        let ids: Vec<String> = (0..LIVE_SOCKETS + 2).map(|n| format!("ws{n}")).collect();
+        for id in &ids {
+            store.upsert(request(id, "wss://a.test/live", "GET"), NOW);
+        }
+        // The first is quiet for long. The others got a frame just now, one after another.
+        store.append_ws_frame("ws0", frame(WsDirection::Received, "old", NOW));
+        let later = NOW + LIVE_SOCKET_MS + 1;
+        for (n, id) in ids.iter().enumerate().skip(1) {
+            let at = later + n as u64;
+            store.append_ws_frame(id, frame(WsDirection::Received, "tick", at));
+        }
+        for n in 0..2 * MAX_ENTRIES {
+            store.upsert(request(&format!("pad{n}"), "https://b.test/", "GET"), later);
+        }
+        let kept: Vec<&String> = ids.iter().filter(|id| store.get(id).is_some()).collect();
+        assert_eq!(kept, ids[2..].iter().collect::<Vec<_>>());
+        assert_eq!(store.len(), MAX_ENTRIES);
+        // Its next frame is not lost.
+        store.append_ws_frame("ws2", frame(WsDirection::Received, "next", later + 99));
+        assert_eq!(store.ws_frames("ws2", None).len(), 2);
+    }
+
+    #[test]
+    fn a_binary_request_body_is_kept_byte_for_byte() {
+        let form = b"--b\r\nname=\"photo\"\r\n\r\n\x89PNG\0\xff\r\n--b--";
+        let mut store = TrafficStore::default();
+        let send = |store: &mut TrafficStore, body: &[u8]| {
+            let sent = encode_request_body(body.to_vec());
+            let patch = RequestPatch {
+                request_post_data: Some(sent.text),
+                request_post_data_base64: sent.base64.then_some(true),
+                ..request("r", "https://a.test/", "POST")
+            };
+            store.upsert(patch, NOW);
+        };
+        send(&mut store, form);
+        let row = store.get("r").unwrap();
+        assert_eq!(row.request_bytes().as_deref(), Some(&form[..]));
+        // It is there once, as base64, which is a third more than the bytes.
+        assert_eq!(store.total_body_bytes, form.len().div_ceil(3) * 4);
+        // To read it, what is text in it shows.
+        let text = row.request_text().unwrap();
+        assert!(text.contains("name=\"photo\"") && text.contains('\u{fffd}'));
+        let shown = serde_json::to_value(row).unwrap();
+        assert_eq!(shown["requestPostDataBase64"], true);
+        // Without room for it, its mark goes with it: what comes in its place is text.
+        store.empty_bodies(0, false);
+        let row = store.get("r").unwrap();
+        assert_eq!(
+            (&row.request_post_data, row.request_post_data_base64),
+            (&None, None)
+        );
+        assert!(row.check_body_is_whole().is_err());
+        // A text body in its place is text again, also one with a NUL.
+        send(&mut store, b"a=\0b");
+        let row = store.get("r").unwrap();
+        assert_eq!(row.request_post_data.as_deref(), Some("a=\0b"));
+        assert_eq!(row.request_post_data_base64, None);
+        assert_eq!(row.request_bytes().as_deref(), Some(&b"a=\0b"[..]));
+        assert!(row.check_body_is_whole().is_ok());
+    }
+
+    #[test]
+    fn a_cut_copy_of_a_binary_body_still_reads() {
+        let whole = BASE64.encode(b"user=kim&\xff\xfe");
+        assert_eq!(body_text(&whole, true), "user=kim&\u{fffd}\u{fffd}");
+        assert_eq!(body_text(&whole[..10], true), "user=k");
+        assert_eq!(body_text(&whole, false), whole);
+        assert!(body_bytes("no base64!", true).is_err());
+    }
+
+    #[test]
+    fn a_request_a_rule_let_go_keeps_its_row_under_the_engines_id() {
+        let mut store = TrafficStore::default();
+        let url = "https://a.test/api";
+        for id in ["servo-1", "servo-2", "servo-3"] {
+            let patch = RequestPatch {
+                tab_id: Some(7),
+                let_go: (id != "servo-1").then_some(LetGo::OnItsWay(NOW)),
+                ..request(id, url, "POST")
+            };
+            store.upsert(patch, NOW);
+        }
+        let sent = ("POST", url, Some(7));
+        // Another request of the same tab, the same one of another tab, one the app
+        // answered itself, and a later hop of one that has a row.
+        store.find_let_go("40", ("GET", url, Some(7)), NOW);
+        store.find_let_go("41", ("POST", url, Some(8)), NOW);
+        store.find_let_go("servo-9", sent, NOW);
+        store.upsert(request("hop", "https://a.test/login", "POST"), NOW);
+        store.find_let_go("hop", sent, NOW);
+        for id in ["40", "41", "servo-9", "hop"] {
+            assert_eq!(store.row_of(id), id);
+        }
+        // servo-1 still waits: it is not the one that went out.
+        for id in ["42", "43", "44"] {
+            store.find_let_go(id, sent, NOW);
+        }
+        let rows = ["42", "43", "44"].map(|id| store.row_of(id));
+        assert_eq!(rows, ["servo-2", "servo-3", "44"]);
+        let kept_back = |id: &str| store.get(id).unwrap().kept_back();
+        assert!(kept_back("servo-1") && !kept_back("servo-2"));
+        // Nothing is on its way any more, so no request looks for a row.
+        assert!(store.on_their_way.is_empty());
+        // One that got no answer does not take the next one to its address, long after it.
+        let lost = RequestPatch {
+            tab_id: Some(7),
+            let_go: Some(LetGo::OnItsWay(NOW)),
+            ..request("servo-4", url, "POST")
+        };
+        store.upsert(lost, NOW);
+        assert_eq!(store.on_their_way, ["servo-4"]);
+        store.find_let_go("late", sent, NOW + LET_GO_MS + 1);
+        assert_eq!(store.row_of("late"), "late");
+        assert!(store.on_their_way.is_empty());
+        for n in 0..MAX_ENTRIES {
+            store.upsert(request(&format!("pad{n}"), "https://b.test/", "GET"), NOW);
+        }
+        assert!(store.rows_of_let_go.is_empty());
+    }
+
+    #[test]
+    fn a_body_that_only_left_its_type_is_not_whole() {
+        let row = |id: &str, method: &str, kind: &str, status| StoredRequest {
+            request_id: id.into(),
+            method: method.into(),
+            status,
+            request_headers: Some(headers([(kind, "application/json")])),
+            ..StoredRequest::default()
+        };
+        // A rule answered the first. The others never had a body, or say so themselves.
+        for (row, whole) in [
+            (row("servo-1", "POST", "Content-Type", Some(200)), false),
+            (row("servo-1", "GET", "Content-Type", Some(200)), true),
+            (row("servo-1", "POST", "Accept", Some(200)), true),
+            (row("servo-1", "DELETE", "Content-Type", Some(204)), true),
+            (row("9", "DELETE", "Content-Type", Some(200)), true),
+        ] {
+            assert_eq!(row.check_body_is_whole().is_ok(), whole, "{row:?}");
+        }
+        // One that was let go has its body when the engine reports it.
+        let mut row = row("servo-1", "POST", "Content-Type", None);
+        for (let_go, whole) in [(LetGo::OnItsWay(1), false), (LetGo::Sent, true)] {
+            row.let_go = let_go;
+            assert_eq!(row.check_body_is_whole().is_ok(), whole, "{let_go:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_shorter_than_its_length_is_only_its_start() {
+        let row = |body: Option<&str>, base64: bool, length: Option<&str>| StoredRequest {
+            request_id: "7".into(),
+            method: "POST".into(),
+            request_post_data: body.map(str::to_owned),
+            request_post_data_base64: base64.then_some(true),
+            request_headers: length.map(|length| headers([("Content-Length", length)])),
+            ..StoredRequest::default()
+        };
+        let bytes = BASE64.encode(b"\x89P\xff");
+        for (row, by_length) in [
+            (row(Some("a=1"), false, Some("3")), Ordering::Equal),
+            (row(Some("a=1"), false, Some("9")), Ordering::Less),
+            (row(Some("a=1"), false, Some("2")), Ordering::Greater),
+            (row(None, false, Some("9")), Ordering::Less),
+            (row(None, false, Some("0")), Ordering::Equal),
+            // Three bytes a letter, and base64 for what is no text: the bytes count.
+            (row(Some("한글"), false, Some("6")), Ordering::Equal),
+            (row(Some(&bytes), true, Some("3")), Ordering::Equal),
+            (row(Some(&bytes), true, Some("4")), Ordering::Less),
+            // Nothing says how long it was.
+            (row(Some("a=1"), false, None), Ordering::Equal),
+            (row(None, false, None), Ordering::Equal),
+        ] {
+            assert_eq!(row.body_by_its_length(), by_length, "{row:?}");
+            let whole = row.check_body_is_whole();
+            assert_eq!(whole.is_err(), by_length.is_lt(), "{row:?}");
+        }
+        let why = |body| {
+            row(body, false, Some("9"))
+                .check_body_is_whole()
+                .unwrap_err()
+        };
+        assert!(
+            why(Some("a=1"))
+                .starts_with("the capture has only the start of the body of request 7, ")
+        );
+        assert!(why(None).starts_with("the capture has nothing of the body of request 7, "));
+        // An older export wrote three bytes for one that is no text.
+        let lost = row(Some("\u{fffd}PNG"), false, Some("4"));
+        let why = lost.check_body_is_whole().unwrap_err();
+        assert!(why.starts_with("the capture has lost bytes of the body of request 7, "));
+        assert_eq!(lost.whole_request_text(), None);
+        let whole = row(Some("\u{fffd}PNG"), false, Some("6"));
+        assert_eq!(whole.whole_request_text().as_deref(), Some("\u{fffd}PNG"));
+        // A rule let it go with other headers, and the engine reported what went out.
+        let changed = StoredRequest {
+            request_id: "servo-1".into(),
+            let_go: LetGo::Sent,
+            ..row(Some("b=22"), false, Some("4"))
+        };
+        assert_eq!(changed.check_body_is_whole(), Ok(()));
+    }
+
+    #[test]
     fn clearing_traffic_also_clears_all_frames() {
         let mut store = TrafficStore::default();
         store.upsert(
@@ -2608,7 +3221,8 @@ mod tests {
         };
         let (mut pads, mut most) = (0, 0);
         for step in 0..4000 {
-            let id = format!("ws-{}", next(8));
+            // Some more than the sockets a full ring spares.
+            let id = format!("ws-{}", next(12));
             match next(400) {
                 0 => store.clear(),
                 1..=3 => {

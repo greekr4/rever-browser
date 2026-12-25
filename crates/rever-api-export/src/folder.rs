@@ -136,13 +136,23 @@ impl Export {
     }
 
     /// The export of a shelf `site` on the day of `now` (epoch milliseconds), under
-    /// `root`, with CLI examples using `rever`. Nothing is written.
+    /// `root`, with CLI examples using `rever`. `generator` signs it (`rever 0.3.9`), so
+    /// that `rever api diff` knows what it can say. Nothing is written.
     ///
     /// The bundle is [`ApiBundle::from_site`]: every endpoint, no sign-in and writes
     /// off.
-    pub fn of_site(site: &ShelfSite, now: u64, root: &Path, rever: &Path) -> Self {
+    pub fn of_site(
+        site: &ShelfSite,
+        generator: String,
+        now: u64,
+        root: &Path,
+        rever: &Path,
+    ) -> Self {
         Self::of_bundle(
-            ApiBundle::from_site(site, &Record::new()),
+            ApiBundle {
+                generator,
+                ..ApiBundle::from_site(site, &Record::new())
+            },
             now,
             root,
             rever,
@@ -344,11 +354,12 @@ fn write_new(path: &Path, text: &str, _mode: u32) -> io::Result<()> {
 
 /// The bundle in `api_json` without what one more call changes: how often each endpoint was
 /// called, how many messages went over it, how many endpoints the app dropped, and whether
-/// every signed-in call had a header. `None` when it is no JSON.
+/// every signed-in call had a header. Nor the version that wrote it. `None` when it is no JSON.
 fn uncounted(api_json: &[u8]) -> Option<Value> {
     let mut bundle: Value = serde_json::from_slice(api_json).ok()?;
     if let Some(fields) = bundle.as_object_mut() {
         fields.remove("droppedEndpoints");
+        fields.remove("generator");
     }
     if let Some(auth) = bundle.get_mut("auth").and_then(Value::as_object_mut) {
         auth.remove("sent");
@@ -519,7 +530,7 @@ fn what_is_enough(auth: &Auth) -> String {
 /// What the README of a folder with an older `api.json` says of it.
 fn compare_note(diff_command: &str) -> String {
     format!(
-        "\n## What changed\n\n`{API_PREVIOUS_JSON}` is the `{API_JSON}` this folder had before. Compare the two:\n\n```sh\n{diff_command}\n```\n\nIt lists the endpoints that are new, changed or no longer in the export, and ends with exit code 1 when there are any. The app adds to what it saw before, so a flag that is gone or has another type shows only between the exports of two HAR files. The next export that differs in more than how many calls and endpoints the app counted takes the place of `{API_PREVIOUS_JSON}`: copy a file you want to compare with later.\n"
+        "\n## What changed\n\n`{API_PREVIOUS_JSON}` is the `{API_JSON}` this folder had before. Compare the two:\n\n```sh\n{diff_command}\n```\n\nIt lists the endpoints that are new, changed or no longer in the export, and ends with exit code 1 when there are any. The app adds to what it saw before, so a flag that is gone shows only between the exports of two HAR files, and a flag of the app only gains types. The next export that differs in more than how many calls and endpoints the app counted takes the place of `{API_PREVIOUS_JSON}`: copy a file you want to compare with later.\n"
     )
 }
 
@@ -590,11 +601,17 @@ A call that needs the sign-in is refused with 401 or 403 until it is set."#
         let runs_with_writes_off = bundle
             .endpoint(&sign_in.command)
             .is_some_and(|endpoint| bundle.runs_with_writes_off(&endpoint.command));
-        // The flags the sign-in takes, each for the reader to fill.
+        // The flags the sign-in takes, each for the reader to fill. One call sends one body.
         let flags = bundle
             .endpoint(&sign_in.command)
             .map(|endpoint| {
-                command_flag_names(&endpoint.command)
+                let mut command = endpoint.command.clone();
+                if let Some(body) = &mut command.body
+                    && body.json.is_some()
+                {
+                    body.form = None;
+                }
+                command_flag_names(&command)
                     .iter()
                     .map(|name| format!("--{name} <value>"))
                     .collect::<Vec<_>>()
@@ -606,7 +623,7 @@ A call that needs the sign-in is refused with 401 or 403 until it is set."#
             false => format!(" {flags}"),
         };
         format!(
-            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n{rever} api call {path} {command}{flags}\n```\n\n{gate} The calls behind the sign-in carry its token from then on. The token is kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and it is never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
+            "## Sign in\n\nCall the sign-in once with your account:\n\n```\n{rever} api call {path} {command}{flags}\n```\n\n{gate} The calls behind the sign-in carry its token and its cookies from then on. They are kept in `{SIGN_IN_JSON}` beside `{API_JSON}`, which only you can read, and are never printed. Call the sign-in again when a call answers 401 or 403. Leave `{SIGN_IN_JSON}` out when you share the folder.\n\n",
             rever = single_quoted(&rever.to_string_lossy()),
             path = single_quoted(&api_json.to_string_lossy()),
             command = sign_in.command,
@@ -775,7 +792,7 @@ mod tests {
     }
 
     fn export(site: &ShelfSite, root: &Path) -> Export {
-        Export::of_site(site, DAY, root, Path::new(REVER))
+        Export::of_site(site, "rever 0.3.9".to_owned(), DAY, root, Path::new(REVER))
     }
 
     /// The names in `dir`, sorted.
@@ -811,6 +828,7 @@ mod tests {
             // takes the UTC day, as the saved reports do.
             let export = Export::of_site(
                 &shelf_site(),
+                String::new(),
                 DAY + 18 * 3_600_000,
                 Path::new(ROOT),
                 Path::new(REVER),
@@ -862,6 +880,7 @@ mod tests {
             assert_eq!(
                 (
                     bundle.title.as_str(),
+                    bundle.generator.as_str(),
                     bundle.base_url.as_str(),
                     bundle.writes,
                     bundle.auth.mode,
@@ -869,6 +888,7 @@ mod tests {
                 ),
                 (
                     "a.test",
+                    "rever 0.3.9",
                     "https://a.test",
                     false,
                     AuthMode::None,
@@ -1307,9 +1327,9 @@ mod tests {
                 "Call the sign-in once with your account:",
                 &format!("'{REVER}' api call '{BUNDLE}' post-api-auth-login"),
                 "The sign-in runs with writes off.",
-                "The calls behind the sign-in carry its token from then on.",
-                "The token is kept in `sign-in.json`",
-                "it is never printed",
+                "The calls behind the sign-in carry its token and its cookies from then on.",
+                "They are kept in `sign-in.json`",
+                "are never printed",
                 "Call the sign-in again when a call answers 401 or 403.",
                 "Leave `sign-in.json` out when you share the folder.",
             ] {

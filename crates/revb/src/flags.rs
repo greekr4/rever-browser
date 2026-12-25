@@ -34,7 +34,16 @@ pub fn parse(schema: &Value, argv: &[String]) -> Result<Value, String> {
                 .next()
                 .ok_or_else(|| format!("--{key} needs a value"))?,
         };
-        if raw.trim_start().starts_with(['[', '{']) {
+        // Only an argument that can hold a list or an object is read as JSON: `[data-a="b"]`
+        // is a selector for one that takes a text, and `{{7*7}}` one of a list of texts.
+        let open = |bracket: char| raw.trim_start().starts_with(bracket);
+        let is_json = match prop["type"].as_str() {
+            Some("array") => open('[') || (open('{') && prop["items"]["type"] != "string"),
+            Some("object") => open('[') || open('{'),
+            Some(_) => false,
+            None => prop.get("anyOf").is_none() && (open('[') || open('{')),
+        };
+        if is_json {
             out[key] = serde_json::from_str(raw).map_err(|_| format!("--{key} takes JSON"))?;
         } else if prop["type"] == "array" {
             if out.get(key).is_none() {
@@ -85,7 +94,8 @@ mod tests {
         let schema = json!({"properties":{
             "url":{"type":"string"}, "full":{"type":"boolean"},
             "tab":{"type":"integer"},"ratio":{"type":"number"},
-            "hosts":{"type":"array","items":{"type":"string"}}, "filter":{"type":"object"}
+            "hosts":{"type":"array","items":{"type":"string"}}, "filter":{"type":"object"},
+            "any":{"description":"any JSON"}, "ref":{"anyOf":[{"type":"integer"},{"type":"string"}]}
         }});
         let flags = |s: &str| {
             parse(
@@ -106,6 +116,22 @@ mod tests {
             flags(r#"--filter {"a":1}"#).unwrap(),
             json!({"filter":{"a":1}})
         );
+        assert_eq!(flags("--any [1,2]").unwrap(), json!({"any":[1,2]}));
+        assert_eq!(
+            flags(r#"--hosts {{7*7}} --hosts {"$ne":null}"#).unwrap(),
+            json!({"hosts":["{{7*7}}", r#"{"$ne":null}"#]})
+        );
+        // A text stays the text it is, whatever it looks like.
+        for text in [r#"[data-test="buy"]"#, "[a-z]+Token", "[1,2]", "{}", "1.10"] {
+            assert_eq!(
+                flags(&format!("--url {text}")).unwrap(),
+                json!({ "url": text })
+            );
+            assert_eq!(
+                flags(&format!("--ref={text}")).unwrap(),
+                json!({ "ref": text })
+            );
+        }
         for (bad, message) in [
             ("--nope 1", "--url"),
             ("--full yes", "yes"),

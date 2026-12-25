@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use rever_analysis::source_scan::SourceEndpoint;
 use rever_core::address::normalize_address;
 use rever_tools_browser::explore_ledger::{self, CONTROLS_PER_LEAD, Fate, LeadKind};
+use rever_ui_apimap::api_map_panel::ApiEndpoint;
 use serde_json::json;
 
 use super::{
@@ -130,7 +132,7 @@ pub struct NamedCall {
     pub page: Option<String>,
 }
 
-/// Where the scan is with reading the site's scripts ([`ScanAction::ReadSource`]).
+/// Where a round is with reading the site's scripts ([`ScanAction::ReadSource`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SourceRead {
     /// To be asked for when the pages are done.
@@ -144,6 +146,26 @@ pub(super) enum SourceRead {
 #[derive(Debug, Default)]
 pub(super) struct SecondRound {
     pub(super) source: SourceRead,
+    /// The agents of the round before are done: the scripts are read for the next one, and
+    /// its first jobs may be out already.
+    ended: bool,
+    /// The calls the scan had seen by then. What is read for the round goes by these.
+    seen: Vec<ApiEndpoint>,
+    /// The leads of the ledger that wait for the calls of the scripts, since a page limit
+    /// has room for some of both.
+    found: Vec<explore_ledger::Lead>,
+    /// How many leads of the ledger went out before the scripts were read. `None` when they
+    /// wait.
+    beside: Option<usize>,
+    /// The scripts are read while the last agents of a round work.
+    pub(super) ahead: bool,
+    /// They were, since a page last loaded.
+    pub(super) was_ahead: bool,
+    /// The readers of the report run already, or did since a page last loaded.
+    pub(super) results: bool,
+    pub(super) had_results: bool,
+    /// What the analyst named then, for the next round.
+    pub(super) calls_ahead: Vec<SourceEndpoint>,
     /// Calls the scripts named, not handed out yet.
     named: Vec<NamedCall>,
     /// Every call that was handed out or left out ([`call_key`]).
@@ -214,10 +236,90 @@ fn things(leads: &[(String, Lead)]) -> (usize, usize, usize) {
 }
 
 impl ScanRun {
-    /// The pages are done: hand out what is open. False when nothing is, which ends the
-    /// scan. Only an exploring API scan has a second round.
+    /// Whether no agent is at work, no page waits for one and none is on its way.
+    pub(super) fn idle(&self) -> bool {
+        self.pool.is_empty() && self.nothing_waits()
+    }
+
+    fn nothing_waits(&self) -> bool {
+        self.queue.is_empty()
+            && !self.leads_wait()
+            && self.loading.is_empty()
+            && self.collecting.is_empty()
+    }
+
+    /// The last agents of a round work and there is nothing to start beside them. First read
+    /// the scripts: when the agents are done they are read again, and only what is new then
+    /// is asked about. After that the readers of the report begin with what there is, once
+    /// the explorers are done. `still`: the pages make no call at the moment.
+    pub(super) fn look_ahead(&mut self, still: bool, actions: &mut Vec<ScanAction>) {
+        let free = self.seats.free();
+        if self.second.ended
+            || self.second.ahead
+            || self.stop
+            || !still
+            || self.pool.is_empty()
+            || !self.nothing_waits()
+            || !self.awaiting_tab.is_empty()
+            || free == 0
+        {
+            return;
+        }
+        if !self.second.was_ahead {
+            (self.second.ahead, self.second.was_ahead) = (true, true);
+            self.log(
+                LineKind::Phase,
+                "Reading the site's scripts beside the last agents",
+                None,
+            );
+            actions.push(ScanAction::ReadSource);
+        } else if !self.second.had_results && !self.second.given.is_empty() && free > 1 {
+            (self.second.results, self.second.had_results) = (true, true);
+            actions.push(ScanAction::ReadResults);
+        }
+    }
+
+    /// The calls the next reading of the scripts takes for known.
+    pub(crate) fn seen_for_scripts(&self) -> Vec<ApiEndpoint> {
+        match self.second.ended {
+            true => self.second.seen.clone(),
+            false => self.api_seen(),
+        }
+    }
+
+    /// What the analyst named while the agents of the last round still worked.
+    pub(crate) fn calls_ahead(&self) -> Vec<SourceEndpoint> {
+        self.second.calls_ahead.clone()
+    }
+
+    /// Whether the scan is between two rounds ([`Self::second_round`]).
+    pub(super) fn round_ended(&self) -> bool {
+        self.second.ended
+    }
+
+    /// The pages are done: hand out what is open. What the ledger has goes out at once, and
+    /// the calls that only the scripts name when these are read. False when nothing is open,
+    /// which ends the scan. Only an exploring API scan has a second round.
     pub(super) fn second_round(&mut self, actions: &mut Vec<ScanAction>) -> bool {
+        if !self.second.ended {
+            self.second.ended = true;
+            self.second.seen = self.api_seen();
+            self.second.beside = None;
+            let site = Some(self.site());
+            let mut found = self.share.open_leads(self.own_mark.is_some());
+            found.retain(|lead| port_key(&lead.url) == site);
+            if self.have_room_whatever_is_read(&found) {
+                let open = self.join_leads(Vec::new());
+                let leads = self.ledger_leads(open, found);
+                self.second.beside = Some(leads.len());
+                self.hand_out(leads);
+            } else {
+                self.second.found = found;
+            }
+        }
         match self.second.source {
+            // The one that began beside the last agents has asked for the most of it.
+            SourceRead::Due if self.second.ahead => return true,
             SourceRead::Due => {
                 self.second.source = SourceRead::Asked;
                 self.log(
@@ -233,13 +335,76 @@ impl ScanRun {
         }
         // Scripts that load from here on are read before the next round.
         self.second.source = SourceRead::Due;
-        let mut found = self.share.open_leads(self.own_mark.is_some());
+        self.second.ended = false;
+        self.second.calls_ahead.clear();
+        let beside = self.second.beside.take();
         let named = self.named_leads();
-        let mut leads = self.join_leads(named);
+        let mut leads = match beside {
+            Some(_) => self.join(named, |lead| matches!(lead, Lead::Calls(_))),
+            None => {
+                let named = self.join_leads(named);
+                let found = std::mem::take(&mut self.second.found);
+                self.ledger_leads(named, found)
+            }
+        };
+        if let Some(room) = self.room() {
+            let left = self.take_by_turns(&mut leads, room);
+            for (page, lead) in &left {
+                self.tell_ledger(page, lead, Fate::HeldBack);
+            }
+            self.second.left.extend(left);
+        }
+        if leads.is_empty() {
+            // The agents that are out uncover more.
+            return beside.is_some_and(|out| out > 0);
+        }
+        if self.no_tab_comes() {
+            let text = format!("{} job(s) of the second look were not started", leads.len());
+            self.log(LineKind::Phase, text, None);
+            return !self.idle();
+        }
+        self.hand_out(leads);
+        true
+    }
+
+    /// How many leads the page limit still has room for. `None` without one.
+    fn room(&self) -> Option<usize> {
+        let max = self.pages? as usize;
+        // A session that failed does not count, but for a site that went down.
+        let given = &self.second.given;
+        let done = given.iter().filter(|given| !given.failed).count();
+        Some((max.saturating_sub(done)).min((2 * max).saturating_sub(given.len())))
+    }
+
+    /// Whether each of `found` goes out in this round, however many calls the scripts name.
+    /// Half of the room is for calls, a quarter for controls and a quarter for forms
+    /// ([`Self::take_by_turns`]), and names an agent was sent for go last.
+    fn have_room_whatever_is_read(&self, found: &[explore_ledger::Lead]) -> bool {
+        if self.no_tab_comes() {
+            return false;
+        }
+        let Some(room) = self.room() else {
+            return true;
+        };
+        let of_kind = |kind| found.iter().filter(|lead| lead.kind == kind).count();
+        let mut names: HashSet<Vec<String>> = HashSet::new();
+        let given = self.second.given.iter();
+        names.extend(given.map(|given| given.lead.logged().1.to_vec()));
+        self.second.left.is_empty()
+            && of_kind(LeadKind::Form).max(of_kind(LeadKind::Controls)) <= room / 4
+            && found.iter().all(|lead| names.insert(lead.controls.clone()))
+    }
+
+    /// `leads` and what `found` of the ledger adds to them, each thing once.
+    fn ledger_leads(
+        &mut self,
+        mut leads: Vec<(String, Lead)>,
+        mut found: Vec<explore_ledger::Lead>,
+    ) -> Vec<(String, Lead)> {
+        let site = Some(self.site());
         // A lead that is joined away can stand before one that looks the same elsewhere, so
         // the ledger is asked until it has one or none is left.
         while !found.is_empty() {
-            let site = Some(self.site());
             let found_leads = std::mem::take(&mut found).into_iter();
             let on_site = found_leads.filter(|lead| port_key(&lead.url) == site);
             let on_site = on_site.map(|lead| (lead.url.clone(), lead.into()));
@@ -249,24 +414,13 @@ impl ScanRun {
                 found = self.share.open_leads(self.own_mark.is_some());
             }
         }
-        if let Some(max) = self.pages {
-            // A session that failed does not count, but for a site that went down.
-            let given = &self.second.given;
-            let done = given.iter().filter(|given| !given.failed).count();
-            let room = (max as usize).saturating_sub(done);
-            let room = room.min((2 * max as usize).saturating_sub(given.len()));
-            self.second.left = self.take_by_turns(&mut leads, room);
-            for (page, lead) in &self.second.left {
-                self.tell_ledger(page, lead, Fate::HeldBack);
-            }
-        }
+        leads
+    }
+
+    /// Send an agent for each of `leads`.
+    fn hand_out(&mut self, mut leads: Vec<(String, Lead)>) {
         if leads.is_empty() {
-            return false;
-        }
-        if self.no_tab_comes() {
-            let text = format!("{} job(s) of the second look were not started", leads.len());
-            self.log(LineKind::Phase, text, None);
-            return false;
+            return;
         }
         self.note_given(&leads);
         let (forms, controls, calls) = things(&leads);
@@ -286,7 +440,6 @@ impl ScanRun {
         if let Some(quiet) = self.quiet.as_mut() {
             quiet.restart(Instant::now());
         }
-        true
     }
 
     /// Where a lead on `page` is, for telling whether two are the same. The items of one
@@ -356,9 +509,21 @@ impl ScanRun {
     /// was sent for already. The second one of two waits: it goes out when the first failed,
     /// and after two that failed no further one does.
     pub(super) fn join_leads(&mut self, leads: Vec<(String, Lead)>) -> Vec<(String, Lead)> {
-        let kept = [&mut self.second.joined, &mut self.second.left].map(std::mem::take);
+        self.join(leads, |_| true)
+    }
+
+    /// [`Self::join_leads`] for the leads that `are` of one kind. Agents for the others can
+    /// be at work, so what waits for these stays.
+    fn join(&mut self, leads: Vec<(String, Lead)>, are: fn(&Lead) -> bool) -> Vec<(String, Lead)> {
+        let mut kept = Vec::new();
+        for list in [&mut self.second.joined, &mut self.second.left] {
+            let all = std::mem::take(list).into_iter();
+            let (these, others): (Vec<_>, Vec<_>) = all.partition(|(_, lead)| are(lead));
+            kept.extend(these);
+            *list = others;
+        }
         let (mut open, mut joined): (Vec<(String, Lead)>, Vec<_>) = Default::default();
-        for (page, lead) in kept.into_iter().flatten().chain(leads) {
+        for (page, lead) in kept.into_iter().chain(leads) {
             let this = self.about(&page, &lead);
             let is_this = |page: &str, lead: &Lead| self.about(page, lead) == this;
             // Every agent of the rounds before this one has ended.
@@ -376,7 +541,7 @@ impl ScanRun {
                 joined.push((page, lead));
             }
         }
-        self.second.joined = joined;
+        self.second.joined.append(&mut joined);
         open
     }
 

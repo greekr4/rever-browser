@@ -49,7 +49,9 @@ first tab (30 s). Only one of several parallel calls starts it.
                                   else /Applications/Rever Browser.app)
   REVER_LAUNCH_TIMEOUT=<seconds>  how long to wait for the app
   REVER_USER_DATA_DIR=<dir>       app data folder; a started app uses it too
-  REVER_NO_UPDATE_CHECK=1         skip the daily check for a new release";
+  REVER_NO_UPDATE_CHECK=1         skip the daily check for a new release
+
+  revb --version                  print the version";
 
 fn data_dir() -> std::path::PathBuf {
     user_data_dir(
@@ -222,7 +224,7 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
             if !input.is_object() {
                 return Err(not_an_object(name, "this is other JSON"));
             }
-            result::call(&mut client, name, input, &ep.token)?
+            return result::said(&mut client, name, input, &ep.token);
         }
         "run" => {
             let last = args.iter().any(|arg| arg == "--last");
@@ -236,32 +238,26 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                 return Err("each step needs a tool name and optional object args".into());
             }
             let mut results = Vec::new();
+            let count = steps.len();
             for (index, step) in steps.into_iter().enumerate() {
-                match result::call(&mut client, &step.tool, step.args, &ep.token) {
-                    Ok(value) => results.push(value),
+                match result::said(&mut client, &step.tool, step.args, &ep.token) {
+                    Ok(said) if last && index + 1 == count => return Ok(said),
+                    Ok(said) => results.push(said),
                     Err(error) => {
                         if !last {
-                            let partial = format_value(&Value::Array(results));
+                            let partial = result::list(&results);
                             println!("{}", partial.replace(&ep.token, "[redacted]"));
                         }
                         return Err(format!("step {} ({}): {error}", index + 1, step.tool));
                     }
                 }
             }
-            if last {
-                results.pop().unwrap_or_else(|| json!([]))
-            } else {
-                Value::Array(results)
-            }
+            return Ok(result::list(&results));
         }
         "eval" => {
             let code = input(arg.ok_or("usage: revb eval <file.js | ->")?)?;
-            result::call(
-                &mut client,
-                "browser_evaluate",
-                json!({"expression":code}),
-                &ep.token,
-            )?
+            let args = json!({"expression":code});
+            return result::said(&mut client, "browser_evaluate", args, &ep.token);
         }
         "md" => {
             let url = arg.ok_or("usage: revb md <url>")?;
@@ -269,19 +265,18 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
                 let read = md::read(&mut client, url, &ep.token, md::LIMIT)?;
                 return Ok(format_value(&read));
             }
-            result::call(
+            result::said(
                 &mut client,
                 "browser_navigate",
                 json!({"url":url}),
                 &ep.token,
             )?;
-            let snap = result::call(
+            let text = result::said(
                 &mut client,
                 "browser_snapshot",
                 json!({"markdown":true}),
                 &ep.token,
             )?;
-            let text = format_value(&snap);
             return Ok(match text.split_once("--- page markdown ---") {
                 Some((_, md)) => md.trim().to_owned(),
                 None => text,
@@ -398,6 +393,12 @@ fn update_notice() -> Option<std::thread::JoinHandle<Option<String>>> {
 }
 
 fn main() {
+    // Before the look for a release, which keeps a file.
+    let mut words = env::args().skip(1).filter(|word| word != "--no-launch");
+    if words.next().as_deref() == Some("--version") {
+        println!("revb {VERSION}");
+        return;
+    }
     let notice = update_notice();
     let result = run();
     if let Some(line) = notice.and_then(|check| check.join().ok().flatten()) {

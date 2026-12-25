@@ -248,6 +248,8 @@ pub struct TabInfo {
     /// The tab the calling scan worker works in. The app opened it, so `agent` does not
     /// name the worker. Never set for any other caller.
     pub held: bool,
+    /// A tab of a scan, which closes with it. The app opened it, so `opened_by` says user.
+    pub in_scan: bool,
 }
 
 /// The outside agent that owns an agent tab, as the app saw it for the caller.
@@ -496,13 +498,15 @@ pub struct DialogRecord {
     /// Who closed it and how; none while it is still open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<DialogAnswer>,
-    /// The number of the tab it opened in (`t<number>`), so the app tells each outside
-    /// agent of its own tabs' dialogs only; 0 when unknown.
+    /// The number of the tab it opened in (`t<number>`); 0 when unknown.
     #[serde(skip)]
     pub tab: u32,
     /// Opened while the user held its tab: a caller outside the app never sees it.
     #[serde(skip)]
     pub user_held: bool,
+    /// Answered for the agent that asks now: its call opened it, or it armed the answer.
+    #[serde(skip)]
+    pub for_caller: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -640,11 +644,8 @@ pub trait Browser: Send + Sync {
         Box::pin(async { Err(unsupported("setting cookies")) })
     }
 
-    fn delete_cookie<'a>(
-        &'a self,
-        _url: &'a str,
-        _name: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    /// Delete this cookie: the one of its name, its domain and its path, and no other.
+    fn delete_cookie<'a>(&'a self, _cookie: &'a Cookie) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Err(unsupported("deleting cookies")) })
     }
 
@@ -662,6 +663,12 @@ pub trait Browser: Send + Sync {
     /// Every open tab, in tab-strip order.
     fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
         Box::pin(async { Err(unsupported("listing tabs")) })
+    }
+
+    /// Bring the window to the front and open `url` in a tab of the user there: the app was
+    /// started once more. No tool may do this.
+    fn show_window<'a>(&'a self, _url: Option<&'a str>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err(unsupported("showing the window")) })
     }
 
     /// Point the tools (and the window) at the tab with this index of [`Browser::tabs`].
@@ -718,9 +725,14 @@ pub trait Browser: Send + Sync {
         Box::pin(async { Err(unsupported("asking the user for an approval")) })
     }
 
-    /// The popups opened by outside agents' actions that no result reported yet.
-    /// Each is handed out once.
-    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+    /// The popups opened by outside agents' actions that no result reported yet, for the
+    /// result of a call that named `tab`. Each is handed out once. One that a tab of the
+    /// agent's opened waits for a call in that tab: an agent can run more calls at once,
+    /// and another one could do nothing with it.
+    fn take_popups(
+        &self,
+        _tab: Option<TabRef>,
+    ) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -792,6 +804,12 @@ pub trait Browser: Send + Sync {
     }
 
     fn remove_init_script<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err(unsupported("init scripts")) })
+    }
+
+    /// Run `sources` in every new document of every tab, open now or later, before its own
+    /// scripts. They take the place of the ones of the last call.
+    fn set_page_scripts(&self, _sources: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err(unsupported("init scripts")) })
     }
 }

@@ -23,7 +23,10 @@ use url::Url;
 
 use crate::lock;
 use crate::owned::owned_key;
-use crate::scope::{is_loopback_ipv4, scope_key};
+use crate::scope::{
+    against, get_scope, holds_writes, is_loopback_ipv4, rule_block, scope_block_for_url, scope_key,
+};
+use crate::scope_rules::Against;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -39,6 +42,8 @@ pub enum FenceReason {
     /// A WebSocket handshake while the strict fence is held: frames never pass the
     /// request hook, so the socket is not opened at all.
     WebSocket,
+    /// An address a rule of the Scope editor keeps from agents ([`rule_hold_reason`]).
+    OutOfScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -55,6 +60,16 @@ pub struct FenceBlock {
 
 const BLOCKS_CAP: usize = 1000;
 
+/// A tab an agent acts in.
+struct AgentTab {
+    /// Its request key.
+    key: u64,
+    /// The origin of the page it shows.
+    page: Option<String>,
+    /// The id of the agent. `None` for one that has none.
+    by: Option<String>,
+}
+
 struct State {
     holders: usize,
     /// Holders of the strict fence. It holds writes to any host and not only to the
@@ -68,6 +83,10 @@ struct State {
     scan_origins: Vec<String>,
     /// The tab each session of a Red Team scan acted in last ([`add_worker_tab`]).
     worker_tabs: Vec<(String, u64)>,
+    /// The windows those tabs opened, each with its opener ([`add_scan_window`]).
+    scan_windows: Vec<(u64, u64)>,
+    /// The tabs an agent acted in last and not the user ([`agent_acts`]).
+    agent_tabs: Vec<AgentTab>,
     blocks: VecDeque<FenceBlock>,
     // Extra lab targets — non-loopback hosts the user owns and has explicitly
     // marked safe to mutate (e.g. an authorized staging domain), via the
@@ -101,6 +120,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     scan_tabs: Vec::new(),
     scan_origins: Vec::new(),
     worker_tabs: Vec::new(),
+    scan_windows: Vec::new(),
+    agent_tabs: Vec::new(),
     blocks: VecDeque::new(),
     lab_hosts: Vec::new(),
     owned_hosts: Vec::new(),
@@ -267,6 +288,7 @@ pub fn set_own_site_scan(scan: Option<OwnSiteScan>) {
         state.scan_tabs.clear();
         state.scan_origins.clear();
         state.worker_tabs.clear();
+        state.scan_windows.clear();
     }
     state.own_site = scan;
     state.own_writes.clear();
@@ -487,6 +509,7 @@ pub fn release_strict_fence() {
         state.scan_tabs.clear();
         state.scan_origins.clear();
         state.worker_tabs.clear();
+        state.scan_windows.clear();
     }
 }
 
@@ -497,6 +520,24 @@ pub fn add_scan_tab(key: u64) {
     let counts = state.strict > 0 || state.own_site.is_some();
     if counts && !state.scan_tabs.contains(&key) {
         state.scan_tabs.push(key);
+    }
+}
+
+/// [`add_scan_tab`] for the window `key` that the tab `opener` opens, when that is one. What
+/// the hook holds in it is told to the session that acts in the opener. The window of a tab
+/// an agent acts in is the agent's work too.
+pub fn add_scan_window(key: u64, opener: u64) {
+    let by = {
+        let state = lock(&STATE);
+        let mut tabs = state.agent_tabs.iter();
+        tabs.find(|tab| tab.key == opener).map(|tab| tab.by.clone())
+    };
+    if let Some(by) = by {
+        agent_acts(key, None, by.as_deref());
+    }
+    if is_scan_tab(opener) {
+        add_scan_tab(key);
+        lock(&STATE).scan_windows.push((key, opener));
     }
 }
 
@@ -549,6 +590,92 @@ pub fn is_the_scans(tab: Option<u64>, page: Option<&str>) -> bool {
     }
 }
 
+/// The agent `by` clicks, types or goes to an address in the tab whose requests carry `key`
+/// and which shows `page`. What the tab sends is the agent's work until the user acts there:
+/// a script can wait before it sends.
+pub fn agent_acts(key: u64, page: Option<&str>, by: Option<&str>) {
+    let mut state = lock(&STATE);
+    state.agent_tabs.retain(|tab| tab.key != key);
+    state.agent_tabs.push(AgentTab {
+        key,
+        page: page.and_then(web_origin),
+        by: by.map(str::to_owned),
+    });
+}
+
+/// The user acts in that tab, or it is gone: what it sends from now on is theirs.
+pub fn user_acts(key: u64) {
+    lock(&STATE).agent_tabs.retain(|tab| tab.key != key);
+}
+
+/// The tab goes to the page `url`, when it is one an agent acts in.
+pub fn agent_page(key: u64, url: &str) {
+    let mut state = lock(&STATE);
+    if let Some(tab) = state.agent_tabs.iter_mut().find(|tab| tab.key == key) {
+        tab.page = web_origin(url);
+    }
+}
+
+/// Whether a request is an agent's: a tab it acts in sent it, or a beacon, which names no
+/// tab, comes from the origin of such a page.
+fn is_an_agents(tab: Option<u64>, page: Option<&str>) -> bool {
+    let from = page.and_then(web_origin);
+    lock(&STATE).agent_tabs.iter().any(|open| match tab {
+        Some(key) => open.key == key,
+        None => from.is_some() && open.page == from,
+    })
+}
+
+/// Why the request hook holds a request that an agent or a scan makes a page send: a rule of
+/// the Scope editor keeps the address out. `tab` sent it, or `page` when that is a beacon. An
+/// exclude rule holds for everything. An include rule holds for where a page goes (`leaves`)
+/// and for its calls on the host the rule is about. The other hosts such a page calls, and
+/// the scripts and pictures it loads, are what it is made of.
+pub fn rule_hold_reason(
+    tab: Option<u64>,
+    page: Option<&str>,
+    url: &str,
+    sender: Sender,
+    leaves: bool,
+) -> Option<FenceReason> {
+    let scans = sender.scan && own_site_scan().is_some();
+    if !scans && !is_an_agents(tab, page) {
+        return None;
+    }
+    match against(url)? {
+        Against::NotIncluded if !leaves => None,
+        Against::PathNotIncluded if !sender.page_request && !sender.websocket => None,
+        _ => Some(FenceReason::OutOfScope),
+    }
+}
+
+/// What the pages the agent `by` acts in did not send since `since` (epoch milliseconds)
+/// because of a rule of the Scope editor, for the answer of the call that led to it. The
+/// query can carry a login.
+pub fn ruled_out_since(since: u64, by: Option<&str>) -> Vec<String> {
+    let state = lock(&STATE);
+    let new = state.blocks.iter().rev();
+    let new = new.take_while(|block| block.ts >= since);
+    let mut lines: Vec<String> = new
+        .filter(|block| {
+            let mut tabs = state.agent_tabs.iter();
+            block.reason == FenceReason::OutOfScope
+                && tabs.any(|tab| Some(tab.key) == block.tab && tab.by.as_deref() == by)
+        })
+        .map(|block| {
+            let address = block.url.split(['?', '#']).next().unwrap_or_default();
+            format!(
+                "[held] {} {}: not sent, the scope rules of the user keep this address out. Only the user can change them.",
+                block.method,
+                address.chars().take(200).collect::<String>()
+            )
+        })
+        .collect();
+    lines.dedup();
+    lines.truncate(3);
+    lines
+}
+
 pub fn is_strict_fence_active() -> bool {
     lock(&STATE).strict > 0
 }
@@ -558,9 +685,7 @@ pub fn is_strict_fence_active() -> bool {
 /// them anywhere, and there every method but GET, HEAD and OPTIONS is a write.
 /// Loopback and lab hosts pass either way ([`fence_reason`]).
 pub fn hold_reason(method: &str, url: &str) -> Option<FenceReason> {
-    use crate::scope::{get_scope, scope_block_for_url};
-    let scoped =
-        is_fence_active() && get_scope().enabled && scope_block_for_url(Some(url)).is_none();
+    let scoped = is_fence_active() && holds_writes(url);
     let strict = is_strict_fence_active();
     if !scoped && !strict {
         return None;
@@ -693,7 +818,8 @@ pub(crate) fn pays_or_reaches_people(url: &str) -> bool {
     let subdomain = || {
         let site = scope_key(url)?;
         let parsed = Url::parse(url).ok()?;
-        Some(parsed.host_str()?.strip_suffix(site.as_str())?.to_owned())
+        let host = parsed.host_str()?.trim_end_matches('.');
+        Some(host.strip_suffix(site.as_str())?.to_owned())
     };
     PAYS_OR_REACHES_PEOPLE.is_match(&path_and_query(url))
         || subdomain().is_some_and(|name| PAYS_OR_REACHES_PEOPLE.is_match(&name))
@@ -752,9 +878,8 @@ pub fn fence_reason(method: &str, url: &str) -> Option<FenceReason> {
 /// never reaches an arbitrary public host. Returns a block message when refused,
 /// `None` when the target is allowed.
 pub fn active_send_block(url: &str) -> Option<String> {
-    use crate::scope::{get_scope, scope_block_for_url};
     if is_loopback_host(url) || is_lab_host(url) {
-        return None;
+        return rule_block(url);
     }
     if !get_scope().enabled {
         return Some(format!(
@@ -797,16 +922,23 @@ pub fn get_fence_blocks() -> Vec<FenceBlock> {
     lock(&STATE).blocks.iter().cloned().collect()
 }
 
-/// The blocks since `since` (epoch milliseconds) in the tab `worker` acted in last, the
-/// newest first.
+/// The blocks since `since` (epoch milliseconds) in the tab `worker` acted in last and in the
+/// windows that came of it, the newest first.
 pub(crate) fn worker_blocks_since(since: u64, worker: &str) -> Vec<FenceBlock> {
     let state = lock(&STATE);
     let Some((_, tab)) = state.worker_tabs.iter().find(|(known, _)| known == worker) else {
         return Vec::new();
     };
+    let mut tabs = vec![*tab];
+    // They stand in the order they opened, so that of a window comes after it.
+    for (window, opener) in &state.scan_windows {
+        if tabs.contains(opener) {
+            tabs.push(*window);
+        }
+    }
     let new = state.blocks.iter().rev();
     new.take_while(|block| block.ts >= since)
-        .filter(|block| block.tab == Some(*tab))
+        .filter(|block| block.tab.is_some_and(|tab| tabs.contains(&tab)))
         .cloned()
         .collect()
 }
@@ -827,6 +959,7 @@ mod tests {
         clear_lab_hosts();
         clear_owned_hosts();
         crate::scope::clear_scope();
+        crate::scope_rules::clear_rules();
         set_own_site_scan(None);
     }
 
@@ -1299,6 +1432,156 @@ mod tests {
         let block = active_send_block("https://other-public.test/x").expect("blocked");
         assert!(block.contains("no active scope"));
         clear_lab_hosts();
+    }
+
+    fn user_sets(include: &[&str], exclude: &[&str]) {
+        let list = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect();
+        crate::scope_rules::set_rules(crate::scope_rules::ScopeRules {
+            include: list(include),
+            exclude: list(exclude),
+        });
+    }
+
+    #[test]
+    fn a_mass_send_keeps_to_the_rules_of_the_user_on_this_computer_too() {
+        let _clean = isolated(reset);
+        user_sets(&[], &["localhost:3000/logout*", "staging.test/pay*"]);
+        set_lab_hosts(&["staging.test"]);
+        for (url, kept) in [
+            ("http://localhost:3000/x", false),
+            ("http://127.0.0.1:3000/logout", true),
+            ("https://staging.test/x", false),
+            ("https://staging.test/pay", true),
+        ] {
+            assert_eq!(active_send_block(url).is_some(), kept, "{url}");
+        }
+    }
+
+    /// The fence holds the writes on the whole site. An address the user ruled out is on it.
+    #[test]
+    fn the_fence_holds_writes_to_an_excluded_address_as_before() {
+        let _clean = isolated(reset);
+        user_sets(&["shop.test"], &["shop.test/pay*"]);
+        crate::scope::set_scope(&["shop.test"]);
+        acquire_fence();
+        for url in ["https://shop.test/pay", "https://shop.test/cart"] {
+            assert_eq!(
+                hold_reason("POST", url),
+                Some(FenceReason::Mutation),
+                "{url}"
+            );
+        }
+        // An agent lifted its own scope, and the rules of the user still make one.
+        crate::scope::clear_scope();
+        assert_eq!(
+            hold_reason("POST", "https://shop.test/pay"),
+            Some(FenceReason::Mutation)
+        );
+    }
+
+    #[test]
+    fn a_page_an_agent_acts_in_keeps_to_the_rules_of_the_user() {
+        let _clean = isolated(reset);
+        user_sets(&["shop.test/a/*"], &["*/logout*", "pay.test"]);
+        let [call, asset] = [true, false].map(|page_request| Sender {
+            page_request,
+            ..Sender::default()
+        });
+        let held = |tab: Option<u64>, page: Option<&str>, url: &str, sender: Sender, leaves| {
+            rule_hold_reason(tab, page, url, sender, leaves).is_some()
+        };
+        let page = Some("https://shop.test/a/");
+        agent_acts(7, page, None);
+        for (url, sender, leaves, kept) in [
+            ("https://shop.test/a/logout", call, true, true),
+            ("https://shop.test/a/logout", asset, false, true),
+            ("https://pay.test/charge", call, false, true),
+            ("https://shop.test/a/cart", call, true, false),
+            // The rule is about the paths of this host: it holds for a call, and the page
+            // still gets its scripts.
+            ("https://shop.test/admin", call, false, true),
+            ("https://shop.test/static/a.js", asset, false, false),
+            // The page goes to another host, and it only calls one.
+            ("https://evil.test/", call, true, true),
+            ("https://cdn.test/api", call, false, false),
+        ] {
+            assert_eq!(held(Some(7), page, url, sender, leaves), kept, "{url}");
+            // A beacon names its page alone.
+            assert_eq!(held(None, page, url, sender, leaves), kept, "{url}");
+            // Another tab is the user's, and so is a page of another site.
+            assert!(!held(Some(8), page, url, sender, leaves));
+            assert!(!held(None, Some("https://mine.test/"), url, sender, leaves));
+            assert!(!held(None, None, url, sender, leaves));
+        }
+        let logout = "https://shop.test/logout";
+        // The page went on, and the tab it opened is the agent's as well.
+        agent_page(7, "https://next.test/");
+        add_scan_window(9, 7);
+        assert!(held(None, Some("https://next.test/x"), logout, call, false));
+        assert!(held(Some(9), None, logout, call, false));
+        user_acts(7);
+        user_acts(9);
+        assert!(!held(Some(7), page, logout, call, true));
+        assert!(!held(None, page, logout, call, false));
+    }
+
+    #[test]
+    fn the_pages_of_a_scan_keep_to_the_rules_of_the_user() {
+        let _clean = isolated(reset);
+        user_sets(&[], &["shop.test/logout*"]);
+        let logout = "https://shop.test/logout";
+        let held = || rule_hold_reason(None, None, logout, SCAN_PAGE, true);
+        assert_eq!(held(), None);
+        set_own_site_scan(Some(OwnSiteScan::Held));
+        assert_eq!(held(), Some(FenceReason::OutOfScope));
+        agent_acts(7, None, Some("one"));
+        let address = format!("{logout}?token=t");
+        // The scan opened the page in the second one by itself: no call led to it.
+        for tab in [7, 8] {
+            record_page_block(Some(tab), "GET", &address, FenceReason::OutOfScope);
+        }
+        record_page_block(
+            Some(7),
+            "POST",
+            "https://shop.test/x",
+            FenceReason::Mutation,
+        );
+        // Another agent did not lead there.
+        assert!(ruled_out_since(0, None).is_empty());
+        let said = ruled_out_since(0, Some("one"));
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].contains(logout) && !said[0].contains("token"),
+            "{said:?}"
+        );
+        assert!(ruled_out_since(u64::MAX, Some("one")).is_empty());
+        user_acts(7);
+    }
+
+    /// Two sites of one project often stand side by side on shared hosting. They are two
+    /// sites now, and the fence still holds the writes of the page to the other one.
+    #[test]
+    fn the_fence_holds_writes_to_a_neighbour_on_shared_hosting() {
+        let _clean = isolated(reset);
+        crate::scope::set_scope(&["shop.vercel.app", "shop.co.kr"]);
+        acquire_fence();
+        for (url, held) in [
+            ("https://shop.vercel.app/x", true),
+            ("https://shop-api.vercel.app/orders", true),
+            ("https://shop.netlify.app/x", false),
+            ("https://bank.co.kr/x", false),
+        ] {
+            assert_eq!(hold_reason("POST", url).is_some(), held, "{url}");
+        }
+    }
+
+    /// A rule for every host names none, so it opens nothing to a flood.
+    #[test]
+    fn a_mass_send_needs_a_host_in_the_scope() {
+        let _clean = isolated(reset);
+        user_sets(&["*/api/*"], &[]);
+        assert!(active_send_block("https://any.test/api/x").is_some());
+        assert!(active_send_block("http://localhost:3000/api/x").is_none());
     }
 
     #[test]

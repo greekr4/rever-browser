@@ -5,11 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
-use rever_cli_spec::cli_spec::{CapturedCall, jsonp_script};
+use rever_cli_spec::calls::body_to_compile;
+pub use rever_cli_spec::calls::{is_api_call, is_listed_call};
+use rever_cli_spec::cli_spec::CapturedCall;
 use rever_cli_spec::messages::Messages;
 use rever_cli_spec::shelf::{SHELF_VERSION, Shelf, ShelfSite};
-use rever_core::call_kind::{CallKind, call_kind, http_address};
+use rever_core::call_kind::{call_kind, http_address};
 use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
+use rever_core::kept_list::KeptList;
 use rever_core::traffic::{RELEASED_BODY, StoredRequest};
 use serde_json::Value;
 
@@ -163,6 +166,28 @@ fn read_text(path: &Path) -> Result<String, LoadError> {
     Ok(har_text(bytes))
 }
 
+/// [`read_site`] for the Client tab itself, which writes the file again. An endpoint or a
+/// saved request that this version cannot read does not cost the others: it is left out, and
+/// the two lists, of the endpoints and of the saved requests, put it back at the save.
+pub fn read_site_keeping(path: &Path) -> Result<(ShelfSite, [KeptList; 2]), LoadError> {
+    let failed = |error: serde_json::Error| LoadError {
+        path: path.to_owned(),
+        message: format!("not a site file: {error}"),
+    };
+    let mut file: Value = serde_json::from_str(&read_text(path)?).map_err(failed)?;
+    // What is no list in their place makes it no site file, as in `read_site`.
+    let mut take = |key: &str| match file.get_mut(key) {
+        Some(Value::Array(list)) => std::mem::take(list),
+        _ => Vec::new(),
+    };
+    let (endpoints, kept_endpoints) = KeptList::read(take("endpoints"));
+    let (saved, kept_saved) = KeptList::read(take("saved"));
+    let mut site: ShelfSite = serde_json::from_value(file).map_err(failed)?;
+    site.endpoints = endpoints;
+    site.saved = saved;
+    Ok((versioned(site, path)?, [kept_endpoints, kept_saved]))
+}
+
 /// The site file the Client tab keeps at `path`. A file a newer version of the app
 /// wrote is refused, so nothing of it is lost by reading it as an older one.
 pub fn read_site(path: &Path) -> Result<ShelfSite, LoadError> {
@@ -184,29 +209,6 @@ fn versioned(mut site: ShelfSite, path: &Path) -> Result<ShelfSite, LoadError> {
     }
     site.tidy();
     Ok(site)
-}
-
-/// Whether the captured request is a call of the site's API: one of a [`CallKind`], or a
-/// JSONP script.
-pub fn is_api_call(row: &StoredRequest) -> bool {
-    call_kind(row).is_some()
-        || (row.resource_type.eq_ignore_ascii_case("script")
-            && row.url.contains('?')
-            && url::Url::parse(&row.url).is_ok_and(|url| {
-                // A base64 body is not read here: JSONP is text.
-                let body = row
-                    .response_body
-                    .as_deref()
-                    .filter(|_| row.response_body_base64 != Some(true));
-                jsonp_script(&row.method, &url, row.mime_type.as_deref(), body)
-            }))
-}
-
-/// Whether an API call is ready for a list: it was answered, or it is a stream or a
-/// socket, which stays open and may never have a status.
-pub fn is_listed_call(row: &StoredRequest) -> bool {
-    is_api_call(row)
-        && (row.status.is_some() || call_kind(row).is_some_and(CallKind::is_open_ended))
 }
 
 /// The messages of an event stream that ended. The capture has its text only then.
@@ -255,7 +257,7 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
         status: row.status,
         mime_type: row.mime_type.clone(),
         request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
-        request_post_data: row.request_post_data.clone(),
+        request_post_data: body_to_compile(row),
         response_body: match (row.response_body_base64, &row.response_body) {
             (Some(true), _) => None,
             (_, Some(body)) if body.len() <= MAX_POINTER_BODY => Some(body.clone()),
@@ -266,6 +268,8 @@ pub fn captured_call(row: &StoredRequest) -> CapturedCall {
 
 #[cfg(test)]
 mod tests {
+    use rever_core::call_kind::CallKind;
+
     use super::*;
     use crate::bundle::ApiBundle;
     use crate::test_support::{Scratch, har as har_text, har_entry, site_file};
@@ -725,6 +729,31 @@ mod tests {
                     Some(r#"{"id":9}"#),
                 )
             );
+        }
+
+        /// A HAR file has U+FFFD for the bytes of a picture, and the store cuts a large body.
+        #[test]
+        fn of_a_part_of_a_body_only_a_file_and_an_upload_are_passed_on() {
+            let passed = |content_type: &str, body: &str| {
+                let headers = [("content-type", content_type), ("content-length", "9999")];
+                let row = StoredRequest {
+                    method: "POST".to_owned(),
+                    request_headers: Some(
+                        headers
+                            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                            .into_iter()
+                            .collect(),
+                    ),
+                    request_post_data: Some(body.to_owned()),
+                    request_post_data_truncated: Some(true),
+                    ..StoredRequest::default()
+                };
+                captured_call(&row).request_post_data.as_deref() == Some(body)
+            };
+            assert!(passed("multipart/form-data; boundary=x", "--x\r\n\u{fffd}"));
+            assert!(passed("application/octet-stream", "\u{fffd}PNG"));
+            assert!(!passed("application/json", r#"{"title":"Ha"#));
+            assert!(!passed("text/plain", "title=Ha"));
         }
 
         #[test]

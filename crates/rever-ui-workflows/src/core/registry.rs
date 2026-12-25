@@ -53,6 +53,7 @@ pub enum WorkflowAction {
 #[derive(Clone)]
 pub struct WorkflowKind {
     pub id: &'static str,
+    /// `label`, `description` and `action_label` are dictionary keys.
     pub label: &'static str,
     pub description: &'static str,
     /// Build a blank workflow of this kind.

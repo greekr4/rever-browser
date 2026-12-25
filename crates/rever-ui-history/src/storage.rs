@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use rever_core::kept_list::KeptList;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -49,17 +51,28 @@ pub(crate) fn load_state(storage: &dyn Storage, key: &str) -> Option<Value> {
 }
 
 /// The list at `state[field]`. Hydration must not lose the whole list to one damaged
-/// item, so an item that does not decode is skipped; anything but a list is empty.
-pub(crate) fn decode_list<T: DeserializeOwned>(state: Option<Value>, field: &str) -> Vec<T> {
-    let Some(Value::Array(items)) =
-        state.and_then(|mut state| state.get_mut(field).map(Value::take))
-    else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value(item).ok())
-        .collect()
+/// item, so an item that does not decode is skipped; anything but a list is empty. What was
+/// skipped goes back into the list with [`save_list`].
+pub(crate) fn decode_list<T: DeserializeOwned + Serialize>(
+    state: Option<Value>,
+    field: &str,
+) -> (Vec<T>, KeptList) {
+    KeptList::read_field(state.as_ref().and_then(|state| state.get(field)))
+}
+
+/// Saves `items` and what `kept` has beside them as the list `field` of the state.
+pub(crate) fn save_list<T: Serialize>(
+    storage: &mut dyn Storage,
+    key: &str,
+    field: &str,
+    items: &[T],
+    kept: &KeptList,
+) {
+    // Saving nothing is better than saving that there is nothing.
+    match kept.write(items) {
+        Ok(list) => save_state(storage, key, json!({ field: list })),
+        Err(error) => eprintln!("rever: {key} was not saved: {error}"),
+    }
 }
 
 pub(crate) fn save_state(storage: &mut dyn Storage, key: &str, state: Value) {
@@ -67,6 +80,25 @@ pub(crate) fn save_state(storage: &mut dyn Storage, key: &str, state: Value) {
         key,
         &json!({ "state": state, "version": VERSION }).to_string(),
     );
+}
+
+/// Keeps a value of `key` that [`load_state`] cannot read under another name beside it, as
+/// the stores of `rever-ui-state` do: the next save takes its place.
+pub(crate) fn keep_unread(storage: &mut dyn Storage, key: &str) {
+    let raw = storage.get(key).unwrap_or_default();
+    if matches!(raw.trim(), "" | "null") {
+        return;
+    }
+    for name in (1..).map(|number| format!("{key}.unread-{number}")) {
+        match storage.get(&name) {
+            Some(kept) if kept == raw => return,
+            Some(_) => {}
+            None => {
+                eprintln!("rever: {key} could not be read. It is kept as {name}");
+                return storage.set(&name, &raw);
+            }
+        }
+    }
 }
 
 /// A storage a test can still read after a store has taken ownership of it.
@@ -131,15 +163,21 @@ mod tests {
     #[test]
     fn skips_only_broken_items_in_list() {
         let state = json!({ "items": [1, "x", 2, null, 3] });
-        assert_eq!(decode_list::<u32>(Some(state), "items"), vec![1, 2, 3]);
+        assert_eq!(decode_list::<u32>(Some(state), "items").0, [1, 2, 3]);
     }
 
     #[test]
     fn empty_list_when_not_a_list_or_missing() {
-        assert!(decode_list::<u32>(None, "items").is_empty());
-        assert!(decode_list::<u32>(Some(json!("text")), "items").is_empty());
-        assert!(decode_list::<u32>(Some(json!({ "items": null })), "items").is_empty());
-        assert!(decode_list::<u32>(Some(json!({ "other": [1] })), "items").is_empty());
+        let states = [
+            None,
+            Some(json!("text")),
+            Some(json!({ "items": null })),
+            Some(json!({ "items": "x" })),
+            Some(json!({ "other": [1] })),
+        ];
+        for state in states {
+            assert!(decode_list::<u32>(state, "items").0.is_empty());
+        }
     }
 
     #[test]

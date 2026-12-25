@@ -328,9 +328,7 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use rever_tools_api::tool::{
-        BoxFuture, Browser, Cookie, PageInfo, Tool, ToolContext, unsupported,
-    };
+    use rever_tools_api::tool::{BoxFuture, Browser, Cookie, PageInfo, Tool, ToolContext};
     use rever_tools_api::utils::Content;
     use serde_json::{Value, json};
 
@@ -413,37 +411,23 @@ pub(crate) mod test_support {
             })
         }
 
-        fn delete_cookie<'a>(
-            &'a self,
-            url: &'a str,
-            name: &'a str,
-        ) -> BoxFuture<'a, Result<(), String>> {
+        fn delete_cookie<'a>(&'a self, cookie: &'a Cookie) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
-                self.record(format!("delete_cookie:{url}:{name}"));
+                let Cookie {
+                    name, domain, path, ..
+                } = cookie;
+                self.record(format!("delete_cookie:{name}:{domain}:{path}"));
                 self.cookie_result(())
             })
         }
 
-        fn add_init_script<'a>(&'a self, source: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        fn set_page_scripts(&self, sources: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
-                self.record(format!("add_init_script:{source}"));
+                self.record(format!("set_page_scripts:{}", json!(sources)));
                 if self.fail_init_scripts {
                     return Err("init scripts are broken".to_owned());
                 }
-                let added = self
-                    .calls()
-                    .iter()
-                    .filter(|call| call.starts_with("add_init_script:"))
-                    .count();
-                Ok(format!("script-{added}"))
-            })
-        }
-
-        // Fails like the real app does today, so tests show the failure is ignored.
-        fn remove_init_script<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
-            Box::pin(async move {
-                self.record(format!("remove_init_script:{id}"));
-                Err(unsupported("removing init scripts"))
+                Ok(())
             })
         }
     }

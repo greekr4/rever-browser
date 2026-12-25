@@ -19,10 +19,12 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use rever_tools_api::caller::{AgentId, sender};
 use rever_tools_api::tool::{BoxFuture, Browser, Input};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -942,9 +944,17 @@ fn ref_ids(refs: &HashMap<String, RefEntry>) -> Value {
     )
 }
 
+/// The call that has a page keep the elements behind `refs`, as those of the snapshot
+/// `taken`. The number goes back with every ref, so the page knows its own from another's.
+fn keep_refs(refs: &Value, taken: u64) -> String {
+    format!("({PAGE_SCRIPT})(\"setRefs\", {refs}, {taken})")
+}
+
 /// What the documents of other-origin frames added to an outline.
 #[derive(Default)]
 struct FrameRefs {
+    /// The number of the snapshot they are read for.
+    taken: u64,
     /// The ref the outline shows → what it points at, the chain of `<iframe>` ids to
     /// its document, and the ref that document knows it by.
     refs: HashMap<String, (RefEntry, Vec<u64>, String)>,
@@ -993,7 +1003,7 @@ fn splice_frames<'a>(
                 false,
                 &HashSet::new(),
             );
-            let kept = script_call("setRefs", &ref_ids(&built.refs));
+            let kept = keep_refs(&ref_ids(&built.refs), found.taken);
             if evaluate_in(browser, &inside, &kept).await.is_err() {
                 continue;
             }
@@ -1122,21 +1132,61 @@ pub struct RefPoint {
 /// A small action the page script performs on an element.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RefAction {
-    /// Keyboard focus, without clicking.
+    /// Keyboard focus, without clicking. An error when the element does not take it.
     Focus,
+    /// The same after a press at [`Snapshotter::point_to_type_into`], for a text: a field
+    /// the press led to may have the focus too.
+    FocusToType,
     /// Replace a text field's value and fire `input` and `change`.
     SetValue(String),
     /// Read a form field's value, or any other element's visible text.
     Text,
     /// Choose the options of a `<select>` whose value or label is listed.
     Select(Vec<String>),
-    /// Scroll into view and `el.click()`. It reaches a background tab where
-    /// `Browser::input` cannot. The event is untrusted (`isTrusted` false).
+    /// The first half of a click: scroll into view, `pointerdown`, `mousedown` and the
+    /// move of the focus. It reaches a background tab where `Browser::input` cannot. The
+    /// events are untrusted (`isTrusted` false).
+    Press,
+    /// The other half: `pointerup`, `mouseup` and `click` on what [`Self::Press`] pressed.
+    /// A call of its own, so the page runs in between as it does under a mouse.
     Click,
+    /// What [`EnterField`] holds.
+    Field,
+    /// The first half of an Enter key in a field of one line: the focus and `keydown`.
+    KeyDown,
+    /// The other half: `keypress`, the submit of the form when the page left the key to the
+    /// field, and `keyup`. Two calls for the same reason as a press.
+    Enter,
     /// `requestSubmit()` the form the element belongs to.
     Submit,
     /// Which [`SecretField`] the element is, if any.
     Secret,
+}
+
+/// What a page says about a field before it gets an Enter key.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EnterField {
+    /// An input of one line, where Enter is no new line.
+    pub line: bool,
+    /// It belongs to a form.
+    pub form: bool,
+    /// It takes plain text and stands alone: in no form, or in one with no button and no
+    /// other field to write in. Beside an editor of several lines it does not.
+    pub alone: bool,
+    /// It held text before an agent typed into it, as a field that renames something does.
+    pub filled: bool,
+    /// The text in it is not the one an agent typed.
+    pub theirs: bool,
+    /// Its label, placeholder and title.
+    pub named: String,
+    /// The ids, classes and labels of the field and of the boxes around it, and the nearest
+    /// heading.
+    pub around: String,
+    /// The names of the buttons in the boxes around it, also of links that open no page.
+    pub buttons: Vec<String>,
+    /// The name of the button an Enter presses in its form.
+    pub submits: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1395,11 +1445,12 @@ pub fn select_all_expression(selector: &str) -> Result<String, String> {
     Ok(script_call("selectAll", &target))
 }
 
-/// Give the one element a selector names keyboard focus, resolving the selector
-/// again rather than trusting what the page kept from an earlier call.
+/// Give the one element a selector names keyboard focus for a text
+/// ([`RefAction::FocusToType`]), resolving the selector again rather than trusting what
+/// the page kept from an earlier call.
 pub async fn focus_selector(browser: &dyn Browser, selector: &str) -> Result<(), String> {
     let target = selector::target(selector)?;
-    selector::within_time(run_action(browser, &[], target, "focus", Value::Null)).await?;
+    selector::within_time(run_action(browser, &[], target, "focus", Value::Bool(true))).await?;
     Ok(())
 }
 
@@ -1409,6 +1460,10 @@ pub async fn focus_selector(browser: &dyn Browser, selector: &str) -> Result<(),
 #[derive(Default)]
 struct State {
     refs: HashMap<String, RefEntry>,
+    /// The number of the snapshot `refs` are of. No other one has it, of whatever tab.
+    taken: u64,
+    /// The number of the last snapshot each caller got.
+    read: HashMap<Option<AgentId>, u64>,
     /// Nodes that carried a ref in the previous snapshot, so the next one can point
     /// at what just appeared.
     ///
@@ -1451,6 +1506,19 @@ impl Snapshotter {
     /// A new document may have the same URL but starts a new scroll history.
     pub fn reset_scroll(&self) {
         self.state().previous_scroll_y = None;
+    }
+
+    /// Let go of the refs, after snapshots nobody got to see.
+    pub fn forget_refs(&self) {
+        let mut state = self.state();
+        state.refs.clear();
+        state.frame_refs.clear();
+    }
+
+    /// The running caller got refs of a tab it names. Without a snapshot of its own here a
+    /// ref it gives with no tab is one of those.
+    pub fn read_another_tab(&self) {
+        self.state().read.entry(sender()).or_default();
     }
 
     /// What a ref of the current snapshot points at.
@@ -1531,6 +1599,8 @@ impl Snapshotter {
             cross_frames,
         } = read_capture(script_result(raw)?);
         let pruned = !opts.full;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let taken = NEXT.fetch_add(1, Ordering::Relaxed);
 
         let (mut result, ref_ids, missed) = {
             let mut state = self.state();
@@ -1564,6 +1634,7 @@ impl Snapshotter {
 
             let ref_ids = ref_ids(&built.refs);
             state.refs = built.refs;
+            state.taken = taken;
             state.frame_refs.clear();
             state.previous_ref_targets = built.ref_targets;
             let scroll_delta_y = if !meta.url.is_empty() && state.previous_url == meta.url {
@@ -1588,14 +1659,17 @@ impl Snapshotter {
 
         // The page keeps the elements behind the refs and lets go of the rest, so a
         // later action reaches its element by ref.
-        browser.evaluate(&script_call("setRefs", &ref_ids)).await?;
+        browser.evaluate(&keep_refs(&ref_ids, taken)).await?;
 
         // The frames of another origin, each read in its own document.
         if missed
             .iter()
             .any(|frame| cross_frames.contains(&frame.owner))
         {
-            let mut found = FrameRefs::default();
+            let mut found = FrameRefs {
+                taken,
+                ..FrameRefs::default()
+            };
             let (tree, entered) = splice_frames(
                 browser,
                 Vec::new(),
@@ -1617,18 +1691,26 @@ impl Snapshotter {
                 state.frame_refs.insert(shown, (chain, inner));
             }
         }
+        // Last: a call that was cut off before showed its caller nothing.
+        self.state().read.insert(sender(), taken);
         Ok(result)
     }
 
     /// The document a ref lives in (the chain of `<iframe>` ids to it; none for the
     /// page) and the page-script target there, or the error for a ref no snapshot
-    /// handed out.
+    /// handed out, or not the last one this caller got.
     fn target(&self, r: &str) -> Result<(Vec<u64>, Value), String> {
         let state = self.state();
+        let taken = state.taken;
+        if state.read.get(&sender()).is_some_and(|read| *read != taken) {
+            return Err(format!(
+                "ref \"{r}\" is from another tab or an older snapshot: another agent read this page last. Nothing was done. Give the tab of the ref, or call browser_snapshot and use a ref from it."
+            ));
+        }
         if let Some((chain, inner)) = state.frame_refs.get(r) {
-            Ok((chain.clone(), json!({ "ref": inner })))
+            Ok((chain.clone(), json!({ "ref": inner, "taken": taken })))
         } else if state.refs.contains_key(r) {
-            Ok((Vec::new(), json!({ "ref": r })))
+            Ok((Vec::new(), json!({ "ref": r, "taken": taken })))
         } else {
             Err(format!("unknown ref \"{r}\" — call browser_snapshot first"))
         }
@@ -1639,6 +1721,26 @@ impl Snapshotter {
     /// coordinates that would be wrong inside an iframe.
     pub async fn point_for_ref(&self, browser: &dyn Browser, r: &str) -> Result<RefPoint, String> {
         self.measure_ref(browser, r, Value::Null).await
+    }
+
+    /// The same place for a press before a text. An error when the element takes none, so
+    /// that no box is ticked by it.
+    pub async fn point_to_type_into(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+    ) -> Result<RefPoint, String> {
+        self.measure_ref(browser, r, json!("text")).await
+    }
+
+    /// The box alone, for a mark or a stroke that starts elsewhere in it: what lies over the
+    /// centre is no error.
+    pub async fn marked_point_for_ref(
+        &self,
+        browser: &dyn Browser,
+        r: &str,
+    ) -> Result<RefPoint, String> {
+        self.measure_ref(browser, r, Value::Bool(true)).await
     }
 
     /// Read the current box without scrolling the target or any parent frame.
@@ -1654,11 +1756,11 @@ impl Snapshotter {
         &self,
         browser: &dyn Browser,
         r: &str,
-        scroll: Value,
+        purpose: Value,
     ) -> Result<RefPoint, String> {
         let (chain, target) = self.target(r)?;
         let mut point: RefPoint =
-            script_result(run_action(browser, &chain, target, "point", scroll.clone()).await?)?;
+            script_result(run_action(browser, &chain, target, "point", purpose.clone()).await?)?;
         // An other-origin frame's document measures from its own corner: add where
         // each frame on the way sits in the document around it.
         // shortcut: the frame is scrolled into view, not the element's place in it;
@@ -1671,7 +1773,7 @@ impl Snapshotter {
                     &chain[..depth],
                     frame,
                     "frameOrigin",
-                    scroll.clone(),
+                    purpose.clone(),
                 )
                 .await?,
             )?;
@@ -1694,10 +1796,15 @@ impl Snapshotter {
         let (chain, target) = self.target(r)?;
         let (name, value) = match action {
             RefAction::Focus => ("focus", Value::Null),
+            RefAction::FocusToType => ("focus", Value::Bool(true)),
             RefAction::SetValue(text) => ("setValue", text.into()),
             RefAction::Text => ("text", Value::Null),
             RefAction::Select(values) => ("select", values.into()),
+            RefAction::Press => ("press", Value::Null),
             RefAction::Click => ("click", Value::Null),
+            RefAction::Field => ("field", Value::Null),
+            RefAction::KeyDown => ("keydown", Value::Null),
+            RefAction::Enter => ("enter", Value::Null),
             RefAction::Submit => ("submit", Value::Null),
             RefAction::Secret => ("secret", Value::Null),
         };
@@ -1711,6 +1818,11 @@ impl Snapshotter {
         r: &str,
     ) -> Result<Option<SecretField>, String> {
         SecretField::from_reply(&self.act_on_ref(browser, r, RefAction::Secret).await?)
+    }
+
+    /// What the page says about the field `r` before it gets an Enter key.
+    pub async fn enter_field(&self, browser: &dyn Browser, r: &str) -> Result<EnterField, String> {
+        script_result(self.act_on_ref(browser, r, RefAction::Field).await?)
     }
 
     /// [`insert_text_selector`] for a ref.
@@ -1821,6 +1933,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::task::Wake;
 
+    use rever_tools_api::caller::as_external_agent;
+
     use super::*;
 
     /// Run a future to completion on this thread; a pending poll parks until woken.
@@ -1869,8 +1983,17 @@ mod tests {
             self
         }
 
+        /// The calls without the number of the snapshot, which every test counts up.
         fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
+            let calls = self.calls.lock().unwrap();
+            let unnumbered = |call: &String| match call.split_once("\"taken\":") {
+                Some((head, rest)) => {
+                    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                    format!("{head}{}", rest.trim_start_matches(','))
+                }
+                None => call.clone(),
+            };
+            calls.iter().map(unnumbered).collect()
         }
     }
 
@@ -2917,8 +3040,9 @@ mod tests {
         let registered: Value = serde_json::from_str(
             calls[1]
                 .strip_prefix("(\"setRefs\", ")
-                .and_then(|rest| rest.strip_suffix(')'))
-                .unwrap(),
+                .and_then(|rest| rest.rsplit_once(", "))
+                .unwrap()
+                .0,
         )
         .unwrap();
         assert_eq!(registered, json!({ "r1": 10, "r2": 11 }));
@@ -2933,6 +3057,101 @@ mod tests {
             (entry.role.as_str(), entry.name.as_str()),
             ("button", "Add")
         );
+    }
+
+    /// Every document gets the number of the snapshot with its refs, and gets it back with
+    /// each ref. No two snapshots have the same, of whatever tab.
+    #[test]
+    fn a_ref_carries_the_number_of_its_snapshot_to_the_page() {
+        let number = |call: &str, before: &str| -> u64 {
+            let (_, rest) = call.split_once(before).unwrap();
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            digits.parse().unwrap()
+        };
+        let one_tab = || {
+            let (top, inside) = page_with_foreign_frame();
+            let browser = FakeBrowser::with_captures([top]).with_actions([json!({ "ok": true })]);
+            browser.frame_captures.lock().unwrap().push_back(inside);
+            let answer = json!({ "ok": true });
+            browser.frame_actions.lock().unwrap().push_back(answer);
+            let snapshotter = snapshotter();
+            snap(&snapshotter, &browser, false);
+            block_on(snapshotter.focus_ref(&browser, "r1")).unwrap();
+            block_on(snapshotter.focus_ref(&browser, "f1r1")).unwrap();
+            let page = browser.calls.lock().unwrap().clone();
+            let frame = browser.frame_calls.lock().unwrap().clone();
+            let numbers = [
+                number(&page[1], "}, "),
+                number(&page[2], "\"taken\":"),
+                number(&frame[1].1, "}, "),
+                number(&frame[2].1, "\"taken\":"),
+            ];
+            assert_eq!(numbers, [numbers[0]; 4]);
+            numbers[0]
+        };
+        assert_ne!(one_tab(), one_tab());
+    }
+
+    /// An agent that read another tab and forgot to name it: the refs here are another one's.
+    #[test]
+    fn a_ref_of_a_named_tab_is_refused_without_the_tab() {
+        let page = buttons(&[(10, "Add")]);
+        let browser = FakeBrowser::with_captures([page.payload()])
+            .with_actions([(); 2].map(|()| json!({ "ok": true })));
+        let snapshotter = snapshotter();
+        snap(&snapshotter, &browser, false);
+        let agent = || AgentId::from_wire(Some("two"));
+        let focus = || {
+            block_on(as_external_agent(
+                agent(),
+                snapshotter.focus_ref(&browser, "r1"),
+            ))
+        };
+        // One that never read anything may have the ref from the user.
+        assert_eq!(focus(), Ok(()));
+        block_on(as_external_agent(agent(), async {
+            snapshotter.read_another_tab();
+        }));
+        let refused = focus().unwrap_err();
+        assert!(refused.contains("Give the tab of the ref"), "{refused}");
+        // The one that read this page goes on.
+        assert_eq!(block_on(snapshotter.focus_ref(&browser, "r1")), Ok(()));
+        snapshotter.forget_refs();
+        let gone = block_on(snapshotter.focus_ref(&browser, "r1")).unwrap_err();
+        assert!(gone.starts_with("unknown ref"), "{gone}");
+    }
+
+    /// Two agents that share a tab: the refs of the first one are stale once the second
+    /// one read the page, and nothing is asked of the page with them.
+    #[test]
+    fn a_ref_is_refused_once_another_agent_took_a_snapshot() {
+        let page = buttons(&[(10, "Add"), (11, "Remove")]);
+        let browser = FakeBrowser::with_captures([(); 3].map(|()| page.payload()))
+            .with_actions([(); 2].map(|()| json!({ "ok": true })));
+        let snapshotter = snapshotter();
+        let by = |name: &str| AgentId::from_wire(Some(name));
+        let read = |name| {
+            let taken = snapshotter.take_snapshot(&browser, SnapshotOptions::default());
+            block_on(as_external_agent(by(name), taken)).unwrap();
+        };
+        let focus = |name| {
+            block_on(as_external_agent(
+                by(name),
+                snapshotter.focus_ref(&browser, "r1"),
+            ))
+        };
+        read("one");
+        read("two");
+        let asked = browser.calls().len();
+        let refused = focus("one").unwrap_err();
+        assert!(
+            refused.contains("another agent read this page last"),
+            "{refused}"
+        );
+        assert_eq!(browser.calls().len(), asked);
+        assert_eq!(focus("two"), Ok(()));
+        read("one");
+        assert_eq!(focus("one"), Ok(()));
     }
 
     #[test]
@@ -3102,20 +3321,47 @@ mod tests {
     }
 
     #[test]
-    fn click_and_submit_pass_their_action_names_to_script() {
+    fn presses_and_keys_pass_their_action_names_to_script() {
         let (snapshotter, browser) = ready();
-        let browser = browser.with_actions([json!({ "ok": true }), json!({ "ok": true })]);
+        let browser = browser.with_actions([(); 5].map(|()| json!({ "ok": true })));
 
-        block_on(snapshotter.act_on_ref(&browser, "r1", RefAction::Click)).unwrap();
-        block_on(snapshotter.act_on_ref(&browser, "r1", RefAction::Submit)).unwrap();
+        for action in [
+            RefAction::Press,
+            RefAction::Click,
+            RefAction::KeyDown,
+            RefAction::Enter,
+            RefAction::Submit,
+        ] {
+            block_on(snapshotter.act_on_ref(&browser, "r1", action)).unwrap();
+        }
 
         let calls = browser.calls();
         assert_eq!(
-            calls[calls.len() - 2..],
-            [
-                "(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
-                "(\"act\", {\"ref\":\"r1\",\"action\":\"submit\",\"value\":null})",
-            ]
+            calls[calls.len() - 5..],
+            ["press", "click", "keydown", "enter", "submit"].map(|name| format!(
+                "(\"act\", {{\"ref\":\"r1\",\"action\":\"{name}\",\"value\":null}})"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_field_is_read_from_what_the_page_says() {
+        let (snapshotter, browser) = ready();
+        let browser = browser.with_actions([
+            json!({ "ok": { "line": true, "alone": true, "named": "Name", "buttons": ["Save"] } }),
+        ]);
+
+        let field = block_on(snapshotter.enter_field(&browser, "r1"));
+
+        assert_eq!(
+            field,
+            Ok(EnterField {
+                line: true,
+                alone: true,
+                named: "Name".to_owned(),
+                buttons: vec!["Save".to_owned()],
+                ..EnterField::default()
+            })
         );
     }
 
@@ -3268,7 +3514,7 @@ mod tests {
         block_on(focus_selector(&browser, "text=Save")).unwrap();
         assert_eq!(
             browser.calls(),
-            ["(\"act\", {\"selector\":\"text=Save\",\"action\":\"focus\",\"value\":null})"]
+            ["(\"act\", {\"selector\":\"text=Save\",\"action\":\"focus\",\"value\":true})"]
         );
     }
 
@@ -4025,6 +4271,184 @@ mod tests {
         assert_eq!(run["globalHidden"], json!(true));
     }
 
+    /// A press lands on the element of its ref and keys go to it, or an error says why not.
+    #[test]
+    fn page_script_presses_and_types_only_where_the_ref_is() {
+        let Some(run) = run_harness() else { return };
+        let refs = &run["refs"];
+        let said =
+            |reply: &Value| -> Value { serde_json::from_str(reply.as_str().unwrap()).unwrap() };
+        let error = |reply: &Value| said(reply)["error"].as_str().unwrap_or("none").to_owned();
+
+        assert_eq!(said(&refs["own"]), json!({ "ok": "kept" }));
+        for stale in ["older", "unnumbered"] {
+            let error = error(&refs[stale]);
+            assert!(
+                error.contains("from another tab or an older snapshot"),
+                "{error}"
+            );
+        }
+
+        // Between the two parts of the link stands other text: the first part is pressed.
+        let link = said(&refs["point"]["link"])["ok"].clone();
+        assert_eq!((&link["x"], &link["y"]), (&json!(350), &json!(20)));
+        for covered in ["fixed", "sticky", "entry"] {
+            let error = error(&refs["point"][covered]);
+            assert!(
+                error.starts_with("the element is covered by"),
+                "{covered}: {error}"
+            );
+        }
+        for part_of_it in ["placeholder", "label"] {
+            assert_eq!(error(&refs["point"][part_of_it]), "none", "{part_of_it}");
+        }
+        assert_eq!(error(&refs["marked"]), "none");
+
+        const NO_FOCUS: &str = "the element did not take the focus, so no key was sent";
+        const NO_TEXT: &str = "the element is an input of the type checkbox, not a text field";
+        for (into, wanted, focus) in [
+            ("field", "none", "field"),
+            ("plain", NO_FOCUS, "field"),
+            // The input in it has the focus and keeps it.
+            ("wrapper", "none", "other"),
+            // The press opened a field.
+            ("opener", "none", "placeholder"),
+            ("openerKeepsAway", "none", "opener"),
+            ("cell", "none", "placeholder"),
+            ("other", "none", "digits"),
+            ("locked", "the field is read only", "locked"),
+            ("tick", NO_TEXT, "no press"),
+        ] {
+            let keys = &refs["keys"][into];
+            assert_eq!(
+                (error(&keys[0]).as_str(), &keys[1]),
+                (wanted, &json!(focus)),
+                "{into}"
+            );
+        }
+        assert_eq!(error(&refs["key"]), NO_FOCUS);
+
+        const NOT_TAKEN: &str =
+            "the field did not take the text. It may hold only numbers or fewer characters.";
+        let texts = [
+            (NO_TEXT, "on"),
+            (NOT_TAKEN, "7"),
+            ("none", "12"),
+            (NOT_TAKEN, "5"),
+            ("none", "8"),
+        ];
+        for (given, (wanted, value)) in refs["text"].as_array().unwrap().iter().zip(texts) {
+            assert_eq!(
+                (error(&given[0]).as_str(), &given[1]),
+                (wanted, &json!(value))
+            );
+        }
+
+        // The page itself throws letters away.
+        let digits = &refs["text"][5];
+        assert!(error(&digits[0]).starts_with("the field is empty after the text"));
+        assert_eq!(digits[1], json!(""));
+
+        let scenes = &run["scenes"];
+        let covered = "the element is covered by generic";
+        for (scene, wanted) in [
+            ("entry", covered),
+            ("mask", covered),
+            ("banner", covered),
+            ("shut", "the element is out of sight in the box around it"),
+            (
+                "option",
+                "a press does not reach the option of a closed select",
+            ),
+        ] {
+            let error = error(&scenes[scene]);
+            assert!(error.starts_with(wanted), "{scene}: {error}");
+        }
+        // Beside the badge and the other button, after a scroll of the list, and on the label
+        // but not on the link in it. Never on a button in the element, but through what nobody
+        // sees and on what a component draws for a hidden field.
+        for (scene, x, y) in [
+            ("noted", 310, 40),
+            ("middle", 110, 20),
+            ("upload", 60, 20),
+            ("editor", 60, 13),
+            ("slotted", 60, 20),
+            ("badge", 60, 20),
+            ("preview", 60, 35),
+            ("below", 110, 65),
+            ("toggle", 125, 16),
+        ] {
+            let at = said(&scenes[scene])["ok"].clone();
+            assert_eq!((&at["x"], &at["y"]), (&json!(x), &json!(y)), "{scene}");
+        }
+
+        // Each with what is selected after it and how many events the page got.
+        let picks = [
+            ("no option matched", [false, true], 0),
+            ("none", [true, false], 2),
+            ("the select is disabled", [false, true], 0),
+        ];
+        for (given, (wanted, selected, events)) in
+            refs["select"].as_array().unwrap().iter().zip(picks)
+        {
+            assert_eq!(error(&given[0]), wanted);
+            assert_eq!(
+                (&given[1], &given[2]),
+                (&json!(selected), &json!(events)),
+                "{wanted}"
+            );
+        }
+    }
+
+    /// A combobox takes the keys for its list and for the option it marks, not for another
+    /// one. A key for a row that can have the focus does not stay in the field in it.
+    #[test]
+    fn page_script_sends_a_key_for_a_list_to_the_field_that_marks_it() {
+        let Some(run) = run_harness() else { return };
+        const NO_FOCUS: &str = "the element did not take the focus, so no key was sent";
+        for (element, wanted, focus) in [
+            ("list", None, "combo"),
+            ("listOfMarked", None, "combo"),
+            ("marked", None, "combo"),
+            ("other", Some(NO_FOCUS), "combo"),
+            ("unmarked", Some(NO_FOCUS), "combo"),
+            ("panel", Some(NO_FOCUS), "combo"),
+            ("row", None, "row"),
+            ("plainRow", None, "combo"),
+        ] {
+            let given = &run["keysFor"][element];
+            let reply: Value = serde_json::from_str(given[0].as_str().unwrap()).unwrap();
+            assert_eq!(
+                (reply["error"].as_str(), given[1].as_str()),
+                (wanted, Some(focus)),
+                "{element}"
+            );
+        }
+    }
+
+    /// The form around an editor is its form. What the page made of the text of an agent is
+    /// no text of the user, and another text in its place is one.
+    #[test]
+    fn page_script_tells_whose_text_a_field_holds_and_which_form_is_sent() {
+        let Some(run) = run_harness() else { return };
+        for (field, form, theirs) in [
+            ("editorInForm", true, true),
+            ("editorAlone", false, true),
+            ("atOnce", false, false),
+            ("later", false, false),
+            ("another", false, true),
+            ("signs", false, true),
+            ("korean", false, true),
+        ] {
+            let reply: Value = serde_json::from_str(run["facts"][field].as_str().unwrap()).unwrap();
+            assert_eq!(
+                (&reply["ok"]["form"], &reply["ok"]["theirs"]),
+                (&json!(form), &json!(theirs)),
+                "{field}"
+            );
+        }
+    }
+
     /// The fields an outside agent may not type into or read, and the element the
     /// keys go to: followed into shadow roots and same-origin frames, and handed
     /// back as `frame` at a frame of another origin.
@@ -4275,6 +4699,23 @@ mod tests {
         }
     }
 
+    /// The fields of a form hide what every element has: with one called `children` the form
+    /// gives that field for `form.children`. It is read and used as with other names.
+    #[test]
+    fn page_script_reads_a_form_whose_fields_have_the_names_of_what_elements_have() {
+        let Some(run) = run_harness() else { return };
+        let [plain, hiding] = ["plain", "hiding"].map(|names| &run["hidingForm"][names]);
+        let line = |node: usize| &plain["outline"][node];
+        assert_eq!(line(3), &json!(["form", "Order", 0]));
+        assert_eq!(line(5), &json!(["textbox", "Field 1", 0]));
+        assert_eq!(plain["sent"], 1);
+        assert_eq!(plain["submit"], json!({ "ok": true }).to_string());
+        for (part, said) in plain.as_object().unwrap() {
+            assert_eq!(&hiding[part], said, "{part}");
+        }
+        assert_eq!(plain.as_object().unwrap().len(), 12);
+    }
+
     #[test]
     fn page_script_commits_text_in_one_step_and_refuses_secret_fields() {
         let Some(run) = run_harness() else { return };
@@ -4285,7 +4726,11 @@ mod tests {
         // Korean and an emoji go in whole: one beforeinput and one input, no keys.
         assert_eq!(said("korean"), done);
         assert_eq!(insert["koreanValue"], "안녕하세요 👋");
-        assert_eq!(insert["koreanEvents"], json!(["beforeinput", "input"]));
+        // The last one when the next text went into another field.
+        assert_eq!(
+            insert["koreanEvents"],
+            json!(["beforeinput", "input", "change"])
+        );
         // New lines stay new lines, at the caret.
         assert_eq!(said("lines"), done);
         assert_eq!(insert["linesValue"], "Hi one\ntwo\nthree");

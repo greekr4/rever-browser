@@ -53,6 +53,7 @@ fn substitute(spec: &RequestSpec, marker: &str, payload: &str) -> RequestSpec {
             .map(|(name, value)| (name.clone(), value.replace(marker, payload)))
             .collect(),
         body: spec.body.as_deref().map(|b| b.replace(marker, payload)),
+        binary_body: spec.binary_body.clone(),
     }
 }
 
@@ -305,6 +306,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             body: body.map(str::to_owned),
+            binary_body: None,
         }
     }
 

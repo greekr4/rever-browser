@@ -301,11 +301,14 @@ fn sent(row: &StoredRequest, budget: &mut usize) -> Vec<(Carrier, String, Option
             }
         }
     }
-    if let Some(body) = row.request_post_data.as_deref().filter(|body| {
+    let searched = row.request_post_data.as_ref().filter(|body| {
         body.len() <= BODY_SEARCHED.min(*budget) && row.request_post_data_truncated != Some(true)
-    }) {
-        *budget -= body.len();
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
+    });
+    if let Some(stored) = searched
+        && let Some(body) = row.request_text()
+    {
+        *budget -= stored.len();
+        if let Ok(value) = serde_json::from_str::<Value>(&body) {
             let mut strings = Vec::new();
             walk("", &value, 0, &mut strings);
             out.extend(
@@ -538,10 +541,10 @@ pub(crate) fn credentials<'a>(
                         .any(|(_, value)| value.contains(text))
             })
             .collect();
-        if let (Some(pattern), Some(body)) = (&pattern, row.request_post_data.as_deref())
+        if let (Some(pattern), Some(body)) = (&pattern, row.request_text())
             && budget > 0
         {
-            let body = cut(body, BODY_SEARCHED.min(budget));
+            let body = cut(&body, BODY_SEARCHED.min(budget));
             budget -= body.len();
             found.extend(
                 pattern

@@ -15,9 +15,6 @@ use serde_json::Value;
 
 use crate::{MONO, StatusTokens, format_time, panel_empty};
 
-/// `console:exceptions` in `src/main/index.ts` returns at most this many, the newest.
-pub const EXCEPTIONS_LIMIT: usize = 100;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExItem {
     pub exception: RuntimeException,
@@ -121,19 +118,22 @@ pub fn stack_text(stack_trace: &Value) -> String {
     out
 }
 
-/// The list after a poll returned `next`, or `None` when nothing changed (same length
-/// and same last timestamp). Expanded rows stay expanded by position, as in the component.
+/// The list after a poll returned `next`, or `None` when nothing changed. An expanded
+/// exception stays expanded, wherever its row is now.
 pub fn merge(prev: &[ExItem], next: Vec<RuntimeException>) -> Option<Vec<ExItem>> {
-    let last_ts_changed = next.last().map(|e| e.ts) != prev.last().map(|item| item.exception.ts);
-    if next.len() == prev.len() && !last_ts_changed {
+    let shown = prev.iter().map(|item| item.exception.number);
+    if next.iter().map(|exception| exception.number).eq(shown) {
         return None;
     }
+    let was_expanded = |number| {
+        prev.iter()
+            .any(|item| item.expanded && item.exception.number == number)
+    };
     Some(
         next.into_iter()
-            .enumerate()
-            .map(|(index, exception)| ExItem {
+            .map(|exception| ExItem {
+                expanded: was_expanded(exception.number),
                 exception,
-                expanded: prev.get(index).is_some_and(|item| item.expanded),
             })
             .collect(),
     )
@@ -174,11 +174,8 @@ impl ExceptionsPanel {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // A panic elsewhere while the store was locked must not take the panel down too.
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let all = store.exceptions();
-        let next = all[all.len().saturating_sub(EXCEPTIONS_LIMIT)..]
-            .iter()
-            .map(|exception| (*exception).clone())
-            .collect();
+        // All of them, as the panel's chip counts them.
+        let next = store.exceptions().into_iter().cloned().collect();
         drop(store);
         if let Some(items) = merge(&self.items, next) {
             self.items = items;
@@ -186,11 +183,11 @@ impl ExceptionsPanel {
         }
     }
 
-    /// Show or hide the stack trace of the row at `index`; a row without one stays as it
-    /// is (`e.stackTrace && toggle(i)`), or it would hand "expanded" to the row that takes
-    /// its place later.
-    pub fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.items.get_mut(index)
+    /// Show or hide the stack trace of the exception `number`. One without a trace stays as
+    /// it is (`e.stackTrace && toggle(i)`).
+    pub fn toggle(&mut self, number: u64, cx: &mut Context<Self>) {
+        let mut items = self.items.iter_mut();
+        if let Some(item) = items.find(|item| item.exception.number == number)
             && has_stack(item.exception.stack_trace.as_ref())
         {
             item.expanded = !item.expanded;
@@ -204,21 +201,23 @@ impl Render for ExceptionsPanel {
         let theme = Theme::resolve(self.theme_mode, window.appearance());
         let tokens = StatusTokens::resolve(self.theme_mode, window.appearance());
         let (lang, time_locale) = (self.lang, self.time_locale);
-        let rows = self.items.iter().enumerate().map(|(index, item)| {
+        let rows = self.items.iter().map(|item| {
+            // The rows move when an old exception goes, also between a press and its release.
+            let number = item.exception.number;
             let stack = item
                 .exception
                 .stack_trace
                 .as_ref()
                 .filter(|stack| has_stack(Some(stack)));
             div()
-                .id(("exception", index))
+                .id(("exception", number))
                 .px(px(10.0))
                 .py(px(6.0))
                 .border_b_1()
                 .border_color(theme.border)
                 .when(stack.is_some(), |row| {
                     row.cursor_pointer().on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(index, cx)),
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(number, cx)),
                     )
                 })
                 .child(
@@ -252,7 +251,7 @@ impl Render for ExceptionsPanel {
                     row.child(
                         // The `pre`.
                         div()
-                            .id(("stack", index))
+                            .id(("stack", number))
                             .mt(px(4.0))
                             .px(px(8.0))
                             .py(px(6.0))
@@ -295,6 +294,7 @@ impl Render for ExceptionsPanel {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
+    use rever_core::traffic::MAX_EXCEPTIONS;
     use serde_json::json;
 
     use super::*;
@@ -307,9 +307,17 @@ mod tests {
         }
     }
 
-    fn item(ts: u64, text: &str, expanded: bool) -> ExItem {
+    /// The exception `number` of a run, all of them at one time and with one text.
+    fn numbered(number: u64) -> RuntimeException {
+        RuntimeException {
+            number,
+            ..exception(1, "boom")
+        }
+    }
+
+    fn item(number: u64, expanded: bool) -> ExItem {
         ExItem {
-            exception: exception(ts, text),
+            exception: numbered(number),
             expanded,
         }
     }
@@ -406,50 +414,30 @@ mod tests {
     }
 
     #[test]
-    fn treats_same_length_and_last_time_as_unchanged() {
-        let prev = [item(1, "a", true), item(2, "b", false)];
-        assert_eq!(
-            merge(&prev, vec![exception(1, "a"), exception(2, "b")]),
-            None
-        );
+    fn the_same_exceptions_are_no_change() {
+        let prev = [item(1, true), item(2, false)];
+        assert_eq!(merge(&prev, vec![numbered(1), numbered(2)]), None);
         assert_eq!(merge(&[], vec![]), None);
-        // 원본도 길이와 마지막 ts 만 본다: 가운데가 달라져도 그대로 둔다.
-        assert_eq!(
-            merge(&prev, vec![exception(9, "z"), exception(2, "b")]),
-            None
-        );
-    }
-
-    #[test]
-    fn new_exception_replaces_list_and_expansion_carries_over_by_position() {
-        let prev = [item(1, "a", true), item(2, "b", false)];
-        assert_eq!(
-            merge(
-                &prev,
-                vec![exception(1, "a"), exception(2, "b"), exception(3, "c")]
-            ),
-            Some(vec![
-                item(1, "a", true),
-                item(2, "b", false),
-                item(3, "c", false)
-            ])
-        );
-    }
-
-    #[test]
-    fn replaces_when_last_time_differs_even_with_same_length() {
-        // 저장소가 가득 차 앞에서 하나 빠지고 뒤에 하나 붙은 경우. 펼침은 자리에 남는다.
-        let prev = [item(1, "a", true), item(2, "b", false)];
-        assert_eq!(
-            merge(&prev, vec![exception(2, "b"), exception(3, "c")]),
-            Some(vec![item(2, "b", true), item(3, "c", false)])
-        );
-    }
-
-    #[test]
-    fn empties_panel_when_list_is_emptied() {
-        let prev = [item(1, "a", true)];
         assert_eq!(merge(&prev, vec![]), Some(vec![]));
+    }
+
+    #[test]
+    fn an_expanded_exception_stays_expanded_where_its_row_moves() {
+        let prev = [item(1, false), item(2, true)];
+        assert_eq!(
+            merge(&prev, vec![numbered(1), numbered(2), numbered(3)]),
+            Some(vec![item(1, false), item(2, true), item(3, false)])
+        );
+        // The store is full: the oldest went and one came, in the same millisecond.
+        assert_eq!(
+            merge(&prev, vec![numbered(2), numbered(3)]),
+            Some(vec![item(2, true), item(3, false)])
+        );
+        // It does not hand it on when it goes itself.
+        assert_eq!(
+            merge(&prev, vec![numbered(3), numbered(4)]),
+            Some(vec![item(3, false), item(4, false)])
+        );
     }
 
     #[test]
@@ -509,7 +497,7 @@ mod tests {
         });
         panel.update(cx, |panel, cx| {
             panel.refresh(cx);
-            panel.toggle(0, cx);
+            panel.toggle(1, cx);
         });
         store
             .lock()
@@ -533,27 +521,43 @@ mod tests {
             ExceptionsPanel::new(store.clone(), Lang::En, ThemeMode::Light, cx)
         });
         panel.update(cx, |panel, cx| {
-            panel.toggle(0, cx);
             panel.toggle(1, cx);
+            panel.toggle(2, cx);
             panel.toggle(99, cx);
         });
         assert_eq!(expanded(&panel, cx), [false, false]);
     }
 
     #[gpui::test]
-    fn shows_only_latest_100(cx: &mut TestAppContext) {
+    fn shows_as_many_as_the_chip_counts_and_keeps_the_open_one(cx: &mut TestAppContext) {
+        let boom = || RuntimeException {
+            stack_trace: Some(json!({ "callFrames": [] })),
+            ..exception(7, "boom")
+        };
         let mut store = TrafficStore::default();
-        for ts in 0..150 {
-            store.append_exception(exception(ts, "boom"));
+        for _ in 0..MAX_EXCEPTIONS {
+            store.append_exception(boom());
         }
         let store = Arc::new(Mutex::new(store));
         let (panel, cx) = cx.add_window_view(|_, cx| {
             ExceptionsPanel::new(store.clone(), Lang::En, ThemeMode::Light, cx)
         });
-        let shown: Vec<u64> = panel.read_with(cx, |panel, _| {
-            panel.items().iter().map(|item| item.exception.ts).collect()
+        panel.update(cx, |panel, cx| panel.toggle(150, cx));
+        let count = store.lock().unwrap().exception_count();
+        assert_eq!(expanded(&panel, cx).len(), count);
+        // The page goes on throwing, all in one millisecond.
+        for _ in 0..30 {
+            store.lock().unwrap().append_exception(boom());
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
+        cx.run_until_parked();
+        let open: Vec<(usize, u64)> = panel.read_with(cx, |panel, _| {
+            let items = panel.items().iter().enumerate();
+            let open = items.filter(|(_, item)| item.expanded);
+            open.map(|(row, item)| (row, item.exception.number))
+                .collect()
         });
-        assert_eq!(shown.len(), EXCEPTIONS_LIMIT);
-        assert_eq!((shown.first(), shown.last()), (Some(&50), Some(&149)));
+        assert_eq!(open, [(119, 150)]);
+        assert_eq!(expanded(&panel, cx).len(), count);
     }
 }

@@ -1,15 +1,17 @@
 //! Groups captured API requests
 //! into endpoints and formats the list for the agent.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use rever_cli_spec::calls::is_listed_call;
+use rever_cli_spec::cli_spec::{answer_shape, fetched_asset, fold_values, looks_like_value};
 use rever_core::call_kind::{call_kind, http_address};
+use rever_core::endpoint_path::endpoint_path;
 use rever_core::traffic::StoredRequest;
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
 use url::Url;
-
-use crate::endpoint_template::template_path;
 
 /// `new URL(url).origin`: "null" for schemes without one.
 fn origin_of(url: &Url) -> String {
@@ -20,7 +22,7 @@ fn origin_of(url: &Url) -> String {
 /// belongs to the site it was opened from, so its origin is that site's.
 pub fn endpoint_parts(r: &StoredRequest) -> Option<(String, String)> {
     let u = Url::parse(&http_address(&r.url)).ok()?;
-    Some((origin_of(&u), template_path(u.path())))
+    Some((origin_of(&u), endpoint_path(u.path())))
 }
 
 /// `METHOD origin/templated-path`, or None for an unparsable URL.
@@ -41,47 +43,133 @@ pub struct EndpointSummary {
     pub last_seen: u64,
 }
 
-/// Group API requests ([`call_kind`]) by method + origin + templated path, most-called first.
+/// The rule the Client shelf folds value siblings by ([`fold_values`]) for rows whose path
+/// writes an id `:id`: each `(group, path, shape)` with its path once it folded, or `None`.
+/// What stands behind an id stays (`:id.json`).
+pub fn fold_endpoints(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+    let rewrite = |path: &str, slot: fn(&str) -> Option<String>| {
+        let segments = path
+            .split('/')
+            .map(|segment| slot(segment).map_or(Cow::Borrowed(segment), Cow::Owned));
+        segments.collect::<Vec<_>>().join("/")
+    };
+    let paths: Vec<String> = rows
+        .iter()
+        .map(|(_, path, _)| {
+            rewrite(path, |segment| {
+                let ending = segment.strip_prefix(":id")?;
+                (ending.is_empty() || ending.starts_with(['.', ':']))
+                    .then(|| format!("{{}}{ending}"))
+            })
+        })
+        .collect();
+    let slots: Vec<(&str, &str, Option<&str>)> = rows
+        .iter()
+        .zip(&paths)
+        .map(|((group, _, shape), path)| (*group, path.as_str(), *shape))
+        .collect();
+    fold_values(&slots)
+        .into_iter()
+        .map(|folded| {
+            Some(rewrite(&folded?, |segment| {
+                let (_, ending) = segment.strip_prefix('{')?.split_once('}')?;
+                Some(format!(":id{ending}"))
+            }))
+        })
+        .collect()
+}
+
+/// The shape of the newest answer of `calls` that has one, for a path that could fold. No
+/// answer of another path is parsed.
+fn shape_of(path: &str, calls: &[&StoredRequest]) -> Option<String> {
+    let could_fold = |segment: &str| segment.starts_with(":id") || looks_like_value(segment);
+    if !path.split('/').skip(2).any(could_fold) {
+        return None;
+    }
+    let mut calls = calls.to_vec();
+    calls.sort_by_key(|call| std::cmp::Reverse(call.started_at));
+    calls.into_iter().find_map(|call| {
+        let body = call.response_body.as_deref();
+        let body = body.filter(|_| call.response_body_base64 != Some(true));
+        answer_shape(&call.method, call.status, body)
+    })
+}
+
+/// Whether a script only fetched a static file, which the compiler leaves out.
+fn only_fetched_a_file(r: &StoredRequest) -> bool {
+    call_kind(r).unwrap_or_default().is_call()
+        && Url::parse(&r.url).is_ok_and(|url| fetched_asset(&r.method, url.path(), &r.url))
+}
+
+/// Group the calls a list counts ([`is_listed_call`]) into the endpoints the Client shelf
+/// makes of them, most-called first.
 pub fn summarize_endpoints<'a>(
     reqs: impl IntoIterator<Item = &'a StoredRequest>,
 ) -> Vec<EndpointSummary> {
-    let mut eps: Vec<EndpointSummary> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
-    for r in reqs {
-        if call_kind(r).is_none() {
-            continue;
-        }
-        let Some((origin, path)) = endpoint_parts(r) else {
-            continue;
-        };
-        let at = *by_key
-            .entry(format!("{} {origin}{path}", r.method))
-            .or_insert(eps.len());
-        if at == eps.len() {
-            eps.push(EndpointSummary {
-                method: r.method.clone(),
-                origin,
-                path,
-                count: 0,
-                statuses: Vec::new(),
-                last_request_id: r.request_id.clone(),
-                last_seen: 0,
-            });
-        }
-        let Some(ep) = eps.get_mut(at) else {
-            continue;
-        };
-        ep.count += 1;
-        if let Some(status) = r.status
-            && !ep.statuses.contains(&status)
-        {
-            ep.statuses.push(status);
-        }
-        if r.started_at >= ep.last_seen {
-            ep.last_seen = r.started_at;
-            ep.last_request_id = r.request_id.clone();
+    // Method, origin and path of each endpoint, with its calls.
+    type Row<'r> = (String, String, String, Vec<&'r StoredRequest>);
+    fn take<'r>(rows: &mut Vec<Row<'r>>, at: &mut HashMap<String, usize>, row: Row<'r>) {
+        let (method, origin, path, calls) = row;
+        let known = *at
+            .entry(format!("{method} {origin}{path}"))
+            .or_insert(rows.len());
+        match rows.get_mut(known) {
+            Some(row) => row.3.extend(calls),
+            None => rows.push((method, origin, path, calls)),
         }
     }
+    let (mut rows, mut at) = (Vec::new(), HashMap::new());
+    let listed = |r: &&StoredRequest| is_listed_call(r) && !only_fetched_a_file(r);
+    for r in reqs.into_iter().filter(listed) {
+        if let Some((origin, path)) = endpoint_parts(r) {
+            take(
+                &mut rows,
+                &mut at,
+                (r.method.clone(), origin, path, vec![r]),
+            );
+        }
+    }
+    let shapes: Vec<(String, Option<String>)> = rows
+        .iter()
+        .map(|(method, origin, path, calls)| (format!("{method} {origin}"), shape_of(path, calls)))
+        .collect();
+    let siblings: Vec<(&str, &str, Option<&str>)> = rows
+        .iter()
+        .zip(&shapes)
+        .map(|(row, (group, shape))| (group.as_str(), row.2.as_str(), shape.as_deref()))
+        .collect();
+    let folds = fold_endpoints(&siblings);
+    let (mut folded, mut at) = (Vec::new(), HashMap::new());
+    for ((method, origin, path, calls), fold) in rows.into_iter().zip(folds) {
+        let row = (method, origin, fold.unwrap_or(path), calls);
+        take(&mut folded, &mut at, row);
+    }
+    let mut eps: Vec<EndpointSummary> = folded
+        .into_iter()
+        .map(|(method, origin, path, calls)| {
+            let mut ep = EndpointSummary {
+                method,
+                origin,
+                path,
+                count: calls.len(),
+                statuses: Vec::new(),
+                last_request_id: String::new(),
+                last_seen: 0,
+            };
+            for r in calls {
+                if let Some(status) = r.status
+                    && !ep.statuses.contains(&status)
+                {
+                    ep.statuses.push(status);
+                }
+                if r.started_at >= ep.last_seen {
+                    ep.last_seen = r.started_at;
+                    ep.last_request_id = r.request_id.clone();
+                }
+            }
+            ep
+        })
+        .collect();
     // Stable, like Array.prototype.sort: ties keep first-seen order.
     eps.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_seen.cmp(&a.last_seen)));
     eps
@@ -179,6 +267,7 @@ mod tests {
             method: "GET".into(),
             resource_type: "Fetch".into(),
             started_at: 0,
+            status: Some(200),
             ..StoredRequest::default()
         }
     }
@@ -239,6 +328,64 @@ mod tests {
                 "GET https://example.com/list",
                 "GET https://example.com/live",
                 "POST https://example.com/desk",
+            ]
+        );
+    }
+
+    /// The Client shelf and an export have one endpoint for each of these too.
+    #[test]
+    fn counts_the_endpoints_the_client_shelf_makes_of_the_same_calls() {
+        let answered = |id: &str, method: &str, path: &str, body: &str| StoredRequest {
+            method: method.into(),
+            response_body: Some(body.into()),
+            ..at(id, &format!("https://api.example.com{path}"))
+        };
+        let tool = r#"{"tool":"a","result":{"ok":true}}"#;
+        let reqs = [
+            answered("1", "POST", "/orders/ORD-7001/cancel", "{}"),
+            answered("2", "POST", "/orders/ORD-7002/cancel", "{}"),
+            answered("3", "GET", "/users/u6", "{}"),
+            answered("4", "GET", "/users/u7", "{}"),
+            answered("5", "GET", "/files/7.json", "{}"),
+            answered("6", "GET", "/files/8.json", "{}"),
+            // Three values with one shape of answer.
+            answered("7", "GET", "/tools/north-gate", tool),
+            answered("8", "GET", "/tools/south-gate", tool),
+            answered("9", "GET", "/tools/west-gate", tool),
+            // A picture that a script fetched, and the API that makes one.
+            answered("12", "GET", "/img/logo.svg", "<svg/>"),
+            answered("13", "GET", "/chart.svg?days=7", "<svg/>"),
+            // No answer yet, and the question the browser asks before a call.
+            StoredRequest {
+                status: None,
+                ..answered("10", "GET", "/slow", "")
+            },
+            answered("11", "OPTIONS", "/users/u6", ""),
+        ];
+        // Two values in one path.
+        let shops = ["first-shop", "second-shop", "third-shop"]
+            .iter()
+            .flat_map(|shop| {
+                ["red-hat", "blue-hat", "old-hat"].map(|item| {
+                    let path = format!("/shops/{shop}/items/{item}");
+                    answered(&path, "GET", &path, tool)
+                })
+            });
+        let reqs: Vec<StoredRequest> = reqs.into_iter().chain(shops).collect();
+        let mut counted: Vec<String> = summarize_endpoints(&reqs)
+            .iter()
+            .map(|ep| format!("{} {} {}", ep.method, ep.path, ep.count))
+            .collect();
+        counted.sort();
+        assert_eq!(
+            counted,
+            [
+                "GET /chart.svg 1",
+                "GET /files/:id.json 2",
+                "GET /shops/:id/items/:id 9",
+                "GET /tools/:id 3",
+                "GET /users/:id 2",
+                "POST /orders/:id/cancel 2",
             ]
         );
     }
@@ -321,7 +468,7 @@ mod tests {
     #[test]
     fn summarizes_remaining_count_beyond_limit() {
         let reqs: Vec<StoredRequest> = (0..5)
-            .map(|i| at(&i.to_string(), &format!("https://api.example.com/e{i}")))
+            .map(|i| at(&i.to_string(), &format!("https://api.example.com/item-{i}")))
             .collect();
         let out = format_endpoints(&summarize_endpoints(&reqs), 3, None);
         assert_eq!(out.lines().filter(|l| l.starts_with("GET ")).count(), 3);
@@ -494,7 +641,7 @@ mod tests {
         let eps = summarize_endpoints(&[req("1")]);
         assert_eq!(
             serde_json::to_string(&eps[0]).unwrap(),
-            r#"{"method":"GET","origin":"https://api.example.com","path":"/x","count":1,"statuses":[],"lastRequestId":"1","lastSeen":0}"#
+            r#"{"method":"GET","origin":"https://api.example.com","path":"/x","count":1,"statuses":[200],"lastRequestId":"1","lastSeen":0}"#
         );
     }
 }

@@ -9,6 +9,92 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          'TexImage3D',
      ],
      'cx': [
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/codegen/codegen.py b/codegen/codegen.py
+--- a/codegen/codegen.py	2026-12-25 11:30:56
++++ b/codegen/codegen.py	2026-12-25 11:30:56
+@@ -4295,6 +4295,8 @@
+             assert not self.descriptor.operations["IndexedGetter"]
+             assert not self.descriptor.operations["NamedGetter"]
+             customSet = "Some(proxyhandler::maybe_cross_origin_set_rawcx::<D>)"
++        elif overridesBuiltIns(self.descriptor):
++            customSet = "Some(proxyhandler::set_ignoring_named_properties)"
+ 
+         getOwnEnumerablePropertyKeys = "own_property_keys::<D>"
+         if (
+@@ -6963,6 +6965,18 @@
+ return box_;""")
+ 
+ 
++def overridesBuiltIns(descriptor: Descriptor) -> bool:
++    """
++    rever: whether a named property hides what the prototype has: `form.title` is the field with
++    that name, and pages of all kinds read it so. HTMLDocument and DOMStringMap have the word in
++    their interface as well. Nothing here ever looked at it, and for these two it stays so.
++    """
++    return bool(
++        descriptor.interface.identifier.name == "HTMLFormElement"
++        and descriptor.interface.getExtendedAttribute("LegacyOverrideBuiltIns")
++    )
++
++
+ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
+     def __init__(self, descriptor: Descriptor) -> None:
+         args = [
+@@ -7069,8 +7083,15 @@
+             # Once we start supporting OverrideBuiltins we need to make
+             # ResolveOwnProperty or EnumerateOwnProperties filter out named
+             # properties that shadow prototype properties.
+-            namedGet = f"""
++            if overridesBuiltIns(self.descriptor):
++                namedGet = f"""
+ if {condition} {{
++    {CGIndenter(CGProxyNamedGetter(self.descriptor, templateValues)).define()}
++}}
++"""
++            else:
++                namedGet = f"""
++if {condition} {{
+     let mut has_on_proto = false;
+     if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+         return false;
+@@ -7364,9 +7385,18 @@
+         condition = "id.is_string() || id.is_int()"
+         if indexedGetter:
+             condition = f"index.is_none() && ({condition})"
+-        if self.descriptor.supportsNamedProperties():
++        if self.descriptor.supportsNamedProperties() and overridesBuiltIns(self.descriptor):
+             named = f"""
+ if {condition} {{
++    {CGIndenter(CGProxyNamedGetter(self.descriptor)).define()}
++    *bp = result.is_some();
++    return true;
++}}
++
++"""
++        elif self.descriptor.supportsNamedProperties():
++            named = f"""
++if {condition} {{
+     let mut has_on_proto = false;
+     if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
+         return false;
+@@ -7479,6 +7509,9 @@
+             )
+         else:
+             getNamed = ""
++        getNamedFirst = ""
++        if overridesBuiltIns(self.descriptor):
++            getNamedFirst, getNamed = getNamed, ""
+ 
+         return f"""
+ //MOZ_ASSERT(!xpc::WrapperFactory::IsXrayWrapper(proxy),
+@@ -7495,6 +7528,7 @@
+ {maybeCrossOriginGet}
+ 
+ {getIndexedOrExpando}
++{getNamedFirst}\
+ let mut found = false;
+ if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {{
+     return false;
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/conversions.rs b/conversions.rs
 --- a/conversions.rs	2006-07-24 10:21:28
 +++ b/conversions.rs	2026-12-11 10:32:14
@@ -41,6 +127,118 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                GetProxyHandlerFamily()
      }
  }
+ 
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/proxyhandler.rs b/proxyhandler.rs
+--- a/proxyhandler.rs	2026-12-25 11:30:56
++++ b/proxyhandler.rs	2026-12-25 11:31:02
+@@ -42,7 +42,8 @@
+ };
+ 
+ use crate::DomTypes;
+-use crate::conversions::{is_dom_proxy, jsid_to_string, native_from_object};
++use crate::codegen::PrototypeList;
++use crate::conversions::{get_dom_class, is_dom_proxy, jsid_to_string, native_from_object};
+ use crate::error::Error;
+ use crate::interfaces::{DomHelpers, GlobalScopeHelpers};
+ use crate::js::{
+@@ -68,7 +69,10 @@
+     object: RawHandleObject,
+     id: RawHandleId,
+ ) -> DOMProxyShadowsResult {
+-    // TODO: support OverrideBuiltins when #12978 is fixed.
++    // rever: a field can come to a form at any time, and nothing tells the JIT then. So each
++    // read of a form asks the form itself.
++    let hides_builtins = unsafe { get_dom_class(object.get()) }
++        .is_ok_and(|class| class.interface_chain.contains(&PrototypeList::ID::HTMLFormElement));
+ 
+     // SAFETY: it is safe to construct a JSContext from engine hook.
+     let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+@@ -90,6 +94,10 @@
+         }
+     }
+ 
++    if hides_builtins {
++        return DOMProxyShadowsResult::Shadows;
++    }
++
+     // Our expando, if any, didn't shadow, so we're not shadowing at all.
+     DOMProxyShadowsResult::DoesntShadow
+ }
+@@ -700,6 +708,63 @@
+         <D as DomHelpers<D>>::throw_dom_exception(cx, &global, Error::Security(None));
+     }
+     false
++}
++
++/// rever: `[[Set]]` for an interface with `[LegacyOverrideBuiltIns]`. A named property hides what
++/// the prototype has from reads alone: `form.action = "/x"` sets the attribute, also when a field
++/// is called `action`.
++///
++/// <https://webidl.spec.whatwg.org/#legacy-platform-object-set>
++///
++/// # Safety
++/// `cx` must point to a valid, non-null JSContext, and `result` to a valid ObjectOpResult.
++pub(crate) unsafe extern "C" fn set_ignoring_named_properties(
++    cx: *mut RawJSContext,
++    proxy: RawHandleObject,
++    id: RawHandleId,
++    v: RawHandleValue,
++    receiver: RawHandleValue,
++    result: *mut ObjectOpResult,
++) -> bool {
++    unsafe {
++        // SAFETY: it is safe to construct a JSContext from engine hook.
++        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
++        let cx = &mut cx;
++        let proxy = HandleObject::from_raw(proxy);
++        let id = Handle::from_raw(id);
++        let v = Handle::from_raw(v);
++        let receiver = Handle::from_raw(receiver);
++
++        rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
++        get_expando_object(proxy, expando.handle_mut());
++        rooted!(&in(cx) let mut own_desc = PropertyDescriptor::default());
++        let mut is_none = true;
++        if !expando.is_null() &&
++            !JS_GetOwnPropertyDescriptorById(
++                cx,
++                expando.handle(),
++                id,
++                own_desc.handle_mut(),
++                &mut is_none,
++            )
++        {
++            return false;
++        }
++
++        SetPropertyIgnoringNamedGetter(
++            cx,
++            proxy,
++            id,
++            v,
++            receiver,
++            if is_none {
++                None
++            } else {
++                Some(own_desc.handle())
++            },
++            result,
++        )
++    }
+ }
+ 
+ /// Implementation of `[[Set]]` for [`Location`].
+diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webidls/HTMLFormElement.webidl b/webidls/HTMLFormElement.webidl
+--- a/webidls/HTMLFormElement.webidl	2026-12-25 11:30:56
++++ b/webidls/HTMLFormElement.webidl	2026-12-25 11:30:56
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ // https://html.spec.whatwg.org/multipage/#htmlformelement
+-[Exposed=Window, LegacyUnenumerableNamedProperties]
++[Exposed=Window, LegacyOverrideBuiltIns, LegacyUnenumerableNamedProperties]
+ interface HTMLFormElement : HTMLElement {
+   [HTMLConstructor] constructor();
  
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/webidls/WebGL2RenderingContext.webidl b/webidls/WebGL2RenderingContext.webidl
 --- a/webidls/WebGL2RenderingContext.webidl	2006-07-24 10:21:28

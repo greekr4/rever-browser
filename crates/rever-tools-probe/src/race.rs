@@ -1100,6 +1100,8 @@ impl Tool for RaceProbe {
                 "distinctSuccessBodies": verdict.distinct_success_bodies,
                 "aloneAfterwards": alone.map(|resp| resp.status),
                 "read": seen.iter().map(|read| read.address.as_str()).collect::<Vec<_>>(),
+                // `read` names them without it.
+                "readsWithQuery": reads.iter().filter(|spec| spec.url.contains('?')).count(),
                 "results": results,
             });
             if verdict.outcome == Outcome::Unclear {

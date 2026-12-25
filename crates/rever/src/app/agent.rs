@@ -1,20 +1,78 @@
 use std::time::{Duration, Instant};
 
 use gpui::Context;
-use rever_chat_core::acp_permission::{ACP_PERMISSION_TIMEOUT_MS, ApproveOptions};
-use rever_chat_core::format_error::inaccessible_model;
+use rever_chat_core::acp_permission::{
+    ACP_PERMISSION_TIMEOUT_MS, ApproveOptions, RequestPermissionOutcome, RequestPermissionResponse,
+};
+use rever_chat_core::format_error::{TurnTrouble, inaccessible_model, turn_trouble};
 use rever_chat_core::red_team_mode::RedTeamMode;
+use rever_tools_automation::workflow_executor::AskEveryTime;
 use rever_ui_chat::permission_prompt::PermissionPromptEvent;
-use rever_ui_state::constants::AcpAgentId;
+use rever_ui_kit::i18n::Lang;
+use rever_ui_state::constants::{ACP_AGENTS, AcpAgentId};
 
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, PermissionAsk};
 use crate::chat_agents;
+use crate::workflow_agents::StepAsks;
 
 use super::chat::{
-    ChatLine, MODEL_NAME_STORAGE_KEY, MODEL_STORAGE_KEY, Reveal, apply_agent_event, shows_end,
+    ChatLine, MODEL_NAME_STORAGE_KEY, MODEL_STORAGE_KEY, Reveal, apply_agent_event, end_on_refusal,
+    note_refusal, shows_end,
 };
 use super::space::SpaceId;
 use super::{Browser, Tab, agent_on_tab, data_dir, scan_worker_owns};
+
+/// Whether the turn these events end brought its answer. Only then the next queued message
+/// goes out: after a failure it would fail the same way. A refusal right before the end is
+/// how the turn ended. After one that another model took over, the answer of that model
+/// follows. The agent can exit right after the end, which is not the end of the turn.
+fn ended_well(events: &[AgentEvent]) -> bool {
+    let end = events.iter().position(|event| {
+        matches!(
+            event,
+            AgentEvent::Done | AgentEvent::Unfinished(_) | AgentEvent::Failed(_)
+        )
+    });
+    end.is_some_and(|end| {
+        events[end] == AgentEvent::Done
+            && !matches!(events[..end].last(), Some(AgentEvent::Refusal(_)))
+    })
+}
+
+/// Why a turn of `agent` brought no whole answer and what the user can do, in one sentence.
+/// A cause nobody knows is told in the agent's own words.
+fn trouble_line(lang: Lang, agent: AcpAgentId, error: &str) -> String {
+    let def = ACP_AGENTS.iter().find(|def| def.id == agent);
+    let login = def.and_then(|def| def.login_hint);
+    let by_key = login.is_none() && def.is_some_and(|def| def.provider.is_some());
+    let trouble = turn_trouble(error);
+    let key = match &trouble {
+        TurnTrouble::SignIn if by_key => "chat.failed.key",
+        TurnTrouble::SignIn => "chat.failed.signIn",
+        TurnTrouble::Credit => "chat.failed.credit",
+        TurnTrouble::Limit(None) => "chat.failed.limit",
+        TurnTrouble::Limit(Some(_)) => "chat.failed.limitUntil",
+        TurnTrouble::TooLong => "chat.failed.tooLong",
+        TurnTrouble::Cut => "chat.failed.cut",
+        TurnTrouble::Steps => "chat.failed.steps",
+        TurnTrouble::Refused => "chat.failed.refused",
+        TurnTrouble::Busy => "chat.failed.busy",
+        TurnTrouble::Connection => "chat.failed.connection",
+        TurnTrouble::Other => return format!("⚠ {}: {error}", lang.t("chat.turnFailed")),
+    };
+    let text = lang
+        .t(key)
+        .replace("{agent}", def.map_or("Chat", |def| def.name))
+        .replace(
+            "{command}",
+            login.or(def.map(|def| def.command)).unwrap_or_default(),
+        );
+    let text = match &trouble {
+        TurnTrouble::Limit(Some(when)) => text.replace("{when}", when),
+        _ => text,
+    };
+    format!("⚠ {text}")
+}
 
 impl Browser {
     /// Whether an agent is at work in `tab`: the badge on its tab and its space.
@@ -78,9 +136,11 @@ impl Browser {
     }
 
     pub(super) fn turn_failed(&mut self, error: &str) {
+        // The line in the chat says the cause; the agent's own words are for the log.
+        eprintln!("rever: the turn failed: {error}");
         self.chat.push(ChatLine {
             from_user: false,
-            text: format!("⚠ {}: {error}", self.lang.t("chat.turnFailed")),
+            text: trouble_line(self.lang, self.chat_agent, error),
             failed: true,
             tool: None,
         });
@@ -101,8 +161,7 @@ impl Browser {
         }
         self.chat.push(ChatLine {
             from_user: false,
-            text: "⚠ 이 모델은 현재 계정에서 쓸 수 없습니다. 계정 기본 모델로 전환합니다."
-                .to_owned(),
+            text: format!("⚠ {}", self.lang.t("chat.failed.model")),
             failed: true,
             tool: None,
         });
@@ -126,6 +185,9 @@ impl Browser {
     fn start_agent_turn(&mut self, text: &str) -> Result<(), String> {
         if self.redteam_running {
             return Err("a red-team scan is running — stop it first".to_owned());
+        }
+        if self.checks_again() {
+            return Err("a finding is being checked again. Try again in a minute".to_owned());
         }
         if self.agent.is_none() {
             // The same sandbox folder the Electron app gives its agents.
@@ -178,7 +240,27 @@ impl Browser {
             PermissionPromptEvent::Reject => store.reject_current_permission(),
         }
         drop(store);
+        self.time_shown_permission(cx);
         self.permission_prompt.update(cx, |_, cx| cx.notify());
+    }
+
+    /// The question the user sees from now on is refused when it stays unanswered for a
+    /// minute: the agent is not left hanging. One that waits behind another has its time
+    /// still before it.
+    fn time_shown_permission(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.permissions.borrow_mut().newly_shown() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let wait = Duration::from_millis(ACP_PERMISSION_TIMEOUT_MS);
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.permissions.borrow_mut().expire(id);
+                this.time_shown_permission(cx);
+                this.permission_prompt.update(cx, |_, cx| cx.notify());
+            });
+        })
+        .detach();
     }
 
     /// Stop the turn in progress. The agent's session ends with it; the next message
@@ -195,15 +277,16 @@ impl Browser {
         cx.notify();
     }
 
-    /// The composer's chip: with auto-approve off, every tool call asks.
+    /// The composer's chip: with auto-approve off, every call that does something asks. The
+    /// profile keeps the choice.
     pub fn toggle_auto_approve(&mut self, cx: &mut Context<Self>) {
-        let mut store = self.permissions.borrow_mut();
-        let on = !store.acp_auto_approve();
-        store.set_acp_auto_approve(on);
-        drop(store);
+        let storage = self.stores.storage.as_ref();
+        let on =
+            crate::permissions::toggle_auto_approve(&mut self.permissions.borrow_mut(), storage);
         if let Some(agent) = &mut self.agent {
             agent.set_auto_approve(on);
         }
+        self.tool_context.state::<AskEveryTime>().set(!on);
         cx.notify();
     }
 
@@ -214,7 +297,34 @@ impl Browser {
         self.permissions.borrow_mut().end_session();
     }
 
+    /// Put a tool call to the user, or answer it when a rule covers it.
+    fn ask_permission(&mut self, ask: PermissionAsk, cx: &mut Context<Self>) {
+        let waiting = self.permissions.borrow_mut().request_permission_from_user(
+            ask.request,
+            &RedTeamMode::new(),
+            ask.answer,
+        );
+        self.permission_prompt.update(cx, |_, cx| cx.notify());
+        if waiting.is_some() {
+            if self.chat_fold.ask(self.chat_collapsed) {
+                self.set_chat_folded(false);
+            }
+            self.time_shown_permission(cx);
+        }
+    }
+
     pub(super) fn pump_agent(&mut self, cx: &mut Context<Self>) {
+        // What the AI step of a workflow wants to run on "Ask every time". On auto-approve
+        // nobody is asked for a step, and a yes of the queue would be too much for it.
+        for ask in self.tool_context.state::<StepAsks>().take() {
+            if self.permissions.borrow().acp_auto_approve() {
+                (ask.answer)(RequestPermissionResponse {
+                    outcome: RequestPermissionOutcome::Cancelled,
+                });
+            } else {
+                self.ask_permission(ask, cx);
+            }
+        }
         let Some(agent) = self.agent.as_mut() else {
             return;
         };
@@ -225,7 +335,11 @@ impl Browser {
             self.chat_scroll.max_offset().y.into(),
         );
         let mut turn_ended = false;
-        for event in agent.drain() {
+        let events = agent.drain();
+        let well = ended_well(&events);
+        // The CLI can also begin a turn by itself, when something it left running is over.
+        let in_turn = self.agent_busy;
+        for event in events {
             // A scan streams into its own dialog, not into the conversation.
             if !self.redteam_running {
                 apply_agent_event(&mut self.chat, &event);
@@ -238,34 +352,33 @@ impl Browser {
                 | AgentEvent::ToolCall(..)
                 | AgentEvent::ToolResult(..)
                 | AgentEvent::Usage(_)
-                | AgentEvent::Refusal(_)
                 | AgentEvent::Model(_) => {}
-                AgentEvent::Permission(ask) => {
-                    let waiting = self.permissions.borrow_mut().request_permission_from_user(
-                        ask.request,
-                        &RedTeamMode::new(),
-                        ask.answer,
-                    );
-                    self.permission_prompt.update(cx, |_, cx| cx.notify());
-                    // Unanswered for a minute, it is refused: the agent is not left hanging.
-                    if let Some(id) = waiting {
-                        if self.chat_fold.ask(self.chat_collapsed) {
-                            self.set_chat_folded(false);
-                        }
-                        cx.spawn(async move |this, cx| {
-                            let wait = Duration::from_millis(ACP_PERMISSION_TIMEOUT_MS);
-                            cx.background_executor().timer(wait).await;
-                            let _ = this.update(cx, |this, cx| {
-                                this.permissions.borrow_mut().expire(id);
-                                this.permission_prompt.update(cx, |_, cx| cx.notify());
-                            });
-                        })
-                        .detach();
+                AgentEvent::Refusal(refusal) => {
+                    if !self.redteam_running {
+                        note_refusal(&mut self.chat, &refusal, self.lang);
                     }
                 }
+                AgentEvent::Permission(ask) => self.ask_permission(ask, cx),
                 AgentEvent::Done => {
+                    if !well {
+                        end_on_refusal(&mut self.chat, self.lang);
+                    }
                     self.agent_busy = false;
                     turn_ended = true;
+                }
+                AgentEvent::Unfinished(why) => {
+                    if self.agent_busy {
+                        self.turn_failed(&why);
+                        turn_ended = true;
+                    }
+                    self.agent_busy = false;
+                    // Only a new session reads the new sign-in or has room again.
+                    if matches!(
+                        turn_trouble(&why),
+                        TurnTrouble::SignIn | TurnTrouble::TooLong
+                    ) {
+                        self.forget_agent();
+                    }
                 }
                 AgentEvent::Failed(error) => {
                     // A failure outside a turn (the CLI exiting after a finished one) is not shown.
@@ -289,8 +402,118 @@ impl Browser {
         if turn_ended && !self.redteam_running {
             self.save_conversation();
             // The turn that just ended frees the agent: send the next queued message, if
-            // any. One at a time — its own Done pumps the one after it.
-            self.send_next_queued(cx);
+            // any. One at a time — its own Done pumps the one after it. After a turn that
+            // did not end well the queue waits for the user's press.
+            if well && in_turn {
+                self.send_next_queued(cx);
+            } else if !well && let Some(edit) = &mut self.queue_edit {
+                // The end of an edit sends nothing on then.
+                edit.held = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rever_chat_core::provider_notice::Refusal;
+
+    use super::*;
+
+    #[test]
+    fn the_queue_goes_on_only_after_a_turn_that_brought_its_answer() {
+        let text = || AgentEvent::Text("half".into());
+        let refusal = || AgentEvent::Refusal(Refusal::default());
+        for (events, well) in [
+            (vec![text(), AgentEvent::Done], true),
+            (
+                vec![AgentEvent::Done, AgentEvent::Failed("exited".into())],
+                true,
+            ),
+            (vec![AgentEvent::Failed("API Error: 401".into())], false),
+            (vec![text(), AgentEvent::Unfinished("cut".into())], false),
+            // The turn ended on the refusal, or another model answered after it.
+            (vec![refusal(), AgentEvent::Done], false),
+            (vec![refusal(), text(), AgentEvent::Done], true),
+            (vec![text()], false),
+        ] {
+            assert_eq!(ended_well(&events), well, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_a_refusal_says_what_to_do() {
+        let mut chat = Vec::new();
+        note_refusal(&mut chat, &Refusal::default(), Lang::En);
+        end_on_refusal(&mut chat, Lang::En);
+        assert_eq!(chat.len(), 1);
+        assert_eq!(
+            chat[0].text,
+            "⚠ Claude refused this message. Put it in other words or choose another model."
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_says_the_reason_and_what_to_do_in_both_languages() {
+        use AcpAgentId::{Anthropic, ClaudeCode, Codex, Omp};
+        let limit = "You've hit your session limit · resets 3:45pm";
+        for (agent, error, en, ko) in [
+            (
+                ClaudeCode,
+                "Not logged in · Please run /login",
+                "⚠ Claude Code is not signed in, so run claude auth login in a terminal and send the message again.",
+                "⚠ Claude Code 로그인이 필요하니 터미널에서 claude auth login 명령을 실행한 뒤 메시지를 다시 보내세요.",
+            ),
+            (
+                Omp,
+                "Authentication required",
+                "⚠ OMP is not signed in, so run omp in a terminal and send the message again.",
+                "⚠ OMP 로그인이 필요하니 터미널에서 omp 명령을 실행한 뒤 메시지를 다시 보내세요.",
+            ),
+            (
+                Anthropic,
+                "Anthropic answered 401 Unauthorized: invalid x-api-key",
+                "⚠ Claude (API) has no API key that works, so enter one in the model picker and send the message again.",
+                "⚠ Claude (API)에 쓸 수 있는 API 키가 없으니 모델 선택 창에서 키를 넣은 뒤 메시지를 다시 보내세요.",
+            ),
+            (
+                ClaudeCode,
+                limit,
+                "⚠ Claude Code reached its usage limit (resets 3:45pm), so wait until then or choose another model.",
+                "⚠ Claude Code 사용 한도에 도달했으니 풀릴 때(3:45pm)까지 기다리거나 다른 모델을 고르세요.",
+            ),
+            (
+                Codex,
+                "the agent opened no session",
+                "⚠ Turn failed: the agent opened no session",
+                "⚠ 턴 실패: the agent opened no session",
+            ),
+        ] {
+            assert_eq!(trouble_line(Lang::En, agent, error), en);
+            assert_eq!(trouble_line(Lang::Ko, agent, error), ko);
+        }
+    }
+
+    #[test]
+    fn every_cause_of_a_failed_turn_has_a_sentence_without_a_gap() {
+        for error in [
+            "Not logged in",
+            "Credit balance is too low",
+            "API Error: 429",
+            "You've hit your limit · resets 3pm",
+            "Prompt is too long",
+            "the reply hit the output limit",
+            "the agent reached its limit of steps for one message",
+            "the model declined this request (cyber)",
+            "API Error: 529",
+            "Unable to connect to API",
+        ] {
+            for lang in [Lang::En, Lang::Ko] {
+                let line = trouble_line(lang, AcpAgentId::ClaudeCode, error);
+                assert!(!line.contains(['{', '}']), "{line}");
+                assert!(!line.contains("chat."), "{line}");
+                assert!(!line.contains(lang.t("chat.turnFailed")), "{line}");
+            }
         }
     }
 }

@@ -191,8 +191,7 @@ impl Tool for PathWriteProbe {
                     &RequestSpec {
                         url: readback_url.clone(),
                         method: "GET".to_owned(),
-                        headers: Default::default(),
-                        body: None,
+                        ..RequestSpec::default()
                     },
                     SEND_TIMEOUT,
                 )
@@ -209,6 +208,7 @@ impl Tool for PathWriteProbe {
                     method: base.method.clone(),
                     headers: base.headers.clone(),
                     body,
+                    binary_body: base.binary_body.clone(),
                 };
                 let fetch_readback = &fetch_readback;
                 async move {

@@ -7,9 +7,11 @@
 //! `respond_to_permission`, `approve_current_permission` or `reject_current_permission`.
 //! [`ToolRules`] gives that queue the risky-tool rules this prompt shows.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
-    App, BoxShadow, Context, EventEmitter, FocusHandle, FontWeight, Hsla, KeyDownEvent,
-    Subscription, Window, anchored, deferred, div, point, prelude::*, px, rgb, rgba,
+    App, BoxShadow, ClickEvent, Context, EventEmitter, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    Keystroke, Subscription, Window, anchored, deferred, div, point, prelude::*, px, rgb, rgba,
 };
 use rever_chat_core::RiskyTools;
 use rever_chat_core::acp_permission::PermissionId;
@@ -143,6 +145,17 @@ pub fn autofocus_index(options: &[PromptOption]) -> usize {
     options.iter().position(PromptOption::is_allow).unwrap_or(0)
 }
 
+/// The words of a button in the language of the app. What an agent words by itself stays.
+fn option_label(name: &str, lang: Lang) -> String {
+    let ours = [
+        ("Allow", "perm.allow"),
+        ("Always allow", "perm.allowAlways"),
+        ("Reject", "perm.reject"),
+    ];
+    let key = ours.iter().find(|(own, _)| own.eq_ignore_ascii_case(name));
+    key.map_or(name, |(_, key)| lang.t(key)).to_owned()
+}
+
 /// The tool call's title, or the default line when it has none.
 pub fn prompt_title(request: &Value, lang: Lang) -> String {
     request
@@ -180,6 +193,10 @@ pub enum PermissionPromptEvent {
     Reject,
 }
 
+/// A prompt opens over whatever the user is typing. Enter and Space answer it only when no
+/// key was pressed for this long, counted from its first moment on.
+const QUIET: Duration = Duration::from_secs(1);
+
 pub struct PermissionPrompt {
     /// Read on every render and key press, as the stores are.
     props: Box<dyn Fn(&App) -> PermissionPromptProps>,
@@ -189,8 +206,10 @@ pub struct PermissionPrompt {
     /// The request the checkbox and the button focus belong to.
     shown: Option<PermissionId>,
     buttons: Vec<FocusHandle>,
-    /// `autoFocus`: a new prompt's first allow button still has to take the focus.
+    /// `autoFocus`: the first allow button still has to take the focus.
     focus_pending: bool,
+    /// When the request came up, or the last key since that answered nothing.
+    typed_at: Instant,
     _keys: Subscription,
 }
 
@@ -202,14 +221,13 @@ impl PermissionPrompt {
         look: LookFn,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Enter approves (best allow option), Escape rejects — global while a prompt
-        // is showing. Covers keyboard-driven approval per the UI edge-case rules.
-        // Intercepted before anything else sees the key, as the component's
-        // `preventDefault` kept it from the focused field.
+        // Enter approves (best allow option) on one of the prompt's allow buttons, Escape
+        // rejects wherever the focus is. Intercepted before anything else sees the key, as
+        // the component's `preventDefault` kept it from the focused field.
         let this = cx.weak_entity();
-        let keys = cx.intercept_keystrokes(move |event, _, cx| {
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let handled = this
-                .update(cx, |this, cx| this.on_key(&event.keystroke.key, cx))
+                .update(cx, |this, cx| this.on_key(&event.keystroke, window, cx))
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
@@ -222,6 +240,7 @@ impl PermissionPrompt {
             shown: None,
             buttons: Vec::new(),
             focus_pending: false,
+            typed_at: cx.background_executor().now(),
             _keys: keys,
         }
     }
@@ -231,27 +250,54 @@ impl PermissionPrompt {
     }
 
     /// A different request at the head of the queue starts with the box unchecked.
-    fn sync(&mut self, current: Option<PermissionId>) {
+    fn sync(&mut self, current: Option<PermissionId>, cx: &App) {
         if self.shown != current {
             self.shown = current;
             self.grant_all = false;
             self.focus_pending = current.is_some();
+            self.typed_at = cx.background_executor().now();
         }
     }
 
-    fn on_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let Some((id, _)) = (self.props)(cx).current else {
+    /// Whether the key ends here. Every other one goes on to what has the focus.
+    fn on_key(&mut self, pressed: &Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((id, request)) = (self.props)(cx).current else {
             return false;
         };
-        self.sync(Some(id));
-        match key {
-            "enter" => cx.emit(PermissionPromptEvent::Approve {
-                grant_session: self.grant_all,
-            }),
+        self.sync(Some(id), cx);
+        let now = cx.background_executor().now();
+        let focused = self.focus_pending || self.buttons.iter().any(|b| b.is_focused(window));
+        match pressed.key.as_str() {
             "escape" => cx.emit(PermissionPromptEvent::Reject),
-            _ => return false,
+            // A shortcut can take the focus to a field behind the prompt: its keys are the
+            // field's, and Tab comes back.
+            "tab" if !focused && !pressed.modifiers.control => {
+                self.focus_pending = true;
+                cx.notify();
+            }
+            // Meant for the field the prompt took the focus from, pressed twice or held down.
+            "enter" | "space" if focused && now.duration_since(self.typed_at) < QUIET => {
+                self.typed_at = now;
+            }
+            "enter" if self.allow_focused(&request, window) => {
+                cx.emit(PermissionPromptEvent::Approve {
+                    grant_session: self.grant_all,
+                });
+            }
+            "enter" | "space" | "tab" if focused => return false,
+            _ => {
+                self.typed_at = now;
+                return false;
+            }
         }
         true
+    }
+
+    /// Whether the focus is on a button that allows the call.
+    fn allow_focused(&self, request: &Value, window: &Window) -> bool {
+        let options = prompt_options(request, risky_tools::is_gated_tool_request(request));
+        let mut buttons = options.iter().zip(&self.buttons);
+        buttons.any(|(option, button)| option.is_allow() && button.is_focused(window))
     }
 
     fn respond(&mut self, option_id: &str, cx: &mut Context<Self>) {
@@ -276,7 +322,7 @@ fn focus_ring(color: gpui::Rgba) -> BoxShadow {
 impl Render for PermissionPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let props = (self.props)(cx);
-        self.sync(props.current.as_ref().map(|(id, _)| *id));
+        self.sync(props.current.as_ref().map(|(id, _)| *id), cx);
         let Some((_, request)) = props.current else {
             return div().into_any_element();
         };
@@ -449,14 +495,21 @@ impl Render for PermissionPrompt {
                 .when(focused, |button| {
                     button.shadow(vec![focus_ring(theme.accent)])
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.respond(&click_id, cx)))
-                // Space presses the focused button; Enter is the prompt's own key.
+                // GPUI also makes a click of the release of Space or Enter. The key press has
+                // answered by then, and the next request can have this button.
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if matches!(event, ClickEvent::Mouse(_)) {
+                        this.respond(&click_id, cx);
+                    }
+                }))
+                // Space and Enter press the focused button. On one that allows, Enter is the
+                // prompt's own key.
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "space" {
+                    if matches!(event.keystroke.key.as_str(), "space" | "enter") {
                         this.respond(&key_id, cx);
                     }
                 }))
-                .child(option.name.clone())
+                .child(option_label(&option.name, lang))
         });
 
         // `card`: a content-box, so its padding and border come on top of the width.
@@ -643,6 +696,23 @@ mod tests {
     }
 
     #[test]
+    fn buttons_speak_the_language_of_the_app_and_keep_an_agents_own_words() {
+        let options = prompt_options(&request(standard()), false);
+        let said = |lang| {
+            options
+                .iter()
+                .map(|o| option_label(&o.name, lang))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(Lang::Ko), ["항상 허용", "허용", "거부"]);
+        assert_eq!(said(Lang::En), ["Always allow", "Allow", "Reject"]);
+        assert_eq!(
+            option_label("Yes, for this folder", Lang::Ko),
+            "Yes, for this folder"
+        );
+    }
+
+    #[test]
     fn gated_tool_offers_no_always_allow() {
         let options = prompt_options(&request(standard()), true);
         assert_eq!(
@@ -754,7 +824,7 @@ mod view_tests {
     use std::rc::Rc;
     use std::sync::mpsc;
 
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Entity, KeyUpEvent, Modifiers, TestAppContext, VisualTestContext};
     use rever_chat_core::acp_permission::{
         ApproveOptions, PermissionStore, RequestPermissionOutcome,
     };
@@ -882,6 +952,16 @@ mod view_tests {
         fixture.answers.try_iter().collect()
     }
 
+    /// The user has read the prompt and typed nothing meanwhile.
+    fn read_it(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(QUIET);
+    }
+
+    fn release(key: &'static str, cx: &mut VisualTestContext) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
     #[gpui::test]
     fn draws_nothing_without_pending_request(cx: &mut TestAppContext) {
         let (_, cx) = prompt(cx);
@@ -927,6 +1007,7 @@ mod view_tests {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, plain("first"), cx);
         ask(&fixture, plain("second"), cx);
+        read_it(cx);
         cx.simulate_keystrokes("enter");
         cx.simulate_keystrokes("escape");
         assert_eq!(
@@ -940,6 +1021,92 @@ mod view_tests {
         );
         // Not a gated tool, so the best allow option is "always".
         assert_eq!(answers(&fixture), ["always", "no"]);
+    }
+
+    #[gpui::test]
+    fn a_message_that_is_being_typed_answers_no_prompt(cx: &mut TestAppContext) {
+        let (fixture, cx) = prompt(cx);
+        ask(&fixture, fuzz(), cx);
+        for _ in 0..2 {
+            cx.simulate_keystrokes("g o space o n enter");
+            assert!(fixture.events.borrow().is_empty());
+            // The user can type on for longer than the prompt waits.
+            read_it(cx);
+        }
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answers(&fixture), ["once"]);
+    }
+
+    #[gpui::test]
+    fn one_press_answers_one_request(cx: &mut TestAppContext) {
+        let (fixture, cx) = prompt(cx);
+        for title in ["first", "second", "third"] {
+            ask(&fixture, plain(title), cx);
+        }
+        for key in ["enter", "space"] {
+            read_it(cx);
+            cx.simulate_keystrokes(key);
+            release(key, cx);
+            // Pressed twice in a hurry: the next request is not read yet.
+            cx.simulate_keystrokes(key);
+            release(key, cx);
+            assert_eq!(answers(&fixture), ["always"], "{key}");
+        }
+    }
+
+    /// The message did not go out, so it is pressed again, or held down.
+    #[gpui::test]
+    fn enter_pressed_over_and_over_answers_nothing(cx: &mut TestAppContext) {
+        let (fixture, cx) = prompt(cx);
+        ask(&fixture, fuzz(), cx);
+        for _ in 0..4 {
+            cx.simulate_keystrokes("enter");
+            cx.executor().advance_clock(QUIET * 3 / 5);
+        }
+        assert!(fixture.events.borrow().is_empty());
+        read_it(cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answers(&fixture), ["once"]);
+    }
+
+    /// Cmd-L opens the address bar behind the prompt.
+    #[gpui::test]
+    fn keys_for_a_field_behind_the_prompt_are_its_own_until_tab(cx: &mut TestAppContext) {
+        let (fixture, cx) = prompt(cx);
+        ask(&fixture, fuzz(), cx);
+        let field = cx.update(|window, cx| {
+            let field = cx.focus_handle();
+            window.focus(&field, cx);
+            field
+        });
+        for key in ["n", "space", "enter"] {
+            let key = Keystroke::parse(key).unwrap();
+            let ended = fixture
+                .prompt
+                .update_in(cx, |prompt, window, cx| prompt.on_key(&key, window, cx));
+            assert!(!ended, "{key:?}");
+        }
+        read_it(cx);
+        cx.simulate_keystrokes("enter");
+        assert!(fixture.events.borrow().is_empty());
+        cx.simulate_keystrokes("tab");
+        assert!(!cx.update(|window, _| field.is_focused(window)));
+        read_it(cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answers(&fixture), ["once"]);
+    }
+
+    #[gpui::test]
+    fn enter_on_the_reject_button_rejects(cx: &mut TestAppContext) {
+        let (fixture, cx) = prompt(cx);
+        ask(&fixture, plain("browser_click"), cx);
+        read_it(cx);
+        let reject = fixture
+            .prompt
+            .read_with(cx, |prompt, _| prompt.buttons[2].clone());
+        cx.update(|window, cx| window.focus(&reject, cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answers(&fixture), ["no"]);
     }
 
     #[gpui::test]
@@ -1007,7 +1174,8 @@ mod view_tests {
         click("perm-reject_once", cx);
         cx.run_until_parked();
         assert!(!fixture.prompt.read_with(cx, |prompt, _| prompt.grant_all()));
-        // Enter right away answers the next request without the old check mark.
+        // Enter answers the next request without the old check mark.
+        read_it(cx);
         cx.simulate_keystrokes("enter");
         assert_eq!(
             fixture.events.borrow().last(),
@@ -1021,6 +1189,7 @@ mod view_tests {
     fn initial_focus_is_first_allow_button_and_space_presses_it(cx: &mut TestAppContext) {
         let (fixture, cx) = prompt(cx);
         ask(&fixture, fuzz(), cx);
+        read_it(cx);
         cx.simulate_keystrokes("space");
         assert_eq!(
             *fixture.events.borrow(),

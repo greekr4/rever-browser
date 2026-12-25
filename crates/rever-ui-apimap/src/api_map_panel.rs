@@ -5,7 +5,6 @@
 //! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
 //! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +16,9 @@ use gpui::{
     deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, rgb,
     rgba, size,
 };
-use rever_analysis::endpoints::{endpoint_parts, site_of};
-use rever_cli_spec::cli_spec::{answer_shape, fold_values};
+use rever_analysis::endpoints::{endpoint_parts, fold_endpoints, site_of};
+use rever_cli_spec::calls::is_listed_call;
+use rever_cli_spec::cli_spec::answer_shape;
 use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
@@ -300,9 +300,8 @@ impl EndpointMap {
         let mut arrivals = Vec::new();
         // Oldest first: the order the requests arrived in.
         for request in live.into_iter().rev() {
-            if rever_api_export::capture::is_api_call(request)
-                || self.counted.contains_key(&request.request_id)
-            {
+            // Counted at the moment the Client shelf takes it in.
+            if is_listed_call(request) || self.counted.contains_key(&request.request_id) {
                 self.observe(request, &mut arrivals);
             }
         }
@@ -394,8 +393,11 @@ impl EndpointMap {
             Some(hit) => {
                 hit.count += 1;
                 hit.kind = hit.kind.max(kind);
-                hit.last_request_id = request.request_id.clone();
-                hit.last_seen = request.started_at;
+                // A slow call is counted after a later one.
+                if request.started_at >= hit.last_seen {
+                    hit.last_request_id = request.request_id.clone();
+                    hit.last_seen = request.started_at;
+                }
             }
             None => {
                 let lower = path.to_ascii_lowercase();
@@ -492,30 +494,11 @@ impl EndpointMap {
     }
 
     /// The endpoints with value siblings of one shape folded into one row, by the rule
-    /// the Client shelf and the scan report use ([`fold_values`]). The row writes its
+    /// the Client shelf and the scan report use ([`fold_endpoints`]). The row writes its
     /// slot `:id`, as an id row does, and sums its siblings' calls and statuses. The
     /// counted keys ([`EndpointMap::apply`], [`EndpointMap::sorted`]) do not change.
     /// It reads no answer: shapes come from [`EndpointMap::read_shapes`].
     pub fn folded(&mut self) -> Folded {
-        // The shared rule writes a slot `{...}`; this map writes it `:id`. Both keep what
-        // stands after it (`:id.json`).
-        let rewrite = |path: &str, slot: fn(&str) -> Option<String>| {
-            let segs = path
-                .split('/')
-                .map(|seg| slot(seg).map_or(Cow::Borrowed(seg), Cow::Owned));
-            segs.collect::<Vec<_>>().join("/")
-        };
-        let paths: Vec<String> = self
-            .buckets
-            .iter()
-            .map(|ep| {
-                rewrite(&ep.path, |seg| {
-                    let ending = seg.strip_prefix(":id")?;
-                    (ending.is_empty() || ending.starts_with(['.', ':']))
-                        .then(|| format!("{{id}}{ending}"))
-                })
-            })
-            .collect();
         let groups: Vec<String> = self
             .buckets
             .iter()
@@ -525,23 +508,21 @@ impl EndpointMap {
             .buckets
             .iter()
             .zip(&groups)
-            .zip(&paths)
-            .map(|((ep, group), path)| {
-                (
-                    group.as_str(),
-                    path.as_str(),
-                    self.shapes.get(&ep.key).map(String::as_str),
-                )
+            .map(|(ep, group)| {
+                let shape = self.shapes.get(&ep.key).map(String::as_str);
+                (group.as_str(), ep.path.as_str(), shape)
             })
             .collect();
-        let fresh = fold_values(&rows);
-        for (ep, fold) in self.buckets.iter().zip(fresh) {
-            if let Some(path) = fold {
-                let path = rewrite(&path, |seg| {
-                    let (_, ending) = seg.strip_prefix('{')?.split_once('}')?;
-                    Some(format!(":id{ending}"))
-                });
-                self.folds.entry(ep.key.clone()).or_insert(path);
+        for (ep, fold) in self.buckets.iter().zip(fold_endpoints(&rows)) {
+            let slots = |path: &str| path.matches("/:id").count();
+            // One that folded less than now gives way.
+            if let Some(path) = fold
+                && self
+                    .folds
+                    .get(&ep.key)
+                    .is_none_or(|known| slots(known) < slots(&path))
+            {
+                self.folds.insert(ep.key.clone(), path);
             }
         }
         let mut folded = Folded::default();
@@ -2640,13 +2621,10 @@ mod tests {
             ("r1", "GET", "https://a.test/", "Document", Some(200)),
             ("r2", "GET", "https://a.test/app.js", "Script", Some(200)),
             ("r3", "GET", "not a url", "Fetch", Some(200)),
-            ("r4", "GET", "https://a.test/api", "Fetch", None),
+            ("r4", "GET", "https://a.test/api", "Fetch", Some(200)),
+            ("r5", "GET", "https://a.test/pending", "Fetch", None),
         ]);
-        let endpoints = endpoints_of(&store);
-        assert_eq!(keys(&endpoints), ["GET https://a.test/api"]);
-        // A pending request has no status yet.
-        assert!(endpoints.iter().all(|ep| ep.statuses.is_empty()));
-        assert!(endpoints.iter().all(|ep| ep.status_counts.is_empty()));
+        assert_eq!(keys(&endpoints_of(&store)), ["GET https://a.test/api"]);
         assert!(endpoints_of(&TrafficStore::default()).is_empty());
     }
 
@@ -2690,11 +2668,11 @@ mod tests {
     #[test]
     fn an_uncapped_map_keeps_every_endpoint() {
         let urls: Vec<String> = (0..=MAX_ENDPOINTS)
-            .map(|n| format!("https://a.test/e{n}"))
+            .map(|n| format!("https://a.test/item-{n}"))
             .collect();
         let requests: Vec<(&str, &str, &str, &str, Option<u16>)> = urls
             .iter()
-            .map(|url| (url.as_str(), "GET", url.as_str(), "Fetch", None))
+            .map(|url| (url.as_str(), "GET", url.as_str(), "Fetch", Some(200)))
             .collect();
         let mut map = EndpointMap::uncapped();
         map.apply(&store_of(&requests));
@@ -2704,20 +2682,21 @@ mod tests {
     #[test]
     fn keeps_at_most_300_endpoints_dropping_least_recently_seen_first() {
         let urls: Vec<String> = (0..=MAX_ENDPOINTS)
-            .map(|n| format!("https://a.test/e{n}"))
+            .map(|n| format!("https://a.test/item-{n}"))
             .collect();
         let requests: Vec<(&str, &str, &str, &str, Option<u16>)> = urls
             .iter()
-            .map(|url| (url.as_str(), "GET", url.as_str(), "Fetch", None))
+            .map(|url| (url.as_str(), "GET", url.as_str(), "Fetch", Some(200)))
             .collect();
         let mut store = store_of(&requests);
         // The oldest endpoint went when the 301st arrived. Called again, it is a new
         // endpoint, and now the second oldest goes.
         let again = RequestPatch {
             request_id: "again".into(),
-            url: Some("https://a.test/e0".into()),
+            url: Some("https://a.test/item-0".into()),
             method: Some("GET".into()),
             resource_type: Some("Fetch".into()),
+            status: Some(200),
             ..RequestPatch::default()
         };
         store.upsert(again, 9_000);
@@ -2726,15 +2705,15 @@ mod tests {
         let all = keys(&endpoints);
         // What the renderer's store holds after the same events (run under bun): the
         // returning endpoint starts over at one call, behind the others.
-        assert_eq!(all.first(), Some(&"GET https://a.test/e2"));
-        assert_eq!(all.last(), Some(&"GET https://a.test/e0"));
+        assert_eq!(all.first(), Some(&"GET https://a.test/item-2"));
+        assert_eq!(all.last(), Some(&"GET https://a.test/item-0"));
         assert_eq!(endpoints.last().map(|ep| ep.count), Some(1));
         assert_eq!(
             endpoints.last().map(|ep| ep.last_request_id.as_str()),
             Some("again")
         );
-        assert!(!all.contains(&"GET https://a.test/e1"));
-        assert!(all.contains(&"GET https://a.test/e300"));
+        assert!(!all.contains(&"GET https://a.test/item-1"));
+        assert!(all.contains(&"GET https://a.test/item-300"));
 
         // Exactly the limit: nothing is dropped.
         let store = store_of(&requests[..MAX_ENDPOINTS]);
@@ -2744,24 +2723,30 @@ mod tests {
     #[test]
     fn marks_auth_on_paths_that_look_like_login_flow() {
         let store = store_of(&[
-            ("r1", "POST", "https://a.test/oauth/token", "Fetch", None),
-            ("r2", "POST", "https://a.test/api/Login", "Fetch", None),
+            (
+                "r1",
+                "POST",
+                "https://a.test/oauth/token",
+                "Fetch",
+                Some(200),
+            ),
+            ("r2", "POST", "https://a.test/api/Login", "Fetch", Some(200)),
             (
                 "r3",
                 "GET",
                 "https://a.test/v1/SESSION/refresh",
                 "Fetch",
-                None,
+                Some(200),
             ),
-            ("r4", "GET", "https://a.test/authors", "Fetch", None),
-            ("r5", "GET", "https://a.test/products", "Fetch", None),
+            ("r4", "GET", "https://a.test/authors", "Fetch", Some(200)),
+            ("r5", "GET", "https://a.test/products", "Fetch", Some(200)),
             // The hint is looked for in the path, not in the query or the host.
             (
                 "r6",
                 "GET",
                 "https://auth.test/items?token=1",
                 "Fetch",
-                None,
+                Some(200),
             ),
         ]);
         let auth: Vec<(String, bool)> = endpoints_of(&store)
@@ -2786,23 +2771,34 @@ mod tests {
     fn endpoints_seen_in_same_millisecond_drop_earliest_inserted_first() {
         let mut store = TrafficStore::default();
         for n in 0..MAX_ENDPOINTS + 2 {
-            store.upsert(fetch(&format!("r{n}"), &format!("https://a.test/e{n}")), 5);
+            store.upsert(
+                fetch(&format!("r{n}"), &format!("https://a.test/item-{n}")),
+                5,
+            );
         }
         let endpoints = endpoints_of(&store);
-        // bun: 300 left, from e2 to e301.
+        // bun: 300 left, from the third to the last.
         assert_eq!(endpoints.len(), MAX_ENDPOINTS);
         let all = keys(&endpoints);
-        assert_eq!(all.first(), Some(&"GET https://a.test/e2"));
-        assert_eq!(all.last(), Some(&"GET https://a.test/e301"));
+        assert_eq!(all.first(), Some(&"GET https://a.test/item-2"));
+        assert_eq!(all.last(), Some(&"GET https://a.test/item-301"));
     }
 
-    fn fetch(id: &str, url: &str) -> RequestPatch {
+    /// A call that has no answer yet.
+    fn asked(id: &str, url: &str) -> RequestPatch {
         RequestPatch {
             request_id: id.into(),
             url: Some(url.into()),
             method: Some("GET".into()),
             resource_type: Some("Fetch".into()),
             ..RequestPatch::default()
+        }
+    }
+
+    fn fetch(id: &str, url: &str) -> RequestPatch {
+        RequestPatch {
+            status: Some(200),
+            ..asked(id, url)
         }
     }
 
@@ -2838,8 +2834,7 @@ mod tests {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
         store.upsert(fetch("before", "https://a.test/x"), 1);
-        store.upsert(status("before", 200), 1);
-        store.upsert(fetch("pending", "https://a.test/y"), 2);
+        store.upsert(asked("pending", "https://a.test/y"), 2);
         map.skip_present(&store);
         // The request in flight answers after the scan started: it is still not counted.
         store.upsert(status("pending", 200), 3);
@@ -2875,8 +2870,7 @@ mod tests {
         let mut request = fetch("a", "https://a.test/x");
         request.tab_id = Some(73);
         store.upsert(request, 1);
-        store.upsert(status("a", 200), 1);
-        store.upsert(fetch("b", "https://a.test/y"), 2);
+        store.upsert(asked("b", "https://a.test/y"), 2);
         let arrived = |id: &str, key: &str, status: Option<u16>, tab_id| Arrival {
             request_id: id.into(),
             key: key.into(),
@@ -2886,18 +2880,21 @@ mod tests {
         };
         assert_eq!(
             map.apply(&store),
-            [
-                arrived("a", "GET https://a.test/x", Some(200), Some(73)),
-                arrived("b", "GET https://a.test/y", None, None),
-            ]
+            [arrived("a", "GET https://a.test/x", Some(200), Some(73))]
         );
-        // A status arriving later is no new call.
+        // The Client shelf counts a call once it has an answer, and so does the map.
         store.upsert(status("b", 404), 3);
-        assert!(map.apply(&store).is_empty());
-        store.upsert(fetch("c", "https://a.test/x"), 4);
         assert_eq!(
             map.apply(&store),
-            [arrived("c", "GET https://a.test/x", None, None)]
+            [arrived("b", "GET https://a.test/y", Some(404), None)]
+        );
+        // Another status is no new call.
+        store.upsert(status("b", 200), 4);
+        assert!(map.apply(&store).is_empty());
+        store.upsert(fetch("c", "https://a.test/x"), 5);
+        assert_eq!(
+            map.apply(&store),
+            [arrived("c", "GET https://a.test/x", Some(200), None)]
         );
     }
 
@@ -2905,8 +2902,8 @@ mod tests {
     fn status_codes_are_kept_in_response_arrival_order() {
         let mut store = TrafficStore::default();
         let mut map = EndpointMap::default();
-        store.upsert(fetch("a", "https://a.test/x"), 1);
-        store.upsert(fetch("b", "https://a.test/x"), 2);
+        store.upsert(asked("a", "https://a.test/x"), 1);
+        store.upsert(asked("b", "https://a.test/x"), 2);
         map.apply(&store);
         // The later request is answered first (bun: statuses [404, 200]).
         for (id, code) in [("b", 404), ("a", 200), ("a", 200)] {
@@ -3025,6 +3022,39 @@ mod tests {
     }
 
     #[test]
+    fn a_later_sibling_joins_and_a_second_value_folds_too() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::folding();
+        let mut at = 0;
+        let mut draw = |paths: &[&str]| {
+            for path in paths {
+                at += 1;
+                let url = format!("https://a.test{path}");
+                answered(&mut store, &at.to_string(), "GET", &url, 200, RUN, at);
+            }
+            map.apply(&store);
+            map.read_shapes(&store);
+            folded_keys(&mut map)
+        };
+        draw(&["/tools/north-gate", "/tools/south-gate", "/tools/west-gate"]);
+        // A word alone: it is one of four values, and no slot takes it.
+        let one = "GET https://a.test/tools/:id";
+        assert_eq!(draw(&["/tools/east-gate"]), [one]);
+
+        let shop = ["first-shop", "second-shop", "third-shop"];
+        let paths = shop.map(|shop| format!("/shops/{shop}/items/red-hat"));
+        let folded = draw(&paths.each_ref().map(String::as_str));
+        assert!(folded.contains(&"GET https://a.test/shops/:id/items/red-hat".to_owned()));
+        for name in ["blue-hat", "old-hat"] {
+            let paths = shop.map(|shop| format!("/shops/{shop}/items/{name}"));
+            draw(&paths.each_ref().map(String::as_str));
+        }
+        let mut folded = draw(&[]);
+        folded.sort();
+        assert_eq!(folded, ["GET https://a.test/shops/:id/items/:id", one]);
+    }
+
+    #[test]
     fn two_siblings_and_writes_do_not_fold() {
         let mut map = EndpointMap::folding();
         tools(&mut map, "GET", &["tool01", "tool02"]);
@@ -3120,6 +3150,91 @@ mod tests {
                 "GET https://a.test/v1/tools/:id/run",
             ]
         );
+    }
+
+    /// One capture has as many endpoints on the map as in `list_endpoints`, in the Client
+    /// tab and in an export, which is made of the Client shelf.
+    #[test]
+    fn the_map_the_list_and_the_client_shelf_have_the_same_endpoints() {
+        let mut store = TrafficStore::default();
+        let calls = [
+            ("POST", "/orders/ORD-7001/cancel", "{}"),
+            ("POST", "/orders/ORD-7002/cancel", "{}"),
+            ("GET", "/users/u6", "{}"),
+            ("GET", "/users/u7", "{}"),
+            ("GET", "/items/ck_7003", "{}"),
+            ("GET", "/files/7.json", "{}"),
+            ("GET", "/files/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8:a", "{}"),
+            ("GET", "/tools/north-gate", RUN),
+            ("GET", "/tools/south-gate", RUN),
+            ("GET", "/tools/west-gate", RUN),
+            ("GET", "/shops/first-shop/items/red-hat", RUN),
+            ("GET", "/shops/first-shop/items/blue-hat", RUN),
+            ("GET", "/shops/first-shop/items/old-hat", RUN),
+            ("GET", "/shops/second-shop/items/red-hat", RUN),
+            ("GET", "/shops/second-shop/items/blue-hat", RUN),
+            ("GET", "/shops/second-shop/items/old-hat", RUN),
+            ("GET", "/shops/third-shop/items/red-hat", RUN),
+            ("GET", "/shops/third-shop/items/blue-hat", RUN),
+            ("GET", "/shops/third-shop/items/old-hat", RUN),
+            ("OPTIONS", "/orders", ""),
+        ];
+        for (n, (method, path, body)) in calls.into_iter().enumerate() {
+            let url = format!("https://a.test{path}");
+            let at = n as u64 + 1;
+            answered(&mut store, &format!("r{n}"), method, &url, 200, body, at);
+        }
+        let jsonp = RequestPatch {
+            resource_type: Some("Script".into()),
+            mime_type: Some("text/javascript".into()),
+            response_body: Some("cb({})".into()),
+            ..fetch("jsonp", "https://a.test/feed?callback=cb")
+        };
+        store.upsert(jsonp, 50);
+        store.upsert(asked("slow", "https://a.test/slow"), 60);
+
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        map.read_shapes(&store);
+        let on_map = map.folded().endpoints;
+        let rows = store.live_snapshot();
+        let listed = rever_analysis::endpoints::summarize_endpoints(rows.iter().map(|row| &**row));
+        let captured: Vec<_> = rows
+            .iter()
+            .rev()
+            .filter(|row| is_listed_call(row))
+            .map(|row| rever_api_export::capture::captured_call(row))
+            .collect();
+        let mut shelf = rever_cli_spec::shelf::Shelf::default();
+        shelf.ingest(&captured, 1);
+
+        let sorted = |mut endpoints: Vec<String>| {
+            endpoints.sort();
+            endpoints
+        };
+        let expected = [
+            "GET /feed",
+            "GET /files/:id",
+            "GET /files/:id.json",
+            "GET /items/:id",
+            "GET /shops/:id/items/:id",
+            "GET /tools/:id",
+            "GET /users/:id",
+            "POST /orders/:id/cancel",
+        ];
+        let named = |method: &str, path: &str| format!("{method} {path}");
+        let on_map = on_map.iter().map(|ep| named(&ep.method, &ep.path));
+        assert_eq!(sorted(on_map.collect()), expected, "the map");
+        let listed = listed.iter().map(|ep| named(&ep.method, &ep.path));
+        assert_eq!(sorted(listed.collect()), expected, "list_endpoints");
+        let on_shelf = shelf.sites()[0].endpoints.iter().map(|endpoint| {
+            let command = &endpoint.command;
+            named(
+                &command.method,
+                &command.path.replace("{id0}", ":id").replace("{id1}", ":id"),
+            )
+        });
+        assert_eq!(sorted(on_shelf.collect()), expected, "the Client shelf");
     }
 
     #[test]
@@ -3262,7 +3377,7 @@ mod tests {
         // tool01, seen least recently, is dropped at the cap: the other two stay one row.
         for n in 0..MAX_ENDPOINTS as u64 - 2 {
             store.upsert(
-                fetch(&format!("o{n}"), &format!("https://a.test/o{n}")),
+                fetch(&format!("o{n}"), &format!("https://a.test/other-{n}")),
                 20 + n,
             );
         }
@@ -3498,7 +3613,7 @@ mod view_tests {
     #[gpui::test]
     fn flow_more_row_opens_its_host_in_full_and_the_chip_goes_back(cx: &mut TestAppContext) {
         let urls: Vec<String> = (0..20)
-            .map(|i| format!("https://api.example.com/e{i}"))
+            .map(|i| format!("https://api.example.com/item-{i}"))
             .collect();
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let store = store_of(&urls);

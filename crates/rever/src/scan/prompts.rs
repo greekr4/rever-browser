@@ -45,9 +45,11 @@ pub fn escalate_prompt() -> String {
     "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 증명한다. 먼저 finding_list(category:\"vuln\") 로 severity 나 claimedSeverity 가 critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). 각각에 대해 취약점 종류를 넘어 체인을 실행한다: SSTI 면 템플릿·플래그·환경변수 파일 읽기, 경로 쓰기(path_write)면 템플릿/소스 덮어쓰기 후 렌더 확인, SQLi 면 실제 데이터 한 행 추출(UNION 또는 에러 기반), BOLA 면 타 테넌트 리소스 본문 인용, broken auth 면 인증 없는 접근으로 보호 데이터 확보. 도구는 ssti_probe/replay_request/raw_http/grpc_call/pickle_gadget 등 프로브 프로파일 전부 허용. 이 타겟은 일회성(사용자 소유)이므로 파일 쓰기·삭제를 포함한 파괴적 행동도 허용된다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", status:\"validated\", tags:[\"impact\"]) 로 증명한 요청의 requestId 2개와 원본 finding id 를 evidenceIds 에 넣고 제목은 원본 finding 의 제목을 글자 그대로 쓰고 증명한 것은 본문에 써서 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 기록되지 않은 증명은 없는 증명이다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다.".to_owned()
 }
 
-pub fn discovery_prompt(target: &str, scope_host: &str, pages: u32) -> String {
+/// The scan cuts the list at its page limit and says how many pages that left out, so the
+/// best ones come first.
+pub fn discovery_prompt(target: &str, scope_host: &str, pages: usize) -> String {
     format!(
-        "scope_set({{ hosts: [\"{scope_host}\"] }}) 로 범위를 고정하고 browser_navigate(\"{target}\") 후 browser_snapshot. 이후 이 타겟 탭에서는 다른 페이지로 이동하지 말 것 — browser_navigate 로 벗어나지 않는다. 점검할 다른 페이지는 스캔이 각각 새 탭으로 열어 워커가 거기서 더 깊이 탐색한다. 범위는 앱이 정했고 더 넓힐 수 없다. 이 앱이 호출하는 자체 API 호스트(예: 다른 localhost 포트의 백엔드, api.* 서브도메인)는 앱이 스스로 범위에 추가하니 scope_add 를 부르지 않는다. 랜딩 스냅샷과 list_requests 에 보이는 같은 사이트 링크/경로를 점검할 만한 페이지로 최대 {pages}개 모은다. 설명 없이 절대경로 URL들의 JSON 배열 한 줄만 출력."
+        "scope_set({{ hosts: [\"{scope_host}\"] }}) 로 범위를 고정하고 browser_navigate(\"{target}\") 후 browser_snapshot. 이후 이 타겟 탭에서는 다른 페이지로 이동하지 말 것 — browser_navigate 로 벗어나지 않는다. 점검할 다른 페이지는 스캔이 각각 새 탭으로 열어 워커가 거기서 더 깊이 탐색한다. 범위는 앱이 정했고 더 넓힐 수 없다. 이 앱이 호출하는 자체 API 호스트(예: 다른 localhost 포트의 백엔드, api.* 서브도메인)는 앱이 스스로 범위에 추가하니 scope_add 를 부르지 않는다. 랜딩 스냅샷과 list_requests 에 보이는 같은 사이트 링크/경로를 점검할 만한 페이지로 최대 {pages}개 모은다. 점검할 가치가 큰 페이지부터 적는다. 설명 없이 절대경로 URL들의 JSON 배열 한 줄만 출력."
     )
 }
 
@@ -133,7 +135,7 @@ pub fn explore_prompt(tab: usize, url: &str, site: &str, tools: &[&str], initial
 
 /// What an explore worker does not send. A scan that may send forms has a rule of its own
 /// in place of it and of [`FORM_RULE`] ([`super::own_site`]).
-pub(super) const SEND_RULE: &str = "검색창에서만 submit=true를 쓴다. 메시지와 메일은 전송하지 않는다. 로그아웃과 탈퇴와 삭제 확인과 결제는 누르지 않는다.";
+pub(super) const SEND_RULE: &str = "submit=true는 검색창과 옆에 단추가 없는 한 줄 입력칸(목록 이름을 바꾸는 칸 등)에서만 쓴다. 메시지와 메일은 전송하지 않는다. 로그아웃과 탈퇴와 삭제 확인과 결제는 누르지 않는다.";
 pub(super) const FORM_RULE: &str = "- 폼에는 그럴듯한 가짜 값을 넣는다(이름 테스트. 이메일 test@example.com). 로그인 폼은 채우지 않고 있다는 것만 본다.";
 
 /// The parts of a [`lead_prompt`] that a scan with a yes to forms words in its own way

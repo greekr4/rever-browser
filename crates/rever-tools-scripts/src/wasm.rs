@@ -2,6 +2,7 @@
 //! `wasm_info`, `grep_wasm` and `wasm_xref` over the `.wasm` bodies already in the
 //! traffic store.
 
+use rever_analysis::script_analysis::{ScriptFilter, is_cut, list_scripts, scripts_without_text};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use crate::wasm_analysis::{
     StringsOptions, WasmFormat, body_byte_length, decompile_request, extract_wasm_strings,
     get_wasm_buffer, list_wasm, wasm_objdump, xref_exports,
 };
-use crate::{ok_pretty, traffic};
+use crate::{ok_pretty, traffic, with_note};
 
 pub struct ListWasm;
 
@@ -160,12 +161,22 @@ fn grep(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
         pattern: args.opt_str("pattern")?,
         min: args.opt_number("min")?,
     };
-    let bytes = get_wasm_buffer(&traffic(ctx), request_id)?;
+    let (bytes, cut) = {
+        let store = traffic(ctx);
+        let cut = store.get(request_id).is_some_and(is_cut);
+        (get_wasm_buffer(&store, request_id)?, cut)
+    };
     let strings = extract_wasm_strings(&bytes, opts)?;
-    if strings.is_empty() {
-        return Ok(ok("No matching strings found."));
-    }
-    Ok(ok_pretty(&strings))
+    let note = cut.then(|| {
+        let kept = bytes.len();
+        format!("[the store kept only the first {kept} bytes of this module]")
+    });
+    let answer = if strings.is_empty() {
+        ok("No matching strings found.")
+    } else {
+        ok_pretty(&strings)
+    };
+    Ok(with_note(answer, note))
 }
 
 pub struct WasmXref;
@@ -174,7 +185,7 @@ impl Tool for WasmXref {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "wasm_xref",
-            "Cross-reference a WASM module's exported functions against captured JS: for each export, grep the script bodies for its name and show where it is called. Bridges the WASM ↔ JS gap — e.g. finding the JS call site that invokes a WASM signing export.",
+            "Cross-reference a WASM module's exported functions against captured JS: for each export, grep the script bodies for its name and show where it is called (5 places per script, `moreHits` when there are more). Bridges the WASM ↔ JS gap — e.g. finding the JS call site that invokes a WASM signing export.",
             json!({
                 "type": "object",
                 "properties": {
@@ -192,8 +203,24 @@ impl Tool for WasmXref {
 
 fn xref(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("wasm_xref", args)?;
-    let res = xref_exports(&traffic(ctx), args.str("requestId")?)?;
-    Ok(ok_pretty(&res))
+    let store = traffic(ctx);
+    let res = xref_exports(&store, args.str("requestId")?)?;
+    // "Not referenced" holds only for the text that was there to search.
+    let filter = ScriptFilter {
+        show_held: !rever_tools_api::caller::is_external(),
+        ..ScriptFilter::default()
+    };
+    let gone = scripts_without_text(&store, &filter);
+    let cut = list_scripts(&store, &filter)
+        .into_iter()
+        .filter(|script| is_cut(script))
+        .count();
+    let note = (gone + cut > 0).then(|| {
+        format!(
+            "{gone} captured scripts have no text in the store and {cut} are cut at 8 MiB: a call in what is missing is not seen here."
+        )
+    });
+    Ok(with_note(ok_pretty(&res), note))
 }
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -299,6 +326,35 @@ mod tests {
         let (_, text) = call(ListWasm, &ctx, json!({ "host": "a.test" })).await;
         let rows: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(rows.as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_cross_reference_says_which_scripts_it_could_not_see() {
+        let ctx = checksum_context();
+        let args = json!({ "requestId": "w1" });
+        let result = WasmXref.call(&ctx, args.clone()).await;
+        assert_eq!(result.content.len(), 1);
+        for (id, body) in [("gone", None), ("cut", Some("var a = 1;".to_owned()))] {
+            traffic(&ctx).upsert(
+                RequestPatch {
+                    request_id: id.into(),
+                    url: Some(format!("http://h/{id}.js")),
+                    resource_type: Some("Script".into()),
+                    response_body: body,
+                    response_body_truncated: Some(true),
+                    ..RequestPatch::default()
+                },
+                2,
+            );
+        }
+        let result = WasmXref.call(&ctx, args).await;
+        let Some(Content::Text { text: note }) = result.content.get(1) else {
+            panic!("no note");
+        };
+        assert!(
+            note.starts_with("1 captured scripts have no text in the store and 1 are cut"),
+            "{note}"
+        );
     }
 
     #[tokio::test]
@@ -446,6 +502,24 @@ mod tests {
             text.starts_with("Invalid regular expression: /(/: "),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_search_in_a_cut_module_says_how_much_of_it_there_is() {
+        let ctx = checksum_context();
+        let args = json!({ "requestId": "w1", "pattern": "hmac" });
+        assert_eq!(GrepWasm.call(&ctx, args.clone()).await.content.len(), 1);
+        let cut = RequestPatch {
+            request_id: "w1".into(),
+            response_body_truncated: Some(true),
+            ..RequestPatch::default()
+        };
+        traffic(&ctx).upsert(cut, 2);
+        let result = GrepWasm.call(&ctx, args).await;
+        let Some(Content::Text { text: note }) = result.content.get(1) else {
+            panic!("no note");
+        };
+        assert!(note.contains("only the first 46 bytes"), "{note}");
     }
 
     #[tokio::test]

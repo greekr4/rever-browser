@@ -271,7 +271,7 @@
           "type": "string"
         },
         "baseUrl": {
-          "description": "Origin to keep. Other origins are dropped",
+          "description": "Origin to keep. Other origins are dropped. Without it each command goes to the origin of its own call",
           "type": "string"
         },
         "names": {
@@ -368,7 +368,7 @@
   },
   {
     "name": "cli_run",
-    "description": "Run one saved CLI command inside the logged-in tab. Cookies stay in the tab. Read commands send immediately. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
+    "description": "Run one saved CLI command inside an open tab of its site, with the login there. With no such tab nothing is sent: open the site with browser_tabs first. Cookies stay in the tab. Read commands send immediately. Write and unknown commands send only when writes are on for that CLI. A failure after a write was sent returns action_outcome_unknown and is not retried. Pass extract once to teach the command which fields to read from an HTML page. Later runs use the saved extract and return those fields instead of the page. Without extract, an HTML page comes back as a short preview.",
     "inputSchema": {
       "type": "object",
       "properties": {

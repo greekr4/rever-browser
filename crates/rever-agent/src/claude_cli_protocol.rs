@@ -423,6 +423,19 @@ pub fn turn_outcome(msg: &Value, interrupted: bool) -> TurnOutcome {
         return TurnOutcome::StopReason("cancelled".to_owned());
     }
     if msg.get("subtype").and_then(Value::as_str) == Some("success") {
+        // A failed request (not signed in, a limit, a conversation that is too long) ends the
+        // turn as a success too: `result` has the CLI's words for it, which can be empty.
+        if msg.get("is_error") == Some(&Value::Bool(true)) {
+            let said = msg
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return TurnOutcome::Error(match msg.get("api_error_status").and_then(Value::as_u64) {
+                _ if !said.trim().is_empty() => said.trim().to_owned(),
+                Some(status) => format!("API Error: {status}"),
+                None => "Claude Code gave no reason".to_owned(),
+            });
+        }
         let stop_reason = msg
             .get("stop_reason")
             .and_then(Value::as_str)
@@ -927,6 +940,38 @@ mod tests {
         );
         assert_eq!(
             turn_outcome(&json!({ "subtype": "success" }), false),
+            TurnOutcome::StopReason("end_turn".to_owned())
+        );
+    }
+
+    // The shape is that of `SDKResultMessage` in the documentation of the Agent SDK.
+    #[test]
+    fn a_failed_request_ends_the_turn_with_the_words_of_the_cli() {
+        let result = |more: Value| {
+            let mut msg = json!({ "type": "result", "subtype": "success", "is_error": true,
+                "num_turns": 1, "stop_reason": "stop_sequence" });
+            for (key, value) in more.as_object().unwrap() {
+                msg[key] = value.clone();
+            }
+            turn_outcome(&msg, false)
+        };
+        let error = |text: &str| TurnOutcome::Error(text.to_owned());
+        assert_eq!(
+            result(json!({ "result": "Not logged in · Please run /login" })),
+            error("Not logged in · Please run /login")
+        );
+        assert_eq!(
+            result(json!({ "result": "Prompt is too long", "api_error_status": 400 })),
+            error("Prompt is too long")
+        );
+        // The text can be empty.
+        assert_eq!(
+            result(json!({ "result": "", "api_error_status": 429 })),
+            error("API Error: 429")
+        );
+        assert_eq!(result(json!({})), error("Claude Code gave no reason"));
+        assert_eq!(
+            result(json!({ "is_error": false, "result": "done", "stop_reason": "end_turn" })),
             TurnOutcome::StopReason("end_turn".to_owned())
         );
     }

@@ -1,29 +1,28 @@
 //! Compiling captured requests into a site
 //! CLI, the recording window of `cli_arm`, and running one saved command.
 //!
-//! A command without an extract is sent through a [`RequestSender`]. The
-//! TypeScript sends it through the repeater, a fetch inside the logged-in tab;
-//! the app plugs that in with `ctx.state::<SenderSlot>().set(…)`. Until it does,
-//! [`ReqwestSender`] sends the request from this process, which has the saved
-//! session headers but none of the tab's cookies.
+//! Every request leaves from the page of the tab: a command with an extract through a
+//! script of its own, any other through [`TabSender`], the repeater's fetch.
 
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use rever_cli_spec::calls::body_to_compile;
 use rever_cli_spec::cli_spec::{
     CapturedCall, CliCommand, CliData, CliEffect, CliExtract, CompileOptions, ExtractSpec,
-    OUTCOME_UNKNOWN, Record, build_cli_request, build_extract_expression, compile_counted,
-    parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets,
+    OUTCOME_UNKNOWN, Record, body_kind, build_cli_request, build_extract_expression,
+    compile_counted, parse_extract, present_raw_body, run_gate, scrub_extract_items, scrub_secrets,
 };
 use rever_core::call_kind::{CallKind, call_kind};
-use rever_core::traffic::{ListFilter, site_call};
-use rever_scope::fence::{fence_reason, is_fence_active, record_fence_block};
-use rever_scope::own_send::{Admitted, Outgoing, admit};
-use rever_scope::scope::{get_scope, scope_block_for_url};
-use rever_tools_api::caller::is_scans;
-use rever_tools_api::tool::{BoxFuture, ToolContext, unsupported};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, site_call};
+use rever_scope::own_send::{Outgoing, refusal};
+use rever_scope::scope::{PageFetch, same_origin, scope_block_for_url};
+use rever_tools_api::caller::{AgentId, is_external, is_scans, sender};
+use rever_tools_api::tool::{BoxFuture, Browser, ToolContext, unsupported};
+use rever_tools_http::repeater::{build_eval_expression_with, page_of_site};
+use rever_tools_http::request_spec::RequestSpec;
 use serde::Serialize;
-use serde_json::{Number, Value};
+use serde_json::{Number, Value, json};
 use url::Url;
 
 use crate::js::{js_truthy, now_ms};
@@ -76,8 +75,12 @@ pub(crate) fn compile_captured_counted(
 ) -> Result<(CliData, Vec<Vec<String>>), String> {
     let traffic = lock(&ctx.traffic);
     let mut calls: Vec<CapturedCall> = Vec::new();
+    let mut cut: Vec<&String> = Vec::new();
     for id in ids {
         let Some(row) = traffic.get(id) else { continue };
+        if row.check_body_is_whole().is_err() {
+            cut.push(id);
+        }
         let headers = row.request_headers.as_ref();
         calls.push(CapturedCall {
             request_id: row.request_id.clone(),
@@ -91,7 +94,7 @@ pub(crate) fn compile_captured_counted(
             status: row.status,
             mime_type: row.mime_type.clone(),
             request_headers: headers.map(|headers| headers.clone().into_iter().collect()),
-            request_post_data: row.request_post_data.clone(),
+            request_post_data: body_to_compile(row),
             response_body: match row.response_body_base64 {
                 Some(true) => None,
                 _ => row.response_body.clone(),
@@ -99,18 +102,37 @@ pub(crate) fn compile_captured_counted(
         });
     }
     drop(traffic);
-    compile_counted(&calls, opts)
+    let (mut data, left_out) = compile_counted(&calls, opts)?;
+    for command in &mut data.commands {
+        if command
+            .evidence_request_ids
+            .iter()
+            .any(|id| cut.contains(&id))
+        {
+            command.desc.push_str(
+                " The capture does not have the whole body of one of these calls, so its fields are not read and flags can be missing.",
+            );
+        }
+    }
+    Ok((data, left_out))
 }
 
 #[derive(Clone, Copy)]
 struct ArmWindow {
     started_at: u64,
     stopped_at: Option<u64>,
+    /// The page the caller was on at the start, by the id that captured requests carry and
+    /// by the number of its tab; `None` when the engine does not say.
+    tab: Option<(u64, u32)>,
 }
 
-/// The recording window of `cli_arm`.
+/// The recording windows of `cli_arm`, one for each caller: agents that work at the same
+/// time must not end each other's.
 #[derive(Default)]
-pub struct CliArm(Mutex<Option<ArmWindow>>);
+pub struct CliArm(Mutex<HashMap<Option<AgentId>, ArmWindow>>);
+
+/// How many calls of a window are listed.
+const MAX_ARMED: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmAction {
@@ -134,40 +156,97 @@ pub struct ArmState {
     pub started_at: Option<u64>,
     pub stopped_at: Option<u64>,
     pub requests: Vec<ArmedCall>,
+    /// Says when calls may be missing in `requests`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-pub fn arm_cli(ctx: &ToolContext, action: ArmAction) -> ArmState {
+pub async fn arm_cli(ctx: &ToolContext, action: ArmAction) -> ArmState {
+    let caller = sender();
+    let started = match action {
+        ArmAction::Start => Some(ArmWindow {
+            tab: active_page(ctx).await,
+            started_at: now_ms(),
+            stopped_at: None,
+        }),
+        _ => None,
+    };
     let window = {
         let arm = ctx.state::<CliArm>();
         let mut armed = lock(&arm.0);
-        match (action, armed.as_mut()) {
-            (ArmAction::Start, _) => {
-                *armed = Some(ArmWindow {
-                    started_at: now_ms(),
-                    stopped_at: None,
-                });
-            }
-            (ArmAction::Stop, Some(window)) if window.stopped_at.is_none() => {
+        if let Some(window) = started {
+            armed.insert(caller.clone(), window);
+        }
+        let window = armed.get_mut(&caller);
+        window.map(|window| {
+            if action == ArmAction::Stop && window.stopped_at.is_none() {
                 window.stopped_at = Some(now_ms());
             }
-            _ => {}
-        }
-        *armed
+            *window
+        })
     };
+    let (mut requests, full) = window.map_or_else(Default::default, |window| {
+        (calls_in_window(ctx, window), log_was_full(ctx, window))
+    });
+    let older = requests.len().saturating_sub(MAX_ARMED);
+    requests.truncate(MAX_ARMED);
+    let mut notes = Vec::new();
+    if older > 0 {
+        notes.push(format!(
+            "Only the newest {MAX_ARMED} calls are listed. {older} older ones of this window are left out."
+        ));
+    }
+    if full {
+        notes.push(
+            "The log of requests was full, so the first calls of this window may be missing."
+                .to_owned(),
+        );
+    }
+    if let Some((_, number)) = window.and_then(|window| window.tab)
+        && requests.is_empty()
+    {
+        notes.push(format!(
+            "This window holds only the calls of tab t{number}. To record another tab, select it and start again."
+        ));
+    }
     ArmState {
         recording: window.is_some_and(|window| window.stopped_at.is_none()),
         started_at: window.map(|window| window.started_at),
         stopped_at: window.and_then(|window| window.stopped_at),
-        requests: window.map_or_else(Vec::new, |window| calls_in_window(ctx, window)),
+        requests,
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
     }
 }
 
+/// The page a call without a tab works in: the one a scan worker holds, else the one in front.
+async fn active_page(ctx: &ToolContext) -> Option<(u64, u32)> {
+    let tabs = ctx.browser.tabs().await.ok()?;
+    let held = tabs.iter().find(|tab| tab.held);
+    let page = held.or_else(|| tabs.iter().find(|tab| tab.active))?;
+    Some((page.id, page.number)).filter(|(id, _)| *id != 0)
+}
+
+/// Whether the store had to drop rows and holds none from before the window.
+fn log_was_full(ctx: &ToolContext, window: ArmWindow) -> bool {
+    let traffic = lock(&ctx.traffic);
+    let all = traffic.list(&ListFilter {
+        limit: Some(usize::MAX),
+        ..ListFilter::default()
+    });
+    all.len() >= MAX_ENTRIES
+        && all
+            .last()
+            .is_some_and(|row| row.started_at >= window.started_at)
+}
+
+/// Every call of the window, newest first.
 fn calls_in_window(ctx: &ToolContext, window: ArmWindow) -> Vec<ArmedCall> {
     let end = window.stopped_at.unwrap_or(u64::MAX);
     let traffic = lock(&ctx.traffic);
     let rows = traffic.list(&ListFilter {
+        tab_id: window.tab.map(|(id, _)| id),
         since: Some(window.started_at),
-        limit: Some(200),
+        limit: Some(usize::MAX),
         ..ListFilter::default()
     });
     let mut out = Vec::new();
@@ -253,7 +332,6 @@ pub struct SendRequest {
 pub struct SendResponse {
     /// 0 when no response arrived.
     pub status: u16,
-    pub headers: Record<String>,
     pub body: String,
     /// The body was cut at the sender's size cap.
     pub body_truncated: bool,
@@ -267,7 +345,7 @@ pub struct SendResponse {
 pub trait RequestSender: Send + Sync {
     fn send<'a>(
         &'a self,
-        ctx: &'a ToolContext,
+        page: &'a dyn Browser,
         request: &'a SendRequest,
     ) -> BoxFuture<'a, Result<SendResponse, String>>;
 }
@@ -277,7 +355,7 @@ pub struct SenderSlot(Mutex<Arc<dyn RequestSender>>);
 
 impl Default for SenderSlot {
     fn default() -> Self {
-        Self(Mutex::new(Arc::new(ReqwestSender)))
+        Self(Mutex::new(Arc::new(TabSender)))
     }
 }
 
@@ -291,122 +369,63 @@ impl SenderSlot {
     }
 }
 
-/// The repeater's response-body cap and fetch timeout.
+/// How much of a response body a run reads, as the Repeater panel does.
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const FETCH_TIMEOUT_MS: u64 = 15_000;
 
-/// Sends from this process over reqwest.
-pub struct ReqwestSender;
+/// Sends from a page of the site: its cookies go along, and none of them comes back.
+pub struct TabSender;
 
-impl RequestSender for ReqwestSender {
+impl RequestSender for TabSender {
     fn send<'a>(
         &'a self,
-        _ctx: &'a ToolContext,
+        page: &'a dyn Browser,
         request: &'a SendRequest,
     ) -> BoxFuture<'a, Result<SendResponse, String>> {
         Box::pin(async move {
-            // Scope guardrail, as in the repeater: refuse targets outside the
-            // session scope (no-op until a scope is set).
             if let Some(blocked) = scope_block_for_url(Some(&request.url)) {
                 return Err(blocked);
             }
-            // The capture-not-send fence sits between the page and the network, so
-            // a request sent from here would walk around it. Answer what the page
-            // would have been answered: a synthetic 204, recorded.
-            if is_fence_active()
-                && get_scope().enabled
-                && let Some(reason) = fence_reason(&request.method, &request.url)
+            // The request hook holds what the page may not send, but the page would read
+            // its 204 as an answer. It also counts what goes out.
+            let body = request.body.as_deref();
+            let outgoing = Outgoing::new(&request.method, &request.url, &request.headers, body);
+            if is_scans()
+                && let Some(refusal) = refusal(&outgoing)
             {
-                record_fence_block(&request.method, &request.url, reason);
-                return Ok(SendResponse {
-                    status: 204,
-                    ..SendResponse::default()
-                });
+                return Err(refusal);
             }
-            let admitted = if is_scans() {
-                let body = request.body.as_deref();
-                let (method, headers) = (&request.method, &request.headers);
-                admit(&Outgoing::new(method, &request.url, headers, body))?
-            } else {
-                Admitted::default()
+            let spec = RequestSpec {
+                url: request.url.clone(),
+                method: request.method.clone(),
+                headers: request.headers.clone(),
+                body: request.body.clone(),
+                binary_body: None,
             };
-            let limit = Duration::from_millis(FETCH_TIMEOUT_MS);
-            let sent = tokio::time::timeout(limit, fetch(request)).await;
-            if let Ok(Ok(response)) = &sent {
-                admitted.answered(response.status);
-            }
-            Ok(match sent {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => SendResponse {
-                    error: Some(error),
-                    ..SendResponse::default()
-                },
-                Err(_) => SendResponse {
-                    error: Some(format!(
-                        "repeater: fetch aborted after {FETCH_TIMEOUT_MS}ms with no response (target likely hung)"
-                    )),
-                    ..SendResponse::default()
-                },
+            // The page cannot show where a redirect goes, so an outside caller's request
+            // follows none: its headers could reach another origin.
+            let script = build_eval_expression_with(&spec, !is_external(), MAX_BODY_BYTES);
+            let page = match page.evaluate(&script).await {
+                Ok(page) => page,
+                // The engine cannot evaluate at all: nothing was sent, so say so plainly.
+                Err(error) if error == unsupported("evaluate") => return Err(error),
+                // Otherwise the script may have failed after the request left.
+                Err(error) => json!({ "error": error }),
+            };
+            let text = |name: &str| page.get(name).and_then(Value::as_str).unwrap_or_default();
+            let error = match text("error") {
+                "" if page.get("status").is_none() => Some("empty result".to_owned()),
+                "" => None,
+                error => Some(error.to_owned()),
+            };
+            let status = page.get("status").and_then(Value::as_u64);
+            Ok(SendResponse {
+                status: status.and_then(|n| u16::try_from(n).ok()).unwrap_or(0),
+                body: text("body").to_owned(),
+                body_truncated: page.get("bodyTruncated") == Some(&Value::Bool(true)),
+                error,
             })
         })
     }
-}
-
-async fn fetch(request: &SendRequest) -> Result<SendResponse, String> {
-    // Not `Client::new()`, which panics when the TLS backend cannot start.
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    let message = |e: reqwest::Error| e.to_string();
-    let client = CLIENT
-        .get_or_init(|| reqwest::Client::builder().build().map_err(message))
-        .as_ref()
-        .map_err(String::clone)?;
-    let method = reqwest::Method::from_bytes(request.method.as_bytes())
-        .map_err(|_| format!("'{}' is not a valid HTTP method.", request.method))?;
-    let has_body = method != reqwest::Method::GET && method != reqwest::Method::HEAD;
-    let mut builder = client.request(method, &request.url);
-    for (name, value) in &request.headers {
-        builder = builder.header(name, value);
-    }
-    if let Some(body) = request.body.as_ref().filter(|_| has_body) {
-        builder = builder.body(body.clone());
-    }
-    let mut response = builder.send().await.map_err(message)?;
-    let status = response.status().as_u16();
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| {
-            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            (name.as_str().to_owned(), value)
-        })
-        .collect();
-    // Stop reading once past the cap: the rest would be thrown away.
-    let mut bytes: Vec<u8> = Vec::new();
-    while bytes.len() <= MAX_BODY_BYTES {
-        match response.chunk().await.map_err(message)? {
-            Some(chunk) => bytes.extend_from_slice(&chunk),
-            None => break,
-        }
-    }
-    let body_truncated = bytes.len() > MAX_BODY_BYTES;
-    bytes.truncate(MAX_BODY_BYTES);
-    // shortcut: the body is read as UTF-8 whatever charset the response declares
-    // (the repeater decodes euc-kr and the like). The repeater replaces this
-    // sender; add a decoder here if it ever stays.
-    let text = String::from_utf8_lossy(&bytes);
-    let mut body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if body_truncated {
-        // Cutting at a byte cap can split a multi-byte character; drop the
-        // replacement characters it decodes to.
-        body = body.trim_end_matches('\u{fffd}');
-    }
-    Ok(SendResponse {
-        status,
-        headers,
-        body: body.to_owned(),
-        body_truncated,
-        error: None,
-    })
 }
 
 // ── Running one command ─────────────────────────────────────────────────────
@@ -427,22 +446,36 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
         Ok(built) => built,
         Err(error) => return CliRunResult::failed(error),
     };
+    // The login of the tab goes to the recorded site only: a path like `//host/x` names
+    // another one.
+    if !same_origin(&built.url, command.base_url(input.base_url)) {
+        return CliRunResult::failed(
+            "Not sent: the path of this command leads to another site than the recorded one.",
+        );
+    }
+    // Before a tab is looked for: the answer without one says to open the site.
+    if let Some(blocked) = scope_block_for_url(Some(&built.url)) {
+        return CliRunResult::failed(blocked);
+    }
+    let (tab, page) = match page_of_site(ctx, &built.url).await {
+        Ok(found) => found,
+        Err(error) => return CliRunResult::failed(error),
+    };
     let body = built.body.filter(|body| !body.is_empty());
 
     let mut headers: Record<String> = Record::new();
-    let content_type = match &command.body {
-        _ if body.is_none() => None,
-        Some(shape) if shape.json.is_some() => Some("application/json"),
-        Some(shape) if shape.form.is_some() => Some("application/x-www-form-urlencoded"),
-        _ => None,
-    };
-    if let Some(content_type) = content_type {
-        headers.insert("content-type".to_owned(), content_type.to_owned());
+    let sends = body_kind(command, input.inputs).ok().flatten();
+    if let Some(sends) = sends.filter(|_| body.is_some()) {
+        headers.insert(
+            "content-type".to_owned(),
+            command.content_type(sends).to_owned(),
+        );
     }
     headers.extend(built.headers);
+    // Of the origin the command goes to, which can be another than the one of its CLI.
     headers.extend(session_header_values(
         ctx,
-        input.base_url,
+        command.base_url(input.base_url),
         &command.session_headers,
     ));
 
@@ -452,7 +485,8 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
         Ok(extract) => extract,
         Err(error) => return CliRunResult::failed(error),
     };
-    if let Some(extract) = extract {
+    let fetch = PageFetch::new(tab, &built.url);
+    let result = if let Some(extract) = extract {
         let spec = ExtractSpec {
             url: built.url,
             method: built.method,
@@ -460,23 +494,35 @@ pub async fn execute_cli(ctx: &ToolContext, input: CliRun<'_>) -> CliRunResult {
             body,
             extract,
         };
-        return execute_extract(ctx, command.effect, &spec).await;
+        execute_extract(page.as_ref(), command.effect, &spec).await
+    } else {
+        let request = SendRequest {
+            url: built.url,
+            method: built.method,
+            headers,
+            body,
+        };
+        let sender = ctx.state::<SenderSlot>().get();
+        match sender.send(page.as_ref(), &request).await {
+            Ok(response) => raw_result(response, command.effect),
+            Err(error) => CliRunResult::failed(error),
+        }
+    };
+    // What the page got then is no answer of the site.
+    match fetch.stopped() {
+        Some(note) => CliRunResult {
+            ok: true,
+            note: Some(scrub_secrets(&note)),
+            ..CliRunResult::default()
+        },
+        None => result,
     }
+}
 
-    let request = SendRequest {
-        url: built.url,
-        method: built.method,
-        headers,
-        body,
-    };
-    let sender = ctx.state::<SenderSlot>().get();
-    let response = match sender.send(ctx, &request).await {
-        Ok(response) => response,
-        Err(error) => return CliRunResult::failed(error),
-    };
-
+/// The result of a command without an extract.
+fn raw_result(response: SendResponse, effect: CliEffect) -> CliRunResult {
     let error = response.error.filter(|error| !error.is_empty());
-    if error.is_some() && command.effect != CliEffect::Read {
+    if error.is_some() && effect != CliEffect::Read {
         return CliRunResult::failed(OUTCOME_UNKNOWN);
     }
     let presented = present_raw_body(&scrub_secrets(&response.body), response.body_truncated);
@@ -503,10 +549,11 @@ fn as_items(value: Option<&Value>) -> Vec<Record<String>> {
 }
 
 /// Read the full response in the tab and return rows. The page itself stays in the tab.
-async fn execute_extract(ctx: &ToolContext, effect: CliEffect, spec: &ExtractSpec) -> CliRunResult {
-    if let Some(blocked) = scope_block_for_url(Some(&spec.url)) {
-        return CliRunResult::failed(blocked);
-    }
+async fn execute_extract(
+    page: &dyn Browser,
+    effect: CliEffect,
+    spec: &ExtractSpec,
+) -> CliRunResult {
     let unknown_unless_read = |error: &str| {
         if effect == CliEffect::Read {
             CliRunResult::failed(scrub_secrets(error))
@@ -515,7 +562,7 @@ async fn execute_extract(ctx: &ToolContext, effect: CliEffect, spec: &ExtractSpe
         }
     };
 
-    let page = match ctx.browser.evaluate(&build_extract_expression(spec)).await {
+    let page = match page.evaluate(&build_extract_expression(spec)).await {
         Ok(page) => page,
         // The engine cannot evaluate at all: nothing was sent, so say so plainly.
         Err(error) if error == unsupported("evaluate") => return CliRunResult::failed(error),
@@ -560,17 +607,15 @@ async fn execute_extract(ctx: &ToolContext, effect: CliEffect, spec: &ExtractSpe
 mod tests {
     use rever_cli_spec::cli_spec::{CliExtractField, WRITES_DISABLED};
     use rever_scope::fence::{
-        OwnSiteScan, acquire_fence, clear_owned_hosts, get_fence_blocks, judge_tools,
-        release_fence, set_own_site_scan, set_owned_hosts,
+        OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
     };
     use rever_scope::scope::{clear_scope, set_scope};
-    use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use rever_tools_api::caller::as_own_agent;
+    use rever_tools_api::tool::TabInfo;
 
     use super::*;
     use crate::test_support::{
-        FakeBrowser, FakeSender, capture, capture_shop, context, context_on, headers,
+        FakeBrowser, FakeSender, Led, capture, capture_shop, context, context_on, headers, shop_tab,
     };
 
     fn names(pairs: &[(&str, &str)]) -> CompileOptions {
@@ -672,17 +717,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn recording_window_returns_only_the_calls_between_start_and_stop() {
+    #[tokio::test]
+    async fn recording_window_returns_only_the_calls_between_start_and_stop() {
         let ctx = context();
         assert_eq!(
-            serde_json::to_value(arm_cli(&ctx, ArmAction::List)).unwrap(),
+            serde_json::to_value(arm_cli(&ctx, ArmAction::List).await).unwrap(),
             json!({ "recording": false, "startedAt": null, "stoppedAt": null, "requests": [] })
         );
         // Stop without a window changes nothing.
-        assert_eq!(arm_cli(&ctx, ArmAction::Stop).started_at, None);
+        assert_eq!(arm_cli(&ctx, ArmAction::Stop).await.started_at, None);
 
-        let started = arm_cli(&ctx, ArmAction::Start);
+        let started = arm_cli(&ctx, ArmAction::Start).await;
         assert!(started.recording);
         let t0 = started.started_at.unwrap();
         // Everything inside the window starts in its first millisecond, so the
@@ -737,7 +782,7 @@ mod tests {
             });
         }
 
-        let listed = arm_cli(&ctx, ArmAction::List);
+        let listed = arm_cli(&ctx, ArmAction::List).await;
         assert_eq!(
             serde_json::to_value(&listed.requests).unwrap(),
             json!([
@@ -753,7 +798,7 @@ mod tests {
         let data = compile_captured(&ctx, &ids, &CompileOptions::default()).unwrap();
         assert_eq!(data.commands.len(), ids.len());
 
-        let stopped = arm_cli(&ctx, ArmAction::Stop);
+        let stopped = arm_cli(&ctx, ArmAction::Stop).await;
         assert!(!stopped.recording);
         let t1 = stopped.stopped_at.unwrap();
         assert!(t1 >= t0);
@@ -761,11 +806,11 @@ mod tests {
             patch.started_at = Some(t1 + 1);
         });
         // A second stop keeps the first stop time, and the list stays closed.
-        let again = arm_cli(&ctx, ArmAction::Stop);
+        let again = arm_cli(&ctx, ArmAction::Stop).await;
         assert_eq!(again.stopped_at, Some(t1));
         assert_eq!(again.requests.len(), 4);
 
-        let restarted = arm_cli(&ctx, ArmAction::Start);
+        let restarted = arm_cli(&ctx, ArmAction::Start).await;
         assert!(restarted.recording);
         assert_eq!(restarted.stopped_at, None);
     }
@@ -809,7 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_command_sends_with_session_headers_and_returns_body() {
-        let ctx = context();
+        let ctx = shop_tab();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, r#"{"items":[1]}"#);
         let result = run(&ctx, &data, "search", false, &[("q", "red shoes")]).await;
@@ -830,9 +875,151 @@ mod tests {
         );
     }
 
+    /// Two origins in one CLI: each command goes to its own, with the session headers of that
+    /// one alone.
+    #[tokio::test]
+    async fn a_command_of_another_origin_gets_nothing_of_the_first() {
+        let tab = |number: u32, url: &str| TabInfo {
+            url: url.to_owned(),
+            id: u64::from(number),
+            number,
+            active: number == 1,
+            ..TabInfo::default()
+        };
+        let strip = Arc::new(Strip {
+            tabs: vec![
+                tab(1, "https://shop.test/"),
+                tab(2, "https://www.other.test/"),
+            ],
+            ..Strip::default()
+        });
+        let ctx = context_on(strip.clone());
+        for (id, url, token) in [
+            ("a", "https://shop.test/api/cart", "of-shop"),
+            ("b", "https://api.other.test/v1/users", "of-other"),
+        ] {
+            capture(&ctx, id, "GET", url, |patch| {
+                patch.request_headers = headers(&[("x-csrf-token", token)]);
+            });
+        }
+        let ids = ["a", "b"].map(str::to_owned);
+        let opts = names(&[("a", "cart"), ("b", "users")]);
+        let data = compile_captured(&ctx, &ids, &opts).unwrap();
+        assert_eq!(data.base_url, "https://shop.test");
+        for name in ["cart", "users"] {
+            assert!(run(&ctx, &data, name, false, &[]).await.ok);
+        }
+        assert_eq!(*lock(&strip.ran), [1, 2]);
+        let sender = FakeSender::body(&ctx, 200, "{}");
+        for name in ["cart", "users"] {
+            assert!(run(&ctx, &data, name, false, &[]).await.ok);
+        }
+        let sent: Vec<(String, Record<String>)> = lock(&sender.sent)
+            .iter()
+            .map(|request| (request.url.clone(), request.headers.clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "https://shop.test/api/cart".to_owned(),
+                    inputs(&[("x-csrf-token", "of-shop")])
+                ),
+                (
+                    "https://api.other.test/v1/users".to_owned(),
+                    inputs(&[("x-csrf-token", "of-other")])
+                ),
+            ]
+        );
+    }
+
+    /// The fields of a part would be flags that the call never had.
+    #[test]
+    fn a_body_that_was_cut_gives_no_flags_and_the_command_says_so() {
+        let ctx = context();
+        let url = "https://shop.test/login";
+        capture(&ctx, "cut", "POST", url, |patch| {
+            patch.request_post_data = Some("user=kim&passwo".to_owned());
+            patch.request_post_data_truncated = Some(true);
+        });
+        capture(&ctx, "file", "POST", "https://shop.test/upload", |patch| {
+            patch.request_headers = headers(&[("content-type", "multipart/form-data; boundary=b")]);
+            patch.request_post_data = Some("--b".to_owned());
+            patch.request_post_data_truncated = Some(true);
+        });
+        let ids = ["cut", "file"].map(str::to_owned);
+        let data = compile_captured(&ctx, &ids, &names(&[("cut", "login"), ("file", "upload")]));
+        let data = data.unwrap();
+        let login = command(&data, "login");
+        assert_eq!(login.body, None);
+        assert!(
+            login.desc.contains("does not have the whole body"),
+            "{}",
+            login.desc
+        );
+        assert!(command(&data, "upload").multipart);
+        // Another call of the same endpoint has the fields.
+        capture(&ctx, "whole", "POST", url, |patch| {
+            patch.request_post_data = Some("user=kim&password=x".to_owned());
+        });
+        let ids = ["cut", "whole"].map(str::to_owned);
+        let data = compile_captured(&ctx, &ids, &names(&[("cut", "login")])).unwrap();
+        let body = command(&data, "login").body.as_ref().unwrap();
+        let fields = body.form.as_ref().unwrap().keys();
+        assert_eq!(fields.collect::<Vec<_>>(), ["user", "password"]);
+    }
+
+    #[tokio::test]
+    async fn flags_of_a_form_go_out_as_a_form_beside_a_json_body() {
+        let ctx = shop_tab();
+        for (id, body) in [("j", r#"{"username":"kim"}"#), ("f", "user=kim&note=hi")] {
+            capture(&ctx, id, "POST", "https://shop.test/login", |patch| {
+                patch.request_post_data = Some(body.to_owned());
+            });
+        }
+        let ids = ["j", "f"].map(str::to_owned);
+        let data = compile_captured(&ctx, &ids, &names(&[("j", "login")])).unwrap();
+        let sender = FakeSender::body(&ctx, 200, "{}");
+        assert!(run(&ctx, &data, "login", true, &[("user", "lee")]).await.ok);
+        assert!(
+            run(&ctx, &data, "login", true, &[("username", "lee")])
+                .await
+                .ok
+        );
+        let both = [("user", "lee"), ("username", "lee")];
+        let refused = run(&ctx, &data, "login", true, &both).await;
+        assert!(
+            refused
+                .error
+                .is_some_and(|error| error.contains("one call sends one body"))
+        );
+        let sent: Vec<(Option<String>, String)> = lock(&sender.sent)
+            .iter()
+            .map(|request| {
+                (
+                    request.body.clone(),
+                    request.headers["content-type"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    Some("user=lee".to_owned()),
+                    "application/x-www-form-urlencoded".to_owned()
+                ),
+                (
+                    Some(r#"{"username":"lee"}"#.to_owned()),
+                    "application/json".to_owned()
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn write_command_is_not_sent_while_writes_are_off() {
-        let ctx = context();
+        let ctx = shop_tab();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, "{}");
         let result = run(&ctx, &data, "create", false, &[("title", "Boot")]).await;
@@ -858,7 +1045,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_header_flag_goes_out_as_its_header() {
-        let ctx = context();
+        let ctx = shop_tab();
         capture(
             &ctx,
             "h1",
@@ -881,7 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn form_body_sends_form_content_type_and_no_body_sends_no_type() {
-        let ctx = context();
+        let ctx = shop_tab();
         capture(&ctx, "f1", "POST", "https://shop.test/login", |patch| {
             patch.request_headers =
                 headers(&[("Content-Type", "application/x-www-form-urlencoded")]);
@@ -928,26 +1115,101 @@ mod tests {
         assert!(sent[1].headers.is_empty());
     }
 
-    #[test]
-    fn recording_window_sees_only_latest_200() {
+    /// Three pages, one of them in front.
+    struct Pages(Mutex<u64>);
+
+    impl Browser for Pages {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let front = *lock(&self.0);
+            let tab = move |id| TabInfo {
+                id,
+                number: id as u32 - 70,
+                active: id == front,
+                ..TabInfo::default()
+            };
+            Box::pin(async move { Ok(vec![tab(71), tab(72), tab(73)]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn each_agent_records_its_own_window_on_the_page_it_started_on() {
+        let pages = Arc::new(Pages(Mutex::new(71)));
+        let ctx = context_on(pages.clone());
+        let [claude, codex] = ["pid:7:1", "pid:8:1"].map(AgentId::own);
+        let first = as_own_agent(claude.clone(), arm_cli(&ctx, ArmAction::Start)).await;
+        *lock(&pages.0) = 72;
+        let second = as_own_agent(codex.clone(), arm_cli(&ctx, ArmAction::Start)).await;
+        let t0 = first.started_at.max(second.started_at);
+        for (id, page) in [("a", 71), ("b", 72)] {
+            let url = format!("https://shop.test/api/{id}");
+            capture(&ctx, id, "GET", &url, |patch| {
+                patch.started_at = t0;
+                patch.tab_id = Some(page);
+            });
+        }
+        let ids = |state: ArmState| -> Vec<String> {
+            state.requests.into_iter().map(|r| r.request_id).collect()
+        };
+        // The end of one is not the end of the other.
+        let stopped = as_own_agent(codex, arm_cli(&ctx, ArmAction::Stop)).await;
+        assert_eq!(ids(stopped), ["b"]);
+        let listed = as_own_agent(claude, arm_cli(&ctx, ArmAction::List)).await;
+        assert!(listed.recording);
+        assert_eq!(ids(listed), ["a"]);
+        // A page that sent nothing is named.
+        *lock(&pages.0) = 73;
+        let empty = as_own_agent(AgentId::own("pid:9:1"), arm_cli(&ctx, ArmAction::Start)).await;
+        let note = "This window holds only the calls of tab t3. To record another tab, select it and start again.";
+        assert_eq!(
+            (empty.requests.len(), empty.note.as_deref()),
+            (0, Some(note))
+        );
+        // Without a window there is nothing to say.
+        assert_eq!(arm_cli(&ctx, ArmAction::List).await.started_at, None);
+    }
+
+    #[tokio::test]
+    async fn recording_window_lists_the_latest_200_and_says_what_it_left_out() {
         let ctx = context();
-        let t0 = arm_cli(&ctx, ArmAction::Start).started_at.unwrap();
+        let t0 = arm_cli(&ctx, ArmAction::Start).await.started_at.unwrap();
         for n in 0..205 {
             let url = format!("https://shop.test/api/n{n}");
             capture(&ctx, &format!("n{n}"), "GET", &url, |patch| {
                 patch.started_at = Some(t0);
             });
         }
-        let listed = arm_cli(&ctx, ArmAction::List).requests;
+        let state = arm_cli(&ctx, ArmAction::List).await;
+        let note =
+            "Only the newest 200 calls are listed. 5 older ones of this window are left out.";
+        assert_eq!(state.note.as_deref(), Some(note));
+        let listed = state.requests;
         assert_eq!(listed.len(), 200);
         // Newest first: the five oldest are the ones left out.
         assert_eq!(listed[0].request_id, "n204");
         assert_eq!(listed[199].request_id, "n5");
+
+        // The store drops its oldest rows, those of the window among them.
+        for n in 205..=MAX_ENTRIES {
+            capture(
+                &ctx,
+                &format!("n{n}"),
+                "GET",
+                "https://shop.test/api/n",
+                |patch| {
+                    patch.started_at = Some(t0 + 1);
+                },
+            );
+        }
+        let note = arm_cli(&ctx, ArmAction::List).await.note.unwrap();
+        assert!(
+            note.ends_with("so the first calls of this window may be missing."),
+            "{note}"
+        );
     }
 
     #[tokio::test]
     async fn fails_before_sending_when_required_value_is_missing() {
-        let ctx = context();
+        let ctx = shop_tab();
         let data = shop(&ctx);
         let sender = FakeSender::body(&ctx, 200, "{}");
         let result = run(&ctx, &data, "item", false, &[]).await;
@@ -964,7 +1226,7 @@ mod tests {
 
     #[tokio::test]
     async fn failure_after_send_reports_unknown_outcome_for_writes() {
-        let ctx = context();
+        let ctx = shop_tab();
         let data = shop(&ctx);
         let failed = SendResponse {
             error: Some("Failed to fetch with Bearer abc.def-123".to_owned()),
@@ -992,7 +1254,7 @@ mod tests {
 
     #[tokio::test]
     async fn html_page_is_cut_to_preview_and_secrets_are_masked() {
-        let ctx = context();
+        let ctx = shop_tab();
         let data = shop(&ctx);
         let page = format!("<!doctype html><html>{}</html>", "가".repeat(3_000));
         FakeSender::body(&ctx, 200, &page);
@@ -1129,12 +1391,12 @@ mod tests {
 
     #[tokio::test]
     async fn extract_reports_not_sent_on_engine_that_cannot_evaluate() {
-        let ctx = context();
+        let ctx = context_on(FakeBrowser::new(Err(unsupported("evaluate"))));
         let data = shop(&ctx);
-        let page = with_extract(&data, "page", CliEffect::Write);
+        let page = with_extract(&data, "page", CliEffect::Read);
         let run = CliRun {
             base_url: &data.base_url,
-            writes: true,
+            writes: false,
             command: &page,
             inputs: &Record::new(),
         };
@@ -1142,176 +1404,270 @@ mod tests {
         assert_eq!(result.error, Some(unsupported("evaluate")));
     }
 
-    /// Answers one HTTP request with `response` and returns what it received.
-    async fn serve_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/echo?x=1", listener.local_addr().unwrap());
-        let served = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut received = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            // The requests here are small: the head and the body arrive together,
-            // and the body ends with a marker.
-            loop {
-                let read = socket.read(&mut buffer).await.unwrap();
-                received.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&received);
-                if read == 0
-                    || (text.contains("\r\n\r\n")
-                        && (text.starts_with("GET") || text.ends_with("<end>")))
-                {
-                    break;
-                }
-            }
-            socket.write_all(&response).await.unwrap();
-            socket.shutdown().await.unwrap();
-            String::from_utf8_lossy(&received).into_owned()
+    #[tokio::test]
+    async fn a_command_is_sent_by_the_logged_in_tab_with_its_cookies() {
+        let answer = json!({ "status": 200, "body": r#"{"items":[1]}"#, "bodyTruncated": false });
+        let browser = FakeBrowser::new(Ok(answer));
+        let ctx = context_on(browser.clone());
+        let data = shop(&ctx);
+        let result = run(&ctx, &data, "search", false, &[("q", "red shoes")]).await;
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({ "ok": true, "status": 200, "body": "{\"items\":[1]}" })
+        );
+        let evaluated = lock(&browser.evaluated);
+        assert_eq!(evaluated.len(), 1);
+        for part in [
+            r#"fetch("https://shop.test/api/items?q=red+shoes", init)"#,
+            "credentials: 'include'",
+            r#""x-csrf-token":"tok2""#,
+        ] {
+            assert!(evaluated[0].contains(part), "{part} in {}", evaluated[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_that_names_another_host_sends_nothing() {
+        let browser = FakeBrowser::new(Ok(json!({ "status": 200, "body": "", "items": [] })));
+        let ctx = context_on(browser.clone());
+        let data = shop(&ctx);
+        for command in [
+            command(&data, "search").clone(),
+            with_extract(&data, "page", CliEffect::Read),
+        ] {
+            let command = CliCommand {
+                path: "//evil.test/steal".to_owned(),
+                ..command
+            };
+            let run = CliRun {
+                base_url: &data.base_url,
+                writes: false,
+                command: &command,
+                inputs: &Record::new(),
+            };
+            let error = execute_cli(&ctx, run).await.error.unwrap();
+            assert!(error.starts_with("Not sent: "), "{error}");
+        }
+        assert!(lock(&browser.evaluated).is_empty());
+    }
+
+    /// Open tabs, and the numbers of those that ran a script.
+    #[derive(Default)]
+    struct Strip {
+        tabs: Vec<TabInfo>,
+        number: u32,
+        ran: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl Browser for Strip {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            Box::pin(async { Ok(self.tabs.clone()) })
+        }
+
+        fn for_tab_number(&self, number: u32) -> Option<Arc<dyn Browser>> {
+            Some(Arc::new(Strip {
+                number,
+                ran: self.ran.clone(),
+                ..Strip::default()
+            }))
+        }
+
+        fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            lock(&self.ran).push(self.number);
+            Box::pin(async { Ok(json!({ "status": 200, "body": "{}", "items": [] })) })
+        }
+    }
+
+    /// Runs `name` of the shop with these tabs, given as address, in front, of the caller and
+    /// loaded. Returns the number of the tab it left from, and the error.
+    async fn left_from(
+        tabs: &[(&str, bool, bool, bool)],
+        name: &str,
+        extract: bool,
+    ) -> (Vec<u32>, Option<String>) {
+        let tab = |(at, (url, active, held, loaded)): (usize, &(&str, bool, bool, bool))| TabInfo {
+            url: (*url).to_owned(),
+            id: if *loaded { at as u64 + 1 } else { 0 },
+            number: at as u32 + 1,
+            active: *active,
+            held: *held,
+            ..TabInfo::default()
+        };
+        let strip = Arc::new(Strip {
+            tabs: tabs.iter().enumerate().map(tab).collect(),
+            ..Strip::default()
         });
-        (url, served)
-    }
-
-    fn http(status: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{extra_headers}\r\n",
-            body.len()
-        );
-        [head.as_bytes(), body].concat()
+        let ctx = context_on(strip.clone());
+        let data = shop(&ctx);
+        let command = if extract {
+            with_extract(&data, name, CliEffect::Read)
+        } else {
+            command(&data, name).clone()
+        };
+        let run = CliRun {
+            base_url: &data.base_url,
+            writes: true,
+            command: &command,
+            inputs: &inputs(if name == "create" {
+                &[("title", "Boot")]
+            } else {
+                &[]
+            }),
+        };
+        let error = execute_cli(&ctx, run).await.error;
+        (lock(&strip.ran).clone(), error)
     }
 
     #[tokio::test]
-    async fn default_sender_sends_request_and_reads_response() {
-        let ctx = context();
-        let body = "\u{feff}{\"saved\":true}".as_bytes();
-        let (url, served) = serve_once(http("201 Created", "x-reply: yes\r\n", body)).await;
-        let request = SendRequest {
-            url,
-            method: "POST".to_owned(),
-            headers: inputs(&[
-                ("content-type", "application/json"),
-                ("x-csrf-token", "tok"),
-            ]),
-            body: Some("{\"title\":\"Boot\"}<end>".to_owned()),
-        };
-        let response = ReqwestSender.send(&ctx, &request).await.unwrap();
-        assert_eq!(response.status, 201);
+    async fn a_command_leaves_from_an_open_tab_of_its_site() {
+        let (news, shop, www) = (
+            "https://news.test/today",
+            "https://shop.test/cart",
+            "https://www.shop.test/",
+        );
+        // A page of another site in front, and one of the shop behind it.
+        let behind = [(news, true, false, true), (shop, false, false, true)];
+        for (name, extract) in [("search", false), ("create", false), ("page", true)] {
+            assert_eq!(left_from(&behind, name, extract).await, (vec![2], None));
+        }
+        // The tab of the caller, then the one in front, then any other.
+        let other = (shop, false, false, true);
+        let front = (shop, true, false, true);
+        let own = (shop, false, true, true);
         assert_eq!(
-            response.headers.get("x-reply").map(String::as_str),
-            Some("yes")
+            left_from(&[other, front, own], "create", false).await.0,
+            [3]
         );
-        // The byte-order mark is not part of the text.
-        assert_eq!(response.body, "{\"saved\":true}");
-        assert!(!response.body_truncated);
-        assert_eq!(response.error, None);
-
-        let received = served.await.unwrap().to_lowercase();
-        assert!(received.starts_with("post /echo?x=1 http/1.1\r\n"));
-        assert!(received.contains("\r\nx-csrf-token: tok\r\n"));
-        assert!(received.contains("\r\ncontent-type: application/json\r\n"));
-        assert!(received.ends_with("\r\n\r\n{\"title\":\"boot\"}<end>"));
+        assert_eq!(left_from(&[other, front], "create", false).await.0, [2]);
+        // Another host of the site is home too, but the recorded one needs no permission.
+        let host = (www, true, false, true);
+        assert_eq!(left_from(&[host], "create", false).await.0, [1]);
+        assert_eq!(left_from(&[host, other], "create", false).await.0, [2]);
     }
 
     #[tokio::test]
-    async fn default_sender_cuts_large_body_at_cap_and_sends_no_body_with_get() {
+    async fn without_a_loaded_page_of_the_site_nothing_is_sent() {
+        let tabs = [
+            ("https://news.test/today", true, false, true),
+            ("", false, false, true),
+            // Asleep.
+            ("https://shop.test/", false, false, false),
+        ];
+        for (name, extract) in [("search", false), ("create", false), ("page", true)] {
+            let (ran, error) = left_from(&tabs, name, extract).await;
+            let error = error.unwrap();
+            assert!(ran.is_empty() && error.starts_with("Not sent: "), "{error}");
+            assert!(error.contains("Open https://shop.test in a tab"), "{error}");
+            // The page in front is not told.
+            assert!(!error.contains("news.test"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_cannot_answer_reports_not_sent_or_an_unknown_outcome() {
+        // An engine without a page sent nothing, so a write says so plainly.
         let ctx = context();
-        // 3-byte characters: the 64 KiB cap falls inside one.
-        let big = "가".repeat(30_000);
-        let (url, served) = serve_once(http("200 OK", "", big.as_bytes())).await;
-        let request = SendRequest {
-            url,
-            method: "GET".to_owned(),
-            headers: Record::new(),
-            body: Some("ignored".to_owned()),
-        };
-        let response = ReqwestSender.send(&ctx, &request).await.unwrap();
-        assert!(response.body_truncated);
-        assert_eq!(response.body, "가".repeat(MAX_BODY_BYTES / 3));
-        assert!(served.await.unwrap().ends_with("\r\n\r\n"));
+        let data = shop(&ctx);
+        let result = run(&ctx, &data, "create", true, &[("title", "Boot")]).await;
+        assert_eq!(result.error, Some(unsupported("listing tabs")));
+
+        // The script failing, which may be after the request left.
+        let ctx = context_on(FakeBrowser::new(Err("The page went away".to_owned())));
+        let data = shop(&ctx);
+        let result = run(&ctx, &data, "create", true, &[("title", "Boot")]).await;
+        assert_eq!(result.error.as_deref(), Some(OUTCOME_UNKNOWN));
+        let result = run(&ctx, &data, "search", false, &[]).await;
+        assert_eq!(result.error.as_deref(), Some("The page went away"));
     }
 
+    // The scope and the scan are process-wide, so this is the only test that sets
+    // them, and every other test here stays on hosts it keeps in scope.
     #[tokio::test]
-    async fn default_sender_network_failure_comes_back_as_response_error() {
-        let ctx = context();
-        // A port nobody listens on any more.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
-        let mut request = SendRequest {
-            url,
-            method: "GET".to_owned(),
-            headers: Record::new(),
-            body: None,
-        };
-        let response = ReqwestSender.send(&ctx, &request).await.unwrap();
-        assert_eq!(response.status, 0);
-        assert!(response.error.is_some());
-
-        request.method = "NOT A METHOD".to_owned();
-        let response = ReqwestSender.send(&ctx, &request).await.unwrap();
-        assert_eq!(
-            response.error.as_deref(),
-            Some("'NOT A METHOD' is not a valid HTTP method.")
-        );
-    }
-
-    // The scope and the fence are process-wide, so this is the only test that
-    // sets them, and every other test here stays on hosts it keeps in scope.
-    #[tokio::test]
-    async fn does_not_send_out_of_scope_targets_and_fenced_writes_answer_204() {
-        set_scope(&["shop.test", "127.0.0.1"]);
-        let ctx = context_on(FakeBrowser::new(Ok(json!({ "items": [] }))));
+    async fn does_not_send_out_of_scope_targets_and_what_the_running_scan_may_not() {
+        set_scope(&["shop.test"]);
+        let browser = FakeBrowser::new(Ok(json!({ "status": 200, "items": [] })));
+        let ctx = context_on(browser.clone());
         let mut request = SendRequest {
             url: "https://evil.example/api".to_owned(),
             method: "POST".to_owned(),
             headers: Record::new(),
             body: None,
         };
-        let refused = ReqwestSender.send(&ctx, &request).await.unwrap_err();
+        let refused = TabSender
+            .send(ctx.browser.as_ref(), &request)
+            .await
+            .unwrap_err();
         assert!(refused.starts_with("Out of scope: evil.example is not within the allowed scope"));
 
-        // The in-page extract is held to the same scope.
-        let data = shop(&ctx);
-        let mut page = with_extract(&data, "page", CliEffect::Read);
-        page.path = "/list".to_owned();
-        let run = CliRun {
-            base_url: "https://evil.example",
-            writes: false,
-            command: &page,
-            inputs: &Record::new(),
-        };
-        let result = execute_cli(&ctx, run).await;
-        assert!(
-            result
-                .error
-                .is_some_and(|error| error.starts_with("Out of scope: evil.example"))
-        );
+        // A redirect that leaves the scope is not followed, and the answer says where it led.
+        let led = context_on(Arc::new(Led {
+            first: "https://shop.test/led",
+            next: "https://files.example.net/a.png?key=made-up",
+            held: false,
+        }));
+        let data = shop(&led);
+        for command in [
+            command(&data, "search").clone(),
+            with_extract(&data, "page", CliEffect::Read),
+        ] {
+            let command = CliCommand {
+                path: "/led".to_owned(),
+                ..command
+            };
+            let run = CliRun {
+                base_url: &data.base_url,
+                writes: false,
+                command: &command,
+                inputs: &Record::new(),
+            };
+            let note = "The site redirects to https://files.example.net/a.png, and that was not \
+                        followed. Out of scope: example.net is not within the allowed scope \
+                        [shop.test]. Add it with scope_add if this target is intended.";
+            assert_eq!(
+                execute_cli(&led, run).await,
+                CliRunResult {
+                    ok: true,
+                    note: Some(note.to_owned()),
+                    ..CliRunResult::default()
+                }
+            );
+        }
 
-        // Under the fence an in-scope write is answered without reaching the network.
-        acquire_fence();
-        request.url = "https://shop.test/api/items".to_owned();
-        let fenced = ReqwestSender.send(&ctx, &request).await;
-        release_fence();
+        // A saved command is told so before a tab of the site is asked for.
+        let data = shop(&ctx);
+        for command in [
+            command(&data, "search").clone(),
+            with_extract(&data, "page", CliEffect::Read),
+        ] {
+            let command = CliCommand {
+                path: "/list".to_owned(),
+                ..command
+            };
+            let run = CliRun {
+                base_url: "https://evil.example",
+                writes: false,
+                command: &command,
+                inputs: &Record::new(),
+            };
+            let error = execute_cli(&ctx, run).await.error.unwrap();
+            assert!(error.starts_with("Out of scope: evil.example"), "{error}");
+        }
+
         clear_scope();
-        assert_eq!(
-            fenced.map(|response| (response.status, response.error)),
-            Ok((204, None))
-        );
-        assert!(
-            get_fence_blocks()
-                .iter()
-                .any(|block| block.method == "POST" && block.url == "https://shop.test/api/items")
-        );
+        assert!(lock(&browser.evaluated).is_empty());
 
         // A write the running Red Team scan may not send. An outside agent's is not its.
         request.url = "https://own-site.invalid/api/items".to_owned();
         set_owned_hosts(&["own-site.invalid"]);
         set_own_site_scan(Some(OwnSiteScan::Held));
         judge_tools();
-        let refused = ReqwestSender.send(&ctx, &request).await;
-        let outside = ReqwestSender.send(&ctx, &request);
+        let refused = TabSender.send(ctx.browser.as_ref(), &request).await;
+        let outside = TabSender.send(ctx.browser.as_ref(), &request);
         let outside = rever_tools_api::caller::as_external(outside).await;
         set_own_site_scan(None);
         clear_owned_hosts();
         assert!(refused.unwrap_err().starts_with("Not sent, because "));
-        assert!(outside.is_ok(), "it left, and the host has no address");
+        assert_eq!(outside.map(|response| response.status), Ok(200));
+        assert_eq!(lock(&browser.evaluated).len(), 1);
     }
 }

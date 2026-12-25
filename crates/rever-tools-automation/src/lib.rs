@@ -5,8 +5,6 @@
 //! - `ctx.state::<bridge::ToolRegistryHandle>().set(registry)` — the tools a
 //!   macro or pipeline step may call. Without it, running a workflow and saving
 //!   macro steps fail with a clear message.
-//! - `ctx.state::<cli_exec::SenderSlot>().set(repeater)` — how `cli_run` sends a
-//!   request. The default sends from this process, without the tab's cookies.
 //! - `ctx.state::<workflow_executor::AiAgentsSlot>().set(agents)` — the agent
 //!   behind an `__ai_prompt` step. Without it such a step fails.
 //! - The workflow bridge marks calls that have already passed the macro guard.
@@ -111,8 +109,9 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use rever_scope::scope::stops_page_fetch;
     use rever_tools_api::tool::{
-        BoxFuture, Browser, NoBrowser, Tool, ToolContext, ToolDef, ToolRegistry,
+        BoxFuture, Browser, NoBrowser, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry,
     };
     use rever_tools_api::utils::{Content, ToolResult, err, ok};
     use serde_json::{Value, json};
@@ -292,7 +291,7 @@ pub(crate) mod test_support {
     impl RequestSender for FakeSender {
         fn send<'a>(
             &'a self,
-            _ctx: &'a ToolContext,
+            _page: &'a dyn Browser,
             request: &'a SendRequest,
         ) -> BoxFuture<'a, Result<SendResponse, String>> {
             Box::pin(async move {
@@ -324,7 +323,47 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A page of the shop, whose site sends the fetch of `first` on to `next`. It answers as
+    /// the request hook of the app does; `held` when a rule holds that address.
+    pub(crate) struct Led {
+        pub first: &'static str,
+        pub next: &'static str,
+        pub held: bool,
+    }
+
+    impl Browser for Led {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            Box::pin(async { Ok(vec![shop_info()]) })
+        }
+
+        fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            let stops = stops_page_fetch(Some(shop_info().id), self.first, self.next, self.held);
+            assert!(stops, "{} was followed", self.next);
+            Box::pin(async { Ok(json!({ "status": 204, "body": "", "items": [] })) })
+        }
+    }
+
+    /// The tab of a page of the shop.
+    fn shop_info() -> TabInfo {
+        TabInfo {
+            url: "https://shop.test/".to_owned(),
+            active: true,
+            id: 1,
+            number: 1,
+            ..TabInfo::default()
+        }
+    }
+
+    /// A context with a page of the shop in front, for commands that need one of their site.
+    pub(crate) fn shop_tab() -> TestContext {
+        context_on(FakeBrowser::new(Err("The page went away".to_owned())))
+    }
+
     impl Browser for FakeBrowser {
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            Box::pin(async { Ok(vec![shop_info()]) })
+        }
+
         fn evaluate<'a>(&'a self, expression: &'a str) -> BoxFuture<'a, Result<Value, String>> {
             Box::pin(async move {
                 lock(&self.evaluated).push(expression.to_owned());

@@ -4,9 +4,11 @@
 pub mod address;
 pub mod approval;
 pub mod call_kind;
+pub mod endpoint_path;
 pub mod har_import;
 pub mod input;
 pub mod kept_file;
+pub mod kept_list;
 pub mod paths;
 pub mod secret_scan;
 pub mod session_log;

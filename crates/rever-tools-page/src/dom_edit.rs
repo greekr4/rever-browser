@@ -77,7 +77,7 @@ tool!(
             "(() => {{
   const el = document.querySelector({});
   if (!el) return 'not-found';
-  el.style.setProperty({}, {});
+  Reflect.get(Object.getPrototypeOf(el), 'style', el).setProperty({}, {});
   return 'ok';
 }})()",
             js_str(selector),
@@ -131,7 +131,7 @@ tool!(
         let expr = format!(
             "(() => {{
   const els = document.querySelectorAll({});
-  els.forEach((e) => e.remove());
+  els.forEach((e) => Object.getPrototypeOf(e).remove.call(e));
   return els.length;
 }})()",
             js_str(args.str("selector"))
@@ -212,7 +212,10 @@ mod tests {
             call(&DomSetStyle, &ctx, args).await,
             Ok(".box.style.left=10px".to_owned())
         );
-        assert!(browser.calls()[0].contains("el.style.setProperty(\"left\", \"10px\");"));
+        // A form with a field called style gives that field for `el.style`.
+        assert!(browser.calls()[0].contains(
+            "Reflect.get(Object.getPrototypeOf(el), 'style', el).setProperty(\"left\", \"10px\");"
+        ));
     }
 
     #[tokio::test]
@@ -238,6 +241,7 @@ mod tests {
             Ok("removed 3 element(s)".to_owned())
         );
         assert!(browser.calls()[0].contains("document.querySelectorAll(\".ad\");"));
+        assert!(browser.calls()[0].contains("Object.getPrototypeOf(e).remove.call(e)"));
 
         // `r.result.value ?? ''` in the TypeScript.
         let (_, ctx) = context(FakeBrowser::default());

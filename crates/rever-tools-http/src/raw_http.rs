@@ -6,20 +6,21 @@
 //! cannot be aimed at the wider internet without the host being marked an owned
 //! lab target.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rever_scope::fence::{is_lab_host, is_loopback_host};
-use rever_scope::own_send::{Admitted, admit_raw};
-use rever_scope::scope::scan_block;
+use rever_scope::own_send::{Admitted, admit_raw, raw_block};
 use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
-use crate::send::{not_stopped, note_held};
+use crate::request_spec::RequestSpec;
+use crate::send::{count_answer, not_stopped, note_held};
 use crate::{pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -34,6 +35,37 @@ pub fn build_raw_request(
     path: &str,
     headers: &[(String, String)],
     body: Option<&str>,
+    host: &str,
+) -> String {
+    raw_head(method, path, headers, body.map(str::len), host) + body.unwrap_or_default()
+}
+
+/// [`build_raw_request`] of a captured request, with other headers and its own body, which
+/// may be no text.
+pub fn raw_request_of(
+    spec: &RequestSpec,
+    path: &str,
+    headers: &[(String, String)],
+    host: &str,
+) -> Vec<u8> {
+    let sent: HashSet<&String> = spec.sent_headers().map(|(name, _)| name).collect();
+    // The caller's own headers go out. One of the capture goes when the capture drops it.
+    let headers: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| !spec.headers.contains_key(name) || sent.contains(name))
+        .cloned()
+        .collect();
+    let body = spec.body_bytes();
+    let head = raw_head(&spec.method, path, &headers, body.map(<[u8]>::len), host);
+    [head.as_bytes(), body.unwrap_or_default()].concat()
+}
+
+/// The request line and the headers, up to and with the empty line behind them.
+fn raw_head(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<usize>,
     host: &str,
 ) -> String {
     let lower: Vec<String> = headers
@@ -51,12 +83,12 @@ pub fn build_raw_request(
     if !has("connection") {
         lines.push("Connection: close".to_owned());
     }
-    if let Some(body) = body
+    if let Some(bytes) = body_bytes
         && !has("content-length")
     {
-        lines.push(format!("Content-Length: {}", body.len()));
+        lines.push(format!("Content-Length: {bytes}"));
     }
-    format!("{}\r\n\r\n{}", lines.join("\r\n"), body.unwrap_or(""))
+    lines.join("\r\n") + "\r\n\r\n"
 }
 
 /// A raw HTTP response split into its parts.
@@ -270,13 +302,6 @@ pub fn send_raw_until_headers(
     send_raw(host, port, payload, tls, timeout, true)
 }
 
-/// Refuses `target` (`host:port`) while a scan runs that may not go there. A raw socket
-/// asks for no scope otherwise: its callers ask for a host of the user.
-pub(crate) fn within_scan(target: &str, tls: bool) -> Result<(), String> {
-    let scheme = if tls { "https" } else { "http" };
-    scan_block(&format!("{scheme}://{target}/")).map_or(Ok(()), Err)
-}
-
 fn send_raw(
     host: &str,
     port: u16,
@@ -285,7 +310,24 @@ fn send_raw(
     timeout: Duration,
     head_only: bool,
 ) -> Result<Vec<u8>, String> {
-    let allowed = not_stopped().and_then(|()| within_scan(&format!("{host}:{port}"), tls));
+    let reply = admit_and_exchange(host, port, payload, tls, timeout, head_only);
+    // The status line is at the start.
+    let start = reply.iter().flatten().take(64).copied().collect::<Vec<_>>();
+    count_answer(parse_raw_response(&start).status, true);
+    reply
+}
+
+fn admit_and_exchange(
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    tls: bool,
+    timeout: Duration,
+    head_only: bool,
+) -> Result<Vec<u8>, String> {
+    // A raw socket asks for no scope otherwise: its callers ask for a host of the user.
+    let allowed =
+        not_stopped().and_then(|()| raw_block(host, port, tls, payload).map_or(Ok(()), Err));
     let admitted = allowed.and_then(|()| {
         if is_scans() {
             admit_raw(host, port, tls, payload)
@@ -540,7 +582,12 @@ mod tests {
     /// The length counts bytes: a body outside of ASCII goes out whole, and `raw`
     /// still writes one byte per character.
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
     async fn a_built_request_sends_as_many_bytes_as_its_length_says() {
+        let _serial = crate::send::tests::serial();
         let context = ToolContext::for_tests();
         for (args, expected) in [
             (
@@ -656,6 +703,7 @@ mod tests {
                 method: "POST".to_owned(),
                 url: format!("{scheme}://127.0.0.1:{port}/"),
                 body: Some(body),
+                binary_body: None,
                 ..Default::default()
             };
             let sent = move || {
@@ -673,6 +721,7 @@ mod tests {
     #[test]
     fn does_not_wait_for_a_close_the_server_does_not_send() {
         use std::time::Instant;
+        let _serial = crate::send::tests::serial();
         let timeout = Duration::from_millis(400);
         let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
         let (port, held) = holding_server(upgrade);

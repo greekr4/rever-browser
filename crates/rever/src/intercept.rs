@@ -16,31 +16,129 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use net::request_interceptor::FIRST_URL_HEADER;
 use net::tap::PageBody;
-use rever_core::traffic::{self, RequestPatch};
+use rever_core::traffic::{self, LetGo, RequestPatch, TrafficStore};
+use rever_scope::scope::stops_page_fetch;
 use rever_scope::{fence, ip_guard, match_replace, own_send};
 use rever_tools_api::tool::{BoxFuture, unsupported};
 use rever_tools_debug::intercept::{
-    ContinueRequest, FulfillRequest, InterceptEngine, InterceptRule, InterceptState, Mode,
-    PausedRequest, Stage,
+    ContinueRequest, FulfillRequest, HeaderEntry, InterceptEngine, InterceptRule, InterceptState,
+    Mode, PausedRequest, Stage,
 };
 use servo::{WebResourceLoad, WebResourceResponse};
 
 use crate::bridge::{AppBrowser, Command};
+use crate::page_loads::PageLoads;
 
-/// The requests a modify rule holds, by the id the tools name them with, each with the
-/// request key of the tab that sent it.
-pub type Held = Rc<RefCell<HashMap<String, (Option<u64>, WebResourceLoad)>>>;
+/// The requests a modify rule holds, and the pages that wait for them.
+#[derive(Clone, Default)]
+pub struct Held {
+    /// By the id the tools name them with.
+    loads: Rc<RefCell<HashMap<String, HeldLoad>>>,
+    pages: PageLoads,
+}
 
-/// How long a response waits for the agent before it is delivered unchanged: the
-/// network task that carries it waits with it.
-const RESPONSE_HOLD: Duration = Duration::from_secs(60);
+/// A request that waits for a decision of the agent.
+struct HeldLoad {
+    load: WebResourceLoad,
+    /// The request key of the tab that sent it.
+    tab: Option<u64>,
+    since: Instant,
+    /// Set when its tab asked for another document after it, which may still lead to
+    /// none: how many the tab had shown by then. One more since, and its page is gone.
+    left_at: Option<u64>,
+    /// Who sent it, when it may write to an own site the scan reports on.
+    sender: Option<fence::Sender>,
+}
+
+impl Held {
+    pub fn new(pages: PageLoads) -> Self {
+        Self {
+            pages,
+            ..Self::default()
+        }
+    }
+
+    /// The request key of the tab whose request is held under `id`.
+    pub fn tab_of(&self, id: &str) -> Option<u64> {
+        self.loads.borrow().get(id)?.tab
+    }
+
+    /// The tab asks for a main document: what its page sent before goes when that comes.
+    fn leaves_page(&self, tab: Option<u64>) {
+        let Some(tab) = tab else { return };
+        let shown = self.pages.documents(tab);
+        for older in self.loads.borrow_mut().values_mut() {
+            if older.tab == Some(tab) {
+                older.left_at = older.left_at.or(shown);
+            }
+        }
+    }
+
+    /// The held requests nobody can decide on any more, or did in time, with what becomes
+    /// of each: one of a page that is gone is cancelled as the page's others are, one that
+    /// waited for [`HOLD`] goes on.
+    pub fn overdue(&self, now: Instant) -> Vec<(String, Decision)> {
+        let mut due = Vec::new();
+        for (id, held) in self.loads.borrow().iter() {
+            let gone = held.tab.is_some_and(|tab| {
+                let shown = self.pages.documents(tab);
+                // A tab that is closed or asleep has none.
+                shown.is_none() || (held.left_at.is_some() && held.left_at != shown)
+            });
+            if gone {
+                due.push((id.clone(), Decision::Fail));
+            } else if now.saturating_duration_since(held.since) >= HOLD {
+                due.push((id.clone(), Decision::Continue));
+            }
+        }
+        due
+    }
+
+    /// Carry out `decision` on the request held under `id`, and take it off the list of
+    /// `state`. False when nothing is. One that goes on keeps its row: the engine reports
+    /// it when it is sent ([`TrafficStore::find_let_go`]).
+    pub fn decide(
+        &self,
+        state: &InterceptState,
+        traffic: &Mutex<TrafficStore>,
+        id: &str,
+        decision: Decision,
+    ) -> bool {
+        let Some(held) = self.loads.borrow_mut().remove(id) else {
+            return false;
+        };
+        state.release(id);
+        if matches!(decision, Decision::Continue) {
+            let request = &held.load.request;
+            if let Some(sender) = held.sender {
+                let url = request.url.to_string();
+                fence::note_own_write(request.method.as_str(), &url, sender);
+            }
+            let mut traffic = locked(traffic);
+            if traffic.get(id).is_some() {
+                let patch = RequestPatch {
+                    request_id: id.to_owned(),
+                    let_go: Some(LetGo::OnItsWay(crate::app::now_ms())),
+                    ..RequestPatch::default()
+                };
+                traffic.upsert(patch, 0);
+            }
+        }
+        answer(held.load, decision);
+        true
+    }
+}
+
+/// How long a request or a response waits for the agent before it goes on unchanged. A
+/// response has its network task wait with it.
+pub(crate) const HOLD: Duration = Duration::from_secs(60);
 
 /// A request the agent let go with changed headers: its method, its URL, the headers.
 type RequestEdit = (String, String, Vec<(String, String)>);
@@ -51,8 +149,9 @@ pub struct NetEdits {
     /// Header changes for a request the agent let go, by method and URL: the next
     /// such request to be sent takes them.
     requests: Mutex<Vec<RequestEdit>>,
-    /// The responses whose body waits for the agent, by the id the tools use.
-    responses: Mutex<HashMap<String, Sender<Decision>>>,
+    /// The responses whose body waits for the agent, by the id the tools use, each with
+    /// its status, which the page has already.
+    responses: Mutex<HashMap<String, (u16, Sender<Decision>)>>,
     next_response: AtomicU64,
 }
 
@@ -60,29 +159,37 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The `headers` HTTP can carry. One the agent mistyped is left out rather than failing the
+/// load.
+fn header_pairs(headers: &[(String, String)]) -> impl Iterator<Item = (HeaderName, HeaderValue)> {
+    headers.iter().filter_map(|(name, value)| {
+        let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+        Some((name, HeaderValue::from_str(value).ok()?))
+    })
+}
+
 fn set_headers(map: &mut HeaderMap, headers: &[(String, String)]) {
-    for (name, value) in headers {
-        // A header the agent mistyped is left out rather than failing the load.
-        let parsed = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        );
-        if let (Ok(name), Ok(value)) = parsed {
-            map.insert(name, value);
-        }
+    for (name, value) in header_pairs(headers) {
+        map.insert(name, value);
     }
+}
+
+/// The `headers` a tool gives for one message. Two of one name are two, as with the cookies
+/// a server sets.
+fn header_map(headers: &[(String, String)]) -> HeaderMap {
+    header_pairs(headers).collect()
 }
 
 /// Install the response stage and the request header changes on the network
 /// stack. Once, before the first page load.
-pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
+pub fn install_editors(
+    state: Arc<InterceptState>,
+    edits: Arc<NetEdits>,
+    headers_came: impl Fn(&str, &mut HeaderMap) + Send + Sync + 'static,
+) {
     let response_rule = {
         let state = state.clone();
-        move |url: &str| {
-            state
-                .matching_rule(url)
-                .filter(|rule| rule.stage == Stage::Response)
-        }
+        move |url: &str| state.matching_rule(url, Stage::Response)
     };
     let (for_headers, for_body) = (response_rule.clone(), response_rule);
     let (request_edits, held) = (edits.clone(), edits);
@@ -99,24 +206,29 @@ pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
                 .iter()
                 .position(|(m, u, _)| m == method.as_str() && u == url.as_str());
             if let Some(at) = found {
-                set_headers(headers, &waiting.remove(at).2);
+                // They take the place of what the page gave under their names.
+                headers.extend(header_map(&waiting.remove(at).2));
             }
             // The user's standing Match & Replace header rules, applied to every
             // outgoing request (live page loads and the Repeater's replays alike).
             set_headers(headers, &match_replace::header_edits(url.as_str()));
         }),
-        response_headers: Box::new(move |url, headers| match for_headers(url.as_str()) {
-            None => false,
-            Some(rule) => match rule.mode {
-                Mode::Log => false,
-                Mode::Block => true,
-                Mode::Modify => {
-                    set_headers(headers, &rule.modify_headers.unwrap_or_default());
-                    true
-                }
-            },
+        response_headers: Box::new(move |url, headers| {
+            let keep_back = match for_headers(url.as_str()) {
+                None => false,
+                Some(rule) => match rule.mode {
+                    Mode::Log => false,
+                    Mode::Block => true,
+                    Mode::Modify => {
+                        set_headers(headers, &rule.modify_headers.unwrap_or_default());
+                        true
+                    }
+                },
+            };
+            headers_came(url.as_str(), headers);
+            keep_back
         }),
-        response_body: Box::new(move |url, method, _status, _headers, body| {
+        response_body: Box::new(move |url, method, status, _headers, body| {
             let Some(rule) = for_body(url.as_str()) else {
                 return body;
             };
@@ -129,17 +241,19 @@ pub fn install_editors(state: Arc<InterceptState>, edits: Arc<NetEdits>) {
                     let n = held.next_response.fetch_add(1, Ordering::Relaxed) + 1;
                     let request_id = format!("servo-r{n}");
                     let (decide, decided) = channel();
-                    locked(&held.responses).insert(request_id.clone(), decide);
+                    locked(&held.responses).insert(request_id.clone(), (status, decide));
                     state.hold(PausedRequest {
+                        stage: Stage::Response,
                         request_id: request_id.clone(),
                         url: url.to_string(),
                         method: method.to_string(),
                         resource_type: "Other".to_owned(),
                     });
-                    let decision = decided.recv_timeout(RESPONSE_HOLD);
+                    let decision = decided.recv_timeout(HOLD);
                     locked(&held.responses).remove(&request_id);
                     state.release(&request_id);
                     match decision {
+                        // Its status is the one of the response, and it has no headers.
                         Ok(Decision::Fulfill { body, .. }) => body,
                         Ok(Decision::Fail) => Vec::new(),
                         Ok(Decision::Continue) | Err(_) => body,
@@ -180,7 +294,7 @@ pub fn on_load(
     let mut next_id = 0u64;
     move |tab, mut load| {
         // Notes of the engine for the app: the page sent no such headers.
-        load.request.headers.remove(FIRST_URL_HEADER);
+        let first = load.request.headers.remove(FIRST_URL_HEADER);
         let body = net::tap::take_body(&mut load.request.headers);
         let url = load.request.url.to_string();
         let resource_type = {
@@ -206,7 +320,8 @@ pub fn on_load(
         // the crawl's own report draws the same line. The strict fence of an
         // exploring scan holds the writes outside the scope too, and for the scan's
         // own requests WebSocket handshakes (their frames would never pass this
-        // hook) and destructive paths.
+        // hook) and destructive paths. The rules of the Scope editor hold for what an
+        // agent or a scan makes a page send, whatever the fences do.
         let page = load.request.referrer_url.as_ref().map(|page| page.as_str());
         let sender = fence::Sender {
             scan: fence::is_the_scans(tab, page),
@@ -216,16 +331,40 @@ pub fn on_load(
         if resource_type == "Document" && tab.is_some_and(fence::is_scan_tab) {
             fence::add_scan_page(&url);
         }
+        let leaves = load.request.is_for_main_frame;
+        if leaves {
+            held.leaves_page(tab);
+        }
         let method = load.request.method.as_str();
-        let reason = fence::hold_reason(method, &url)
+        let reason = fence::rule_hold_reason(tab, page, &url, sender, leaves)
+            .or_else(|| fence::hold_reason(method, &url))
             .or_else(|| fence::strict_hold_reason(&url, sender))
             .or_else(|| own_site_hold(method, &url, &load.request.headers, body.as_ref(), sender))
             // Its body is spent: whatever the rule says by now, it cannot be sent.
             .or_else(|| {
                 matches!(body, Some(PageBody::Unreadable)).then_some(fence::FenceReason::Mutation)
+            })
+            // IP-level backstop for what the hostname fence admitted: a scoped
+            // host must not resolve into ranges the network may never reach (DNS
+            // rebinding into the analyst's own network or cloud metadata).
+            // Loopback and lab hosts are exempt by name: reaching them is the
+            // point of a lab target.
+            .or_else(|| {
+                let judged = fence::is_fence_active()
+                    && !fence::is_loopback_host(&url)
+                    && !fence::is_lab_host(&url);
+                judged.then(|| ip_guard::block_reason(&url)).flatten()
             });
-        if let Some(reason) = reason {
-            fence::record_page_block(tab, load.request.method.as_str(), &url, reason);
+        if let Some(tab) = tab.filter(|_| leaves && reason.is_none()) {
+            fence::agent_page(tab, &url);
+        }
+        // A tool that fetches from this page cannot tell our 204 from an answer of the site.
+        let first = first.as_ref().and_then(|first| first.to_str().ok());
+        let stops = first.map(|first| stops_page_fetch(tab, first, &url, reason.is_some()));
+        if stops.unwrap_or(reason.is_some()) {
+            if let Some(reason) = reason {
+                fence::record_page_block(tab, load.request.method.as_str(), &url, reason);
+            }
             noted(None);
             let held_back = Decision::Fulfill {
                 status: 204,
@@ -234,43 +373,24 @@ pub fn on_load(
             };
             return answer(load, held_back);
         }
-        // IP-level backstop for what the hostname fence admitted: a scoped
-        // host must not resolve into ranges the network may never reach (DNS
-        // rebinding into the analyst's own network or cloud metadata).
-        // Loopback and lab hosts are exempt by name: reaching them is the
-        // point of a lab target.
-        if fence::is_fence_active()
-            && !fence::is_loopback_host(&url)
-            && !fence::is_lab_host(&url)
-            && let Some(reason) = ip_guard::block_reason(&url)
-        {
-            fence::record_page_block(tab, load.request.method.as_str(), &url, reason);
-            noted(None);
-            let held_back = Decision::Fulfill {
-                status: 204,
-                headers: held_id(&request_id),
-                body: Vec::new(),
-            };
-            return answer(load, held_back);
-        }
+        let queries = |bytes: &[u8]| own_send::is_graphql_query(&String::from_utf8_lossy(bytes));
+        let only_queries = matches!(&body, Some(PageBody::Read(bytes)) if queries(bytes));
         let goes = || {
-            let queries =
-                |bytes: &[u8]| own_send::is_graphql_query(&String::from_utf8_lossy(bytes));
-            if !matches!(&body, Some(PageBody::Read(bytes)) if queries(bytes)) {
+            if !only_queries {
                 fence::note_own_write(load.request.method.as_str(), &url, sender);
             }
         };
         // Dropping the load lets the request go to the network.
-        let Some(rule) = state.matching_rule(&url) else {
+        let Some(rule) = state.matching_rule(&url, Stage::Request) else {
             return goes();
         };
-        match (rule.mode, rule.stage, rule.replace_body) {
-            (_, Stage::Response, _) | (Mode::Log, ..) => goes(),
-            (Mode::Block, ..) => {
+        match (rule.mode, rule.replace_body) {
+            (Mode::Log, _) => goes(),
+            (Mode::Block, _) => {
                 noted(None);
                 answer(load, Decision::Fail);
             }
-            (Mode::Modify, _, Some(body)) => {
+            (Mode::Modify, Some(body)) => {
                 // No held id: the rule stands in for the server, and its row keeps no
                 // request body (the engine taps only what the fence held).
                 noted(Some(200));
@@ -281,15 +401,23 @@ pub fn on_load(
                 };
                 answer(load, fulfill);
             }
-            (Mode::Modify, _, None) => {
+            (Mode::Modify, None) => {
                 noted(None);
                 state.hold(PausedRequest {
+                    stage: Stage::Request,
                     request_id: request_id.clone(),
                     url,
                     method: load.request.method.to_string(),
                     resource_type,
                 });
-                held.borrow_mut().insert(request_id, (tab, load));
+                let waits = HeldLoad {
+                    load,
+                    tab,
+                    since: Instant::now(),
+                    left_at: None,
+                    sender: (!only_queries).then_some(sender),
+                };
+                held.loads.borrow_mut().insert(request_id, waits);
             }
         }
     }
@@ -387,12 +515,10 @@ pub fn answer(load: WebResourceLoad, decision: Decision) {
             headers,
             body,
         } => {
-            let mut map = HeaderMap::new();
-            set_headers(&mut map, &headers);
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             let reason = status.canonical_reason().unwrap_or_default();
             let response = response
-                .headers(map)
+                .headers(header_map(&headers))
                 .status_code(status)
                 .status_message(reason.as_bytes().to_vec());
             let mut intercepted = load.intercept(response);
@@ -414,7 +540,7 @@ pub struct AppIntercept {
 impl AppIntercept {
     fn decide(&self, request_id: &str, decision: Decision) -> BoxFuture<'_, Result<(), String>> {
         // A held response waits on a network thread and is answered from here.
-        if let Some(waiting) = locked(&self.edits.responses).remove(request_id) {
+        if let Some((_, waiting)) = locked(&self.edits.responses).remove(request_id) {
             let sent = waiting.send(decision);
             return Box::pin(async move {
                 sent.map_err(|_| "the response is no longer waiting".to_owned())
@@ -423,6 +549,27 @@ impl AppIntercept {
         let request_id = request_id.to_owned();
         self.browser
             .ask(|answer| Command::Decide(request_id, decision, answer))
+    }
+
+    /// Refuses to change more than the body of a held response: its status and its
+    /// headers went to the page before the body was read.
+    fn only_the_body(
+        &self,
+        request_id: &str,
+        status: Option<i64>,
+        headers: &Option<Vec<HeaderEntry>>,
+    ) -> Result<(), String> {
+        let Some(&(sent, _)) = locked(&self.edits.responses).get(request_id) else {
+            return Ok(());
+        };
+        let changes = status.is_some_and(|status| status != i64::from(sent))
+            || headers.as_ref().is_some_and(|headers| !headers.is_empty());
+        if !changes {
+            return Ok(());
+        }
+        Err(format!(
+            "{request_id} is a held response: the page has its status {sent} and its headers already, so only its body can change. Fulfill it with responseCode {sent} and without headers. An intercept_add rule with stage Response and modifyHeaders sets headers"
+        ))
     }
 }
 
@@ -441,6 +588,10 @@ impl InterceptEngine for AppIntercept {
             let what = "changing a paused request's URL, method or body";
             return Box::pin(async move { Err(unsupported(what)) });
         }
+        if let Err(refusal) = self.only_the_body(&request.request_id, None, &request.headers) {
+            return Box::pin(async move { Err(refusal) });
+        }
+        let mut queued = None;
         if let Some(headers) = &request.headers {
             // The request leaves under the same method and URL it was held with.
             let held = self.state.upgrade().and_then(|state| {
@@ -454,10 +605,20 @@ impl InterceptEngine for AppIntercept {
                     .iter()
                     .map(|header| (header.name.clone(), header.value.clone()))
                     .collect();
-                locked(&self.edits.requests).push((held.method, held.url, headers));
+                let edit: RequestEdit = (held.method, held.url, headers);
+                locked(&self.edits.requests).push(edit.clone());
+                queued = Some(edit);
             }
         }
-        self.decide(&request.request_id, Decision::Continue)
+        let decided = self.decide(&request.request_id, Decision::Continue);
+        Box::pin(async move {
+            let decided = decided.await;
+            // It went on without them: the next request there is not the one they are for.
+            if let (Err(_), Some(edit)) = (&decided, queued) {
+                locked(&self.edits.requests).retain(|waiting| *waiting != edit);
+            }
+            decided
+        })
     }
 
     fn fulfill_request<'a>(
@@ -469,6 +630,10 @@ impl InterceptEngine for AppIntercept {
             Some(Err(_)) => return Box::pin(async { Err("body is not base64".to_owned()) }),
             None => Vec::new(),
         };
+        let (status, headers) = (Some(request.response_code), &request.response_headers);
+        if let Err(refusal) = self.only_the_body(&request.request_id, status, headers) {
+            return Box::pin(async move { Err(refusal) });
+        }
         let fulfill = Decision::Fulfill {
             status: u16::try_from(request.response_code).unwrap_or(200),
             headers: tool_headers(request),
@@ -582,6 +747,60 @@ pub(crate) mod tests {
         )))
     }
 
+    #[test]
+    fn two_headers_of_one_name_are_both_set() {
+        let given = ["a=1", "b=2"].map(|value| ("Set-Cookie".to_owned(), value.to_owned()));
+        let mut page = HeaderMap::new();
+        set_headers(&mut page, &[("set-cookie".to_owned(), "old=1".to_owned())]);
+        page.extend(header_map(&given));
+        let values: Vec<_> = page.get_all("set-cookie").iter().collect();
+        assert_eq!(values, ["a=1", "b=2"]);
+    }
+
+    #[tokio::test]
+    async fn of_a_held_response_only_the_body_can_change() {
+        let (commands, _queue) = futures::channel::mpsc::unbounded();
+        let (wake, _wakes) = futures::channel::mpsc::unbounded();
+        let engine = AppIntercept {
+            browser: Arc::new(AppBrowser::new(commands, wake, Default::default())),
+            edits: Arc::default(),
+            state: Weak::new(),
+        };
+        let (decide, decided) = channel();
+        locked(&engine.edits.responses).insert("servo-r1".to_owned(), (404, decide));
+        let header = HeaderEntry {
+            name: "x-a".to_owned(),
+            value: "1".to_owned(),
+        };
+        let fulfill = |response_code, response_headers| FulfillRequest {
+            request_id: "servo-r1".to_owned(),
+            response_code,
+            response_headers,
+            body: Some(BASE64.encode("mine")),
+        };
+        let headers = Some(vec![header]);
+        for refused in [fulfill(500, None), fulfill(404, headers.clone())] {
+            let refusal = engine.fulfill_request(&refused).await.unwrap_err();
+            assert!(refusal.contains("its status 404"), "{refusal}");
+        }
+        let request = ContinueRequest {
+            request_id: "servo-r1".to_owned(),
+            headers,
+            ..Default::default()
+        };
+        assert!(engine.continue_request(&request).await.is_err());
+        // It still waits, and gets the body it can get.
+        assert!(decided.try_recv().is_err());
+        let done = engine
+            .fulfill_request(&fulfill(404, Some(Vec::new())))
+            .await;
+        assert_eq!(done, Ok(()));
+        assert!(matches!(
+            decided.try_recv(),
+            Ok(Decision::Fulfill { body, .. }) if body == b"mine"
+        ));
+    }
+
     #[tokio::test]
     async fn every_change_of_the_rules_drops_the_kept_pages() {
         use futures::StreamExt;
@@ -620,14 +839,23 @@ pub(crate) mod tests {
 
     const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+    /// The engine's channel counts its wait in whole milliseconds, so it ends up to one early.
+    #[track_caller]
+    fn waited_once(started: std::time::Instant) {
+        let waited = started.elapsed();
+        let early = std::time::Duration::from_millis(1);
+        assert!(waited + early >= WAIT && waited < WAIT * 5, "{waited:?}");
+    }
+
     /// The engine's read of a held request's body: up to its cap, every chunk, a page
-    /// that never answers and a closed stream. Run from the headless engine test, after
-    /// the engine started: a body chunk's shared memory reads Servo's options, which
-    /// the engine must be the first to set.
+    /// that never answers, one that takes too long and a closed stream. Run from the
+    /// headless engine test, after the engine started: a body chunk's shared memory reads
+    /// Servo's options, which the engine must be the first to set.
     pub(crate) async fn held_body_reads() {
         a_held_body_over_the_cap_is_cut_and_marked().await;
         a_held_body_reads_every_chunk_until_done().await;
         a_page_that_never_answers_gives_an_empty_body_after_the_wait().await;
+        a_page_that_drips_its_body_is_waited_for_once().await;
         a_closed_or_missing_stream_gives_an_empty_body_at_once().await;
     }
 
@@ -661,8 +889,22 @@ pub(crate) mod tests {
         let stream = page_body(|asked| (asked == 1).then(|| chunk(b"a".to_vec())).flatten());
         let read = net::request_interceptor::held_body(stream, WAIT).await;
         assert_eq!(read, (Vec::new(), false));
-        let waited = started.elapsed();
-        assert!(waited >= WAIT && waited < WAIT * 5, "{waited:?}");
+        waited_once(started);
+    }
+
+    async fn a_page_that_drips_its_body_is_waited_for_once() {
+        let started = std::time::Instant::now();
+        // Each chunk comes within the wait, and all of them take three times as long.
+        let stream = page_body(|asked| {
+            std::thread::sleep(WAIT / 4);
+            match asked {
+                1..=12 => chunk(b"a".to_vec()),
+                _ => Some(Some(net_traits::request::BodyChunkResponse::Done)),
+            }
+        });
+        let read = net::request_interceptor::held_body(stream, WAIT).await;
+        assert_eq!(read, (Vec::new(), false));
+        waited_once(started);
     }
 
     async fn a_closed_or_missing_stream_gives_an_empty_body_at_once() {

@@ -20,6 +20,8 @@ pub struct MemoryState {
     pub browsers: Vec<BrowserInfo>,
     /// The cookies each browser holds: (browser id, cookie).
     pub importable: Vec<(String, CookieRow)>,
+    /// The page the last cookie was set from.
+    pub last_set: Option<String>,
     /// The last import the panel asked for.
     pub last_import: Option<BrowserImportOptions>,
     /// An import never answers while this is set.
@@ -30,6 +32,8 @@ pub struct MemoryState {
     pub fail_storage: Option<String>,
     /// A read of a storage never answers while this is set.
     pub hold_storage: bool,
+    /// A read of the cookies never answers while this is set.
+    pub hold_cookies: bool,
     /// How often the cookies were read.
     pub cookie_reads: usize,
     /// The storages read so far, in order.
@@ -96,8 +100,11 @@ impl MemoryStorageHost {
 }
 
 impl StorageHost for MemoryStorageHost {
-    fn cookies(&self, _: &mut App) -> Call<CookieList> {
+    fn cookies(&self, cx: &mut App) -> Call<CookieList> {
         self.state.borrow_mut().cookie_reads += 1;
+        if self.state.borrow().hold_cookies {
+            return cx.spawn(async |_| std::future::pending().await);
+        }
         self.call(|state| CookieList {
             cookies: state.cookies.clone(),
             origin: state.origin.clone(),
@@ -107,6 +114,7 @@ impl StorageHost for MemoryStorageHost {
 
     fn cookie_set(&self, params: CookieSetParams, _: &mut App) -> Call<bool> {
         self.call(|state| {
+            state.last_set = params.url.clone();
             let host = |url: &String| url::Url::parse(url).ok()?.host_str().map(str::to_string);
             let Some(domain) = params.domain.or_else(|| params.url.as_ref().and_then(host)) else {
                 return false;

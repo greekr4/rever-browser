@@ -191,13 +191,13 @@ fn question_keys(purpose: ScanPurpose, target: &str) -> [&'static str; 4] {
 
 /// The host the question names, with its port when the address has one: a yes counts for
 /// that host and port only ([`crate::scan::ScanRun::allow_own_site`]).
-fn asked_host(asked: &str) -> String {
+pub(super) fn asked_host(asked: &str) -> String {
     let address = rever_core::address::normalize_address(asked);
     rever_scope::owned::owned_key(&address).unwrap_or_else(|| asked.to_owned())
 }
 
 /// A line of the question beside its prompt sign. It wraps in the box.
-fn question_text(text: impl Into<SharedString>) -> Div {
+pub(super) fn question_text(text: impl Into<SharedString>) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -474,6 +474,78 @@ impl Browser {
             );
         }
         Some(column)
+    }
+
+    /// A question as prompt lines in a log box: y is a yes, n and Enter are a no, and the two
+    /// locale keys say what each does. The page has one question at a time, which holds
+    /// `scan_ask_focus`.
+    pub(super) fn question_box(
+        &self,
+        lines: impl IntoIterator<Item = String>,
+        [yes_key, no_key]: [&'static str; 2],
+        answer: fn(&mut Self, bool, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let lang = SCAN_TAB_LANG;
+        let hover = rgb(CRT_HOVER);
+        let line = |glyph: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
+                .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
+        };
+        let key = |id: &'static str, label: &'static str, yes: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(5.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
+                .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| answer(this, yes, cx)))
+                .child(label)
+        };
+        let caret = div().flex_none().text_color(rgb(CRT_GREEN)).child("█");
+        div()
+            .id("scan-ask")
+            .track_focus(&self.scan_ask_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "y" => answer(this, true, cx),
+                    "n" | "enter" => answer(this, false, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(CRT_PANEL))
+            .text_size(px(11.0))
+            .children(lines.into_iter().enumerate().map(|(at, text)| {
+                line(if at == 0 { "»" } else { "$" })
+                    .items_start()
+                    .child(question_text(text))
+            }))
+            .child(
+                line("$")
+                    .child(key("scan-ask-yes", "y", true))
+                    .child(lang.t(yes_key))
+                    .child(key("scan-ask-no", "n", false))
+                    .child(lang.t(no_key))
+                    .child(caret),
+            )
+            .into_any_element()
     }
 
     pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -850,71 +922,13 @@ impl Browser {
             let host = asked_host(asked);
             let [host_key, explore_key, yes_key, no_key] =
                 question_keys(self.redteam_purpose, asked);
-            let line = |glyph: &'static str| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().flex_none().text_color(rgb(CRT_DIM)).child(mmss(0)))
-                    .child(div().flex_none().text_color(rgb(CRT_GREEN)).child(glyph))
-            };
-            let key = |id: &'static str, label: &'static str, yes: bool| {
-                div()
-                    .id(id)
-                    .flex_none()
-                    .px(px(5.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb(if yes { CRT_GREEN } else { CRT_EDGE }))
-                    .text_color(rgb(if yes { CRT_GREEN } else { CRT_FG }))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.answer_public_ask(yes, cx)
-                    }))
-                    .child(label)
-            };
-            let caret = div().flex_none().text_color(rgb(CRT_GREEN)).child("█");
-            div()
-                .id("scan-ask")
-                .track_focus(&self.scan_ask_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    match event.keystroke.key.as_str() {
-                        "y" => this.answer_public_ask(true, cx),
-                        "n" | "enter" => this.answer_public_ask(false, cx),
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                }))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(rgb(CRT_PANEL))
-                .text_size(px(11.0))
-                .child(
-                    line("»")
-                        .items_start()
-                        .child(question_text(lang.t(host_key).replace("{host}", &host))),
-                )
-                .child(
-                    line("$")
-                        .items_start()
-                        .child(question_text(lang.t(explore_key))),
-                )
-                .child(
-                    line("$")
-                        .child(key("scan-ask-yes", "y", true))
-                        .child(lang.t(yes_key))
-                        .child(key("scan-ask-no", "n", false))
-                        .child(lang.t(no_key))
-                        .child(caret),
-                )
-                .into_any_element()
+            let host = lang.t(host_key).replace("{host}", &host);
+            self.question_box(
+                [host, lang.t(explore_key).to_owned()],
+                [yes_key, no_key],
+                Self::answer_public_ask,
+                cx,
+            )
         });
         // The question stands where the log would.
         let log_section = if ask_section.is_some() {
@@ -940,6 +954,8 @@ impl Browser {
         } else {
             banner(total, api).into_any_element()
         };
+
+        let findings_section = if api { None } else { self.findings_section(cx) };
 
         // Fenced run with nothing found: say plainly that 0 is "fenced off", not clean.
         let red_team_scan = scan.is_some_and(|scan| scan.purpose() == ScanPurpose::RedTeam);
@@ -979,6 +995,8 @@ impl Browser {
             .flex_col()
             .items_center()
             .overflow_y_scroll()
+            .track_scroll(&self.scan_page_scroll)
+            .gap(px(14.0))
             .text_size(px(12.0))
             .font_family(MONO)
             .text_color(rgb(CRT_FG))
@@ -990,9 +1008,11 @@ impl Browser {
                     .child(banner_el)
                     .child(top)
                     .children(fence_notice)
-                    .children(actions)
-                    .children(log_section),
+                    .children(actions),
             )
+            // A child of its own, so that the page can scroll to it (`FINDINGS_PLACE`).
+            .children(findings_section.map(|section| setup_column().child(section)))
+            .children(log_section.map(|section| setup_column().child(section)))
             .into_any_element()
     }
     /// What a finished API scan offers: its HTML report, the two exports and its map,

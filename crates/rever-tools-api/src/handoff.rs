@@ -1,6 +1,8 @@
 //! Handing a tab to the user and back: who holds an agent tab, what an agent learns
 //! when it waits for the user, and the approvals the user gives one at a time.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::tool::{TabInfo, TabRef};
@@ -100,6 +102,19 @@ impl UserOutcome {
 /// on. The pill words it in the app's language, never with agent text.
 pub use rever_core::approval::ApprovalDetail;
 
+/// How long the user has to answer the pill.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The tab the owner is asked on: the one they are looking at. The question names
+/// the site below it, so any visible tab will do; a background tab never shows the
+/// pill. Not a tab the owner stopped the agent in.
+pub fn approval_tab(tabs: &[TabInfo]) -> Option<u32> {
+    tabs.iter()
+        .find(|tab| tab.active)
+        .filter(|tab| tab.control != Some(ControlState::Stopped))
+        .map(|tab| tab.number)
+}
+
 /// The user's answer to an approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Approval {
@@ -168,6 +183,9 @@ pub fn drive_target(tool: &str, args: &Value, takes_tab: bool, tabs: &[TabInfo])
     match tool {
         // Waiting is how an agent gets the tab back, so it is never refused.
         "browser_wait_for_user" => None,
+        // The app gives an armed answer to a dialog of the agent that armed it and to none
+        // of a tab the user holds, so it works in no tab yet.
+        "browser_handle_dialog" => None,
         "browser_tabs" => match args.get("action").and_then(Value::as_str) {
             Some("select" | "close") => named().or_else(|| {
                 args.get("index")
@@ -274,6 +292,16 @@ mod tests {
         }
     }
 
+    /// The user signs in on the shown tab. An agent works on in a tab of its own.
+    #[test]
+    fn an_answer_is_armed_while_the_user_holds_the_shown_tab() {
+        let args = json!({ "accept": true });
+        assert_eq!(
+            held_refusal("browser_handle_dialog", &args, false, &tabs()),
+            None
+        );
+    }
+
     #[test]
     fn closing_or_selecting_a_held_tab_is_refused() {
         for args in [
@@ -289,14 +317,9 @@ mod tests {
 
     #[test]
     fn a_tab_argument_the_tool_does_not_read_never_moves_the_target() {
-        // set_viewport and browser_handle_dialog act on the shown tab (t3, held).
+        // set_viewport acts on the shown tab (t3, held).
         let elsewhere = json!({ "tab": "t5" });
-        for tool in ["set_viewport", "browser_handle_dialog"] {
-            assert!(
-                held_refusal(tool, &elsewhere, false, &tabs()).is_some(),
-                "{tool}"
-            );
-        }
+        assert!(held_refusal("set_viewport", &elsewhere, false, &tabs()).is_some());
         // A tool that reads `tab` acts on t5, which the agent holds.
         assert_eq!(
             held_refusal("browser_snapshot", &elsewhere, true, &tabs()),

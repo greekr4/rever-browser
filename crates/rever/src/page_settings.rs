@@ -1,6 +1,14 @@
 //! The page-facing settings of the app menu: the page's color scheme, whether pages may
 //! show notifications, and the page source view.
 
+use rever_core::kept_list::KeptList;
+use rever_scope::match_replace::MatchReplaceRule;
+use rever_scope::scope_rules::ScopeRules;
+use rever_ui_kit::i18n::Lang;
+use rever_ui_state::Storage;
+use rever_ui_state::storage::keep_unread;
+use serde_json::Value;
+
 /// The color scheme pages are told to use, apart from the app's own theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PageTheme {
@@ -64,6 +72,56 @@ pub(crate) const PANEL_DOCK_KEY: &str = "rever.panelDock";
 pub(crate) const SCOPE_KEY: &str = "rever.scope";
 /// The Match & Replace rules, as JSON of `Vec<rever_scope::match_replace::MatchReplaceRule>`.
 pub(crate) const MATCH_REPLACE_KEY: &str = "rever.matchReplace";
+
+/// The saved Match & Replace rules, and those of them that cannot be read: the next save has
+/// them too. A value that is no list is kept beside the next one.
+pub(crate) fn saved_match_replace(storage: &dyn Storage) -> (Vec<MatchReplaceRule>, KeptList) {
+    let stored = storage.get(MATCH_REPLACE_KEY).unwrap_or_default();
+    match serde_json::from_str(&stored) {
+        Ok(Value::Array(rules)) => KeptList::read(rules),
+        _ => {
+            keep_unread(storage, MATCH_REPLACE_KEY, &stored);
+            Default::default()
+        }
+    }
+}
+
+/// The saved scope, and whether all of it could be read ([`ScopeRules::from_saved`]). One
+/// with anything in it that cannot be read is kept beside the next one.
+pub(crate) fn saved_scope(storage: &dyn Storage) -> Option<(ScopeRules, bool)> {
+    let mut stored = storage.get(SCOPE_KEY);
+    // A scope may have been in a settings file that could not be read. What is saved for it
+    // is no scope either, so that the next starts, with a new file, do not find an empty one.
+    if stored.is_none() && storage.opened_unreadable() {
+        let lost = "null";
+        if let Err(error) = storage.set(SCOPE_KEY, lost) {
+            eprintln!("rever: {SCOPE_KEY} was not saved: {error}");
+        }
+        stored = Some(lost.to_owned());
+    }
+    let stored = stored?;
+    let (rules, whole) = ScopeRules::from_saved(&stored);
+    if !whole {
+        keep_unread(storage, SCOPE_KEY, &stored);
+    }
+    Some((rules, whole))
+}
+
+/// The language picked in the menu. Without one it is the system's.
+pub(crate) const LANG_KEY: &str = "rever.lang";
+
+pub(crate) fn lang_name(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "en",
+        Lang::Ko => "ko",
+    }
+}
+
+pub(crate) fn lang_from(stored: Option<&str>) -> Option<Lang> {
+    [Lang::En, Lang::Ko]
+        .into_iter()
+        .find(|lang| stored == Some(lang_name(*lang)))
+}
 
 /// The memory and frame-rate readout stays hidden until the user turns it on.
 pub(crate) fn show_memory_on(stored: Option<&str>) -> bool {
@@ -145,7 +203,81 @@ pub(crate) fn view_source_page(url: &str, source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rever_ui_state::MemoryStorage;
+    use serde_json::json;
+
     use super::*;
+
+    /// One such rule once turned the others off, and the next save wrote over them all.
+    #[test]
+    fn a_rule_that_cannot_be_read_stays_and_the_others_apply() {
+        let storage = MemoryStorage::new();
+        let rule = json!({
+            "enabled": true, "kind": "header", "pattern": "x-a", "replacement": "1", "url_filter": ""
+        });
+        let newer = json!({ "enabled": true, "kind": "body", "pattern": "secret", "count": 2 });
+        let list = json!([newer, rule]);
+        storage.set(MATCH_REPLACE_KEY, &list.to_string()).unwrap();
+        let (rules, kept) = saved_match_replace(&storage);
+        assert_eq!((rules.len(), rules[0].pattern.as_str()), (1, "x-a"));
+        assert_eq!(kept.unread(), ["secret"]);
+        assert_eq!(json!(kept.write(&rules).unwrap()), list);
+        assert_eq!(storage.get("rever.matchReplace.unread-1"), None);
+    }
+
+    #[test]
+    fn rules_and_a_scope_that_cannot_be_read_at_all_are_kept_beside_the_next_ones() {
+        let storage = MemoryStorage::new();
+        assert!(saved_match_replace(&storage).0.is_empty() && saved_scope(&storage).is_none());
+        let rules = r#"{"version":2,"rules":[]}"#;
+        let scope = r#"{"include":[{"host":"a.test"}],"exclude":[]}"#;
+        storage.set(MATCH_REPLACE_KEY, rules).unwrap();
+        storage.set(SCOPE_KEY, scope).unwrap();
+        assert!(saved_match_replace(&storage).0.is_empty());
+        let (read, whole) = saved_scope(&storage).unwrap();
+        assert!(!whole && !read.contains("https://a.test/"));
+        let kept = |key: &str| storage.get(&format!("{key}.unread-1"));
+        assert_eq!(kept(MATCH_REPLACE_KEY).as_deref(), Some(rules));
+        assert_eq!(kept(SCOPE_KEY).as_deref(), Some(scope));
+    }
+
+    #[test]
+    fn an_entry_of_the_saved_scope_that_cannot_be_read_leaves_the_others() {
+        let rules = |include: &[&str], exclude: &[&str]| {
+            let list = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect();
+            let (include, exclude) = (list(include), list(exclude));
+            ScopeRules { include, exclude }
+        };
+        for (stored, mut read) in [
+            (
+                json!({ "include": ["a.test", { "host": "b.test" }], "exclude": [7, "a.test/logout"] }),
+                (rules(&["a.test"], &["a.test/logout"]), false),
+            ),
+            // One list is another thing, or is not there.
+            (
+                json!({ "include": ["a.test"], "exclude": "a.test/logout" }),
+                (rules(&["a.test"], &[]), false),
+            ),
+            (json!({ "exclude": [] }), (rules(&[], &[]), false)),
+            (json!(["a.test"]), (rules(&[], &[]), false)),
+            // What the user saved empty was read.
+            (
+                json!({ "include": [], "exclude": [] }),
+                (rules(&[], &[]), true),
+            ),
+        ] {
+            let storage = MemoryStorage::new();
+            storage.set(SCOPE_KEY, &stored.to_string()).unwrap();
+            let whole = read.1;
+            if !whole {
+                // For what could not be read.
+                read.0.include.push(String::new());
+            }
+            assert_eq!(saved_scope(&storage), Some(read), "{stored}");
+            let kept = storage.get("rever.scope.unread-1");
+            assert_eq!(kept, (!whole).then(|| stored.to_string()));
+        }
+    }
 
     #[test]
     fn page_theme_cycles_auto_light_dark() {
@@ -169,6 +301,15 @@ mod tests {
         }
         assert_eq!(PageTheme::from_name(Some("sepia")), PageTheme::Auto);
         assert_eq!(PageTheme::from_name(None), PageTheme::Auto);
+    }
+
+    #[test]
+    fn the_language_picked_is_read_back() {
+        for lang in [Lang::En, Lang::Ko] {
+            assert_eq!(lang_from(Some(lang_name(lang))), Some(lang));
+        }
+        assert_eq!(lang_from(Some("fr")), None);
+        assert_eq!(lang_from(None), None);
     }
 
     #[test]

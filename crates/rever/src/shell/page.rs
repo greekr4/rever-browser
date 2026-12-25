@@ -22,6 +22,7 @@ use servo::{
 };
 
 use crate::app::{Browser, PageFrame, page_area};
+use crate::engine::{Engine, TabId};
 
 impl Browser {
     pub(super) fn page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -225,15 +226,19 @@ impl Browser {
             .rounded(px(8.0))
             .shadow_md()
             .text_size(px(13.0))
-            .child(div().text_color(theme.text).child("Pick a color (#rrggbb)"))
+            .child(
+                div()
+                    .text_color(theme.text)
+                    .child(self.lang.t("page.pickColor")),
+            )
             .child(input)
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(button("Cancel", false, false, cx))
-                    .child(button("OK", true, true, cx)),
+                    .child(button(self.lang.t("common.cancel"), false, false, cx))
+                    .child(button(self.lang.t("common.ok"), true, true, cx)),
             );
         let backdrop = div()
             .id("color-backdrop")
@@ -354,8 +359,8 @@ impl Browser {
                     .flex()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(button("Cancel", false, false, cx))
-                    .child(button("OK", true, true, cx)),
+                    .child(button(self.lang.t("common.cancel"), false, false, cx))
+                    .child(button(self.lang.t("common.ok"), true, true, cx)),
             );
         let backdrop = div()
             .id("prompt-backdrop")
@@ -609,10 +614,10 @@ impl EntityInputHandler for Browser {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         // The input method gave up the composition: what was composed stays.
-        let form = self.engine.ime_is_form_control();
+        let form = self.engine.ime_is_form_control(self.active_id());
         let steps = plan_unmark(form, &mut self.composing);
         self.hide_preedit(cx);
-        self.run_ime(steps);
+        run_ime(&self.engine, self.active_id(), steps);
     }
 
     fn replace_text_in_range(
@@ -623,10 +628,10 @@ impl EntityInputHandler for Browser {
         cx: &mut Context<Self>,
     ) {
         self.user_touched_page(cx);
-        let form = self.engine.ime_is_form_control();
+        let form = self.engine.ime_is_form_control(self.active_id());
         let steps = plan_commit(form, &mut self.composing, text);
         self.hide_preedit(cx);
-        self.run_ime(steps);
+        run_ime(&self.engine, self.active_id(), steps);
     }
 
     fn replace_and_mark_text_in_range(
@@ -637,9 +642,10 @@ impl EntityInputHandler for Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let form = self.engine.ime_is_form_control();
+        self.composing_in = self.active_id();
+        let form = self.engine.ime_is_form_control(self.composing_in);
         let steps = plan_marked(form, &mut self.composing, text);
-        self.run_ime(steps);
+        run_ime(&self.engine, self.composing_in, steps);
         // A contenteditable cannot show what is being composed: draw it at its caret.
         self.locate_preedit(window, cx);
     }
@@ -667,33 +673,37 @@ impl EntityInputHandler for Browser {
 }
 
 impl Browser {
-    fn compose(&self, state: CompositionState, data: &str) {
-        let event = CompositionEvent {
-            state,
-            data: data.to_owned(),
-        };
-        self.engine.input(
-            self.active_id(),
-            InputEvent::Ime(ImeEvent::Composition(event)),
-        );
+    /// Another tab is shown now: what the input method was still composing stays in the
+    /// tab it was typed in, and the next key starts anew.
+    pub(crate) fn finish_composing(&mut self, cx: &mut Context<Self>) {
+        let form = self.engine.ime_is_form_control(self.composing_in);
+        let steps = plan_unmark(form, &mut self.composing);
+        if steps.is_empty() {
+            return;
+        }
+        run_ime(&self.engine, self.composing_in, steps);
+        // Not from here: an input method that answers needs the app, which is in use now.
+        cx.spawn(async |_, _| discard_marked_text()).detach();
     }
+}
 
-    /// Carry out the steps an input-method callback planned (see [`plan_marked`]).
-    fn run_ime(&self, steps: Vec<ImeStep>) {
-        let tab = self.active_id();
-        for step in steps {
-            match step {
-                ImeStep::Compose(state, data) => self.compose(state, &data),
-                // The committed text goes in as characters: a plain `Key::Character`
-                // becomes an `InsertText` editing action, which inserts into both a
-                // `contenteditable` host and a native text control.
-                ImeStep::Insert(text) => {
-                    for ch in text.chars() {
-                        for state in [KeyState::Down, KeyState::Up] {
-                            let key = Key::Character(ch.to_string());
-                            let event = KeyboardEvent::from_state_and_key(state, key);
-                            self.engine.input(tab, InputEvent::Keyboard(event));
-                        }
+/// Carry out in `tab` the steps an input-method callback planned (see [`plan_marked`]).
+pub(crate) fn run_ime(engine: &Engine, tab: TabId, steps: Vec<ImeStep>) {
+    for step in steps {
+        match step {
+            ImeStep::Compose(state, data) => {
+                let event = CompositionEvent { state, data };
+                engine.input(tab, InputEvent::Ime(ImeEvent::Composition(event)));
+            }
+            // The committed text goes in as characters: a plain `Key::Character`
+            // becomes an `InsertText` editing action, which inserts into both a
+            // `contenteditable` host and a native text control.
+            ImeStep::Insert(text) => {
+                for ch in text.chars() {
+                    for state in [KeyState::Down, KeyState::Up] {
+                        let key = Key::Character(ch.to_string());
+                        let event = KeyboardEvent::from_state_and_key(state, key);
+                        engine.input(tab, InputEvent::Keyboard(event));
                     }
                 }
             }
@@ -703,7 +713,7 @@ impl Browser {
 
 /// One thing an input-method callback asks rever to do.
 #[derive(Debug, PartialEq, Eq)]
-enum ImeStep {
+pub(crate) enum ImeStep {
     /// Forward a composition event (start / update / end) to the engine, for a native
     /// text control where the engine composes text.
     Compose(CompositionState, String),
@@ -716,7 +726,11 @@ enum ImeStep {
 /// composition; otherwise it is a `contenteditable` editing host, where the engine does
 /// not, so the preedit is only buffered (for [`marked_text_range`](EntityInputHandler::marked_text_range))
 /// and nothing is inserted until the input method commits.
-fn plan_marked(form_control: bool, composing: &mut Option<String>, text: &str) -> Vec<ImeStep> {
+pub(crate) fn plan_marked(
+    form_control: bool,
+    composing: &mut Option<String>,
+    text: &str,
+) -> Vec<ImeStep> {
     if !form_control {
         *composing = (!text.is_empty()).then(|| text.to_owned());
         return Vec::new();
@@ -739,7 +753,11 @@ fn plan_marked(form_control: bool, composing: &mut Option<String>, text: &str) -
 }
 
 /// Plan an "insert text" (commit) callback: the input method committed `text`.
-fn plan_commit(form_control: bool, composing: &mut Option<String>, text: &str) -> Vec<ImeStep> {
+pub(crate) fn plan_commit(
+    form_control: bool,
+    composing: &mut Option<String>,
+    text: &str,
+) -> Vec<ImeStep> {
     let preedit = composing.take();
     if form_control && let Some(preedit) = preedit {
         let mut steps = Vec::new();
@@ -758,7 +776,7 @@ fn plan_commit(form_control: bool, composing: &mut Option<String>, text: &str) -
 
 /// Plan an "unmark text" callback: the input method keeps what it had without an explicit
 /// commit (e.g. focus moved away mid-composition).
-fn plan_unmark(form_control: bool, composing: &mut Option<String>) -> Vec<ImeStep> {
+pub(crate) fn plan_unmark(form_control: bool, composing: &mut Option<String>) -> Vec<ImeStep> {
     match composing.take() {
         None => Vec::new(),
         Some(text) if form_control => vec![ImeStep::Compose(CompositionState::End, text)],
@@ -799,6 +817,26 @@ fn input_method_active() -> bool {
 fn input_method_active() -> bool {
     false
 }
+
+/// Have the input method forget what it is composing: it would go on with it at the next
+/// key, in whatever has the focus then.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc 0.2's macros test a cfg newer compilers do not know.
+fn discard_marked_text() {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    // SAFETY: plain AppKit calls on the main thread; the returned pointer is checked before
+    // use. It is null while the app is not in front, and `msg_send!` makes a reference of it.
+    unsafe {
+        let context: *mut Object = msg_send![class!(NSTextInputContext), currentInputContext];
+        if !context.is_null() {
+            let _: () = msg_send![context, discardMarkedText];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn discard_marked_text() {}
 
 /// Whether `keystroke` types a character, as opposed to a shortcut or a key such as
 /// Enter that the page handles itself.
@@ -876,9 +914,72 @@ fn device_offset(position: Point<Pixels>, origin: Point<Pixels>, scale: f32) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::engine::tests::{Headless, answers, first_read};
     use crate::shell::preedit::{Caret, Preedit};
+
+    /// No window has the keys here, as in the app while another one is in front.
+    #[test]
+    fn without_an_input_method_nothing_is_discarded() {
+        discard_marked_text();
+    }
+
+    /// Called by the one test that starts Servo. A tab in the back keeps the focus in its
+    /// field, which says nothing of what is typed in the tab in front.
+    pub(crate) fn hangul_goes_to_the_tab_it_was_typed_in(page: &mut Headless) {
+        const PAGE: &str = "<!doctype html><input id=field><div id=editor contenteditable></div>\
+            <script>window.first = 'loaded'</script>";
+        const TEXT: &str = "document.getElementById('field').value + '|' \
+            + document.getElementById('editor').textContent";
+        let open = |page: &mut Headless| {
+            page.open(PAGE);
+            assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+            page.tab
+        };
+        let mark = |page: &Headless, composing: &mut Option<String>, text: &str| {
+            let form = page.engine.ime_is_form_control(page.tab);
+            run_ime(&page.engine, page.tab, plan_marked(form, composing, text));
+        };
+        let mut composing = None;
+
+        let back = open(page);
+        page.evaluate("document.getElementById('field').focus()");
+        assert!(
+            page.spin(|page| page.engine.ime_is_form_control(back)),
+            "no field took the focus"
+        );
+        let front = open(page);
+        page.evaluate(
+            "const editor = document.getElementById('editor'); editor.focus();\
+            getSelection().collapse(editor, 0)",
+        );
+        mark(page, &mut composing, "하");
+        mark(page, &mut composing, "한");
+        let form = page.engine.ime_is_form_control(front);
+        let steps = plan_commit(form, &mut composing, "한");
+        run_ime(&page.engine, front, steps);
+        answers(page, TEXT, "|한").unwrap();
+
+        // Left while composing: it is finished where it was typed.
+        page.tab = back;
+        mark(page, &mut composing, "글");
+        answers(page, TEXT, "글|").unwrap();
+        page.tab = front;
+        let form = page.engine.ime_is_form_control(back);
+        run_ime(&page.engine, back, plan_unmark(form, &mut composing));
+        mark(page, &mut composing, "자");
+        let form = page.engine.ime_is_form_control(front);
+        let steps = plan_commit(form, &mut composing, "자");
+        run_ime(&page.engine, front, steps);
+        answers(page, TEXT, "|한자").unwrap();
+        // It was finished there: what is typed next follows it and does not replace it.
+        page.tab = back;
+        mark(page, &mut composing, "자");
+        answers(page, TEXT, "글자|").unwrap();
+        page.engine.close(front);
+        page.engine.close(back);
+    }
 
     #[test]
     fn opens_only_web_link_under_pointer_in_new_tab() {

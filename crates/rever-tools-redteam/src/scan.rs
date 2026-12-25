@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rever_scope::fence::is_loopback_host;
+use rever_scope::scope::rule_block;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -156,6 +157,10 @@ impl Tool for RedteamStart {
             }
             let start = args.get("start").and_then(Value::as_bool) == Some(true);
             let autostart = start && is_loopback_host(url);
+            // Nobody presses Start for this one, so the rules of the user hold for its target.
+            if autostart && let Some(block) = rule_block(url) {
+                return err(block);
+            }
             let intensity = text(&args, "intensity").unwrap_or("readonly");
             let mut payload = json!({
                 "url": url,
@@ -314,6 +319,28 @@ mod tests {
             );
             assert_eq!(seen.lock().unwrap()[0].1["autostart"], true, "{url}");
         }
+    }
+
+    /// Nobody presses Start for a scan of this computer, so an agent cannot scan past the
+    /// rules of the user.
+    #[tokio::test]
+    async fn an_agent_starts_no_scan_of_an_address_the_user_excluded() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _serial = crate::testing::isolated();
+        // A port no other test of this process uses.
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["localhost:4917/admin*".to_owned()],
+        });
+        let (ctx, seen) = listening(Ok(json!({ "phase": "running" })));
+        let mut started = Vec::new();
+        for path in ["admin", "shop"] {
+            let args = json!({ "url": format!("http://127.0.0.1:4917/{path}"), "start": true });
+            started.push(!run(&ctx, args).await.0);
+        }
+        clear_rules();
+        assert_eq!(started, [false, true]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

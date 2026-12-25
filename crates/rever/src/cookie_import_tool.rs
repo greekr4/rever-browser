@@ -7,10 +7,11 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
+use regex::Regex;
 use rever_cookie_import::{Browser as Source, ImportError, ImportSummary, KeySource};
-use rever_core::traffic::ConsoleEntry;
+use rever_core::traffic::{ConsoleEntry, Headers, StoredRequest};
 use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{BoxFuture, Browser, Cookie, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -21,6 +22,9 @@ use crate::storage_host::{engine_cookie, import_target};
 
 /// The one line an agent passes on when macOS kept Rever out of the browser's files.
 const FDA_HINT: &str = "Turn on Rever Browser in System Settings > Privacy & Security > Full Disk Access, then try again.";
+
+/// Why cookies stayed as they were. Said beside a `keptNewer` that is not 0.
+const KEPT_NOTE: &str = "keptNewer counts cookies that were not imported: Rever holds its own, which ends later, and nothing shows that the user was signed out when it was set. If the tab is still signed out, clear_site_data takes them away (Rever asks the user first), and then a second import brings all of them.";
 
 /// What one of Rever's own agents gets back.
 const IN_APP_REFUSAL: &str = "import_browser_cookies is for agents outside Rever. Ask the user to use Import from your browser in Rever.";
@@ -73,7 +77,7 @@ struct Count {
     imported: u64,
     /// Expired, undecryptable, refused by the engine or kept newer.
     skipped: u64,
-    /// Of `skipped`: Rever already held a newer cookie of that name.
+    /// Of `skipped`: the ones [`apply`] left to Rever's own cookie.
     kept_newer: u64,
 }
 
@@ -187,14 +191,8 @@ fn read(
     )
 }
 
-/// Whether Rever already holds this cookie (same name, path and domain) with an
-/// expiry no earlier than the imported one's; a session cookie counts as latest.
-// shortcut: the engine gives no creation time, so the expiry stands in for age;
-// compare creation times once Servo's jar exposes them.
-async fn kept_newer(engine: &dyn Browser, url: &str, cookie: &Cookie) -> bool {
-    let Ok(held) = engine.cookies(url).await else {
-        return false;
-    };
+/// The cookie Rever holds in the place of `cookie`: same name, path and domain.
+async fn held_for(engine: &dyn Browser, url: &str, cookie: &Cookie) -> Option<Cookie> {
     let url_host = url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
@@ -207,18 +205,87 @@ async fn kept_newer(engine: &dyn Browser, url: &str, cookie: &Cookie) -> bool {
             domain
         }
     };
-    let latest = |cookie: &Cookie| cookie.expires.unwrap_or(f64::INFINITY);
-    held.iter().any(|stored| {
+    let held = engine.cookies(url).await.ok()?;
+    held.into_iter().find(|stored| {
         stored.name == cookie.name
             && stored.path == cookie.path
             && domain_of(stored) == domain_of(cookie)
-            && latest(stored) >= latest(cookie)
     })
 }
 
-/// Put the cookies of the requested sites into Rever's jar and count them per site.
+/// Whether Rever's cookie is known to be newer. A session cookie has no date that says so.
+// shortcut: the engine gives no creation time, so the end date stands in for age;
+// compare creation times once Servo's jar exposes them.
+fn is_newer(held: &Cookie, cookie: &Cookie) -> bool {
+    matches!((held.expires, cookie.expires), (Some(held), Some(theirs)) if held > theirs)
+}
+
+/// Whether `visit` signs a user in: it sends a password, or comes back from the site where
+/// the user has the account.
+fn signs_in(visit: &StoredRequest) -> bool {
+    static PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+        // The name of a field, before what ends it in JSON, in a form and in a form of parts.
+        Regex::new(r#"(?i)(?:passw(?:or)?d|pass|pwd|pw|otp)(?:"|\]?=|%5D=)"#)
+            .expect("constant pattern")
+    });
+    let sent = visit.request_text();
+    let has = |key: &str| {
+        ["?", "&"]
+            .iter()
+            .any(|at| visit.url.contains(&format!("{at}{key}=")))
+    };
+    visit.status.is_none_or(|status| status < 400)
+        && (sent.is_some_and(|sent| PASSWORD.is_match(&sent))
+            || (has("code") && has("state"))
+            || has("ticket"))
+}
+
+/// Whether the user was signed in when `site` gave Rever its cookie `held`, as far as the
+/// traffic of this run tells. `visits` are the newest first: the cookie is followed back from
+/// value to value, to a sign-in or to the visit that got it without sending one.
+fn set_signed_in(visits: &[Arc<StoredRequest>], site: &str, held: &Cookie) -> Option<bool> {
+    let value = |headers: &Option<Headers>, header: &str| -> Option<String> {
+        let mut lines = headers.iter().flatten();
+        let (_, lines) = lines.find(|(key, _)| key.eq_ignore_ascii_case(header))?;
+        // A line for each cookie that is set, and all that are sent in one.
+        let mut pairs = lines.lines().flat_map(|line| {
+            let all = if header == "cookie" { usize::MAX } else { 1 };
+            line.split(';').take(all)
+        });
+        pairs.find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name.trim() == held.name).then(|| value.trim().to_owned())
+        })
+    };
+    let mut current = held.value.clone();
+    for visit in visits {
+        let host = visit.host.split(':').next().unwrap_or_default();
+        // A row of the hook alone has no cookies, also when some were sent.
+        if visit.seen_by_the_hook_only() || !in_domain(host, site) {
+            continue;
+        }
+        let sent = value(&visit.request_headers, "cookie");
+        let gave = value(&visit.response_headers, "set-cookie").as_ref() == Some(&current);
+        if (gave || sent.as_ref() == Some(&current)) && signs_in(visit) {
+            return Some(true);
+        }
+        if gave {
+            current = match sent {
+                Some(before) => before,
+                None => return Some(false),
+            };
+        }
+    }
+    None
+}
+
+/// Put the cookies of the requested sites into Rever's jar and count them per site. The user
+/// asked for the login of the other browser, so a cookie of Rever stays only when it is known
+/// to be newer and nothing says that the user was signed out when it was set. `visits` is the
+/// traffic of this run, the newest first.
 async fn apply(
     engine: &dyn Browser,
+    visits: &[Arc<StoredRequest>],
     request: &Request,
     read: Result<ImportSummary, ImportError>,
 ) -> Result<Report, ImportError> {
@@ -250,22 +317,41 @@ async fn apply(
             count.skipped += 1;
         }
     }
-    for cookie in summary.cookies {
+    for count in &mut counts {
+        let mut cookies = Vec::new();
         // The reader filters by substring, so a lookalike site can come back.
-        let Some(count) = counts
-            .iter_mut()
-            .find(|count| in_domain(&cookie.host, &count.domain))
-        else {
-            continue;
+        for cookie in summary.cookies.iter().cloned() {
+            if in_domain(&cookie.host, &count.domain) {
+                let host = cookie.host.trim_start_matches('.').to_ascii_lowercase();
+                let (url, cookie) = import_target(&engine_cookie(cookie));
+                let held = held_for(engine, &url, &cookie).await;
+                cookies.push((host, url, cookie, held));
+            }
+        }
+        // A sign-in brings a cookie that scripts cannot read. A host that gets such a one from
+        // the other browser and has none from Rever does not know the user here.
+        let lacking = cookies
+            .iter()
+            .filter(|(.., cookie, held)| cookie.http_only && held.is_none());
+        let lacking: Vec<String> = lacking.map(|(host, ..)| host.clone()).collect();
+        let lacks = |host: &str| {
+            let sent_to = |from: &String| host == from || host.ends_with(&format!(".{from}"));
+            lacking.iter().any(sent_to)
         };
-        let (url, cookie) = import_target(&engine_cookie(cookie));
-        if kept_newer(engine, &url, &cookie).await {
-            count.skipped += 1;
-            count.kept_newer += 1;
-        } else if engine.set_cookie(&url, cookie).await.is_ok() {
-            count.imported += 1;
-        } else {
-            count.skipped += 1;
+        for (host, url, cookie, held) in cookies {
+            let stays = held
+                .filter(|held| is_newer(held, &cookie))
+                .is_some_and(|held| {
+                    set_signed_in(visits, &count.domain, &held).unwrap_or_else(|| !lacks(&host))
+                });
+            if stays {
+                count.skipped += 1;
+                count.kept_newer += 1;
+            } else if engine.set_cookie(&url, cookie).await.is_ok() {
+                count.imported += 1;
+            } else {
+                count.skipped += 1;
+            }
         }
     }
     Ok(Report {
@@ -307,6 +393,9 @@ fn report_json(request: &Request, report: &Report) -> Value {
     if report.fda_missing {
         out["hint"] = json!(FDA_HINT);
     }
+    if report.counts.iter().any(|count| count.kept_newer > 0) {
+        out["note"] = json!(KEPT_NOTE);
+    }
     out
 }
 
@@ -328,8 +417,12 @@ fn log_lines(request: &Request, outcome: &Result<Report, ImportError>) -> Vec<St
                 } else {
                     "cookies"
                 };
+                let kept = match count.kept_newer {
+                    0 => String::new(),
+                    kept => format!(", kept {kept} that Rever has newer"),
+                };
                 format!(
-                    "Imported {} {noun} for {} from {from} {by}",
+                    "Imported {} {noun} for {} from {from}{kept} {by}",
                     count.imported, count.domain
                 )
             })
@@ -400,7 +493,12 @@ impl Tool for ImportBrowserCookies {
             })
             .await
             .unwrap_or_else(|error| Err(ImportError::DbUnreadable(error.to_string())));
-            let outcome = apply(ctx.browser.as_ref(), &request, read).await;
+            let visits = ctx
+                .traffic
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .live_snapshot();
+            let outcome = apply(ctx.browser.as_ref(), &visits, &request, read).await;
             let ts = crate::app::now_ms();
             {
                 let mut traffic = ctx
@@ -434,6 +532,7 @@ impl Tool for ImportBrowserCookies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rever_core::traffic::{RequestPatch, TrafficStore};
     use rever_tools_api::caller::as_external;
     use std::path::PathBuf;
     use std::process::Command;
@@ -574,7 +673,7 @@ mod tests {
     }
 
     async fn run(home: &Home, request: &Request, jar: &Jar) -> Result<Report, ImportError> {
-        apply(jar, request, read(&home.0, request, &NoKey)).await
+        apply(jar, &[], request, read(&home.0, request, &NoKey)).await
     }
 
     /// Every text a call leaves behind: the result or its error, and the console lines.
@@ -805,24 +904,157 @@ mod tests {
         let set = jar.set.lock().unwrap();
         let names: Vec<&str> = set.iter().map(|(_, cookie)| cookie.name.as_str()).collect();
         assert_eq!(names, ["NID_SES"]);
+        let told = report_json(&request(&["naver.com"]), &report);
+        assert_eq!(told["domains"][0]["keptNewer"], 1);
+        assert_eq!(told["note"], KEPT_NOTE);
         assert_eq!(
-            report_json(&request(&["naver.com"]), &report)["domains"][0]["keptNewer"],
-            1
+            log_lines(&request(&["naver.com"]), &Ok(report)),
+            [
+                "Imported 1 cookie for naver.com from Chrome, kept 1 that Rever has newer (requested by an agent)"
+            ]
         );
     }
 
-    #[tokio::test]
-    async fn a_rever_session_cookie_is_kept() {
-        let home = naver_home("session");
+    /// A request of this run: method and address, the cookies it sends, its body, and the
+    /// cookies the answer sets.
+    type Visit = (&'static str, &'static str, &'static str, &'static str);
+
+    /// What the traffic of a run holds after these visits.
+    fn traffic(visits: &[Visit]) -> Vec<Arc<StoredRequest>> {
+        let header = |name: &str, value: &str| {
+            let headers = [(name.to_owned(), value.to_owned())];
+            (!value.is_empty()).then(|| headers.into_iter().collect())
+        };
+        let mut store = TrafficStore::default();
+        for (at, (asked, sends, body, sets)) in (1..).zip(visits) {
+            let (method, url) = asked.split_once(' ').unwrap();
+            let visit = RequestPatch {
+                request_id: format!("r{at}"),
+                url: Some(url.to_owned()),
+                method: Some(method.to_owned()),
+                started_at: Some(at),
+                status: Some(if sets.contains("wrong") { 401 } else { 200 }),
+                request_headers: header("cookie", sends),
+                request_post_data: Some((*body).to_owned()),
+                response_headers: header("Set-Cookie", sets),
+                ..RequestPatch::default()
+            };
+            store.upsert(visit, at);
+        }
+        store.live_snapshot()
+    }
+
+    /// Import `.example.com` with the cookie `sid` of the site itself and one of its shop over
+    /// what Rever holds. How many cookies were written and how many kept.
+    async fn import_over(tag: &str, held: Vec<Cookie>, visits: &[Visit]) -> (u64, u64) {
+        let site = [
+            (".example.com", "sid", "chrome", "", FUTURE),
+            ("shop.example.com", "cart", "chrome", "", FUTURE),
+        ];
+        let home = chrome_home(tag, &site);
         let jar = Jar {
-            held: vec![held("NID_AUT", ".naver.com", None)],
+            held,
             ..Jar::default()
         };
-        let report = run(&home, &request(&["naver.com"]), &jar).await.unwrap();
-        assert_eq!(
-            (report.counts[0].imported, report.counts[0].kept_newer),
-            (1, 1)
+        let request = request(&["example.com"]);
+        let read = read(&home.0, &request, &NoKey);
+        let report = apply(&jar, &traffic(visits), &request, read).await.unwrap();
+        (report.counts[0].imported, report.counts[0].kept_newer)
+    }
+
+    /// Rever's `sid`, with an end that is an hour later than the one of the other browser.
+    fn later(value: &str) -> Cookie {
+        Cookie {
+            value: value.to_owned(),
+            ..held("sid", ".example.com", Some(FUTURE_SECONDS + 3600.0))
+        }
+    }
+
+    // The tab showed a login button, so the agent imported the login, and the session cookie
+    // of that signed-out visit kept it out.
+    #[tokio::test]
+    async fn a_session_cookie_of_rever_never_keeps_the_login_out() {
+        let sid = |expires| vec![held("sid", ".example.com", expires)];
+        assert_eq!(import_over("session", sid(None), &[]).await, (2, 0));
+        let same = sid(Some(FUTURE_SECONDS));
+        assert_eq!(import_over("same", same, &[]).await, (2, 0));
+        assert_eq!(import_over("later", vec![later("x")], &[]).await, (1, 1));
+    }
+
+    // Laravel and Express give everybody a cookie of the name that the sign-in has too, and
+    // put its end off with every page.
+    #[tokio::test]
+    async fn the_cookie_of_a_signed_out_visit_keeps_no_login_out() {
+        const FIRST: Visit = (
+            "GET https://example.com:8443/",
+            "lang=ko",
+            "",
+            "theme=; Path=/\nsid=anon; HttpOnly",
         );
+        const NEXT: Visit = (
+            "GET https://example.com/a",
+            "a=1; sid=anon",
+            "",
+            "sid=again",
+        );
+        const SEARCH: Visit = (
+            "POST https://example.com/q",
+            "sid=again",
+            "q=pass",
+            "sid=again",
+        );
+        const LOGIN: Visit = (
+            "POST https://example.com/login",
+            "sid=again",
+            r#"{"id":"kim","userPw":"x"}"#,
+            "sid=kim; HttpOnly",
+        );
+        const WRONG: Visit = (
+            "POST https://example.com/login",
+            "sid=again",
+            "id=kim&password=x",
+            "sid=again; Comment=wrong",
+        );
+        const PAGE: Visit = ("GET https://example.com/me", "sid=kim", "", "sid=kim2");
+        const CALLBACK: Visit = (
+            "GET https://example.com/cb?code=1&state=2",
+            "state=2",
+            "",
+            "sid=kim",
+        );
+        const ELSEWHERE: Visit = ("GET https://example.org/", "", "", "sid=kim");
+        let (written, kept) = ((2, 0), (1, 1));
+        for (tag, value, visits, expected) in [
+            ("first", "anon", &[FIRST][..], written),
+            ("again", "again", &[FIRST, NEXT, SEARCH, WRONG], written),
+            ("login", "kim2", &[FIRST, NEXT, LOGIN, PAGE], kept),
+            ("callback", "kim", &[FIRST, CALLBACK], kept),
+            // The user signed in, signed out and came back.
+            ("back", "anon", &[LOGIN, PAGE, FIRST], written),
+            // Nothing tells: the cookie is of an earlier run, or of another site.
+            ("earlier", "again", &[NEXT], kept),
+            ("elsewhere", "kim", &[ELSEWHERE], kept),
+        ] {
+            let got = import_over(tag, vec![later(value)], visits).await;
+            assert_eq!(got, expected, "{tag}");
+        }
+    }
+
+    // GitHub: `logged_in=no` of a signed-out visit ends later than `logged_in=yes`, and
+    // `user_session` is there only after a sign-in.
+    #[tokio::test]
+    async fn a_host_that_lacks_a_sign_in_cookie_keeps_no_login_out() {
+        let site = [
+            (".example.com", "logged_in", "yes", "", FUTURE),
+            ("example.com", "user_session", "chrome", "", FUTURE),
+        ];
+        let home = chrome_home("lacks", &site);
+        let jar = Jar {
+            held: vec![held("logged_in", "example.com", Some(FUTURE_SECONDS + 9.0))],
+            ..Jar::default()
+        };
+        let report = run(&home, &request(&["example.com"]), &jar).await.unwrap();
+        assert_eq!(report.counts[0].imported, 2);
     }
 
     #[tokio::test]
@@ -859,7 +1091,7 @@ mod tests {
         );
         let request = request(&["naver.com"]);
         let read = read(&home.0, &request, &WrongKey);
-        let outcome = apply(&Jar::default(), &request, read).await;
+        let outcome = apply(&Jar::default(), &[], &request, read).await;
         let counts = &outcome.as_ref().unwrap().counts[0];
         assert_eq!((counts.imported, counts.skipped), (1, 1));
         let shown = everything_shown(&request, &outcome);
@@ -874,7 +1106,7 @@ mod tests {
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("Cookies"), SECRET_VALUES.join("\n")).unwrap();
         let request = request(&["naver.com"]);
-        let outcome = apply(&Jar::default(), &request, read(&home.0, &request, &NoKey)).await;
+        let outcome = run(&home, &request, &Jar::default()).await;
         assert!(
             matches!(outcome, Err(ImportError::DbUnreadable(_))),
             "{outcome:?}"
@@ -918,7 +1150,7 @@ mod tests {
     async fn missing_full_disk_access_returns_the_hint() {
         let request = request(&["naver.com"]);
         let jar = Jar::default();
-        let outcome = apply(&jar, &request, Err(ImportError::PrivacyDenied)).await;
+        let outcome = apply(&jar, &[], &request, Err(ImportError::PrivacyDenied)).await;
         let report = outcome.as_ref().unwrap();
         assert!(report.fda_missing);
         assert!(jar.set.lock().unwrap().is_empty());
@@ -940,6 +1172,7 @@ mod tests {
         let request = request(&["naver.com"]);
         let outcome = apply(
             &Jar::default(),
+            &[],
             &request,
             Err(ImportError::NotInstalled(Source::Chrome)),
         )

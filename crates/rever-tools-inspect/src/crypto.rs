@@ -32,11 +32,6 @@ fn utf8_bytes(input: &[u16]) -> Vec<u8> {
     String::from_utf16_lossy(input).into_bytes()
 }
 
-/// `buf.toString('utf8')`: bytes that are not UTF-8 become U+FFFD.
-fn utf8_text(bytes: &[u8]) -> Vec<u16> {
-    units(&String::from_utf8_lossy(bytes))
-}
-
 fn rot13(unit: u16) -> u16 {
     let base = match unit {
         0x61..=0x7a => 0x61,
@@ -463,22 +458,82 @@ impl JsonToString<'_> {
     }
 }
 
-fn apply(input: &[u16], transform: &str) -> Result<Vec<u16>, String> {
+fn count_bytes(bytes: &[u8]) -> String {
+    match bytes.len() {
+        1 => "1 byte".to_owned(),
+        count => format!("{count} bytes"),
+    }
+}
+
+/// What one step gives to the next: a text, or bytes that are none. Those stay bytes, so
+/// that a key or a signature comes out of the next step as it went in.
+#[derive(Clone, Debug, PartialEq)]
+enum Stage {
+    Text(Vec<u16>),
+    Bytes(Vec<u8>),
+}
+
+impl Stage {
+    fn text(text: &str) -> Self {
+        Self::Text(units(text))
+    }
+
+    fn decoded(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::text(&text),
+            Err(error) => Self::Bytes(error.into_bytes()),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => utf8_bytes(text),
+            Self::Bytes(bytes) => bytes.clone(),
+        }
+    }
+
+    /// What stands in an answer for bytes, which are shown as hex.
+    fn note(&self) -> Option<String> {
+        match self {
+            Self::Text(_) => None,
+            Self::Bytes(bytes) => Some(format!("hex of {}, not UTF-8 text", count_bytes(bytes))),
+        }
+    }
+
+    /// As it is shown: the text, or the hex of bytes that are none.
+    fn shown(&self) -> Vec<u16> {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Bytes(bytes) => units(&hex(bytes)),
+        }
+    }
+}
+
+fn apply(input: &Stage, transform: &str) -> Result<Stage, String> {
+    let text = || match input {
+        Stage::Text(text) => Ok(text.as_slice()),
+        Stage::Bytes(bytes) => Err(format!(
+            "{transform} works on text, and the step before it gave {}, not UTF-8 text",
+            count_bytes(bytes)
+        )),
+    };
     Ok(match transform {
-        "base64-encode" => units(&STANDARD.encode(utf8_bytes(input))),
+        "base64-encode" => Stage::text(&STANDARD.encode(input.bytes())),
         // Node reads both alphabets under either name.
-        "base64-decode" | "base64url-decode" => utf8_text(&base64_bytes(input.iter().copied())),
-        "base64url-encode" => units(&URL_SAFE_NO_PAD.encode(utf8_bytes(input))),
-        "hex-encode" => units(&hex(&utf8_bytes(input))),
-        "hex-decode" => utf8_text(&hex_bytes(input.iter().copied())),
-        "url-encode" => units(&encode_uri_component(input)?),
-        "url-decode" => decode_uri_component(input)?,
-        "reverse" => input.iter().rev().copied().collect(),
-        "rot13" => input.iter().map(|unit| rot13(*unit)).collect(),
+        "base64-decode" | "base64url-decode" => {
+            Stage::decoded(base64_bytes(text()?.iter().copied()))
+        }
+        "base64url-encode" => Stage::text(&URL_SAFE_NO_PAD.encode(input.bytes())),
+        "hex-encode" => Stage::text(&hex(&input.bytes())),
+        "hex-decode" => Stage::decoded(hex_bytes(text()?.iter().copied())),
+        "url-encode" => Stage::text(&encode_uri_component(text()?)?),
+        "url-decode" => Stage::Text(decode_uri_component(text()?)?),
+        "reverse" => Stage::Text(text()?.iter().rev().copied().collect()),
+        "rot13" => Stage::Text(text()?.iter().map(|unit| rot13(*unit)).collect()),
         // Both are a round trip through UTF-8, which only replaces lone surrogates.
-        "utf8-encode" | "utf8-decode" => utf8_text(&utf8_bytes(input)),
-        "json-stringify" => units(&json_string(input)),
-        "json-parse" => json_parse_to_string(input)?,
+        "utf8-encode" | "utf8-decode" => Stage::decoded(input.bytes()),
+        "json-stringify" => Stage::text(&json_string(text()?)),
+        "json-parse" => Stage::Text(json_parse_to_string(text()?)?),
         other => return Err(format!("unknown transform: {other}")),
     })
 }
@@ -487,7 +542,8 @@ fn apply(input: &[u16], transform: &str) -> Result<Vec<u16>, String> {
 /// shell's Decoder popover (the single implementation both share). `format` is
 /// one of "base64", "base64url", "url", "hex" or "jwt"; `encode` reverses the
 /// direction. JWT auto-detects header/payload (there is no JWT encode without a
-/// signing key, so that pairing is rejected). `now_ms` dates a JWT's expiry.
+/// signing key, so that pairing is rejected). `now_ms` dates a JWT's expiry. Bytes that are
+/// not UTF-8 text come as hex, with a line before it that says so.
 pub fn decode_one(input: &str, format: &str, encode: bool, now_ms: u64) -> Result<String, String> {
     if format == "jwt" {
         if encode {
@@ -506,13 +562,17 @@ pub fn decode_one(input: &str, format: &str, encode: bool, now_ms: u64) -> Resul
         ("hex", true) => "hex-encode",
         (other, _) => return Err(format!("unknown format: {other}")),
     };
-    Ok(String::from_utf16_lossy(&apply(&units(input), transform)?))
+    let out = apply(&Stage::text(input), transform)?;
+    let shown = String::from_utf16_lossy(&out.shown());
+    Ok(match out.note() {
+        Some(note) => format!("{note}:\n{shown}"),
+        None => shown,
+    })
 }
 
 /// What the Decoder popover should show. Unlike [`decode_one`], which is
-/// Node-lenient (it silently drops bytes outside the format's alphabet and
-/// renders non-UTF-8 output as U+FFFD), this validates the input for the UI and
-/// surfaces non-text bytes as a hex dump instead of mojibake.
+/// Node-lenient (it silently drops bytes outside the format's alphabet), this
+/// validates the input for the UI.
 pub enum Decoded {
     /// Text to display: an encode result, or a decode that is valid UTF-8 text.
     Text(String),
@@ -600,7 +660,7 @@ impl Tool for DecodeValue {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "decode_value",
-            "Decode or encode a string in one format: Base64, Base64URL, URL percent, Hex, or JWT (decode only). The same converter the browser's Decoder popover uses. For auto-detection use decode_token; for multi-step pipelines use crypto_chain.",
+            "Decode or encode a string in one format: Base64, Base64URL, URL percent, Hex, or JWT (decode only). The same converter the browser's Decoder popover uses. Decoded bytes that are not UTF-8 text are given as hex, with a line before it that says so. For auto-detection use decode_token; for multi-step pipelines use crypto_chain.",
             json!({
                 "type": "object",
                 "properties": {
@@ -641,20 +701,27 @@ impl Tool for DecodeValue {
 }
 
 fn crypto_chain(args: &Value) -> Result<String, String> {
-    let input = units(args.get("input").and_then(Value::as_str).unwrap_or(""));
+    let input = Stage::text(args.get("input").and_then(Value::as_str).unwrap_or(""));
     let transforms = args.get("transforms").and_then(Value::as_array);
+    // Bytes that are no text are shown as hex, and the field after it says so.
+    let is = |stage: &Stage, name: &str, indent: &str| {
+        let note = stage.note().map(Value::from);
+        note.map_or_else(String::new, |note| format!(",\n{indent}\"{name}\": {note}"))
+    };
     let mut steps = Vec::new();
     let mut cur = input.clone();
     for transform in transforms.into_iter().flatten().filter_map(Value::as_str) {
         cur = apply(&cur, transform)?;
         // cur.length > 200 ? cur.slice(0, 200) + '…' : cur
-        let result = match cur.get(..200) {
-            Some(head) if cur.len() > 200 => json_string(&[head, &[0x2026]].concat()),
-            _ => json_string(&cur),
+        let shown = cur.shown();
+        let result = match shown.get(..200) {
+            Some(head) if shown.len() > 200 => json_string(&[head, &[0x2026]].concat()),
+            _ => json_string(&shown),
         };
         steps.push(format!(
-            "    {{\n      \"transform\": {},\n      \"result\": {result}\n    }}",
-            Value::from(transform)
+            "    {{\n      \"transform\": {},\n      \"result\": {result}{}\n    }}",
+            Value::from(transform),
+            is(&cur, "resultIs", "      ")
         ));
     }
     // JSON.stringify({ input, steps, final }, null, 2), written out by hand
@@ -665,9 +732,10 @@ fn crypto_chain(args: &Value) -> Result<String, String> {
         format!("[\n{}\n  ]", steps.join(",\n"))
     };
     Ok(format!(
-        "{{\n  \"input\": {},\n  \"steps\": {steps},\n  \"final\": {}\n}}",
-        json_string(&input),
-        json_string(&cur)
+        "{{\n  \"input\": {},\n  \"steps\": {steps},\n  \"final\": {}{}\n}}",
+        json_string(&input.shown()),
+        json_string(&cur.shown()),
+        is(&cur, "finalIs", "  ")
     ))
 }
 
@@ -733,7 +801,7 @@ impl Tool for CryptoChain {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "crypto_chain",
-            "Apply a chain of encoding/decoding transforms to a string. Useful for decoding nested base64/hex/url/rot13 cookie values or reverse-engineering custom obfuscation.",
+            "Apply a chain of encoding/decoding transforms to a string. Useful for decoding nested base64/hex/url/rot13 cookie values or reverse-engineering custom obfuscation. Bytes that are not UTF-8 text (a key, a signature) stay bytes for the next step and are shown as hex, with `resultIs` or `finalIs` beside them.",
             json!({
                 "type": "object",
                 "properties": {
@@ -944,7 +1012,10 @@ mod tests {
 
     /// The `final` text of a one-step chain, or the error message.
     fn one(input: &str, transform: &str) -> Result<String, String> {
-        apply(&units(input), transform).map(|out| String::from_utf16_lossy(&out))
+        apply(&Stage::text(input), transform).map(|out| match out.note() {
+            Some(_) => format!("bytes {}", String::from_utf16_lossy(&out.shown())),
+            None => String::from_utf16_lossy(&out.shown()),
+        })
     }
 
     async fn chain(input: &str, transforms: &[&str]) -> (bool, String) {
@@ -1026,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn base64_decode_is_lenient_like_node_and_bad_utf8_becomes_replacement() {
+    fn base64_decode_is_lenient_like_node_and_keeps_bytes_that_are_no_text() {
         assert_eq!(
             one("aGVsbG8gd29ybGQ=", "base64-decode").as_deref(),
             Ok("hello world")
@@ -1038,20 +1109,17 @@ mod tests {
             one("-_-_", "base64-decode"),
             one("+/+/", "base64url-decode")
         );
-        assert_eq!(one("wyg=", "base64-decode").as_deref(), Ok("\u{fffd}("));
-        assert_eq!(
-            one("7aCA", "base64-decode").as_deref(),
-            Ok("\u{fffd}\u{fffd}\u{fffd}")
-        );
-        assert_eq!(one("/w==", "base64-decode").as_deref(), Ok("\u{fffd}"));
+        assert_eq!(one("wyg=", "base64-decode").as_deref(), Ok("bytes c328"));
+        assert_eq!(one("7aCA", "base64-decode").as_deref(), Ok("bytes eda080"));
+        assert_eq!(one("/w==", "base64-decode").as_deref(), Ok("bytes ff"));
         // Plain text is still "decoded", to whatever bytes its letters spell.
         assert_eq!(
             one("hello world", "base64-decode").as_deref(),
-            Ok("\u{fffd}\u{fffd}e\u{fffd}\n+\u{fffd}")
+            Ok("bytes 85e965a30a2b95")
         );
         assert_eq!(
             one("Hello, 世界! 😀", "base64-decode").as_deref(),
-            Ok("\u{1d}\u{fffd}e\u{fffd}")
+            Ok("bytes 1de965a0")
         );
     }
 
@@ -1060,11 +1128,53 @@ mod tests {
         assert_eq!(one("68656c6c6f", "hex-decode").as_deref(), Ok("hello"));
         assert_eq!(one("68656C6C6Fzz", "hex-decode").as_deref(), Ok("hello"));
         assert_eq!(one("hello world", "hex-decode").as_deref(), Ok(""));
-        assert_eq!(one("c328", "hex-decode").as_deref(), Ok("\u{fffd}("));
+        assert_eq!(one("c328", "hex-decode").as_deref(), Ok("bytes c328"));
+        assert_eq!(one("eda080", "hex-decode").as_deref(), Ok("bytes eda080"));
+    }
+
+    #[tokio::test]
+    async fn bytes_stay_bytes_from_step_to_step() {
+        let (failed, text) = chain("/w==", &["base64-decode", "hex-encode"]).await;
+        assert!(!failed);
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["final"], "ff");
+        assert_eq!(answer["finalIs"], Value::Null);
         assert_eq!(
-            one("eda080", "hex-decode").as_deref(),
-            Ok("\u{fffd}\u{fffd}\u{fffd}")
+            answer["steps"][0],
+            json!({ "transform": "base64-decode", "result": "ff", "resultIs": "hex of 1 byte, not UTF-8 text" })
         );
+        // The digest of an empty text, there and back in every pair of codecs.
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        for codec in ["base64", "base64url", "hex"] {
+            let (encode, decode) = (format!("{codec}-encode"), format!("{codec}-decode"));
+            let steps = ["hex-decode", &encode, &decode, "utf8-decode", "hex-encode"];
+            let (_, text) = chain(digest, &steps).await;
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(answer["final"], digest, "{codec}");
+        }
+        // At the end of a chain they are shown as hex, which the answer says.
+        let (_, text) = chain(digest, &["hex-decode"]).await;
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["final"], digest);
+        assert_eq!(answer["finalIs"], "hex of 32 bytes, not UTF-8 text");
+        // A step that needs a text says that there is none.
+        let (failed, text) = chain("/w==", &["base64-decode", "rot13"]).await;
+        assert!(failed);
+        assert_eq!(
+            text,
+            "rot13 works on text, and the step before it gave 1 byte, not UTF-8 text"
+        );
+    }
+
+    #[test]
+    fn decode_one_gives_bytes_that_are_no_text_as_hex() {
+        for (format, value) in [("base64", "/w=="), ("base64url", "_w"), ("hex", "ff")] {
+            assert_eq!(
+                decode_one(value, format, false, 0).as_deref(),
+                Ok("hex of 1 byte, not UTF-8 text:\nff")
+            );
+        }
+        assert_eq!(decode_one("aGk=", "base64", false, 0).as_deref(), Ok("hi"));
     }
 
     #[test]
@@ -1193,8 +1303,8 @@ mod tests {
         );
         // A lone surrogate escape stays a lone surrogate.
         assert_eq!(
-            apply(&units(r#"["\ud800",1]"#), "json-parse"),
-            Ok(vec![0xd800, 0x2c, 0x31])
+            apply(&Stage::text(r#"["\ud800",1]"#), "json-parse"),
+            Ok(Stage::Text(vec![0xd800, 0x2c, 0x31]))
         );
         assert_eq!(one(r#""\uD83D\uDE00""#, "json-parse").as_deref(), Ok("😀"));
         // Nesting has no limit.

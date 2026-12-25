@@ -17,8 +17,9 @@ pub fn refusal_message(tool: &str) -> String {
 
 /// Tools that only read what Rever already holds: captured traffic, the page as
 /// it is, its cookies and web storage, stored findings and saved definitions.
-/// None of them sends a request, runs page script of the caller's choosing or
-/// changes stored state.
+/// None of them runs page script of the caller's choosing, and none sends a request but for
+/// the source map a captured script names. What of these an agent of the app is asked about
+/// all the same is in [`crate::asking`].
 pub const READ_TOOLS: &[&str] = &[
     // Captured traffic and console.
     "console_exceptions",

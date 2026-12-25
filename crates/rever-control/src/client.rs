@@ -27,6 +27,14 @@ pub struct ControlClient {
     token: String,
     /// Sent with every call: which outside agent this is (see [`crate::agent`]).
     agent: Option<String>,
+    /// Sent with every call: see [`Self::closes_its_tabs`].
+    temporary: bool,
+}
+
+/// The id of the tab that `browser_tabs open` says it opened.
+pub fn opened_tab(answer: &str) -> Option<&str> {
+    let rest = answer.strip_prefix("opened background tab ")?;
+    rest.split_once(':').map(|(tab, _)| tab)
 }
 
 /// Text blocks in wire order, including images encoded as data URLs.
@@ -61,6 +69,7 @@ impl ControlClient {
             reader,
             token: token.to_owned(),
             agent: None,
+            temporary: false,
         })
     }
 
@@ -70,10 +79,19 @@ impl ControlClient {
         self
     }
 
+    /// Every tab this client opens from now on closes when its connection ends, also when
+    /// the program is killed before it could close one.
+    pub fn closes_its_tabs(&mut self) {
+        self.temporary = true;
+    }
+
     pub fn request(&mut self, tool: &str, args: Value) -> Result<Value, String> {
         let mut line = json!({ "token": self.token, "tool": tool, "args": args });
         if let Some(agent) = &self.agent {
             line["agent"] = json!(agent);
+        }
+        if self.temporary {
+            line["temporary"] = json!(true);
         }
         let line = line.to_string();
         self.writer
@@ -125,6 +143,7 @@ mod tests {
             writer: socket,
             token: String::new(),
             agent: None,
+            temporary: false,
         };
         assert_eq!(
             client.request("silent", json!({})).unwrap_err(),
@@ -143,6 +162,7 @@ mod tests {
             writer: socket,
             token: "t".to_owned(),
             agent: None,
+            temporary: false,
         }
         .with_agent("pid:42:7".to_owned());
         let _ = client.request("browser_tabs", json!({}));

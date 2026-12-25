@@ -3,12 +3,13 @@
 //! detail asks for. The host closes it on Escape while it is on screen.
 //!
 //! A new request id builds a new detail view, and the tab the user picked carries over
-//! to it (the Electron drawer went back to the overview every time).
+//! to it (the Electron drawer went back to the overview every time). So does the answer to
+//! the open request, when it was opened before that came.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{Context, Empty, Entity, EventEmitter, Subscription, Window, prelude::*};
-use rever_core::traffic::TrafficStore;
+use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::ThemeMode;
 
@@ -97,6 +98,15 @@ impl DetailDrawer {
         }
     }
 
+    /// Whether the request `shown` was opened on its way and got its answer since.
+    fn answered_since(&self, shown: &Shown, cx: &Context<Self>) -> bool {
+        let answer = |row: &StoredRequest| (row.status, row.completed_at);
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = store.get(&shown.request_id).map(answer);
+        // A row that left the store stays as it was shown.
+        now.is_some() && now != shown.view.read(cx).request().map(answer)
+    }
+
     /// Show what the shared state says is open.
     fn follow_state(&mut self, announce: bool, cx: &mut Context<Self>) {
         let Some(request_id) = self.state.read(cx).detail_id.clone() else {
@@ -106,13 +116,12 @@ impl DetailDrawer {
             }
             return;
         };
-        if self
-            .shown
-            .as_ref()
-            .is_some_and(|shown| shown.request_id == request_id)
-        {
+        let same = self.shown.as_ref().filter(|s| s.request_id == request_id);
+        if same.is_some_and(|shown| !self.answered_since(shown, cx)) {
             return;
         }
+        // The open request got its answer: that asks for no attention.
+        let announce = announce && same.is_none();
         let tab = self
             .shown
             .as_ref()
@@ -277,6 +286,57 @@ mod tests {
         assert_eq!(t.opened(), 1);
         t.show("r2");
         assert_eq!(t.opened(), 2);
+    }
+
+    #[gpui::test]
+    fn the_answer_to_the_open_request_shows_when_it_comes(cx: &mut TestAppContext) {
+        let mut t = open(None, cx);
+        let store = t.drawer.read_with(t.cx, |drawer, _| drawer.store.clone());
+        let patch = |id: &str| RequestPatch {
+            request_id: id.into(),
+            ..RequestPatch::default()
+        };
+        let sent = RequestPatch {
+            url: Some("https://api.test/slow".into()),
+            method: Some("POST".into()),
+            request_post_data: Some("a=1".into()),
+            ..patch("slow")
+        };
+        store.lock().unwrap().upsert(sent, 1_000);
+        t.show("slow");
+        t.click("headers");
+        let status = |t: &mut Opened| {
+            t.drawer.read_with(t.cx, |drawer, cx| {
+                let view = drawer.content().unwrap().read(cx);
+                view.request().unwrap().status
+            })
+        };
+        assert_eq!(status(&mut t), None);
+        // Another row changes the list: the open detail is left alone.
+        let before = t
+            .drawer
+            .read_with(t.cx, |drawer, _| drawer.content().cloned());
+        store.lock().unwrap().upsert(patch("r1"), 1_001);
+        t.show("slow");
+        let after = t
+            .drawer
+            .read_with(t.cx, |drawer, _| drawer.content().cloned());
+        assert_eq!(before, after);
+        let answer = RequestPatch {
+            status: Some(201),
+            completed_at: Some(2_000),
+            response_body: Some("{}".into()),
+            ..patch("slow")
+        };
+        store.lock().unwrap().upsert(answer, 2_000);
+        // The list has changed, and with it the state the drawer follows.
+        t.show("slow");
+        assert_eq!(status(&mut t), Some(201));
+        assert_eq!((t.tab(), t.opened()), (Some(Tab::Headers), 1));
+        // A row that leaves the store stays on screen as it was.
+        store.lock().unwrap().clear();
+        t.show("slow");
+        assert_eq!(status(&mut t), Some(201));
     }
 
     #[gpui::test]

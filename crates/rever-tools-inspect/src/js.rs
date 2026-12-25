@@ -211,11 +211,6 @@ pub(crate) fn js_join<'a>(
     parts.join(separator)
 }
 
-/// `Buffer.from(text, 'binary')`: the low byte of each UTF-16 code unit.
-pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
-    text.encode_utf16().map(|unit| unit as u8).collect()
-}
-
 /// `Buffer.from(text, 'base64')` (and `'base64url'`, which Node decodes the
 /// same way): both alphabets, characters outside them skipped, decoding
 /// stopped at the first `=`. It never fails. Node reads only the low byte of
@@ -394,10 +389,5 @@ mod tests {
         assert_eq!(hex_bytes(units("0x6162")), b"");
         assert_eq!(hex_bytes(units("61\u{141}\u{141}62")), [97, 170, 98]);
         assert_eq!(hex(&[0, 171, 255]), "00abff");
-    }
-
-    #[test]
-    fn binary_keeps_only_low_byte_of_each_code_unit() {
-        assert_eq!(latin1_bytes("a\u{e9}\u{141}😀"), [97, 233, 65, 61, 0]);
     }
 }

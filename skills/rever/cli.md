@@ -71,9 +71,9 @@ tab, so the tab the user looks at does not move. A window the page opens is clos
 with it, and a note gives its address. A window that stays open is named by its id.
 It needs one of your 6 tabs free.
 The final address and the title go to stderr. When the page does not load it says
-why and exits with status 1. When you stop revb before it ends, its tab stays open:
-`browser_tabs --action finish` closes it. A few sites sign in one tab only. `revb md`
-shows them signed out. Read the user's tab with `browser_snapshot --markdown` then.
+why and exits with status 1. When you stop revb before it ends, Rever closes its tab.
+A few sites sign in one tab only. `revb md` shows them signed out. Read the user's tab
+with `browser_snapshot --markdown` then.
 
 A top level argument a tool does not have is refused, and the answer names the
 ones it takes. Nothing ran then: correct the name and call again. So is a wrong name
@@ -92,11 +92,12 @@ revb call import_browser_cookies --domains naver.com
 
 Up to 3 sites per call (repeat `--domains`). Rever shows the user a notice and
 macOS may ask them to allow Keychain access. The result gives counts per site,
-never a cookie; `keptNewer` counts cookies Rever already had in a newer form.
-If `fullDiskAccessMissing` is true, pass its `hint` to the user. Then ask the
-user to reload the tab and read it again. If it is still signed out, ask the
-user to sign in inside Rever. Never ask for a password. `--browser edge` (or
-brave, arc, chromium, vivaldi) and `--profile "Profile 1"` pick another source.
+never a cookie. `keptNewer` counts cookies that stayed because Rever's own are
+newer, and `note` says how to replace them. If `fullDiskAccessMissing` is true,
+pass its `hint` to the user. Then ask the user to reload the tab and read it
+again. If it is still signed out, ask the user to sign in inside Rever. Never
+ask for a password. `--browser edge` (or brave, arc, chromium, vivaldi) and
+`--profile "Profile 1"` pick another source.
 <!-- /outside -->
 <!-- inside -->
 ## You run inside Rever
@@ -172,7 +173,8 @@ matches are fine there.
 
 A selector must match exactly one visible element. If it matches none or
 several, the error lists up to 5 candidates with their refs. Pick one of those
-refs instead of taking another snapshot. A candidate shown as `no ref` has no
+refs instead of taking another snapshot. Rever refuses them after a snapshot
+with `--tab`: take one without it then. A candidate shown as `no ref` has no
 ref yet: narrow the selector or take a snapshot.
 
 `text=` lands on the nearest button, link or field around the text. Visible
@@ -243,7 +245,8 @@ tab only: `browser_click_selector` and its hover and type forms,
 the storage reads and `repeater_send`. Select your tab with
 `browser_tabs --action select --tab t3` before you call one of them.
 Tabs you open are `agent` tabs. A popup your action opens is one too, and the
-result says `[popup] tab t5 opened <url> (by the page in tab t3)`. A popup the user
+result says `[popup] tab t5 opened <url> (by the page in tab t3)`. When it opens a
+moment later, your next call with `--tab t3` says so. A popup the user
 opens stays a `user` tab. You may keep 6 tabs open. Reuse one or close one with
 `browser_tabs --action close --tab t3`. Close and keep take ids only, never
 an index. You cannot close the user's tabs. Outside agents open only `http`
@@ -332,9 +335,10 @@ user first. The answer to the click may say that the address opened no page: tha
 is the download. Then call `revb call wait_for_download`. It waits up to 30 seconds
 (`--timeoutMs` goes up to 120000) and answers with `savePath`, the size and the
 state. A download that ended in the last 30 seconds counts too, and each one is
-returned once. `revb call list_downloads` lists the last 20, the newest last. The
-files are in `~/Downloads/Rever`. An empty `savePath` means that the user has Rever
-ask where to save, and that no file was written.
+returned once. It returns only what you started. `revb call list_downloads` lists the
+last 20, also those of the user and of other agents, the newest last. The files are in
+`~/Downloads/Rever`. An empty `savePath` means that the user has Rever ask where to
+save, and that no file was written.
 
 ## Clearing one site
 
@@ -447,8 +451,10 @@ revb install | uninstall           # PATH link and this skill (--dry-run to prev
 <!-- /outside -->
 ```
 
-Flags follow the tool's schema: `--markdown=false`, repeat a flag for an array,
-values starting with `{` or `[` are JSON.
+Flags follow the tool's schema: `--markdown=false`, repeat a flag for an array.
+A value starting with `{` or `[` is JSON when the argument is an object or an
+array. A text argument takes it as it is: `--selector '[data-test="buy"]'`, and
+so does an array of texts with a value starting with `{`: `--payloads '{{7*7}}'`.
 <!-- outside -->
 A step file stops at the first failed
 step, prints the results so far and exits 1 (3 for a refused call).

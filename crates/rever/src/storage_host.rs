@@ -145,6 +145,62 @@ fn cookie_url(domain: &str, path: &str) -> String {
     format!("https://{host}{path}")
 }
 
+/// The host of a page's address.
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok()?.host_str().map(str::to_owned)
+}
+
+/// What the editor of the cookies section saves.
+async fn set_cookie(browser: &dyn Browser, params: CookieSetParams) -> Result<bool, String> {
+    let page = params.url.as_deref().and_then(host_of);
+    let domain = params.domain.or_else(|| page.clone());
+    let mut domain = domain.ok_or("a cookie needs a domain or url")?;
+    let path = params.path.unwrap_or_else(|| "/".to_owned());
+    let url = params.url.unwrap_or_else(|| cookie_url(&domain, &path));
+    // With a Domain the engine gives a cookie of this one host to every subdomain, and
+    // refuses a `__Host-` one. Whether the cookie had one, only a subdomain tells.
+    if page.as_ref() == Some(&domain) {
+        let below = format!("https://any.{domain}{path}");
+        let below = browser.cookies(&below).await.unwrap_or_default();
+        let same = |held: &Cookie| {
+            (&held.name, &held.domain, &held.path) == (&params.name, &domain, &path)
+        };
+        if !below.iter().any(same) {
+            domain.clear();
+        }
+    }
+    let cookie = Cookie {
+        name: params.name,
+        value: params.value,
+        domain,
+        path,
+        expires: params.expires,
+        http_only: params.http_only.unwrap_or(false),
+        secure: params.secure.unwrap_or(false),
+        same_site: params.same_site,
+    };
+    browser.set_cookie(&url, cookie).await?;
+    Ok(true)
+}
+
+/// What the ✕ of a cookie does: the cookie of this row goes, and no other of its name.
+async fn delete_cookie(browser: &dyn Browser, params: CookieDeleteParams) -> Result<bool, String> {
+    let page = params.url.as_deref().and_then(host_of);
+    let cookie = Cookie {
+        name: params.name,
+        domain: params
+            .domain
+            .or(page)
+            .ok_or("a cookie delete needs a url or domain")?,
+        path: params.path.unwrap_or_default(),
+        // The engine takes nothing else for a `__Secure-` cookie, and any other goes too.
+        secure: true,
+        ..Cookie::default()
+    };
+    browser.delete_cookie(&cookie).await?;
+    Ok(true)
+}
+
 /// The browsers on this Mac whose cookies can be read, each with its profiles.
 pub(crate) fn installed_browsers() -> Vec<rever_cookie_import::Installed> {
     std::env::var_os("HOME")
@@ -277,44 +333,12 @@ impl StorageHost for StorageBridge {
 
     fn cookie_set(&self, params: CookieSetParams, cx: &mut App) -> Call<bool> {
         let browser = self.browser.clone();
-        cx.background_spawn(async move {
-            let host = |u: &str| url::Url::parse(u).ok()?.host_str().map(str::to_owned);
-            let domain = params
-                .domain
-                .clone()
-                .or_else(|| params.url.as_deref().and_then(host))
-                .ok_or("a cookie needs a domain or url")?;
-            let path = params.path.clone().unwrap_or_else(|| "/".to_owned());
-            let url = params
-                .url
-                .clone()
-                .unwrap_or_else(|| cookie_url(&domain, &path));
-            let cookie = Cookie {
-                name: params.name,
-                value: params.value,
-                domain,
-                path,
-                expires: params.expires,
-                http_only: params.http_only.unwrap_or(false),
-                secure: params.secure.unwrap_or(false),
-                same_site: params.same_site,
-            };
-            browser.set_cookie(&url, cookie).await?;
-            Ok(true)
-        })
+        cx.background_spawn(async move { set_cookie(browser.as_ref(), params).await })
     }
 
     fn cookie_delete(&self, params: CookieDeleteParams, cx: &mut App) -> Call<bool> {
         let browser = self.browser.clone();
-        cx.background_spawn(async move {
-            let url = match (&params.url, &params.domain) {
-                (Some(url), _) => url.clone(),
-                (None, Some(domain)) => cookie_url(domain, params.path.as_deref().unwrap_or("/")),
-                (None, None) => return Err("a cookie delete needs a url or domain".to_owned()),
-            };
-            browser.delete_cookie(&url, &params.name).await?;
-            Ok(true)
-        })
+        cx.background_spawn(async move { delete_cookie(browser.as_ref(), params).await })
     }
 
     fn storage_get(
@@ -457,6 +481,72 @@ pub(crate) mod tests {
         assert_eq!(left, Ok(json!(1)));
         let gone = browser.evaluate("localStorage.getItem('k')").await;
         assert_eq!(gone, Ok(Value::Null));
+    }
+
+    /// The editor and the ✕ of the cookies section on the jar of the engine, for its one test
+    /// that runs Servo.
+    pub(crate) async fn use_a_real_jar(browser: Arc<dyn Browser>) {
+        use rever_ui_storage::cookies_panel::{delete_params, set_params};
+        const PAGE: &str = "https://www.shop.test/app/";
+        let (browser, origin) = (browser.as_ref(), Some("https://www.shop.test"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let end = (now.unwrap().as_secs() + 30 * 24 * 60 * 60) as f64;
+        let from = [
+            ("sid", ".shop.test", "/"),
+            ("sid", "", "/"),
+            ("sid", "", "/app"),
+            ("__Host-id", "", "/"),
+            ("wide", "www.shop.test", "/"),
+            ("capital", "Shop.Test", "/"),
+        ];
+        for (name, domain, path) in from {
+            let cookie = Cookie {
+                name: name.to_owned(),
+                value: "v".to_owned(),
+                domain: domain.to_owned(),
+                path: path.to_owned(),
+                expires: Some(end),
+                http_only: true,
+                secure: true,
+                same_site: Some("Lax".to_owned()),
+            };
+            browser.set_cookie(PAGE, cookie).await.unwrap();
+        }
+        async fn rows(browser: &dyn Browser, url: &str) -> Vec<CookieRow> {
+            let cookies = browser.cookies(url).await.unwrap();
+            cookies.iter().map(cookie_to_row).collect()
+        }
+        const BELOW: &str = "https://api.www.shop.test/app/";
+        let names = |mut rows: Vec<CookieRow>| -> Vec<String> {
+            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            rows.into_iter().map(|row| row.name).collect()
+        };
+        let mut left = rows(browser, PAGE).await;
+        assert_eq!(left.len(), 6, "{left:?}");
+        let shared = ["capital", "sid", "wide"];
+        assert_eq!(names(rows(browser, BELOW).await), shared);
+
+        // An edited value changes nothing else, and each cookie goes to the hosts it went to.
+        for row in &mut left {
+            row.value = "new".to_owned();
+            let set = set_cookie(browser, set_params(row, origin)).await;
+            assert_eq!(set, Ok(true));
+        }
+        let sorted = |mut rows: Vec<CookieRow>| {
+            rows.sort_by_key(|row| (row.name.clone(), row.domain.clone(), row.path.clone()));
+            rows
+        };
+        left = sorted(left);
+        assert_eq!(sorted(rows(browser, PAGE).await), left);
+        assert_eq!(names(rows(browser, BELOW).await), shared);
+
+        // Each ✕ takes its own row.
+        while !left.is_empty() {
+            let gone = left.remove(left.len() / 2);
+            let deleted = delete_cookie(browser, delete_params(&gone, origin)).await;
+            assert_eq!(deleted, Ok(true));
+            assert_eq!(sorted(rows(browser, PAGE).await), left, "after {gone:?}");
+        }
     }
 
     /// The popup that [`use_a_real_page`]'s page opened and wrote into, after that check.

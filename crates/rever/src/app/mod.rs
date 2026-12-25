@@ -16,7 +16,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    PathPromptOptions, Pixels, PromptLevel, RenderImage, SharedString, WeakEntity, Window,
+    PathPromptOptions, Pixels, PromptButton, PromptLevel, RenderImage, SharedString, WeakEntity,
+    Window,
 };
 use image::{Frame, RgbaImage};
 use net::tap::NetworkTapEvent;
@@ -65,8 +66,8 @@ use rever_ui_state::constants::AcpAgentId;
 use crate::permissions::ChatRules;
 use rever_ui_state::spaces::{self as space_rules, SavedSpaces};
 use rever_ui_state::tabs::{
-    NEW_TAB_URL, STORE_KEY as TABS_KEY, Tab as SessionTab, address_text, parse_saved_tabs,
-    serialize_tabs,
+    NEW_TAB_URL, STORE_KEY as TABS_KEY, SavedTabs, Tab as SessionTab, address_text,
+    parse_saved_tabs, serialize_tabs,
 };
 use servo::{
     ColorPicker, ContextMenu, ContextMenuAction, EmbedderControl, JSValue, RgbColor, SelectElement,
@@ -75,6 +76,7 @@ use servo::{
 use url::Url;
 
 use crate::agent::ChatAgent;
+use crate::arriving::{self, Arriving, is_attachment};
 use crate::bridge;
 use crate::chat_agents::{self, PickerHost};
 use crate::engine::{Engine, EngineEvent, TabId};
@@ -83,7 +85,8 @@ use crate::panels::{self, Stores, Views};
 
 use address_bar::AddressBar;
 pub(crate) use chat::{
-    AGENT_STORAGE_KEY, ChatLine, Reveal, link_target, reveal_step, shows_end, stick_after_scroll,
+    AGENT_STORAGE_KEY, ChatLine, Reveal, hold_end, link_target, reveal_frame, shows_end,
+    stick_after_scroll,
 };
 use chat::{
     LIVE_MODEL_AGENTS, MODEL_NAME_STORAGE_KEY, MODEL_STORAGE_KEY, QueuedMessage,
@@ -172,11 +175,12 @@ fn tool_registry() -> ToolRegistry {
     registry
 }
 
-/// A failure costs the agent its tools, not the browser: it is logged and the app goes on.
+/// A failure costs the agent its tools, not the browser: the window says so and goes on.
 fn start_control(
     traffic: Arc<Mutex<TrafficStore>>,
     browser: Arc<bridge::AppBrowser>,
     debug_endpoint: crate::debug::Endpoint,
+    arriving: Arriving,
 ) -> (
     Option<ToolServer>,
     Arc<InterceptState>,
@@ -190,10 +194,15 @@ fn start_control(
     crate::agent::remove_legacy_revb_shim(&data_dir);
     // Verified-owned hosts the user proved they control join the fence's trusted
     // set, so active probes run on them exactly as on a lab host.
-    rever_scope::owned::OwnedHostStore::new(&data_dir).load_into_fence();
+    let hosts = rever_scope::owned::OwnedHostStore::new(&data_dir);
+    let tell: crate::panels::Tell = {
+        let browser = browser.clone();
+        Rc::new(move |event| browser.toast(event))
+    };
+    crate::panels::tell_hosts(&tell, &hosts, hosts.load_into_fence());
     // Upload copies of an earlier run: no page of this run can read them.
     rever_tools_browser::upload::clear_copies(&data_dir);
-    let context = Arc::new(ToolContext::new(traffic, browser.clone(), data_dir));
+    let context = Arc::new(ToolContext::new(traffic.clone(), browser.clone(), data_dir));
     {
         let browser = browser.clone();
         context
@@ -212,7 +221,9 @@ fn start_control(
     announce_downloads(&downloads, browser.clone());
     let intercept = context.state::<InterceptState>();
     let edits = Arc::new(crate::intercept::NetEdits::default());
-    crate::intercept::install_editors(intercept.clone(), edits.clone());
+    crate::intercept::install_editors(intercept.clone(), edits.clone(), move |url, headers| {
+        arriving.headers_came(&traffic, url, headers);
+    });
     intercept.set_engine(Arc::new(crate::intercept::AppIntercept {
         browser: browser.clone(),
         edits,
@@ -252,17 +263,26 @@ fn start_control(
         .state::<rever_tools_automation::bridge::ToolRegistryHandle>()
         .set(registry.clone());
     let server = rever_control_server::start(registry, context)
-        .inspect_err(|error| eprintln!("[control] {error}"))
+        .inspect_err(|error| {
+            eprintln!("[control] {error}");
+            let taken = error.contains(rever_control::socket::TAKEN);
+            let error = (!taken).then(|| error.clone());
+            browser.toast(PageEvent::NoTools { error });
+        })
         .ok();
     // A workflow's AI step runs one of the chat's agents, with the app's tools.
     let endpoint = server
         .as_ref()
         .map(|server| (server.url.clone(), server.token.clone()));
     let profile = server.as_ref().map(|server| server.tool_profile().clone());
+    let (_, wake) = browser.channels();
     context_for_app
         .state::<rever_tools_automation::workflow_executor::AiAgentsSlot>()
         .set(Arc::new(crate::workflow_agents::WorkflowAgents::new(
-            endpoint, profile,
+            endpoint,
+            profile,
+            &context_for_app,
+            move || drop(wake.unbounded_send(())),
         )));
     (server, intercept, downloads, context_for_app)
 }
@@ -434,7 +454,7 @@ fn own_address(store: &TrafficStore, id: &str, first: &str) -> Option<String> {
 }
 
 /// Runs on Servo's network threads: record what the tap saw.
-fn record(
+pub(crate) fn record(
     store: &Mutex<TrafficStore>,
     held: &handoff::HeldTabs,
     downloads: &DownloadState,
@@ -466,6 +486,12 @@ fn record(
             destination,
             webview_id,
         } => {
+            let id = {
+                let mut store = store.lock().unwrap();
+                let sent = (method.as_str(), url.as_str(), webview_id);
+                store.find_let_go(&id, sent, now_ms());
+                store.row_of(&id).to_owned()
+            };
             let resource_type = traffic::resource_type_of(&destination);
             // A WS handshake fetch reports its URL with the http scheme; the
             // websocket tools (and the agent) expect ws/wss.
@@ -477,22 +503,37 @@ fn record(
                 };
                 url.as_mut_url().set_scheme(scheme).ok();
             }
-            let (id, user_held) = {
+            let (id, user_held, let_go) = {
                 let store = store.lock().unwrap();
-                let held = store.get(&id).is_some_and(|sent| sent.user_held);
+                let first = store.get(&id);
+                let held = first.is_some_and(|sent| sent.user_held);
+                let let_go = first.map(|sent| sent.let_go);
                 let id = request_hop(&store, &id, method.as_str(), url.as_str());
-                (id, held.then_some(true))
+                (id, held.then_some(true), let_go)
             };
+            let mut body = body;
+            // The engine cut a text inside a character: what is there of it is text.
+            if body_truncated
+                && let Err(error) = std::str::from_utf8(&body)
+                && error.error_len().is_none()
+            {
+                body.truncate(error.valid_up_to());
+            }
+            let sent = (!body.is_empty()).then(|| traffic::encode_request_body(body));
+            let cut = body_truncated || sent.as_ref().is_some_and(|sent| sent.cut);
             RequestPatch {
                 request_id: id,
                 user_held,
+                let_go,
                 url: Some(url.to_string()),
                 method: Some(method.to_string()),
                 resource_type: Some(resource_type.to_owned()),
                 request_headers: Some(headers(h.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))),
-                request_post_data: (!body.is_empty())
-                    .then(|| String::from_utf8_lossy(&body).into_owned()),
-                request_post_data_truncated: body_truncated.then_some(true),
+                request_post_data_base64: sent
+                    .as_ref()
+                    .and_then(|sent| sent.base64.then_some(true)),
+                request_post_data: sent.map(|sent| sent.text),
+                request_post_data_truncated: cut.then_some(true),
                 // The tab that sent it (its WebView id as u64); None for a request
                 // with no target webview.
                 tab_id: webview_id,
@@ -510,7 +551,7 @@ fn record(
             let mime = traffic::mime_of(&response_headers);
             let (id, own) = {
                 let store = store.lock().unwrap();
-                let id = answer_hop(&store, &id, status);
+                let id = answer_hop(&store, store.row_of(&id), status);
                 let own = own_address(&store, &id, url.as_str());
                 (id, own)
             };
@@ -518,13 +559,14 @@ fn record(
                 url = own;
             }
             // What this id was classified as decides two things below.
-            let (entry_type, tab, request_held) = store
+            let (entry_type, tab, request_held, sent_at) = store
                 .lock()
                 .unwrap()
                 .get(&id)
                 .map(|request| {
                     let kind = Some(request.resource_type.clone());
-                    (kind, request.tab_id, request.user_held)
+                    let sent_at = Some(request.started_at);
+                    (kind, request.tab_id, request.user_held, sent_at)
                 })
                 .unwrap_or_default();
             let is_navigation = entry_type.as_deref() == Some("Document");
@@ -544,10 +586,7 @@ fn record(
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
                     .map(|(_, value)| value.clone());
-                let is_attachment = disposition
-                    .as_deref()
-                    .is_some_and(|value| value.to_ascii_lowercase().contains("attachment"));
-                if is_attachment && is_navigation {
+                if disposition.as_deref().is_some_and(is_attachment) && is_navigation {
                     let url = url.to_string();
                     let name = rever_tools_page::downloads::download_filename(
                         &disposition.unwrap_or_default(),
@@ -561,22 +600,19 @@ fn record(
                         mime: &mime,
                         user_held,
                         tab,
+                        sent_at: sent_at.unwrap_or_else(now_ms),
+                        row: &id,
                     };
                     downloads.record(&file, &body, now_ms());
                 }
             }
             let length = body.len() as u64;
-            let (stored, base64) = if traffic::skips_body(&mime) {
-                (None, None)
-            } else {
-                let (stored, base64) = traffic::encode_body(body, &mime);
-                (Some(stored), Some(base64))
-            };
+            let stored = (!traffic::skips_body(&mime)).then(|| traffic::encode_body(body, &mime));
             if is_navigation
                 && mime.contains("html")
-                && let Some(html) = stored.as_deref().filter(|_| base64 == Some(false))
+                && let Some(html) = stored.as_ref().filter(|stored| !stored.base64)
             {
-                inline = inline_script_patches(&id, url.as_str(), status, html);
+                inline = inline_script_patches(&id, url.as_str(), status, &html.text);
             }
             RequestPatch {
                 request_id: id,
@@ -586,14 +622,22 @@ fn record(
                 encoded_data_length: Some(length),
                 mime_type: Some(mime),
                 response_headers: Some(response_headers),
-                response_body: stored,
-                response_body_base64: base64,
+                response_body_base64: stored.as_ref().map(|stored| stored.base64),
+                response_body_truncated: stored
+                    .as_ref()
+                    .and_then(|stored| stored.cut.then_some(true)),
+                response_body: stored.map(|stored| stored.text),
                 ..RequestPatch::default()
             }
         }
     };
     let (id, tab) = (patch.request_id.clone(), patch.tab_id);
     let mut store = store.lock().unwrap();
+    // The answer to a request that was cleared or left the full ring while it was on its
+    // way: a row of the answer alone would have no method, no tab and no headers.
+    if patch.method.is_none() && store.get(&id).is_none() {
+        return;
+    }
     let tab_id = store.get(&patch.request_id).and_then(|entry| entry.tab_id);
     store.upsert(patch, now_ms());
     for mut script in inline {
@@ -615,6 +659,7 @@ fn dialog_record(tabs: &[Tab], tab: TabId, kind: &str, message: &str, held: bool
         answer: None,
         tab: tab.0,
         user_held: held,
+        for_caller: false,
     }
 }
 
@@ -636,11 +681,14 @@ fn download_notice(download: DownloadRecord) -> PageEvent {
 }
 
 /// Whether the user hears how a download in `tab` ended: not of what a scan or an agent
-/// (`agent_on`) downloads for itself, unless the user holds the tab. `list_downloads`
-/// has those.
-fn tells_of_downloads(tab: &Tab, agent_on: bool) -> bool {
+/// downloads for itself, unless the user holds the tab. In a tab of the user's it is the
+/// agent's when the agent was the last one to do something there: a tool that only reads
+/// starts none. `list_downloads` has all of them.
+fn tells_of_downloads(tab: &Tab) -> bool {
     held_by_user(tab)
-        || (tab.space != SCAN_SPACE && tab.control.opened_by != TabOwner::Agent && !agent_on)
+        || (tab.space != SCAN_SPACE
+            && tab.control.opened_by != TabOwner::Agent
+            && tab.agent_did <= tab.user_did)
 }
 
 /// Records a request an intercept rule or the scan fence answered, which the tap
@@ -698,6 +746,7 @@ fn record_ws(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, event: Netwo
                 _ => "ws",
             };
             url.as_mut_url().set_scheme(scheme).ok();
+            let id = store.lock().unwrap().row_of(&id).to_owned();
             let patch = RequestPatch {
                 request_id: id.clone(),
                 url: Some(url.to_string()),
@@ -742,6 +791,7 @@ fn record_ws(store: &Mutex<TrafficStore>, held: &handoff::HeldTabs, event: Netwo
         _ => return,
     };
     let mut store = store.lock().unwrap();
+    let id = store.row_of(&id).to_owned();
     store.append_ws_frame(&id, frame);
     handoff::mark_held(&mut store, held, &id, None);
 }
@@ -789,6 +839,10 @@ fn held_by_user(tab: &Tab) -> bool {
     state.is_some_and(rever_tools_api::handoff::ControlState::user_has_it)
 }
 
+/// How long the pages have to say whether their typed text is still there, when memory is
+/// so short that the tabs go at once.
+const TEXT_ANSWER: Duration = Duration::from_secs(1);
+
 /// How long after a tool drove a tab it still counts as the agent's.
 const AGENT_RECENT: Duration = Duration::from_secs(5);
 
@@ -797,6 +851,17 @@ const AGENT_RECENT: Duration = Duration::from_secs(5);
 /// same address is not the worker's.
 fn scan_worker_owns(tab: &Tab, worker_at_url: bool, drives_slot: bool) -> bool {
     (tab.space == SCAN_SPACE && worker_at_url) || drives_slot
+}
+
+/// How many closed tabs "reopen closed tab" goes back.
+const CLOSED_TABS: usize = 50;
+
+/// Keep the address of a closed tab, the newest last, and let the oldest go.
+fn remember_closed(closed: &mut Vec<String>, url: String) {
+    if closed.len() >= CLOSED_TABS {
+        closed.remove(0);
+    }
+    closed.push(url);
 }
 
 /// Whether an agent is at work in a tab: a scan worker owns it, the chat turn that
@@ -820,6 +885,25 @@ struct TabState {
     idle: Duration,
     /// Its page holds typed text ([`Engine::typed`]).
     typed: bool,
+    /// The user holds it after a hand-off, or stopped the agent in it.
+    held: bool,
+}
+
+impl TabState {
+    /// It may be put to sleep for memory, once it was left alone long enough.
+    fn may_sleep(&self) -> bool {
+        !self.shown && !self.asleep && !self.agent
+    }
+
+    /// What is lost with its page: nothing, typed text, or what the user does for an
+    /// agent, whose late requests would also be read as the agent's.
+    fn loss(&self) -> u8 {
+        match (self.held, self.typed) {
+            (true, _) => 2,
+            (_, true) => 1,
+            _ => 0,
+        }
+    }
 }
 
 /// Painted: the tab on screen, and a tab an agent is driving (a scan worker reads and
@@ -898,29 +982,32 @@ fn memory_budget(asked: Option<&str>) -> u64 {
 /// would reload the page every time.
 const OVER_BUDGET_MIN_IDLE: Duration = Duration::from_secs(60);
 
-/// A tab with typed text loses it, so it is only taken when no other tab is left: one
-/// that was used less than a minute ago is waited for.
+/// A tab with something to lose ([`TabState::loss`]) is only taken when no other tab is
+/// left: one that was used less than a minute ago is waited for.
 fn over_budget_victim(tabs: &[TabState], footprint: u64, budget: u64) -> Option<usize> {
     if footprint <= budget {
         return None;
     }
-    let awake = |tab: &TabState| !tab.shown && !tab.asleep && !tab.agent;
-    let only_typed_left = !tabs.iter().any(|tab| awake(tab) && !tab.typed);
+    let candidates = tabs.iter().filter(|tab| tab.may_sleep());
+    let least = candidates.map(TabState::loss).min()?;
     tabs.iter()
         .enumerate()
         .filter(|(_, tab)| {
-            awake(tab) && tab.idle >= OVER_BUDGET_MIN_IDLE && (!tab.typed || only_typed_left)
+            tab.may_sleep() && tab.idle >= OVER_BUDGET_MIN_IDLE && tab.loss() == least
         })
         .max_by_key(|(_, tab)| tab.idle)
         .map(|(index, _)| index)
 }
 
-/// Under critical pressure: every tab [`over_budget_victim`] may take. One with typed text
-/// goes only when there is no other, and alone: the memory of the others may be enough.
-fn critical_victims(mut tabs: Vec<TabState>) -> Vec<usize> {
+/// Under critical pressure: every tab [`over_budget_victim`] may take. One with something
+/// to lose goes only when there is no other, and alone: the memory of the others may be
+/// enough, and so may that of tabs that `went` a moment ago. One of those that were `asked`
+/// for their text just now waits for the answer.
+fn critical_victims(mut tabs: Vec<TabState>, asked: &[usize], went: bool) -> Vec<usize> {
     let mut victims = Vec::new();
     while let Some(index) = over_budget_victim(&tabs, 1, 0) {
-        if tabs[index].typed && !victims.is_empty() {
+        let enough = went || !victims.is_empty();
+        if tabs[index].loss() > 0 && (enough || asked.contains(&index)) {
             break;
         }
         tabs[index].asleep = true;
@@ -1026,11 +1113,28 @@ pub(crate) struct Tab {
     pub used: Instant,
     /// Asleep: the tab has no page in the engine until it is used again.
     pub asleep: bool,
+    /// The zoom of the page that went to sleep, for the one that takes its place.
+    zoom: f32,
+    /// The page went to sleep, or it is a file that came and no page, and the tab has shown
+    /// no other address since.
+    no_visit: bool,
+    /// The tab stays on a file that came ([`Engine::is_on_download`]).
+    on_file: bool,
+    /// The page shown is not in the user's history.
+    unlisted: bool,
+    /// The user asked for the next page: it is theirs, also in a tab an agent opened.
+    asked: bool,
     /// When a tool last drove this tab.
     pub agent_acted: Option<Instant>,
+    /// When a tool last did something in it (a click, a key, an address, a script), and
+    /// when the user did. Reading is not counted.
+    pub agent_did: Option<Instant>,
+    pub user_did: Option<Instant>,
     /// The last call of an agent that reached this tab: a dialog its page opens right
     /// after is the agent's to answer. A new tab has the one that opened it.
     agent_call: Option<tab_control::AgentCall>,
+    /// Who acted in this tab, for the downloads that come in it.
+    actors: tab_control::Actors,
     /// Who opened the tab, and what an outside agent may do with it.
     pub control: tab_control::TabControl,
 }
@@ -1051,8 +1155,16 @@ impl Tab {
             typed_address: None,
             used: Instant::now(),
             asleep: false,
+            zoom: 1.0,
+            no_visit: false,
+            on_file: false,
+            unlisted: false,
+            asked: false,
             agent_acted: None,
+            agent_did: None,
+            user_did: None,
             agent_call: None,
+            actors: tab_control::Actors::default(),
             control: tab_control::TabControl::default(),
         }
     }
@@ -1102,6 +1214,77 @@ impl Tab {
         self.title = "".into();
         self.asleep = true;
     }
+
+    /// The page of `opener` opened this window: whoever did something there did it here too.
+    fn comes_from(&mut self, opener: &Tab) {
+        self.control.popup_from = opener.id.0;
+        self.agent_call = opener.agent_call;
+        self.actors = opener.actors.clone();
+        (self.agent_did, self.user_did) = (opener.agent_did, opener.user_did);
+    }
+
+    /// Look whether the tab stays on a file; true when that is new.
+    fn finds_file(&mut self, engine: &Engine) -> bool {
+        let on_file = engine.is_on_download(self.id);
+        std::mem::replace(&mut self.on_file, on_file) != on_file
+    }
+
+    /// The address and the title the tab comes back with. A file is there already: its
+    /// address would only save it once more, so the tab comes back blank.
+    fn to_reopen(&self) -> (&str, &str) {
+        if self.on_file {
+            (NEW_TAB_URL, "")
+        } else {
+            (&self.url, &self.title)
+        }
+    }
+
+    /// Close the page. The tab stays and loads it again when it is used.
+    fn sleep(&mut self, engine: &mut Engine) {
+        self.finds_file(engine);
+        let (url, title) = self.to_reopen();
+        (self.url, self.title) = (url.to_owned(), title.to_owned().into());
+        self.on_file = false;
+        self.zoom = engine.page_zoom(self.id);
+        self.no_visit = true;
+        engine.sleep(self.id);
+        self.asleep = true;
+    }
+
+    /// Open the page of a sleeping tab again; false when its address does not open. The
+    /// pages before and after it are gone: Servo takes no list of addresses for a new page.
+    fn wake(&mut self, engine: &mut Engine, size: PhysicalSize<u32>) -> bool {
+        self.asleep =
+            !Url::parse(&self.url).is_ok_and(|url| engine.open_as(self.id, url, size).is_ok());
+        engine.set_page_zoom(self.id, self.zoom);
+        !self.asleep
+    }
+
+    /// The page shown has this address now. Servo says so again for a page that stays, when
+    /// a frame in it loads for one: the page of a tab that woke is no new visit until the
+    /// address is another one.
+    fn shows(&mut self, url: String) {
+        self.went_to(url);
+        self.unlisted |= !self.no_visit;
+    }
+
+    /// Servo made a page of a file on its way. On the way back to a page that it has to load
+    /// again it says the address of the file once more.
+    fn shows_file(&mut self, url: String) {
+        self.went_to(url);
+        self.no_visit = true;
+    }
+
+    /// Whether the page shown belongs in the user's history and is not there yet; it is
+    /// from now on. One that only a scan or an agent opened does not: a long scan would
+    /// push out every page of the user's.
+    fn takes_visit(&mut self) -> bool {
+        let users = self.space != SCAN_SPACE
+            && (self.control.opened_by != TabOwner::Agent || self.asked || held_by_user(self));
+        let takes = users && std::mem::take(&mut self.unlisted);
+        self.asked &= !takes;
+        takes
+    }
 }
 
 /// The page tab in front: the shown tab, or under a tab the app draws the page tab
@@ -1125,15 +1308,18 @@ fn session_json(tabs: &[Tab], active: usize) -> String {
     let saved: Vec<SessionTab> = tabs
         .iter()
         .filter(|tab| saved_tab(tab))
-        .map(|tab| SessionTab {
-            id: tab.id.0.to_string(),
-            url: tab.url.clone(),
-            title: tab.title.to_string(),
-            web_contents_id: None,
-            initial_url: String::new(),
-            proxy: None,
-            partition: None,
-            profile_id: None,
+        .map(|tab| {
+            let (url, title) = tab.to_reopen();
+            SessionTab {
+                id: tab.id.0.to_string(),
+                url: url.to_owned(),
+                title: title.to_owned(),
+                web_contents_id: None,
+                initial_url: String::new(),
+                proxy: None,
+                partition: None,
+                profile_id: None,
+            }
         })
         .collect();
     let shown =
@@ -1373,6 +1559,17 @@ fn scan_end_ids(tabs: &[Tab], enrolled: Vec<TabId>) -> Vec<TabId> {
     ids
 }
 
+/// The scan's tabs to close among those whose pages are `done`: not one the user took
+/// over, which stays until the scan ends.
+fn done_tabs_to_close(tabs: &[Tab], mut done: Vec<TabId>) -> Vec<TabId> {
+    done.retain(|id| {
+        let tab = tabs.iter().find(|tab| tab.id == *id);
+        !tab.and_then(|tab| tab.control.state.as_ref())
+            .is_some_and(rever_tools_api::handoff::ControlState::user_has_it)
+    });
+    done
+}
+
 /// Results switches the watch page back to setup without releasing its pictures.
 /// Closing either kind, alone or with its space, releases them exactly once. The tabs
 /// behind the closed one move down by one, in the scan's ledger (`share`) too.
@@ -1412,10 +1609,10 @@ fn focus_internal_tab(
 
 /// Stop `scan` and the `sessions` that run beside it. An API scan's `summary` step is
 /// skipped, or ended with what it has.
-fn stop_scan(
+fn stop_scan<const N: usize>(
     scan: &mut crate::scan::ScanRun,
     summary: &mut crate::scan_summary::Job,
-    sessions: [&mut crate::scan_analysts::Step; 2],
+    sessions: [&mut crate::scan_analysts::Step; N],
 ) {
     summary.stop(scan.since_ms);
     for step in sessions {
@@ -1424,13 +1621,20 @@ fn stop_scan(
     scan.stop();
 }
 
+/// Where the tab that is `due` to be shown is now, asked once. By its id: a tab in front of
+/// it can close before it is shown.
+fn due_tab(due: &mut Option<TabId>, tabs: &[Tab]) -> Option<usize> {
+    let id = due.take()?;
+    tabs.iter().position(|tab| tab.id == id)
+}
+
 /// [`stop_scan`] when `tab`, closing now, is the scan view tab (closed alone or with its
 /// space): a scan does not go on with no view. Whether it was that tab.
-fn stop_scan_with(
+fn stop_scan_with<const N: usize>(
     tab: &Tab,
     scan: Option<&mut crate::scan::ScanRun>,
     summary: &mut crate::scan_summary::Job,
-    sessions: [&mut crate::scan_analysts::Step; 2],
+    sessions: [&mut crate::scan_analysts::Step; N],
 ) -> bool {
     let view = tab.kind == TabKind::Scan;
     if view && let Some(scan) = scan {
@@ -1450,39 +1654,64 @@ fn agent_pick_refusal(tab: &Tab) -> Option<String> {
     })
 }
 
+/// Where a saved list of tabs stays that this version cannot read, or not all of it: the
+/// next save takes its place.
+const UNREAD_TABS_KEY: &str = "rev:tabs-unread";
+
+/// The tabs the last run left open, as they were saved.
+fn saved_tabs(storage: &dyn rever_ui_state::Storage) -> Option<String> {
+    let saved = storage.get(TABS_KEY).filter(|saved| !saved.is_empty())?;
+    let opens = |list: SavedTabs| list.tabs.iter().all(|tab| Url::parse(&tab.url).is_ok());
+    if !parse_saved_tabs(Some(&saved)).is_some_and(opens)
+        && saved != serialize_tabs(&[], "")
+        && let Err(error) = storage.set(UNREAD_TABS_KEY, &saved)
+    {
+        eprintln!("rever: the saved tabs cannot be read, nor kept: {error}");
+    }
+    Some(saved)
+}
+
 /// The pages to open at start, with the titles their tabs show until they load, and
-/// which of them is shown: the URL of the command line, else the tabs the last run
-/// left open (as Chrome continues where you left off), else a blank tab.
+/// which of them is shown: the tabs the last run left open (as Chrome continues where you
+/// left off) and beside them the URL of the command line, which is shown then. With
+/// neither a blank tab.
 fn start_pages(asked: Option<Url>, saved: Option<&str>) -> (Vec<(Url, String)>, usize) {
-    let home = |url: Option<Url>| {
-        let url = url.unwrap_or_else(|| Url::parse(NEW_TAB_URL).expect("the new tab is a URL"));
-        (vec![(url, String::new())], 0)
-    };
-    let Some(saved) = parse_saved_tabs(saved).filter(|_| asked.is_none()) else {
-        return home(asked);
-    };
-    // The saved index is untrusted; the cast saturates.
-    let wanted = saved.active_index.max(0.0) as usize;
     let (mut pages, mut active) = (Vec::new(), 0);
-    for (index, tab) in saved.tabs.into_iter().enumerate() {
-        if let Ok(url) = Url::parse(&tab.url) {
-            // A tab whose address no longer parses is skipped: the one before it is shown.
-            if index <= wanted {
-                active = pages.len();
+    if let Some(saved) = parse_saved_tabs(saved) {
+        // The saved index is untrusted; the cast saturates.
+        let wanted = saved.active_index.max(0.0) as usize;
+        for (index, tab) in saved.tabs.into_iter().enumerate() {
+            if let Ok(url) = Url::parse(&tab.url) {
+                // A tab whose address no longer parses is skipped: the one before it is shown.
+                if index <= wanted {
+                    active = pages.len();
+                }
+                pages.push((url, tab.title.unwrap_or_default()));
             }
-            pages.push((url, tab.title.unwrap_or_default()));
         }
     }
-    if pages.is_empty() {
-        home(None)
-    } else {
-        (pages, active)
+    if asked.is_some() || pages.is_empty() {
+        let blank = || Url::parse(NEW_TAB_URL).expect("the new tab is a URL");
+        active = pages.len();
+        pages.push((asked.unwrap_or_else(blank), String::new()));
     }
+    (pages, active)
+}
+
+/// The spaces of the `pages` that [`start_pages`] gives. The one that was `asked` for is
+/// the last of them and in the space that was shown.
+fn start_spaces(saved: Option<&str>, pages: usize, asked: bool) -> SavedSpaces {
+    let mut spaces = space_rules::parse_saved_spaces(saved, pages - usize::from(asked));
+    if asked {
+        spaces.of.push(spaces.current);
+    }
+    spaces
 }
 
 /// What the command line asked for.
+#[derive(Default)]
 pub(crate) struct Launch {
-    /// The page to open; `None` continues where the last run left off.
+    /// The page to open beside the tabs the last run left open.
     pub url: Option<Url>,
     pub open_panel: Option<&'static str>,
     pub self_check: Option<String>,
@@ -1690,6 +1919,7 @@ fn ui_shot_client_request(long: bool) -> rever_ui_repeater::RepeaterRequestSpec 
         method: "POST".into(),
         headers,
         body: Some(body),
+        body_base64: false,
     }
 }
 
@@ -1842,7 +2072,7 @@ pub(crate) struct Browser {
     /// The next queue id to hand out.
     chat_queue_seq: u64,
     /// The queued row being edited in place, if any.
-    pub(crate) editing_queue_id: Option<u64>,
+    pub(crate) queue_edit: Option<chat::QueueEdit>,
     pub open_panel: Option<&'static str>,
     /// Where the page was laid out last, in window coordinates. Written during paint.
     pub page_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1879,6 +2109,8 @@ pub(crate) struct Browser {
     scan_summary: crate::scan_summary::Job,
     /// The API scan's reading of the site's scripts while it runs.
     scan_source: crate::scan_analysts::Step,
+    /// The readers of its report that begin beside its last agents.
+    scan_ahead: crate::scan_ahead::Ahead,
     /// The API scan's analysts of endpoints and answers, before its report.
     scan_analysts: crate::scan_analysts::Step,
     /// Serves the tools to the agent CLI and to outside clients (control-endpoint.json);
@@ -1903,10 +2135,10 @@ pub(crate) struct Browser {
     /// The active tab's frame as RGBA, kept only for --self-check.
     last_rgba: Option<RgbaImage>,
     self_check: Option<String>,
-    /// The answer an agent armed for its next page dialog.
-    dialog_answer: Option<tab_control::ArmedAnswer>,
+    /// The answer each agent armed for its next page dialog.
+    dialog_answers: tab_control::ArmedAnswers,
     /// The native dialogs the pages opened, oldest first, for dialog_history.
-    dialog_log: Vec<DialogRecord>,
+    dialog_log: Vec<tab_control::LoggedDialog>,
     /// Off: dialogs wait for the user even while the agent acts.
     dialog_auto_dismiss: bool,
     /// Files the agent hands to the next file picker.
@@ -1953,6 +2185,8 @@ pub(crate) struct Browser {
     pub redteam_report_win: Option<gpui::WindowHandle<crate::shell::report::ReportWindow>>,
     /// Show setup or watch on the next pump with a window.
     scan_view_due: Option<TabKind>,
+    /// The tab a menu opened, to show on the next pump with a window.
+    menu_tab_due: Option<TabId>,
     /// The agent the scan view shows large, as the user picked it.
     pub scan_view_agent: Option<u32>,
     /// The scan view's activity log: its scroll, whether it follows the newest line,
@@ -2002,6 +2236,12 @@ pub(crate) struct Browser {
     /// The open ownership-verification challenge, when the user is proving they own
     /// the current external target. `None` when the verify card is closed.
     pub trust_verify: Option<crate::app::redteam::TrustVerify>,
+    /// The finding that is checked again: the question about it, or the running check.
+    pub(crate) check_again: Option<redteam::check_again::CheckAgain>,
+    pub(crate) last_list: RefCell<redteam::check_again::LastList>,
+    /// The list of the findings, and the setup page it stands on.
+    pub(crate) findings_scroll: gpui::ScrollHandle,
+    pub(crate) scan_page_scroll: gpui::ScrollHandle,
     /// Takes y, n and Enter while the setup page asks.
     pub scan_ask_focus: FocusHandle,
     /// The API scan's export carries the user's sign-in (`secrets.json`).
@@ -2018,6 +2258,9 @@ pub(crate) struct Browser {
     /// The same tabs by id and the windows its explore workers opened. A tab whose
     /// page moved on is closed by its id.
     pub scan_tab_ids: Vec<TabId>,
+    /// The scan's tabs whose pages are done, to close in this wake
+    /// ([`crate::scan::ScanAction::CloseTab`]).
+    scan_tabs_done: Vec<TabId>,
     /// The tab an API scan was started from. A tab the scan opens starts with a copy
     /// of its session storage, where a site may keep its sign in.
     scan_start_tab: Option<TabId>,
@@ -2046,6 +2289,8 @@ pub(crate) struct Browser {
     /// The text the input method is still composing in the page (한 before it
     /// becomes 한글); `None` when nothing is being composed.
     pub composing: Option<String>,
+    /// The tab `composing` was typed in.
+    pub composing_in: TabId,
     /// The overlay that shows a preedit a `contenteditable` withholds, at its caret.
     pub preedit: crate::shell::preedit::Preedit,
     /// Addresses of closed tabs, newest last, for Cmd+Shift+T.
@@ -2107,6 +2352,8 @@ pub(crate) struct Browser {
     pub browser_import: Entity<BrowserImportModal>,
     /// Notices in the window's corner: a download, an agent's cookie import.
     pub page_toast: Entity<PageEventToast>,
+    /// The downloads whose file is on its way.
+    arriving: Arriving,
     /// The hand-off pill over the page: who drives the shown tab, and the user's buttons.
     pub handoff_pill: Entity<rever_ui_menus::handoff_pill::HandoffPill>,
     /// Agents waiting for tabs the user holds, and approvals waiting for the user.
@@ -2175,6 +2422,8 @@ pub(crate) struct Browser {
     pub scope_editor: Option<crate::shell::scope_editor::ScopeEditor>,
     /// The Match & Replace editor popover, when open.
     pub match_replace: Option<crate::shell::match_replace::MatchReplaceEditor>,
+    /// The saved rules that cannot be read.
+    pub match_replace_kept: rever_core::kept_list::KeptList,
     /// The Comparer popover, when open.
     pub comparer: Option<crate::shell::comparer::Comparer>,
     /// The 대량 전송 (Intruder) tool, when open.
@@ -2204,7 +2453,6 @@ impl Browser {
         let favicons = data_dir().join("favicons");
         let _ = std::fs::create_dir_all(&favicons);
         rever_ui_history::history_panel::set_favicon_dir(favicons);
-        let lang = Lang::detect();
         let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
         let agent_wake = wake.clone();
         let (tool_tx, tool_commands) = futures::channel::mpsc::unbounded();
@@ -2217,10 +2465,15 @@ impl Browser {
         ));
         let traffic = Arc::new(Mutex::new(TrafficStore::default()));
         let debug_endpoint = crate::debug::Endpoint::default();
+        let arriving = Arriving::new({
+            let wake = wake.clone();
+            move || drop(wake.unbounded_send(()))
+        });
         let (control, intercept, downloads, tool_context) = start_control(
             traffic.clone(),
             tool_browser.clone(),
             debug_endpoint.clone(),
+            arriving.clone(),
         );
         let traffic_changed = Arc::new(AtomicBool::new(false));
         let held_tabs = handoff::HeldTabs::default();
@@ -2228,7 +2481,9 @@ impl Browser {
             let (store, wake, changed) = (traffic.clone(), wake.clone(), traffic_changed.clone());
             let downloads = downloads.clone();
             let held = held_tabs.clone();
-            net::tap::set_network_tap(move |event| {
+            let arriving = arriving.clone();
+            net::tap::set_network_tap(move |mut event| {
+                arriving.tapped(&store, &mut event);
                 match &event {
                     NetworkTapEvent::WebSocketOpened { .. }
                     | NetworkTapEvent::WebSocketFrame { .. } => {
@@ -2254,9 +2509,19 @@ impl Browser {
             },
             window.scale_factor(),
             servo_profile,
-            page_loads,
+            page_loads.clone(),
         );
-        let held_requests = crate::intercept::Held::default();
+        // Logins brought from another browser for this profile, left by the window that made
+        // it. Before the first page, which may need them.
+        for cookie in &crate::profile_windows::left_cookies(&data_dir()) {
+            let (url, cookie) = crate::storage_host::import_target(cookie);
+            if let Ok(url) = Url::parse(&url) {
+                engine.set_cookie(url, bridge::to_engine_cookie(&cookie));
+            }
+        }
+        // The saved snippets, for every page from its first document on.
+        engine.set_page_scripts(rever_tools_page::inject::page_scripts(&data_dir()));
+        let held_requests = crate::intercept::Held::new(page_loads);
         let note = {
             let (store, changed) = (traffic.clone(), traffic_changed.clone());
             let held = held_tabs.clone();
@@ -2278,8 +2543,10 @@ impl Browser {
                 // within a minute or so.
                 let pause = (tab_sleep_after() / 2).min(Duration::from_secs(10));
                 cx.background_executor().timer(pause).await;
-                let looked =
-                    this.update_in(cx, |this, window, cx| this.sleep_idle_tabs(window, cx));
+                let looked = this.update_in(cx, |this, window, cx| {
+                    this.let_go_of_held();
+                    this.sleep_idle_tabs(window, cx)
+                });
                 if looked.is_err() {
                     break;
                 }
@@ -2325,6 +2592,8 @@ impl Browser {
             Rc::new(move |event| browser.toast(event))
         };
         let stores = Stores::new(traffic.clone(), self_check.is_none(), tell, cx);
+        let lang = stores.storage.get(crate::page_settings::LANG_KEY);
+        let lang = crate::page_settings::lang_from(lang.as_deref()).unwrap_or_else(Lang::detect);
         // The preview run starts from a clean data dir, so the first-run onboarding
         // and browser-import modals would cover the surfaces being captured; mark
         // both as already handled.
@@ -2332,13 +2601,15 @@ impl Browser {
             let _ = stores.storage.set("rev:agent-onboarded", "skipped");
             let _ = stores.storage.set("rev:browser-import-offered", "1");
         }
-        let (pages, active) = start_pages(url, stores.storage.get(TABS_KEY).as_deref());
+        let asked = url.is_some();
+        let (pages, active) = start_pages(url, saved_tabs(stores.storage.as_ref()).as_deref());
         // Only the shown tab loads; the others stay asleep until they are used, so a
         // long list of tabs costs one page at start.
         // The tabs come back in the spaces they were in.
-        let saved_spaces = space_rules::parse_saved_spaces(
+        let saved_spaces = start_spaces(
             stores.storage.get(space_rules::STORE_KEY).as_deref(),
             pages.len(),
+            asked,
         );
         let spaces: Vec<Space> = (1u32..)
             .zip(saved_spaces.names)
@@ -2534,7 +2805,7 @@ impl Browser {
                         this.open_sequencer(cx);
                         if let Some(seq) = this.sequencer.as_ref() {
                             seq.tokens.update(cx, |area, cx| {
-                                let list: String = (1000..1016)
+                                let list: String = (1000..1025)
                                     .map(|n| format!("sess_{n}"))
                                     .collect::<Vec<_>>()
                                     .join("\n");
@@ -3169,19 +3440,14 @@ impl Browser {
                 .get(crate::page_settings::PANEL_DOCK_KEY)
                 .as_deref(),
         );
-        // Load the one shared target scope and feed both consumers: the glob
-        // rules the Traffic filter reads, and the registrable-domain fence the
-        // Red Team scan honors.
-        if let Some(stored) = stores.storage.get(crate::page_settings::SCOPE_KEY)
-            && let Ok(rules) = serde_json::from_str::<rever_scope::scope_rules::ScopeRules>(&stored)
-        {
-            Self::apply_scope(rules);
+        // Load the one shared target scope and feed both consumers ([`Self::apply_scope`]).
+        if let Some(unread) = Self::load_scope(stores.storage.as_ref()) {
+            tool_browser.toast(unread);
         }
         // The Match & Replace rules the network editor and the Repeater read.
-        if let Some(stored) = stores.storage.get(crate::page_settings::MATCH_REPLACE_KEY)
-            && let Ok(rules) =
-                serde_json::from_str::<Vec<rever_scope::match_replace::MatchReplaceRule>>(&stored)
-        {
+        let (rules, match_replace_kept) =
+            crate::page_settings::saved_match_replace(stores.storage.as_ref());
+        if !rules.is_empty() {
             rever_scope::match_replace::set_rules(rules);
         }
         // REVER_THEME wins over the saved choice, for previews and captures.
@@ -3228,9 +3494,11 @@ impl Browser {
             theme_mode: ThemeMode::Dark,
             lang: SCAN_TAB_LANG,
         });
-        // shortcut: the approvals are not written to the audit log yet; connect
-        // `ApprovalAuditStore` when the log's panel is ported.
-        let permissions = Rc::new(RefCell::new(PermissionStore::new(ChatRules, |_| {})));
+        let permissions = crate::permissions::open_queue(stores.storage.as_ref());
+        tool_context
+            .state::<rever_tools_automation::workflow_executor::AskEveryTime>()
+            .set(!permissions.acp_auto_approve());
+        let permissions = Rc::new(RefCell::new(permissions));
         let permission_prompt = cx.new(|cx| {
             let permissions = permissions.clone();
             let props = move |_: &App| {
@@ -3297,15 +3565,6 @@ impl Browser {
         if window_label.is_none() && self_check.is_none() {
             // What a crashed incognito or proxy window left on the disk.
             crate::profile_windows::sweep_ephemeral(&data_dir().join("profiles"));
-        } else {
-            // Logins brought from another browser for this profile, left by the
-            // window that made it.
-            let cookies = crate::profile_windows::take_cookies(&data_dir());
-            let page = tool_browser.clone();
-            cx.background_spawn(async move {
-                crate::storage_host::store_cookies(page.as_ref(), &cookies).await;
-            })
-            .detach();
         }
         let browser_import = {
             // A self-check run offers nothing: its storage starts empty every time.
@@ -3470,6 +3729,10 @@ impl Browser {
         // the chat) is not drawn at a caret the page no longer shows.
         cx.on_blur(&page_focus, window, |this, _, cx| this.hide_preedit(cx))
             .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            crate::shell::shortcuts::field_gone(&this.page_focus, &this.root_focus, window, cx)
+        })
+        .detach();
         let front = tabs[active].id;
         let find = Self::new_find_bar(&tabs[active], look, window, cx);
         Self {
@@ -3502,6 +3765,7 @@ impl Browser {
             onboarding,
             browser_import,
             page_toast,
+            arriving,
             handoff_pill,
             handoffs: handoff::Handoffs::default(),
             held_tabs,
@@ -3512,7 +3776,7 @@ impl Browser {
             chat,
             chat_queue: Vec::new(),
             chat_queue_seq: 0,
-            editing_queue_id: None,
+            queue_edit: None,
             open_panel,
             page_bounds: Rc::new(Cell::new(Bounds::default())),
             stores,
@@ -3531,6 +3795,7 @@ impl Browser {
             ws_probed: Default::default(),
             scan_summary: Default::default(),
             scan_source: Default::default(),
+            scan_ahead: Default::default(),
             scan_analysts: Default::default(),
             control,
             tool_context,
@@ -3545,7 +3810,7 @@ impl Browser {
             app_theme,
             last_rgba: None,
             self_check,
-            dialog_answer: None,
+            dialog_answers: tab_control::ArmedAnswers::default(),
             dialog_log: Vec::new(),
             dialog_auto_dismiss: true,
             upload_arms: Vec::new(),
@@ -3570,6 +3835,7 @@ impl Browser {
             redteam_log_stick: true,
             redteam_report_win: None,
             scan_view_due: None,
+            menu_tab_due: None,
             scan_view_agent: None,
             scan_feed: new_scan_feed(),
             feed_start: Cell::new((0, None)),
@@ -3590,6 +3856,7 @@ impl Browser {
             scan: None,
             scan_tabs: Vec::new(),
             scan_tab_ids: Vec::new(),
+            scan_tabs_done: Vec::new(),
             scan_start_tab: None,
             scan_slot_ids: std::collections::HashMap::new(),
             select: None,
@@ -3602,6 +3869,7 @@ impl Browser {
             debug_endpoint,
             held_requests,
             composing: None,
+            composing_in: TabId(0),
             preedit: Default::default(),
             closed_tabs: Vec::new(),
             agent_popups_closed: std::collections::HashMap::new(),
@@ -3625,6 +3893,10 @@ impl Browser {
             public_grace_until: None,
             scan_explore: true,
             trust_verify: None,
+            check_again: None,
+            last_list: RefCell::default(),
+            findings_scroll: gpui::ScrollHandle::new(),
+            scan_page_scroll: gpui::ScrollHandle::new(),
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
@@ -3651,6 +3923,7 @@ impl Browser {
             decoder: None,
             scope_editor: None,
             match_replace: None,
+            match_replace_kept,
             comparer: None,
             intruder: None,
             intruder_run: 0,
@@ -3782,8 +4055,13 @@ impl Browser {
     /// panel (the "↻R" / "send to repeater" action).
     pub fn load_repeater(&mut self, request_id: &str, cx: &mut Context<Self>) {
         let stored = self.stores.traffic.lock().unwrap().get(request_id).cloned();
-        self.views.repeater_store.update(cx, |store, cx| {
+        let source = stored.as_ref().map(|row| self.source_of(row));
+        self.stores.repeater.update(cx, |store, cx| {
             store.load_from_traffic(request_id, stored.as_ref());
+            // A request that is gone leaves the one that is loaded.
+            if source.is_some() {
+                store.set_source(source);
+            }
             cx.notify();
         });
         // An expanded chat covers the bottom panel.
@@ -3791,6 +4069,18 @@ impl Browser {
             self.toggle_chat_expanded(cx);
         }
         self.set_open_panel(Some("repeater"), cx);
+    }
+
+    /// The page that sent a captured request: its tab while that is open, also when it slept
+    /// since, and its origin.
+    pub(crate) fn source_of(&self, row: &traffic::StoredRequest) -> rever_ui_repeater::Source {
+        let sender = row.tab_id.and_then(|key| self.engine.tab_ever_of(key));
+        rever_ui_repeater::Source {
+            tab: sender
+                .filter(|id| self.tabs.iter().any(|tab| tab.id == *id))
+                .map(|id| id.0),
+            page: panels::page_of(row),
+        }
     }
 
     /// The tab a targeted command names by index, or the active tab when the
@@ -3823,9 +4113,30 @@ impl Browser {
 
     /// Where the tab is that sent the request an intercept rule holds under this id.
     fn held_from(&self, request: &str) -> Option<usize> {
-        let key = self.held_requests.borrow().get(request)?.0?;
+        let key = self.held_requests.tab_of(request)?;
         let mut tabs = self.tabs.iter();
         tabs.position(|tab| self.engine.webview_u64(tab.id) == Some(key))
+    }
+
+    /// Carry out a decision on a request an intercept rule holds. False when it holds
+    /// none under that id.
+    fn decide_held(&self, id: &str, decision: crate::intercept::Decision) -> bool {
+        let state = self
+            .tool_context
+            .state::<rever_tools_debug::intercept::InterceptState>();
+        let traffic = &self.stores.traffic;
+        let decided = self.held_requests.decide(&state, traffic, id, decision);
+        if decided {
+            self.traffic_changed.store(true, Ordering::Relaxed);
+        }
+        decided
+    }
+
+    /// Let go of the held requests that nobody decided on in time, or whose page is gone.
+    fn let_go_of_held(&self) {
+        for (id, decision) in self.held_requests.overdue(Instant::now()) {
+            self.decide_held(&id, decision);
+        }
     }
 
     /// The tab a command names, awake. `None` when it named a tab by number that is
@@ -3859,10 +4170,7 @@ impl Browser {
             return;
         }
         // An address that does not open leaves the tab asleep, to try again next time.
-        if let Ok(url) = Url::parse(&tab.url)
-            && self.engine.open_as(tab.id, url, size).is_ok()
-        {
-            tab.asleep = false;
+        if tab.wake(&mut self.engine, size) {
             // The page has a new key: a scan's tab is the scan's again before Servo sends
             // its first request, or the hook takes its writes for the user's.
             if self.scan_tab_ids.contains(&tab.id) {
@@ -3873,32 +4181,56 @@ impl Browser {
         }
     }
 
+    /// Put the page of the tab at `index` into the user's history, if it belongs there and
+    /// is not in it yet.
+    fn list_visit(&mut self, index: usize, title: &str, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[index];
+        if !tab.takes_visit() {
+            return;
+        }
+        let entry = NewHistoryEntry {
+            tab_id: history_tab_id(tab.id),
+            url: tab.url.clone(),
+            title: title.to_owned(),
+        };
+        self.stores.history.update(cx, |history, cx| {
+            history.push(entry);
+            cx.notify();
+        });
+    }
+
     /// Close the pages of the tabs nobody used for a while; the tabs stay in the strip.
-    fn sleep_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sleep_left_alone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let working = self.agent_busy || self.scan.is_some();
         let after = tab_sleep_after();
         let active = self.active;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let held = held_by_user(tab);
-            if !sleeps(
-                index == active,
-                tab.dormant(),
-                tab.used.elapsed(),
-                working,
-                after,
-                held,
-                self.engine.typed(tab.id),
-            ) {
+            let idle = tab.used.elapsed();
+            let ready = |typed| {
+                let (shown, asleep) = (index == active, tab.dormant());
+                sleeps(shown, asleep, idle, working, after, held, typed)
+            };
+            if !ready(self.engine.typed(tab.id)) {
+                // Only typed text keeps it awake: is it still there?
+                if ready(false) {
+                    self.engine.ask_for_text(tab.id);
+                }
                 continue;
             }
-            self.engine.close(tab.id);
-            tab.asleep = true;
+            tab.sleep(&mut self.engine);
             // Its last picture goes too: a page's worth of pixels per tab.
             if let Some(frame) = tab.frame.take() {
                 frame.release(window);
             }
             cx.notify();
         }
+    }
+
+    /// What goes to sleep now: the tabs nobody used for a while, and one more past the
+    /// memory budget.
+    fn sleep_idle_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sleep_left_alone(window, cx);
         let budget = memory_budget(std::env::var("REVER_MEMORY_BUDGET_MB").ok().as_deref());
         let footprint = crate::memory::footprint().unwrap_or(0);
         let was_over = std::mem::replace(&mut self.over_budget, footprint > budget);
@@ -3909,17 +4241,38 @@ impl Browser {
                 return;
             }
         }
-        if let Some(index) = over_budget_victim(&self.tab_states(), footprint, budget) {
+        let states = self.tab_states();
+        let asked = if self.over_budget {
+            self.ask_all_for_text(&states)
+        } else {
+            Vec::new()
+        };
+        if let Some(index) = over_budget_victim(&states, footprint, budget)
+            && !asked.contains(&index)
+        {
             self.sleep_for_memory(index, window);
             cx.notify();
         }
     }
 
+    /// Memory is short: ask the tabs that may go for it whether their typed text is still
+    /// there. Gives those that were asked now, whose answers are waited for.
+    fn ask_all_for_text(&self, states: &[TabState]) -> Vec<usize> {
+        let tabs = self.tabs.iter().zip(states).enumerate();
+        tabs.filter(|(_, (tab, state))| {
+            state.typed
+                && state.may_sleep()
+                && state.idle >= OVER_BUDGET_MIN_IDLE
+                && self.engine.ask_for_text(tab.id)
+        })
+        .map(|(index, _)| index)
+        .collect()
+    }
+
     /// Close the page of the tab at `index`; the tab stays and loads it again when used.
     fn sleep_for_memory(&mut self, index: usize, window: &mut Window) {
         let tab = &mut self.tabs[index];
-        self.engine.close(tab.id);
-        tab.asleep = true;
+        tab.sleep(&mut self.engine);
         if let Some(frame) = tab.frame.take() {
             frame.release(window);
         }
@@ -3928,7 +4281,34 @@ impl Browser {
     /// Whether the user hears how a download in this tab ended.
     fn hears_of_downloads(&self, tab: TabId) -> bool {
         let tab = self.tabs.iter().find(|open| open.id == tab);
-        tab.is_none_or(|tab| tells_of_downloads(tab, self.agent_on(tab)))
+        tab.is_none_or(tells_of_downloads)
+    }
+
+    /// Whoever acted in the tab of `download` when its request went out started it:
+    /// `wait_for_download` gives it to nobody else, and to nobody before this.
+    fn note_who_started(&self, download: &DownloadRecord) {
+        let tab = download.tab.and_then(|key| self.engine.tab_of(key));
+        let open = self.tabs.iter().find(|open| Some(open.id) == tab);
+        self.tool_context.state::<DownloadState>().started_by(
+            download.id,
+            open.and_then(|tab| tab.actors.at(download.sent_at)),
+        );
+    }
+
+    /// Record the downloads that broke off, and tell the user.
+    fn broken_downloads(&mut self, files: Vec<arriving::File>, cx: &mut Context<Self>) {
+        for mut file in files {
+            let tab = file.incoming().tab.and_then(|key| self.engine.tab_of(key));
+            file.user_held |= tab.is_some_and(|tab| self.user_holds(tab));
+            let downloads = self.tool_context.state::<DownloadState>();
+            let record = downloads.broke_off(&file.incoming(), file.size, now_ms());
+            self.note_who_started(&record);
+            if file.told.unwrap_or(true) {
+                self.page_toast.update(cx, |toast, cx| {
+                    toast.page_event(download_notice(record), cx)
+                });
+            }
+        }
     }
 
     /// macOS reported memory pressure: give back what is not on screen. Servo's caches
@@ -3944,9 +4324,21 @@ impl Browser {
         }
         let mut slept = 0;
         if pressure == Pressure::Critical {
-            for index in critical_victims(self.tab_states()) {
-                self.sleep_for_memory(index, window);
-                slept += 1;
+            let states = self.tab_states();
+            let asked = self.ask_all_for_text(&states);
+            slept = self.sleep_under_pressure(states, &asked, false, window);
+            if !asked.is_empty() {
+                // The tabs whose text turns out to be gone follow in a moment, or one that
+                // still has some when there is no other.
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(TEXT_ANSWER).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let states = this.tab_states();
+                        this.sleep_under_pressure(states, &[], slept > 0, window);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         // No malloc_zone_pressure_relief here: under high pressure on macOS 26 the
@@ -3956,6 +4348,21 @@ impl Browser {
             crate::memory::megabytes(before)
         );
         cx.notify();
+    }
+
+    /// Put the tabs critical pressure takes to sleep, and say how many.
+    fn sleep_under_pressure(
+        &mut self,
+        states: Vec<TabState>,
+        asked: &[usize],
+        went: bool,
+        window: &mut Window,
+    ) -> usize {
+        let victims = critical_victims(states, asked, went);
+        for index in &victims {
+            self.sleep_for_memory(*index, window);
+        }
+        victims.len()
     }
 
     /// The tab's last frame as PNG bytes.
@@ -3986,6 +4393,7 @@ impl Browser {
                 agent: self.agent_on(tab),
                 idle: tab.used.elapsed(),
                 typed: self.engine.typed(tab.id),
+                held: held_by_user(tab),
             })
             .collect()
     }
@@ -4051,6 +4459,7 @@ impl Browser {
         // A turn or scan that ends in this pump still needs its last redraw.
         let was_busy = self.agent_busy || self.scan.is_some();
         let mut any_event = false;
+        let mut no_text = false;
         let track_frames =
             !self.scan_slot_ids.is_empty() && self.tabs.iter().any(|tab| tab.kind == TabKind::Scan);
         for event in self.engine.pump() {
@@ -4074,6 +4483,7 @@ impl Browser {
             }
             match event {
                 EngineEvent::LoadStarted(_) => {}
+                EngineEvent::NoText => no_text = true,
                 EngineEvent::FrameReady(tab) if tab == active => frame_ready = true,
                 EngineEvent::FrameReady(tab) => {
                     // Once a pump however many frames it built.
@@ -4134,8 +4544,9 @@ impl Browser {
                     }
                     let mut tab = Tab::new(id, space, String::new(), "".into());
                     tab.control = control;
-                    tab.control.popup_from = from.map_or(0, |from| self.tabs[from].id.0);
-                    tab.agent_call = from.and_then(|from| self.tabs[from].agent_call);
+                    if let Some(from) = from {
+                        tab.comes_from(&self.tabs[from]);
+                    }
                     self.tabs.push(tab);
                     self.sync_held_tabs();
                     if shown {
@@ -4206,19 +4617,15 @@ impl Browser {
                             }
                         });
                     }
-                    self.tabs[index].went_to(url.clone());
+                    if self.arriving.brings(self.engine.webview_u64(tab), &url) {
+                        self.tabs[index].shows_file(url);
+                    } else {
+                        self.tabs[index].shows(url);
+                    }
                     self.drop_stale_icon(index, window);
-                    let tab = &self.tabs[index];
                     tabs_changed = true;
-                    let entry = NewHistoryEntry {
-                        tab_id: history_tab_id(tab.id),
-                        url,
-                        title: String::new(),
-                    };
-                    self.stores.history.update(cx, |history, cx| {
-                        history.push(entry);
-                        cx.notify();
-                    });
+                    // Its title follows.
+                    self.list_visit(index, "", cx);
                     self.sync_scan_target(index, cx);
                 }
                 EngineEvent::Memory(report) => {
@@ -4242,6 +4649,17 @@ impl Browser {
                     console_changed = true;
                 }
             }
+        }
+        // At once: a page that changes its address all the time would be asked at each look,
+        // and its answer be an old one at the next.
+        if no_text {
+            self.sleep_left_alone(window, cx);
+        }
+        let told = |tab| self.hears_of_downloads(tab);
+        let broken = self.arriving.settle(&self.engine, told);
+        self.broken_downloads(broken, cx);
+        for tab in self.tabs.iter_mut().filter(|tab| !tab.dormant()) {
+            tabs_changed |= tab.finds_file(&self.engine);
         }
         if frame_ready {
             self.capture(window);
@@ -4323,6 +4741,12 @@ impl Browser {
         // A tab that woke has a new engine id. Last, so the console lines of this
         // pump were stored while the switch was still on.
         self.sync_held_tabs_after_pump();
+        // The user took over an agent's tab: from now on its page is one of theirs.
+        for index in 0..self.tabs.len() {
+            let title = self.tabs[index].title.clone();
+            self.list_visit(index, &title, cx);
+        }
+        self.let_go_of_held();
         for (tab, control) in self.engine.take_controls() {
             self.answer_control(tab, control, window, cx);
         }
@@ -4391,6 +4815,12 @@ impl Browser {
             // As below: a notify from here does not by itself schedule a frame.
             window.refresh();
         }
+        if let Some(index) = due_tab(&mut self.menu_tab_due, &self.tabs) {
+            self.select_tab(index, window, cx);
+            self.hold_find_keys(window, cx);
+            // As above.
+            window.refresh();
+        }
         if let Some(kind) = self.scan_view_due.take() {
             self.show_scan_tab(kind, window, cx);
             // As above: a notify from here does not by itself schedule a frame.
@@ -4398,6 +4828,12 @@ impl Browser {
         }
         self.pump_agent(cx);
         self.pump_scan(cx);
+        let done = done_tabs_to_close(&self.tabs, std::mem::take(&mut self.scan_tabs_done));
+        if !done.is_empty() {
+            // The scan view finds the frame to let go by the slot, so the slots go last.
+            self.drop_scan_tabs(&done, window, cx);
+            self.scan_slot_ids.retain(|_, id| !done.contains(id));
+        }
         if self.close_scan_tabs {
             self.close_scan_tabs = false;
             // By id only: a tab of the user's at a scan page's URL stays open.
@@ -4493,6 +4929,8 @@ impl Browser {
     pub(crate) fn step_page(&mut self, step: fn(&Engine, TabId), window: &Window, cx: &App) {
         let focused = self.views.address.focus_handle(cx).is_focused(window);
         self.address_bar.page_sent(focused);
+        self.engine.user_acts(self.active_id());
+        self.tabs[self.active].user_did = Some(Instant::now());
         step(&self.engine, self.active_id());
     }
 
@@ -4501,6 +4939,11 @@ impl Browser {
             return;
         };
         if self.tabs[self.active].kind == TabKind::Web {
+            self.engine.user_acts(self.active_id());
+            // The page on the screen goes: what is listed next is the one asked for.
+            let tab = &mut self.tabs[self.active];
+            (tab.asked, tab.unlisted) = (true, false);
+            tab.user_did = Some(Instant::now());
             self.engine.load(self.active_id(), url);
         } else if self.tabs[self.active].kind.is_scan() {
             // The scan view stays: the address opens in a tab of its own.
@@ -4630,6 +5073,9 @@ impl Browser {
             }
         }
         self.scan_banner_started = None;
+        if self.composing_in != self.tabs[index].id {
+            self.finish_composing(cx);
+        }
         self.active = index;
         self.follow_scan_target(cx);
         // The preedit drawn over the tab being left belongs to that page.
@@ -4790,7 +5236,11 @@ impl Browser {
             &tab,
             self.scan.as_mut(),
             &mut self.scan_summary,
-            [&mut self.scan_source, &mut self.scan_analysts],
+            [
+                &mut self.scan_source,
+                self.scan_ahead.step(),
+                &mut self.scan_analysts,
+            ],
         ) {
             let _ = self.wake.unbounded_send(());
             // No rail is drawn any more: its pictures go back to their pages.
@@ -4801,7 +5251,7 @@ impl Browser {
         self.engine.close(tab.id);
         // An agent's tab never comes back as the user's with "reopen closed tab".
         if is_web_url(&tab.url) && tab.control.opened_by != TabOwner::Agent {
-            self.closed_tabs.push(tab.url.clone());
+            remember_closed(&mut self.closed_tabs, tab.url.clone());
         }
         if let Some(frame) = tab.frame {
             frame.release(window);
@@ -4819,12 +5269,12 @@ impl Browser {
             self.tool_tx
                 .unbounded_send(bridge::Command::OpenTab(url.to_owned(), false, answer));
         let _ = self.wake.unbounded_send(());
-        let (commands, wake) = (self.tool_tx.clone(), self.wake.clone());
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok((index, _))) = opened.await {
-                let (answer, _) = oneshot::channel();
-                let _ = commands.unbounded_send(bridge::Command::SelectTab(index, answer));
-                let _ = wake.unbounded_send(());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok((_, id))) = opened.await {
+                let _ = this.update(cx, |this, _| {
+                    this.menu_tab_due = Some(id);
+                    let _ = this.wake.unbounded_send(());
+                });
             }
         })
         .detach();
@@ -5167,6 +5617,7 @@ impl Browser {
         self.mobile = mobile;
         self.engine.set_mobile_user_agent(mobile);
         self.fit_page(window, cx);
+        self.engine.user_acts(self.active_id());
         self.engine.reload(self.active_id());
         cx.notify();
     }
@@ -5235,15 +5686,26 @@ impl Browser {
             Lang::En => Lang::Ko,
             Lang::Ko => Lang::En,
         };
+        let (key, name) = (
+            crate::page_settings::LANG_KEY,
+            crate::page_settings::lang_name(self.lang),
+        );
+        if let Err(error) = self.stores.storage.set(key, name) {
+            eprintln!("rever: {key} was not saved: {error}");
+        }
         self.rebuild_views(cx);
     }
 
     /// The panels take language and theme when they are made, so a change makes them
-    /// again. Keep the address bar, scan target and composer text.
+    /// again. Keep the text of the address bar, the scan's fields, the composer, the queue
+    /// editor and the console.
     fn rebuild_views(&mut self, cx: &mut Context<Self>) {
         let address = self.views.address.read(cx).text().to_owned();
         let target = self.views.redteam_target.read(cx).text().to_owned();
         let draft = self.views.composer.read(cx).text().to_owned();
+        let queued = self.views.queue_editor.read(cx).text().to_owned();
+        let pages = self.views.redteam_pages.read(cx).text().to_owned();
+        let console = self.views.console.clone();
         self.views = Views::new(
             &self.stores,
             self.lang,
@@ -5258,10 +5720,19 @@ impl Browser {
         self.views
             .redteam_target
             .update(cx, |input, cx| input.set_text(target, cx));
+        self.views
+            .redteam_pages
+            .update(cx, |input, cx| input.set_text(pages, cx));
+        self.views
+            .console
+            .update(cx, |panel, cx| panel.take_over(&console, cx));
         self.refresh_pages_placeholder(cx);
         self.views
             .composer
             .update(cx, |input, cx| input.set_text(draft, cx));
+        self.views
+            .queue_editor
+            .update(cx, |input, cx| input.set_text(queued, cx));
         cx.notify();
     }
 
@@ -5269,6 +5740,7 @@ impl Browser {
     /// answer back to the panel.
     pub fn evaluate_console(&mut self, expression: &str) {
         let results = self.eval_results.clone();
+        self.engine.user_acts(self.active_id());
         self.engine
             .evaluate(self.active_id(), expression.to_owned(), move |result| {
                 results.borrow_mut().push(result)
@@ -5305,7 +5777,12 @@ impl Browser {
                     self.dialog_log.remove(0);
                 }
                 let record = dialog_record(&self.tabs, tab, kind, dialog.message(), held);
-                self.dialog_log.push(record);
+                let opener = self.tabs.iter().find(|open| open.id == tab);
+                self.dialog_log.push(tab_control::LoggedDialog {
+                    record,
+                    control: opener.map(|open| open.control.clone()),
+                    answered_for: None,
+                });
                 let opened = self.dialog_log.len() - 1;
                 let answered = |by: &str, accept| {
                     Some(DialogAnswer {
@@ -5315,13 +5792,20 @@ impl Browser {
                     })
                 };
                 let auto = agent_acting && self.dialog_auto_dismiss;
-                let armed = self
-                    .dialog_answer
-                    .take_if(|armed| !held && armed.is_for(&self.tabs, tab, now))
-                    .map(|armed| (armed.accept, armed.text));
+                let armed = (!held)
+                    .then(|| self.dialog_answers.take(&self.tabs, tab, now))
+                    .flatten();
+                // Who armed the answer meant this dialog, else whose call opened it.
+                let by = armed
+                    .as_ref()
+                    .map(|armed| armed.by)
+                    .or(call.map(|call| call.by));
+                let armed = armed.map(|armed| (armed.accept, armed.text));
                 let external = call.is_some_and(|call| call.by.outside.is_some());
                 if let Some((accept, text)) = agent_dialog_answer(armed, auto, external, kind) {
-                    self.dialog_log[opened].answer = answered("agent", accept);
+                    let logged = &mut self.dialog_log[opened];
+                    logged.record.answer = answered("agent", accept);
+                    logged.answered_for = by;
                     return answer_dialog(dialog, accept, text.as_deref());
                 }
                 // prompt() needs a text field the system dialog doesn't give: open
@@ -5335,30 +5819,30 @@ impl Browser {
                     })
                     .detach();
                     self.prompt = Some(PromptOverlay {
-                        message: self.dialog_log[opened].message.clone(),
-                        ts: self.dialog_log[opened].ts,
+                        message: self.dialog_log[opened].record.message.clone(),
+                        ts: self.dialog_log[opened].record.ts,
                         dialog,
                         input,
                     });
                     cx.notify();
                     return;
                 }
-                let buttons: &[&str] = match dialog {
-                    SimpleDialog::Alert(_) => &["OK"],
-                    _ => &["OK", "Cancel"],
-                };
+                let mut buttons = vec![PromptButton::ok(self.lang.t("common.ok"))];
+                if !matches!(dialog, SimpleDialog::Alert(_)) {
+                    buttons.push(PromptButton::cancel(self.lang.t("common.cancel")));
+                }
                 // shortcut: the system prompt has no text field, so the user's
                 // prompt() answers its default value; give it a text input when needed.
-                let chosen = window.prompt(PromptLevel::Info, dialog.message(), None, buttons, cx);
-                let ts = self.dialog_log[opened].ts;
+                let chosen = window.prompt(PromptLevel::Info, dialog.message(), None, &buttons, cx);
+                let ts = self.dialog_log[opened].record.ts;
                 cx.spawn(async move |this, cx| {
                     let accept = chosen.await == Ok(0);
                     answer_dialog(dialog, accept, None);
                     let _ = this.update(cx, |this, _| {
                         // Found again by its time: the log may have been cleared or trimmed.
-                        if let Some(record) = this.dialog_log.iter_mut().rev().find(|r| r.ts == ts)
-                        {
-                            record.answer = answered("user", accept);
+                        let mut log = this.dialog_log.iter_mut().rev();
+                        if let Some(logged) = log.find(|logged| logged.record.ts == ts) {
+                            logged.record.answer = answered("user", accept);
                         }
                     });
                 })
@@ -5430,13 +5914,13 @@ impl Browser {
         };
         let text = overlay.input.read(cx).text().to_owned();
         answer_dialog(overlay.dialog, accept, accept.then_some(text.as_str()));
-        if let Some(record) = self
+        if let Some(logged) = self
             .dialog_log
             .iter_mut()
             .rev()
-            .find(|r| r.ts == overlay.ts)
+            .find(|logged| logged.record.ts == overlay.ts)
         {
-            record.answer = Some(DialogAnswer {
+            logged.record.answer = Some(DialogAnswer {
                 by: "user".to_owned(),
                 accept,
                 at: now_ms(),
@@ -5460,9 +5944,10 @@ impl Browser {
 
     /// Resize the open panel while its top edge is dragged (dragging up, so a
     /// smaller y, makes it taller).
-    pub fn on_panel_drag(&mut self, y: f32, cx: &mut Context<Self>) {
+    pub fn on_panel_drag(&mut self, y: f32, window: &Window, cx: &mut Context<Self>) {
         if let Some((start_y, start_height)) = self.panel_drag {
-            self.panel_height = (start_height + (start_y - y)).clamp(160.0, 900.0);
+            let window = window.viewport_size().height.into();
+            self.panel_height = crate::shell::panel_height_in(window, start_height + (start_y - y));
             cx.notify();
         }
     }
@@ -5473,7 +5958,12 @@ impl Browser {
             return;
         };
         match action {
-            Some(action) => menu.select(action),
+            Some(action) => {
+                if matches!(action, ContextMenuAction::Paste) {
+                    self.engine.pasted(self.active_id());
+                }
+                menu.select(action);
+            }
             None => menu.dismiss(),
         }
         cx.notify();
@@ -5517,6 +6007,7 @@ impl Browser {
         let scale = f64::from(window.scale_factor());
         let mut ran = false;
         let mut work_tabs = tab_control::WorkTabs::default();
+        let mut agents_tabs = Vec::new();
         while let Ok(command) = self.tool_commands.try_recv() {
             ran = true;
             let by_agent = matches!(command, Command::ByAgent(..));
@@ -5565,6 +6056,13 @@ impl Browser {
                             call,
                         );
                     }
+                    tab_control::mark_actor(
+                        &mut self.tabs,
+                        self.active,
+                        &command,
+                        acting,
+                        agent.as_ref(),
+                    );
                     let (driven, acts) = tab_control::command_reach(&command);
                     let acts = acts || acting;
                     if let Some(index) = driven.and_then(|target| self.target_index(target)) {
@@ -5573,13 +6071,21 @@ impl Browser {
                         let id = self.tabs[index].id;
                         work_tabs.works_in(&self.engine, id, &command, agent.as_ref());
                         if acts {
+                            self.tabs[index].agent_did = Some(now);
                             tab_control::mark_action(&mut self.tabs[index], sender, now);
+                        }
+                        if tab_control::sets_off(&command, acting) {
+                            self.engine.agent_acts(id, agent.as_ref());
+                            agents_tabs.push((id, agent.clone()));
                         }
                         self.watch_agent_marks(cx);
                     }
                     *command
                 }
-                command => command,
+                command => {
+                    tab_control::mark_actor(&mut self.tabs, self.active, &command, false, None);
+                    command
+                }
             };
             let tab = self.active_id();
             match command {
@@ -5735,6 +6241,7 @@ impl Browser {
                             control: tab.control.state.clone(),
                             agent: self.agents.tag(&tab.control, sender.slot()),
                             held: held == Some(index),
+                            in_scan: self.scan_tab_ids.contains(&tab.id),
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));
@@ -5790,6 +6297,8 @@ impl Browser {
                             let mut tab = Tab::new(id, space, address, "".into());
                             tab.control = tab_control::TabControl::opened(caller);
                             tab.agent_call = call;
+                            // From the start: its first request may be out already.
+                            tab.actors.acts(agent.as_ref(), 0);
                             self.tabs.push(tab);
                             // Enrolled before Servo runs again: a window it opens and
                             // its first request already count as the scan's.
@@ -5803,6 +6312,7 @@ impl Browser {
                                 self.engine.enrol_scan_tab(id, None);
                             } else if by_agent {
                                 work_tabs.opened(id, agent.as_ref());
+                                agents_tabs.push((id, agent.clone()));
                             }
                             Ok((self.tabs.len() - 1, id))
                         });
@@ -5839,16 +6349,8 @@ impl Browser {
                 }
                 Command::DialogHistory(limit, agent, answer) => {
                     // An outside agent hears of its own tabs' dialogs and the user's.
-                    let slot = agent.and_then(|agent| self.sender(&agent).outside);
-                    let shown: Vec<_> = self
-                        .dialog_log
-                        .iter()
-                        .filter(|record| {
-                            let tab = self.tabs.iter().find(|tab| tab.id.0 == record.tab);
-                            tab_control::dialog_for(tab.map(|tab| &tab.control), slot)
-                        })
-                        .cloned()
-                        .collect();
+                    let by = agent.map(|agent| self.sender(&agent)).unwrap_or_default();
+                    let shown = tab_control::dialogs_for(&self.dialog_log, by);
                     let from = shown.len().saturating_sub(limit);
                     let _ = answer.send(Ok((self.dialog_auto_dismiss, shown[from..].to_vec())));
                 }
@@ -5861,11 +6363,12 @@ impl Browser {
                     let _ = answer.send(Ok(()));
                 }
                 Command::ArmDialog(accept, text, answer) => {
-                    self.dialog_answer = Some(tab_control::ArmedAnswer {
+                    self.dialog_answers.arm(tab_control::ArmedAnswer {
                         accept,
                         text,
                         by: sender,
                         at: Instant::now(),
+                        held: tab_control::user_held_tabs(&self.tabs),
                     });
                     let _ = answer.send(Ok(()));
                 }
@@ -5884,6 +6387,10 @@ impl Browser {
                     let added = self.engine.add_init_script(tab, source);
                     let _ = answer.send(added.ok_or_else(|| "the tab is closed".to_owned()));
                 }
+                Command::SetPageScripts(sources, answer) => {
+                    self.engine.set_page_scripts(sources);
+                    let _ = answer.send(Ok(()));
+                }
                 Command::RemoveInitScript(id, answer) => {
                     let removed = self.engine.remove_init_script(&id);
                     let _ = answer.send(
@@ -5893,9 +6400,9 @@ impl Browser {
                     );
                 }
                 Command::Decide(request_id, decision, answer) => {
-                    let held = self.held_requests.borrow_mut().remove(&request_id);
-                    let decided = held
-                        .map(|(_, load)| crate::intercept::answer(load, decision))
+                    let decided = self
+                        .decide_held(&request_id, decision)
+                        .then_some(())
                         .ok_or_else(|| format!("no paused request {request_id}"));
                     let _ = answer.send(decided);
                 }
@@ -5912,12 +6419,35 @@ impl Browser {
                     let _ = answer.send(Ok(()));
                 }
                 Command::DownloadEnded(download) => {
+                    self.note_who_started(&download);
                     let tab = download.tab.and_then(|key| self.engine.tab_of(key));
-                    if tab.is_none_or(|tab| self.hears_of_downloads(tab)) {
+                    let told = self.arriving.is_told(&download.row);
+                    let hears = || tab.is_none_or(|tab| self.hears_of_downloads(tab));
+                    if told.unwrap_or_else(hears) {
                         self.page_toast.update(cx, |toast, cx| {
                             toast.page_event(download_notice(download), cx)
                         });
                     }
+                }
+                Command::ShowWindow(url, answer) => {
+                    // Any program of the user can send this, so an agent could too: it gets
+                    // no other page than through its own tools.
+                    let url = url.map(|url| {
+                        let url = Url::parse(&url).map_err(|error| error.to_string())?;
+                        tab_control::outside_url_refusal(&url, true)
+                    });
+                    let shown = url.transpose().and_then(|url| {
+                        if url.is_none_or(|url| self.open_tab(url, window, cx)) {
+                            Ok(())
+                        } else {
+                            Err("the page engine opened no tab".to_owned())
+                        }
+                    });
+                    if shown.is_ok() {
+                        window.activate_window();
+                        cx.activate(true);
+                    }
+                    let _ = answer.send(shown);
                 }
                 Command::Toast(event) => {
                     self.page_toast
@@ -5952,14 +6482,18 @@ impl Browser {
                 Command::AskApproval(number, detail, timeout, answer) => {
                     self.ask_approval(number, detail, timeout, answer, cx);
                 }
-                Command::TakePopups(agent, answer) => {
-                    let _ = answer.send(Ok(self.take_popups(agent.as_ref())));
+                Command::TakePopups(agent, named, answer) => {
+                    let _ = answer.send(Ok(self.take_popups(agent.as_ref(), named)));
                 }
                 // Unwrapped above; a mark is never nested.
                 Command::ByAgent(..) => {}
             }
         }
         work_tabs.enrol(&self.engine);
+        // A tab a command woke or opened has its page only now.
+        for (id, agent) in agents_tabs {
+            self.engine.agent_acts(id, agent.as_ref());
+        }
         ran
     }
 
@@ -6139,12 +6673,15 @@ pub fn page_area(bounds: Bounds<Pixels>, mobile: bool) -> Bounds<Pixels> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::AgentEvent;
+    use rever_chat_core::provider_notice::Refusal;
+
     use chat::{
-        EARLIER_LIMIT, apply_agent_event, draft_text, lines_to_messages, queue_pop_front,
-        queue_push, queue_reorder, queue_take, with_earlier,
+        EARLIER_LIMIT, QueueEdit, apply_agent_event, draft_text, keep_newest_line,
+        lines_to_messages, note_refusal, queue_cancel_edit, queue_end_edit, queue_next, queue_push,
+        queue_reorder, queue_start_edit, queue_take, reveal_step, with_earlier,
     };
 
     const LONG: Duration = Duration::from_secs(3600);
@@ -6341,6 +6878,124 @@ mod tests {
 
     fn web_tab(id: u32, url: &str) -> Tab {
         Tab::new(TabId(id), SpaceId(1), url.to_owned(), "".into())
+    }
+
+    #[test]
+    fn only_what_the_user_opens_or_holds_enters_the_history() {
+        use rever_tools_api::handoff::ControlState;
+        let visit = |tab: &mut Tab, url: &str| {
+            tab.shows(url.to_owned());
+            tab.takes_visit()
+        };
+        let mut users = web_tab(1, "about:blank");
+        assert!(visit(&mut users, "https://a.test/"));
+        assert!(!users.takes_visit(), "one page is one visit");
+        assert!(visit(&mut users, "https://a.test/next"));
+        // Asleep and back: a visit only once the tab leaves the page, however often its
+        // address is reported.
+        users.no_visit = true;
+        assert!(!visit(&mut users, "https://a.test/next"));
+        assert!(!visit(&mut users, "https://a.test/next"));
+        assert!(visit(&mut users, "https://a.test/login"));
+        // An agent sends a sleeping tab elsewhere: listed when the page is there.
+        users.no_visit = true;
+        users.went_to("https://a.test/moved".to_owned());
+        assert!(!users.takes_visit());
+        assert!(visit(&mut users, "https://a.test/moved/on"));
+        // A file that came is no page, however often its address is reported.
+        users.shows_file("https://a.test/report.pdf".to_owned());
+        assert!(!users.takes_visit());
+        assert!(!visit(&mut users, "https://a.test/report.pdf"));
+        assert!(visit(&mut users, "https://a.test/moved/on"));
+
+        let mut scans = web_tab(2, "about:blank");
+        scans.space = SCAN_SPACE;
+        assert!(!visit(&mut scans, "https://a.test/"), "a scan's tab");
+
+        let mut agents = web_tab(3, "about:blank");
+        agents.control = tab_control::TabControl::opened(Some(1));
+        agents.control.state = Some(ControlState::Agent);
+        assert!(!visit(&mut agents, "https://a.test/"), "an agent's tab");
+        // One page the user asks for there is theirs, the next one of the agent is not.
+        agents.asked = true;
+        assert!(visit(&mut agents, "https://a.test/typed"));
+        assert!(!visit(&mut agents, "https://a.test/agent"));
+        // Taken over: the page on the screen counts, the ones before it do not.
+        agents.control.state = Some(ControlState::UserTookOver);
+        assert!(agents.takes_visit());
+        assert!(!agents.takes_visit());
+        assert!(visit(&mut agents, "https://a.test/next"));
+    }
+
+    /// Called by the one test that starts Servo.
+    pub(crate) fn a_tab_that_wakes_has_its_zoom_and_is_no_new_visit(
+        page: &mut crate::engine::tests::Headless,
+    ) {
+        use crate::engine::tests::answers;
+        const NARROW: &str = "String(innerWidth < 300)";
+        // The visits of the tab until its page is there and a while longer.
+        let visits = |page: &mut crate::engine::tests::Headless, tab: &mut Tab| {
+            let (started, mut visits, mut shown) = (Instant::now(), 0, None);
+            while shown.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(500)) {
+                assert!(started.elapsed() < Duration::from_secs(10), "no address");
+                for event in page.engine.pump() {
+                    if let EngineEvent::Url(id, url) = event
+                        && id == tab.id
+                    {
+                        tab.shows(url);
+                        visits += usize::from(tab.takes_visit());
+                        shown = Some(Instant::now());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            visits
+        };
+        // Servo reports the address again for the state and for the frame.
+        page.open(
+            "<!doctype html><iframe srcdoc=frame></iframe>\
+            <script>history.replaceState(1, '')</script>",
+        );
+        let mut tab = web_tab(page.tab.0, "");
+        assert!(visits(page, &mut tab) > 1);
+        answers(page, NARROW, "false").unwrap();
+        page.engine.set_page_zoom(tab.id, 1.5);
+        answers(page, NARROW, "true").unwrap();
+        let script = "window.own = 'own'".to_owned();
+        page.engine.add_init_script(tab.id, script).unwrap();
+
+        tab.sleep(&mut page.engine);
+        assert!(tab.asleep);
+        assert!(tab.wake(&mut page.engine, PhysicalSize::new(400, 300)));
+        let again = visits(page, &mut tab);
+        assert_eq!((again, page.engine.page_zoom(tab.id)), (0, 1.5));
+        answers(page, NARROW, "true").unwrap();
+        answers(page, "String(window.own)", "own").unwrap();
+
+        let next = Url::parse(&format!("{}?next", tab.url)).unwrap();
+        page.engine.load(tab.id, next);
+        assert!(visits(page, &mut tab) > 0);
+        page.engine.close(tab.id);
+    }
+
+    /// Called by the one test that starts Servo, with the tab that stays on the file at `url`.
+    pub(crate) fn a_tab_on_a_file_wakes_without_it(
+        page: &mut crate::engine::tests::Headless,
+        url: &str,
+    ) {
+        let mut tabs = [web_tab(page.tab.0, url)];
+        assert!(tabs[0].finds_file(&page.engine));
+        assert!(!tabs[0].finds_file(&page.engine), "found twice");
+        let saved = session_json(&tabs, 0);
+        assert!(
+            !saved.contains("/file") && saved.contains(NEW_TAB_URL),
+            "{saved}"
+        );
+        let [tab] = &mut tabs;
+        assert_eq!(tab.url, url, "awake it says what it shows");
+        tab.sleep(&mut page.engine);
+        assert!(tab.wake(&mut page.engine, PhysicalSize::new(400, 300)));
+        assert_eq!((tab.url.as_str(), tab.on_file), (NEW_TAB_URL, false));
     }
 
     #[test]
@@ -6717,6 +7372,17 @@ mod tests {
     }
 
     #[test]
+    fn reopen_goes_back_fifty_closed_tabs_and_starts_with_the_newest() {
+        let mut closed = Vec::new();
+        for n in 0..CLOSED_TABS + 3 {
+            remember_closed(&mut closed, format!("https://a.test/{n}"));
+        }
+        assert_eq!(closed.len(), CLOSED_TABS);
+        assert_eq!(closed[0], "https://a.test/3");
+        assert_eq!(closed.pop().unwrap(), "https://a.test/52");
+    }
+
+    #[test]
     fn client_tab_is_left_out_of_the_saved_session() {
         let tabs = tabs_around_the_client_tab();
         // The Client tab is the one shown when the session is saved.
@@ -6773,11 +7439,77 @@ mod tests {
     }
 
     #[test]
-    fn queue_pops_front_in_enqueue_order() {
+    fn queue_sends_in_enqueue_order() {
         let (mut queue, _) = queue_of(&["first", "second"]);
-        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "first");
-        assert_eq!(queue_pop_front(&mut queue).unwrap().text, "second");
-        assert!(queue_pop_front(&mut queue).is_none());
+        assert_eq!(queue_next(&mut queue, &mut None).unwrap().text, "first");
+        assert_eq!(queue_next(&mut queue, &mut None).unwrap().text, "second");
+        assert!(queue_next(&mut queue, &mut None).is_none());
+    }
+
+    fn edit_of(message: &QueuedMessage) -> Option<QueueEdit> {
+        Some(QueueEdit {
+            id: message.id,
+            held: false,
+        })
+    }
+
+    #[test]
+    fn a_queued_message_waits_for_the_end_of_its_edit() {
+        let (mut queue, _) = queue_of(&["old text", "second"]);
+        let mut edit = edit_of(&queue[0]);
+        // A turn ended: neither the old text goes out nor the message behind it.
+        assert!(queue_next(&mut queue, &mut edit).is_none());
+        assert_eq!(texts(&queue), ["old text", "second"]);
+        assert!(queue_end_edit(&mut queue, &mut edit, " new text "));
+        assert_eq!(edit, None);
+        assert_eq!(queue_next(&mut queue, &mut edit).unwrap().text, "new text");
+    }
+
+    #[test]
+    fn a_held_message_that_is_cleared_lets_the_next_one_go() {
+        let (mut queue, _) = queue_of(&["first", "second"]);
+        let mut edit = edit_of(&queue[0]);
+        assert!(queue_next(&mut queue, &mut edit).is_none());
+        assert!(queue_end_edit(&mut queue, &mut edit, " "));
+        assert_eq!(queue_next(&mut queue, &mut edit).unwrap().text, "second");
+    }
+
+    #[test]
+    fn a_queued_message_keeps_its_words_when_the_edit_is_cancelled() {
+        let (mut queue, _) = queue_of(&["old text", "second"]);
+        let mut edit = edit_of(&queue[0]);
+        assert!(!queue_cancel_edit(&mut edit));
+        edit = edit_of(&queue[0]);
+        assert!(queue_next(&mut queue, &mut edit).is_none());
+        // The turn that ended meanwhile waits for the row: it goes out as it was.
+        assert!(queue_cancel_edit(&mut edit));
+        assert_eq!(queue_next(&mut queue, &mut edit).unwrap().text, "old text");
+    }
+
+    #[test]
+    fn a_row_that_is_opened_is_not_sent_when_the_edit_before_it_ends() {
+        let (mut queue, _) = queue_of(&["first", "second"]);
+        let (first, second) = (queue[0].id, queue[1].id);
+        let mut edit = None;
+        let opened = queue_start_edit(&mut queue, &mut edit, "", first);
+        assert_eq!(opened, (Some("first".to_owned()), false));
+        assert!(queue_next(&mut queue, &mut edit).is_none());
+        // The first row is cleared, and the pencil opens the second.
+        let opened = queue_start_edit(&mut queue, &mut edit, "", second);
+        assert_eq!(opened, (Some("second".to_owned()), true));
+        assert!(queue_next(&mut queue, &mut edit).is_none());
+        assert!(queue_end_edit(&mut queue, &mut edit, "changed"));
+        assert_eq!(texts(&queue), ["changed"]);
+    }
+
+    #[test]
+    fn an_edit_further_down_holds_nothing() {
+        let (mut queue, _) = queue_of(&["first", "second"]);
+        let mut edit = edit_of(&queue[1]);
+        assert_eq!(queue_next(&mut queue, &mut edit).unwrap().text, "first");
+        // Nothing waited for it, so the end of the edit starts no turn.
+        assert!(!queue_end_edit(&mut queue, &mut edit, "changed"));
+        assert_eq!(texts(&queue), ["changed"]);
     }
 
     #[test]
@@ -6883,6 +7615,7 @@ mod tests {
             agent: false,
             idle: Duration::from_secs(seconds),
             typed: false,
+            held: false,
         }
     }
 
@@ -6956,11 +7689,33 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_the_user_holds_is_taken_for_memory_after_all_others() {
+        let held = |seconds| TabState {
+            held: true,
+            ..idle(seconds)
+        };
+        let typed = TabState {
+            typed: true,
+            ..idle(90)
+        };
+        let victim = |tabs: &[TabState]| over_budget_victim(tabs, 3_000 * MB, 1_536 * MB);
+        assert_eq!(victim(&[held(900), idle(90), typed]), Some(1));
+        assert_eq!(victim(&[held(900), typed]), Some(1));
+        assert_eq!(victim(&[held(900), idle(5)]), None);
+        assert_eq!(victim(&[held(90), held(900)]), Some(1));
+        assert_eq!(
+            critical_victims(vec![held(900), typed, idle(90)], &[], false),
+            [2]
+        );
+    }
+
+    #[test]
     fn critical_pressure_takes_typed_text_only_when_no_other_tab_can_sleep() {
         let typed = |seconds| TabState {
             typed: true,
             ..idle(seconds)
         };
+        let critical_victims = |tabs| critical_victims(tabs, &[], false);
         assert_eq!(critical_victims(vec![idle(90), idle(5), idle(600)]), [2, 0]);
         assert_eq!(
             critical_victims(vec![typed(900), idle(90), idle(600)]),
@@ -6968,6 +7723,14 @@ mod tests {
         );
         assert_eq!(critical_victims(vec![typed(90), typed(900)]), [1]);
         assert!(critical_victims(vec![typed(900), idle(5)]).is_empty());
+        // One that is asked for its text now waits for the answer, and goes with the next look.
+        let asked = [typed(90), typed(900)];
+        assert!(super::critical_victims(asked.to_vec(), &[0, 1], false).is_empty());
+        assert_eq!(super::critical_victims(asked.to_vec(), &[], false), [1]);
+        // It has text, and others went at the first look: their memory may be enough.
+        assert!(super::critical_victims(vec![typed(900)], &[], true).is_empty());
+        let answered = vec![typed(900), idle(90)];
+        assert_eq!(super::critical_victims(answered, &[], true), [1]);
     }
 
     #[test]
@@ -7063,7 +7826,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_prefers_url_arg_and_otherwise_reopens_last_tabs() {
+    fn startup_reopens_last_tabs_and_opens_url_arg_beside_them() {
         let saved = r#"{"tabs":[{"url":"https://a.test/","title":"A"},{"url":"not a url"},{"url":"https://c.test/x","title":"C"}],"activeIndex":2}"#;
         let urls = |pages: &[(Url, String)]| -> Vec<String> {
             pages.iter().map(|(url, _)| url.to_string()).collect()
@@ -7072,9 +7835,16 @@ mod tests {
         let (pages, active) = start_pages(None, Some(saved));
         assert_eq!(urls(&pages), ["https://a.test/", "https://c.test/x"]);
         assert_eq!((active, pages[1].1.as_str()), (1, "C"));
-        // 주소 인자가 있으면 그것만 연다.
+        // The address opens beside them and is shown. Alone it took their place, also in
+        // what is saved.
         let asked = Url::parse("https://asked.test/").unwrap();
-        let (pages, active) = start_pages(Some(asked), Some(saved));
+        let (pages, active) = start_pages(Some(asked.clone()), Some(saved));
+        assert_eq!(
+            urls(&pages),
+            ["https://a.test/", "https://c.test/x", "https://asked.test/"]
+        );
+        assert_eq!(active, 2);
+        let (pages, active) = start_pages(Some(asked), None);
         assert_eq!(
             (urls(&pages), active),
             (vec!["https://asked.test/".to_owned()], 0)
@@ -7088,6 +7858,42 @@ mod tests {
         let far =
             r#"{"tabs":[{"url":"https://a.test/"},{"url":"https://b.test/"}],"activeIndex":9}"#;
         assert_eq!(start_pages(None, Some(far)).1, 1);
+    }
+
+    #[test]
+    fn the_url_arg_leaves_the_saved_spaces_whole() {
+        let saved = r#"{"names":["one","two"],"of":[0,1,1],"current":1}"#;
+        let spaces = start_spaces(Some(saved), 4, true);
+        assert_eq!(spaces.names, ["one", "two"]);
+        assert_eq!((spaces.of, spaces.current), (vec![0, 1, 1, 1], 1));
+        // Nothing was saved.
+        assert_eq!(start_spaces(None, 1, true).of, [0]);
+        assert_eq!(start_spaces(Some(saved), 3, false).of, [0, 1, 1]);
+    }
+
+    // The first save took the place of a list that was never read.
+    #[test]
+    fn a_saved_list_that_cannot_be_read_is_kept() {
+        use rever_ui_state::Storage as _;
+        let storage = rever_ui_state::MemoryStorage::new();
+        let unread = || storage.get(UNREAD_TABS_KEY);
+        assert_eq!(saved_tabs(&storage), None);
+        let empty = session_json(&[], 0);
+        for readable in ["", &empty, r#"{"tabs":[{"url":"https://a.test/"}]}"#] {
+            storage.set(TABS_KEY, readable).unwrap();
+            saved_tabs(&storage);
+            assert_eq!(unread(), None, "{readable}");
+        }
+        for unreadable in [
+            r#"{"windows":[{"tabs":[{"url":"https://a.test/"}]}]}"#,
+            r#"{"tabs":[{"url":"https://a.test/"},{"url":"no address"}]}"#,
+        ] {
+            storage.set(TABS_KEY, unreadable).unwrap();
+            let pages = start_pages(None, saved_tabs(&storage).as_deref()).0;
+            assert_eq!(pages.len(), 1);
+            storage.set(TABS_KEY, &empty).unwrap();
+            assert_eq!(unread().as_deref(), Some(unreadable));
+        }
     }
 
     #[test]
@@ -7124,6 +7930,128 @@ mod tests {
             destination: String::new(),
             webview_id: tab,
         }
+    }
+
+    #[test]
+    fn a_binary_upload_is_recorded_byte_for_byte() {
+        let store = Mutex::new(TrafficStore::default());
+        let sent = b"--b\r\nname=\"f\"\r\n\r\n\x89PNG\0\xff\xfe\r\n--b--".to_vec();
+        let mut request = tap_request("up", Some(7));
+        if let NetworkTapEvent::Request { body, .. } = &mut request {
+            *body = sent.clone();
+        }
+        let held = handoff::HeldTabs::default();
+        record(&store, &held, &DownloadState::default(), request);
+        let store = store.lock().unwrap();
+        let row = store.get("up").unwrap();
+        assert_eq!(row.request_bytes().as_deref(), Some(sent.as_slice()));
+        assert_eq!(row.check_body_is_whole(), Ok(()));
+    }
+
+    #[test]
+    fn a_text_the_engine_cut_inside_a_character_stays_text() {
+        let store = Mutex::new(TrafficStore::default());
+        let mut request = tap_request("cut", Some(7));
+        if let NetworkTapEvent::Request {
+            body,
+            body_truncated,
+            ..
+        } = &mut request
+        {
+            // The first two bytes of a Korean syllable.
+            *body = b"{\"name\":\"\xed\x95".to_vec();
+            *body_truncated = true;
+        }
+        let held = handoff::HeldTabs::default();
+        record(&store, &held, &DownloadState::default(), request);
+        let store = store.lock().unwrap();
+        let row = store.get("cut").unwrap();
+        assert_eq!(row.request_post_data.as_deref(), Some("{\"name\":\""));
+        assert_eq!(row.request_post_data_base64, None);
+        assert!(row.check_body_is_whole().is_err());
+    }
+
+    /// A request a rule held and let go has one row, before and after the engine sends it:
+    /// the list, the map and the agent know it by that id.
+    #[test]
+    fn a_request_a_rule_let_go_is_recorded_in_its_own_row() {
+        let store = Mutex::new(TrafficStore::default());
+        let (held, downloads) = (handoff::HeldTabs::default(), DownloadState::default());
+        held.lock().unwrap().insert(7);
+        let noted = RequestPatch {
+            request_id: "servo-1".to_owned(),
+            url: Some("http://127.0.0.1:8099/login".to_owned()),
+            method: Some("POST".to_owned()),
+            tab_id: Some(7),
+            ..RequestPatch::default()
+        };
+        note_answered(&store, &held, noted);
+        // The user gave the tab back. What they typed stays theirs.
+        held.lock().unwrap().clear();
+        let went = RequestPatch {
+            request_id: "servo-1".to_owned(),
+            let_go: Some(traffic::LetGo::OnItsWay(now_ms())),
+            ..RequestPatch::default()
+        };
+        store.lock().unwrap().upsert(went, 1);
+        record(&store, &held, &downloads, tap_request("40", Some(7)));
+        let answer = binary_answer("40", "application/json", b"{}".to_vec());
+        record(&store, &held, &downloads, answer);
+        let store = store.lock().unwrap();
+        assert_eq!(store.len(), 1);
+        let row = store.get("servo-1").unwrap();
+        assert_eq!(row.request_post_data.as_deref(), Some("code=1"));
+        assert_eq!((row.status, row.user_held), (Some(200), true));
+        assert!(!row.kept_back());
+    }
+
+    /// An answer of `body` as `kind` to the request `id`.
+    fn binary_answer(id: &str, kind: &'static str, body: Vec<u8>) -> NetworkTapEvent {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Content-Type", http::HeaderValue::from_static(kind));
+        NetworkTapEvent::Response {
+            id: id.to_owned(),
+            url: "http://127.0.0.1:8099/login".parse().unwrap(),
+            status: 200,
+            headers,
+            body,
+        }
+    }
+
+    #[test]
+    fn a_binary_answer_over_the_limit_is_marked_as_cut() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        let downloads = DownloadState::default();
+        for (id, bytes) in [("fits", 0), ("cut", 1)] {
+            let body = vec![0; traffic::MAX_BINARY_BODY_BYTES + bytes];
+            record(&store, &held, &downloads, tap_request(id, Some(7)));
+            let answer = binary_answer(id, "application/wasm", body);
+            record(&store, &held, &downloads, answer);
+        }
+        let store = store.lock().unwrap();
+        let mark = |id: &str| store.get(id).unwrap().response_body_truncated;
+        assert_eq!((mark("fits"), mark("cut")), (None, Some(true)));
+        let whole = Some(traffic::MAX_BINARY_BODY_BYTES as u64 + 1);
+        assert_eq!(store.get("cut").unwrap().encoded_data_length, whole);
+    }
+
+    #[test]
+    fn an_answer_to_a_cleared_request_makes_no_row() {
+        let store = Mutex::new(TrafficStore::default());
+        let held = handoff::HeldTabs::default();
+        let downloads = DownloadState::default();
+        record(&store, &held, &downloads, tap_request("slow", Some(7)));
+        store.lock().unwrap().clear();
+        let answer = || binary_answer("slow", "application/json", b"{}".to_vec());
+        record(&store, &held, &downloads, answer());
+        assert!(store.lock().unwrap().is_empty());
+        // The answer to a request that is there finds it.
+        record(&store, &held, &downloads, tap_request("slow", Some(7)));
+        record(&store, &held, &downloads, answer());
+        let store = store.lock().unwrap();
+        let row = store.get("slow").unwrap();
+        assert_eq!((row.method.as_str(), row.status), ("POST", Some(200)));
     }
 
     #[test]
@@ -7301,22 +8229,37 @@ mod tests {
     }
 
     #[test]
-    fn the_user_hears_of_downloads_in_tabs_no_agent_or_scan_drives() {
+    fn the_user_hears_of_downloads_no_agent_or_scan_started() {
         use rever_tools_api::handoff::ControlState;
+        let start = Instant::now();
+        let at = |seconds| Some(start + Duration::from_secs(seconds));
         let mut tab = web_tab(1, "https://a.test/");
-        assert!(tells_of_downloads(&tab, false));
-        assert!(!tells_of_downloads(&tab, true), "an agent is at work");
+        assert!(tells_of_downloads(&tab));
+        // An agent reads the page, in a turn that goes on.
+        tab.agent_acted = at(9);
+        assert!(tells_of_downloads(&tab), "the user clicked while it read");
+        tab.agent_did = at(3);
+        assert!(!tells_of_downloads(&tab), "an agent clicked");
+        tab.user_did = at(5);
+        assert!(tells_of_downloads(&tab), "the user clicked after it");
+        tab.agent_did = at(600);
+        assert!(!tells_of_downloads(&tab), "the agent again");
+        tab.user_did = at(700);
         tab.space = SCAN_SPACE;
-        assert!(!tells_of_downloads(&tab, false), "a scan's tab");
+        assert!(!tells_of_downloads(&tab), "a scan's tab");
         let mut agents = web_tab(2, "https://a.test/");
         agents.control = tab_control::TabControl::opened(Some(1));
-        assert!(
-            !tells_of_downloads(&agents, false),
-            "an outside agent's tab"
-        );
+        assert!(!tells_of_downloads(&agents), "an outside agent's tab");
+        // The window a click of the agent opened, in a tab of the user's.
+        tab.space = SpaceId(1);
+        tab.agent_did = at(900);
+        let mut window = web_tab(3, "https://a.test/file");
+        window.comes_from(&tab);
+        assert!(!tells_of_downloads(&window), "the agent opened it");
+        assert_eq!(window.control.popup_from, 1);
         // Handed over, it is the user who downloads there.
         agents.control.state = Some(ControlState::UserTookOver);
-        assert!(tells_of_downloads(&agents, true));
+        assert!(tells_of_downloads(&agents));
     }
 
     fn sent_as(id: &str, method: &str, path: &str, destination: &str) -> NetworkTapEvent {
@@ -7749,6 +8692,47 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_message_leaves_one_notice_in_the_chat() {
+        let user = |text: &str| ChatLine {
+            from_user: true,
+            text: text.into(),
+            failed: false,
+            tool: None,
+        };
+        let bare = Refusal::default();
+        let named = Refusal {
+            category: Some("cyber".into()),
+            model: Some("claude-opus-4-8".into()),
+        };
+        let mut chat = vec![user("first")];
+        // The CLI tells one refusal in up to three lines.
+        for refusal in [&bare, &named, &bare] {
+            note_refusal(&mut chat, refusal, Lang::En);
+        }
+        apply_agent_event(&mut chat, &AgentEvent::Text("answer".into()));
+        chat.push(user("second"));
+        note_refusal(&mut chat, &bare, Lang::En);
+        let lines: Vec<(&str, bool)> = chat
+            .iter()
+            .map(|line| (line.text.as_str(), line.failed))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("first", false),
+                (
+                    "⚠ Claude refused this message. The reason was cyber. \
+                     claude-opus-4-8 answered from then on.",
+                    true
+                ),
+                ("answer", false),
+                ("second", false),
+                ("⚠ Claude refused this message.", true),
+            ]
+        );
+    }
+
+    #[test]
     fn chat_is_saved_and_read_back_unchanged() {
         let line = |from_user, text: &str, failed, tool| ChatLine {
             from_user,
@@ -7828,6 +8812,129 @@ mod tests {
         );
         // 스크롤할 것이 없는 짧은 대화는 늘 끝이다.
         assert!(shows_end(0.0, 0.0));
+    }
+
+    /// A log 300 high with the queue and the lines of a draft below it, as in the chat panel.
+    struct LogOverQueue {
+        log: gpui::ScrollHandle,
+        queue: Vec<QueuedMessage>,
+        draft: f32,
+    }
+
+    impl gpui::Render for LogOverQueue {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{div, prelude::*, px};
+            let lines = (0..30).map(|_| div().h(px(30.0)).flex_none());
+            hold_end(&self.log);
+            let rows = self.queue.iter().map(|_| div().h(px(70.0)).flex_none());
+            let draft = div().h(px(self.draft)).flex_none();
+            let log = div().id("log").track_scroll(&self.log).flex_1().min_h_0();
+            let log = log.overflow_y_scroll().flex().flex_col().children(lines);
+            let panel = div().h(px(300.0)).flex().flex_col().child(log);
+            panel.children(rows).child(draft)
+        }
+    }
+
+    #[gpui::test]
+    fn a_longer_draft_leaves_the_reader_at_the_end_of_the_log(cx: &mut gpui::TestAppContext) {
+        // At the end, and a little above it.
+        for (at, then) in [(-600.0, -646.0), (-597.0, -597.0)] {
+            let (panel, cx) = cx.add_window_view(|_, _| LogOverQueue {
+                log: gpui::ScrollHandle::new(),
+                queue: Vec::new(),
+                draft: 0.0,
+            });
+            cx.run_until_parked();
+            let log = panel.read_with(cx, |panel, _| panel.log.clone());
+            log.set_offset(gpui::point(gpui::px(0.0), gpui::px(at)));
+            panel.update(cx, |panel, cx| {
+                panel.draft = 46.0;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(f32::from(log.max_offset().y), 646.0);
+            assert_eq!(f32::from(log.offset().y), then);
+        }
+    }
+
+    #[gpui::test]
+    fn a_message_for_the_queue_leaves_the_reader_at_the_newest_line(cx: &mut gpui::TestAppContext) {
+        // Where the reader is, and whether that is the newest line.
+        for (at, newest) in [(-600.0, true), (-570.0, true), (-300.0, false)] {
+            let (panel, cx) = cx.add_window_view(|_, _| LogOverQueue {
+                log: gpui::ScrollHandle::new(),
+                queue: Vec::new(),
+                draft: 0.0,
+            });
+            cx.run_until_parked();
+            let log = panel.read_with(cx, |panel, _| panel.log.clone());
+            assert_eq!(f32::from(log.max_offset().y), 600.0);
+            log.set_offset(gpui::point(gpui::px(0.0), gpui::px(at)));
+            panel.update(cx, |panel, cx| {
+                keep_newest_line(&panel.log);
+                queue_push(&mut panel.queue, &mut 0, "later".to_owned());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(f32::from(log.max_offset().y), 670.0);
+            let expected = if newest { -670.0 } else { at };
+            assert_eq!(f32::from(log.offset().y), expected, "{at}");
+        }
+    }
+
+    /// A log 300 high with one reply, of which a line of 30 is a character.
+    struct RevealedLog {
+        log: gpui::ScrollHandle,
+        reveal: Cell<Reveal>,
+        came: usize,
+        now: Instant,
+    }
+
+    impl gpui::Render for RevealedLog {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{div, prelude::*, px};
+            let at_end = shows_end(self.log.offset().y.into(), self.log.max_offset().y.into());
+            let log = at_end.then_some(&self.log);
+            let lines = reveal_frame(&self.reveal, 0, self.came, self.now, log);
+            let reply = div().h(px(30.0 * lines as f32)).flex_none();
+            let log = div().id("log").track_scroll(&self.log).h(px(300.0));
+            log.overflow_y_scroll().child(reply)
+        }
+    }
+
+    #[gpui::test]
+    fn the_last_words_of_a_burst_leave_the_reader_at_the_newest_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let now = Instant::now();
+        let (panel, cx) = cx.add_window_view(|_, _| RevealedLog {
+            log: gpui::ScrollHandle::new(),
+            reveal: Cell::new(Reveal::start(0, now)),
+            came: 0,
+            now,
+        });
+        let log = panel.read_with(cx, |panel, _| panel.log.clone());
+        // Each burst comes, and a slow frame draws all of it at once.
+        for came in [30, 50, 70] {
+            panel.update(cx, |panel, cx| {
+                panel.came = came;
+                panel.now += Duration::from_secs(1);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let end = 30.0 * came as f32 - 300.0;
+            assert_eq!(f32::from(log.max_offset().y), end);
+            assert_eq!(f32::from(log.offset().y), -end, "{came}");
+        }
+        // A reader who scrolled up keeps the place.
+        log.set_offset(gpui::point(gpui::px(0.0), gpui::px(-600.0)));
+        panel.update(cx, |panel, cx| {
+            panel.came = 90;
+            panel.now += Duration::from_secs(1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(f32::from(log.offset().y), -600.0);
     }
 
     #[test]
@@ -8280,6 +9387,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_a_menu_opened_is_shown_when_one_in_front_of_it_closes_first() {
+        let mut tabs = tabs_with_a_scan();
+        let opened = tabs[3].id;
+        tabs.remove(0);
+        let mut due = Some(opened);
+        assert_eq!(due_tab(&mut due, &tabs), Some(2));
+        assert_eq!(due_tab(&mut due, &tabs), None, "it is shown once");
+        // It closed itself: no other tab is shown for it.
+        tabs.remove(2);
+        assert_eq!(due_tab(&mut Some(opened), &tabs), None);
+    }
+
+    #[test]
     fn closing_any_other_tab_leaves_the_scan_running() {
         let tabs = tabs_with_a_scan();
         let mut scan = crate::scan::ScanRun::api_scan("https://shop.test/", 8);
@@ -8297,6 +9417,16 @@ mod tests {
         let tabs = tabs_with_a_scan();
         let ids = scan_end_ids(&tabs, vec![TabId(3)]);
         assert_eq!(scan_tabs_to_drop(&tabs, &ids), [3, 2]);
+    }
+
+    #[test]
+    fn a_scan_tab_the_user_took_over_stays_when_its_page_is_done() {
+        use rever_tools_api::handoff::ControlState;
+        let mut tabs = tabs_with_a_scan();
+        let done = || vec![TabId(3), TabId(4)];
+        assert_eq!(done_tabs_to_close(&tabs, done()), done());
+        tabs[2].control.state = Some(ControlState::UserTookOver);
+        assert_eq!(done_tabs_to_close(&tabs, done()), [TabId(4)]);
     }
 
     #[test]

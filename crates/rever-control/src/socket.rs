@@ -20,15 +20,18 @@
 //! `agent` is replaced by the pid of the app's child it runs under.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+/// The answer to a caller with another token than the server's.
+pub const BAD_TOKEN: &str = "bad token";
 
 /// One tool call, as the CLI wrote it.
 #[derive(serde::Deserialize)]
@@ -42,6 +45,9 @@ pub struct Call {
     /// caller is or runs under, and none for the app itself.
     #[serde(default)]
     pub agent: Option<String>,
+    /// A tab this call opens closes when the connection ends.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 fn empty_args() -> Value {
@@ -60,6 +66,7 @@ impl Call {
             tool: tool.to_owned(),
             args,
             agent,
+            temporary: request["temporary"] == true,
         })
     }
 }
@@ -117,17 +124,77 @@ impl Reply {
     }
 }
 
+/// The program at the other end of one connection.
+pub struct Client {
+    stream: UnixStream,
+    at_end: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Client {
+    /// Whether it hung up, so nobody reads the answer. One that only stopped sending is
+    /// still there: `poll` and `recv` cannot tell the two apart, but the kernel names a
+    /// peer just as long as it holds its end.
+    // shortcut: always false off macOS, where there is no peer pid (see `peer_pid`).
+    pub fn gone(&self) -> bool {
+        cfg!(target_os = "macos") && peer_pid(&self.stream).is_none()
+    }
+
+    /// Run `work` when the connection ends, whoever ends it.
+    pub fn at_end(&self, work: impl FnOnce() + Send + 'static) {
+        self.at_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(work));
+    }
+}
+
 /// Runs one call. The adapter crate owns dispatch; this module owns the wire.
-pub type Handler = Arc<dyn Fn(Call, Access) -> Reply + Send + Sync>;
+pub type Handler = Arc<dyn Fn(Call, Access, &Client) -> Reply + Send + Sync>;
+
+const SOCKET_FILE: &str = "control.sock";
+
+/// A folder for one socket, which only this user can enter. It goes with this value.
+struct ShortFolder(PathBuf);
+
+impl ShortFolder {
+    fn new() -> Result<Self, String> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = nanos.map_or(0, |since| since.as_nanos());
+        let name = format!("rever-{}-{nanos}", std::process::id());
+        let mut why = String::new();
+        // The folder for temporary files can lie deep too.
+        for base in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+            let folder = base.join(&name);
+            // It fails on a folder that is there already, so nobody else can have made it.
+            let made = SocketAddr::from_pathname(folder.join(SOCKET_FILE))
+                .and_then(|_| std::fs::DirBuilder::new().mode(0o700).create(&folder));
+            match made {
+                Ok(()) => return Ok(Self(folder)),
+                Err(error) => why = format!("{}: {error}", folder.display()),
+            }
+        }
+        Err(format!("no folder for the control socket: {why}"))
+    }
+}
+
+impl Drop for ShortFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A listening socket. Dropping it stops the accept loop and removes the file.
 pub struct ControlServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Kept alive, not read: where the socket lies when its own path was too long.
+    #[allow(dead_code)]
+    folder: Option<ShortFolder>,
 }
 
 impl ControlServer {
+    /// Where it listens. Not always the path it was given, see [`serve`].
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -155,7 +222,12 @@ impl Drop for ControlServer {
     }
 }
 
-/// Binds `path` and answers calls in the background.
+/// How [`serve`] starts its error when somebody else answers at the path.
+pub const TAKEN: &str = "another instance already serves";
+
+/// Binds `path` and answers calls in the background. The system takes no longer path than
+/// 103 bytes on macOS, and a data folder can lie deeper than that: the socket is then in a
+/// short folder of its own, and [`ControlServer::path`] says where.
 ///
 /// The file is created with mode 0600, so only the user can connect at all;
 /// the token catches a client that somehow got past the file. A client whose
@@ -167,13 +239,16 @@ pub fn serve(
     trusted_root: Option<u32>,
     handler: Handler,
 ) -> Result<ControlServer, String> {
+    let folder = match SocketAddr::from_pathname(path) {
+        Ok(_) => None,
+        Err(_) => Some(ShortFolder::new()?),
+    };
+    let own = folder.as_ref().map(|folder| folder.0.join(SOCKET_FILE));
+    let path = own.as_deref().unwrap_or(path);
     // A live listener means another instance already serves this path. Taking
     // the file over would leave that instance running but unreachable.
     if UnixStream::connect(path).is_ok() {
-        return Err(format!(
-            "another instance already serves {}",
-            path.display()
-        ));
+        return Err(format!("{TAKEN} {}", path.display()));
     }
     // Nothing answers there, so the file is left over from a crashed run and
     // `bind` would fail with "address already in use". Not `create_dir_all`: a
@@ -239,6 +314,7 @@ pub fn serve(
         path: owned_path,
         stop,
         thread: Some(thread),
+        folder,
     })
 }
 
@@ -334,33 +410,50 @@ fn serve_client(
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
-    let mut writer = stream;
+    let client = Client {
+        stream,
+        at_end: Mutex::default(),
+    };
     for line in BufReader::new(read_half).lines() {
         let reply = match line {
-            Ok(line) if !line.trim().is_empty() => answer(&line, token, access, own, handler),
+            Ok(line) if !line.trim().is_empty() => {
+                answer(&line, token, access, own, &client, handler)
+            }
             Ok(_) => continue,
             Err(_) => break,
         };
+        let mut writer = &client.stream;
         if writer.write_all(reply.to_line().as_bytes()).is_err() {
             break;
         }
         let _ = writer.flush();
     }
+    let at_end = client.at_end.into_inner();
+    for work in at_end.unwrap_or_else(PoisonError::into_inner) {
+        work();
+    }
 }
 
-fn answer(line: &str, token: &str, access: Access, own: Option<&str>, handler: &Handler) -> Reply {
+fn answer(
+    line: &str,
+    token: &str,
+    access: Access,
+    own: Option<&str>,
+    client: &Client,
+    handler: &Handler,
+) -> Reply {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Reply::error("request is not JSON");
     };
     if request["token"].as_str() != Some(token) {
-        return Reply::error("bad token");
+        return Reply::error(BAD_TOKEN);
     }
     match Call::parse(&request) {
         Ok(mut call) => {
             if access == Access::Full {
                 call.agent = own.map(str::to_owned);
             }
-            (handler)(call, access)
+            (handler)(call, access, client)
         }
         Err(message) => Reply::error(message),
     }
@@ -372,7 +465,7 @@ mod tests {
     use std::io::BufWriter;
 
     fn echo_handler() -> Handler {
-        Arc::new(|call: Call, access: Access| {
+        Arc::new(|call: Call, access: Access, _: &Client| {
             Reply::result(json!({
                 "tool": call.tool,
                 "args": call.args,
@@ -517,8 +610,9 @@ mod tests {
     #[test]
     fn refusal_carries_its_code() {
         let path = temp_socket("code");
-        let handler: Handler =
-            Arc::new(|_: Call, _: Access| Reply::refused("approval_required", "needs approval"));
+        let handler: Handler = Arc::new(|_: Call, _: Access, _: &Client| {
+            Reply::refused("approval_required", "needs approval")
+        });
         let server = serve(&path, "t0ken", None, handler).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"browser_click"}"#);
         assert_eq!(
@@ -534,11 +628,55 @@ mod tests {
         // reply at one buffer and hang the caller.
         let path = temp_socket("big");
         let big = "x".repeat(256 * 1024);
-        let handler: Handler =
-            Arc::new(move |_: Call, _: Access| Reply::result(json!({ "text": big.clone() })));
+        let handler: Handler = Arc::new(move |_: Call, _: Access, _: &Client| {
+            Reply::result(json!({ "text": big.clone() }))
+        });
         let server = serve(&path, "t0ken", None, handler).unwrap();
         let reply = send(&path, r#"{"token":"t0ken","tool":"big"}"#);
         assert_eq!(reply["result"]["text"].as_str().unwrap().len(), 256 * 1024);
+        server.close();
+    }
+
+    /// A client that hung up is told from one that sent its last line and still reads,
+    /// also with a line of it left unread. The work for the end runs either way.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_client_that_hung_up_is_told_from_one_that_only_stopped_sending() {
+        let path = temp_socket("gone");
+        let (told, seen) = std::sync::mpsc::channel();
+        let handler: Handler = Arc::new(move |call: Call, _: Access, client: &Client| {
+            let told = told.clone();
+            if call.tool == "wait" {
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                while !client.gone() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            told.send(format!("{} gone={}", call.tool, client.gone()))
+                .unwrap();
+            client.at_end(move || told.send("end".to_owned()).unwrap());
+            Reply::result(Value::Null)
+        });
+        let server = serve(&path, "t0ken", None, handler).unwrap();
+        let next = || seen.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let mut reads = UnixStream::connect(&path).unwrap();
+        writeln!(reads, r#"{{"token":"t0ken","tool":"ask"}}"#).unwrap();
+        reads.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(next(), "ask gone=false");
+        assert_eq!(next(), "end");
+
+        let mut quits = UnixStream::connect(&path).unwrap();
+        let calls = concat!(
+            r#"{"token":"t0ken","tool":"wait"}"#,
+            "\n",
+            r#"{"token":"t0ken","tool":"unread"}"#,
+            "\n"
+        );
+        quits.write_all(calls.as_bytes()).unwrap();
+        drop(quits);
+        assert_eq!(next(), "wait gone=true");
+        assert_eq!(next(), "end");
         server.close();
     }
 
@@ -583,6 +721,36 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         server.close();
+    }
+
+    // A home folder with a name of 9 bytes puts the socket of an incognito window at 104.
+    #[test]
+    fn a_path_over_the_limit_of_the_system_gets_a_short_folder_of_its_own() {
+        let folder = PathBuf::from(format!("/tmp/rever-deep-{}", std::process::id()));
+        let deep = |bytes: usize| {
+            let rest = bytes - folder.as_os_str().len() - "//control.sock".len();
+            let folder = folder.join("d".repeat(rest));
+            std::fs::create_dir_all(&folder).unwrap();
+            folder.join(SOCKET_FILE)
+        };
+        let longest = std::mem::size_of::<libc::sockaddr_un>()
+            - std::mem::offset_of!(libc::sockaddr_un, sun_path)
+            - 1;
+        let fits = deep(longest);
+        let server = serve(&fits, "t0ken", None, echo_handler()).unwrap();
+        assert_eq!(server.path(), fits);
+        server.close();
+
+        let server = serve(&deep(longest + 1), "t0ken", None, echo_handler()).unwrap();
+        let socket = server.path().to_owned();
+        let own = socket.parent().unwrap().to_owned();
+        let mode = std::fs::metadata(&own).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let reply = send(&socket, r#"{"token":"t0ken","tool":"list_requests"}"#);
+        assert_eq!(reply["ok"], true);
+        server.close();
+        assert!(!own.exists(), "{}", own.display());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

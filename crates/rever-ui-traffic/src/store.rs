@@ -4,10 +4,9 @@
 //! The TypeScript keeps this in a zustand store; here it is one `TrafficState`
 //! the views share through a GPUI entity.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use rever_core::traffic::after_id;
+use rever_core::endpoint_path::endpoint_path;
 use url::Url;
 
 use crate::types::{ApiEndpoint, NetworkEvent, TrafficEntry};
@@ -23,45 +22,12 @@ const AUTH_HINTS: [&str; 7] = [
     "oauth", "token", "login", "signin", "auth", "session", "refresh",
 ];
 
-fn is_hex(bytes: &[u8]) -> bool {
-    bytes.iter().all(u8::is_ascii_hexdigit)
-}
-
-/// /users/12/orders/9f8a-... → /users/:id/orders/:id, and `<uuid>.json` → `:id.json`
-///
-/// Same rules as `templatePath` in the Electron app's shared endpoint-template
-/// module, whose Rust port lives in a crate this one may not depend on. The
-/// three patterns are ASCII-only: `\d` there never matches other scripts' digits.
-fn template_path(path: &str) -> String {
-    path.split('/')
-        .map(|seg| {
-            let b = seg.as_bytes();
-            let is_id = !b.is_empty()
-                // ^\d+$
-                && (b.iter().all(u8::is_ascii_digit)
-                    // ^[0-9a-f]{16,}$ (case-insensitive)
-                    || (b.len() >= 16 && is_hex(b))
-                    // ^[0-9a-f]{8}-[0-9a-f]{4}- (case-insensitive, prefix only)
-                    || (b.get(..8).is_some_and(is_hex)
-                        && b.get(8) == Some(&b'-')
-                        && b.get(9..13).is_some_and(is_hex)
-                        && b.get(13) == Some(&b'-')));
-            if is_id {
-                Cow::Owned(format!(":id{}", after_id(seg)))
-            } else {
-                Cow::Borrowed(seg)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// Count `entry` into its endpoint bucket and stamp the bucket's key on it.
 fn aggregate(endpoints: &mut Vec<ApiEndpoint>, entry: &mut TrafficEntry, ts: f64) {
     let Ok(url) = Url::parse(&entry.url) else {
         return;
     };
-    let path = template_path(url.path());
+    let path = endpoint_path(url.path());
     let origin = url.origin().ascii_serialization();
     let key = format!("{} {origin}{path}", entry.method);
     entry.endpoint_key = Some(key.clone());
@@ -201,25 +167,32 @@ impl TrafficState {
         self.last_selected_id = Some(id.to_owned());
     }
 
-    /// Add every row between the last selected one and `to_id`, both included.
-    pub fn select_range(&mut self, to_id: &str) {
-        // An empty id counts as "nothing selected yet", as it is falsy in the TypeScript.
-        let Some(last) = self.last_selected_id.as_ref().filter(|id| !id.is_empty()) else {
-            self.selected = vec![to_id.to_owned()];
-            self.last_selected_id = Some(to_id.to_owned());
+    /// Add every row of `shown` between the last selected one and `to_id`, both included.
+    /// Without a last selected one it adds `to_id` alone.
+    pub fn select_range(&mut self, shown: &[TrafficEntry], to_id: &str) {
+        let position = |id: &str| shown.iter().position(|entry| entry.request_id == id);
+        let Some(to) = position(to_id) else {
             return;
         };
-        let position = |id: &str| self.order.iter().position(|o| o == id);
-        let (Some(from), Some(to)) = (position(last), position(to_id)) else {
-            return;
-        };
-        let (a, b) = if from <= to { (from, to) } else { (to, from) };
-        for id in self.order.get(a..=b).unwrap_or_default() {
-            if !self.selected.contains(id) {
-                self.selected.push(id.clone());
+        let from = self.last_selected_id.as_deref().and_then(position);
+        let from = from.unwrap_or(to);
+        for entry in &shown[from.min(to)..=from.max(to)] {
+            if !self.selected.contains(&entry.request_id) {
+                self.selected.push(entry.request_id.clone());
             }
         }
         self.last_selected_id = Some(to_id.to_owned());
+    }
+
+    /// What a filter hides, and what left the list, is not selected.
+    pub fn keep_selected(&mut self, shown: &[TrafficEntry]) {
+        let shown: HashSet<&str> = shown
+            .iter()
+            .map(|entry| entry.request_id.as_str())
+            .collect();
+        self.selected.retain(|id| shown.contains(id.as_str()));
+        self.last_selected_id
+            .take_if(|id| !shown.contains(id.as_str()));
     }
 
     pub fn clear_selection(&mut self) {
@@ -412,32 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn folds_id_segments_in_path() {
-        assert_eq!(template_path("/users/12/orders/0"), "/users/:id/orders/:id");
-        assert_eq!(template_path("/f/0123456789ABCDEF00"), "/f/:id");
-        // 15 hex digits are one short; a non-hex letter disqualifies.
-        assert_eq!(template_path("/f/0123456789abcde"), "/f/0123456789abcde");
-        assert_eq!(template_path("/f/0123456789abcdeg"), "/f/0123456789abcdeg");
-        assert_eq!(
-            template_path("/o/9F8A1b2c-3d4e-5f60-7182-93a4b5c6d7e8/x"),
-            "/o/:id/x"
-        );
-        assert_eq!(template_path("/o/9f8a1b2c-3d4e-anything"), "/o/:id");
-        assert_eq!(template_path("/o/9f8a1b2c-3d4e"), "/o/9f8a1b2c-3d4e");
-        assert_eq!(
-            template_path("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8.json"),
-            "/o/:id.json"
-        );
-        for value in [".aGVsbG8gc2VjcmV0c2ln", ":alice"] {
-            let path = format!("/o/9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8{value}");
-            assert_eq!(template_path(&path), "/o/:id");
-        }
-        assert_eq!(template_path("//a/"), "//a/");
-        assert_eq!(template_path("/v1/١٢"), "/v1/١٢");
-        assert_eq!(template_path(""), "");
-    }
-
-    #[test]
     fn marks_auth_looking_paths_as_auth() {
         let mut state = TrafficState::default();
         state.apply_event(request(
@@ -548,45 +495,65 @@ mod tests {
         assert_eq!(state.last_selected_id.as_deref(), Some("1"));
     }
 
+    /// The rows as the list shows them when no filter hides one.
+    fn all(state: &TrafficState) -> Vec<TrafficEntry> {
+        let entry = |id| state.entries[id].clone();
+        state.order.iter().map(entry).collect()
+    }
+
     #[test]
-    fn range_select_without_anchor_picks_only_that_row() {
+    fn range_select_without_anchor_adds_only_that_row() {
         let mut state = filled(5);
-        state.selected = vec!["0".into()];
-        state.select_range("3");
+        let rows = all(&state);
+        state.select_range(&rows, "3");
         assert_eq!(state.selected, ["3"]);
         assert_eq!(state.last_selected_id.as_deref(), Some("3"));
 
-        // An empty anchor id is treated like no anchor.
-        state.last_selected_id = Some(String::new());
-        state.select_range("1");
-        assert_eq!(state.selected, ["1"]);
+        // The row it would start from is gone: what is selected stays.
+        state.last_selected_id = Some("gone".into());
+        state.select_range(&rows, "1");
+        assert_eq!(state.selected, ["3", "1"]);
+        assert_eq!(state.last_selected_id.as_deref(), Some("1"));
     }
 
     #[test]
     fn range_select_adds_everything_between_anchor_and_target() {
         let mut state = filled(6);
+        let rows = all(&state);
         state.toggle_select("1");
-        state.select_range("4");
+        state.select_range(&rows, "4");
         assert_eq!(state.selected, ["1", "2", "3", "4"]);
         assert_eq!(state.last_selected_id.as_deref(), Some("4"));
         // Backwards from the new anchor; rows already selected keep their place.
-        state.select_range("0");
+        state.select_range(&rows, "0");
         assert_eq!(state.selected, ["1", "2", "3", "4", "0"]);
+        assert_eq!(state.last_selected_id.as_deref(), Some("0"));
+        // A row that is not there is no end of a range.
+        state.select_range(&rows, "missing");
+        assert_eq!(state.selected.len(), 5);
         assert_eq!(state.last_selected_id.as_deref(), Some("0"));
     }
 
     #[test]
-    fn range_select_does_nothing_when_anchor_or_target_not_in_list() {
-        let mut state = filled(3);
-        state.toggle_select("1");
-        state.select_range("missing");
-        assert_eq!(state.selected, ["1"]);
-        assert_eq!(state.last_selected_id.as_deref(), Some("1"));
-
-        state.last_selected_id = Some("gone".into());
-        state.select_range("2");
-        assert_eq!(state.selected, ["1"]);
-        assert_eq!(state.last_selected_id.as_deref(), Some("gone"));
+    fn what_is_not_shown_is_not_selected() {
+        let mut state = filled(6);
+        let mut rows = all(&state);
+        for id in ["1", "2", "4"] {
+            state.toggle_select(id);
+        }
+        state.keep_selected(&rows);
+        assert_eq!(state.selected, ["1", "2", "4"]);
+        rows.remove(2);
+        state.keep_selected(&rows);
+        assert_eq!(state.selected, ["1", "4"]);
+        assert_eq!(state.last_selected_id.as_deref(), Some("4"));
+        rows.remove(3);
+        state.keep_selected(&rows);
+        assert_eq!(state.last_selected_id, None);
+        // The hidden rows between two others are not selected with them.
+        state.select_range(&rows, "3");
+        state.select_range(&rows, "5");
+        assert_eq!(state.selected, ["1", "3", "5"]);
     }
 
     #[test]
@@ -625,14 +592,12 @@ mod tests {
     }
 
     #[test]
-    fn selection_and_detail_of_evicted_entry_stay() {
-        // The TypeScript store never prunes these; the views cope with the missing entry.
+    fn the_detail_of_an_evicted_entry_stays() {
+        // The view copes with the missing entry.
         let mut state = filled(MAX_ENTRIES);
-        state.toggle_select("0");
         state.open_detail("0");
         state.apply_event(request("new", "https://a.test/", "GET", "Document", 1.0));
         assert!(!state.entries.contains_key("0"));
-        assert_eq!(state.selected, ["0"]);
         assert_eq!(state.detail_id.as_deref(), Some("0"));
     }
 }

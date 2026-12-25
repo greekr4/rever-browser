@@ -113,6 +113,8 @@ pub struct PermissionStore<R> {
     risky: R,
     audit: Audit,
     next_id: u64,
+    /// The request [`Self::newly_shown`] named last.
+    timed: Option<PermissionId>,
 }
 
 fn session_id_of(request: &Value) -> Option<&str> {
@@ -150,6 +152,7 @@ impl<R: RiskyTools> PermissionStore<R> {
             risky,
             audit: Box::new(audit),
             next_id: 0,
+            timed: None,
         }
     }
 
@@ -204,9 +207,8 @@ impl<R: RiskyTools> PermissionStore<R> {
     }
 
     /// Answers `params` at once when a rule covers it (then `resolve` has already
-    /// run and this returns `None`), or queues it for the user and returns its id:
-    /// the caller then arms a timer of [`ACP_PERMISSION_TIMEOUT_MS`] that calls
-    /// [`Self::expire`].
+    /// run and this returns `None`), or queues it for the user and returns its id.
+    /// [`Self::newly_shown`] says when its time to be answered starts.
     pub fn request_permission_from_user(
         &mut self,
         params: Value,
@@ -261,6 +263,14 @@ impl<R: RiskyTools> PermissionStore<R> {
             resolve,
         });
         Some(id)
+    }
+
+    /// The request that came to the head of the queue since the last call. Its time starts
+    /// now that the user can see it: the caller arms a timer of [`ACP_PERMISSION_TIMEOUT_MS`]
+    /// that calls [`Self::expire`], and asks here again after every change of the queue.
+    pub fn newly_shown(&mut self) -> Option<PermissionId> {
+        let id = self.queue.first()?.id;
+        (self.timed.replace(id) != Some(id)).then_some(id)
     }
 
     /// The timeout of a queued request: rejects it if it is still waiting.
@@ -734,6 +744,31 @@ mod tests {
         f.store.end_session();
         assert_eq!(read(&waiting), selected_json("reject"));
         assert!(f.request(risky_req("rever")).0.is_some(), "allowed unasked");
+    }
+
+    #[test]
+    fn the_time_of_a_request_starts_when_it_is_shown() {
+        let mut f = Fixture::new();
+        f.store.set_acp_auto_approve(false);
+        let first = f.request(risky_req("s1")).0;
+        assert_eq!(f.store.newly_shown(), first);
+        // One that waits behind it has no timer, and the first one gets no second.
+        let second = f.request(risky_req("s1")).0;
+        assert_eq!(f.store.newly_shown(), None);
+        f.store.reject_current_permission();
+        assert_eq!(f.store.newly_shown(), second);
+        // The timer of the answered one ends: nothing happens to the shown one.
+        f.store.expire(first.unwrap());
+        assert_eq!(f.store.newly_shown(), None);
+        assert_eq!(
+            f.store.current_permission().map(PendingPermission::id),
+            second
+        );
+        f.store.expire(second.unwrap());
+        assert!(f.store.current_permission().is_none());
+        assert_eq!(f.store.newly_shown(), None);
+        let third = f.request(risky_req("s1")).0;
+        assert_eq!(f.store.newly_shown(), third);
     }
 
     #[test]

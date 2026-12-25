@@ -23,7 +23,7 @@ use std::time::Duration;
 use rever_core::traffic::Headers;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, send};
+use rever_tools_http::{RequestSpec, build_request_spec, build_spec_ignoring_body, send};
 use serde_json::{Value, json};
 
 use crate::args::{text, validate};
@@ -332,7 +332,12 @@ impl Tool for CorsProbe {
                 let response_headers = store
                     .get(&request_id)
                     .and_then(|stored| stored.response_headers.clone());
-                match build_request_spec(&store, Some(&request_id), None) {
+                let base = if active_confirm {
+                    build_request_spec(&store, Some(&request_id), None)
+                } else {
+                    build_spec_ignoring_body(&store, &request_id)
+                };
+                match base {
                     Ok(spec) => (response_headers, spec),
                     Err(error) => return err(error),
                 }

@@ -6,6 +6,12 @@
 /// the widest label the pill puts before it, so a longer site is never asked about.
 pub const SITE_LIMIT: usize = 58;
 
+/// The most sites one question about lab targets names: each has a line of the pill.
+pub const LAB_SITES: usize = 3;
+
+/// The longest of them. Its line says that the subdomains count too, in 19 characters.
+pub const LAB_SITE_LIMIT: usize = 45;
+
 /// The longest origin the clear-site pill names. Its English storage line adds 27
 /// characters to the origin. For up to 9,999 shared cookies the shared line adds 37
 /// to a parent domain at least 9 characters shorter than the origin. So every line
@@ -36,5 +42,17 @@ pub enum ApprovalDetail {
         /// The local and the session storage of the exact `origin`.
         local: bool,
         session: bool,
+    },
+    /// Letting writes through to sites that are not on this computer.
+    LabTarget {
+        /// At most [`LAB_SITES`] keys the fence keeps, each at most [`LAB_SITE_LIMIT`]
+        /// characters. A domain stands for its subdomains too.
+        sites: Vec<String>,
+    },
+    /// Saving a script that runs in every tab, while the user has rules in the Scope editor:
+    /// what it sends in a tab of the user counts as the user's.
+    PageScript {
+        /// The host glob of the script, at most [`SITE_LIMIT`] characters.
+        hosts: String,
     },
 }

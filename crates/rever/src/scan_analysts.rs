@@ -15,7 +15,7 @@
 //! instead of values, scripts without the text of their strings, error texts masked. The
 //! mask comes before every cut, since half a key matches no pattern.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use regex::Regex;
 use rever_analysis::endpoint_template::template_path;
 use rever_analysis::source_scan::{SourceEndpoint, UNKNOWN_METHOD};
-use rever_analysis::unread::{Unread, unread, without_values};
+use rever_analysis::unread::{Masked, Unread, unread, without_values};
 use rever_core::secret_scan::{json_values, mask_body_secrets};
 use rever_core::traffic::StoredRequest;
 use rever_scan_report::{Analysis, EndpointRow, Suspicion, location};
@@ -31,7 +31,7 @@ use rever_ui_apimap::api_map_panel::ApiEndpoint;
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
-use crate::scan::{NamedCall, Role};
+use crate::scan::{NamedCall, Role, Seats};
 use crate::scan_report::{SiteCalls, api_source, md_text, report_mask, same_site, scrub, seen_in};
 use crate::scan_summary::{BATCH, Item, Model, mask_path, sentence};
 
@@ -91,8 +91,6 @@ pub(crate) struct Shown {
 pub(crate) struct Question {
     role: Role,
     items: Vec<Shown>,
-    /// The scripts that a question of the source analyst is about.
-    scripts: BTreeSet<String>,
     pub(crate) prompt: String,
 }
 
@@ -104,8 +102,6 @@ pub(crate) struct Answers {
     pub(crate) calls: Vec<SourceEndpoint>,
     /// What the scripts name and no page called, for the scan's second round.
     pub(crate) named: Vec<NamedCall>,
-    /// The scripts that were read to their end: every question about them was answered.
-    pub(crate) scripts: Vec<String>,
     /// The code of each piece of a script that a session answered.
     pub(crate) pieces: Vec<String>,
     pub(crate) asked: usize,
@@ -212,17 +208,15 @@ Write a part that the script computes as {id}. When the piece does not say the m
 write \"?\". Leave out paths of pages, pictures, files and modules, and leave out what you \
 would have to guess. When a piece shows a weakness of its own (a key in the open, a debug \
 path, a right that only the page checks), give that too.";
-    let mut parts: Vec<(Vec<Shown>, BTreeSet<String>)> = Vec::new();
-    // The part that has a piece already.
-    let mut met: HashMap<String, usize> = HashMap::new();
+    let mut parts: Vec<Vec<Shown>> = Vec::new();
+    let mut met: HashSet<String> = HashSet::new();
     pieces.sort_by_key(|piece| piece.script.contains(INLINE));
     for piece in pieces {
-        if let Some(part) = met.get(&piece.code) {
-            parts[*part].1.insert(piece.script);
+        if !met.insert(piece.code.clone()) {
             continue;
         }
         let inline = piece.script.contains(INLINE);
-        let fits = parts.last().is_some_and(|(items, _)| {
+        let fits = parts.last().is_some_and(|items| {
             let size: usize = items.iter().map(|shown| shown.text.len()).sum();
             let first = items.first().and_then(|shown| shown.source.as_ref());
             let same = first.is_some_and(|(script, _)| {
@@ -231,12 +225,10 @@ path, a right that only the page checks), give that too.";
             same && size + piece.code.len() <= CODE_CHARS
         });
         if !fits {
-            parts.push(Default::default());
+            parts.push(Vec::new());
         }
         let at = parts.len() - 1;
-        met.insert(piece.code.clone(), at);
-        parts[at].1.insert(piece.script.clone());
-        parts[at].0.push(Shown {
+        parts[at].push(Shown {
             place: location(&piece.script, piece.line),
             text: piece.code,
             source: Some((piece.script, piece.line)),
@@ -247,10 +239,7 @@ path, a right that only the page checks), give that too.";
 \"quote\" is the exact part of the piece that shows it.";
     parts
         .into_iter()
-        .map(|(items, scripts)| Question {
-            scripts,
-            ..question(Role::SourceAnalyst, job, form, items, lang)
-        })
+        .map(|items| question(Role::SourceAnalyst, job, form, items, lang))
         .collect()
 }
 
@@ -281,7 +270,6 @@ form:\n{form}\n\nItems:\n",
     Question {
         role,
         items,
-        scripts: BTreeSet::new(),
         prompt,
     }
 }
@@ -293,13 +281,16 @@ pub(crate) struct Scripts {
     pub(crate) rows: Vec<StoredRequest>,
     /// The page that loaded a script, by the script's address.
     pub(crate) loaded_by: HashMap<String, String>,
-    /// The endpoints in traffic.
+    /// The endpoints in traffic, as far as this reading takes them for known.
     pub(crate) seen: Vec<ApiEndpoint>,
+    /// The calls the analyst named in the readings since the last round.
+    pub(crate) before: Vec<SourceEndpoint>,
     pub(crate) calls: SiteCalls,
-    /// Scripts the analyst read in an earlier round.
-    pub(crate) read: HashSet<String>,
-    /// The code of each piece that was answered in one.
+    /// The code of each piece that was answered in an earlier reading.
     pub(crate) pieces: HashSet<String>,
+    /// The scripts as the readings of the scan mask them.
+    pub(crate) masked: Arc<Masked>,
+    pub(crate) seats: Arc<Seats>,
 }
 
 /// Leave one row of each script in `snapshot`, the newest one with a text (the newest
@@ -361,30 +352,23 @@ pub(crate) fn read_scripts<M: Model>(
         .filter(|row| row.response_body_truncated == Some(true))
         .map(|row| row.url.as_str())
         .collect();
-    let mut pieces = unread(&read, &known, &cut);
+    let mut pieces = unread(&read, &known, &cut, &scripts.masked);
     // Each page of a site can bring the same script. It has another name there, and what was
-    // answered about it in an earlier round is not asked again. A call of it that a page
-    // made meanwhile leaves a shorter piece.
-    pieces.retain(|piece| {
-        let mut answered = scripts.pieces.iter();
-        !scripts.read.contains(&piece.script)
-            && !answered.any(|answered| answered.contains(&piece.code))
-    });
-    let open: HashSet<&str> = pieces.iter().map(|piece| piece.script.as_str()).collect();
-    lock(answers).scripts = read
-        .iter()
-        .filter(|(url, _)| !open.contains(url) && !scripts.read.contains(*url))
-        .map(|(url, _)| (*url).to_owned())
-        .collect();
-    ask(source_questions(pieces, lang), agents, model, stop, answers);
+    // answered about it in an earlier reading is not asked again.
+    pieces.retain(|piece| !piece.was_read(scripts.pieces.iter().map(String::as_str)));
+    let questions = source_questions(pieces, lang);
+    ask(questions, agents, (&scripts.seats, 0), model, stop, answers);
     let mut answers = lock(answers);
     answers
         .calls
         .retain(|call| !seen_in(seen, &call.method, &call.url));
+    let before = scripts.before.iter();
+    let before = before.filter(|call| !seen_in(seen, &call.method, &call.url));
     let named = found
         .endpoints
         .iter()
         .filter(|call| !call.seen && !call.commented)
+        .chain(before)
         .chain(&answers.calls)
         .map(|call| NamedCall {
             call: if call.method == UNKNOWN_METHOD {
@@ -932,30 +916,29 @@ pub(crate) fn add_calls(known: &mut Vec<SourceEndpoint>, found: Vec<SourceEndpoi
 
 // ── Running the sessions ─────────────────────────────────────────────────────
 
-/// Ask every question, `agents` at a time, and collect what holds in `answers`. Ends
-/// early when `stop` turns true or [`FAILED_IN_A_ROW`] sessions fail.
+/// Ask every question, `agents` at a time and each in a seat of the scan, and collect what
+/// holds in `answers`. Ends early when `stop` turns true or [`FAILED_IN_A_ROW`] sessions fail.
+/// Returns the questions that have no answer.
 pub(crate) fn ask<M: Model>(
     questions: Vec<Question>,
     agents: usize,
+    seats: (&Seats, usize),
     model: &(dyn Fn() -> M + Sync),
     stop: &AtomicBool,
     answers: &Mutex<Answers>,
-) {
+) -> Vec<Question> {
     let agents = agents.clamp(1, questions.len().max(1));
     lock(answers).asked += questions.len();
-    // How many questions about each script are open.
-    let mut open: HashMap<String, usize> = HashMap::new();
-    for script in questions.iter().flat_map(|question| &question.scripts) {
-        *open.entry(script.to_owned()).or_default() += 1;
-    }
-    let open = Mutex::new(open);
     let questions = Mutex::new(VecDeque::from(questions));
-    let failed = Mutex::new(0);
+    let (failed, unanswered) = (Mutex::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..agents {
             scope.spawn(|| {
                 let mut model = model();
-                while !stop.load(Ordering::Relaxed) && *lock(&failed) < FAILED_IN_A_ROW {
+                while *lock(&failed) < FAILED_IN_A_ROW {
+                    let Some(_seat) = seats.0.reader(seats.1, stop) else {
+                        return;
+                    };
                     let Some(question) = lock(&questions).pop_front() else {
                         return;
                     };
@@ -977,26 +960,20 @@ pub(crate) fn ask<M: Model>(
                             let of_scripts = |item: &&Shown| item.source.is_some();
                             let pieces = question.items.iter().filter(of_scripts);
                             answers.pieces.extend(pieces.map(|item| item.text.clone()));
-                            let mut open = lock(&open);
-                            for script in &question.scripts {
-                                let Some(left) = open.get_mut(script) else {
-                                    continue;
-                                };
-                                *left -= 1;
-                                if *left == 0 {
-                                    answers.scripts.push(script.to_owned());
-                                }
-                            }
                         }
                         Err(why) => {
                             *lock(&failed) += 1;
                             lock(answers).failed = Some(sentence(&why));
+                            lock(&unanswered).push(question);
                         }
                     }
                 }
             });
         }
     });
+    let mut unanswered = std::mem::take(&mut *lock(&unanswered));
+    unanswered.extend(lock(&questions).drain(..));
+    unanswered
 }
 
 /// The sessions of one scan that run beside it, on a thread of their own.
@@ -1089,6 +1066,7 @@ mod tests {
             script: script.to_owned(),
             line: 12,
             code: code.to_owned(),
+            around: Vec::new(),
         }
     }
 
@@ -1373,6 +1351,48 @@ mod tests {
     }
 
     #[test]
+    fn a_call_named_beside_the_last_agents_is_named_for_the_next_round() {
+        let named = |url: &str| SourceEndpoint {
+            method: "POST".to_owned(),
+            url: url.to_owned(),
+            script: format!("http://{HOST}/shop#inline-script-1-L3"),
+            ..SourceEndpoint::default()
+        };
+        // A page made the second one before the round ended.
+        let made = answer("/api/two", 200, "{}");
+        let mut map = rever_ui_apimap::api_map_panel::EndpointMap::uncapped();
+        map.observe(
+            &StoredRequest {
+                method: "POST".to_owned(),
+                ..made
+            },
+            &mut Vec::new(),
+        );
+        let scripts = Scripts {
+            before: vec![named("/api/one"), named("/api/two")],
+            seen: map.sorted(),
+            ..scripts(Vec::new())
+        };
+        let answers = Mutex::new(Answers::default());
+        read_scripts(
+            &scripts,
+            1,
+            Lang::En,
+            &|| Fixed(Ok("[]")),
+            &AtomicBool::new(false),
+            &answers,
+        );
+        let names: Vec<String> = answers
+            .into_inner()
+            .unwrap()
+            .named
+            .into_iter()
+            .map(|named| named.call)
+            .collect();
+        assert_eq!(names, ["POST /api/one"]);
+    }
+
+    #[test]
     fn a_module_goes_to_the_page_at_the_end_of_its_imports() {
         let of = |script: &str, by: &str| (script.to_owned(), by.to_owned());
         let loaded_by = HashMap::from([
@@ -1449,6 +1469,7 @@ mod tests {
         ask(
             questions,
             1,
+            (&Seats::default(), 0),
             &|| Fixed(Err("limit")),
             &AtomicBool::new(false),
             &answers,
@@ -1467,6 +1488,7 @@ mod tests {
         ask(
             vec![api_question(), api_question()],
             2,
+            (&Seats::default(), 0),
             &|| Fixed(Ok(text)),
             &AtomicBool::new(false),
             &answers,
@@ -1535,8 +1557,10 @@ mod tests {
             loaded_by: HashMap::new(),
             seen: Vec::new(),
             calls: SiteCalls::default(),
-            read: HashSet::new(),
+            before: Vec::new(),
             pieces: HashSet::new(),
+            masked: Arc::default(),
+            seats: Arc::default(),
         }
     }
 
@@ -1634,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn a_script_whose_session_failed_is_not_read() {
+    fn a_piece_whose_session_failed_is_asked_about_again() {
         let rows = vec![
             script("/plain.js", "start()"),
             script("/gone.js", "<p>Kim <a href='/api/two'>Lee</a>"),
@@ -1650,28 +1674,10 @@ mod tests {
             &AtomicBool::new(false),
             &answers,
         );
-        let read = answers.into_inner().unwrap().scripts;
-        let read: Vec<&str> = read
-            .iter()
-            .filter_map(|url| url.rsplit('/').next())
-            .collect();
-        assert_eq!(read, ["plain.js", "one.js"]);
-    }
-
-    #[test]
-    fn a_script_is_read_when_every_question_about_it_was_answered() {
-        let long = "x".repeat(CODE_CHARS);
-        let pieces = vec![piece("a.js", &long), piece("a.js", "LOST")];
-        let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
-        ask(
-            source_questions(pieces, Lang::En),
-            1,
-            &|| Records("LOST", &prompts),
-            &AtomicBool::new(false),
-            &answers,
+        assert_eq!(
+            answers.into_inner().unwrap().pieces,
+            ["ask('GET', '/api/one')"]
         );
-        let answers = answers.into_inner().unwrap();
-        assert_eq!((answers.answered, answers.scripts), (1, Vec::new()));
     }
 
     #[test]
@@ -1707,16 +1713,16 @@ mod tests {
         };
         let pages = || vec![state("a", "Kim"), state("b", "Lee"), state("c", "Kim")];
         let (asked, first) = next_round(pages(), &Answers::default(), "'/api/one'");
-        assert_eq!((asked, first.scripts.len()), (vec![1], 3));
+        assert_eq!((asked, first.pieces.len()), (vec![1], 1));
         // A page of the next round brings it again.
         let mut rows = pages();
         rows.push(state("d", "Park"));
         let (asked, second) = next_round(rows.clone(), &first, "'/api/two'");
-        assert_eq!((asked, second.scripts.len()), (vec![], 1));
+        assert_eq!((asked, second.asked), (vec![], 0));
         // Also when one of its calls is known by then.
         rows.push(script("/app.js", "fetch('/api/one', {method: 'POST'})"));
         let (asked, second) = next_round(rows, &first, "'/api/two'");
-        assert_eq!((asked, second.scripts.len()), (vec![], 2));
+        assert_eq!((asked, second.asked), (vec![], 0));
     }
 
     /// Reads the scripts in `rows` after the round that ended with `before`. How often each
@@ -1724,7 +1730,6 @@ mod tests {
     fn next_round(rows: Vec<StoredRequest>, before: &Answers, text: &str) -> (Vec<usize>, Answers) {
         let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
         let scripts = Scripts {
-            read: before.scripts.iter().cloned().collect(),
             pieces: before.pieces.iter().cloned().collect(),
             ..scripts(rows)
         };
@@ -1752,7 +1757,7 @@ mod tests {
         };
         // Nothing says yet what the constant is, so the script has no piece.
         let (asked, first) = next_round(vec![relay("a")], &Answers::default(), "relay(");
-        assert_eq!((asked, first.scripts.len()), (vec![], 1));
+        assert_eq!((asked, first.asked), (vec![], 0));
         let rows = vec![
             relay("a"),
             relay("b"),
@@ -1773,34 +1778,6 @@ mod tests {
         let questions = source_questions(pieces, Lang::En);
         let sizes: Vec<usize> = questions.iter().map(|q| q.items.len()).collect();
         assert_eq!(sizes, [1, 3]);
-    }
-
-    #[test]
-    fn a_script_is_read_when_the_piece_it_shares_with_another_one_was_answered() {
-        let pieces = || {
-            vec![
-                piece("a.js", "SHARED"),
-                piece("b.js", "SHARED"),
-                piece("b.js", "own"),
-            ]
-        };
-        let read = |fails: &'static str| {
-            let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
-            ask(
-                source_questions(pieces(), Lang::En),
-                1,
-                &|| Records(fails, &prompts),
-                &AtomicBool::new(false),
-                &answers,
-            );
-            let answers = answers.into_inner().unwrap();
-            (answers.answered, answers.scripts)
-        };
-        assert_eq!(read("SHARED"), (1, vec![]));
-        assert_eq!(
-            read("no such text"),
-            (2, vec!["a.js".to_owned(), "b.js".to_owned()])
-        );
     }
 
     #[test]

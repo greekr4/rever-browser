@@ -25,10 +25,12 @@ use tokio::time::Instant;
 
 use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
 use crate::cdp_eval::fire;
+use crate::enter_key::{By, enter_refusal};
 use crate::human_input::{
     HumanInput, Mouse, Point, Pointer, TabHold, TabKey, outside_typing_limit, selected_tab,
 };
 use crate::page_wait::{Before, CALL_END};
+use crate::wait::ENGINE_BUSY;
 use crate::{Tab, js_str, lock, now_ms, sleep_ms, utf16_len, utf16_prefix};
 
 pub(crate) fn snapshotter(ctx: &ToolContext) -> Arc<Snapshotter> {
@@ -42,6 +44,7 @@ pub(crate) fn snapshotter_for(ctx: &ToolContext, tab: Option<usize>) -> Arc<Snap
     let Some(number) = tab else {
         return snapshotter(ctx);
     };
+    snapshotter(ctx).read_another_tab();
     lock(&ctx.state::<TabRefs>())
         .entry(number)
         .or_default()
@@ -66,6 +69,22 @@ const OUTSIDE_CALL: Duration = Duration::from_secs(30);
 /// The same for the app's own agent.
 const APP_CALL: Duration = Duration::from_secs(120);
 
+/// Lets go of the button of a call that is dropped halfway: its client hung up.
+struct LetGo(Option<(Arc<HumanInput>, Arc<dyn Browser>)>, u64);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        if let (Some((human, browser)), Ok(runtime)) =
+            (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            let id = self.1;
+            // shortcut: the locks of the call are free before this release goes out, so a
+            // gesture that starts in between presses with the button still down.
+            runtime.spawn(async move { human.let_go(&browser, Some(id)).await });
+        }
+    }
+}
+
 /// Run a call that takes the gesture locks within a time limit. A page that never
 /// answers would keep them, and the input lock is shared by every tab. When the
 /// limit cuts the call, a button it held down is let go while it still holds its
@@ -84,6 +103,7 @@ pub(crate) async fn bounded<T>(
     let human = human(ctx);
     let call = CALL_END.scope(Instant::now() + limit, call);
     let mut call = std::pin::pin!(crate::human_input::CALL.scope(id, call));
+    let mut dropped = LetGo(Some((human.clone(), ctx.browser.clone())), id);
     let result = match tokio::time::timeout(limit, &mut call).await {
         Ok(result) => result,
         Err(_) => {
@@ -95,6 +115,7 @@ pub(crate) async fn bounded<T>(
             ))
         }
     };
+    dropped.0 = None;
     // Every exit: a release this call left behind is not for a later call to send.
     human.forget(Some(id));
     result
@@ -159,8 +180,8 @@ pub(crate) fn described(entry: &RefEntry) -> String {
     }
 }
 
-/// Click a ref of a background tab from script. `Browser::input` reaches only
-/// the active tab. Returns what was clicked.
+/// Click a ref of a background tab from script, with the events and the move of the focus
+/// a mouse makes. `Browser::input` reaches only the active tab. Returns what was clicked.
 pub(crate) async fn click_ref_in(
     ctx: &ToolContext,
     tab: &Tab,
@@ -170,21 +191,44 @@ pub(crate) async fn click_ref_in(
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
     let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
-    snapshotter
-        .act_on_ref(tab.browser.as_ref(), r, RefAction::Click)
-        .await?;
+    both_halves(tab, &snapshotter, r, [RefAction::Press, RefAction::Click]).await?;
     Ok((described(&entry), held.done()))
 }
 
-/// Put text into a ref of a background tab from script. With `submit` its form
-/// is submitted. Returns what was typed into.
+/// A press or a key from script: down in one call and up in the next one.
+async fn both_halves(
+    tab: &Tab,
+    snapshotter: &Snapshotter,
+    r: &str,
+    [down, up]: [RefAction; 2],
+) -> Result<(), String> {
+    let browser = tab.browser.as_ref();
+    snapshotter.act_on_ref(browser, r, down).await?;
+    match snapshotter.act_on_ref(browser, r, up).await {
+        // The first half led to another page, and there is nothing left to do on this one.
+        Err(error) if ENGINE_BUSY.contains(&error.as_str()) => Ok(()),
+        done => done.map(drop),
+    }
+}
+
+/// What [`type_ref_in`] did.
+pub(crate) struct Typed {
+    /// The field, as [`described`] words it.
+    pub what: String,
+    pub before: Before,
+    /// Why no Enter followed the text, when one was asked for.
+    pub refused: Option<&'static str>,
+}
+
+/// Put text into a ref of a background tab from script. `submit` names who sends it: with
+/// an Enter key, or with its form where Enter is a new line.
 pub(crate) async fn type_ref_in(
     ctx: &ToolContext,
     tab: &Tab,
     r: &str,
     text: &str,
-    submit: bool,
-) -> Result<(String, Before), String> {
+    submit: Option<By>,
+) -> Result<Typed, String> {
     let held = hold_tab(ctx, Some(tab.key)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
     let entry = entry_of(&snapshotter, r)?;
@@ -193,16 +237,28 @@ pub(crate) async fn type_ref_in(
     snapshotter
         .act_on_ref(browser, r, RefAction::SetValue(text.to_owned()))
         .await?;
-    if submit {
+    let mut refused = None;
+    if let Some(by) = submit {
         // Submitting immediately cancels a search field's debounced suggestions.
         if entry.role == "searchbox" && ctx.state::<crate::explore_share::ExploreShare>().active() {
             sleep_ms(350.0).await;
         }
-        snapshotter
-            .act_on_ref(browser, r, RefAction::Submit)
-            .await?;
+        // Judged again: a page can show its send button once there is a text to send.
+        let field = snapshotter.enter_field(browser, r).await?;
+        refused = enter_refusal(&field, &entry.role, by);
+        if refused.is_none() && field.line {
+            both_halves(tab, &snapshotter, r, [RefAction::KeyDown, RefAction::Enter]).await?;
+        } else if refused.is_none() {
+            snapshotter
+                .act_on_ref(browser, r, RefAction::Submit)
+                .await?;
+        }
     }
-    Ok((described(&entry), held.done()))
+    Ok(Typed {
+        what: described(&entry),
+        before: held.done(),
+        refused,
+    })
 }
 
 /// Note where a scan worker acts on its own tab, for the scan view to mark. Only a
@@ -227,7 +283,9 @@ async fn mark(
         .state::<crate::explore_share::ExploreShare>()
         .is_worker(tab.number)
     {
-        snapshotter.point_for_ref(tab.browser.as_ref(), r).await
+        snapshotter
+            .marked_point_for_ref(tab.browser.as_ref(), r)
+            .await
     } else {
         return;
     };
@@ -468,12 +526,16 @@ pub(crate) async fn type_ref(
     let held = hold_tab(ctx, None).await?;
     let label = named("AI type →", &entry(ctx, r)?, 24);
     let snapshotter = snapshotter(ctx);
-    let point = snapshotter.point_for_ref(ctx.browser.as_ref(), r).await?;
+    let point = snapshotter
+        .point_to_type_into(ctx.browser.as_ref(), r)
+        .await?;
     let shown = ("type", label.as_str());
     let at = approach(ctx, &held, point, &ref_element(r), shown, pointer).await?;
     press(ctx, &held, Pressing::Click(at, Mouse::default()), pointer).await?;
     // Focus the target element. Required so the key events land in it.
-    snapshotter.focus_ref(ctx.browser.as_ref(), r).await?;
+    snapshotter
+        .act_on_ref(ctx.browser.as_ref(), r, RefAction::FocusToType)
+        .await?;
     refuse_secret_focus_in(ctx.browser.as_ref(), held.key).await?;
     human(ctx)
         .type_text(&ctx.browser, text, submit, held.key)
@@ -481,11 +543,24 @@ pub(crate) async fn type_ref(
     Ok(held.done())
 }
 
+/// The ref a selector names, `r12` or `@r12`. It goes the way of a ref, which knows the
+/// snapshot it is from.
+pub(crate) fn named_ref(selector: &str) -> Option<&str> {
+    let name = selector.trim();
+    let name = name.strip_prefix('@').unwrap_or(name);
+    let digits = name.strip_prefix('r')?;
+    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    number.then_some(name)
+}
+
 pub(crate) async fn hover_selector(
     ctx: &ToolContext,
     selector: &str,
     pointer: Pointer,
 ) -> Result<Before, String> {
+    if let Some(r) = named_ref(selector) {
+        return hover_ref(ctx, r, pointer).await;
+    }
     let held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI hover \"{}\"", short(selector, 32));
@@ -500,6 +575,9 @@ pub(crate) async fn click_selector(
     selector: &str,
     pointer: Pointer,
 ) -> Result<Before, String> {
+    if let Some(r) = named_ref(selector) {
+        return click_ref(ctx, r, pointer).await;
+    }
     let held = hold_tab(ctx, None).await?;
     let point = point_for_selector(ctx.browser.as_ref(), selector).await?;
     let label = format!("AI click \"{}\"", short(selector, 32));
@@ -547,6 +625,9 @@ pub(crate) async fn type_selector(
     submit: bool,
     pointer: Pointer,
 ) -> Result<Before, String> {
+    if let Some(r) = named_ref(selector) {
+        return type_ref(ctx, r, text, submit, pointer).await;
+    }
     outside_typing_limit(text)?;
     let held = hold_tab(ctx, None).await?;
     let point = point_to_type_into(ctx.browser.as_ref(), selector).await?;
@@ -584,7 +665,7 @@ pub(crate) async fn draw_on_ref(
 ) -> Result<Before, String> {
     let held = hold_tab(ctx, None).await?;
     let bounds = snapshotter(ctx)
-        .point_for_ref(ctx.browser.as_ref(), r)
+        .marked_point_for_ref(ctx.browser.as_ref(), r)
         .await?;
     // `Math.min(1, Math.max(0, f))`; a NaN fraction stays NaN there as here.
     let pt = |f: Point| Point {
@@ -618,7 +699,7 @@ async fn drag(
 /// to leaves this identical.
 async fn drop_signature(ctx: &ToolContext, r: &str) -> Result<Value, String> {
     let expression = format!(
-        "(() => {{ const el = {}; return el ? el.className + \"|\" + el.childElementCount + \"|\" + (el.textContent || \"\").slice(0, 200) : null }})()",
+        "(() => {{ const el = {}; return el ? el.className + \"|\" + el.childElementCount + \"|\" + (Reflect.get(Object.getPrototypeOf(el), \"textContent\", el) || \"\").slice(0, 200) : null }})()",
         ref_element(r)
     );
     ctx.browser.evaluate(&expression).await
@@ -697,6 +778,15 @@ pub(crate) async fn drag_ref(
     // (dnd-kit, SortableJS in pointer mode) listen for.
     if human(ctx).native_drag(&ctx.browser, from, to).await? {
         return Ok(("native", held.done()));
+    }
+
+    // What follows reads the page itself, which does not see into a frame of another origin.
+    if [from_ref, to_ref]
+        .iter()
+        .any(|r| snapshotter.in_other_origin_frame(r))
+    {
+        drag(ctx, &held, scrolled, from, to, pointer).await?;
+        return Ok(("pointer", held.done()));
     }
 
     let before = drop_signature(ctx, to_ref).await?;
@@ -849,6 +939,10 @@ async fn pick_files(
     let page = match click_ref(ctx, r, Pointer::Direct).await {
         Ok(page) => page,
         Err(_) => {
+            // The script below takes the ref as it is: an error here when it is no ref of
+            // this page.
+            let refs = snapshotter(ctx);
+            refs.act_on_ref(own, r, RefAction::Secret).await?;
             let page = Before::now(ctx.browser.as_ref(), None).await;
             own.evaluate(&format!(
                 "(() => {{ const el = {}; if (!el) return false; el.click(); return true; }})()",
@@ -1125,8 +1219,8 @@ mod tests {
         assert_eq!(
             browser.calls(),
             [
-                POINT_R1,
-                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})"
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"point\",\"value\":\"text\"})",
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":true})"
             ]
         );
         assert_eq!(
@@ -1263,10 +1357,8 @@ mod tests {
         );
     }
 
-    /// Every form of the selector grammar. Bare CSS last: it is the old form.
-    const SELECTOR_FORMS: [&str; 7] = [
-        "r1",
-        "@r1",
+    /// Every form of the selector grammar but a ref. Bare CSS last: it is the old form.
+    const SELECTOR_FORMS: [&str; 5] = [
         "text=Save",
         "role=button[name=\"Save\"]",
         "xpath=//button[@id='q']",
@@ -1289,10 +1381,38 @@ mod tests {
 
     /// The focus step: the page script finds the selector again.
     fn focus_call(selector: &str) -> String {
-        point_call(selector).replace("\"point\"", "\"focus\"")
+        point_call(selector).replace("\"point\",\"value\":null", "\"focus\",\"value\":true")
     }
 
     const FOCUS_SECRET: &str = "script:(\"act\", {\"action\":\"focusSecret\"})";
+
+    /// A selector that is a ref is used as one: with its snapshot, which a selector has not.
+    #[tokio::test(start_paused = true)]
+    async fn a_selector_that_names_a_ref_goes_the_way_of_the_ref() {
+        for selector in ["r1", "@r1", " r1 "] {
+            let (browser, ctx) = context(FakeBrowser::new());
+            let click = async || ended(click_selector(&ctx, selector, Pointer::Direct).await);
+            let hover = async || ended(hover_selector(&ctx, selector, Pointer::Direct).await);
+            let typed =
+                async || ended(type_selector(&ctx, selector, "a", false, Pointer::Direct).await);
+            for said in [click().await, hover().await, typed().await] {
+                assert!(
+                    said.unwrap_err().contains("call browser_snapshot"),
+                    "{selector}"
+                );
+            }
+            assert!(browser.calls().is_empty() && browser.inputs().is_empty());
+
+            snapshot(&browser, &ctx).await;
+            for said in [click().await, hover().await, typed().await] {
+                assert_eq!(said, Ok(()), "{selector}");
+            }
+            assert_eq!(browser.calls()[..2], [POINT_R1; 2], "{selector}");
+        }
+        for selector in ["r", "@", "r1a", "#r1", "f1r1", "tr"] {
+            assert_eq!(named_ref(selector), None, "{selector}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn every_selector_form_clicks_and_flashes_the_element_it_named() {
@@ -1561,6 +1681,38 @@ mod tests {
         assert!(hold_tab(&ctx, None).await.is_ok());
         let outside = as_external(bounded(&ctx, stuck())).await.unwrap_err();
         assert!(outside.starts_with("Stopped after 30 seconds"), "{outside}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gesture_whose_client_hung_up_lets_go() {
+        let (browser, ctx) = context(FakeBrowser::new());
+        let ctx = Arc::new(ctx);
+        let call = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let pressed = bounded(&ctx, async {
+                    let _held = hold_tab(&ctx, None).await?;
+                    let down = Input::MouseDown { x: 5.0, y: 6.0 };
+                    let up = Input::MouseUp { x: 5.0, y: 6.0 };
+                    human(&ctx).press(&ctx.browser, down, up).await?;
+                    std::future::pending::<Result<(), String>>().await
+                });
+                pressed.await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            browser.inputs().last(),
+            Some(&Input::MouseDown { x: 5.0, y: 6.0 })
+        );
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            browser.inputs().last(),
+            Some(&Input::MouseUp { x: 5.0, y: 6.0 })
+        );
+        assert!(hold_tab(&ctx, None).await.is_ok());
     }
 
     /// Tabs t1 and t2, one of them selected.

@@ -1,7 +1,8 @@
 //! The tools that list, edit and replay
 //! the macros saved in the Workflows panel.
 
-use rever_tool_profile::macro_guard::{CliEffect, MacroStep, screen_macro_run};
+use rever_tool_profile::macro_guard::{CliEffect, CliEffectLookup, MacroStep, screen_macro_run};
+use rever_tools_api::caller::{is_external, sender, works_for_scan};
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::budget_text;
 use serde_json::{Value, json};
@@ -9,8 +10,16 @@ use serde_json::{Value, json};
 use crate::args::text;
 use crate::bridge::{AGENT_RUN, is_agent_run, list_tools};
 use crate::store::ask;
-use crate::workflow_executor::{RunOptions, RunStep, StepProgress, StepStatus, run_workflow};
+use crate::workflow_executor::{
+    AskEveryTime, RunOptions, RunStep, StepProgress, StepStatus, run_workflow,
+};
 use crate::{pretty, schema};
+
+/// Whether the running call may be of an agent of the app that the switch of the chat is
+/// about. A program outside is asked for by its own app, and a scan by its start.
+fn works_in_the_chat() -> bool {
+    !is_external() && !sender().is_some_and(|sender| works_for_scan(Some(&sender)))
+}
 
 fn step_schema() -> Value {
     json!({
@@ -198,7 +207,7 @@ tool!(
     ),
     |ctx, args| {
         let mut found = ask(ctx, "macro:get", pick(args, &["id"]))?;
-        if rever_tools_api::caller::is_external() {
+        if is_external() {
             mask_secret_inputs(&mut found);
         }
         Ok(pretty(&found))
@@ -322,21 +331,23 @@ tool!(
                 let effect = ask(ctx, "cli:effect", json!({ "id": id, "command": command }));
                 serde_json::from_value::<CliEffect>(effect.ok()?).ok()
             };
+            let effect: &CliEffectLookup = &effect;
+            // A saved command goes out with the login of the tab. On "Ask every time" each one
+            // has its own question, and the one about the macro does not name it.
+            let asks = ctx.state::<AskEveryTime>().on() && works_in_the_chat();
+            let reads = (!asks).then_some(effect);
             let stack = [id.to_owned()];
-            screen_macro_run(&guard_steps(&steps), &mut resolve, &stack, Some(&effect))??;
+            screen_macro_run(&guard_steps(&steps), &mut resolve, &stack, reads)??;
         }
-        let (mut quiet, opts) = (|_: StepProgress| {}, RunOptions::default());
+        let (mut quiet, opts) = (|_: StepProgress| {}, apart());
         let run = run_workflow(ctx, &steps, &mut quiet, &opts);
         let results = if by_agent {
             AGENT_RUN.scope((), run).await
         } else {
             run.await
         };
-        let failed = results
-            .iter()
-            .any(|result| result.status == StepStatus::Error);
-        let body = pretty(&json!({ "macro": resolved["name"], "steps": results }));
-        if failed { Err(body) } else { Ok(body) }
+        let answer = json!({ "macro": resolved["name"], "steps": results });
+        run_answer(answer, &results, steps.len())
     }
 );
 
@@ -390,17 +401,10 @@ tool!(
         screen_macro_run(&guard_steps(&steps), &mut resolve, &[], Some(&effect))?
             .map_err(|refusal| refusal.replacen("run_macro", "run_steps", 1))?;
 
-        let opts = RunOptions {
-            detached: true,
-            ..RunOptions::default()
-        };
-        let results = run_workflow(ctx, &steps, &mut |_| {}, &opts).await;
-        let failed = results
-            .iter()
-            .any(|result| result.status == StepStatus::Error);
+        let results = run_workflow(ctx, &steps, &mut |_| {}, &apart()).await;
         // The outputs share one answer: each step gets an equal part of the budget.
         let share = RUN_STEPS_BUDGET / results.len().max(1);
-        let steps: Vec<Value> = results
+        let shown: Vec<Value> = results
             .iter()
             .map(|result| {
                 let mut row = serde_json::to_value(result).unwrap_or_default();
@@ -410,10 +414,34 @@ tool!(
                 row
             })
             .collect();
-        let body = pretty(&json!({ "steps": steps }));
-        if failed { Err(body) } else { Ok(body) }
+        run_answer(json!({ "steps": shown }), &results, steps.len())
     }
 );
+
+/// A tool call's run is its own: neither another session nor the Workflows panel cuts it
+/// short, and it cuts none of theirs.
+fn apart() -> RunOptions {
+    RunOptions {
+        detached: true,
+        ..RunOptions::default()
+    }
+}
+
+/// The answer to a run of `asked` steps: an error when one failed, and also when the run was
+/// stopped before its last.
+fn run_answer(mut answer: Value, results: &[StepProgress], asked: usize) -> Result<String, String> {
+    if results.iter().any(|step| step.status == StepStatus::Error) {
+        return Err(pretty(&answer));
+    }
+    let done = results.len();
+    if done < asked {
+        answer["stopped"] = json!(format!(
+            "The run was stopped after step {done} of {asked}. The rest did not run."
+        ));
+        return Err(pretty(&answer));
+    }
+    Ok(pretty(&answer))
+}
 
 /// How many steps one `run_steps` call takes.
 const RUN_STEPS_MAX: usize = 20;
@@ -452,16 +480,18 @@ pub fn register(registry: &mut ToolRegistry) {
 #[cfg(test)]
 mod tests {
     use rever_tool_profile::macro_guard::macro_run_refusal;
+    use rever_tools_api::caller::{AgentId, add_scan_session, as_external, as_own_agent};
 
     use super::*;
     use crate::test_support::{
-        Echo, TestContext, call, call_json, capture_shop, context, registry_with,
+        Echo, FakeBrowser, TestContext, call, call_json, capture_shop, context, context_on,
+        registry_with,
     };
 
     /// A context whose registry holds this crate's tools, an echo tool, and
-    /// stand-ins named like the tools the macro guard knows.
+    /// stand-ins named like the tools the macro guard knows. A page of the shop is in front.
     fn with_tools() -> TestContext {
-        let ctx = context();
+        let ctx = context_on(FakeBrowser::new(Ok(Value::Null)));
         registry_with(&ctx, |registry| {
             crate::register(registry);
             crate::register_extras(registry);
@@ -902,6 +932,21 @@ mod tests {
         let read = create(&ctx, "Read", step("search")).await;
         let run = call_json(&RunMacro, &ctx, json!({ "id": read })).await;
         assert_eq!(run["steps"][0]["status"], "done");
+        // The user said yes to the macro and not to a request with their login.
+        ctx.state::<AskEveryTime>().set(true);
+        let run = || call(&RunMacro, &ctx, json!({ "id": read }));
+        let refused = Err(macro_run_refusal(0, "cli_run"));
+        // The agent with an API key names no process, the others do.
+        assert_eq!(run().await, refused);
+        let chat = AgentId::own("pid:4242:7");
+        assert_eq!(as_own_agent(chat, run()).await, refused);
+        // The switch of the chat is not about an agent outside, nor about a scan.
+        assert!(as_external(run()).await.unwrap().contains("\"done\""));
+        add_scan_session(4243, Some(7));
+        let worker = AgentId::own("pid:4243:7");
+        let ran = as_own_agent(worker, run()).await.unwrap();
+        assert!(ran.contains("\"done\""), "{ran}");
+        ctx.state::<AskEveryTime>().set(false);
 
         for (name, steps) in [
             ("Write", step("create")),
@@ -931,9 +976,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_run_supersedes_outer_run_so_later_steps_do_not_run() {
-        // As in the TypeScript: there is one active run, and the inner run_macro
-        // supersedes the outer one, which then stops after the step that nested.
+    async fn the_steps_after_a_nested_macro_run_too() {
         let ctx = with_tools();
         let inner = create(
             &ctx,
@@ -949,11 +992,79 @@ mod tests {
         .await;
         let run = call_json(&RunMacro, &ctx, json!({ "id": outer })).await;
         let steps = run["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 1);
+        assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["status"], "done");
+        assert_eq!(steps[1]["output"], "echo:{\"after\":1}");
         let nested: Value = serde_json::from_str(steps[0]["output"].as_str().unwrap()).unwrap();
         assert_eq!(nested["macro"], "Inner");
         assert_eq!(nested["steps"][0]["output"], "echo:{\"inner\":1}");
+    }
+
+    /// A macro whose first step waits long enough for something else to happen.
+    async fn slow_macro(ctx: &ToolContext, name: &str, delay: u64) -> String {
+        let steps = json!([
+            { "tool": "echo", "input": { "of": name }, "delay": delay },
+            { "tool": "echo", "input": { "last": name } },
+        ]);
+        create(ctx, name, steps).await
+    }
+
+    fn step(tool: &str, input: Value) -> RunStep {
+        serde_json::from_value(json!({ "tool": tool, "input": input })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_macros_of_two_agents_both_run_to_their_end() {
+        let ctx = with_tools();
+        let one = slow_macro(&ctx, "One", 150).await;
+        let two = slow_macro(&ctx, "Two", 150).await;
+        let (one, two) = tokio::join!(
+            call_json(&RunMacro, &ctx, json!({ "id": one })),
+            call_json(&RunMacro, &ctx, json!({ "id": two })),
+        );
+        for run in [&one, &two] {
+            assert_eq!(run["steps"].as_array().unwrap().len(), 2, "{run}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_of_the_panel_and_its_stop_leave_an_agents_macro_alone() {
+        let ctx = with_tools();
+        let id = slow_macro(&ctx, "Agent", 150).await;
+        let panel = async {
+            let steps = [step("echo", json!({}))];
+            let done = run_workflow(&ctx, &steps, &mut |_| {}, &RunOptions::default()).await;
+            crate::workflow_executor::cancel_workflow(&ctx);
+            done.len()
+        };
+        let (run, panel) = tokio::join!(call_json(&RunMacro, &ctx, json!({ "id": id })), panel);
+        assert_eq!(run["steps"].as_array().unwrap().len(), 2, "{run}");
+        assert_eq!(panel, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_macro_that_a_panel_run_started_and_it_says_so() {
+        let ctx = with_tools();
+        let id = slow_macro(&ctx, "Inner", 60_000).await;
+        let steps = [
+            step("run_macro", json!({ "id": id })),
+            step("echo", json!({ "after": 1 })),
+        ];
+        let mut quiet = |_: StepProgress| {};
+        let opts = RunOptions::default();
+        let run = run_workflow(&ctx, &steps, &mut quiet, &opts);
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            crate::workflow_executor::cancel_workflow(&ctx);
+        };
+        let (done, ()) = tokio::join!(run, stop);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0].status, StepStatus::Error);
+        let said = done[0].error.as_deref().unwrap();
+        assert!(
+            said.contains("The run was stopped after step 0 of 2."),
+            "{said}"
+        );
     }
 
     /// `get_macro` hides a typed password, an OTP and a secret var from an
@@ -976,9 +1087,7 @@ mod tests {
         .await;
         let args = json!({ "id": made["id"] });
         let inside = call(&GetMacro, &ctx, args.clone()).await.unwrap();
-        let outside = rever_tools_api::caller::as_external(call(&GetMacro, &ctx, args))
-            .await
-            .unwrap();
+        let outside = as_external(call(&GetMacro, &ctx, args)).await.unwrap();
         for secret in ["hunter2-pw", "4821-otp", "hunter3-pw", "hunter4-pw"] {
             assert!(inside.contains(secret), "{secret} {inside}");
             assert!(!outside.contains(secret), "{secret} {outside}");

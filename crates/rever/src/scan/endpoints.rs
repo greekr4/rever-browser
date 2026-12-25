@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use rever_analysis::endpoint_template::{is_id, template_path};
 use rever_core::traffic::{is_plain_mark, only_missing, site_call};
 use rever_scope::fence::is_loopback_host;
-use rever_scope::scope::{port_key, scope_key};
+use rever_scope::scope::{open_to_scan, port_key, scope_key};
 use serde_json::Value;
 
 use super::checks::has_id_param;
@@ -78,7 +78,8 @@ pub(super) fn page_key(address: &str) -> String {
 }
 
 /// Same-site absolute page URLs from the discovery turn's JSON array, each without a
-/// plain anchor ([`without_anchor`]).
+/// plain anchor ([`without_anchor`]). One that a rule of the Scope editor keeps out is no
+/// page of the scan.
 pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -89,7 +90,10 @@ pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             continue;
         }
-        if port_key(url).as_deref() != Some(site) || !seen.insert(url.to_owned()) {
+        if port_key(url).as_deref() != Some(site)
+            || !open_to_scan(url)
+            || !seen.insert(url.to_owned())
+        {
             continue;
         }
         if is_non_page_asset(url) {
@@ -157,10 +161,12 @@ fn without_cache_busters(url: &str) -> String {
     out
 }
 
+type EndpointKey = (String, String, Vec<String>);
+
 /// What makes two requests the same thing to probe: the method, the host and
 /// path, and the names of the query parameters. The host keeps a front end's
 /// `/api/x` on :8080 apart from its API's `/api/x` on :3000.
-fn endpoint_key(method: &str, url: &str) -> (String, String, Vec<String>) {
+fn endpoint_key(method: &str, url: &str) -> EndpointKey {
     let url = without_cache_busters(url);
     let query = url
         .split_once('?')
@@ -213,12 +219,49 @@ fn site_calls<'a>(
     captured: &'a [CapturedRequest],
     site: &'a str,
 ) -> impl DoubleEndedIterator<Item = &'a CapturedRequest> {
-    captured.iter().filter(move |request| {
-        // A page with a query is no call, but the query is something to test.
-        let probed =
-            request.is_call || (request.resource_type == "Document" && request.url.contains('?'));
-        probed && on_site(request, site)
-    })
+    captured
+        .iter()
+        .filter(move |request| is_probed(request) && on_site(request, site))
+}
+
+/// Whether a scan looks for an endpoint in `request`. A page with a query is no call, but
+/// the query is something to test.
+fn is_probed(request: &CapturedRequest) -> bool {
+    request.is_call || (request.resource_type == "Document" && request.url.contains('?'))
+}
+
+/// What a scan's pages called and the traffic store dropped since, the best call of each
+/// endpoint and without its body.
+#[derive(Default)]
+pub(crate) struct GoneCalls(std::collections::HashMap<EndpointKey, CapturedRequest>);
+
+impl GoneCalls {
+    pub(crate) fn add(&mut self, row: &rever_core::traffic::StoredRequest) {
+        let mut call = CapturedRequest::from(row);
+        call.body = None;
+        if !is_probed(&call) {
+            return;
+        }
+        let key = endpoint_key(&call.method, &call.url);
+        let better = |held: &CapturedRequest| capture_rank(&call) < capture_rank(held);
+        if self.0.get(&key).is_none_or(better) {
+            self.0.insert(key, call);
+        }
+    }
+
+    /// How many of their endpoints are none of `endpoints`, the ones a scan of `site` checks.
+    pub(super) fn not_in(&self, endpoints: &[String], site: &str) -> usize {
+        let key = |endpoint: &String| {
+            let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+            endpoint_key(method, url)
+        };
+        let checked: std::collections::HashSet<EndpointKey> = endpoints.iter().map(key).collect();
+        let calls: Vec<CapturedRequest> = self.0.values().cloned().collect();
+        api_endpoints(&calls, site, usize::MAX)
+            .iter()
+            .filter(|endpoint| !checked.contains(&key(endpoint)))
+            .count()
+    }
 }
 
 /// The [`site_calls`] of `endpoints` (`METHOD URL`), whatever their query says.
@@ -246,9 +289,8 @@ pub(super) fn calls_of<'a>(
 /// So are addresses that only answered 404 ([`only_missing`]). The endpoints that take
 /// input come first, so a cap cuts plain reads before them.
 pub fn api_endpoints(captured: &[CapturedRequest], site: &str, cap: usize) -> Vec<String> {
-    type Key = (String, String, Vec<String>);
-    let mut by_key: std::collections::HashMap<Key, &CapturedRequest> = Default::default();
-    let mut order: Vec<Key> = Vec::new();
+    let mut by_key: std::collections::HashMap<EndpointKey, &CapturedRequest> = Default::default();
+    let mut order: Vec<EndpointKey> = Vec::new();
     for request in site_calls(captured, site) {
         let key = endpoint_key(&request.method, &request.url);
         if !by_key.contains_key(&key) {
@@ -496,6 +538,18 @@ pub struct CapturedRequest {
     pub server_action: bool,
 }
 
+/// How much of a binary body is read for its fields: a scan does this for every row at
+/// every look.
+const BINARY_READ: usize = 64 * 1024;
+
+fn readable_body(request: &rever_core::traffic::StoredRequest) -> Option<String> {
+    let body = request.request_post_data.as_deref()?;
+    let binary = request.request_post_data_base64 == Some(true);
+    let end = if binary { BINARY_READ } else { body.len() };
+    let start = &body[..body.floor_char_boundary(end)];
+    Some(rever_core::traffic::body_text(start, binary).into_owned())
+}
+
 impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
     fn from(request: &rever_core::traffic::StoredRequest) -> Self {
         Self {
@@ -505,7 +559,7 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
             request_id: request.request_id.clone(),
             resource_type: request.resource_type.clone(),
             is_call: site_call(request).is_some(),
-            body: request.request_post_data.clone(),
+            body: readable_body(request),
             response_acao: request.response_headers.as_ref().and_then(|headers| {
                 headers
                     .iter()

@@ -9,6 +9,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, ObjectFit, Window, div, img,
     prelude::*, px,
 };
+use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::Theme;
 use rever_ui_state::spaces::grid_columns;
 
@@ -35,7 +36,7 @@ type Place = (f32, f32, f32, f32);
 
 /// The agent's status on a tile, as one terminal line: `rever ❯ agent running` and a
 /// block cursor that blinks once a second, or stays lit when motion is reduced.
-fn agent_line(theme: &Theme) -> AnyElement {
+fn agent_line(theme: &Theme, lang: Lang) -> AnyElement {
     let cursor = div().w(px(7.0)).h(px(13.0)).flex_none().bg(theme.run);
     let cursor = if reduce_motion() {
         cursor.into_any_element()
@@ -61,7 +62,11 @@ fn agent_line(theme: &Theme) -> AnyElement {
         .font_family("Menlo")
         .text_size(px(12.0))
         .child(div().text_color(theme.accent).child("rever ❯"))
-        .child(div().text_color(theme.text).child("agent running"))
+        .child(
+            div()
+                .text_color(theme.text)
+                .child(lang.t("spaces.agentRunning")),
+        )
         .child(cursor)
         .into_any_element()
 }
@@ -267,7 +272,7 @@ impl Browser {
                             .items_center()
                             .gap(px(6.0))
                             .text_size(px(11.0))
-                            .child(agent_line(theme))
+                            .child(agent_line(theme, lang))
                             .child(
                                 pill("space-stop", "spaces.stop")
                                     .text_color(theme.status_error)
