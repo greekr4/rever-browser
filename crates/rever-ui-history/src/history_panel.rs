@@ -21,11 +21,6 @@ use url::Url;
 use crate::history::{HistoryEntry, HistoryStore, now_ms};
 use crate::{HistoryCleared, LocalTokens, MONO_FONT, OpenUrl};
 
-// Inline English in the component (not dictionary keys), kept as it is there.
-const CLEAR_CONFIRM: &str = "Clear all history?";
-const EMPTY_NO_HISTORY: &str = "No history yet — navigate somewhere to start.";
-const EMPTY_NO_MATCHES: &str = "No matches.";
-
 /// A day header: 4px padding above and below a 10px label, and the 1px bottom border.
 pub const HEADER_HEIGHT: f32 = 21.0;
 /// An entry: 6px padding above and below the title and URL lines with 1px between
@@ -89,10 +84,11 @@ pub fn group_by_day<'a, Tz: TimeZone>(
     filtered: &[&'a HistoryEntry],
     now_ms: u64,
     zone: &Tz,
+    lang: Lang,
 ) -> Vec<DayGroup<'a>> {
     let mut groups: Vec<DayGroup<'a>> = Vec::new();
     for &entry in filtered {
-        let label = day_label(entry.visited_at, now_ms, zone);
+        let label = day_label(entry.visited_at, now_ms, zone, lang);
         match groups.last_mut() {
             Some(group) if group.label == label => group.items.push(entry),
             _ => groups.push(DayGroup {
@@ -112,17 +108,17 @@ fn local_date<Tz: TimeZone>(ms: u64, zone: &Tz) -> Option<NaiveDate> {
 }
 
 /// "Today" and "Yesterday" by the calendar of `zone`; any other day as `YYYY-MM-DD`.
-pub fn day_label<Tz: TimeZone>(ms: u64, now_ms: u64, zone: &Tz) -> String {
+pub fn day_label<Tz: TimeZone>(ms: u64, now_ms: u64, zone: &Tz, lang: Lang) -> String {
     let (Some(day), Some(today)) = (local_date(ms, zone), local_date(now_ms, zone)) else {
         // An instant no calendar can hold. The component throws here (toISOString on an
         // Invalid Date); a label is kinder than taking the panel down.
         return "Invalid Date".to_string();
     };
     if day == today {
-        return "Today".to_string();
+        return lang.t("history.today").to_string();
     }
     if today.pred_opt() == Some(day) {
-        return "Yesterday".to_string();
+        return lang.t("history.yesterday").to_string();
     }
     // The component takes this date from toISOString, which is UTC, while the two
     // checks above are local: an older visit can carry the neighbouring day's date.
@@ -176,16 +172,16 @@ pub(crate) fn single_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-pub fn count_label(count: usize) -> String {
-    format!("{count} entries")
+pub fn count_label(count: usize, lang: Lang) -> String {
+    lang.t("history.count").replace("{n}", &count.to_string())
 }
 
 /// The placeholder for an empty list: one text before any visit, another when the
-/// search matches nothing.
+/// search matches nothing. Both are dictionary keys.
 pub fn empty_message(total: usize, shown: usize) -> Option<&'static str> {
     match (shown, total) {
-        (0, 0) => Some(EMPTY_NO_HISTORY),
-        (0, _) => Some(EMPTY_NO_MATCHES),
+        (0, 0) => Some("history.empty"),
+        (0, _) => Some("history.noMatches"),
         _ => None,
     }
 }
@@ -421,10 +417,13 @@ impl HistoryPanel {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            CLEAR_CONFIRM,
+            self.lang.t("history.clearConfirm"),
             None,
             // Spelled out: GPUI's own conversion from "OK" labels the button "Ok".
-            &[PromptButton::ok("OK"), PromptButton::cancel("Cancel")],
+            &[
+                PromptButton::ok(self.lang.t("common.ok")),
+                PromptButton::cancel(self.lang.t("common.cancel")),
+            ],
             cx,
         );
         let store = self.store.clone();
@@ -507,7 +506,7 @@ impl Render for HistoryPanel {
 
         let entries = self.store.read(cx).entries();
         let filtered = filter_entries(entries, self.filter.read(cx).text());
-        let groups = group_by_day(&filtered, now_ms(), &Local);
+        let groups = group_by_day(&filtered, now_ms(), &Local, lang);
         let rows = flatten(&groups);
         let has_history = !entries.is_empty();
 
@@ -538,7 +537,7 @@ impl Render for HistoryPanel {
                     // would make the placeholder 5px taller.
                     .line_height(px(13.0))
                     .text_color(theme.text_dim)
-                    .child(message),
+                    .child(lang.t(message)),
             );
         }
         if visible.pad_top > 0.0 {
@@ -673,7 +672,7 @@ impl Render for HistoryPanel {
                             .flex_none()
                             .opacity(0.55)
                             .text_size(px(11.0))
-                            .child(count_label(filtered.len())),
+                            .child(count_label(filtered.len(), lang)),
                     )
                     .child(clear),
             )
@@ -697,6 +696,10 @@ impl Render for HistoryPanel {
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    fn day_label<Tz: TimeZone>(ms: u64, now_ms: u64, zone: &Tz) -> String {
+        super::day_label(ms, now_ms, zone, Lang::En)
+    }
 
     fn kst() -> FixedOffset {
         FixedOffset::east_opt(9 * 3600).unwrap()
@@ -792,6 +795,7 @@ mod tests {
         assert_eq!(day_label(at(2026, 11, 13, 0, 0), now, &kst()), "Today");
         assert_eq!(day_label(at(2026, 11, 13, 23, 59), now, &kst()), "Today");
         assert_eq!(day_label(now, now, &kst()), "Today");
+        assert_eq!(super::day_label(now, now, &kst(), Lang::Ko), "오늘");
     }
 
     #[test]
@@ -883,7 +887,7 @@ mod tests {
             entry("y2", "u", "", at(2026, 11, 12, 22, 0)),
         ];
         let filtered = filter_entries(&entries, "");
-        let groups = group_by_day(&filtered, now, &kst());
+        let groups = group_by_day(&filtered, now, &kst(), Lang::En);
         let summary: Vec<(String, Vec<String>)> = groups
             .iter()
             .map(|group| (group.label.clone(), ids(&group.items)))
@@ -906,7 +910,7 @@ mod tests {
 
     #[test]
     fn no_groups_without_entries() {
-        assert!(group_by_day(&[], 0, &Utc).is_empty());
+        assert!(group_by_day(&[], 0, &Utc, Lang::En).is_empty());
     }
 
     // ── hostname, title, favicon ────────────────────────────────────────────
@@ -991,18 +995,15 @@ mod tests {
 
     #[test]
     fn count_label_is_number_and_entries() {
-        assert_eq!(count_label(0), "0 entries");
-        assert_eq!(count_label(1), "1 entries");
-        assert_eq!(count_label(1000), "1000 entries");
+        assert_eq!(count_label(0, Lang::En), "0 entries");
+        assert_eq!(count_label(1, Lang::En), "1 entries");
+        assert_eq!(count_label(1000, Lang::En), "1000 entries");
     }
 
     #[test]
     fn empty_message_differs_for_no_history_and_no_matches() {
-        assert_eq!(
-            empty_message(0, 0),
-            Some("No history yet — navigate somewhere to start.")
-        );
-        assert_eq!(empty_message(5, 0), Some("No matches."));
+        assert_eq!(empty_message(0, 0), Some("history.empty"));
+        assert_eq!(empty_message(5, 0), Some("history.noMatches"));
         assert_eq!(empty_message(5, 2), None);
     }
 

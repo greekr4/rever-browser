@@ -104,16 +104,17 @@ pub fn diff_requests(a: &StoredRequest, b: &StoredRequest) -> Vec<Change> {
         &lower(b.request_headers.as_ref()),
     ));
 
-    let body_a = try_parse_json_object(a.request_post_data.as_deref());
-    let body_b = try_parse_json_object(b.request_post_data.as_deref());
+    let (text_a, text_b) = (a.request_text(), b.request_text());
+    let body_a = try_parse_json_object(text_a.as_deref());
+    let body_b = try_parse_json_object(text_b.as_deref());
     if let (Some(body_a), Some(body_b)) = (&body_a, &body_b) {
         changes.extend(diff_objects("body", body_a, body_b));
     } else if a.request_post_data != b.request_post_data {
         changes.push(Change {
             kind: ChangeType::Changed,
             key: "body".into(),
-            from: a.request_post_data.clone().map(Value::String),
-            to: b.request_post_data.clone().map(Value::String),
+            from: text_a.map(|text| Value::String(text.into_owned())),
+            to: text_b.map(|text| Value::String(text.into_owned())),
         });
     }
     changes

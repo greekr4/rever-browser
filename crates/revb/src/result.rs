@@ -66,16 +66,58 @@ fn request(client: &mut ControlClient, tool: &str, args: Value) -> Result<Value,
     Ok(result)
 }
 
-/// Call a tool and format its answer: JSON as it is, the notes with it.
-pub fn call(
+/// The text of an answer as JSON when it is a list or an object. Any other text stays the
+/// text it is: read as JSON, a version `1.10` would come out as 1.1.
+fn json_of(text: &str) -> Option<Value> {
+    let value = serde_json::from_str(text).ok()?;
+    matches!(value, Value::Array(_) | Value::Object(_)).then_some(value)
+}
+
+/// [`with_notes`] for the text of an answer. What the tool said stays as it is, since a
+/// number that is read and written again can lose digits.
+fn noted(said: String, notes: Vec<String>) -> String {
+    if notes.is_empty() {
+        return said;
+    }
+    let text = said.trim();
+    match json_of(text) {
+        Some(Value::Object(object)) if !object.contains_key("notes") => {
+            let fields = text.strip_suffix('}').unwrap_or(text).trim_end();
+            let comma = if object.is_empty() { "" } else { "," };
+            format!("{fields}{comma}\n  \"notes\": {}\n}}", json!(notes))
+        }
+        Some(_) => format!(
+            "{{\n  \"result\": {text},\n  \"notes\": {}\n}}",
+            json!(notes)
+        ),
+        None => crate::format_value(&with_notes(Value::String(said), notes)),
+    }
+}
+
+/// Call a tool and give what it said, letter for letter, and the notes with it.
+pub fn said(
     client: &mut ControlClient,
     name: &str,
     args: Value,
     token: &str,
-) -> Result<Value, String> {
+) -> Result<String, String> {
     let (full, notes) = read(client, name, args, token)?;
-    let value = serde_json::from_str(&full).unwrap_or(Value::String(full));
-    Ok(with_notes(value, notes))
+    Ok(noted(full, notes))
+}
+
+/// The answers of some calls as one JSON list: JSON as it is, any other text as a string.
+pub fn list(answers: &[String]) -> String {
+    if answers.is_empty() {
+        return "[]".to_owned();
+    }
+    let items: Vec<String> = answers
+        .iter()
+        .map(|said| match json_of(said) {
+            Some(_) => said.trim().to_owned(),
+            None => json!(said).to_string(),
+        })
+        .collect();
+    format!("[\n{}\n]", items.join(",\n"))
 }
 
 /// Call a tool: its first text, joined when it came in pages, and the notes after it.
@@ -169,6 +211,52 @@ mod tests {
         );
         assert_eq!(with_notes(json!(3), Vec::new()), json!(3));
     }
+
+    #[test]
+    fn only_a_list_or_an_object_goes_into_a_list_as_json() {
+        assert_eq!(list(&[]), "[]");
+        let said = [
+            "1.10",
+            "123456789012345678901",
+            "\"quoted\"",
+            "true",
+            "{ not json",
+            "[1, 2]",
+            "{\"id\": 123456789012345678901}",
+        ]
+        .map(str::to_owned);
+        let all = list(&said);
+        let read: Vec<Value> = serde_json::from_str(&all).unwrap();
+        for (value, said) in read.iter().zip(&said[..5]) {
+            assert_eq!(value, said);
+        }
+        assert_eq!(read[5], json!([1, 2]));
+        assert!(
+            all.ends_with("\n{\"id\": 123456789012345678901}\n]"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn a_note_leaves_every_digit_of_the_answer() {
+        let long = "123456789012345678901";
+        for said in [
+            format!("{{\"id\": {long}}}"),
+            format!("[{long}]\n"),
+            format!("{{\"notes\": {long}}}"),
+            "{ }".to_owned(),
+            "clicked".to_owned(),
+        ] {
+            let out = noted(said.clone(), vec!["[dialog] \"x\"".to_owned()]);
+            assert_eq!(out.contains(long), said.contains(long), "{out}");
+            // The same as for an answer that is read as a value.
+            let value = json_of(&said).unwrap_or_else(|| json!(said));
+            let same = with_notes(value, vec!["[dialog] \"x\"".to_owned()]);
+            assert_eq!(json_of(&out).unwrap_or_else(|| json!(out)), same);
+            assert_eq!(noted(said.clone(), Vec::new()), said);
+        }
+    }
+
     #[test]
     fn joins_pages_and_leaves_a_resume_offset_at_the_limit() {
         let first = "abc\n\n[truncated: showing 3 of 10 chars. Call tool_result_more with resultId=\"res_4\", offset=3 for the rest.]";

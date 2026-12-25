@@ -10,6 +10,16 @@ class Text {
   cloneNode() { return new Text(this.data) }
 }
 
+// The fields of a form hide what the form has itself: `form.children` is the field with that
+// name. `real` is the form without that, for the page's own work and as `__its`.
+const real = (el) => el.real || el
+const HIDES = {
+  get: (form, name, me) => name === 'real' ? form
+    : form.descendants().find((el) => el.tagName === 'INPUT' && el.getAttribute('name') === name) ||
+      Reflect.get(form, name, me)
+}
+globalThis.__its = real
+
 const escape = (text, attribute) => String(text)
   .replace(/&/g, '&amp;')
   .replace(attribute ? /"/g : /[<>]/g, (c) => ({ '"': '&quot;', '<': '&lt;', '>': '&gt;' })[c])
@@ -21,21 +31,21 @@ class Parent {
     node.parentNode = this
     this.childNodes.push(node)
   }
-  get children() { return this.childNodes.filter((n) => n.nodeType === 1) }
+  get children() { return this.childNodes.filter((n) => real(n).nodeType === 1) }
   descendants() {
     const out = []
-    const walk = (node) => { for (const kid of node.children) { out.push(kid); walk(kid) } }
+    const walk = (node) => { for (const kid of real(node).children) { out.push(kid); walk(kid) } }
     walk(this)
     return out
   }
   querySelectorAll(selector) {
     const tags = selector === '*' ? null : selector.split(',').map((s) => s.trim().toUpperCase())
-    return this.descendants().filter((el) => !tags || tags.includes(el.tagName))
+    return this.descendants().filter((el) => !tags || tags.includes(real(el).tagName))
   }
-  get textContent() { return this.childNodes.map((k) => k.nodeType === 3 ? k.data : k.textContent).join('') }
+  get textContent() { return this.childNodes.map((k) => k.data ?? real(k).textContent).join('') }
   set textContent(text) { this.childNodes = []; this.append(new Text(text)) }
   get innerHTML() {
-    return this.childNodes.map((k) => {
+    return this.childNodes.map(real).map((k) => {
       if (k.nodeType === 3) return escape(k.data, false)
       const tag = k.tagName.toLowerCase()
       const attrs = k.attributes.map((a) => ` ${a.name}="${escape(a.value, true)}"`).join('')
@@ -65,9 +75,11 @@ class El extends Parent {
     this.parentNode = null
     this.shadowRoot = null
     if (value !== undefined) this.value = value
-    for (const kid of kids || []) this.append(kid)
+    const me = this.tagName === 'FORM' ? new Proxy(this, HIDES) : this
+    for (const kid of kids || []) me.append(kid)
     if (opts && opts.shadow) this.shadowRoot = new Fragment(opts.shadow)
     if (opts && opts.content) this.content = new Fragment(opts.content)
+    return me
   }
   getAttribute(name) {
     const found = this.attributes.find((a) => a.name === String(name).toLowerCase())
@@ -84,7 +96,7 @@ class El extends Parent {
   cloneNode() {
     const copy = new El(this.tagName)
     copy.attributes = this.attributes.map((a) => ({ ...a }))
-    for (const kid of this.childNodes) copy.append(kid.cloneNode(true))
+    for (const kid of this.childNodes) copy.append(real(kid).cloneNode(true))
     // A deep clone copies template contents, never a shadow root.
     if (this.content) copy.content = this.content.cloneNode(true)
     return copy
@@ -92,7 +104,7 @@ class El extends Parent {
   get innerHTML() { return this.content ? this.content.innerHTML : super.innerHTML }
   // Form controls show no text of their own to innerText.
   get innerText() {
-    const text = (node) => node.childNodes
+    const text = (node) => node.childNodes.map(real)
       .map((k) => k.nodeType === 3 ? k.data : (k.tagName === 'TEXTAREA' ? '' : text(k)))
       .join('')
     return this.tagName === 'TEXTAREA' ? this.textContent : text(this)
@@ -103,7 +115,7 @@ const el = (tag, attrs, kids, value, opts) => new El(tag, attrs, kids, value, op
 
 // Every secret is a word the test looks for in the output.
 globalThis.__page = el('div', {}, [
-  el('form', { action: '/login?next=/home' }, [
+  el('form', { action: '/login?next=/home', 'data-value': 'formvalue20' }, [
     el('div', { class: 'wrap', 'data-value': 'hunter2' }, [
       el('input', { type: 'password', name: 'pw', pattern: 'hunter2', title: 'hunter2', 'data-value': 'hunter2', value: 'hunter2' }, [], 'hunter2'),
       // A sibling and a cousin that mirror what is typed.
@@ -113,6 +125,9 @@ globalThis.__page = el('div', {}, [
     el('input', { type: 'hidden', name: 'step', value: 'hiddenvalue1' }, [], 'hiddenvalue1'),
     el('input', { name: 'auth_token', value: 'tokenvalue2' }, [], 'tokenvalue2'),
     el('textarea', { name: 'csrf_blob' }, ['tokenvalue3'], 'tokenvalue3'),
+    // Fields with the names of what every element has, which is how the secrets are found.
+    ...['children', 'attributes', 'parentNode', 'nodeType', 'tagName', 'getAttribute', 'setAttribute',
+      'textContent', 'innerText', 'innerHTML', 'shadowRoot'].map((name) => el('input', { name })),
   ]),
   // A search field outside the sign-in form stays readable.
   el('input', { name: 'q', value: 'shoes' }, [], 'shoes'),

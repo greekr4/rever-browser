@@ -23,7 +23,7 @@ use rever_core::traffic::StoredRequest;
 use rever_scope::scope::scope_key;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_request_spec, restore_marker};
+use rever_tools_http::{build_spec_ignoring_body, restore_marker};
 use serde_json::{Value, json};
 use sha2::{Sha256, Sha384, Sha512};
 
@@ -174,6 +174,7 @@ fn asymmetric_sign(
                 .as_deref()
                 .filter(|_| request.response_body_base64 != Some(true))
                 .unwrap_or_default();
+            let sent = request.request_text();
             if PUBLIC_KEY_RE.is_match(body) {
                 return Some(format!("a public key in the answer of {place}"));
             }
@@ -181,7 +182,7 @@ fn asymmetric_sign(
                 .into_iter()
                 .flatten()
                 .flat_map(|headers| headers.values().map(String::as_str))
-                .chain(request.request_post_data.as_deref())
+                .chain(sent.as_deref())
                 .chain([body])
                 .flat_map(jwts_in)
                 .find_map(|raw| {
@@ -585,10 +586,12 @@ impl Tool for JwtProbe {
             }
             let now = now_ms();
             let request_id = text(&args, "requestId").unwrap_or_default().to_owned();
-            let (base, seen) = {
+            let (base, seen, whole_body) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                let base = build_request_spec(&store, Some(&request_id), None);
-                (base.map(restore_marker), store.live_snapshot())
+                let base = build_spec_ignoring_body(&store, &request_id);
+                let stored = store.get(&request_id);
+                let whole_body = stored.map_or(Ok(()), |stored| stored.check_body_is_whole());
+                (base.map(restore_marker), store.live_snapshot(), whole_body)
             };
             // An explicit token is analyzed directly — no request needed.
             if let Some(token) = text(&args, "token").filter(|t| !t.is_empty()) {
@@ -612,6 +615,12 @@ impl Tool for JwtProbe {
             let sources = request_sources(authorization, cookie, base.body.as_deref(), location);
             let tokens = collect_tokens(&sources);
             if tokens.is_empty() {
+                // A token may have been in the part of the body that is gone.
+                if location.is_none_or(|location| location == "body")
+                    && let Err(error) = whole_body
+                {
+                    return err(error);
+                }
                 return ok(
                     "no JWT found in the captured request (no eyJ… token in the Authorization header, a cookie or the body). Pass token= to analyze one directly.",
                 );

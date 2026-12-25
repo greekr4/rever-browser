@@ -1,10 +1,12 @@
 //! `har_export` and `import_har`.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rever_analysis::har_build::to_headers;
-use rever_core::har_import::{MAX_HAR_BYTES, har_text, har_to_entries};
+use rever_core::har_import::{CUT_BODY, MAX_HAR_BYTES, har_text, har_to_entries};
+use rever_core::secret_scan::masked_request_body;
 use rever_core::traffic::{ListFilter, MAX_IMPORTED_BODY_BYTES, StoredRequest};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
@@ -21,12 +23,40 @@ const BODY_TRUNCATE_BYTES: usize = 256 * 1024;
 const HAR_RESPONSE_SIZE_LIMIT: usize = 50 * 1024 * 1024;
 // Keep pages bounded. The cursor lets the caller fetch older entries.
 const HAR_PAGE_BYTES: usize = 900 * 1024;
+/// Room on a page for the cursor to the next one.
+const CURSOR_BYTES: usize = 2 * 1024;
 
 /// Why a row has no response body, when it had one that was not kept.
 fn body_not_kept(row: &StoredRequest) -> Option<String> {
     row.response_body_error
         .clone()
         .or_else(|| (row.response_body_truncated == Some(true)).then(|| "body not kept".to_owned()))
+}
+
+/// The comment of a body the capture itself has only a part of.
+fn cut_note() -> String {
+    format!("{CUT_BODY} (the capture does not hold the whole body)")
+}
+
+/// Cuts the request body and the answer of `entry` to `units` UTF-16 units each. One that
+/// is cut says how long it was, and an import takes it for a part.
+fn cut_bodies(entry: &mut Value, units: usize) {
+    for at in ["/request/postData", "/response/content"] {
+        let Some(Value::Object(part)) = entry.pointer_mut(at) else {
+            continue;
+        };
+        let Some(text) = part.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let whole = utf16_len(text);
+        if whole > units {
+            // Four characters of base64 are three bytes.
+            let kept = utf16_prefix(text, units / 4 * 4).to_owned();
+            part.insert("text".to_owned(), kept.into());
+            part.entry("comment")
+                .or_insert_with(|| format!("{CUT_BODY} (original {whole} bytes)").into());
+        }
+    }
 }
 
 fn set(object: &mut Value, key: &str, value: impl Into<Value>) {
@@ -58,6 +88,8 @@ fn har_entry(full: &StoredRequest, include_bodies: bool) -> Result<Option<Value>
         .collect();
 
     let post_data = full.request_post_data.as_deref().filter(|p| !p.is_empty());
+    let binary = full.request_post_data_base64 == Some(true);
+    let sent_whole = full.check_body_is_whole().is_ok();
     let mut request = json!({
         "method": full.method,
         "url": full.url,
@@ -66,18 +98,25 @@ fn har_entry(full: &StoredRequest, include_bodies: bool) -> Result<Option<Value>
         "headers": to_headers(full.request_headers.as_ref()),
         "queryString": query_string,
         "headersSize": -1,
-        "bodySize": post_data.map_or(0, utf16_len)
+        "bodySize": match full.request_bytes() {
+            Some(bytes) if binary => bytes.len(),
+            _ => post_data.map_or(0, utf16_len),
+        }
     });
-    if let Some(text) = post_data {
+    if post_data.is_some() || !sent_whole {
         let headers = full.request_headers.as_ref();
         let mime_type = headers
             .and_then(|h| h.get("content-type").or_else(|| h.get("Content-Type")))
             .map_or("application/octet-stream", String::as_str);
-        set(
-            &mut request,
-            "postData",
-            json!({ "mimeType": mime_type, "text": text }),
-        );
+        let mut sent = json!({ "mimeType": mime_type, "text": post_data.unwrap_or_default() });
+        // HAR 1.2 has this field for an answer only. import_har reads it here too.
+        if binary && post_data.is_some() {
+            set(&mut sent, "encoding", "base64");
+        }
+        if !sent_whole {
+            set(&mut sent, "comment", cut_note());
+        }
+        set(&mut request, "postData", sent);
     }
 
     let body = full.response_body.as_deref().unwrap_or("");
@@ -100,8 +139,10 @@ fn har_entry(full: &StoredRequest, include_bodies: bool) -> Result<Option<Value>
             set(
                 &mut content,
                 "comment",
-                format!("truncated (original {body_units} bytes)"),
+                format!("{CUT_BODY} (original {body_units} bytes)"),
             );
+        } else if full.response_body_truncated == Some(true) {
+            set(&mut content, "comment", cut_note());
         }
     }
     // A body the app let go of says so, as the drawer and get_request do: an empty
@@ -232,9 +273,19 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // entry is skipped.
     let mut cursors: Vec<(u64, String)> = Vec::new();
     let mut skipped_entries = 0_u64;
+    let external = rever_tools_api::caller::is_external();
     for full in entries.iter().map(|full| &**full) {
         match har_entry(full, include_bodies)? {
-            Some(entry) => {
+            Some(mut entry) => {
+                // A binary body: `mask_urls_in` below reads the other ones as text.
+                if external
+                    && full.request_post_data_base64 == Some(true)
+                    && let Some(sent) = entry.pointer_mut("/request/postData")
+                    && let Some(Cow::Owned(hidden)) = masked_request_body(full)
+                {
+                    set(sent, "text", hidden);
+                    set(sent, "comment", cut_note());
+                }
                 har_entries.push(entry);
                 cursors.push((full.started_at, full.request_id.clone()));
             }
@@ -246,7 +297,7 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     drop(entries);
     drop(store);
     // A caller outside the app gets header names, not session secrets.
-    if rever_tools_api::caller::is_external() {
+    if external {
         for entry in &mut har_entries {
             rever_core::secret_scan::mask_credential_headers(entry);
             for side in ["request", "response"] {
@@ -274,20 +325,32 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     // Over the HAR page bound, keep the newest entries that fit the byte
     // budget in a single pass — halving drops more than needed and
     // re-stringifies the whole document each round.
-    if serialized.len() > HAR_PAGE_BYTES && har_entries.len() > 1 {
-        let entry_bytes: Vec<usize> = har_entries.iter().map(|e| e.to_string().len()).collect();
-        // Envelope ≈ document size minus the sum of its parts.
-        let envelope = serialized.len().saturating_sub(entry_bytes.iter().sum());
-        let mut kept = 0;
-        let mut used = envelope;
-        while let Some(bytes) = entry_bytes.get(kept)
-            && used + bytes <= HAR_PAGE_BYTES
+    if serialized.len() > HAR_PAGE_BYTES {
+        let empty = serialize(&[], &extra)?.len();
+        let size = |entry: &Value| {
+            let alone = serialize(std::slice::from_ref(entry), &extra)?;
+            Ok::<_, String>(alone.len() - empty)
+        };
+        // The newest entry goes out whatever its size, with its bodies cut when it fills a
+        // page alone: the next page starts behind an entry the caller was given.
+        let mut units = BODY_TRUNCATE_BYTES;
+        while let Some(newest) = har_entries.first_mut()
+            && units > 0
+            && empty + size(newest)? > HAR_PAGE_BYTES - CURSOR_BYTES
         {
-            used += bytes;
+            cut_bodies(newest, units);
+            units /= 4;
+        }
+        let mut kept = 0;
+        let mut used = empty;
+        while let Some(entry) = har_entries.get(kept) {
+            used += size(entry)?;
+            if used > HAR_PAGE_BYTES {
+                break;
+            }
             kept += 1;
         }
-        // Per-entry stringify runs slightly under the embedded size (deeper
-        // indentation, separators, the truncation fields), so verify the
+        // The separators and the truncation fields come on top, so verify the
         // assembled document and trim the oldest if it ran low.
         while kept >= 1 {
             if kept < har_entries.len()
@@ -316,9 +379,11 @@ fn har_export(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     }
     let byte_length = serialized.len();
     if byte_length > HAR_PAGE_BYTES {
+        // Only headers or an address can be that long.
+        let (at, id) = cursors.first().cloned().unwrap_or_default();
         return Err(format!(
-            "HAR output exceeds the HAR page size ({byte_length} bytes) even with a single entry. \
-             Fetch it directly with get_request instead."
+            "Request {id} alone exceeds the HAR page size. Read it with get_request, and \
+             re-call har_export with before={at} and beforeId={id} to export the older ones."
         ));
     }
     if byte_length > HAR_RESPONSE_SIZE_LIMIT {
@@ -917,27 +982,81 @@ mod tests {
 
     fn huge_request() -> RequestPatch {
         let mut huge = request("huge", "https://a.test/upload", "POST", "XHR");
-        // Post data is never truncated, so this entry alone is over the bound.
+        // This entry alone is over the bound.
         huge.request_post_data = Some("a".repeat(1024 * 1024));
         huge
     }
 
     #[tokio::test]
-    async fn returns_error_when_a_single_entry_exceeds_the_limit() {
+    async fn a_single_entry_over_the_limit_goes_out_with_its_body_cut() {
         let ctx = ToolContext::for_tests();
         put(&ctx, huge_request(), 2000);
-        let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
-        assert!(
-            error.starts_with("HAR output exceeds the HAR page size ("),
-            "{error}"
+        let har = call_json(&HarExport, &ctx, json!({})).await;
+        let sent = &entries(&har)[0]["request"];
+        assert_eq!(sent["bodySize"], 1024 * 1024);
+        assert_eq!(
+            sent["postData"]["comment"],
+            "truncated (original 1048576 bytes)"
         );
-        assert!(error.ends_with(
-            " bytes) even with a single entry. Fetch it directly with get_request instead."
-        ));
+        let text = sent["postData"]["text"].as_str().unwrap();
+        assert_eq!(text.len(), BODY_TRUNCATE_BYTES);
+        assert_eq!(har["log"].get("_truncated"), None);
+        // A part is not sent again as the whole.
+        let import = har_to_entries(&har, "again").unwrap();
+        assert!(import.entries[0].check_body_is_whole().is_err());
     }
 
     #[tokio::test]
-    async fn newest_entry_over_limit_errors_and_cursor_fetches_the_rest() {
+    async fn an_entry_whose_headers_fill_a_page_is_named_to_step_over_it() {
+        let ctx = ToolContext::for_tests();
+        let mut huge = request("huge", "https://a.test/x", "GET", "XHR");
+        huge.request_headers = Some([("x-big".to_owned(), "a".repeat(1024 * 1024))].into());
+        put(&ctx, huge, 2000);
+        let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
+        assert!(error.contains("before=2000 and beforeId=huge "), "{error}");
+    }
+
+    #[tokio::test]
+    async fn many_small_entries_with_many_headers_fill_a_page() {
+        let ctx = ToolContext::for_tests();
+        for n in 0..400 {
+            let mut patch = request(&format!("r{n}"), "https://a.test/x", "GET", "XHR");
+            let headers = (0..40).map(|h| (format!("x-{h}"), "1".to_owned()));
+            patch.request_headers = Some(headers.collect());
+            put(&ctx, patch, 1000 + n);
+        }
+        // The indentation of all of them alone is more than a page.
+        let har = call_json(&HarExport, &ctx, json!({})).await;
+        assert!(entries(&har).len() > 100, "{}", entries(&har).len());
+        assert_eq!(har["log"]["_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn a_binary_request_body_comes_back_from_a_har_as_it_was() {
+        let ctx = ToolContext::for_tests();
+        let bytes = b"--b\r\nname=\"password\"\r\n\r\nfake-pass-1\r\n--b\r\n\r\n\x89PNG\0\xff";
+        let kept = rever_core::traffic::encode_request_body(bytes.to_vec());
+        let mut patch = request("up", "https://a.test/up", "POST", "XHR");
+        patch.request_post_data = Some(kept.text);
+        patch.request_post_data_base64 = Some(kept.base64);
+        put(&ctx, patch, 1000);
+        let mut part = request("part", "https://a.test/up", "POST", "XHR");
+        part.request_post_data_truncated = Some(true);
+        put(&ctx, part, 2000);
+
+        let har = call_json(&HarExport, &ctx, json!({})).await;
+        assert_eq!(entries(&har)[1]["request"]["bodySize"], bytes.len());
+        let import = har_to_entries(&har, "again").unwrap();
+        let [part, up] = &import.entries[..] else {
+            panic!("{har}");
+        };
+        assert_eq!(up.request_bytes().as_deref(), Some(&bytes[..]));
+        assert!(up.check_body_is_whole().is_ok());
+        assert!(part.check_body_is_whole().is_err());
+    }
+
+    #[tokio::test]
+    async fn newest_entry_over_limit_is_given_and_its_cursor_fetches_the_rest() {
         let ctx = ToolContext::for_tests();
         put(
             &ctx,
@@ -945,19 +1064,22 @@ mod tests {
             1000,
         );
         put(&ctx, huge_request(), 2000);
-        // The newest entry cannot be dropped, so nothing fits.
-        let error = call(&HarExport, &ctx, json!({})).await.unwrap_err();
-        assert!(
-            error.starts_with("HAR output exceeds the HAR page size ("),
-            "{error}"
-        );
-        let older = call_json(
-            &HarExport,
-            &ctx,
-            json!({ "before": 2000, "beforeId": "huge" }),
-        )
-        .await;
-        assert_eq!(urls(&older), ["https://a.test/s"]);
+        // Older again than a page, twice: every page has one more.
+        let mut second = huge_request();
+        second.request_id = "huge2".to_owned();
+        put(&ctx, second, 3000);
+        let (mut seen, mut next) = (Vec::new(), json!({}));
+        for _ in 0..3 {
+            let har = call_json(&HarExport, &ctx, next.clone()).await;
+            seen.extend(urls(&har).iter().map(|url| (*url).to_owned()));
+            let log = &har["log"];
+            if log.get("_nextBefore").is_none() {
+                break;
+            }
+            next = json!({ "before": log["_nextBefore"], "beforeId": log["_nextBeforeId"] });
+        }
+        let upload = "https://a.test/upload";
+        assert_eq!(seen, [upload, upload, "https://a.test/s"]);
     }
 
     #[tokio::test]

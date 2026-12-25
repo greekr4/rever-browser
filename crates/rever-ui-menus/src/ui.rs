@@ -18,7 +18,9 @@ pub(crate) const MONO: &str = "Menlo";
 pub(crate) const Z_MENU: usize = 1;
 pub(crate) const Z_BOTCHECK: usize = 2;
 pub(crate) const Z_COPY_BOX: usize = 3;
-pub(crate) const Z_TOAST: usize = 4;
+/// Over the dialogs of the first start too (`Z_MODAL` of rever-ui-setup, 10): a notice goes by
+/// itself, so behind a dialog nobody ever reads it.
+pub(crate) const Z_TOAST: usize = 11;
 
 /// The theme and language a view renders with.
 #[derive(Clone, Copy, PartialEq, Debug)]

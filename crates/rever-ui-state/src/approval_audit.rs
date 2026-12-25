@@ -6,10 +6,12 @@
 
 use std::io;
 
+use rever_core::kept_list::KeptList;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::random_suffix;
-use crate::storage::{Storage, list_field, load_persisted, save_persisted};
+use crate::storage::{Storage, forget_unread, list_field, load_persisted, save_persisted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,14 +54,21 @@ const NAME: &str = "rever-browser:approval-audit";
 pub struct ApprovalAuditStore {
     /// Newest first.
     entries: Vec<ApprovalAuditEntry>,
+    /// The saved ones that cannot be read.
+    #[serde(skip)]
+    kept: KeptList,
 }
 
 impl ApprovalAuditStore {
     pub fn load(storage: &dyn Storage) -> Self {
         let state = load_persisted(storage, NAME);
-        Self {
-            entries: list_field(&state, "entries").unwrap_or_default(),
-        }
+        let (entries, kept) = list_field(&state, "entries");
+        Self { entries, kept }
+    }
+
+    fn persist(&self, storage: &dyn Storage) -> io::Result<()> {
+        let entries = self.kept.write(&self.entries)?;
+        save_persisted(storage, NAME, &json!({ "entries": entries }))
     }
 
     pub fn entries(&self) -> &[ApprovalAuditEntry] {
@@ -70,12 +79,13 @@ impl ApprovalAuditStore {
     pub fn add(&mut self, storage: &dyn Storage, entry: ApprovalAuditEntry) -> io::Result<()> {
         self.entries.insert(0, entry);
         self.entries.truncate(MAX_ENTRIES);
-        save_persisted(storage, NAME, self)
+        self.persist(storage)
     }
 
     pub fn clear(&mut self, storage: &dyn Storage) -> io::Result<()> {
-        self.entries.clear();
-        save_persisted(storage, NAME, self)
+        *self = Self::default();
+        forget_unread(storage, NAME)?;
+        self.persist(storage)
     }
 
     /// `recordApprovalAudit`: `now_ms` stands in for `Date.now()` and `random`
@@ -218,6 +228,21 @@ mod tests {
                 ts: 1_700_000_000_000,
             }]
         );
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_stays_until_the_trail_is_cleared() {
+        let storage = MemoryStorage::new();
+        let newer = json!({ "tool": "t", "decision": "ask-again", "id": "new", "ts": 9 });
+        let list = json!({ "state": { "entries": [newer] }, "version": 0 });
+        storage.set(NAME, &list.to_string()).unwrap();
+        let mut store = ApprovalAuditStore::load(&storage);
+        store.add(&storage, entry("a")).unwrap();
+        let saved = storage.get(NAME).unwrap();
+        assert!(saved.contains(&newer.to_string()), "{saved}");
+        store.clear(&storage).unwrap();
+        let empty = r#"{"state":{"entries":[]},"version":0}"#;
+        assert_eq!(storage.get(NAME).as_deref(), Some(empty));
     }
 
     #[test]

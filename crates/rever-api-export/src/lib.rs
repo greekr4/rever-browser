@@ -11,4 +11,6 @@ pub mod openapi;
 pub mod send;
 
 #[cfg(test)]
+mod old_files;
+#[cfg(test)]
 mod test_support;

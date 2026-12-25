@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     ClickEvent, Context, Div, Entity, MouseButton, MouseDownEvent, SharedString, Subscription,
-    Window, deferred, div, prelude::*, px, relative,
+    Task, Window, deferred, div, prelude::*, px, relative,
 };
 use rever_core::traffic::{TrafficStore, WsDirection, WsFrame};
 use rever_ui_kit::i18n::Lang;
@@ -146,6 +146,9 @@ fn lock(store: &Mutex<TrafficStore>) -> MutexGuard<'_, TrafficStore> {
 pub struct WsRepeaterState {
     conns: Vec<WsConnection>,
     url: Option<String>,
+    /// A socket was selected before. When that one is gone the user picks the next: the
+    /// draft and the steps were for the old one.
+    has_selected: bool,
     /// Each with its number. The store has the frames, this only knows them: one the store
     /// drops is gone.
     frames: Vec<(u64, Weak<WsFrame>)>,
@@ -218,14 +221,14 @@ impl WsRepeaterState {
             return false;
         }
         self.conns = list;
-        // Move to the first socket when the selected one is gone.
-        let listed = self
-            .url
-            .as_deref()
-            .is_some_and(|url| self.conns.iter().any(|conn| conn.url == url));
-        if !listed {
+        // The first socket there is, is selected by itself. One that is gone selects no
+        // other in its place.
+        let listed = |url: &str| self.conns.iter().any(|conn| conn.url == url);
+        if !self.has_selected {
             let first = self.conns.first().map(|conn| conn.url.clone());
             self.set_url(first);
+        } else if !self.url.as_deref().is_some_and(listed) {
+            self.set_url(None);
         }
         true
     }
@@ -235,9 +238,9 @@ impl WsRepeaterState {
             return;
         }
         self.url = url;
-        // The component's frame effect returns early without a URL, before it empties
-        // the list.
+        // Without a socket the list is not emptied here: its frames go with the store.
         if self.url.is_some() {
+            self.has_selected = true;
             self.frames.clear();
             self.since = 0;
         }
@@ -472,6 +475,12 @@ pub struct WsRepeaterPanel {
     delay_fields: Vec<DelayField>,
     socket_open: bool,
     _subscriptions: [Subscription; 2],
+    /// Drawn since the page was last asked for its sockets.
+    drawn: bool,
+    /// Off screen: the page is not asked until the panel is drawn.
+    asleep: bool,
+    /// The question to the page that is under way.
+    sockets_read: Option<Task<()>>,
 }
 
 impl WsRepeaterPanel {
@@ -513,24 +522,12 @@ impl WsRepeaterPanel {
         })
         .detach();
 
-        let poll_host = host.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let host = poll_host.clone();
-                let sockets = cx
-                    .background_executor()
-                    .spawn(async move { host.sockets() })
-                    .await;
-                let alive = this.update(cx, |this, cx| {
-                    // An error keeps the previous list.
-                    if sockets.is_ok_and(|sockets| this.state.set_live_sockets(sockets)) {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
+                cx.background_executor().timer(SOCKETS_POLL).await;
+                if this.update(cx, |this, cx| this.poll_sockets(cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(SOCKETS_POLL).await;
             }
         })
         .detach();
@@ -545,6 +542,9 @@ impl WsRepeaterPanel {
             delay_fields: Vec::new(),
             socket_open: false,
             _subscriptions: subscriptions,
+            drawn: false,
+            asleep: true,
+            sockets_read: None,
         };
         panel.poll_connections(cx);
         panel
@@ -568,6 +568,38 @@ impl WsRepeaterPanel {
         if added > 0 || self.state.frames.len() < before {
             cx.notify();
         }
+    }
+
+    /// The timer's question to the page. It is a script in the page, which also puts a wrapper
+    /// around its `WebSocket`, so it waits while nobody sees the panel.
+    fn poll_sockets(&mut self, cx: &mut Context<Self>) {
+        // The page still owes the last answer, and only that draws the panel again.
+        if self.sockets_read.is_some() {
+            return;
+        }
+        self.asleep = !std::mem::take(&mut self.drawn);
+        if !self.asleep {
+            self.read_sockets(cx);
+        }
+    }
+
+    fn read_sockets(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let sockets = cx
+            .background_executor()
+            .spawn(async move { host.sockets() });
+        self.sockets_read = Some(cx.spawn(async move |this, cx| {
+            let sockets = sockets.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sockets_read = None;
+                // An error keeps the previous list.
+                if let Ok(sockets) = sockets {
+                    this.state.set_live_sockets(sockets);
+                }
+                // Drawn again in any case: that is what keeps the timer asking.
+                cx.notify();
+            });
+        }));
     }
 
     fn pick(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -736,8 +768,12 @@ impl WsRepeaterPanel {
     }
 
     fn socket_select(&self, t: &Tokens, cx: &Context<Self>) -> Div {
-        let url = self.state.url().unwrap_or_default();
-        let select = select_box("wsr-socket", conn_label(url), t)
+        let url = self.state.url();
+        let label = url.map_or_else(
+            || self.lang.t("panel.selectConnection").to_owned(),
+            conn_label,
+        );
+        let select = select_box("wsr-socket", label, t)
             .px(px(4.0))
             .py(px(2.0))
             .font_family(MONO)
@@ -773,11 +809,14 @@ impl WsRepeaterPanel {
                     .map(|(index, option)| {
                         let picked = option.to_owned();
                         select_option(
-                            ("wsr-socket-option", index),
+                            // By the socket: a new one moves the options between a press
+                            // and its release.
+                            format!("wsr-socket-option-{option}"),
                             conn_label(option),
-                            option == url,
+                            Some(option) == url,
                             t,
                         )
+                        .debug_selector(move || format!("wsr-socket-option-{index}"))
                         .on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(&picked, cx)),
                         )
@@ -788,7 +827,7 @@ impl WsRepeaterPanel {
 
     fn sequence(&self, t: &Tokens, cx: &Context<Self>) -> Div {
         let lang = self.lang;
-        let busy = self.state.busy();
+        let can_play = self.state.can_play();
         div()
             .debug_selector(|| "wsr-sequence".into())
             .max_h(relative(0.45))
@@ -804,10 +843,10 @@ impl WsRepeaterPanel {
                             "wsr-play",
                             format!("▶ {}", lang.t("wsRepeater.play")),
                             ButtonKind::Primary,
-                            !busy,
+                            can_play,
                             t,
                         )
-                        .when(!busy, |button| {
+                        .when(can_play, |button| {
                             button
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.play(cx)))
                         }),
@@ -973,8 +1012,9 @@ impl WsRepeaterPanel {
     /// Middle: original on top, the edit below.
     fn middle_column(&self, t: &Tokens, cx: &Context<Self>) -> Div {
         let lang = self.lang;
-        let has_draft = !self.draft.read(cx).text().is_empty();
-        let can_send = has_draft && !self.state.busy();
+        let draft = self.draft.read(cx).text();
+        let has_draft = !draft.is_empty();
+        let can_send = self.state.can_send(draft);
         let as_binary = self.state.as_binary();
         div()
             .flex_1()
@@ -1120,6 +1160,12 @@ impl WsRepeaterPanel {
 
 impl Render for WsRepeaterPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = true;
+        // On screen, for the first time or again: the sockets it knows are from before.
+        if std::mem::take(&mut self.asleep) {
+            self.state.set_live_sockets(Vec::new());
+            self.read_sockets(cx);
+        }
         let t = Tokens::resolve(self.theme_mode, window);
         let root = div()
             .size_full()
@@ -1339,28 +1385,24 @@ mod tests {
     }
 
     #[test]
-    fn picked_socket_vanishing_selects_first_keeping_loaded_frame_and_status() {
+    fn a_socket_that_is_gone_selects_no_other_and_nothing_is_sent() {
         let (mut state, mut store) = on_a();
         sent(&mut store, "a1", "hello", 10);
         state.poll_frames(&store);
         let id = state.frames()[0].id;
         state.load(id);
-        state.finish_send(
-            &SendOutcome {
-                ok: true,
-                ..SendOutcome::default()
-            },
-            Lang::En,
-        );
+        state.add_step("hello");
 
+        store.clear();
         socket(&mut store, "b1", B, 2);
-        state.set_connections(vec![conn("b1", B)]);
-        assert_eq!(state.url(), Some(B));
-        // URL 이 바뀌면 프레임 목록은 비워진다.
-        assert!(state.frames().is_empty());
-        // pick 과 달리 자동 이동은 원본·상태를 지우지 않는다.
+        state.set_connections(list_connections(&store));
+        assert_eq!(state.url(), None);
+        assert_eq!(state.begin_send("hello", 20), None);
+        assert!(state.begin_play(20).is_none());
+        // What was loaded stays to be read.
         assert!(state.original().is_some());
-        assert_eq!(state.status(), Some("Sent"));
+        state.pick(B);
+        assert_eq!(state.begin_send("hello", 30).unwrap().url, B);
     }
 
     #[test]
@@ -1777,6 +1819,8 @@ mod tests {
     #[derive(Default)]
     struct FakePage {
         sockets: Mutex<Option<Vec<LiveSocket>>>,
+        /// How often the panel asked for them.
+        asked: Mutex<usize>,
         sent: Mutex<Vec<SendRequest>>,
         /// One answer per send, in order; the last one repeats.
         outcomes: Mutex<Vec<SendOutcome>>,
@@ -1801,6 +1845,7 @@ mod tests {
 
     impl WsHost for FakePage {
         fn sockets(&self) -> Result<Vec<LiveSocket>, String> {
+            *self.asked.lock().unwrap() += 1;
             self.sockets
                 .lock()
                 .unwrap()
@@ -2260,6 +2305,72 @@ mod tests {
             assert!(panel.delay_fields.is_empty());
         });
         let _ = page;
+    }
+
+    /// The panel in a window that can stop drawing it, as the app does when it is closed.
+    struct Drawer {
+        panel: Entity<WsRepeaterPanel>,
+        open: bool,
+    }
+
+    impl Render for Drawer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.open.then(|| self.panel.clone()))
+        }
+    }
+
+    // The panel asked every two seconds for as long as the app ran, opened or not.
+    #[gpui::test]
+    fn the_page_is_not_asked_while_the_panel_is_off_screen(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (drawer, cx) = cx.add_window_view({
+            let page = page.clone();
+            move |_, cx| Drawer {
+                panel: cx
+                    .new(|cx| WsRepeaterPanel::new(store, page, Lang::En, ThemeMode::Light, cx)),
+                open: false,
+            }
+        });
+        let set_open = |open: bool, cx: &mut VisualTestContext| {
+            drawer.update(cx, |drawer, cx| {
+                drawer.open = open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let tick = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(SOCKETS_POLL);
+            cx.run_until_parked();
+        };
+        let asked = || *page.asked.lock().unwrap();
+        let live = |cx: &mut VisualTestContext| {
+            drawer.read_with(cx, |drawer, cx| {
+                drawer.panel.read(cx).state.live().is_some()
+            })
+        };
+        tick(cx);
+        tick(cx);
+        assert_eq!(asked(), 0);
+        // Shown, it asks at once and then with every tick.
+        set_open(true, cx);
+        assert_eq!((asked(), live(cx)), (1, true));
+        tick(cx);
+        tick(cx);
+        assert_eq!(asked(), 3);
+        set_open(false, cx);
+        // Drawn since the last tick: this one still asks.
+        tick(cx);
+        for _ in 0..3 {
+            tick(cx);
+        }
+        assert_eq!(asked(), 4);
+        // Shown again on a page that does not answer: the socket was of the page before.
+        *page.sockets.lock().unwrap() = None;
+        set_open(true, cx);
+        assert_eq!((asked(), live(cx)), (5, false));
     }
 
     #[gpui::test]

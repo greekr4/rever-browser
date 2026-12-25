@@ -18,10 +18,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, FollowMode,
-    ListAlignment, ListState, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px,
-    relative, rgb,
+    ListAlignment, ListState, Rgba, SharedString, Stateful, Task, Window, div, list, prelude::*,
+    px, relative, rgb,
 };
-use rever_core::traffic::{ListFilter, TrafficStore, WsDirection, WsFrame};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, TrafficStore, WsDirection, WsFrame};
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::tail_list;
 use rever_ui_kit::text_input::Submitted;
@@ -31,9 +31,6 @@ use url::Url;
 
 use crate::text_area::TextArea;
 
-/// `listRequests({ limit: 200 })` behind `ws:list`: the newest 200 requests of any kind
-/// are searched for WebSockets.
-const LIST_LIMIT: usize = 200;
 /// The default `limit` of `ws:frames`: one poll returns the newest 100 frames.
 const FRAMES_LIMIT: usize = 100;
 /// A frame row shows this many UTF-16 units of its payload, then an ellipsis.
@@ -101,16 +98,17 @@ pub trait WsHost: Send + Sync + 'static {
     fn send(&self, request: SendRequest) -> SendOutcome;
 }
 
-/// The `ws:list` handler: WebSocket requests among the newest [`LIST_LIMIT`], newest first.
+/// The `ws:list` handler: every WebSocket of the store, newest first, as the panel's chip
+/// counts them.
 pub fn list_connections(store: &TrafficStore) -> Vec<WsConnection> {
     let filter = ListFilter {
-        limit: Some(LIST_LIMIT),
+        method_or_type: Some("WebSocket".to_owned()),
+        limit: Some(MAX_ENTRIES),
         ..ListFilter::default()
     };
     store
         .list(&filter)
         .into_iter()
-        .filter(|request| request.resource_type == "WebSocket")
         .map(|request| WsConnection {
             request_id: request.request_id.clone(),
             url: request.url.clone(),
@@ -161,8 +159,9 @@ pub fn display_payload(payload: &str) -> Cow<'_, str> {
 }
 
 /// How much of a binary payload is read as text, in base64: whole groups of four, and more
-/// than [`display_payload`] shows of a text with three bytes to a UTF-16 unit.
-const TEXT_PREVIEW: usize = 4 * (PAYLOAD_PREVIEW_UNITS + 1);
+/// than [`display_payload`] shows of a text with three bytes to a UTF-16 unit. The next
+/// character may take four, and has to be whole for the row to say that there is more.
+const TEXT_PREVIEW: usize = 4 * (PAYLOAD_PREVIEW_UNITS + 2);
 
 /// A frame as its row shows it. A binary one is base64, and shows the text it stands for
 /// when it is text: many sites send their JSON as bytes.
@@ -195,6 +194,9 @@ fn binary_text(payload: &str) -> Option<String> {
 pub struct PanelState {
     connections: Vec<WsConnection>,
     selected_id: Option<String>,
+    /// A connection was selected before. When that one is gone the user picks the next:
+    /// what waits in the composer was for the old one.
+    has_selected: bool,
     /// The store has the frames, this only knows them: one the store drops is gone.
     frames: Vec<Weak<WsFrame>>,
     /// How many of the first frames went since the list element was told.
@@ -260,20 +262,18 @@ impl PanelState {
             return false;
         }
         self.connections = list;
-        self.auto_select();
+        self.check_selection();
         true
     }
 
-    /// Auto-select the first connection when the selected one is gone.
-    fn auto_select(&mut self) {
-        let still_open = self.selected_id.as_ref().is_some_and(|selected| {
-            self.connections
-                .iter()
-                .any(|connection| &connection.request_id == selected)
-        });
-        if !still_open {
+    /// The first connection there is, is selected by itself. One that is gone selects no
+    /// other in its place.
+    fn check_selection(&mut self) {
+        if !self.has_selected {
             let first = self.connections.first().map(|c| c.request_id.clone());
             self.set_selected(first);
+        } else if self.selected_url().is_none() {
+            self.set_selected(None);
         }
     }
 
@@ -282,10 +282,10 @@ impl PanelState {
             return;
         }
         self.selected_id = id;
-        // The component's frame effect returns early without a selection, before it
-        // empties the list: frames of a vanished connection stay on screen for as long as
-        // the store has them.
+        // Without a selection the list is not emptied here: the frames of a connection that
+        // is gone go with the store.
         if self.selected_id.is_some() {
+            self.has_selected = true;
             self.frame_last_ts = 0;
             self.frames.clear();
             self.frames_generation += 1;
@@ -393,21 +393,27 @@ impl PanelState {
             })
             .to_owned()
         } else {
-            outcome.error.clone().unwrap_or_else(|| "error".to_owned())
+            outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| lang.t("panel.wsSender.error").to_owned())
         });
         if outcome.reconnected {
             // A reconnect is a new connection (new request id): move to it so the reply
-            // is visible. The list is newest first.
+            // is visible, unless the user went to another one meanwhile. The list is newest
+            // first.
+            let stayed = self.selected_url().is_none_or(|selected| selected == url);
             self.connections = list_connections(store);
             let reopened = self
                 .connections
                 .iter()
                 .find(|connection| connection.url == url)
+                .filter(|_| stayed)
                 .map(|connection| connection.request_id.clone());
             if reopened.is_some() {
                 self.set_selected(reopened);
             }
-            self.auto_select();
+            self.check_selection();
         }
         self.sending = false;
     }
@@ -566,6 +572,12 @@ pub struct WebSocketPanel {
     frame_list: ListState,
     /// The `frames_generation` the list element was last told about.
     listed_generation: u64,
+    /// Drawn since the page was last asked for its sockets.
+    drawn: bool,
+    /// Off screen: the page is not asked until the panel is drawn.
+    asleep: bool,
+    /// The question to the page that is under way.
+    sockets_read: Option<Task<()>>,
 }
 
 impl WebSocketPanel {
@@ -603,23 +615,12 @@ impl WebSocketPanel {
         })
         .detach();
 
-        let poll_host = host.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let host = poll_host.clone();
-                let sockets = cx
-                    .background_executor()
-                    .spawn(async move { host.sockets() })
-                    .await;
-                let alive = this.update(cx, |this, cx| {
-                    if sockets.is_ok_and(|sockets| this.state.set_live_sockets(sockets)) {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
+                cx.background_executor().timer(SOCKETS_POLL).await;
+                if this.update(cx, |this, cx| this.poll_sockets(cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(SOCKETS_POLL).await;
             }
         })
         .detach();
@@ -634,6 +635,9 @@ impl WebSocketPanel {
             edits_binary: None,
             frame_list: ListState::new(0, ListAlignment::Top, px(200.0)),
             listed_generation: 0,
+            drawn: false,
+            asleep: true,
+            sockets_read: None,
         };
         panel.refresh(cx);
         panel
@@ -646,6 +650,38 @@ impl WebSocketPanel {
         if changed {
             cx.notify();
         }
+    }
+
+    /// The timer's question to the page. It is a script in the page, which also puts a wrapper
+    /// around its `WebSocket`, so it waits while nobody sees the panel.
+    fn poll_sockets(&mut self, cx: &mut Context<Self>) {
+        // The page still owes the last answer, and only that draws the panel again.
+        if self.sockets_read.is_some() {
+            return;
+        }
+        self.asleep = !std::mem::take(&mut self.drawn);
+        if !self.asleep {
+            self.read_sockets(cx);
+        }
+    }
+
+    fn read_sockets(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let sockets = cx
+            .background_executor()
+            .spawn(async move { host.sockets() });
+        self.sockets_read = Some(cx.spawn(async move |this, cx| {
+            let sockets = sockets.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sockets_read = None;
+                // An error keeps the previous list.
+                if let Ok(sockets) = sockets {
+                    this.state.set_live_sockets(sockets);
+                }
+                // Drawn again in any case: that is what keeps the timer asking.
+                cx.notify();
+            });
+        }));
     }
 
     /// Put `text` in the composer, as the edit button of a frame does.
@@ -765,7 +801,9 @@ impl WebSocketPanel {
                             self.state.selected_id() == Some(connection.request_id.as_str());
                         let request_id = connection.request_id.clone();
                         div()
-                            .id(("ws-connection", index))
+                            // By the connection: a new one moves the rows between a press
+                            // and its release.
+                            .id(format!("ws-connection-{request_id}"))
                             .debug_selector(move || format!("ws-connection-{index}"))
                             .px(px(8.0))
                             .py(px(6.0))
@@ -894,7 +932,7 @@ impl WebSocketPanel {
                         .flex_none()
                         .text_size(px(10.0))
                         .text_color(theme.text_dim)
-                        .child("binary"),
+                        .child(lang.t("panel.wsSender.binary")),
                 )
             })
             .child(
@@ -1029,6 +1067,12 @@ impl WebSocketPanel {
 
 impl Render for WebSocketPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = true;
+        // On screen, for the first time or again: the sockets it knows are from before.
+        if std::mem::take(&mut self.asleep) {
+            self.state.set_live_sockets(Vec::new());
+            self.read_sockets(cx);
+        }
         self.sync_frame_list();
         let theme = self.theme(window);
         div()
@@ -1267,26 +1311,18 @@ mod tests {
     }
 
     #[test]
-    fn connection_list_searches_only_latest_200_requests() {
+    fn a_socket_behind_many_requests_is_listed_as_the_chip_counts_it() {
         let mut store = TrafficStore::default();
         socket(&mut store, "old", "wss://old.example/ws", 1);
-        for index in 0..200 {
-            request(
-                &mut store,
-                &format!("r{index}"),
-                "https://x.example/",
-                "Fetch",
-                2,
-            );
+        for index in 0..300 {
+            let id = format!("r{index}");
+            request(&mut store, &id, "https://x.example/", "Fetch", 2);
         }
-        // 웹소켓이 200개의 다른 요청에 밀려나면 목록에서 사라진다(필터가 limit 뒤에 걸린다).
-        assert!(list_connections(&store).is_empty());
         socket(&mut store, "new", "wss://new.example/ws", 3);
-        let ids: Vec<String> = list_connections(&store)
-            .into_iter()
-            .map(|connection| connection.request_id)
-            .collect();
-        assert_eq!(ids, ["new"]);
+        let listed = list_connections(&store);
+        let ids: Vec<&str> = listed.iter().map(|c| c.request_id.as_str()).collect();
+        assert_eq!(ids, ["new", "old"]);
+        assert_eq!(ids.len(), store.web_socket_count());
     }
 
     #[test]
@@ -1360,37 +1396,44 @@ mod tests {
     }
 
     #[test]
-    fn moves_to_first_connection_when_selected_one_disappears() {
+    fn a_connection_that_is_gone_selects_no_other_in_its_place() {
         let mut state = PanelState::default();
         state.set_connections(vec![connection("a", "x"), connection("b", "y")]);
         state.select("b");
         state.set_connections(vec![connection("c", "z"), connection("a", "x")]);
-        assert_eq!(state.selected_id(), Some("c"));
+        assert_eq!(state.selected_id(), None);
+        assert!(!state.can_send("hi"));
+        // Nor does one that comes later, or an empty list in between.
+        state.set_connections(Vec::new());
+        state.set_connections(vec![connection("d", "w")]);
+        assert_eq!(state.selected_id(), None);
+        state.select("d");
+        assert!(state.can_send("hi"));
     }
 
     #[test]
-    fn frames_of_a_vanished_connection_stay_until_the_store_drops_them() {
+    fn a_selected_connection_stays_as_long_as_the_store_has_it() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/", 1);
+        socket(&mut store, "b", "wss://b.example/", 2);
         frame(&mut store, "a", WsDirection::Received, "hello", 5);
         let mut state = PanelState::default();
         state.refresh(&store);
+        state.select("a");
+        state.refresh(&store);
         assert_eq!(payloads(&state), ["hello"]);
-        let generation = state.frames_generation();
-
-        // Newer requests push the connection out of the list, not out of the store.
-        for index in 0..LIST_LIMIT {
+        for index in 0..300 {
             let id = format!("r{index}");
             request(&mut store, &id, "https://x.example/", "Fetch", 6);
         }
-        assert_eq!(state.refresh(&store), (true, false));
-        assert_eq!(state.selected_id(), None);
-        assert_eq!(state.selected_url(), None);
+        assert_eq!(state.refresh(&store), (false, false));
+        assert_eq!(state.selected_url(), Some("wss://a.example/"));
         assert_eq!(payloads(&state), ["hello"]);
-        assert_eq!(state.frames_generation(), generation);
 
+        // Its frames go with it.
         store.clear();
         assert_eq!(state.refresh(&store), (true, false));
+        assert_eq!(state.selected_id(), None);
         assert!(state.frames.is_empty());
         assert_eq!(state.refresh(&store), (false, false));
     }
@@ -1706,6 +1749,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_does_not_take_the_user_back_from_another_connection() {
+        let mut store = TrafficStore::default();
+        socket(&mut store, "a", "wss://a.example/ws", 1);
+        socket(&mut store, "b", "wss://b.example/ws", 2);
+        let mut state = PanelState::default();
+        state.refresh(&store);
+        state.select("a");
+        state.begin_send("wss://a.example/ws", "x".into(), false);
+        // The page takes its time, and the user goes on to b.
+        state.select("b");
+        socket(&mut store, "a2", "wss://a.example/ws", 3);
+        let outcome = SendOutcome {
+            ok: true,
+            error: None,
+            reconnected: true,
+        };
+        state.finish_send("wss://a.example/ws", &outcome, Lang::En, &store);
+        assert_eq!(state.selected_id(), Some("b"));
+    }
+
+    #[test]
     fn keeps_selection_when_reconnected_url_is_not_in_list() {
         let mut store = TrafficStore::default();
         socket(&mut store, "a", "wss://a.example/ws", 1);
@@ -1730,6 +1794,8 @@ mod tests {
     #[derive(Default)]
     struct FakePage {
         sockets: Mutex<Option<Vec<LiveSocket>>>,
+        /// How often the panel asked for them.
+        asked: Mutex<usize>,
         sent: Mutex<Vec<SendRequest>>,
         outcome: Mutex<SendOutcome>,
         /// What the page does to the capture while it sends (a reconnect opens a request).
@@ -1755,6 +1821,7 @@ mod tests {
 
     impl WsHost for FakePage {
         fn sockets(&self) -> Result<Vec<LiveSocket>, String> {
+            *self.asked.lock().unwrap() += 1;
             self.sockets
                 .lock()
                 .unwrap()
@@ -1976,6 +2043,31 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn what_waits_for_a_socket_that_is_gone_goes_to_no_other(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[A, B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        click(cx, "ws-connection-1");
+        panel.update(cx, |panel, cx| panel.set_payload("for a", cx));
+        {
+            let mut store = store.lock().unwrap();
+            store.clear();
+            socket(&mut store, "b2", B, 30);
+        }
+        panel.update(cx, |panel, cx| {
+            panel.refresh(cx);
+            panel.send(cx);
+        });
+        cx.run_until_parked();
+        assert!(page.sent().is_empty());
+        assert_eq!(composer_text(&panel, cx), "for a");
+        // The user picks the next one.
+        click(cx, "ws-connection-0");
+        panel.update(cx, |panel, cx| panel.send(cx));
+        cx.run_until_parked();
+        assert_eq!(page.sent()[0].url, B);
+    }
+
     #[test]
     fn a_binary_frame_shows_its_text_where_it_is_text() {
         let binary = |bytes: &[u8]| {
@@ -1995,6 +2087,11 @@ mod tests {
             let long = format!("{start}{}", "\u{d55c}".repeat(4000));
             assert_eq!(binary(long.as_bytes()).0, display_payload(&long));
         }
+        let emoji = format!(
+            "{}\u{1f600} and more",
+            "\u{d55c}".repeat(PAYLOAD_PREVIEW_UNITS)
+        );
+        assert_eq!(binary(emoji.as_bytes()).0, display_payload(&emoji));
     }
 
     #[gpui::test]
@@ -2352,6 +2449,99 @@ mod tests {
         cx.executor().advance_clock(SOCKETS_POLL);
         cx.run_until_parked();
         assert_eq!(label(cx), Some("panel.wsSender.liveFrame"));
+    }
+
+    /// The panel in a window that can stop drawing it, as the app does when it is closed.
+    struct Drawer {
+        panel: Entity<WebSocketPanel>,
+        open: bool,
+    }
+
+    impl Render for Drawer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.open.then(|| self.panel.clone()))
+        }
+    }
+
+    // The panel asked every two seconds for as long as the app ran, opened or not.
+    #[gpui::test]
+    fn the_page_is_not_asked_while_the_panel_is_off_screen(cx: &mut TestAppContext) {
+        cx.update(rever_ui_kit::text_input::bind_keys);
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (drawer, cx) = cx.add_window_view({
+            let page = page.clone();
+            move |_, cx| Drawer {
+                panel: cx
+                    .new(|cx| WebSocketPanel::new(store, page, Lang::En, ThemeMode::Light, cx)),
+                open: false,
+            }
+        });
+        let set_open = |open: bool, cx: &mut VisualTestContext| {
+            drawer.update(cx, |drawer, cx| {
+                drawer.open = open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let tick = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(SOCKETS_POLL);
+            cx.run_until_parked();
+        };
+        let asked = || *page.asked.lock().unwrap();
+        let live = |cx: &mut VisualTestContext| {
+            drawer.read_with(cx, |drawer, cx| {
+                drawer.panel.read(cx).state.live().is_some()
+            })
+        };
+        tick(cx);
+        tick(cx);
+        assert_eq!(asked(), 0);
+        // Shown, it asks at once and then with every tick.
+        set_open(true, cx);
+        assert_eq!((asked(), live(cx)), (1, true));
+        tick(cx);
+        tick(cx);
+        assert_eq!(asked(), 3);
+        set_open(false, cx);
+        // Drawn since the last tick: this one still asks.
+        tick(cx);
+        for _ in 0..3 {
+            tick(cx);
+        }
+        assert_eq!(asked(), 4);
+        // Shown again on a page that does not answer: the socket was of the page before.
+        *page.sockets.lock().unwrap() = None;
+        set_open(true, cx);
+        assert_eq!((asked(), live(cx)), (5, false));
+    }
+
+    // The panel took itself for closed, and asked twice when the answer came.
+    #[gpui::test]
+    fn a_page_that_answers_late_is_asked_once_and_keeps_its_socket(cx: &mut TestAppContext) {
+        let (store, page) = (two_sockets(), FakePage::with_open(&[B]));
+        let (panel, cx) = open_panel(cx, &store, &page);
+        let answer = |cx: &mut VisualTestContext, pending: bool| {
+            panel.update(cx, |panel, cx| {
+                let read = cx.spawn(async |_, _| std::future::pending().await);
+                panel.sockets_read = pending.then_some(read);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let asked = || *page.asked.lock().unwrap();
+        // Drawn while it waits, and then not any more: nothing changes.
+        answer(cx, true);
+        for _ in 0..3 {
+            cx.executor().advance_clock(SOCKETS_POLL);
+            cx.run_until_parked();
+        }
+        assert_eq!(asked(), 1);
+        *page.sockets.lock().unwrap() = None;
+        answer(cx, false);
+        assert_eq!(asked(), 1);
+        panel.read_with(cx, |panel, _| assert!(panel.state.live().is_some()));
     }
 
     #[gpui::test]

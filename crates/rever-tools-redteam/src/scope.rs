@@ -3,11 +3,17 @@
 //! The scope and the lab-target list themselves live in `rever-scope`, process
 //! wide, because navigation, replay and the network fence consult the same state.
 
-use rever_scope::fence::{clear_lab_hosts, get_lab_hosts, set_lab_hosts};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rever_core::approval::{LAB_SITE_LIMIT, LAB_SITES};
+use rever_scope::fence::{clear_lab_hosts, get_lab_hosts, is_loopback_host, set_lab_hosts};
 use rever_scope::scope::{
-    ScopeState, add_scope_hosts, clear_scope, get_scope, hostname_of, outside_scan_limit,
-    scan_limit, set_scope,
+    ScopeState, add_scope_hosts, clear_scope, entry_of, get_scope, hostname_of, outside_scan_limit,
+    scan_limit, scope_key, set_scope,
 };
+use rever_scope::scope_rules::get_rules;
+use rever_tools_api::handoff::{APPROVAL_TIMEOUT, Approval, ApprovalDetail, approval_tab};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Map, Value, json};
@@ -27,6 +33,25 @@ async fn current_target_host(ctx: &ToolContext) -> Option<String> {
     hostname_of(&active_url(ctx).await?)
 }
 
+/// How long the user's no about a lab target counts for the next question about it.
+const NO_HOLDS: Duration = Duration::from_secs(300);
+
+/// The sites the user did not open as lab targets, and when they said so.
+#[derive(Default)]
+struct Denied(Mutex<Vec<(String, Instant)>>);
+
+impl Denied {
+    fn sites(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn holds(&self, sites: &[String]) -> bool {
+        let mut denied = self.sites();
+        denied.retain(|(_, at)| at.elapsed() < NO_HOLDS);
+        denied.iter().any(|(site, _)| sites.contains(site))
+    }
+}
+
 /// Takes the hosts out of `hosts` that lie outside of the running scan's limit and returns
 /// them. Outside of a scan every host stays.
 fn take_refused(hosts: &mut Vec<String>) -> Vec<String> {
@@ -37,13 +62,38 @@ fn take_refused(hosts: &mut Vec<String>) -> Vec<String> {
     refused
 }
 
+/// Takes the hosts out of `hosts` that `read` makes no host of and returns them. Without any
+/// other it is the error of the call, which changed nothing then.
+fn take_unread(
+    hosts: &mut Vec<String>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    let (readable, unread): (Vec<String>, Vec<String>) = std::mem::take(hosts)
+        .into_iter()
+        .partition(|host| read(host).is_some());
+    *hosts = readable;
+    if hosts.is_empty() && !unread.is_empty() {
+        return Err(format!(
+            "no valid hosts parsed from input: {}. Nothing was changed. Write each like example.com or https://example.com.",
+            json!(unread)
+        ));
+    }
+    Ok(unread)
+}
+
+/// What is said about hosts under `unread`.
+const UNREAD_NOTE: &str = "No host can be read from what is under `unread`, so it was left out. Write each like example.com or https://example.com.";
+
 /// Why a call during a scan added nothing.
 const SCAN_NOTE: &str = "A scan is running. The app set its scope, and `scanLimit` is as far as it goes until the scan ends, whatever a page asks for. A call can make the scope narrower and never wider, and marks no new lab target. Hosts under `refused` were not added. Go on inside of the limit.";
 
-/// The tool result every scope tool ends with. `labHosts`, `note` and what is said about
-/// a running scan are left out when they have nothing to say, as `undefined` is by
+/// Whose the rules under `userRules` are.
+const RULES_NOTE: &str = "The user set `userRules` in the Scope editor. They hold on top of `domains` for everything you send, and only the user can change them.";
+
+/// The tool result every scope tool ends with. `labHosts`, `note`, `unread` and what is said
+/// about a running scan are left out when they have nothing to say, as `undefined` is by
 /// JSON.stringify.
-fn scope_state(refused: &[String]) -> ToolResult {
+fn scope_state(refused: &[String], unread: &[String]) -> ToolResult {
     let ScopeState { domains, enabled } = get_scope();
     let lab_hosts = get_lab_hosts();
     let mut state = Map::new();
@@ -52,15 +102,29 @@ fn scope_state(refused: &[String]) -> ToolResult {
     if !lab_hosts.is_empty() {
         state.insert("labHosts".into(), json!(lab_hosts));
     }
-    if !enabled {
-        state.insert("note".into(), json!("No scope set — all hosts allowed."));
+    // As they hold: with the hosts named as `domains` and the findings name them.
+    let rules = get_rules().as_read();
+    let ruled = !(rules.include.is_empty() && rules.exclude.is_empty());
+    let mut notes = Vec::new();
+    if ruled {
+        state.insert("userRules".into(), json!(rules));
+        notes.push(RULES_NOTE);
+    } else if !enabled {
+        notes.push("No scope set — all hosts allowed.");
     }
     if let Some(limit) = scan_limit() {
         state.insert("scanLimit".into(), json!(limit));
         if !refused.is_empty() {
             state.insert("refused".into(), json!(refused));
         }
-        state.insert("note".into(), json!(SCAN_NOTE));
+        notes = vec![SCAN_NOTE];
+    }
+    if !unread.is_empty() {
+        state.insert("unread".into(), json!(unread));
+        notes.push(UNREAD_NOTE);
+    }
+    if !notes.is_empty() {
+        state.insert("note".into(), json!(notes.join(" ")));
     }
     ok(pretty(&state))
 }
@@ -79,7 +143,7 @@ impl Tool for ScopeStatus {
     // No argument check: the TypeScript registered this tool without an input
     // schema, so whatever was sent was accepted.
     fn call<'a>(&'a self, _: &'a ToolContext, _: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(async move { scope_state(&[]) })
+        Box::pin(async move { scope_state(&[], &[]) })
     }
 }
 
@@ -116,15 +180,16 @@ impl Tool for ScopeSet {
                 input = vec![host];
             }
             let refused = take_refused(&mut input);
-            // An empty list would lift the scope of the scan.
-            if input.is_empty() && !refused.is_empty() {
-                return scope_state(&refused);
+            // An empty list would lift the scope, that of a scan too.
+            if input.is_empty() {
+                return scope_state(&refused, &[]);
             }
-            let domains = set_scope(&input);
-            if domains.is_empty() {
-                return err("no valid hosts parsed from input");
-            }
-            scope_state(&refused)
+            let unread = match take_unread(&mut input, entry_of) {
+                Ok(unread) => unread,
+                Err(refusal) => return err(refusal),
+            };
+            set_scope(&input);
+            scope_state(&refused, &unread)
         })
     }
 }
@@ -157,8 +222,12 @@ impl Tool for ScopeAdd {
             }
             let mut hosts = strings(&args, "hosts").unwrap_or_default();
             let refused = take_refused(&mut hosts);
+            let unread = match take_unread(&mut hosts, entry_of) {
+                Ok(unread) => unread,
+                Err(refusal) => return err(refusal),
+            };
             add_scope_hosts(&hosts);
-            scope_state(&refused)
+            scope_state(&refused, &unread)
         })
     }
 }
@@ -181,8 +250,67 @@ impl Tool for ScopeClear {
                 Some(limit) => drop(set_scope(&limit)),
                 None => clear_scope(),
             }
-            scope_state(&[])
+            scope_state(&[], &[])
         })
+    }
+}
+
+/// Ask the user before the fence lets writes through to `hosts`. An agent only asks:
+/// whoever owns the site says yes. Loopback is open as it is, and a host that is marked
+/// already had its yes.
+async fn ask_for_lab_hosts(ctx: &ToolContext, hosts: &[String]) -> Result<(), String> {
+    let marked = get_lab_hosts();
+    let mut sites: Vec<String> = Vec::new();
+    for site in hosts.iter().filter_map(|host| scope_key(host)) {
+        let open = is_loopback_host(&format!("http://{site}/")) || marked.contains(&site);
+        if !open && !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let long = |site: &String| site.chars().count() > LAB_SITE_LIMIT;
+    if sites.len() > LAB_SITES || sites.iter().any(long) {
+        return Err(format!(
+            "The user can be asked about {LAB_SITES} hosts at once, each of at most {LAB_SITE_LIMIT} characters. Nothing was asked or marked."
+        ));
+    }
+    let names = sites.join(", ");
+    let denied = ctx.state::<Denied>();
+    if denied.holds(&sites) {
+        return Err(format!(
+            "The user said no to writes to {names} less than 5 minutes ago. Nothing was asked or marked."
+        ));
+    }
+    let tabs = ctx.browser.tabs().await?;
+    let tab = approval_tab(&tabs)
+        .ok_or("No visible tab can show the user the question. Nothing was asked or marked.")?;
+    let detail = ApprovalDetail::LabTarget {
+        sites: sites.clone(),
+    };
+    match ctx
+        .browser
+        .request_user_approval(tab, detail, APPROVAL_TIMEOUT)
+        .await?
+    {
+        // It may have been asked for before a scan started, which keeps the marks it found.
+        Approval::Allowed if scan_limit().is_some() => {
+            Err("A scan started meanwhile. Nothing was marked. Ask again when it is done.".into())
+        }
+        Approval::Allowed => Ok(()),
+        Approval::Denied => {
+            let now = Instant::now();
+            denied
+                .sites()
+                .extend(sites.into_iter().map(|site| (site, now)));
+            Err(format!(
+                "The user did not allow writes to {names}. The fence still holds them. Do not ask again for this task."
+            ))
+        }
+        Approval::TimedOut => Err(format!(
+            "The user did not answer in 2 minutes. The fence still holds the writes to {names}."
+        )),
     }
 }
 
@@ -192,7 +320,7 @@ impl Tool for LabTarget {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "lab_target",
-            "Mark EXTRA (non-loopback) hosts as disposable LAB targets so the capture-not-send fence steps aside for them: POST/PUT/PATCH/DELETE pass through to the real server instead of being answered with a synthetic 204, letting the red team CONFIRM mutation-only vulns (SSTI, SQLi/cmd-injection via POST) instead of stopping at \"candidate\". Loopback (localhost / 127.x / ::1) is ALREADY a lab target by default, so you only need this for a non-loopback host you own and are authorized to mutate (e.g. an authorized staging domain). Pass no hosts to use the current tab; pass clear:true to drop the extra hosts.",
+            "Mark EXTRA (non-loopback) hosts as disposable LAB targets so the capture-not-send fence steps aside for them: POST/PUT/PATCH/DELETE pass through to the real server instead of being answered with a synthetic 204, letting the red team CONFIRM mutation-only vulns (SSTI, SQLi/cmd-injection via POST) instead of stopping at \"candidate\". Loopback (localhost / 127.x / ::1) is ALREADY a lab target by default, so you only need this for a non-loopback host the user owns and lets you mutate (e.g. an authorized staging domain). The user is asked on the pill each time, and no host is marked unless they press Allow. Name at most 3 hosts. Pass no hosts to use the current tab; pass clear:true to drop the extra hosts.",
             schema(
                 json!({
                     "hosts": {
@@ -217,25 +345,31 @@ impl Tool for LabTarget {
             }
             if args.get("clear").and_then(Value::as_bool) == Some(true) {
                 clear_lab_hosts();
-                return scope_state(&[]);
+                return scope_state(&[], &[]);
             }
             let mut input = strings(&args, "hosts").unwrap_or_default();
             // A marked host takes every write and every raw request, and it vouches for its
             // neighbours. So a scan keeps the marks that were there when it started.
             if scan_limit().is_some() {
-                return scope_state(&input);
+                return scope_state(&input, &[]);
             }
             if input.is_empty() {
-                let Some(host) = current_target_host(ctx).await else {
+                // With its port: another one of the same address is another app.
+                let page = active_url(ctx).await;
+                let Some(page) = page.filter(|url| hostname_of(url).is_some()) else {
                     return err("no hosts given and no active tab to derive a lab target from");
                 };
-                input = vec![host];
+                input = vec![page];
             }
-            let lab = set_lab_hosts(&input);
-            if lab.is_empty() {
-                return err("no valid hosts parsed from input");
+            let unread = match take_unread(&mut input, scope_key) {
+                Ok(unread) => unread,
+                Err(refusal) => return err(refusal),
+            };
+            if let Err(refusal) = ask_for_lab_hosts(ctx, &input).await {
+                return err(refusal);
             }
-            scope_state(&[])
+            set_lab_hosts(&input);
+            scope_state(&[], &unread)
         })
     }
 }
@@ -246,9 +380,180 @@ mod tests {
 
     use rever_scope::fence::is_lab_host;
     use rever_scope::scope::scope_block_for_url;
+    use rever_tools_api::tool::{Browser, PageInfo, TabInfo};
 
     use super::*;
     use crate::testing::{TempDir, TwoTabs, call, isolated};
+
+    /// The user looks at `url` and gives every question the same answer.
+    struct User {
+        url: &'static str,
+        answer: Approval,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl User {
+        fn new(url: &'static str, answer: Approval) -> Arc<Self> {
+            Arc::new(Self {
+                url,
+                answer,
+                asked: Mutex::default(),
+            })
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Browser for User {
+        fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
+            let url = self.url.to_owned();
+            Box::pin(async move {
+                Ok(PageInfo {
+                    url,
+                    title: String::new(),
+                })
+            })
+        }
+
+        fn tabs(&self) -> BoxFuture<'_, Result<Vec<TabInfo>, String>> {
+            let tab = TabInfo {
+                number: 4,
+                url: self.url.to_owned(),
+                active: true,
+                ..TabInfo::default()
+            };
+            Box::pin(async move { Ok(vec![tab]) })
+        }
+
+        fn request_user_approval(
+            &self,
+            number: u32,
+            detail: ApprovalDetail,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<Approval, String>> {
+            let question = format!("t{number} {detail:?}");
+            self.asked.lock().unwrap().push(question);
+            Box::pin(async { Ok(self.answer) })
+        }
+    }
+
+    /// An agent only asks. The writes to a real site go out after the user's yes.
+    #[tokio::test]
+    async fn lab_target_marks_a_site_only_after_the_user_allowed_it() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let hosts = json!({ "hosts": ["https://staging.example.com/app", "10.0.0.5:8443"] });
+        for (args, answer) in [
+            (hosts.clone(), Approval::Allowed),
+            (hosts.clone(), Approval::Denied),
+            (hosts, Approval::TimedOut),
+            // The page in front, as it is without hosts.
+            (json!({}), Approval::Denied),
+        ] {
+            clear_lab_hosts();
+            let user = User::new("https://bank.example.com/", answer);
+            let ctx = dir.ctx_on(user.clone());
+            let (is_error, text) = call(&LabTarget, &ctx, args).await;
+            let asked = user.asked();
+            assert_eq!(asked.len(), 1, "{text}");
+            // What the fence opens is the whole site, and the question says so.
+            assert!(asked[0].contains("\"example.com\""), "{asked:?}");
+            let allowed = answer == Approval::Allowed;
+            assert_eq!(is_error, !allowed, "{text}");
+            assert_eq!(is_lab_host("https://example.com/"), allowed);
+            assert_eq!(is_lab_host("http://10.0.0.5:8443/"), allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_about_a_lab_target_is_not_asked_again_at_once() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let user = User::new("https://10.0.0.5:8443/x", Approval::Denied);
+        let ctx = dir.ctx_on(user.clone());
+        for args in [json!({}), json!({ "hosts": ["10.0.0.5:8443", "b.test"] })] {
+            let (is_error, text) = call(&LabTarget, &ctx, args).await;
+            assert!(is_error, "{text}");
+        }
+        // The page in front with its port, once.
+        let asked = user.asked();
+        assert!(
+            asked.len() == 1 && asked[0].contains("10.0.0.5:8443"),
+            "{asked:?}"
+        );
+        assert!(get_lab_hosts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lab_target_asks_about_new_sites_alone_and_never_about_this_computer() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let user = User::new("https://a.test/", Approval::Allowed);
+        let ctx = dir.ctx_on(user.clone());
+        for hosts in [
+            json!([
+                "localhost:3000",
+                "127.0.0.1:8080",
+                "http://[::1]:9/",
+                "x.localhost"
+            ]),
+            json!(["!!!"]),
+        ] {
+            call(&LabTarget, &ctx, json!({ "hosts": hosts })).await;
+            assert!(user.asked().is_empty(), "{:?}", user.asked());
+        }
+        for _ in 0..2 {
+            call(&LabTarget, &ctx, json!({ "hosts": ["www.a.test"] })).await;
+        }
+        assert_eq!(user.asked().len(), 1);
+        call(&LabTarget, &ctx, json!({ "hosts": ["a.test", "b.test"] })).await;
+        let asked = user.asked();
+        let second = &asked[1];
+        assert!(
+            second.contains("b.test") && !second.contains("a.test"),
+            "{asked:?}"
+        );
+        // More than the pill can show whole.
+        let long = format!("{}.test", "a".repeat(60));
+        for hosts in [
+            json!(["1.test", "2.test", "3.test", "4.test"]),
+            json!([long]),
+        ] {
+            let (is_error, text) = call(&LabTarget, &ctx, json!({ "hosts": hosts })).await;
+            assert!(is_error && text.contains("Nothing was asked"), "{text}");
+        }
+        assert_eq!(user.asked().len(), 2);
+        assert_eq!(get_lab_hosts(), ["a.test", "b.test"]);
+        // No tab to ask in.
+        let (is_error, _) = call(&LabTarget, &dir.ctx(None), json!({ "hosts": ["c.test"] })).await;
+        assert!(is_error && !is_lab_host("https://c.test/"));
+    }
+
+    #[tokio::test]
+    async fn the_status_shows_the_rules_of_the_user() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let _serial = isolated();
+        let dir = TempDir::new();
+        // A host no other test of this process sends to.
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["kept.example.test/pay*".to_owned()],
+        });
+        let ctx = dir.ctx(None);
+        let (_, text) = call(&ScopeStatus, &ctx, json!({})).await;
+        call(&ScopeSet, &ctx, json!({ "hosts": ["kept.example.test"] })).await;
+        let block = scope_block_for_url(Some("https://kept.example.test/pay"));
+        clear_rules();
+        let state: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            state["userRules"]["exclude"],
+            json!(["kept.example.test/pay*"])
+        );
+        assert_eq!(state["note"], RULES_NOTE);
+        assert!(block.is_some_and(|block| block.contains("Only the user")));
+    }
 
     const OFF: &str = r#"{
   "enabled": false,
@@ -458,18 +763,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_set_errors_without_parsable_hosts_and_scope_is_cleared() {
+    async fn scope_set_without_a_host_it_can_read_is_an_error_and_the_scope_stays() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
         set_scope(&["old.test"]);
-        let args = json!({ "hosts": ["!!!", ""] });
-        assert_eq!(
-            call(&ScopeSet, &ctx, args).await,
-            (true, "no valid hosts parsed from input".into())
-        );
-        // As in the TypeScript, the replacement has already happened by then.
-        assert!(!get_scope().enabled);
+        // An empty scope would open every host. `shop*.com` is of many sites.
+        for tool in [&ScopeSet as &dyn Tool, &ScopeAdd] {
+            let args = json!({ "hosts": ["!!!", "", "shop*.com"] });
+            let (is_error, text) = call(tool, &ctx, args).await;
+            let named = r#"no valid hosts parsed from input: ["!!!","","shop*.com"]. "#;
+            assert!(is_error && text.starts_with(named), "{text}");
+            assert_eq!(get_scope().domains, ["old.test"]);
+        }
+    }
+
+    /// A finding, the scope and the report say one name for a host, however it was typed.
+    #[tokio::test]
+    async fn a_host_has_one_name_in_the_scope_the_findings_and_the_report() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+
+        use crate::findings::{FindingAdd, FindingExport};
+        const NAME: &str = "xn--bj0bj06e.kr";
+        let _serial = isolated();
+        let dir = TempDir::new();
+        // The tab in front is another site.
+        let ctx = dir.ctx(Some("https://other.test/"));
+        // No include rule: it would keep the other tests of this process from their hosts.
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["https://\u{d55c}\u{ae00}.kr:8443/logout*".to_owned()],
+        });
+        let hosts = json!({ "hosts": ["\u{d55c}\u{ae00}.kr"] });
+        let (_, text) = call(&ScopeSet, &ctx, hosts).await;
+        clear_rules();
+        let state: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(state["domains"], json!([NAME]));
+        let rule = json!([format!("{NAME}:8443/logout*")]);
+        assert_eq!(state["userRules"]["exclude"], rule);
+
+        let found = json!({
+            "title": "open list", "body": "b", "url": "https://\u{d55c}\u{ae00}.kr/shop/list"
+        });
+        let (is_error, text) = call(&FindingAdd, &ctx, found).await;
+        assert!(!is_error, "{text}");
+        for site in ["\u{d55c}\u{ae00}.kr", "https://\u{d55c}\u{ae00}.kr/", NAME] {
+            let (_, report) = call(&FindingExport, &ctx, json!({ "site": site })).await;
+            assert!(report.contains(&format!("_site: {NAME}_")), "{report}");
+            assert!(report.contains("open list"), "{report}");
+        }
+        // What names no host is not the site of the tab in front.
+        let (is_error, text) = call(&FindingExport, &ctx, json!({ "site": "!!!" })).await;
+        assert!(is_error && text.contains("names no host"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_be_read_is_named_beside_the_others() {
+        let _serial = isolated();
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let args = json!({ "hosts": ["https://a.test/x", "b c", "api.*.example.com"] });
+        let (is_error, text) = call(&ScopeSet, &ctx, args).await;
+        let state: Value = serde_json::from_str(&text).unwrap();
+        assert!(!is_error);
+        assert_eq!(state["domains"], json!(["a.test", "example.com"]));
+        assert_eq!(state["unread"], json!(["b c"]));
+        assert_eq!(state["note"], UNREAD_NOTE);
+        // The user is asked about no host that cannot be marked.
+        let user = User::new("https://a.test/", Approval::Allowed);
+        let ctx = dir.ctx_on(user.clone());
+        let args = json!({ "hosts": ["b c", "api.*.example.com"] });
+        let (is_error, _) = call(&LabTarget, &ctx, args).await;
+        assert!(is_error && user.asked().is_empty());
     }
 
     #[tokio::test]
@@ -497,7 +862,11 @@ mod tests {
   "domains": [
     "example.com",
     "other.test"
-  ]
+  ],
+  "unread": [
+    "!!!"
+  ],
+  "note": "No host can be read from what is under `unread`, so it was left out. Write each like example.com or https://example.com."
 }"#;
         assert_eq!(call(&ScopeAdd, &ctx, args).await, (false, expected.into()));
     }
@@ -541,7 +910,7 @@ mod tests {
     async fn lab_target_marks_hosts_as_lab_and_shows_them_in_status() {
         let _serial = isolated();
         let dir = TempDir::new();
-        let ctx = dir.ctx(None);
+        let ctx = dir.ctx_on(User::new("https://a.test/", Approval::Allowed));
         let args = json!({ "hosts": ["https://staging.example.com/app", "10.0.0.5:8443"] });
         let expected = r#"{
   "enabled": false,
@@ -564,7 +933,10 @@ mod tests {
     async fn lab_target_without_hosts_uses_current_tab_and_errors_without_tab() {
         let _serial = isolated();
         let dir = TempDir::new();
-        let ctx = dir.ctx(Some("https://staging.example.com/app"));
+        let ctx = dir.ctx_on(User::new(
+            "https://staging.example.com/app",
+            Approval::Allowed,
+        ));
         let (is_error, _) = call(&LabTarget, &ctx, json!({})).await;
         assert!(!is_error);
         assert_eq!(get_lab_hosts(), ["example.com"]);
@@ -582,16 +954,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_target_errors_without_parsable_hosts_and_list_is_cleared() {
+    async fn lab_target_without_a_host_it_can_read_is_an_error_and_the_list_stays() {
         let _serial = isolated();
         let dir = TempDir::new();
         let ctx = dir.ctx(None);
         set_lab_hosts(&["staging.example.com"]);
-        assert_eq!(
-            call(&LabTarget, &ctx, json!({ "hosts": ["!!!"] })).await,
-            (true, "no valid hosts parsed from input".into())
-        );
-        assert!(get_lab_hosts().is_empty());
+        let (is_error, text) = call(&LabTarget, &ctx, json!({ "hosts": ["!!!"] })).await;
+        let named = r#"no valid hosts parsed from input: ["!!!"]. "#;
+        assert!(is_error && text.starts_with(named), "{text}");
+        assert_eq!(get_lab_hosts(), ["example.com"]);
     }
 
     #[tokio::test]

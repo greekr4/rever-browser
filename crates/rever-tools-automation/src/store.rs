@@ -16,6 +16,7 @@ use std::sync::{LazyLock, Mutex};
 use regex::{Captures, Regex};
 use rever_cli_spec::cli_spec::{CliCommand, CliData, parse_extract};
 use rever_core::kept_file;
+use rever_core::kept_list::{KeptList, set_fields};
 use rever_tools_api::tool::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -50,15 +51,15 @@ pub struct Workflow {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Persisted {
-    state: PersistedState,
+struct Persisted<T> {
+    state: PersistedState<T>,
     #[serde(default)]
     version: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct PersistedState {
-    workflows: Vec<Workflow>,
+struct PersistedState<T> {
+    workflows: Vec<T>,
 }
 
 /// Serialises the read-change-write of the file between tool calls.
@@ -66,17 +67,22 @@ struct PersistedState {
 pub struct WorkflowStore(Mutex<()>);
 
 /// A file that exists but cannot be read is an error rather than an empty list:
-/// the next save would otherwise replace every saved workflow.
+/// the next save would otherwise replace every saved workflow. An entry of the list that
+/// cannot be read is no such file: it stays in there beside the others.
 pub fn load(path: &Path) -> Result<Vec<Workflow>, String> {
+    read(path).map(|(workflows, _)| workflows)
+}
+
+fn read(path: &Path) -> Result<(Vec<Workflow>, KeptList), String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(format!("cannot read {WORKFLOWS_FILE}: {e}")),
     };
-    let persisted: Persisted = serde_json::from_str(&text)
+    let persisted: Persisted<Value> = serde_json::from_str(&text)
         .map_err(|e| format!("{WORKFLOWS_FILE} is not a saved workflow list: {e}"))?;
     match persisted.version {
-        0 => Ok(persisted.state.workflows),
+        0 => Ok(KeptList::read(persisted.state.workflows)),
         // The panel lists nothing of it, and `save` writes version 0.
         version => Err(format!(
             "{WORKFLOWS_FILE} is not a saved workflow list: it has the version {version}"
@@ -84,7 +90,27 @@ pub fn load(path: &Path) -> Result<Vec<Workflow>, String> {
     }
 }
 
-fn save(path: &Path, workflows: Vec<Workflow>) -> Result<(), String> {
+/// Start the file with the list the panel kept elsewhere before it shared this one, when
+/// there is no file yet. Without that the first workflow of an agent makes a file that
+/// hides the earlier ones. An entry that cannot be read comes along as it is.
+pub fn adopt(path: &Path, earlier: &str) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    // As the panel reads it: nothing of another version.
+    let earlier: Value = serde_json::from_str(earlier).unwrap_or_default();
+    if earlier["version"].as_f64().unwrap_or(0.0) != 0.0 {
+        return Ok(());
+    }
+    let listed = earlier["state"]["workflows"].as_array();
+    let workflows = listed.cloned().unwrap_or_default();
+    if workflows.is_empty() {
+        return Ok(());
+    }
+    save(path, workflows)
+}
+
+fn save<T: Serialize>(path: &Path, workflows: Vec<T>) -> Result<(), String> {
     let persisted = Persisted {
         state: PersistedState { workflows },
         version: 0,
@@ -101,30 +127,42 @@ pub fn ask(ctx: &ToolContext, op: &str, payload: Value) -> Result<Value, String>
     let store = ctx.state::<WorkflowStore>();
     let _serial = lock(&store.0);
     let path = ctx.data_dir.join(WORKFLOWS_FILE);
+    let (workflows, kept) = read(&path)?;
     let mut list = List {
-        workflows: load(&path)?,
+        workflows,
+        kept,
         changed: false,
     };
     let answer = handle_agent_request(&mut list, op, &payload)?;
     if list.changed {
-        save(&path, list.workflows)?;
+        let all = list.kept.write(&list.workflows);
+        save(&path, all.map_err(|e| e.to_string())?)?;
     }
     Ok(answer)
 }
 
 struct List {
     workflows: Vec<Workflow>,
+    /// The entries of the file that are no workflow this version can read.
+    kept: KeptList,
     changed: bool,
 }
 
 impl List {
-    /// Insert or replace by id, keeping the list newest-first.
-    fn upsert(&mut self, mut workflow: Workflow) {
+    /// Insert or replace by id, keeping the list newest-first. A new one is refused when
+    /// the list is full: nobody asked to lose the oldest.
+    fn upsert(&mut self, mut workflow: Workflow) -> Result<(), String> {
+        let before = self.workflows.len();
         self.workflows.retain(|other| other.id != workflow.id);
+        if self.workflows.len() == before && before >= MAX_WORKFLOWS {
+            return Err(format!(
+                "Not saved: there are {before} saved workflows already, and {MAX_WORKFLOWS} is the most. Delete a macro nobody needs with delete_macro, or ask the user to delete some in the Workflows panel."
+            ));
+        }
         workflow.updated_at = now_ms();
         self.workflows.insert(0, workflow);
-        self.workflows.truncate(MAX_WORKFLOWS);
         self.changed = true;
+        Ok(())
     }
 
     fn remove(&mut self, id: &str) {
@@ -337,25 +375,26 @@ fn resolve_steps(steps: &[Value], vars_text: &str) -> Result<Vec<Value>, String>
     Ok(out)
 }
 
-/// The saved payload as a CLI. A command that does not have the saved shape is
-/// an error here: the TypeScript carried it along untyped, which this port
-/// cannot, and dropping it would lose it on the next save. A broken `extract`
-/// alone is dropped while loading, as `attachExtract` did.
-fn as_cli(data: &Value) -> Result<CliData, String> {
-    let commands = data.get("commands").and_then(Value::as_array);
-    let commands = commands
-        .into_iter()
-        .flatten()
-        .map(|command| serde_json::from_value::<CliCommand>(command.clone()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("a saved CLI command is not readable: {e}"))?;
-    Ok(CliData {
+/// The saved payload as a CLI, and the commands that do not have the saved shape: the
+/// TypeScript carried them along untyped, and [`saved_value`] puts them back. A broken
+/// `extract` alone is dropped while loading, as `attachExtract` did.
+fn as_cli(data: &Value) -> (CliData, KeptList) {
+    let (commands, kept) = KeptList::read_field::<CliCommand>(data.get("commands"));
+    let cli = CliData {
         site: text_of(data, "site").to_owned(),
         title: text_of(data, "title").to_owned(),
         base_url: text_of(data, "baseUrl").to_owned(),
         commands,
         writes: data.get("writes") == Some(&Value::Bool(true)),
-    })
+    };
+    (cli, kept)
+}
+
+/// `cli` as the payload to save, with the commands of `kept` in it.
+fn saved_value(cli: &CliData, kept: &KeptList) -> Result<Value, String> {
+    let mut value = cli_value(cli)?;
+    value["commands"] = kept.write(&cli.commands).map_err(|e| e.to_string())?.into();
+    Ok(value)
 }
 
 fn cli_value(data: &CliData) -> Result<Value, String> {
@@ -363,7 +402,7 @@ fn cli_value(data: &CliData) -> Result<Value, String> {
 }
 
 fn cli_summary(workflow: &Workflow) -> Result<Value, String> {
-    let data = as_cli(&workflow.data)?;
+    let (data, kept) = as_cli(&workflow.data);
     let commands: Vec<Value> = data
         .commands
         .iter()
@@ -372,6 +411,9 @@ fn cli_summary(workflow: &Workflow) -> Result<Value, String> {
             out.insert("name".to_owned(), json!(command.name));
             out.insert("method".to_owned(), json!(command.method));
             out.insert("path".to_owned(), json!(command.path));
+            if let Some(origin) = &command.origin {
+                out.insert("origin".to_owned(), json!(origin));
+            }
             out.insert("effect".to_owned(), json!(command.effect));
             if let Some(extract) = &command.extract {
                 let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
@@ -380,14 +422,27 @@ fn cli_summary(workflow: &Workflow) -> Result<Value, String> {
             Value::Object(out)
         })
         .collect();
-    Ok(json!({
+    let mut summary = json!({
         "id": workflow.id,
         "name": workflow.name,
         "site": data.site,
         "baseUrl": data.base_url,
         "writes": data.writes,
         "commands": commands,
-    }))
+    });
+    say_unread(&mut summary, &kept);
+    Ok(summary)
+}
+
+/// Names the commands of a CLI that cannot be read, or its agent would think they are gone.
+fn say_unread(answer: &mut Value, kept: &KeptList) {
+    let names = kept.unread();
+    if !names.is_empty() {
+        answer["unreadable"] = json!({
+            "commands": names,
+            "note": "This version cannot read them, so they cannot run. They stay saved as they are."
+        });
+    }
 }
 
 fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, String> {
@@ -418,7 +473,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 updated_at: now,
                 extra: Map::new(),
             };
-            list.upsert(workflow.clone());
+            list.upsert(workflow.clone())?;
             Ok(detail(&workflow))
         }
 
@@ -431,6 +486,10 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 next.description = Some(js_string(description));
             }
             let mut data = Map::new();
+            // Below, all that this version knows is set again.
+            if let Value::Object(saved) = &next.data {
+                data.clone_from(saved);
+            }
             let steps = match given("steps") {
                 Some(steps) => to_macro_steps(steps),
                 None => steps_of(&next.data).to_vec(),
@@ -441,7 +500,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 data.insert("vars".to_owned(), vars);
             }
             next.data = Value::Object(data);
-            list.upsert(next.clone());
+            list.upsert(next.clone())?;
             Ok(detail(&next))
         }
 
@@ -464,7 +523,7 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 }
                 other => *other = json!({ "steps": kept }),
             }
-            list.upsert(next.clone());
+            list.upsert(next.clone())?;
             Ok(detail(&next))
         }
 
@@ -496,12 +555,18 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
 
         "cli:get" => {
             let workflow = list.find_cli(&id)?;
-            let data = cli_value(&as_cli(&workflow.data)?)?;
-            Ok(json!({ "id": workflow.id, "name": workflow.name, "data": data }))
+            let (data, kept) = as_cli(&workflow.data);
+            let data = cli_value(&data)?;
+            let mut answer = json!({ "id": workflow.id, "name": workflow.name, "data": data });
+            say_unread(&mut answer, &kept);
+            Ok(answer)
         }
 
         "cli:save" => {
-            let mut incoming = as_cli(p.get("data").unwrap_or(&Value::Null))?;
+            let (mut incoming, broken) = as_cli(p.get("data").unwrap_or(&Value::Null));
+            if let Some(name) = broken.unread().first() {
+                return Err(format!("the CLI command {name} is not readable"));
+            }
             if incoming.commands.is_empty() {
                 return Err("CLI has no commands".to_owned());
             }
@@ -517,47 +582,53 @@ fn handle_agent_request(list: &mut List, op: &str, p: &Value) -> Result<Value, S
                 (None, None) => incoming.site.clone(),
             };
             let created_at = existing.map_or(now, |existing| existing.created_at);
+            // The commands are new, but for those that nobody could look at.
+            let (mut data, extra) = existing
+                .map(|existing| (existing.data.clone(), existing.extra.clone()))
+                .unwrap_or_default();
+            let kept = as_cli(&data).1;
             // A CLI is always saved with writes off; cli_writes turns them on.
             incoming.writes = false;
+            set_fields(&mut data, saved_value(&incoming, &kept)?);
             let workflow = Workflow {
                 id,
                 kind: "cli".to_owned(),
                 name,
                 description: None,
-                data: cli_value(&incoming)?,
+                data,
                 created_at,
                 updated_at: now,
-                extra: Map::new(),
+                extra,
             };
-            list.upsert(workflow.clone());
+            list.upsert(workflow.clone())?;
             cli_summary(&workflow)
         }
 
         "cli:set-writes" => {
             let mut next = list.find_cli(&id)?;
-            let mut data = as_cli(&next.data)?;
+            let (mut data, kept) = as_cli(&next.data);
             data.writes = p.get("writes") == Some(&Value::Bool(true));
-            next.data = cli_value(&data)?;
-            list.upsert(next.clone());
+            set_fields(&mut next.data, saved_value(&data, &kept)?);
+            list.upsert(next.clone())?;
             cli_summary(&next)
         }
 
         "cli:set-extract" => {
             let mut next = list.find_cli(&id)?;
-            let mut data = as_cli(&next.data)?;
+            let (mut data, kept) = as_cli(&next.data);
             let name = given("command").map(js_string).unwrap_or_default();
             let extract = parse_extract(p.get("extract").unwrap_or(&Value::Null))?
                 .ok_or("extract is required")?;
             let command = data.commands.iter_mut().find(|item| item.name == name);
             let command = command.ok_or_else(|| format!("unknown command: {name}"))?;
             command.extract = Some(extract);
-            next.data = cli_value(&data)?;
-            list.upsert(next.clone());
+            set_fields(&mut next.data, saved_value(&data, &kept)?);
+            list.upsert(next.clone())?;
             cli_summary(&next)
         }
 
         "cli:effect" => {
-            let data = as_cli(&list.find_cli(&id)?.data)?;
+            let (data, _) = as_cli(&list.find_cli(&id)?.data);
             let name = js_string_at(p, "command");
             let command = data.commands.iter().find(|item| item.name == name);
             Ok(command.map_or(json!("unknown"), |command| json!(command.effect)))
@@ -625,7 +696,7 @@ mod tests {
         for broken in [
             "{ not json",
             "[]",
-            r#"{"state":{"workflows":[{"id":5}]}}"#,
+            r#"{"state":{"workflows":"none"}}"#,
             r#"{"state":{"workflows":[]},"version":1}"#,
         ] {
             fs::write(&path, broken).unwrap();
@@ -734,19 +805,28 @@ mod tests {
     }
 
     #[test]
-    fn keeps_only_200_saved_workflows() {
+    fn a_new_workflow_over_200_is_refused_and_none_is_lost() {
         let ctx = context();
         let many: Vec<Value> = (0..MAX_WORKFLOWS)
             .map(|n| panel_macro(&format!("m{n}"), json!([]), ""))
             .collect();
         seed(&ctx, json!(many));
-        create(&ctx, json!({ "name": "one more", "steps": [] }));
-        let file = saved(&ctx);
-        let list = file["state"]["workflows"].as_array().unwrap();
-        assert_eq!(list.len(), 200);
-        assert_eq!(list[0]["name"], "one more");
-        // The oldest entry, at the end, is the one that goes.
-        assert_eq!(list[199]["id"], "m198");
+        let more = json!({ "name": "one more", "steps": [] });
+        let refused = ask(&ctx, "macro:create", more.clone()).unwrap_err();
+        assert!(refused.starts_with("Not saved: "), "{refused}");
+        let names = |ctx: &ToolContext| -> Vec<Value> {
+            let file = saved(ctx);
+            let list = file["state"]["workflows"].as_array().unwrap();
+            list.iter().map(|workflow| workflow["id"].clone()).collect()
+        };
+        assert_eq!(names(&ctx).len(), 200);
+        assert_eq!(names(&ctx)[199], "m199");
+        // One of the 200 can still be changed, and a free place can be used.
+        ask(&ctx, "macro:update", json!({ "id": "m199", "name": "new" })).unwrap();
+        assert_eq!((names(&ctx).len(), &names(&ctx)[0]), (200, &json!("m199")));
+        ask(&ctx, "macro:delete", json!({ "id": "m0" })).unwrap();
+        ask(&ctx, "macro:create", more).unwrap();
+        assert_eq!(names(&ctx).len(), 200);
     }
 
     #[test]
@@ -1176,33 +1256,83 @@ mod tests {
         );
     }
 
+    /// One such entry was an error for every macro and CLI of the list.
     #[test]
-    fn reports_misshapen_saved_command_as_error_without_dropping_it() {
+    fn an_entry_that_is_no_workflow_stays_and_does_not_hide_the_others() {
         let ctx = context();
-        seed(
-            &ctx,
-            json!([{
-                "id": "c1", "kind": "cli", "name": "Old",
-                "data": { "site": 5, "commands": [{ "name": "half" }], "writes": "yes" },
-                "createdAt": 1, "updatedAt": 2
-            }]),
-        );
-        let error = ask(&ctx, "cli:get", json!({ "id": "c1" })).unwrap_err();
-        assert!(
-            error.starts_with("a saved CLI command is not readable: "),
-            "{error}"
-        );
-        assert!(
-            ask(
-                &ctx,
-                "cli:set-writes",
-                json!({ "id": "c1", "writes": true })
-            )
-            .is_err()
-        );
+        let newer = json!({ "id": 7, "kind": "graph", "name": "Night run", "nodes": {} });
+        let steps = json!([{ "id": "s1", "tool": "t", "input": "{}" }]);
+        let mut mine = panel_macro("a", steps, "");
+        mine["data"]["speed"] = json!("slow");
+        seed(&ctx, json!([newer, mine, 5]));
+        let listed = ask(&ctx, "macro:list", json!({})).unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+
+        ask(&ctx, "macro:update", json!({ "id": "a", "name": "B" })).unwrap();
+        create(&ctx, json!({ "name": "m", "steps": [] }));
+        let mut list = saved(&ctx)["state"]["workflows"].take();
+        let list = list.as_array_mut().unwrap();
+        assert_eq!((list[0].take(), list[2].take()), (newer, json!(5)));
         assert_eq!(
-            saved(&ctx)["state"]["workflows"][0]["data"]["commands"][0],
-            json!({ "name": "half" })
+            (&list[1]["name"], &list[3]["name"]),
+            (&json!("m"), &json!("B"))
         );
+        assert_eq!(list[3]["data"]["speed"], "slow");
+        assert_eq!(list[3]["data"]["steps"][0]["id"], "s1");
+    }
+
+    #[test]
+    fn the_list_of_an_earlier_version_comes_along_with_what_cannot_be_read() {
+        let ctx = context();
+        fs::create_dir_all(&ctx.data_dir).unwrap();
+        let path = ctx.data_dir.join(WORKFLOWS_FILE);
+        let newer = json!({ "id": 7, "kind": "graph", "name": "Night run" });
+        let list = json!([newer, panel_macro("a", json!([]), "")]);
+        let earlier = json!({ "state": { "workflows": list }, "version": 0 });
+        adopt(&path, &earlier.to_string()).unwrap();
+        assert_eq!(saved(&ctx)["state"]["workflows"], list);
+        // The file is there now, and the earlier list is not asked again.
+        adopt(&path, r#"{"state":{"workflows":[1]}}"#).unwrap();
+        assert_eq!(saved(&ctx)["state"]["workflows"], list);
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_read_is_named_and_stays_through_every_change() {
+        let ctx = context();
+        let id = shop_cli(&ctx)["id"].clone();
+        let path = ctx.data_dir.join(WORKFLOWS_FILE);
+        let half = json!({ "name": "half", "steps": [1] });
+        let mut file = saved(&ctx);
+        let data = &mut file["state"]["workflows"][0]["data"];
+        data["commands"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, half.clone());
+        data["limits"] = json!({ "daily": 4 });
+        let whole = data["commands"][1]["name"].clone();
+        fs::write(&path, file.to_string()).unwrap();
+
+        let stored = || saved(&ctx)["state"]["workflows"][0]["data"].take();
+        let named = |answer: &Value| assert_eq!(answer["unreadable"]["commands"], json!(["half"]));
+        named(&ask(&ctx, "cli:get", json!({ "id": id })).unwrap());
+        named(&ask(&ctx, "cli:list", json!({})).unwrap()[0]);
+        let on = json!({ "id": id, "writes": true });
+        named(&ask(&ctx, "cli:set-writes", on).unwrap());
+        assert_eq!(stored()["writes"], true);
+        let extract = json!({ "selector": "h1", "fields": [{ "name": "t", "selector": "a" }] });
+        let extract = json!({ "id": id, "command": whole, "extract": extract });
+        named(&ask(&ctx, "cli:set-extract", extract).unwrap());
+        assert_eq!(stored()["commands"][0], half);
+        assert_eq!(stored()["limits"], json!({ "daily": 4 }));
+
+        // The agent saves the CLI again with commands of its own.
+        let data = ask(&ctx, "cli:get", json!({ "id": id })).unwrap()["data"].take();
+        named(&ask(&ctx, "cli:save", json!({ "id": id, "data": data })).unwrap());
+        assert_eq!(stored()["commands"][0], half);
+        assert_eq!(stored()["limits"], json!({ "daily": 4 }));
+        // One that it sends is its mistake.
+        let sent = json!({ "data": { "site": "s", "commands": [half] } });
+        let error = ask(&ctx, "cli:save", sent).unwrap_err();
+        assert_eq!(error, "the CLI command half is not readable");
     }
 }

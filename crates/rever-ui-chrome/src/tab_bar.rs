@@ -13,6 +13,7 @@ use gpui::{
     App, Context, EventEmitter, MouseButton, MouseDownEvent, SharedString, Window, canvas,
     deferred, div, prelude::*, px, rgba, svg,
 };
+use rever_ui_kit::i18n::Lang;
 use rever_ui_state::tabs::{NEW_TAB_URL, ProxyConfig, Tab};
 
 use crate::ui::{
@@ -99,12 +100,18 @@ pub fn record_widths<'a>(
 
 /// The label of a tab's profile: none for the default profile, "Profile" for one the
 /// store does not know (yet).
-pub fn profile_name(profile_id: Option<&str>, profiles: &[TabProfile]) -> Option<String> {
+pub fn profile_name(
+    profile_id: Option<&str>,
+    profiles: &[TabProfile],
+    lang: Lang,
+) -> Option<String> {
     let id = profile_id.filter(|id| !id.is_empty() && *id != "default")?;
     let name = profiles
         .iter()
         .find(|profile| profile.id == id)
-        .map_or("Profile", |profile| profile.name.as_str());
+        .map_or(lang.t("tab.unknownProfile"), |profile| {
+            profile.name.as_str()
+        });
     // `{label && …}`: an empty name draws no label.
     (!name.is_empty()).then(|| name.to_owned())
 }
@@ -116,13 +123,13 @@ pub fn is_ephemeral(partition: Option<&str>) -> bool {
 }
 
 /// The tooltip of an isolated tab's dot.
-pub fn dot_title(proxy: Option<&ProxyConfig>) -> String {
+pub fn dot_title(proxy: Option<&ProxyConfig>, lang: Lang) -> String {
     match proxy.filter(|proxy| proxy.enabled) {
-        Some(proxy) => format!(
-            "Isolated proxy tab — {}:{}, own cookies",
-            proxy.host, proxy.port
-        ),
-        None => "Isolated tab — own cookies (proxy disabled)".to_owned(),
+        Some(proxy) => lang
+            .t("tab.proxyDot")
+            .replace("{port}", &proxy.port.to_string())
+            .replace("{host}", &proxy.host),
+        None => lang.t("tab.isolatedDot").to_owned(),
     }
 }
 
@@ -252,7 +259,7 @@ impl TabBar {
         tab: &Tab,
         props: &TabBarProps,
         tokens: &Tokens,
-        close_title: &'static str,
+        lang: Lang,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -260,7 +267,7 @@ impl TabBar {
         let is_active = tab.id == props.active_id;
         let ephemeral = is_ephemeral(tab.partition.as_deref());
         let closable = props.tabs.len() > 1;
-        let label = profile_name(tab.profile_id.as_deref(), &props.profiles)
+        let label = profile_name(tab.profile_id.as_deref(), &props.profiles, lang)
             .map(|label| single_line(&label))
             .map(|label| {
                 let width = label_width(natural_width(&label, 10.0, window));
@@ -331,7 +338,7 @@ impl TabBar {
                         .flex_none()
                         .rounded(px(3.0))
                         .bg(tokens.proxy_tab_dot)
-                        .tooltip(tooltip(dot_title(tab.proxy.as_ref()), tokens)),
+                        .tooltip(tooltip(dot_title(tab.proxy.as_ref(), lang), tokens)),
                 )
             })
             .when_some(label, |el, (label, width)| {
@@ -347,7 +354,10 @@ impl TabBar {
                         .text_color(theme.text_dim)
                         .text_size(px(10.0))
                         .line_height(px(12.0))
-                        .tooltip(tooltip(format!("Profile: {label}"), tokens))
+                        .tooltip(tooltip(
+                            lang.t("tab.profileTitle").replace("{name}", &label),
+                            tokens,
+                        ))
                         .child(ellipsis(label, 12.0).flex_1()),
                 )
             })
@@ -373,7 +383,7 @@ impl TabBar {
                         .text_size(px(14.0))
                         .line_height(px(14.0))
                         .hover(move |style| style.bg(hover).text_color(text))
-                        .tooltip(tooltip(close_title, tokens))
+                        .tooltip(tooltip(lang.t("tab.close"), tokens))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.close(&close_id, cx);
@@ -501,7 +511,7 @@ impl Render for TabBar {
         self.measured.borrow_mut().clear();
         let tabs: Vec<_> = strip_tabs
             .iter()
-            .map(|tab| self.render_tab(tab, &props, &tokens, close_title, window, cx))
+            .map(|tab| self.render_tab(tab, &props, &tokens, look.lang, window, cx))
             .collect();
 
         let (bar, measured) = (cx.entity(), self.measured.clone());
@@ -704,9 +714,9 @@ mod tests {
             id: "p1".into(),
             name: "Work".into(),
         }];
-        assert_eq!(profile_name(None, &profiles), None);
-        assert_eq!(profile_name(Some(""), &profiles), None);
-        assert_eq!(profile_name(Some("default"), &profiles), None);
+        assert_eq!(profile_name(None, &profiles, Lang::En), None);
+        assert_eq!(profile_name(Some(""), &profiles, Lang::En), None);
+        assert_eq!(profile_name(Some("default"), &profiles, Lang::En), None);
     }
 
     #[test]
@@ -721,13 +731,16 @@ mod tests {
                 name: String::new(),
             },
         ];
-        assert_eq!(profile_name(Some("p1"), &profiles).as_deref(), Some("Work"));
         assert_eq!(
-            profile_name(Some("p9"), &profiles).as_deref(),
+            profile_name(Some("p1"), &profiles, Lang::En).as_deref(),
+            Some("Work")
+        );
+        assert_eq!(
+            profile_name(Some("p9"), &profiles, Lang::En).as_deref(),
             Some("Profile")
         );
         // A profile with an empty name draws no label.
-        assert_eq!(profile_name(Some("p2"), &profiles), None);
+        assert_eq!(profile_name(Some("p2"), &profiles, Lang::En), None);
     }
 
     #[test]
@@ -750,13 +763,13 @@ mod tests {
             password: None,
         };
         assert_eq!(
-            dot_title(Some(&proxy)),
-            "Isolated proxy tab — 127.0.0.1:9050, own cookies"
+            dot_title(Some(&proxy), Lang::En),
+            "Isolated proxy tab with its own cookies (127.0.0.1:9050)"
         );
         proxy.enabled = false;
-        let disabled = "Isolated tab — own cookies (proxy disabled)";
-        assert_eq!(dot_title(Some(&proxy)), disabled);
-        assert_eq!(dot_title(None), disabled);
+        let disabled = "Isolated tab with its own cookies (proxy disabled)";
+        assert_eq!(dot_title(Some(&proxy), Lang::En), disabled);
+        assert_eq!(dot_title(None, Lang::En), disabled);
     }
 
     #[test]

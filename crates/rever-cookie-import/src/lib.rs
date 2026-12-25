@@ -410,6 +410,8 @@ struct Row {
 /// in a cookie field, and binary columns come out hex-encoded.
 fn query(db: &Path, sql: &str) -> Result<Vec<Vec<String>>, ImportError> {
     let out = Command::new("sqlite3")
+        // In the place of the user's own ~/.sqliterc: a `.mode` in there prints other rows.
+        .args(["-init", "/dev/null"])
         .args(["-separator", "\x1f", "-newline", "\x1e"])
         .arg(db)
         .arg(sql)
@@ -1214,6 +1216,33 @@ mod tests {
             import(&home.0, Browser::Chrome, Some("../Default"), None, &keys),
             Err(ImportError::NoProfile("../Default".into()))
         );
+    }
+
+    // `.mode column` in there made the import find no cookie, and nothing said why.
+    #[test]
+    fn the_users_own_sqlite3_settings_change_nothing() {
+        let home = Home::new("settings");
+        if std::env::var_os("REVER_TEST_SETTINGS").is_none() {
+            // The folder sqlite3 looks in beside the home folder. Only for a process of its
+            // own: the tests that run beside this one call sqlite3 too.
+            std::fs::create_dir_all(home.0.join("sqlite3")).unwrap();
+            let settings = home.0.join("sqlite3/sqliterc");
+            std::fs::write(settings, ".headers on\n.mode column\n").unwrap();
+            let run = Command::new(std::env::current_exe().unwrap())
+                .arg("the_users_own_sqlite3_settings_change_nothing")
+                .env("REVER_TEST_SETTINGS", "1")
+                .env("XDG_CONFIG_HOME", &home.0)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let rows = [hashed_row(".own.test", "a", "1")];
+        write_db(&chrome_db(&home, "Default"), 24, 24, &rows);
+        let keys = FixedKey::ok();
+        let summary = import(&home.0, Browser::Chrome, None, None, &keys).unwrap();
+        assert_eq!((summary.total, summary.cookies.len()), (1, 1));
     }
 
     #[test]

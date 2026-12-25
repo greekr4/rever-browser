@@ -6,6 +6,7 @@
 //! The fork greekr4/Hycli matched that upstream at the time of the port.
 //! Values, cookies, and machine paths are not stored.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::LazyLock;
@@ -13,6 +14,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 use rever_core::call_kind::CallKind;
+use rever_core::endpoint_path::id_ending;
 use rever_core::secret_scan::is_sign_in_key;
 use rever_core::traffic::asks_for_a_file;
 use serde::de::IgnoredAny;
@@ -53,6 +55,8 @@ pub enum CliParamKind {
     Bool,
     Object,
     Array,
+    /// Only ever among [`CliParam::types`]: a null says nothing of what a field takes.
+    Null,
 }
 
 impl fmt::Display for CliParamKind {
@@ -63,14 +67,152 @@ impl fmt::Display for CliParamKind {
             Self::Bool => "bool",
             Self::Object => "object",
             Self::Array => "array",
+            Self::Null => "null",
         })
+    }
+}
+
+/// A set of types.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<CliParamKind>", into = "Vec<CliParamKind>")]
+pub struct Kinds(u8);
+
+impl Kinds {
+    pub fn of(kind: CliParamKind) -> Self {
+        Self(1 << kind as u8)
+    }
+
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn has(self, kind: CliParamKind) -> bool {
+        self.0 & Self::of(kind).0 != 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = CliParamKind> {
+        use CliParamKind::{Array, Bool, Int, Null, Object, String};
+        [String, Int, Bool, Object, Array, Null]
+            .into_iter()
+            .filter(move |kind| self.has(*kind))
+    }
+}
+
+impl From<Vec<CliParamKind>> for Kinds {
+    fn from(kinds: Vec<CliParamKind>) -> Self {
+        let set = kinds.into_iter().map(Self::of);
+        set.fold(Self::default(), Self::with)
+    }
+}
+
+impl From<Kinds> for Vec<CliParamKind> {
+    fn from(kinds: Kinds) -> Self {
+        kinds.iter().collect()
+    }
+}
+
+/// `int`, and `int|null` for a field that was seen as both.
+impl fmt::Display for Kinds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<String> = self.iter().map(|kind| kind.to_string()).collect();
+        f.write_str(&names.join("|"))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliParam {
+    /// The type it was first seen with, `string` for a field that was only ever null.
     pub kind: CliParamKind,
     pub required: bool,
+    /// Every type it was seen with, when that is more than `kind` says. A Rever before
+    /// 0.3.9 goes by `kind` alone.
+    #[serde(default, skip_serializing_if = "Kinds::is_empty")]
+    pub types: Kinds,
+}
+
+impl CliParam {
+    pub fn new(kind: CliParamKind, required: bool) -> Self {
+        Self {
+            kind,
+            required,
+            types: Kinds::default(),
+        }
+    }
+
+    /// An optional field that one call sent at `kind`.
+    fn seen_as(kind: CliParamKind) -> Self {
+        match kind {
+            CliParamKind::Null => Self {
+                types: Kinds::of(kind),
+                ..Self::new(CliParamKind::String, false)
+            },
+            _ => Self::new(kind, false),
+        }
+    }
+
+    /// Every type it was seen with.
+    pub fn seen(&self) -> Kinds {
+        if self.types.is_empty() {
+            Kinds::of(self.kind)
+        } else {
+            self.types
+        }
+    }
+
+    /// Whether calls sent it with one type only, and that was not null.
+    pub fn has_one_type(&self) -> bool {
+        self.types.is_empty() && self.kind != CliParamKind::Null
+    }
+
+    /// Takes in what another call shows of the same field.
+    pub(crate) fn see(&mut self, other: Self) {
+        let all = self.seen().with(other.seen());
+        if self.seen() == Kinds::of(CliParamKind::Null) {
+            self.kind = other.kind;
+        }
+        self.types = if all == Kinds::of(self.kind) {
+            Kinds::default()
+        } else {
+            all
+        };
+    }
+
+    /// `text` as the JSON value of a field that was seen with several types: the value it
+    /// writes when that is of a type that was seen, and else the text itself when a text
+    /// was. Quotes around what would read as another type say that it is a text (`"12"`).
+    /// A field that was only ever null takes any type. `None` for a value of no type it
+    /// was seen with.
+    pub fn json_value(&self, text: &str) -> Option<Value> {
+        let any = self.seen() == Kinds::of(CliParamKind::Null);
+        let takes = |kind| any || self.seen().has(kind);
+        let read = |text: &str| {
+            let value: Value = serde_json::from_str(text).ok()?;
+            // The JSON reader skips spaces around a value, and a flag with them is text.
+            let typed = text.trim() == text && !value.is_string() && takes(value_kind(&value));
+            typed.then_some(value)
+        };
+        // A long row of digits (a card, an id) would go out as another number, so it is the
+        // text where a text was seen.
+        let digits = text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+        let rounded = |value: &Value| {
+            let sent = value.to_string();
+            digits && sent != text
+        };
+        if let Some(value) = read(text)
+            && !(takes(CliParamKind::String) && rounded(&value))
+        {
+            return Some(value);
+        }
+        let quoted = text
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .filter(|inner| read(inner).is_some());
+        takes(CliParamKind::String).then(|| Value::from(quoted.unwrap_or(text)))
+    }
 }
 
 /// One value read from each row the item selector matches.
@@ -129,6 +271,10 @@ pub struct CliCommand {
     pub desc: String,
     pub method: String,
     pub path: String,
+    /// The origin it was captured on, when that is not the [`CliData::base_url`] of its CLI.
+    /// It goes there, with nothing of the sign-in of the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "CallKind::is_call")]
     pub kind: CallKind,
     /// What the capture knows of the messages of a socket or an event stream. `None`
@@ -139,13 +285,22 @@ pub struct CliCommand {
     /// its address before it opens the socket there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub also_called: bool,
-    /// The site's router fetched the path as a page, and a script sent it too. The query
-    /// names tell only the first of it, and the effect was judged on both.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub also_scripted: bool,
-    /// A call sent a multipart form. Its fields are not kept here, so none can be built.
+    /// A call sent a multipart form, which no command can build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multipart: bool,
+    /// The names of the fields of that form, `true` for a file. The capture does not have
+    /// every form.
+    #[serde(default, skip_serializing_if = "Record::is_empty")]
+    pub upload_fields: Record<bool>,
+    /// The media types its body was sent as and the JSON types the whole body had, none for
+    /// a body that is no JSON. Left out where [`CliCommand::sent_as`] says the same without
+    /// it. A form is not listed.
+    #[serde(
+        default,
+        deserialize_with = "saved_body_types",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub body_types: BTreeMap<String, Kinds>,
     pub effect: CliEffect,
     pub evidence_request_ids: Vec<String>,
     #[serde(deserialize_with = "saved_flags")]
@@ -181,14 +336,14 @@ pub struct CliCommand {
 }
 
 impl CliCommand {
+    /// Where its requests go in a CLI of `base_url`.
+    pub fn base_url<'a>(&'a self, base_url: &'a str) -> &'a str {
+        self.origin.as_deref().unwrap_or(base_url)
+    }
+
     /// Whether a request to it gets an answer that ends.
     pub fn answers(&self) -> bool {
         !self.kind.is_open_ended() || self.also_called
-    }
-
-    /// Whether the query names and the path are those of a page the router fetches.
-    pub(crate) fn routed(&self) -> bool {
-        routed(&self.path, self.query.keys().map(String::as_str))
     }
 
     /// Whether a multipart form is the only body it was seen to take: no field of a JSON
@@ -197,6 +352,67 @@ impl CliCommand {
         let fields = [json_fields(self), form_fields(self)];
         self.multipart && fields.into_iter().flatten().all(Record::is_empty)
     }
+
+    /// The media types its body was sent as, beside a form, and the JSON types that body
+    /// had. JSON fields of which no media type is known went as `application/json`.
+    pub fn sent_as(&self) -> BTreeMap<String, Kinds> {
+        let mut types = self.body_types.clone();
+        let fields = json_fields(self).is_some_and(|fields| !fields.is_empty());
+        if fields && !types.values().any(|kinds| kinds.has(CliParamKind::Object)) {
+            let kinds = types.entry(JSON.to_owned()).or_default();
+            *kinds = kinds.with(Kinds::of(CliParamKind::Object));
+        }
+        types
+    }
+
+    /// Keeps `types` as its [`CliCommand::body_types`], unless they say nothing new.
+    pub(crate) fn set_body_types(&mut self, types: BTreeMap<String, Kinds>) {
+        self.body_types = BTreeMap::new();
+        if self.sent_as() != types {
+            self.body_types = types;
+        }
+    }
+
+    /// The content type a body of `kind` goes out with. For JSON it is the one the pages
+    /// sent, and `application/json` when that is one of several.
+    pub fn content_type(&self, kind: BodyKind) -> &str {
+        let mut sent = self
+            .body_types
+            .iter()
+            .filter(|(_, kinds)| kinds.has(CliParamKind::Object))
+            .map(|(media, _)| media.as_str());
+        match kind {
+            BodyKind::Form => FORM,
+            BodyKind::Json if sent.clone().any(|media| media == JSON) => JSON,
+            BodyKind::Json => sent.next().unwrap_or(JSON),
+        }
+    }
+}
+
+const JSON: &str = "application/json";
+const FORM: &str = "application/x-www-form-urlencoded";
+
+/// The media type a `Content-Type` names, in lower case and without its parameters. `None`
+/// for one that is no `type/subtype` of plain characters: it goes into a script and a
+/// request line.
+fn media_type(content_type: &str) -> Option<String> {
+    let media = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    let plain = |part: &str| {
+        (1..=80).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+    };
+    let (top, sub) = media.split_once('/')?;
+    (plain(top) && plain(sub)).then_some(media)
+}
+
+fn saved_body_types<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Kinds>, D::Error> {
+    let mut saved = BTreeMap::<String, Kinds>::deserialize(deserializer)?;
+    saved.retain(|media, _| media_type(media).as_ref() == Some(media));
+    Ok(saved)
 }
 
 /// The header a browser library adds to an XHR, and the one value kept for it.
@@ -465,7 +681,7 @@ fn non_empty(text: &Option<String>) -> Option<&str> {
 
 /// `decodeURIComponent`: None where JavaScript throws, on a `%` without two hex
 /// digits or on escapes that are not UTF-8.
-fn decode_uri_component(text: &str) -> Option<String> {
+pub fn decode_uri_component(text: &str) -> Option<String> {
     let hex = |byte: Option<u8>| byte.and_then(|b| (b as char).to_digit(16));
     let mut out = Vec::with_capacity(text.len());
     let mut bytes = text.bytes();
@@ -588,15 +804,27 @@ fn json_object(text: &str) -> Option<Record<Box<RawValue>>> {
 }
 
 /// The kind of a JSON body field: the type the capture held, whatever its text reads
-/// as. A quoted `"7"` is a string and every JSON number is an int flag. A null
-/// keeps the default string kind.
+/// as. A quoted `"7"` is a string and every JSON number is an int flag.
 fn json_kind(raw: &RawValue) -> CliParamKind {
     match raw.get().as_bytes().first() {
         Some(b't' | b'f') => CliParamKind::Bool,
         Some(b'{') => CliParamKind::Object,
         Some(b'[') => CliParamKind::Array,
         Some(b'-' | b'0'..=b'9') => CliParamKind::Int,
+        Some(b'n') => CliParamKind::Null,
         _ => CliParamKind::String,
+    }
+}
+
+/// [`json_kind`] of a value that was read.
+fn value_kind(value: &Value) -> CliParamKind {
+    match value {
+        Value::Null => CliParamKind::Null,
+        Value::Bool(_) => CliParamKind::Bool,
+        Value::Number(_) => CliParamKind::Int,
+        Value::String(_) => CliParamKind::String,
+        Value::Array(_) => CliParamKind::Array,
+        Value::Object(_) => CliParamKind::Object,
     }
 }
 
@@ -723,7 +951,7 @@ pub fn static_asset(path: &str) -> bool {
 
 /// Whether a call to `path` only fetched a static file. One that does more at the address
 /// of a file ([`asks_for_a_file`]) did not. Dev tooling is static whatever it is sent.
-pub(crate) fn fetched_asset(method: &str, path: &str, url: &str) -> bool {
+pub fn fetched_asset(method: &str, path: &str, url: &str) -> bool {
     let tooling = |part: &&str| path.to_lowercase().contains(part);
     static_asset(path) && (asks_for_a_file(method, url) || STATIC_PATHS.iter().any(tooling))
 }
@@ -820,52 +1048,6 @@ pub fn slug_site(host: &str) -> String {
         "site".to_owned()
     } else {
         slug
-    }
-}
-
-fn is_dynamic(seg: &str) -> bool {
-    if seg.is_empty() {
-        return false;
-    }
-    if seg.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if utf16_len(seg) == 36 && seg.split('-').count() == 5 {
-        return true;
-    }
-    if seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return true;
-    }
-    is_letter_digit_id(seg)
-}
-
-/// An id a site makes of a name and a number: `KIT-1` and `ORD-7001`, `ck_7003`, and
-/// `u6` or `p40`. A word with a digit in it is none (`oauth2`, `base64`, `top-10`,
-/// `utf-8`), and a version (`v1`) is none too.
-fn is_letter_digit_id(seg: &str) -> bool {
-    let Some(at) = seg.find(|c: char| c.is_ascii_digit()) else {
-        return false;
-    };
-    let (name, number) = seg.split_at(at);
-    if name.is_empty()
-        || !number.bytes().all(|b| b.is_ascii_digit())
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-')
-    {
-        return false;
-    }
-    // One letter and a number, which a version is too.
-    if name.len() == 1 {
-        return name != "v";
-    }
-    let (stem, joiner) = name.split_at(name.len() - 1);
-    match joiner {
-        // `ck_7003`: a name, an underscore and a number.
-        "_" => true,
-        // `KIT-1`: a name with a capital, a hyphen and a number.
-        "-" => stem.bytes().any(|b| b.is_ascii_uppercase()),
-        _ => false,
     }
 }
 
@@ -1007,15 +1189,8 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
                 .strip_prefix('{')
                 .and_then(|rest| rest.split_once('}'))
                 .map(|(_, ext)| ext);
-            let suffix = held.or_else(|| {
-                seg.split_once('.').and_then(|(stem, ext)| {
-                    (is_dynamic(stem)
-                        && ext.starts_with(|c: char| c.is_ascii_alphabetic())
-                        && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-                    .then(|| &seg[stem.len()..])
-                })
-            });
-            if !member && !is_dynamic(seg) && suffix.is_none() {
+            let suffix = held.or_else(|| id_ending(seg));
+            if !member && suffix.is_none() {
                 return seg.to_owned();
             }
             let name = format!("{{id{idx}}}{}", suffix.unwrap_or_default());
@@ -1150,16 +1325,63 @@ fn slot_ending(seg: &str) -> Option<&str> {
     Some(seg.strip_prefix('{')?.split_once('}')?.1)
 }
 
-/// For each row `(group, path, shape)`, its path with one value segment made a slot
-/// (`{}`), or `None`. `group` holds what must be equal besides the path (method,
-/// origin). Rows of one group with as many segments, equal but in one segment past the
-/// first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
+/// For each row `(group, path, shape)`, its path with its value segments made slots
+/// (`{}`), or `None` when it has none. `group` holds what must be equal besides the path
+/// (method, origin). Rows of one group with as many segments, equal but in one segment past
+/// the first, and of one shape are siblings: [`VALUE_SIBLINGS`] of them whose segment
 /// there [looks like a value](looks_like_value) fold, and a row whose value [joins
 /// alone](joins_alone) folds beside a slot already there. What stands after the value stays
 /// (`{}.json`): the ending of such a slot, the one all siblings share, or a
-/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) never folds. The result
-/// depends on the set of rows only, not on their order.
+/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) folds only with one of
+/// its path that has a shape. The result depends on the set of rows only, not on their order.
 pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+    // Without the names of the slots, an id and a value that folded are the same.
+    let unnamed = |path: &str| {
+        let slot =
+            |seg| slot_ending(seg).map_or(Cow::Borrowed(seg), |end| format!("{{}}{end}").into());
+        path.split('/')
+            .map(slot)
+            .collect::<Vec<Cow<str>>>()
+            .join("/")
+    };
+    let mut paths: Vec<String> = rows.iter().map(|(_, path, _)| unnamed(path)).collect();
+    let mut folded = vec![false; rows.len()];
+    // One value of a path folds at a time, and rows that then have one path are one row.
+    loop {
+        let folds: Vec<Option<String>> = {
+            // A path can be there with two shapes, and has siblings of each.
+            let distinct: BTreeSet<(&str, &str, Option<&str>)> = rows
+                .iter()
+                .zip(&paths)
+                .map(|((group, _, shape), path)| (*group, path.as_str(), *shape))
+                .collect();
+            let distinct: Vec<_> = distinct.into_iter().collect();
+            let mut folds: BTreeMap<(&str, &str), String> = BTreeMap::new();
+            for (row, fold) in distinct.iter().zip(fold_one(&distinct)) {
+                if let Some(path) = fold {
+                    folds.entry((row.0, row.1)).or_insert(path);
+                }
+            }
+            let rows = rows.iter().zip(&paths);
+            rows.map(|(row, path)| folds.get(&(row.0, path.as_str())).cloned())
+                .collect()
+        };
+        if folds.iter().all(Option::is_none) {
+            break;
+        }
+        for (at, fold) in folds.into_iter().enumerate() {
+            if let Some(path) = fold {
+                paths[at] = path;
+                folded[at] = true;
+            }
+        }
+    }
+    let paths = paths.into_iter().zip(folded);
+    paths.map(|(path, folded)| folded.then_some(path)).collect()
+}
+
+/// [`fold_values`] for one value segment of each path.
+fn fold_one(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and the ending of the slot the row holds there already.
     type Key<'a> = (&'a str, &'a str, usize, String);
@@ -1288,9 +1510,12 @@ fn chosen_name(ids: &[String], names: Option<&Record<String>>) -> String {
         .unwrap_or_default()
 }
 
+/// The kind of a value that is written as text. A row of digits with a zero in front is a
+/// zip code or a phone number: as a number it would lose the zero.
 fn param_kind(value: &str) -> CliParamKind {
     let digits = value.strip_prefix('-').unwrap_or(value);
-    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+    let padded = digits.len() > 1 && digits.starts_with('0');
+    if !digits.is_empty() && !padded && digits.bytes().all(|b| b.is_ascii_digit()) {
         CliParamKind::Int
     } else if value == "true" || value == "false" {
         CliParamKind::Bool
@@ -1356,15 +1581,17 @@ struct Cluster {
     /// A call that ends was seen.
     answers: bool,
     multipart: bool,
+    upload_fields: Record<bool>,
+    body_types: BTreeMap<String, Kinds>,
     first_index: usize,
     count: usize,
     last_status: u16,
     is_json: bool,
     ids: Vec<String>,
-    query: Record<CliParamKind>,
-    json_body: Record<CliParamKind>,
-    form_body: Record<CliParamKind>,
-    header_flags: Record<CliParamKind>,
+    query: Record<CliParam>,
+    json_body: Record<CliParam>,
+    form_body: Record<CliParam>,
+    header_flags: Record<CliParam>,
     /// A call carried `x-requested-with: XMLHttpRequest`.
     xhr: bool,
     session_headers: BTreeSet<String>,
@@ -1379,7 +1606,7 @@ struct Cluster {
 }
 
 fn add_fields<K: AsRef<str>, V: AsRef<str>>(
-    target: &mut Record<CliParamKind>,
+    target: &mut Record<CliParam>,
     fields: impl IntoIterator<Item = (K, V)>,
 ) {
     add_kinds(
@@ -1390,19 +1617,24 @@ fn add_fields<K: AsRef<str>, V: AsRef<str>>(
     );
 }
 
-/// Adds each field `target` lacks at the kind given. A field it has keeps its kind.
+/// Adds each field at the kind given. A field `target` has already was seen with that kind
+/// too.
 /// A field with a secret name stays a flag too: a client cannot sign in without a
 /// password. Only the name is kept; no capture ever fills its value.
 fn add_kinds<K: AsRef<str>>(
-    target: &mut Record<CliParamKind>,
+    target: &mut Record<CliParam>,
     fields: impl IntoIterator<Item = (K, CliParamKind)>,
 ) {
     for (key, kind) in fields {
         let key = key.as_ref();
-        if key.is_empty() || target.contains_key(key) {
+        if key.is_empty() {
             continue;
         }
-        target.insert(key.to_owned(), kind);
+        let seen = CliParam::seen_as(kind);
+        target
+            .entry(key.to_owned())
+            .and_modify(|known| known.see(seen))
+            .or_insert(seen);
     }
 }
 
@@ -1458,19 +1690,6 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -
     }
 }
 
-/// The effect of a command an older compiler stored, under [`effect_for`]'s rule. The
-/// older rule made a GET a write for a [`page_path`] too; such a write is a read again.
-/// `query` is the query names the record keeps: a call with one is no page path but for
-/// the names a router's page has, so a write a query value caused stays a write.
-pub fn stored_effect(method: &str, path: &str, query: &[&str], effect: CliEffect) -> CliEffect {
-    let routed = routed(path, query.iter().copied());
-    match method.to_uppercase().as_str() {
-        "HEAD" | "OPTIONS" => CliEffect::Read,
-        "GET" if effect == CliEffect::Write && page_path(path, query, routed) => CliEffect::Read,
-        _ => effect,
-    }
-}
-
 /// The fields of a captured request body.
 enum PostBody {
     Form(Vec<(String, String)>),
@@ -1479,34 +1698,45 @@ enum PostBody {
     Json(Vec<(String, Option<String>, CliParamKind)>),
     /// Its parts are no `name=value` pairs, and a file's bytes would read as names.
     Multipart,
-    /// Empty, or a body that is not a field map.
-    Other,
+    /// A body that is not a field map, and its type when it is JSON.
+    Other(Kinds),
+    Empty,
 }
 
-fn read_post(post: &str, headers: Option<&Record<String>>, kind: CallKind) -> PostBody {
-    if post.is_empty() {
-        return PostBody::Other;
-    }
-    let content_type = headers
+fn content_type(headers: Option<&Record<String>>) -> &str {
+    headers
         .into_iter()
         .flatten()
         .find(|(key, _)| key.to_lowercase() == "content-type")
-        .map_or("", |(_, value)| value.as_str());
+        .map_or("", |(_, value)| value.as_str())
+}
+
+fn read_post(post: &str, headers: Option<&Record<String>>, kind: CallKind) -> PostBody {
+    let content_type = content_type(headers);
     let is = |media: &str| {
         content_type
             .trim_start()
             .to_ascii_lowercase()
             .starts_with(media)
     };
+    // Also when the capture does not have the body: a file can be too large for it.
     if is("multipart/") {
         return PostBody::Multipart;
     }
+    if post.is_empty() {
+        return PostBody::Empty;
+    }
     // A page's form that is sent as plain text writes its values without any escape.
     if kind == CallKind::Form && is("text/plain") {
-        return PostBody::Other;
+        return PostBody::Other(Kinds::default());
     }
-    if content_type.contains("application/x-www-form-urlencoded")
-        || (!js_trim(post).starts_with('{') && post.contains('='))
+    // A form that does not say so. In a body that says it is something else, such as XML or
+    // a file, all before the first `=` would read as a name.
+    // shortcut: fields that a page sent as `text/plain` count as a form; keep the media type
+    // of a form too when a site needs it.
+    let may_be_form = is("text/plain") || media_type(content_type).is_none();
+    if content_type.contains(FORM)
+        || (may_be_form && !js_trim(post).starts_with(['{', '[']) && post.contains('='))
     {
         // `new URLSearchParams(text)` skips one leading "?".
         let pairs = post.strip_prefix('?').unwrap_or(post);
@@ -1523,8 +1753,36 @@ fn read_post(post: &str, headers: Option<&Record<String>>, kind: CallKind) -> Po
                 .map(|(key, raw)| (key.clone(), json_scalar_text(raw), json_kind(raw)))
                 .collect(),
         ),
-        None => PostBody::Other,
+        None => {
+            let says_json = media_type(content_type).is_some_and(|media| media.ends_with("json"));
+            // `12` in a plain text is a text, and in a body that says it is JSON a number.
+            let kinds = serde_json::from_str::<&RawValue>(post)
+                .map(json_kind)
+                .ok()
+                .filter(|kind| says_json || *kind == CliParamKind::Array)
+                .map_or_else(Kinds::default, Kinds::of);
+            PostBody::Other(kinds)
+        }
     }
+}
+
+/// The names of the parts of the multipart form `post`, and whether each is a file.
+fn upload_fields(post: &str) -> Vec<(String, bool)> {
+    static NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?im)^content-disposition:\s*form-data\s*;\s*name="([^"\r\n]+)"(\s*;\s*filename)?"#,
+        )
+        .expect("a valid pattern")
+    });
+    let boundary = post.lines().next().unwrap_or_default();
+    if !boundary.starts_with("--") {
+        return Vec::new();
+    }
+    // A part is its headers, an empty line and what was typed, which is not looked at.
+    post.split(&format!("\n{boundary}"))
+        .filter_map(|part| NAME_RE.captures(part.split_once("\r\n\r\n")?.0))
+        .map(|found| (found[1].to_owned(), found.get(2).is_some()))
+        .collect()
 }
 
 fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[&str]) {
@@ -1581,32 +1839,37 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
     cluster.raw_for_effect.push('\n');
     cluster.raw_for_effect.push_str(post);
     match read_post(post, headers, call.kind) {
-        PostBody::Multipart => cluster.multipart = true,
+        PostBody::Multipart => {
+            cluster.multipart = true;
+            for (name, file) in upload_fields(post) {
+                *cluster.upload_fields.entry(name).or_default() |= file;
+            }
+        }
         PostBody::Form(pairs) => add_fields(&mut cluster.form_body, pairs),
-        PostBody::Json(entries) => add_kinds(
-            &mut cluster.json_body,
-            entries.into_iter().map(|(key, _, kind)| (key, kind)),
-        ),
+        PostBody::Json(entries) => {
+            see_body(cluster, headers, Kinds::of(CliParamKind::Object));
+            add_kinds(
+                &mut cluster.json_body,
+                entries.into_iter().map(|(key, _, kind)| (key, kind)),
+            );
+        }
         // A body that is not a field map stays out of the flags.
-        PostBody::Other => {}
+        PostBody::Other(kinds) => see_body(cluster, headers, kinds),
+        PostBody::Empty => {}
     }
 }
 
-fn to_params(fields: &Record<CliParamKind>, required: bool) -> Record<CliParam> {
-    js_key_order(
-        fields
-            .iter()
-            .map(|(key, kind)| {
-                (
-                    key.clone(),
-                    CliParam {
-                        kind: *kind,
-                        required,
-                    },
-                )
-            })
-            .collect(),
-    )
+/// Notes the media type of a body with the JSON types `kinds`. One that names none is taken
+/// for JSON where it reads as JSON, and for bytes otherwise, as the standard of HTTP says.
+fn see_body(cluster: &mut Cluster, headers: Option<&Record<String>>, kinds: Kinds) {
+    let unnamed = if kinds.is_empty() {
+        "application/octet-stream"
+    } else {
+        JSON
+    };
+    let media = media_type(content_type(headers)).unwrap_or_else(|| unnamed.to_owned());
+    let known = cluster.body_types.entry(media).or_default();
+    *known = known.with(kinds);
 }
 
 /// The description of a command. A stream or a socket may have no status (0).
@@ -1625,10 +1888,7 @@ pub(crate) fn path_params(template: &str) -> Record<CliParam> {
             .filter_map(|found| found.get(1))
             .filter(|key| !secret_field(key.as_str()))
             .map(|key| {
-                let param = CliParam {
-                    kind: CliParamKind::String,
-                    required: true,
-                };
+                let param = CliParam::new(CliParamKind::String, true);
                 (key.as_str().to_owned(), param)
             })
             .collect(),
@@ -1816,24 +2076,16 @@ pub(crate) fn compile_shaped(
         used.insert(name.clone());
         let query: Vec<&str> = cluster.query.keys().map(String::as_str).collect();
         let page = page_path(&cluster.template, &query, !cluster.scripted);
-        let also_scripted = cluster.scripted && routed(&cluster.template, query.into_iter());
         let params = path_params(&cluster.template);
-        let json = to_params(&cluster.json_body, false);
-        let form = to_params(&cluster.form_body, false);
-        let body = if !json.is_empty() {
-            Some(CliBody {
-                json: Some(json),
-                form: None,
-            })
-        } else if !form.is_empty() {
-            Some(CliBody {
-                json: None,
-                form: Some(form),
-            })
-        } else {
-            None
+        let fields = |fields: Record<CliParam>| {
+            let fields = js_key_order(fields);
+            (!fields.is_empty()).then_some(fields)
         };
-        commands.push(CliCommand {
+        let body = CliBody {
+            json: fields(cluster.json_body),
+            form: fields(cluster.form_body),
+        };
+        let mut command = CliCommand {
             name,
             desc: observed(&cluster.method, cluster.count, cluster.last_status),
             effect: effect_for(
@@ -1845,24 +2097,28 @@ pub(crate) fn compile_shaped(
             ),
             method: cluster.method,
             path: cluster.template,
+            origin: Some(cluster.origin).filter(|origin| *origin != base),
             also_called: cluster.kind.is_open_ended() && cluster.answers,
-            also_scripted,
             multipart: cluster.multipart,
+            upload_fields: cluster.upload_fields,
+            body_types: BTreeMap::new(),
             kind: cluster.kind,
             messages: None,
             evidence_request_ids: cluster.ids,
             params,
-            query: to_params(&cluster.query, false),
+            query: js_key_order(cluster.query),
             fixed_headers: (cluster.xhr && !cluster.header_flags.contains_key(REQUESTED_WITH))
                 .then(|| (REQUESTED_WITH.to_owned(), XHR.to_owned()))
                 .into_iter()
                 .collect(),
-            headers: to_params(&cluster.header_flags, false),
-            body,
+            headers: js_key_order(cluster.header_flags),
+            body: Some(body).filter(|body| *body != CliBody::default()),
             session_headers: cluster.session_headers.into_iter().collect(),
             response_pointers: cluster.pointers,
             extract: None,
-        });
+        };
+        command.set_body_types(cluster.body_types);
+        commands.push(command);
     }
 
     let data = CliData {
@@ -1883,6 +2139,50 @@ pub(crate) fn form_fields(command: &CliCommand) -> Option<&Record<CliParam>> {
     command.body.as_ref()?.form.as_ref()
 }
 
+/// The body a call sends. A command that pages called with JSON and with a form takes both,
+/// and one call sends one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+    Json,
+    Form,
+}
+
+/// The body a call of `command` with `inputs` sends: the form when a flag was given that
+/// only the form has, and JSON when it has both and no flag tells. `Err` when the flags
+/// given are of both.
+pub fn body_kind(
+    command: &CliCommand,
+    inputs: &Record<String>,
+) -> Result<Option<BodyKind>, String> {
+    let (json, form) = (json_fields(command), form_fields(command));
+    let some = |fields: Option<&Record<CliParam>>| fields.is_some_and(|fields| !fields.is_empty());
+    if !(some(json) && some(form)) {
+        let form = some(form).then_some(BodyKind::Form);
+        return Ok(some(json).then_some(BodyKind::Json).or(form));
+    }
+    // A name that the URL or a header has too says nothing of the body.
+    let elsewhere = |name: &String| {
+        [&command.params, &command.query, &command.headers]
+            .iter()
+            .any(|flags| flags.contains_key(name))
+    };
+    let only = |of: Option<&Record<CliParam>>, not: Option<&Record<CliParam>>| {
+        let given = |name: &&String| inputs.get(*name).is_some_and(|value| !value.is_empty());
+        of.into_iter()
+            .flat_map(|fields| fields.keys())
+            .filter(given)
+            .find(|name| !elsewhere(name) && !not.is_some_and(|fields| fields.contains_key(*name)))
+            .cloned()
+    };
+    match (only(json, form), only(form, json)) {
+        (Some(json), Some(form)) => Err(format!(
+            "{json} goes into a JSON body and {form} into a form, and one call sends one body. Give the flags of one of them."
+        )),
+        (None, Some(_)) => Ok(Some(BodyKind::Form)),
+        _ => Ok(Some(BodyKind::Json)),
+    }
+}
+
 fn flag_lines(command: &CliCommand) -> Vec<String> {
     let groups = [
         ("path", Some(&command.params)),
@@ -1895,7 +2195,7 @@ fn flag_lines(command: &CliCommand) -> Vec<String> {
     for (prefix, fields) in groups {
         for (name, param) in fields.into_iter().flatten() {
             let required = if param.required { " required" } else { "" };
-            lines.push(format!("  --{name} {}{required} {prefix}", param.kind));
+            lines.push(format!("  --{name} {}{required} {prefix}", param.seen()));
         }
     }
     lines
@@ -1997,14 +2297,25 @@ pub fn captured_flag_values(command: &CliCommand, calls: &[CapturedFlagSource]) 
                 }
             }
             PostBody::Json(entries) => {
-                for (key, value, _) in entries {
-                    if let Some(value) = value {
+                for (key, value, kind) in entries {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let field = json_fields(command).and_then(|fields| fields.get(&key));
+                    let read = field.and_then(|field| field.json_value(&value));
+                    // A text that would go out as another type says that it is one.
+                    let typed = kind == CliParamKind::String
+                        && field.is_some_and(|field| !field.has_one_type())
+                        && read.is_some_and(|value| !value.is_string());
+                    if typed {
+                        take(&key, &format!("\"{value}\""));
+                    } else {
                         take(&key, &value);
                     }
                 }
             }
             // A body that is not a field map adds no example values.
-            PostBody::Multipart | PostBody::Other => {}
+            PostBody::Multipart | PostBody::Other(_) | PostBody::Empty => {}
         }
     }
     js_key_order(out)
@@ -2057,7 +2368,12 @@ pub fn describe_cli(data: &CliData, command_name: Option<&str>) -> String {
     }
     for command in commands {
         lines.push(command.name.clone());
-        lines.push(format!("  {} {}", command.method, command.path));
+        lines.push(format!(
+            "  {} {}{}",
+            command.method,
+            command.base_url(""),
+            command.path
+        ));
         if !command.kind.is_call() {
             lines.push(format!("  kind: {}", command.kind));
         }
@@ -2250,6 +2566,11 @@ fn before_variable(literal: &str, variable: &str) -> String {
     format!("{}\"${variable}\"", single_quoted(literal))
 }
 
+/// Whether a flag of a JSON body is a text and nothing else.
+fn is_text(param: &CliParam) -> bool {
+    param.has_one_type() && param.kind == CliParamKind::String
+}
+
 /// The JSON object of `fields` as one `sh` word. A text value stands in the quotes of its
 /// JSON text, every other flag takes a complete JSON value.
 fn json_word(fields: &Record<CliParam>, variables: &Record<String>) -> String {
@@ -2257,10 +2578,7 @@ fn json_word(fields: &Record<CliParam>, variables: &Record<String>) -> String {
     let mut literal = String::from("{");
     for (at, (name, param)) in fields.iter().enumerate() {
         let comma = if at == 0 { "" } else { "," };
-        let quote = match param.kind {
-            CliParamKind::String => "\"",
-            _ => "",
-        };
+        let quote = if is_text(param) { "\"" } else { "" };
         // The name as JSON writes it: a quote or a line break in it is escaped.
         let key = Value::from(name.as_str());
         literal.push_str(&format!("{comma}{key}:{quote}"));
@@ -2281,7 +2599,7 @@ pub fn export_curl(data: &CliData) -> String {
             .to_owned(),
     ];
     let mut json_params = data.commands.iter().filter_map(json_fields).flatten();
-    if json_params.any(|(_, param)| param.kind == CliParamKind::String) {
+    if json_params.any(|(_, param)| is_text(param)) {
         lines.push(
             r#"# Escape the value of a JSON text field: \" for a double quote, \\ for a backslash, \n for a line break."#
                 .to_owned(),
@@ -2317,25 +2635,32 @@ pub fn export_curl(data: &CliData) -> String {
             .collect::<Vec<_>>()
             .join("&");
         let question = if query.is_empty() { "" } else { "?" };
-        let url = format!("$BASE{path}{question}{query}");
+        let base = match &command.origin {
+            Some(origin) => url_text(origin),
+            None => "$BASE".to_owned(),
+        };
+        let url = format!("{base}{path}{question}{query}");
         let json = json_fields(command).filter(|fields| !fields.is_empty());
-        let form = form_fields(command).filter(|fields| !fields.is_empty());
-        let extra = if let Some(json) = json {
-            format!(
-                " -H 'content-type: application/json' --data {}",
+        // curl encodes each value, so a `&` or a `+` in one stays part of it.
+        let form: String = form_fields(command)
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+            .map(|name| {
+                let field = format!("{}=", encode_uri_component(name));
+                let word = before_variable(&field, &variables[name]);
+                format!(" --data-urlencode {word}")
+            })
+            .collect();
+        let extra = match json {
+            Some(json) => format!(
+                " -H {} --data {}",
+                single_quoted(&format!(
+                    "content-type: {}",
+                    command.content_type(BodyKind::Json)
+                )),
                 json_word(json, &variables)
-            )
-        } else if let Some(form) = form {
-            // curl encodes each value, so a `&` or a `+` in one stays part of it.
-            form.keys()
-                .map(|name| {
-                    let field = format!("{}=", encode_uri_component(name));
-                    let word = before_variable(&field, &variables[name]);
-                    format!(" --data-urlencode {word}")
-                })
-                .collect()
-        } else {
-            String::new()
+            ),
+            None => form.clone(),
         };
         // A fixed header goes out as it is, a header flag as the header of its name.
         let headers: String = command
@@ -2351,8 +2676,12 @@ pub fn export_curl(data: &CliData) -> String {
             .map(|word| format!(" -H {word}"))
             .collect();
         lines.push(comment_safe(&format!(
-            "# {}  {} {}  {}",
-            command.name, command.method, command.path, command.effect
+            "# {}  {} {}{}  {}",
+            command.name,
+            command.method,
+            command.base_url(""),
+            command.path,
+            command.effect
         )));
         if let Some(extract) = &command.extract {
             let names: Vec<&str> = extract.fields.iter().map(|f| f.name.as_str()).collect();
@@ -2362,6 +2691,30 @@ pub fn export_curl(data: &CliData) -> String {
                 names.join(", ")
             )));
             lines.push(comment_safe(&format!("# selector: {}", extract.selector)));
+        }
+        let several: Vec<&str> = json
+            .into_iter()
+            .flatten()
+            .filter(|(_, param)| !param.has_one_type())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !several.is_empty() {
+            lines.push(comment_safe(&format!(
+                "# Give a whole JSON value (12, \"text\", null) for: {}",
+                several.join(", ")
+            )));
+        }
+        if json.is_some() && !form.is_empty() {
+            lines.push(comment_safe(&format!(
+                "# It takes a form too. In place of the content type and --data:{form}"
+            )));
+        }
+        for (media, kinds) in command.sent_as() {
+            if json.is_none() || !kinds.has(CliParamKind::Object) {
+                lines.push(format!(
+                    "# Pages sent a body without named fields. Add it with -H 'content-type: {media}' --data-binary."
+                ));
+            }
         }
         if command.multipart_only() {
             lines.push("# It sends a multipart form. Add each field with -F.".to_owned());
@@ -2387,9 +2740,15 @@ pub fn export_curl(data: &CliData) -> String {
             true => "url_encode && ",
             false => "",
         };
+        // With `-X HEAD` curl waits for the body that a HEAD never gets, and fails. It takes
+        // no body to send beside `--head`.
+        let method = if command.method.eq_ignore_ascii_case("HEAD") && extra.is_empty() {
+            "--head".to_owned()
+        } else {
+            format!("-X {}", command.method)
+        };
         lines.push(format!(
-            "{guard}curl -sS{unbuffered} -A \"$UA\" -X {} \"{url}\"{headers}{extra}",
-            command.method
+            "{guard}curl -sS{unbuffered} -A \"$UA\" {method} \"{url}\"{headers}{extra}"
         ));
         lines.push(String::new());
     }
@@ -2433,8 +2792,14 @@ fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 /// the JSON number its text writes (a decimal too) and a bool flag as `true` or
 /// `false`. Text that does not read as its kind goes out as it was. `007` stays a
 /// string that way, since JSON has no such number.
-fn json_field(kind: CliParamKind, text: &str) -> Value {
+fn json_field(param: &CliParam, text: &str) -> Value {
+    if !param.has_one_type() {
+        let value = param.json_value(text);
+        return value.unwrap_or_else(|| Value::String(text.to_owned()));
+    }
+    let kind = param.kind;
     match kind {
+        CliParamKind::Null => Value::Null,
         CliParamKind::String => Value::String(text.to_owned()),
         CliParamKind::Object | CliParamKind::Array => serde_json::from_str(text)
             .ok()
@@ -2471,6 +2836,7 @@ pub fn build_cli_request(
         let value = input(name).ok_or_else(|| missing(name))?;
         path = path.replace(&format!("{{{name}}}"), &encode_uri_component(value));
     }
+    let base_url = command.base_url(base_url);
     let base = if base_url.ends_with('/') {
         base_url.to_owned()
     } else {
@@ -2504,31 +2870,32 @@ pub fn build_cli_request(
         }
         Ok(payload)
     };
-    let json = json_fields(command).filter(|fields| !fields.is_empty());
-    let form = form_fields(command).filter(|fields| !fields.is_empty());
     let mut body = None;
-    if let Some(json) = json {
-        let payload: Record<Value> = js_key_order(filled(json)?)
-            .into_iter()
-            .map(|(name, text)| {
-                let kind = json
-                    .get(&name)
-                    .map_or(CliParamKind::String, |param| param.kind);
-                (name, json_field(kind, &text))
-            })
-            .collect();
-        if !payload.is_empty() {
-            body = serde_json::to_string(&payload).ok();
+    match body_kind(command, inputs)? {
+        Some(BodyKind::Json) => {
+            let json = json_fields(command).cloned().unwrap_or_default();
+            let payload: Record<Value> = js_key_order(filled(&json)?)
+                .into_iter()
+                .map(|(name, text)| {
+                    let value = json_field(&json[&name], &text);
+                    (name, value)
+                })
+                .collect();
+            if !payload.is_empty() {
+                body = serde_json::to_string(&payload).ok();
+            }
         }
-    } else if let Some(form) = form {
-        let payload = filled(form)?;
-        if !payload.is_empty() {
-            body = Some(
-                form_urlencoded::Serializer::new(String::new())
-                    .extend_pairs(&payload)
-                    .finish(),
-            );
+        Some(BodyKind::Form) => {
+            let payload = filled(&form_fields(command).cloned().unwrap_or_default())?;
+            if !payload.is_empty() {
+                body = Some(
+                    form_urlencoded::Serializer::new(String::new())
+                        .extend_pairs(&payload)
+                        .finish(),
+                );
+            }
         }
+        None => {}
     }
     // A header flag goes out as the request header of its name. A line break in its
     // value would start a header of its own.
@@ -2902,7 +3269,7 @@ mod tests {
     }
 
     fn param(kind: CliParamKind, required: bool) -> CliParam {
-        CliParam { kind, required }
+        CliParam::new(kind, required)
     }
 
     fn optional(kind: CliParamKind) -> CliParam {
@@ -2924,6 +3291,7 @@ mod tests {
             desc: "d".to_owned(),
             method: method.to_owned(),
             path: path.to_owned(),
+            origin: None,
             effect: if method == "GET" {
                 CliEffect::Read
             } else {
@@ -2940,8 +3308,9 @@ mod tests {
             kind: CallKind::Call,
             messages: None,
             also_called: false,
-            also_scripted: false,
             multipart: false,
+            upload_fields: Record::new(),
+            body_types: BTreeMap::new(),
         }
     }
 
@@ -3293,6 +3662,144 @@ mod tests {
         );
         assert!(parts);
         assert!(script.contains("Add each field with -F"), "{script}");
+    }
+
+    /// What a saved command says of a POST of `body` with `content_type`: its fields, the
+    /// media types of its body and the names of its upload.
+    fn saved_body(calls: &[(Option<&str>, &str)]) -> [Value; 3] {
+        let calls: Vec<CapturedCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(at, (content_type, body))| CapturedCall {
+                request_headers: content_type.map(|value| strings([("Content-Type", value)])),
+                ..post(&at.to_string(), "https://shop.example/api/items", body)
+            })
+            .collect();
+        let saved = serde_json::to_value(&compile(&calls).commands[0]).expect("serializes");
+        assert!(!saved.to_string().contains("harbor"), "{saved}");
+        ["body", "bodyTypes", "uploadFields"].map(|key| saved[key].clone())
+    }
+
+    #[rstest]
+    #[case::text(Some("Text/Plain;charset=UTF-8"), "harbor", json!({ "text/plain": [] }))]
+    #[case::number_as_text(Some("text/plain"), "12", json!({ "text/plain": [] }))]
+    #[case::list(Some("application/json"), r#"[{"harbor":1}]"#, json!({ "application/json": ["array"] }))]
+    #[case::list_as_text(Some("text/plain"), "[1]", json!({ "text/plain": ["array"] }))]
+    #[case::list_without_a_type(None, "[1]", json!({ "application/json": ["array"] }))]
+    #[case::one_value(Some("application/json"), r#""harbor=1""#, json!({ "application/json": ["string"] }))]
+    #[case::no_field(Some("application/json"), "{}", json!({ "application/json": ["object"] }))]
+    #[case::file(Some("application/octet-stream"), "harbor=1", json!({ "application/octet-stream": [] }))]
+    #[case::xml(Some("application/xml"), r#"<harbor id="1"/>"#, json!({ "application/xml": [] }))]
+    #[case::bytes_without_a_type(None, "harbor", json!({ "application/octet-stream": [] }))]
+    #[case::no_media_type(Some("x'; harbor"), "[1]", json!({ "application/json": ["array"] }))]
+    fn a_body_that_is_no_set_of_fields_keeps_its_media_type(
+        #[case] content_type: Option<&str>,
+        #[case] body: &str,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            saved_body(&[(content_type, body)]),
+            [Value::Null, expected, Value::Null]
+        );
+    }
+
+    #[test]
+    fn json_fields_keep_the_media_type_they_were_sent_as() {
+        let types = |calls: &[(Option<&str>, &str)]| {
+            let [body, types, _] = saved_body(calls);
+            assert_eq!(body["json"]["a"]["kind"], "int");
+            types
+        };
+        let fields = r#"{"a":1}"#;
+        let usual = (Some("application/json; charset=utf-8"), fields);
+        let other = (Some("application/vnd.api+json"), fields);
+        assert_eq!(
+            types(&[other]),
+            json!({ "application/vnd.api+json": ["object"] })
+        );
+        assert_eq!(
+            types(&[other, usual, (Some("text/plain"), "[1]")]),
+            json!({
+                "application/json": ["object"], "application/vnd.api+json": ["object"],
+                "text/plain": ["array"]
+            })
+        );
+        // Nothing new is said of the body that nearly every site sends.
+        assert_eq!(types(&[usual, (None, fields)]), Value::Null);
+        assert_eq!(saved_body(&[(None, "a=1")])[1], Value::Null);
+    }
+
+    #[test]
+    fn an_upload_keeps_the_names_of_its_fields_and_nothing_of_what_was_sent() {
+        let form = Some("multipart/form-data; boundary=x");
+        let part = |head: &str, content: &str| {
+            format!("--x\r\nContent-Disposition: form-data; {head}\r\n\r\n{content}\r\n")
+        };
+        let fake = "harbor\r\n\r\ncontent-disposition: form-data; name=\"harbor\"";
+        let sent = [
+            part("name=\"title\"", fake),
+            part(
+                "name=\"file\"; filename=\"harbor.png\"\r\nContent-Type: image/png",
+                "harbor",
+            ),
+            part("name=\"\"", "harbor"),
+            part("filename=\"harbor\"", "harbor"),
+            "--x--\r\n".to_owned(),
+        ]
+        .concat();
+        assert_eq!(
+            saved_body(&[(form, &sent)]),
+            [
+                Value::Null,
+                Value::Null,
+                json!({ "title": false, "file": true })
+            ]
+        );
+        // The capture does not have every upload.
+        assert_eq!(
+            saved_body(&[(form, "")]),
+            [Value::Null, Value::Null, Value::Null]
+        );
+    }
+
+    #[test]
+    fn a_saved_media_type_that_is_none_does_not_load() {
+        let mut saved = serde_json::to_value(command("a", "POST", "/a")).expect("serializes");
+        saved["bodyTypes"] = json!({ "text/plain": ["array"], "a/b' $(id)": [], "a\nb: c": [] });
+        let read: CliCommand = serde_json::from_value(saved).expect("reads");
+        let read = serde_json::to_value(read).expect("serializes");
+        assert_eq!(read["bodyTypes"], json!({ "text/plain": ["array"] }));
+    }
+
+    #[test]
+    fn a_curl_script_sends_and_names_what_the_pages_sent() {
+        let script = |calls: &[(&str, &str)]| {
+            let calls: Vec<CapturedCall> = calls
+                .iter()
+                .map(|(content_type, body)| CapturedCall {
+                    request_headers: Some(strings([("Content-Type", content_type)])),
+                    ..post("1", "https://shop.example/api/items", body)
+                })
+                .collect();
+            export_curl(&compile(&calls))
+        };
+        let other = script(&[("application/vnd.api+json", r#"{"a":1}"#)]);
+        assert!(
+            other.contains("-H 'content-type: application/vnd.api+json' --data"),
+            "{other}"
+        );
+        assert!(!other.contains("--data-binary"), "{other}");
+        let list = script(&[("text/plain", "[1]"), ("application/json", r#"{"a":1}"#)]);
+        assert!(
+            list.contains("-H 'content-type: application/json' --data"),
+            "{list}"
+        );
+        assert!(
+            list.contains(
+                "without named fields. Add it with -H 'content-type: text/plain' --data-binary."
+            ),
+            "{list}"
+        );
     }
 
     #[test]
@@ -4421,9 +4928,62 @@ mod tests {
         );
         assert_eq!(data.base_url, "https://a.example");
         assert_eq!(paths(&data), ["/x", "/y"]);
+        let origins: Vec<_> = data.commands.iter().map(|c| c.origin.as_deref()).collect();
+        assert_eq!(origins, [None, Some("https://b.example:8443")]);
 
         let empty = compile(&[]);
         assert_eq!((empty.site.as_str(), empty.base_url.as_str()), ("site", ""));
+    }
+
+    /// A page calls the API of another host, or two tabs are open: a command goes where it
+    /// was captured and nowhere else.
+    #[test]
+    fn a_command_of_another_origin_goes_to_its_own() {
+        let data = compile(&[
+            call("1", "https://shop.example/api/cart"),
+            post(
+                "2",
+                "https://api.other.example:8443/v1/users/7?a=1",
+                r#"{"n":1}"#,
+            ),
+        ]);
+        let other = "https://api.other.example:8443";
+        let built = |at: usize, inputs: &Record<String>| {
+            build_cli_request(&data.base_url, &data.commands[at], inputs).map(|built| built.url)
+        };
+        assert_eq!(
+            built(0, &Record::new()),
+            Ok("https://shop.example/api/cart".to_owned())
+        );
+        assert_eq!(
+            built(1, &strings([("id0", "9"), ("a", "2")])),
+            Ok(format!("{other}/v1/users/9?a=2"))
+        );
+        let described = describe_cli(&data, None);
+        assert!(
+            described.contains("  GET /api/cart\n")
+                && described.contains(&format!("  POST {other}/v1/users/{{id0}}\n")),
+            "{described}"
+        );
+        // BASE is of the first origin. The other line has its own address in it.
+        let script = export_curl(&data);
+        assert!(
+            script.contains(&format!("  POST {other}/v1/users/{{id0}}  ")),
+            "{script}"
+        );
+        let (sent, _) = curl_arguments(&script, &[("flag_id0", "9"), ("flag_n", "1")]);
+        for url in [
+            "https://shop.example/api/cart".to_owned(),
+            format!("{other}/v1/users/9?a="),
+        ] {
+            assert!(sent.contains(&url), "{url}: {sent:?}");
+        }
+        // A CLI of one origin says nothing of it, as before.
+        let saved = serde_json::to_value(&data).expect("writes");
+        assert_eq!(saved["commands"][0].get("origin"), None);
+        assert_eq!(saved["commands"][1]["origin"], other);
+        let read: CliData = serde_json::from_value(saved).expect("reads back");
+        assert_eq!(read, data);
     }
 
     #[test]
@@ -4703,6 +5263,35 @@ mod tests {
             ("https://t.test/users/14/files/file03", item),
         ];
         assert_eq!(compiled_paths(&urls), ["/users/{id0}/files/{id1}"]);
+    }
+
+    #[test]
+    fn a_path_with_two_values_folds_both() {
+        let item = r#"{"id":1,"name":"n"}"#;
+        let urls: Vec<String> = ["north-gate", "south-gate", "west-gate"]
+            .iter()
+            .flat_map(|shop| {
+                ["red-hat", "blue-hat", "old-hat"]
+                    .map(|name| format!("https://t.test/shops/{shop}/items/{name}"))
+            })
+            .collect();
+        let calls: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), item)).collect();
+        assert_eq!(compiled_paths(&calls), ["/shops/{id0}/items/{id1}"]);
+        // One answer of another shape at a folded path keeps no sibling from folding.
+        for other in [r#"{"id":1,"name":"n","owner":null}"#, r#"{"a":"b","c":2}"#] {
+            let mut calls = calls.clone();
+            calls.push(("https://t.test/shops/12/items/red-hat", other));
+            assert_eq!(
+                compiled_paths(&calls),
+                ["/shops/{id0}/items/{id1}"],
+                "{other}"
+            );
+        }
+        // Too few of the second value: it stays.
+        assert_eq!(
+            compiled_paths(&[calls[0], calls[3], calls[6]]),
+            ["/shops/{id0}/items/red-hat"]
+        );
     }
 
     #[test]
@@ -5062,6 +5651,194 @@ mod tests {
         assert!(json.values().all(|param| !param.required));
     }
 
+    /// The kind, the types and the text of a JSON field after calls that sent `values`.
+    fn seen_with(values: &[&str]) -> (CliParam, String) {
+        let calls: Vec<CapturedCall> = values
+            .iter()
+            .enumerate()
+            .map(|(n, value)| {
+                let body = format!(r#"{{"f":{value}}}"#);
+                post(&n.to_string(), "https://t.example/k", &body)
+            })
+            .collect();
+        let command = compile(&calls).commands.remove(0);
+        let field = json_fields(&command).expect("json body")["f"];
+        (field, field.seen().to_string())
+    }
+
+    #[test]
+    fn a_field_keeps_every_type_it_was_seen_with_in_any_order() {
+        for (values, kind, seen) in [
+            (&["1"][..], CliParamKind::Int, "int"),
+            (&["null", "12"], CliParamKind::Int, "int|null"),
+            (&["12", "null", "13"], CliParamKind::Int, "int|null"),
+            (&["null", r#"{"a":1}"#], CliParamKind::Object, "object|null"),
+            (&["1", r#""abc""#], CliParamKind::Int, "string|int"),
+            (&[r#""abc""#, "1"], CliParamKind::String, "string|int"),
+            (
+                &["null", "true", "[1]"],
+                CliParamKind::Bool,
+                "bool|array|null",
+            ),
+            (&["null", "null"], CliParamKind::String, "null"),
+        ] {
+            let (field, said) = seen_with(values);
+            assert_eq!((field.kind, said.as_str()), (kind, seen), "{values:?}");
+        }
+        // Of a query and of a form the text tells.
+        let data = compile(&[
+            post("1", "https://t.example/k?page=2", "size=1"),
+            post("2", "https://t.example/k?page=last", "size=big"),
+        ]);
+        let command = &data.commands[0];
+        assert_eq!(command.query["page"].seen().to_string(), "string|int");
+        let form = form_fields(command).expect("a form");
+        assert_eq!(form["size"].seen().to_string(), "string|int");
+    }
+
+    #[test]
+    fn a_field_of_several_types_goes_out_at_the_type_of_the_value_given() {
+        for (values, text, sent) in [
+            (&["null", "12"][..], "12", "12"),
+            (&["null", "12"], "null", "null"),
+            (&["null", r#"{"a":1}"#], r#"{"a":2}"#, r#"{"a":2}"#),
+            (&["1", r#""abc""#], "7", "7"),
+            (&["1", r#""abc""#], "abc", r#""abc""#),
+            (&["1", r#""abc""#], "true", r#""true""#),
+            (&["1", r#""abc""#], " 7", r#"" 7""#),
+            // Quotes say that it is a text, where it would read as another type.
+            (&["1", r#""abc""#], r#""7""#, r#""7""#),
+            (&["1", r#""abc""#], r#""a b""#, r#""\"a b\"""#),
+            // As a number it would lose its last digits.
+            (
+                &["1", r#""abc""#],
+                "123456789012345678901234",
+                r#""123456789012345678901234""#,
+            ),
+            (
+                &["1", r#""abc""#],
+                r#""123456789012345678901234""#,
+                r#""123456789012345678901234""#,
+            ),
+            (&["1", r#""abc""#], "-1.50", "-1.5"),
+            (&[r#""abc""#, "null"], "null", "null"),
+            (&[r#""abc""#, "null"], "7", r#""7""#),
+            // Only null was seen, which says nothing of the type.
+            (&["null"], "12", "12"),
+            (&["null"], "abc", r#""abc""#),
+            (&["null"], "[1]", "[1]"),
+        ] {
+            let command = {
+                let calls: Vec<CapturedCall> = values
+                    .iter()
+                    .map(|value| post(value, "https://t.example/k", &format!(r#"{{"f":{value}}}"#)))
+                    .collect();
+                compile(&calls).commands.remove(0)
+            };
+            let built = build_cli_request("https://t.example", &command, &strings([("f", text)]));
+            assert_eq!(
+                built.expect("builds").body,
+                Some(format!(r#"{{"f":{sent}}}"#)),
+                "{values:?} {text}"
+            );
+        }
+        // Neither a number nor null: the caller of an export hears of it.
+        assert_eq!(seen_with(&["null", "12"]).0.json_value("abc"), None);
+    }
+
+    #[test]
+    fn the_curl_line_takes_a_whole_json_value_for_a_field_of_several_types() {
+        let data = compile(&[
+            post("1", "https://t.example/k", r#"{"parent":null,"name":"a"}"#),
+            post("2", "https://t.example/k", r#"{"parent":12,"name":"b"}"#),
+        ]);
+        let script = export_curl(&data);
+        assert!(
+            script.contains(r#"--data '{"parent":'"$flag_parent"',"name":"'"$flag_name"'"}'"#),
+            "{script}"
+        );
+        assert!(
+            script.contains("# Give a whole JSON value (12, \"text\", null) for: parent\n"),
+            "{script}"
+        );
+        // The value a capture fills a flag with reads back as the type it had.
+        let filled = |values: [&str; 2]| {
+            let body = |value: &str| format!(r#"{{"f":{value}}}"#);
+            let calls = values.map(|value| post(value, "https://t.example/k", &body(value)));
+            let command = compile(&calls).commands.remove(0);
+            let source = CapturedFlagSource {
+                url: "https://t.example/k".to_owned(),
+                request_post_data: Some(body(values[0])),
+                request_headers: None,
+            };
+            let inputs = captured_flag_values(&command, &[source]);
+            let built = build_cli_request("https://t.example", &command, &inputs).expect("builds");
+            assert_eq!(built.body, Some(body(values[0])));
+            inputs["f"].clone()
+        };
+        assert_eq!(filled([r#""12""#, "7"]), r#""12""#);
+        assert_eq!(filled([r#""ab""#, "7"]), "ab");
+        assert_eq!(filled(["7", r#""ab""#]), "7");
+    }
+
+    /// Pages sent the same address JSON from a script and a form of their own.
+    #[test]
+    fn a_command_with_two_bodies_sends_the_one_its_flags_are_of() {
+        let data = compile(&[
+            post(
+                "1",
+                "https://t.example/login?next=/",
+                r#"{"username":"a","keep":true}"#,
+            ),
+            post("2", "https://t.example/login", "user=a&pass=b&keep=1"),
+        ]);
+        let command = &data.commands[0];
+        let sent = |inputs: &[(&str, &str)]| {
+            let inputs = inputs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            let kind = body_kind(command, &inputs)?;
+            let body = build_cli_request("https://t.example", command, &inputs)?.body;
+            Ok::<_, String>((kind.map(|kind| command.content_type(kind)), body))
+        };
+        let (json, form) = (
+            Some("application/json"),
+            Some("application/x-www-form-urlencoded"),
+        );
+        for (inputs, kind, body) in [
+            (&[("username", "a")][..], json, Some(r#"{"username":"a"}"#)),
+            (&[("user", "a"), ("pass", "b")], form, Some("user=a&pass=b")),
+            (&[("user", "a"), ("keep", "1")], form, Some("user=a&keep=1")),
+            (&[("keep", "true")], json, Some(r#"{"keep":true}"#)),
+            (&[("next", "/x"), ("pass", "b")], form, Some("pass=b")),
+            (&[("next", "/x")], json, None),
+        ] {
+            assert_eq!(
+                sent(inputs),
+                Ok((kind, body.map(str::to_owned))),
+                "{inputs:?}"
+            );
+        }
+        let refused = sent(&[("username", "a"), ("pass", "b")]).expect_err("flags of both");
+        assert_eq!(
+            refused,
+            "username goes into a JSON body and pass into a form, and one call sends one body. Give the flags of one of them."
+        );
+        let script = export_curl(&data);
+        assert!(
+            script.contains(r#"# It takes a form too. In place of the content type and --data: --data-urlencode 'user='"$flag_user" --data-urlencode 'pass='"$flag_pass" "#),
+            "{script}"
+        );
+        // A list is no form, whatever its texts hold.
+        let list = compile(&[post(
+            "3",
+            "https://t.example/log",
+            r#"[{"url":"/x?a=1&b=2"}]"#,
+        )]);
+        assert_eq!(list.commands[0].body, None);
+    }
+
     #[test]
     fn json_body_flag_keeps_the_captured_type_so_a_quoted_number_stays_a_string() {
         let data = compile(&[post(
@@ -5102,6 +5879,23 @@ mod tests {
             built.body.as_deref(),
             Some(r#"{"zip":"01234","count":7,"done":true}"#)
         );
+    }
+
+    #[test]
+    fn digits_with_a_zero_in_front_are_a_string() {
+        let sent = "zip=01234&phone=01012345678&low=-07&page=0&n=10&down=-5";
+        let expected = record([
+            ("zip", optional(CliParamKind::String)),
+            ("phone", optional(CliParamKind::String)),
+            ("low", optional(CliParamKind::String)),
+            ("page", optional(CliParamKind::Int)),
+            ("n", optional(CliParamKind::Int)),
+            ("down", optional(CliParamKind::Int)),
+        ]);
+        let url = format!("https://t.example/f?{sent}");
+        let command = compile(&[post("f", &url, sent)]).commands.remove(0);
+        assert_eq!(command.query, expected);
+        assert_eq!(command.body.expect("a body").form, Some(expected));
     }
 
     #[test]
@@ -5332,56 +6126,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_read_method_write_is_judged_again_by_the_method() {
-        let (read, write) = (CliEffect::Read, CliEffect::Write);
-        let page = "/_next/data/b1/portfolio/create.json";
-        assert_eq!(stored_effect("GET", page, &[], write), read);
-        assert_eq!(stored_effect("GET", "/portfolio/create", &[], write), read);
-        assert_eq!(stored_effect("HEAD", "/x", &[], write), read);
-        assert_eq!(stored_effect("GET", "/users/delete", &[], write), write);
-        assert_eq!(
-            stored_effect("GET", "/subscription/cancel", &[], write),
-            write
-        );
-        assert_eq!(
-            stored_effect("GET", "/_next/data/b1/logout.json", &[], write),
-            write
-        );
-        // No word in the path: a query value or a mutation made it a write.
-        assert_eq!(stored_effect("GET", "/search", &[], write), write);
-        assert_eq!(
-            stored_effect("POST", "/portfolio/create", &[], write),
-            write
-        );
-        assert_eq!(stored_effect("GET", "/x", &[], read), read);
-        // A query name kept on the record: the write may have come from the query.
-        assert_eq!(
-            stored_effect("GET", "/profile/update", &["email"], write),
-            write
-        );
-        assert_eq!(stored_effect("GET", "/profile/update", &[], write), read);
-        // A page word reads only as the last segment.
-        assert_eq!(stored_effect("GET", "/cart/add/{id0}", &[], write), write);
-        assert_eq!(stored_effect("GET", "/cart/{id0}/add", &[], write), write);
-        assert_eq!(stored_effect("GET", "/posts/{id0}/edit", &[], write), read);
-        // The router's mark says that the record is of a page.
-        assert_eq!(stored_effect("GET", "/login", &["_rsc"], write), read);
-        assert_eq!(
-            stored_effect("GET", "/login", &["_rsc", "next"], write),
-            read
-        );
-        assert_eq!(
-            stored_effect("GET", "/login", &["_rsc", "code"], write),
-            write
-        );
-        assert_eq!(stored_effect("GET", "/login", &["next"], write), write);
-        assert_eq!(stored_effect("GET", "/login", &[], write), write);
-        assert_eq!(stored_effect("GET", "/logout", &["_rsc"], write), write);
-        let next = "/_next/data/{id0}/portfolio/create.json";
-        assert_eq!(stored_effect("GET", next, &[], write), read);
-    }
-
-    #[test]
     fn a_command_without_evidence_prints_no_evidence_line() {
         let mut data = compile(&[call("e", "https://t.example/x")]);
         data.commands[0].evidence_request_ids.clear();
@@ -5597,6 +6341,29 @@ get-search\n  GET /search\n  effect: read\n  extract: li.row  limit 3\n    title
             "",
         ];
         assert_eq!(export_curl(&shop()), expected.join("\n"));
+    }
+
+    #[test]
+    fn curl_export_asks_for_no_body_of_a_head_call() {
+        let call = |method: &str, url: &str| CapturedCall {
+            request_id: "1".to_owned(),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            ..CapturedCall::default()
+        };
+        let script = export_curl(&compile(&[
+            call("HEAD", "https://a.test/api/ping"),
+            call("HEAD", "https://a.test/api/files?name=a"),
+            call("GET", "https://a.test/api/items"),
+        ]));
+        for line in [
+            r#"curl -sS -A "$UA" --head "$BASE/api/ping""#,
+            r#"--head "$BASE/api/files?name="#,
+            r#"curl -sS -A "$UA" -X GET "$BASE/api/items""#,
+        ] {
+            assert!(script.contains(line), "{line}: {script}");
+        }
+        assert!(!script.contains("-X HEAD"), "{script}");
     }
 
     #[test]

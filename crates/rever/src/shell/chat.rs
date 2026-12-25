@@ -3,14 +3,16 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, DragMoveEvent,
-    MouseButton, MouseDownEvent, Transformation, Window, div, percentage, prelude::*, px, svg,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Div,
+    DragMoveEvent, Entity, KeyDownEvent, MouseButton, MouseDownEvent, Transformation, Window, div,
+    percentage, prelude::*, px, svg,
 };
+use rever_ui_kit::text_area::TextArea;
 use rever_ui_kit::theme::Theme;
 use rever_ui_markdown::{markdown, plain};
 
 use super::{icon, icon_button};
-use crate::app::{Browser, ChatLine, Reveal, link_target, reveal_step, shows_end};
+use crate::app::{Browser, ChatLine, hold_end, link_target, reveal_frame, shows_end};
 
 /// The chat panel's width until the user drags its edge.
 pub(crate) const CHAT_WIDTH: f32 = 420.0;
@@ -49,7 +51,6 @@ pub(super) fn chat_panel_width(window: f32, wanted: f32, collapsed: bool, expand
     let most = (window - PAGE_MIN_WIDTH).max(CHAT_MIN_WIDTH);
     wanted.clamp(CHAT_MIN_WIDTH, most).min(window)
 }
-const CHAT_EMPTY: &str = "Open a site in the browser and ask me to analyze its API traffic, or describe an action you just performed and I'll dig into the requests it triggered.";
 
 /// Opacity of a pulsing dot at `progress` (0..1) of its cycle.
 fn pulse(progress: f32) -> f32 {
@@ -65,6 +66,13 @@ fn elapsed_label(seconds: u64) -> String {
     }
 }
 
+/// The box around a message field, which fills it: as high as what was typed, from one line
+/// up to eight. Beyond that the text scrolls inside the box.
+fn message_box(field: &Entity<TextArea>, cx: &App) -> Div {
+    let height = f32::from(field.read(cx).content_height()).clamp(22.0, 176.0);
+    div().h(px(height)).flex().flex_col()
+}
+
 impl Browser {
     /// How much of reply `index` to draw. The newest reply of a running turn grows at a
     /// steady pace (and keeps going after the turn ends until it is whole); every other
@@ -76,24 +84,15 @@ impl Browser {
         follow: bool,
         window: &mut Window,
     ) -> &'a str {
-        let mut reveal = self.chat_reveal.get();
         let newest = index + 1 == self.chat.len();
-        if !newest || (!self.agent_busy && reveal.line != index) {
+        if !newest || (!self.agent_busy && self.chat_reveal.get().line != index) {
             return text;
         }
-        let now = Instant::now();
-        if reveal.line != index {
-            reveal = Reveal::start(index, now);
-        }
         let total = text.chars().count();
-        reveal = reveal_step(reveal, total, now);
-        self.chat_reveal.set(reveal);
-        let chars = reveal.chars;
+        let log = follow.then_some(&self.chat_scroll);
+        let chars = reveal_frame(&self.chat_reveal, index, total, Instant::now(), log);
         if chars < total {
             window.request_animation_frame();
-            if follow {
-                self.chat_scroll.scroll_to_bottom();
-            }
         }
         text.char_indices()
             .nth(chars)
@@ -138,13 +137,14 @@ impl Browser {
             "chat.perm.manual"
         };
         let has_text = !self.views.composer.read(cx).text().is_empty();
-        let composer_height =
-            f32::from(self.views.composer.read(cx).content_height()).clamp(22.0, 176.0);
         let busy = self.agent_busy;
         let at_end = shows_end(
             self.chat_scroll.offset().y.into(),
             self.chat_scroll.max_offset().y.into(),
         );
+        if busy {
+            hold_end(&self.chat_scroll);
+        }
         let this = cx.weak_entity();
         // Shown while the pointer is over its message: puts the message's text on the
         // clipboard, as it was written (the Markdown source of a reply).
@@ -298,7 +298,7 @@ impl Browser {
         }
         // Messages waiting their turn, stacked just above the composer. Each row can be
         // edited in place, dropped, dragged by its grip to reorder, or sent at once.
-        let editing = self.editing_queue_id;
+        let editing = self.queue_edit.map(|edit| edit.id);
         let queue_editor = self.views.queue_editor.clone();
         let mut queue_rows: Vec<AnyElement> = Vec::new();
         for (idx, message) in self.chat_queue.iter().enumerate() {
@@ -316,10 +316,16 @@ impl Browser {
                     .child(icon(name, 14.0, color))
             };
             let body = if editing == Some(id) {
-                div()
+                message_box(&queue_editor, cx)
                     .flex_1()
                     .min_w_0()
                     .text_size(px(13.0))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_queue_edit(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(queue_editor.clone())
                     .into_any_element()
             } else {
@@ -500,11 +506,11 @@ impl Browser {
                     .text_color(theme.text_dim)
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(if self.agent_busy {
-                        "streaming"
+                    .child(self.lang.t(if self.agent_busy {
+                        "chat.streaming"
                     } else {
-                        "ready"
-                    })
+                        "chat.ready"
+                    }))
                     .child(self.history_menu.clone())
                     .child(
                         div()
@@ -569,7 +575,11 @@ impl Browser {
                             .gap(px(12.0))
                             .text_size(px(14.0))
                             .when(self.chat.is_empty(), |log| {
-                                log.child(div().text_color(theme.text_dim).child(CHAT_EMPTY))
+                                log.child(
+                                    div()
+                                        .text_color(theme.text_dim)
+                                        .child(self.lang.t("chat.empty")),
+                                )
                             })
                             .children(rows)
                             // A spinner while the agent works, so a silent stretch reads as work.
@@ -621,9 +631,27 @@ impl Browser {
                         .gap(px(6.0))
                         .child(
                             div()
+                                .flex()
+                                .justify_between()
                                 .text_size(px(11.0))
                                 .text_color(theme.text_dim)
-                                .child(lang.t("chat.queue.waiting")),
+                                .child(lang.t("chat.queue.waiting"))
+                                // No turn runs that would send them: the last one failed or
+                                // was stopped.
+                                .when(self.takes_messages(), |label| {
+                                    label.child(
+                                        div()
+                                            .id("queue-send-on")
+                                            .cursor_pointer()
+                                            .text_color(theme.accent)
+                                            .child(lang.t("chat.queue.sendOn"))
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.send_next_queued(cx)
+                                                },
+                                            )),
+                                    )
+                                }),
                         )
                         .children(queue_rows),
                 )
@@ -640,12 +668,7 @@ impl Browser {
                         .border_color(theme.border_2)
                         .bg(theme.chrome_toolbar)
                         .child(
-                            // As high as what was typed, from one line up to eight;
-                            // beyond that the text scrolls inside the box.
-                            div()
-                                .h(px(composer_height))
-                                .flex()
-                                .flex_col()
+                            message_box(&self.views.composer, cx)
                                 .text_size(px(14.0))
                                 .child(self.views.composer.clone()),
                         )
@@ -722,7 +745,43 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
+
+    /// A field in a row like that of a queued message.
+    struct Row(Entity<TextArea>);
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(300.0)).flex().items_center().child(
+                message_box(&self.0, cx)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .child(self.0.clone()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_field_of_a_queued_message_is_as_high_as_its_words(cx: &mut TestAppContext) {
+        let (row, cx) = cx.add_window_view(|_, cx| Row(cx.new(|cx| TextArea::message("", cx))));
+        let field = row.read_with(cx, |row, _| row.0.clone());
+        let mut size_of = |lines: usize| {
+            field.update(cx, |field, cx| {
+                field.set_text(vec!["words"; lines].join("\n"), cx)
+            });
+            cx.run_until_parked();
+            let size = field.read_with(cx, |field, _| field.bounds()).unwrap().size;
+            (f32::from(size.width), f32::from(size.height))
+        };
+        assert_eq!(size_of(1), (300.0, 22.0));
+        let (_, three) = size_of(3);
+        assert!((60.0..70.0).contains(&three), "{three}");
+        assert_eq!(size_of(30), (300.0, 176.0));
+        assert_eq!(size_of(1), (300.0, 22.0));
+    }
 
     #[test]
     fn chat_panel_widens_only_as_far_as_window_allows() {

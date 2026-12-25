@@ -9,14 +9,14 @@ use rever_cli_spec::cli_spec::CapturedCall;
 use rever_cli_spec::messages::Messages;
 use rever_cli_spec::shelf::{SavedRequest, Shelf, ShelfEndpoint, ShelfRequest, ShelfSite};
 use rever_core::call_kind::{CallKind, call_kind};
-use rever_core::traffic::{StoredRequest, TrafficStore, WsDirection, WsFrame};
+use rever_core::traffic::{MAX_ENTRIES, StoredRequest, TrafficStore, WsDirection, WsFrame};
 
 use crate::shelf_files::ShelfFiles;
 
 /// The messages of one socket whose fields one read takes in. The rest is counted only.
 const MAX_READ_FRAMES: usize = 200;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClientStore {
     shelf: Shelf,
     /// Where the shelf is kept. `None` keeps it in memory only.
@@ -86,6 +86,15 @@ impl ClientStore {
             .as_deref()
             .and_then(|base_url| self.shelf.site(base_url))
             .or_else(|| self.sites().into_iter().next())
+    }
+
+    /// The names of what the file of the site in view holds and this version cannot read.
+    pub fn unread(&self) -> Vec<String> {
+        self.files
+            .as_ref()
+            .zip(self.current_site())
+            .map(|(files, site)| files.unread(&site.base_url))
+            .unwrap_or_default()
     }
 
     pub fn select_site(&mut self, base_url: &str) {
@@ -235,7 +244,7 @@ impl ClientStore {
             let Ok(traffic) = traffic.lock() else {
                 return false;
             };
-            let snapshot = traffic.live_snapshot();
+            let snapshot = traffic.newest(MAX_ENTRIES);
             let frames: Vec<(usize, Vec<Arc<WsFrame>>)> = snapshot
                 .iter()
                 .enumerate()
@@ -631,6 +640,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .collect(),
             body: None,
+            body_base64: false,
         }
     }
 

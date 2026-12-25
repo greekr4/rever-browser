@@ -4,47 +4,40 @@
 //! burst) refuse targets outside it, so an autonomous run can't accidentally hit
 //! un-authorized third-party hosts.
 //!
-//! Granularity: entries are stored as registrable domains (eTLD+1, approximated),
-//! so adding "example.com" also permits api.example.com / cdn.example.com — the
-//! target's own API and CDN subdomains — without over-blocking.
+//! Granularity: entries are stored as registrable domains (eTLD+1, by the public
+//! suffix list), so adding "example.com" also permits api.example.com /
+//! cdn.example.com — the target's own API and CDN subdomains — without over-blocking.
 //!
 //! Opt-in: an empty allowlist means NO enforcement (every host allowed), which
 //! preserves the prior behavior until the user/agent explicitly sets a scope.
+//!
+//! The rules of the Scope editor ([`crate::scope_rules`]) hold on top of it. An agent
+//! sets the hosts above by itself, and those rules only the user does.
 
 use std::sync::Mutex;
 
+use rever_tool_profile::risky_tools::ALWAYS_RISKY_TOOLS;
 use serde::Serialize;
 use url::Url;
 
 use crate::fence::is_lab_host;
+use crate::scope_rules::{self, Against, ScopeRules};
 use crate::{js_trim, lock};
 
-// Minimal multi-label public suffixes so eTLD+1 is right for the common ccTLDs.
-const TWO_LEVEL_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "co.kr", "or.kr", "ne.kr", "go.kr", "re.kr",
-    "pe.kr", "co.jp", "or.jp", "ne.jp", "go.jp", "com.au", "net.au", "org.au", "com.br", "com.cn",
-    "com.tw", "com.hk", "com.sg", "co.in", "co.nz",
-];
-
-/// Tools whose side effects are destructive or high-volume enough that they
-/// must always prompt the user, regardless of the global auto-approve setting.
-///
-/// The only part of `src/shared/risky-tools.ts` that scope.ts uses; the rest of
-/// that file (permission-request matching) is not ported here.
-pub const ALWAYS_RISKY_TOOLS: [&str; 6] = [
-    "intruder_run",
-    "burst_send",
-    "payload_probe",
-    "crlf_test",
-    "path_probe",
-    "lfi_probe",
-];
-
 static ALLOWED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What tools fetch from pages now: the tab, the address, whether the user sent it by hand,
+/// and what stopped a redirect of it.
+static PAGE_FETCHES: Mutex<Vec<Fetched>> = Mutex::new(Vec::new());
+type Fetched = (u64, String, bool, Option<String>);
 
 /// The outer limit of the scope while a scan runs: what the app set for it. A page can
 /// talk a model into asking for another host, so no tool call goes past it.
 static SCAN_LIMIT: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// The address the user started the running scan for, and the keys of the hosts that are the
+/// scan's own: the target and what the app saw its pages call.
+static SCAN: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScopeState {
@@ -54,7 +47,7 @@ pub struct ScopeState {
 
 /// `/^[a-z][a-z0-9+.-]*:\/\//` — scheme characters exclude ':' and '/', so the
 /// scheme can only be what precedes the first "://".
-fn has_scheme(s: &str) -> bool {
+pub(crate) fn has_scheme(s: &str) -> bool {
     s.split_once("://").is_some_and(|(scheme, _)| {
         let mut bytes = scheme.bytes();
         bytes.next().is_some_and(|b| b.is_ascii_lowercase())
@@ -66,7 +59,7 @@ fn has_scheme(s: &str) -> bool {
 
 /// `/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/`: rejects garbage (spaces, empty labels). A browser
 /// opens a host with an underscore.
-fn is_host_labels(host: &str) -> bool {
+pub(crate) fn is_host_labels(host: &str) -> bool {
     host.split('.').all(|label| {
         !label.is_empty()
             && label
@@ -75,15 +68,15 @@ fn is_host_labels(host: &str) -> bool {
     })
 }
 
-/// An IPv6 address in brackets, however it is spelled, as a URL writes it:
-/// `[2001:db8::1]` for `[2001:db8:0:0:0:0:0:1]`.
-fn bracketed_ipv6(host: &str) -> Option<String> {
-    let ip = host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()?;
-    Some(url::Host::<String>::Ipv6(ip).to_string())
+/// A host without an address around it, as an address writes it: a name in ASCII, and
+/// `[2001:db8::1]` for `[2001:db8:0:0:0:0:0:1]`. `None` for what is no host.
+pub(crate) fn typed_host(host: &str) -> Option<String> {
+    let host = url::Host::parse(host).ok()?.to_string();
+    (host.starts_with('[') || is_host_labels(&host)).then_some(host)
 }
 
 /// `/^\d{1,3}(\.\d{1,3}){3}$/`
-fn is_dotted_quad(hostname: &str) -> bool {
+pub(crate) fn is_dotted_quad(hostname: &str) -> bool {
     let mut parts = 0;
     hostname.split('.').all(|part| {
         parts += 1;
@@ -114,8 +107,7 @@ pub fn hostname_of(input: &str) -> Option<String> {
     }
     // bare host, optionally with wildcard prefix, path, or port
     let rest = s.strip_prefix("*.").unwrap_or(&s);
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    is_host_labels(host).then(|| host.to_string())
+    typed_host(rest.split(['/', ':']).next().unwrap_or(""))
 }
 
 // IP literals have no registrable domain — folding "10.0.0.1" to its last two
@@ -124,29 +116,30 @@ fn is_ip_literal(hostname: &str) -> bool {
     is_dotted_quad(hostname) || hostname.contains(':')
 }
 
+/// Whether `hostname` is a number of this computer.
+///
+/// 127.0.0.1 and [::1] ARE localhost — apps redirect/link between the two
+/// spellings freely, so all loopback spellings fold onto ONE key: a scope,
+/// finding origin, or export keyed "localhost:1337" must also cover the
+/// 127.0.0.1 spelling of the same app (a Percetron scan lost its NoSQLi
+/// finding to exactly this split).
+pub(crate) fn is_localhost_ip(hostname: &str) -> bool {
+    hostname == "::1" || hostname == "[::1]" || is_loopback_ipv4(hostname)
+}
+
 pub fn registrable_domain(hostname: &str) -> String {
-    // 127.0.0.1 and [::1] ARE localhost — apps redirect/link between the two
-    // spellings freely, so all loopback spellings fold onto ONE key: a scope,
-    // finding origin, or export keyed "localhost:1337" must also cover the
-    // 127.0.0.1 spelling of the same app (a Percetron scan lost its NoSQLi
-    // finding to exactly this split).
-    if hostname == "::1" || hostname == "[::1]" || is_loopback_ipv4(hostname) {
+    if is_localhost_ip(hostname) {
         return "localhost".to_string();
     }
     if is_ip_literal(hostname) {
         return hostname.to_string();
     }
     // `example.com.` is `example.com`, written out to the root.
-    let parts: Vec<&str> = hostname.split('.').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 {
-        return parts.join(".");
-    }
-    let last = |n: usize| parts.get(parts.len() - n..).unwrap_or(&parts).join(".");
-    let last2 = last(2);
-    if TWO_LEVEL_SUFFIXES.contains(&last2.as_str()) {
-        return last(3);
-    }
-    last2
+    let labels: Vec<&str> = hostname.split('.').filter(|p| !p.is_empty()).collect();
+    let host = labels.join(".");
+    // The sites of a hosting suffix (`vercel.app`, `github.io`) belong to different people.
+    // A host that is a suffix itself stands alone.
+    psl::domain_str(&host).map_or_else(|| host.clone(), str::to_owned)
 }
 
 /// The scope membership key. Loopback / IP share one hostname across many apps
@@ -168,8 +161,10 @@ fn key_of(input: &str, default_port: bool) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let (hostname, port) = if has_scheme(&s) {
-        let u = Url::parse(&s).ok()?;
+    // A browser reads `http:evil.test` as an address, too.
+    let web = Url::parse(&s).ok().filter(|u| url_hostname(u).is_some());
+    let (hostname, port) = if has_scheme(&s) || web.is_some() {
+        let u = web?;
         let port = if default_port {
             u.port_or_known_default()
         } else {
@@ -191,9 +186,7 @@ fn key_of(input: &str, default_port: bool) -> Option<String> {
         };
         let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
         // A key is read again when it is set, that of an IPv6 address too.
-        let hostname = bracketed_ipv6(hostname)
-            .or_else(|| is_host_labels(hostname).then(|| hostname.to_string()))?;
-        (hostname, port.to_string())
+        (typed_host(hostname)?, port.to_string())
     };
     let reg = registrable_domain(&hostname);
     if !port.is_empty() && (reg == "localhost" || is_ip_literal(&hostname)) {
@@ -202,10 +195,22 @@ fn key_of(input: &str, default_port: bool) -> Option<String> {
     Some(reg)
 }
 
+/// The entry of the scope that a tool or the app names with `host`. One with a wildcard
+/// inside (`api.*.example.com`) is about its site.
+pub fn entry_of(host: &str) -> Option<String> {
+    let wild = || {
+        let include = vec![host.to_owned()];
+        let exclude = Vec::new();
+        let rule = ScopeRules { include, exclude };
+        scope_key(rule.include_hosts().first()?)
+    };
+    scope_key(host).or_else(wild)
+}
+
 fn normalize<S: AsRef<str>>(hosts: impl IntoIterator<Item = S>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for h in hosts {
-        if let Some(key) = scope_key(h.as_ref())
+        if let Some(key) = entry_of(h.as_ref())
             && !out.contains(&key)
         {
             out.push(key);
@@ -260,6 +265,11 @@ pub fn begin_scan_scope<S: AsRef<str>>(hosts: &[S]) {
     *lock(&SCAN_LIMIT) = Some(limit);
 }
 
+/// The scan the user started is of `target`, also one that has no limit. `None` at its end.
+pub fn set_scan_target(target: Option<&str>) {
+    *lock(&SCAN) = target.map(|target| (target.to_owned(), Vec::from_iter(port_key(target))));
+}
+
 /// Whether [`begin_scan_scope`] can hold the site of `url`: its key is an entry of a scope
 /// when it is read again. Another key is dropped, and the scan could not call its target.
 pub fn can_limit_to(url: &str) -> bool {
@@ -270,6 +280,9 @@ pub fn can_limit_to(url: &str) -> bool {
 /// pages of the target call them.
 pub fn widen_scan_scope<S: AsRef<str>>(hosts: &[S]) {
     add_scope_hosts(hosts);
+    if let Some((_, own)) = lock(&SCAN).as_mut() {
+        own.extend(normalize(hosts));
+    }
     if let Some(limit) = lock(&SCAN_LIMIT).as_mut() {
         for key in normalize(hosts) {
             if !limit.contains(&key) {
@@ -299,9 +312,9 @@ pub fn outside_scan_limit(host: &str) -> bool {
         .is_some_and(|limit| !port_key(host).is_some_and(|key| covers(limit, &key)))
 }
 
-/// Why nothing goes to `url` while a scan runs, for a transport that has no scope of its
-/// own. `None` when no scan runs or `url` is within its limit.
-pub fn scan_block(url: &str) -> Option<String> {
+/// Why nothing goes to `url` while a scan runs. `None` when no scan runs or `url` is within
+/// its limit.
+fn scan_block(url: &str) -> Option<String> {
     outside_scan_limit(url).then(|| {
         format!(
             "Out of scope: {} is outside of the scope that the app set for the running scan [{}]. No call can widen it until the scan ends.",
@@ -323,11 +336,103 @@ fn covers(allowed: &[String], key: &str) -> bool {
     allowed.iter().any(|entry| entry == key || entry == bare)
 }
 
-/// Returns a human-readable block message when `url`'s host is outside an active
-/// scope, or None when allowed (or when no scope is set, or url can't be parsed
-/// — an unparseable target is not blocked, to avoid false positives).
+/// Whether there is a scope: hosts that were set, or include rules of the Scope editor.
+pub fn is_scoped() -> bool {
+    get_scope().enabled || scope_rules::enabled()
+}
+
+/// Whether the write fence holds the writes to `url`: there is a scope and its site is
+/// inside. An address that a rule of the Scope editor keeps out is on its site all the same.
+/// A neighbour on shared hosting (`shop-api.vercel.app` beside `shop.vercel.app`) is another
+/// site, but often a part of the same project.
+pub fn holds_writes(url: &str) -> bool {
+    let hosting = |site: &str| {
+        let suffix = psl::suffix(site.as_bytes())?;
+        let shared = suffix.typ() == Some(psl::Type::Private);
+        shared.then(|| suffix.as_bytes().to_vec())
+    };
+    let beside = |site: String| {
+        let on = hosting(&site);
+        on.is_some() && lock(&ALLOWED).iter().any(|entry| hosting(entry) == on)
+    };
+    is_scoped() && (site_block(url).is_none() || scope_key(url).is_some_and(beside))
+}
+
+/// The target of the running scan when `url` is on one of that scan's own hosts.
+fn scanned_with(url: &str) -> Option<String> {
+    let key = port_key(url)?;
+    let (target, own) = lock(&SCAN).clone()?;
+    covers(&own, &key).then_some(target)
+}
+
+/// What the rules of the Scope editor have against sending to `url`. On the hosts of the
+/// running scan its target counts ([`scope_rules::ScopeRules::against`]).
+pub fn against(url: &str) -> Option<Against> {
+    scope_rules::get_rules().against(url, scanned_with(url).as_deref())
+}
+
+/// Why the rules of the Scope editor keep an agent and a scan from sending to `url`.
+pub fn rule_block(url: &str) -> Option<String> {
+    let against = against(url)?;
+    let at = port_key(url).unwrap_or_else(|| url.to_owned());
+    let why = match against {
+        Against::Unread(rule) if rule.is_empty() => "The saved scope of the user could not be read, so nothing may be sent until they save the scope again.".to_owned(),
+        Against::Unread(rule) => format!(
+            "The scope rule \"{rule}\" of the user cannot be read, so nothing may be sent until they correct it and save the scope again."
+        ),
+        Against::Excluded(rule) => {
+            format!(
+                "Out of scope: the user excluded this address of {at} with the rule \"{rule}\"."
+            )
+        }
+        Against::PathNotIncluded | Against::NotIncluded => format!(
+            "Out of scope: this address of {at} is in none of the scope rules of the user [{}].",
+            scope_rules::get_rules().include.join(", ")
+        ),
+    };
+    Some(format!(
+        "{why} Only the user can change that, in the Scope editor. Ask them and do not try another way."
+    ))
+}
+
+/// Whether the running scan may open `url`, a page of its target: no rule of the Scope
+/// editor is against it.
+pub fn open_to_scan(url: &str) -> bool {
+    scanned_with(url).is_none() || against(url).is_none()
+}
+
+/// Why nothing goes to `url`, whoever set the scope: a scan runs and `url` is outside of its
+/// limit, or a rule of the Scope editor is against it. For what is fetched because of a page
+/// and not because a caller named its host.
+pub fn limit_block(url: &str) -> Option<String> {
+    scan_block(url).or_else(|| rule_block(url))
+}
+
+/// Why an agent or a scan sends nothing to `url`: its host is outside an active scope, or a
+/// rule of the Scope editor is against it. None when allowed (or when no scope is set, or url
+/// can't be parsed — an unparseable target is not blocked, to avoid false positives).
 pub fn scope_block_for_url(url: Option<&str>) -> Option<String> {
-    let url = url.filter(|u| !u.is_empty())?;
+    let url = url.filter(|u| !u.is_empty() && port_key(u).is_some())?;
+    // What an agent can change itself comes last: nobody sends it to scope_add for nothing.
+    limit_block(url).or_else(|| site_block(url))
+}
+
+/// [`scope_block_for_url`] for a sender that connects to a host it got as text. The system may
+/// still find one that no address can be made of, so while there is a scope nothing goes there.
+pub fn socket_block(url: &str) -> Option<String> {
+    let nowhere = || {
+        let limited = get_scope().enabled || scope_rules::get_rules() != ScopeRules::default();
+        (limited && port_key(url).is_none())
+            .then(|| format!("Out of scope: {url} is no address, so nobody can tell its host."))
+    };
+    limit_block(url)
+        .or_else(|| site_block(url))
+        .or_else(nowhere)
+}
+
+/// [`scope_block_for_url`] without the rules of the Scope editor: for what the user sends by
+/// hand, and for a question about a whole site.
+pub fn site_block(url: &str) -> Option<String> {
     let key = port_key(url)?;
     // The limit of a scan holds whatever the scope is made to be.
     if let Some(block) = scan_block(url) {
@@ -341,6 +446,84 @@ pub fn scope_block_for_url(url: Option<&str>) -> Option<String> {
         "Out of scope: {key} is not within the allowed scope [{}]. Add it with scope_add if this target is intended.",
         allowed.join(", ")
     ))
+}
+
+/// A fetch that a tool makes from the page of a tab. The page can neither judge a redirect
+/// nor see where it leads, so while this lives the request hook does ([`stops_page_fetch`]).
+pub struct PageFetch {
+    tab: u64,
+    url: String,
+}
+
+impl PageFetch {
+    pub fn new(tab: u64, url: &str) -> Self {
+        Self::of(tab, url, false)
+    }
+
+    /// One the user sends by hand: a redirect stays in the hosts of the scope, and the rules
+    /// of the Scope editor are for agents ([`site_block`]).
+    pub fn by_hand(tab: u64, url: &str) -> Self {
+        Self::of(tab, url, true)
+    }
+
+    fn of(tab: u64, url: &str, by_hand: bool) -> Self {
+        let url = Url::parse(url).map_or_else(|_| url.to_owned(), String::from);
+        lock(&PAGE_FETCHES).push((tab, url.clone(), by_hand, None));
+        Self { tab, url }
+    }
+
+    /// Where a redirect led that was not followed, as a sentence.
+    pub fn stopped(&self) -> Option<String> {
+        let fetches = lock(&PAGE_FETCHES);
+        let mut own = fetches.iter().filter(|fetch| self.is(fetch));
+        own.find_map(|(.., stopped)| stopped.clone())
+    }
+
+    fn is(&self, (tab, url, ..): &Fetched) -> bool {
+        *tab == self.tab && *url == self.url
+    }
+}
+
+impl Drop for PageFetch {
+    fn drop(&mut self) {
+        let mut fetches = lock(&PAGE_FETCHES);
+        if let Some(at) = fetches.iter().position(|fetch| self.is(fetch)) {
+            fetches.remove(at);
+        }
+    }
+}
+
+/// Whether the request hook answers the redirect to `next` of what `tab` asked for at `first`
+/// in place of the site: a rule holds it already (`held`), or it leaves the scope and a tool
+/// fetches it. That tool hears where it led.
+pub fn stops_page_fetch(tab: Option<u64>, first: &str, next: &str, held: bool) -> bool {
+    let mut fetches = lock(&PAGE_FETCHES);
+    let mut own = fetches
+        .iter_mut()
+        .filter(|(of, url, ..)| Some(*of) == tab && url == first)
+        .peekable();
+    let Some(&&mut (_, _, by_hand, _)) = own.peek() else {
+        return held;
+    };
+    let blocked = if by_hand {
+        site_block(next)
+    } else {
+        scope_block_for_url(Some(next))
+    };
+    if !held && blocked.is_none() {
+        return false;
+    }
+    // Without the query, which can carry a login.
+    let next = next.split(['?', '#']).next().unwrap_or(next);
+    let why = blocked.map(|blocked| format!(" {blocked}"));
+    let stopped = format!(
+        "The site redirects to {next}, and that was not followed.{}",
+        why.unwrap_or_default()
+    );
+    for (.., said) in own {
+        *said = Some(stopped.clone());
+    }
+    true
 }
 
 /// Whether a check of `tested` may send a request to `next`: both have the same key
@@ -369,7 +552,7 @@ pub fn site_of(url: &str) -> Option<String> {
 
 /// A one-line nudge on active-attack tool results while no scope is enforced.
 pub fn scope_off_warning(tool_name: &str) -> Option<String> {
-    if !lock(&ALLOWED).is_empty() || !ALWAYS_RISKY_TOOLS.contains(&tool_name) {
+    if is_scoped() || !ALWAYS_RISKY_TOOLS.contains(&tool_name) {
         return None;
     }
     Some(format!(
@@ -528,6 +711,60 @@ mod tests {
                 assert_eq!(out_of_scope(url), blocked, "{scope} {url}");
                 assert_eq!(outside_scan_limit(url), blocked, "{url}");
             }
+        }
+    }
+
+    #[test]
+    fn a_redirect_of_what_a_tool_fetches_from_a_page_stays_in_the_scope() {
+        let _clean = isolated(clear_scope);
+        let first = "https://shop.test/a?q=1";
+        let away = "https://files.other.test/b.png?key=made-up";
+        let stops = |tab, next, held| stops_page_fetch(Some(tab), first, next, held);
+        let fetch = PageFetch::new(1, first);
+        // Every host is in a scope that is not set.
+        assert!(!stops(1, away, false));
+        set_scope(&["shop.test"]);
+        assert!(!stops(1, "https://www.shop.test/b", false));
+        assert_eq!(fetch.stopped(), None);
+        // What the page asks for itself, and another tab, go anywhere.
+        assert!(!stops(2, away, false));
+        assert!(!stops_page_fetch(
+            Some(1),
+            "https://shop.test/c",
+            away,
+            false
+        ));
+        assert!(!stops_page_fetch(None, first, away, false));
+
+        assert!(stops(1, away, false));
+        let said = fetch.stopped().unwrap();
+        let start = "The site redirects to https://files.other.test/b.png, and that was not followed. Out of scope: other.test ";
+        assert!(
+            said.starts_with(start) && !said.contains("made-up"),
+            "{said}"
+        );
+        // What a rule holds is held whoever asks, and the tool hears of it.
+        assert!(stops(2, "https://shop.test/logout", true));
+        assert!(stops(1, "https://shop.test/logout", true));
+        let said = "The site redirects to https://shop.test/logout, and that was not followed.";
+        assert_eq!(fetch.stopped().as_deref(), Some(said));
+        drop(fetch);
+        assert!(!stops(1, away, false));
+    }
+
+    #[test]
+    fn a_redirect_of_a_page_fetch_keeps_to_the_rules_of_the_user_but_not_by_hand() {
+        let _clean = isolated(no_rules);
+        user_sets(&["shop.test"], &["shop.test/logout*"]);
+        let first = "https://shop.test/a";
+        let stops = |next| stops_page_fetch(Some(1), first, next, false);
+        for (by_hand, stopped) in [(false, true), (true, false)] {
+            let _fetch = match by_hand {
+                true => PageFetch::by_hand(1, first),
+                false => PageFetch::new(1, first),
+            };
+            assert_eq!(stops("https://shop.test/logout"), stopped);
+            assert!(stops("https://evil.test/") && !stops("https://shop.test/b"));
         }
     }
 
@@ -704,7 +941,253 @@ mod tests {
     #[test]
     fn warns_on_offensive_tool_result_when_scope_off() {
         let _clean = isolated(clear_scope);
-        assert!(scope_off_warning("intruder_run").is_some_and(|w| w.contains("scope_set")));
+        for tool in ALWAYS_RISKY_TOOLS {
+            assert!(
+                scope_off_warning(tool).is_some_and(|w| w.contains("scope_set")),
+                "{tool}"
+            );
+        }
+        assert!(ALWAYS_RISKY_TOOLS.contains(&"race_probe"));
+    }
+
+    /// `vercel.app` belongs to nobody who has a site there.
+    #[test]
+    fn a_site_below_a_public_suffix_does_not_open_its_neighbours() {
+        let _clean = isolated(clear_scope);
+        for (mine, other) in [
+            ("https://myapp.vercel.app/", "https://other.vercel.app/"),
+            ("https://me.github.io/x", "https://them.github.io/"),
+            ("https://shop.example.co.za/", "https://bank.co.za/"),
+            ("https://www.x.com.mx/", "https://y.com.mx/"),
+            ("https://shop.example.co.kr/", "https://bank.co.kr/"),
+        ] {
+            set_scope(&[mine]);
+            assert!(!out_of_scope(mine) && out_of_scope(other), "{mine}");
+            assert!(!same_site(mine, other), "{mine}");
+        }
+        assert_eq!(registrable_domain("a.b.example.co.za"), "example.co.za");
+        // The suffix itself is one host, and opens none of the sites below it.
+        set_scope(&["vercel.app"]);
+        assert!(out_of_scope("https://myapp.vercel.app/"));
+        assert!(!out_of_scope("https://vercel.app/"));
+    }
+
+    /// The rules of the Scope editor, with the hosts the app takes from them.
+    fn user_sets(include: &[&str], exclude: &[&str]) {
+        let list = |rules: &[&str]| rules.iter().map(|rule| rule.to_string()).collect();
+        let rules = scope_rules::ScopeRules {
+            include: list(include),
+            exclude: list(exclude),
+        };
+        set_scope(&rules.include_hosts());
+        scope_rules::set_rules(rules);
+    }
+
+    fn no_rules() {
+        clear_scope();
+        scope_rules::clear_rules();
+    }
+
+    #[test]
+    fn the_exclude_and_the_path_rules_of_the_user_hold_for_what_is_sent() {
+        let _clean = isolated(no_rules);
+        user_sets(&["app.example.com/shop/*"], &["app.example.com/shop/pay*"]);
+        for (url, kept) in [
+            ("https://app.example.com/shop/cart?x=1", false),
+            ("https://app.example.com/shop/pay", true),
+            ("https://app.example.com/shop/Pay/now", true),
+            ("https://app.example.com/shop/%70ay", true),
+            ("https://app.example.com/shop/x/..%2fpay", true),
+            ("https://app.example.com/shop//pay", true),
+            ("https://app.example.com./shop/pay", true),
+            ("https://app.example.com/logout", true),
+            ("https://app.example.com/shop/..%2flogout", true),
+            ("https://payments.example.com/shop/x", true),
+            ("https://other.test/app.example.com/shop/x", true),
+            // The app loads an address without its scheme too.
+            ("app.example.com/shop/cart", false),
+            ("app.example.com/logout", true),
+        ] {
+            assert_eq!(out_of_scope(url), kept, "{url}");
+        }
+        // Without an include rule every other address stays open.
+        user_sets(&[], &["payments.example.com", "localhost:3000/logout*"]);
+        for (url, kept) in [
+            ("https://payments.example.com/", true),
+            ("https://api.payments.example.com/x", true),
+            ("https://example.com/", false),
+            ("http://127.0.0.1:3000/logout?all=1", true),
+            ("http://localhost:3000/", false),
+            ("http://localhost:4000/logout", false),
+            ("localhost:3000/logout", true),
+            // Other names of this computer, and other ways to write the path.
+            ("http://0.0.0.0:3000/logout", true),
+            ("http://[::ffff:127.0.0.1]:3000/logout", true),
+            ("http://app.localhost:3000/logout", true),
+            ("http://localhost:3000/a/%2f..%2flogout", true),
+        ] {
+            assert_eq!(out_of_scope(url), kept, "{url}");
+        }
+    }
+
+    #[test]
+    fn no_scope_an_agent_sets_gets_past_the_rules_of_the_user() {
+        let _clean = isolated(no_rules);
+        user_sets(&["shop.test"], &["shop.test/logout*"]);
+        let set: [fn(); 3] = [
+            || drop(add_scope_hosts(&["evil.test"])),
+            || drop(set_scope(&["evil.test", "shop.test"])),
+            clear_scope,
+        ];
+        for set in set {
+            set();
+            assert!(!out_of_scope("https://shop.test/"));
+            for url in ["https://shop.test/logout", "https://evil.test/"] {
+                let block = scope_block_for_url(Some(url)).expect("kept");
+                assert!(!block.contains("scope_add"), "{block}");
+            }
+            assert!(is_scoped());
+        }
+    }
+
+    #[test]
+    fn a_rule_nobody_can_read_lets_nothing_out() {
+        let _clean = isolated(no_rules);
+        for rule in ["https://", "/shop/*", "shop test", "shop..test", "a.test:x"] {
+            user_sets(&[rule], &[]);
+            let block = scope_block_for_url(Some("https://shop.test/")).expect(rule);
+            assert!(block.contains(rule), "{block}");
+        }
+        // One of several is enough, and an exclude rule counts as much.
+        user_sets(&["shop.test", "!"], &[]);
+        assert!(scope_block_for_url(Some("https://shop.test/")).is_some());
+        user_sets(&["shop.test"], &["!"]);
+        assert!(scope_block_for_url(Some("https://shop.test/")).is_some());
+        // A wildcard inside of a host can be read.
+        user_sets(&["api-*.example.com"], &[]);
+        assert!(!out_of_scope("https://api-1.example.com/"));
+        for url in ["https://www.example.com/", "https://evil.test/"] {
+            assert!(out_of_scope(url), "{url}");
+        }
+        user_sets(&["shop*.com"], &[]);
+        assert!(!out_of_scope("https://shop1.com/"));
+        assert!(out_of_scope("https://evil.test/") && is_scoped());
+    }
+
+    /// What the user may type or copy, and the entry it is in the scope an agent sees.
+    #[test]
+    fn a_typed_host_is_the_entry_of_the_host_it_means() {
+        for (typed, entry) in [
+            ("https://example.com", Some("example.com")),
+            ("https://example.com/shop", Some("example.com")),
+            ("example.com:8443", Some("example.com")),
+            ("api.*.example.com", Some("example.com")),
+            ("https://api.*.example.com/v1", Some("example.com")),
+            ("\u{d55c}\u{ae00}.kr", Some("xn--bj0bj06e.kr")),
+            ("*.\u{d55c}\u{ae00}.kr/shop", Some("xn--bj0bj06e.kr")),
+            (
+                "https://www.\u{d55c}\u{ae00}.kr:8443/",
+                Some("xn--bj0bj06e.kr"),
+            ),
+            // As a browser reads the number.
+            ("127.1:3000", Some("localhost:3000")),
+            ("shop*.com", None),
+            ("*", None),
+            ("!!!", None),
+            ("", None),
+        ] {
+            assert_eq!(entry_of(typed).as_deref(), entry, "{typed}");
+        }
+        assert_eq!(
+            hostname_of("www.\u{d55c}\u{ae00}.kr/x").as_deref(),
+            Some("www.xn--bj0bj06e.kr")
+        );
+    }
+
+    /// `scope_set` holds for a socket as for the other senders, and a target that is no address
+    /// cannot be told from one outside.
+    #[test]
+    fn a_socket_asks_for_the_hosts_that_were_set() {
+        let _clean = isolated(no_rules);
+        let odd = "http://[fe80::1%en0]:80/";
+        for url in ["http://evil.test:50045/Svc/Do", odd] {
+            assert_eq!(socket_block(url), None, "{url}");
+        }
+        set_scope(&["shop.test"]);
+        assert_eq!(socket_block("http://api.shop.test:50045/Svc/Do"), None);
+        for url in ["http://evil.test:50045/Svc/Do", odd] {
+            assert!(socket_block(url).is_some(), "{url}");
+        }
+        user_sets(&[], &["shop.test"]);
+        assert!(socket_block(odd).is_some());
+    }
+
+    #[test]
+    fn an_address_without_its_slashes_is_one_too() {
+        let _clean = isolated(clear_scope);
+        set_scope(&["shop.test"]);
+        for url in ["http:evil.test/", "https:/evil.test/x"] {
+            assert!(out_of_scope(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn what_the_user_sends_by_hand_asks_for_the_hosts_alone() {
+        let _clean = isolated(no_rules);
+        user_sets(&["shop.test"], &["shop.test/logout*"]);
+        assert_eq!(site_block("https://shop.test/logout"), None);
+        assert!(site_block("https://evil.test/").is_some());
+        // The write fence is about the whole site, too.
+        assert!(holds_writes("https://shop.test/logout") && !holds_writes("https://evil.test/"));
+    }
+
+    /// The user starts a scan at an address they type. When their include rules are about
+    /// another site, that start is their newest word about this one.
+    #[test]
+    fn a_scan_of_a_site_no_include_rule_is_about_keeps_the_other_rules() {
+        let _clean = isolated(|| {
+            set_scan_target(None);
+            end_scan_scope::<&str>(&[]);
+            scope_rules::clear_rules();
+        });
+        user_sets(&["shop.test/a/*"], &["*/logout*"]);
+        // An agent had added the second host before.
+        set_scan_target(Some("http://localhost:3000/"));
+        begin_scan_scope(&["shop.test", "evil.test", "localhost:3000"]);
+        // The app saw the pages of the target call this one.
+        widen_scan_scope(&["localhost:5000"]);
+        for (url, kept) in [
+            ("http://localhost:3000/b", false),
+            ("http://localhost:3000/logout", true),
+            ("http://localhost:5000/api", false),
+            ("http://localhost:4000/", true),
+            ("https://shop.test/a/b", false),
+            ("https://shop.test/b", true),
+            ("https://pay.shop.test/a/b", true),
+            ("https://evil.test/", true),
+        ] {
+            assert_eq!(out_of_scope(url), kept, "{url}");
+            assert_eq!(limit_block(url).is_some(), kept, "{url}");
+        }
+        assert!(open_to_scan("http://localhost:3000/b"));
+        assert!(!open_to_scan("http://localhost:3000/logout"));
+        // A scan without a limit opens its own site and nothing else to the agents beside it.
+        end_scan_scope::<&str>(&[]);
+        set_scan_target(Some("http://localhost:3000/"));
+        assert!(!out_of_scope("http://localhost:3000/b"));
+        assert!(out_of_scope("http://localhost:5000/api") && out_of_scope("https://evil.test/"));
+        // Of a site they are about, all of them hold.
+        set_scan_target(Some("https://shop.test/a/"));
+        begin_scan_scope(&["shop.test"]);
+        widen_scan_scope(&["api.test"]);
+        for (url, kept) in [
+            ("https://shop.test/a/b", false),
+            ("https://shop.test/b", true),
+            ("https://pay.shop.test/a/b", true),
+            ("https://api.test/", true),
+        ] {
+            assert_eq!(out_of_scope(url), kept, "{url}");
+        }
     }
 
     #[test]

@@ -3,11 +3,11 @@
 //! The zustand store becomes [`BookmarksStore`]; its `persist` middleware becomes a write
 //! to the [`Storage`] it was built with, under the same key and in the same JSON shape.
 
+use rever_core::kept_list::KeptList;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::history::{new_id, now_ms};
-use crate::storage::{Storage, decode_list, load_state, save_state};
+use crate::storage::{Storage, decode_list, keep_unread, load_state, save_list};
 
 /// The `name` of the persisted store.
 pub const STORAGE_KEY: &str = "rev:bookmarks";
@@ -24,19 +24,34 @@ pub struct Bookmark {
 
 pub struct BookmarksStore {
     bookmarks: Vec<Bookmark>,
+    /// The saved ones that cannot be read.
+    kept: KeptList,
     storage: Box<dyn Storage>,
 }
 
 impl BookmarksStore {
     /// Starts from what `storage` holds, as zustand's hydration does.
-    pub fn new(storage: Box<dyn Storage>) -> Self {
-        let bookmarks = decode_list(load_state(storage.as_ref(), STORAGE_KEY), "bookmarks");
-        Self { bookmarks, storage }
+    pub fn new(mut storage: Box<dyn Storage>) -> Self {
+        let state = load_state(storage.as_ref(), STORAGE_KEY);
+        if state.is_none() {
+            keep_unread(storage.as_mut(), STORAGE_KEY);
+        }
+        let (bookmarks, kept) = decode_list(state, "bookmarks");
+        Self {
+            bookmarks,
+            kept,
+            storage,
+        }
     }
 
     /// In the order they were added.
     pub fn bookmarks(&self) -> &[Bookmark] {
         &self.bookmarks
+    }
+
+    /// The names of the saved bookmarks that cannot be read. They stay saved.
+    pub fn unread(&self) -> Vec<String> {
+        self.kept.unread()
     }
 
     /// Adds `url` unless it is bookmarked already. An empty title becomes the URL.
@@ -70,16 +85,15 @@ impl BookmarksStore {
     // zustand's persist writes after every `set`, including one that changes nothing,
     // so every action ends here.
     fn persist(&mut self) {
-        save_state(
-            self.storage.as_mut(),
-            STORAGE_KEY,
-            json!({ "bookmarks": self.bookmarks }),
-        );
+        let (storage, bookmarks) = (self.storage.as_mut(), &self.bookmarks);
+        save_list(storage, STORAGE_KEY, "bookmarks", bookmarks, &self.kept);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::storage::{MemoryStorage, SharedStorage};
 
@@ -250,5 +264,41 @@ mod tests {
             r#"{"state":{"bookmarks":[null,{"id":"b1","url":"https://a.test/","title":"A","addedAt":1},{"id":7}]},"version":0}"#,
         );
         assert_eq!(urls(&store), ["https://a.test/"]);
+    }
+
+    #[test]
+    fn a_bookmark_that_cannot_be_read_stays_through_every_change() {
+        let shared = SharedStorage::default();
+        let folder =
+            json!({ "id": 7, "title": "Work", "children": [{ "url": "https://w.test/" }] });
+        let mut starred =
+            json!({ "id": "b1", "url": "https://a.test/", "title": "A", "addedAt": 1 });
+        starred["starred"] = json!(true);
+        let list = json!({ "state": { "bookmarks": [folder, starred] }, "version": 0 });
+        shared.clone().set(STORAGE_KEY, &list.to_string());
+        let mut store = BookmarksStore::new(Box::new(shared.clone()));
+        assert_eq!(urls(&store), ["https://a.test/"]);
+        assert_eq!(store.unread(), ["Work"]);
+        store.add_at("https://b.test/", "B", 5);
+        store.remove_by_url("https://b.test/");
+        assert_eq!(shared.get(STORAGE_KEY), Some(list.to_string()));
+        store.remove("b1");
+        let left = json!({ "state": { "bookmarks": [folder] }, "version": 0 });
+        assert_eq!(shared.get(STORAGE_KEY), Some(left.to_string()));
+    }
+
+    #[test]
+    fn a_list_of_a_newer_version_is_kept_beside_the_next_one() {
+        let shared = SharedStorage::default();
+        let newer = r#"{"state":{"tree":[1]},"version":1}"#;
+        shared.clone().set(STORAGE_KEY, newer);
+        for _ in 0..2 {
+            let store = BookmarksStore::new(Box::new(shared.clone()));
+            assert!(store.bookmarks().is_empty());
+        }
+        BookmarksStore::new(Box::new(shared.clone())).add_at("https://a.test/", "A", 1);
+        assert!(shared.get(STORAGE_KEY).unwrap().contains("https://a.test/"));
+        assert_eq!(shared.get("rev:bookmarks.unread-1").as_deref(), Some(newer));
+        assert_eq!(shared.get("rev:bookmarks.unread-2"), None);
     }
 }

@@ -1010,7 +1010,7 @@ impl Browser {
                 "Pages",
                 match &found {
                     Some(found) => format!("{} found", found.len()),
-                    None => crate::scan::pages_label(scan.pages_seen(), scan.pages()),
+                    None => scan.pages_progress(),
                 },
             ))
             .child(stat(count_label, count.to_string()))

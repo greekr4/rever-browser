@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use crate::app_theme::{ResolvedTheme, ThemeMode, resolve_theme};
@@ -37,22 +37,25 @@ pub fn origin_from_url(url: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct WebviewThemeStore {
     by_origin: BTreeMap<String, WebviewTheme>,
+    /// The origins with a theme that cannot be read, until the user picks another one.
+    #[serde(skip)]
+    unread: Map<String, Value>,
 }
 
 impl WebviewThemeStore {
     pub fn load(storage: &dyn Storage) -> Self {
         let state = load_persisted(storage, NAME);
-        let by_origin = match state.get("byOrigin") {
+        let mut store = Self::default();
+        let saved = state.get("byOrigin").and_then(Value::as_object);
+        for (origin, theme) in saved.into_iter().flatten() {
             // An origin with an unreadable theme is left out, which reads as auto.
-            Some(Value::Object(entries)) => entries
-                .iter()
-                .filter_map(|(origin, theme)| {
-                    Some((origin.clone(), WebviewTheme::deserialize(theme).ok()?))
-                })
-                .collect(),
-            _ => BTreeMap::new(),
-        };
-        Self { by_origin }
+            if let Ok(theme) = WebviewTheme::deserialize(theme) {
+                store.by_origin.insert(origin.clone(), theme);
+            } else {
+                store.unread.insert(origin.clone(), theme.clone());
+            }
+        }
+        store
     }
 
     pub fn by_origin(&self) -> &BTreeMap<String, WebviewTheme> {
@@ -76,7 +79,12 @@ impl WebviewThemeStore {
         } else {
             self.by_origin.insert(origin.to_owned(), theme);
         }
-        save_persisted(storage, NAME, self)
+        self.unread.shift_remove(origin);
+        let mut state = serde_json::to_value(&*self)?;
+        for (origin, theme) in &self.unread {
+            state["byOrigin"][origin] = theme.clone();
+        }
+        save_persisted(storage, NAME, &state)
     }
 
     /// Cycle Auto → Light → Dark → Auto and return the new theme, which is in
@@ -231,6 +239,19 @@ mod tests {
         assert_eq!(store.get("https://a.test"), WebviewTheme::Dark);
         assert_eq!(store.get("https://b.test"), WebviewTheme::Auto);
         assert_eq!(store.by_origin().len(), 1);
+        // They stay until the user picks a theme for the site.
+        let mut store = store;
+        let light = WebviewTheme::Light;
+        store.set(&storage, "https://c.test", light).unwrap();
+        store
+            .set(&storage, "https://a.test", WebviewTheme::Auto)
+            .unwrap();
+        assert_eq!(
+            storage.get("rev:webview-theme").as_deref(),
+            Some(
+                r#"{"state":{"byOrigin":{"https://c.test":"light","https://b.test":"sepia"}},"version":0}"#
+            )
+        );
 
         storage
             .set(

@@ -8,9 +8,9 @@
 pub mod macro_editor;
 
 use crate::core::registry::{WorkflowAction, WorkflowKind};
-use crate::core::types::{Workflow, new_workflow_id, now_ms};
+use crate::core::types::{Workflow, new_workflow_id, now_ms, read_list};
 use crate::host::{StepStatus, WorkflowStepProgress};
-use macro_editor::{MacroData, resolve_steps};
+use macro_editor::{MacroData, MacroStep, resolve_steps};
 
 fn create() -> Workflow {
     let now = now_ms();
@@ -45,6 +45,10 @@ pub fn first_failure(results: &[WorkflowStepProgress]) -> Result<(), String> {
 /// One-click replay from the list. Per-step results are only shown in the
 /// editor, so this reports failures and otherwise stays quiet.
 fn action(workflow: &Workflow) -> Result<WorkflowAction, String> {
+    let unread = read_list::<MacroStep>(&workflow.data, "steps").1.unread();
+    if let Some(name) = unread.first() {
+        return Err(format!("“{name}” cannot be read, so nothing was run"));
+    }
     let data = MacroData::from_value(&workflow.data);
     let steps = resolve_steps(&data.steps, &data.vars)?;
     if steps.is_empty() {
@@ -59,11 +63,11 @@ fn action(workflow: &Workflow) -> Result<WorkflowAction, String> {
 pub fn kind() -> WorkflowKind {
     WorkflowKind {
         id: "macro",
-        label: "Macro",
-        description: "A saved sequence of tool calls, replayed deterministically.",
+        label: "workflow.kind.macro",
+        description: "workflow.kind.macro.hint",
         create,
         editor: macro_editor::open,
-        action_label: Some("▶ Run"),
+        action_label: Some("macro.runAction"),
         action: Some(action),
     }
 }
@@ -95,11 +99,28 @@ mod tests {
     }
 
     #[test]
+    fn running_from_list_refuses_a_macro_with_a_step_that_cannot_be_read() {
+        let steps = json!([
+            { "id": "s1", "tool": "browser_click", "input": "{}" },
+            { "id": "s2", "tool": 5 },
+        ]);
+        let workflow = Workflow {
+            data: json!({ "steps": steps, "vars": "" }),
+            ..create()
+        };
+        let refused = action(&workflow).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("“s2” cannot be read, so nothing was run")
+        );
+    }
+
+    #[test]
     fn kind_name_and_action_label() {
         let kind = kind();
         assert_eq!(kind.id, "macro");
-        assert_eq!(kind.label, "Macro");
-        assert_eq!(kind.action_label, Some("▶ Run"));
+        assert_eq!(kind.label, "workflow.kind.macro");
+        assert_eq!(kind.action_label, Some("macro.runAction"));
     }
 
     #[test]

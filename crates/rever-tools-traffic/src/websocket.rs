@@ -5,18 +5,21 @@
 //! works through a constructor wrapper (install it, send by capture id) is
 //! here, over `Browser::add_init_script` and `Browser::evaluate`. The part that
 //! reads live sockets out of the page heap (Runtime.queryObjects) has no
-//! `Browser` counterpart, so ws_capture_list and ws_send by url report that.
+//! `Browser` counterpart: a socket that was open before the wrapper is known from
+//! its next message on.
 
 use std::borrow::Cow;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use rever_core::secret_scan::mask_body_secrets;
+use rever_core::secret_scan::{mask_binary_body, mask_body_secrets};
 use rever_core::traffic::ListFilter;
+use rever_scope::scope::{get_scope, limit_block, socket_block};
+use rever_scope::scope_rules::{ScopeRules, get_rules};
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{Content, ToolResult, ok};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::args::{Args, MAX_SAFE_INTEGER, limit_prop, no_input, prop, schema};
 use crate::js::{utf16_len, utf16_prefix};
@@ -43,15 +46,14 @@ tool!(
 fn list_websockets(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let filter = ListFilter {
         host: args.str("host")?.map(str::to_owned),
+        method_or_type: Some("WebSocket".to_owned()),
         limit: Some(args.limit(200)?.unwrap_or(50)),
         ..ListFilter::default()
     };
     let store = store(ctx);
-    // The limit counts requests of every type; the sockets among them are listed.
     let sockets: Vec<Value> = store
         .list(&filter)
         .into_iter()
-        .filter(|r| r.resource_type == "WebSocket")
         .map(held::for_caller)
         .map(|r| {
             let mut row = json!({
@@ -86,16 +88,13 @@ tool!(
     |ctx, args| get_ws_frames(ctx, &args)
 );
 
-/// A frame's payload for a caller outside the app. The bytes of a binary frame are read
-/// as text as well: base64 would carry a token between them past the mask.
+/// A frame's payload for a caller outside the app. The payload of a binary frame is base64.
 fn masked_payload(opcode: u8, payload: &str) -> Cow<'_, str> {
-    let bytes = (opcode == 2).then(|| BASE64.decode(payload).ok()).flatten();
-    if let Some(bytes) = bytes
-        && let Cow::Owned(_) = mask_body_secrets(&String::from_utf8_lossy(&bytes))
-    {
-        return "****".into();
+    if opcode == 2 {
+        mask_binary_body(payload)
+    } else {
+        mask_body_secrets(payload)
     }
-    mask_body_secrets(payload)
 }
 
 fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
@@ -168,7 +167,8 @@ fn get_ws_frames(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
 // ── From ws-capture.ts: the constructor wrapper ──────────────────────────────
 // A wrapper around the WebSocket constructor keeps every socket the page opens,
 // so a frame can be sent on the page's own socket (auth and session are bound
-// to it).
+// to it). One that was open before the wrapper is kept once the page reads a message
+// of it or sends on it.
 
 /// The constructor wrapper `ws_capture_enable` installs. Public so the app
 /// can install it as an init script at startup, which makes the sockets list
@@ -178,10 +178,13 @@ pub const WS_CAPTURE_SCRIPT: &str = r#"(() => {
   const list = [];
   window.__revWSCapture = list;
   const OrigWS = window.WebSocket;
+  const hold = (ws) => {
+    if (!(ws instanceof OrigWS) || list.some((entry) => entry.ws === ws)) return;
+    list.push({ id: list.length, url: ws.url, ws, openedAt: Date.now() });
+  };
   function Wrapped(url, protocols) {
     const ws = protocols == null ? new OrigWS(url) : new OrigWS(url, protocols);
-    const entry = { id: list.length, url: String(url), ws, openedAt: Date.now() };
-    list.push(entry);
+    hold(ws);
     return ws;
   }
   Wrapped.prototype = OrigWS.prototype;
@@ -190,6 +193,13 @@ pub const WS_CAPTURE_SCRIPT: &str = r#"(() => {
   Wrapped.CLOSING = OrigWS.CLOSING;
   Wrapped.CLOSED = OrigWS.CLOSED;
   window.WebSocket = Wrapped;
+  const { send } = OrigWS.prototype;
+  OrigWS.prototype.send = function () { hold(this); return send.apply(this, arguments); };
+  const data = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data') || {};
+  const read = data.get;
+  if (!read) return;
+  data.get = function () { hold(this.target); return read.call(this); };
+  Reflect.defineProperty(MessageEvent.prototype, 'data', data);
 })();"#;
 
 /// The init script registered by ws_capture_enable, so enabling again replaces
@@ -234,7 +244,7 @@ tool!(
     WsCaptureEnable,
     ToolDef::new(
         "ws_capture_enable",
-        "Legacy: install a WebSocket constructor wrapper (needs a page reload). Only needed for ws_send by captureId — ws_send with url reaches already-open sockets without it.",
+        "Put a wrapper around the page's WebSocket that holds its sockets, in this page and in every one the tab loads later. ws_capture_list and ws_send by captureId need it; ws_send with url puts it in itself. A socket that is open already is held from its next message on.",
         no_input(),
     ),
     |ctx, _args| ws_capture_enable(ctx).await
@@ -253,7 +263,7 @@ async fn ws_capture_enable(ctx: &ToolContext) -> Result<ToolResult, String> {
     // Install into the current document too (a no-op when it is already there).
     ctx.browser.evaluate(WS_CAPTURE_SCRIPT).await?;
     Ok(ok(
-        "ws-capture installed; reload page to wrap pre-existing sockets",
+        "ws-capture installed; a socket that is open already is held from its next message on, or after a reload",
     ))
 }
 
@@ -261,16 +271,17 @@ tool!(
     WsCaptureList,
     ToolDef::new(
         "ws_capture_list",
-        "List the page's live WebSockets found in memory. No setup or reload needed: when the ws_capture_enable wrapper is installed (installing it into the current document takes one call) every socket the page opens is held in window.__revWSCapture and read from there. Use a url from here with ws_send.",
+        "List the page's WebSockets that the ws_capture_enable wrapper holds in window.__revWSCapture: every one opened since the wrapper is in the page, and one that was open before from its next message on. Call ws_capture_enable once first. Use a url from here with ws_send.",
         no_input(),
     ),
     |ctx, _args| ws_capture_list(ctx).await
 );
 
-/// The wrapper's entries, as the page sees them. `readyState` is kept so a
-/// closed-but-recorded socket is still visible (it explains past frames).
-const LIST_EXPRESSION: &str = "JSON.stringify((window.__revWSCapture||[]).map(e=>\
-({id:e.id,url:e.url,readyState:e.ws.readyState,openedAt:e.openedAt,protocols:e.protocols||null})))";
+/// The wrapper's entries, as the page sees them, `null` without a wrapper: a page that has
+/// none is not a page without sockets. `readyState` is kept so a closed-but-recorded socket
+/// is still visible (it explains past frames).
+const LIST_EXPRESSION: &str = "window.__revWSCapture?JSON.stringify(window.__revWSCapture.map(e=>\
+({id:e.id,url:e.url,readyState:e.ws.readyState,openedAt:e.openedAt,protocols:e.protocols||null}))):null";
 
 /// One evaluate that installs the wrapper when this document does not have it
 /// yet, then lists what it holds. What the WebSocket panel polls.
@@ -286,7 +297,7 @@ async fn ws_capture_list(ctx: &ToolContext) -> Result<ToolResult, String> {
             ok_pretty(&rows)
         }
         other => Err(format!(
-            "ws-capture is not installed in this document — call ws_capture_enable first (got {other})"
+            "nothing holds the sockets of this page: call ws_capture_enable first (got {other})"
         )),
     }
 }
@@ -295,7 +306,7 @@ tool!(
     WsSend,
     ToolDef::new(
         "ws_send",
-        "Send a frame on the page's own live WebSocket (auth and session preserved). Pass url (from ws_capture_list or list_websockets) — after one ws_capture_enable call it reaches sockets the page already opened, including in cross-site iframes. Payload is sent as a UTF-8 string; for binary, base64-encode the bytes and set asBinary=true. If the socket has closed, reconnect=true reopens it from the page (same URL, cookies and origin) and sends on the new connection, which shows up in list_websockets under a new requestId. captureId is the legacy path after ws_capture_enable.",
+        "Send a frame on the page's own live WebSocket (auth and session preserved). Pass url (from list_websockets or ws_capture_list): no setup is needed, but a socket that was open before anything held it is found only when a message comes in or goes out within 2 s. Payload is sent as a UTF-8 string; for binary, base64-encode the bytes and set asBinary=true. If the socket has closed or none is found, reconnect=true opens a new one from the page (same URL, cookies and origin) and sends on that connection, which shows up in list_websockets under a new requestId. captureId is the legacy path after ws_capture_enable.",
         schema(
             json!({
                 "url": prop("string", "Socket URL, e.g. wss://host/socket?room=1"),
@@ -312,7 +323,7 @@ tool!(
                 "asBinary": prop("boolean", "Treat payload as base64-encoded bytes"),
                 "reconnect": prop(
                     "boolean",
-                    "With url: if the socket has closed, reopen it from the page and send on the new connection"
+                    "With url: if the socket has closed or none is found, open a new one from the page and send on that"
                 )
             }),
             &["payload"],
@@ -345,8 +356,9 @@ for(let i=0;i<raw.length;i++)b[i]=raw.charCodeAt(i);return b}})()",
     let expression = format!(
         "(() => {{\
 const list = window.__revWSCapture || [];\
-const url = {url};\
-let e = list.find(x => x.url === url);\
+const url = new URL({url}, location.href).href;\
+const same = list.filter(x => x.url === url);\
+let e = same.find(x => x.ws.readyState === 1) || same[0];\
 if (e && e.ws.readyState !== 1) {{ if (!{reconnect}) return 'not-open:' + e.ws.readyState; e = null; }}\
 if (!e) {{ if (!{reconnect}) return 'no-such-capture'; \
 e = {{ id: list.length, url, ws: new WebSocket(url), openedAt: Date.now() }}; list.push(e); \
@@ -359,7 +371,27 @@ e.ws.send({payload}); return 'ok'; }})()",
     expression
 }
 
-/// What `send_by_url_expression` answers, mapped to the tool's result.
+/// How long a send waits for a socket that nothing held to show itself.
+const HOLD_WAIT: Duration = Duration::from_secs(2);
+/// What [`send_by_url_expression`] answers when the wrapper holds no socket at the url.
+const NOT_HELD: &str = "no-such-capture";
+
+/// One try to send, with the wrapper put in first: without it nothing holds a socket.
+async fn try_send_by_url(
+    ctx: &ToolContext,
+    url: &str,
+    payload: &str,
+    as_binary: bool,
+    reconnect: bool,
+) -> Result<String, String> {
+    let send = send_by_url_expression(url, payload, as_binary, reconnect);
+    let script = format!("{WS_CAPTURE_SCRIPT};{send}");
+    Ok(match ctx.browser.evaluate(&script).await? {
+        Value::String(answer) => answer,
+        other => other.to_string(),
+    })
+}
+
 async fn ws_send_by_url(
     ctx: &ToolContext,
     url: &str,
@@ -367,19 +399,35 @@ async fn ws_send_by_url(
     as_binary: bool,
     reconnect: bool,
 ) -> Result<ToolResult, String> {
-    let expression = send_by_url_expression(url, payload, as_binary, reconnect);
-    match ctx.browser.evaluate(&expression).await? {
-        Value::String(answer) if answer == "ok" => Ok(ok("sent on the page socket".to_owned())),
-        Value::String(answer) if answer == "reopened" => Ok(ok(
+    let started = Instant::now();
+    let mut answer = try_send_by_url(ctx, url, payload, as_binary, false).await?;
+    while answer == NOT_HELD && started.elapsed() < HOLD_WAIT {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answer = try_send_by_url(ctx, url, payload, as_binary, false).await?;
+    }
+    let held = answer != NOT_HELD;
+    if reconnect && (!held || answer.starts_with("not-open")) {
+        answer = try_send_by_url(ctx, url, payload, as_binary, true).await?;
+    }
+    match answer.as_str() {
+        "ok" => Ok(ok("sent on the page socket".to_owned())),
+        "reopened" if held => Ok(ok(
             "socket closed — reopened it from the page and sent on the new connection".to_owned(),
         )),
-        Value::String(answer) if answer == "no-such-capture" => Err(
-            "no wrapped socket at this url — call ws_capture_enable first (sockets opened after \
-             that are addressable by url), or pass reconnect: true to open a new one"
+        "reopened" => Ok(ok(
+            "no socket of the page showed itself at this url within 2 s, so a new connection was \
+             opened from the page and the frame went out on that. A socket the page has open did \
+             not get it"
+                .to_owned(),
+        )),
+        NOT_HELD => Err(
+            "no socket of the page showed itself at this url within 2 s, and nothing was sent. One \
+             that is open is found once a message comes in or goes out on it: try again then. \
+             reconnect: true opens a new connection from the page and sends on that, not on a \
+             socket the page has open"
                 .to_owned(),
         ),
-        Value::String(answer) => Err(format!("ws_send failed: {answer}")),
-        other => Err(format!("ws_send failed: {other}")),
+        _ => Err(format!("ws_send failed: {answer}")),
     }
 }
 
@@ -390,13 +438,32 @@ async fn ws_send(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, Strin
     let as_binary = args.bool("asBinary")?.unwrap_or(false);
     args.bool("reconnect")?;
 
+    if url.is_none() && capture_id.is_none() {
+        return Err("pass url (preferred) or captureId".to_owned());
+    }
+    if let Some(block) = url.and_then(limit_block) {
+        return Err(block);
+    }
+    // Frames of an open socket pass no request hook. The page says which one it is: an address
+    // may be relative to it.
+    if get_scope().enabled || get_rules() != ScopeRules::default() {
+        let address = match url {
+            Some(url) => format!("new URL({}, location.href).href", Value::from(url)),
+            None => format!(
+                "((window.__revWSCapture || [])[{}] || {{}}).url",
+                capture_id.unwrap_or_default()
+            ),
+        };
+        let address = ctx.browser.evaluate(&address).await?;
+        if let Some(block) = address.as_str().and_then(socket_block) {
+            return Err(block);
+        }
+    }
     if let Some(url) = url {
         let reconnect = args.bool("reconnect")?.unwrap_or(false);
         return ws_send_by_url(ctx, url, payload, as_binary, reconnect).await;
     }
-    let Some(capture_id) = capture_id else {
-        return Err("pass url (preferred) or captureId".to_owned());
-    };
+    let capture_id = capture_id.unwrap_or_default();
     let expression = build_send_expression(capture_id, payload, as_binary);
     match ctx.browser.evaluate(&expression).await? {
         Value::String(answer) if answer == "ok" => Ok(ok(format!("sent to ws#{capture_id}"))),
@@ -409,11 +476,13 @@ async fn ws_send(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, Strin
 mod tests {
     use std::sync::Arc;
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use rever_core::traffic::{WsDirection, WsFrame};
     use rever_tools_api::tool::{ToolContext, unsupported};
 
     use super::*;
-    use crate::test_support::{FakeBrowser, call, call_json, ctx_with, put, request};
+    use crate::test_support::{FakeBrowser, SCOPE, call, call_json, ctx_with, put, request};
 
     fn frame(direction: WsDirection, payload: &str, timestamp: u64) -> WsFrame {
         WsFrame {
@@ -463,15 +532,30 @@ mod tests {
         );
         let by_host = call_json(&ListWebsockets, &ctx, json!({ "host": "a.test" })).await;
         assert_eq!(by_host.as_array().map(Vec::len), Some(1));
-        // The limit is applied before the type filter, as in the TypeScript:
-        // the two newest requests hold one socket.
-        let limited = call_json(&ListWebsockets, &ctx, json!({ "limit": 2 })).await;
-        assert_eq!(limited.as_array().map(Vec::len), Some(1));
+        // The limit counts sockets: another request between two of them takes no place.
+        for (limit, listed) in [(1, 1), (2, 2)] {
+            let limited = call_json(&ListWebsockets, &ctx, json!({ "limit": limit })).await;
+            assert_eq!(limited.as_array().map(Vec::len), Some(listed));
+        }
         assert!(
             call(&ListWebsockets, &ctx, json!({ "limit": 201 }))
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_socket_older_than_many_requests_is_listed() {
+        let ctx = socket_ctx();
+        for n in 0..300 {
+            put(
+                &ctx,
+                request(&format!("x{n}"), "https://a.test/api", "GET", "XHR"),
+                200 + n,
+            );
+        }
+        let sockets = call_json(&ListWebsockets, &ctx, json!({})).await;
+        assert_eq!(sockets[0]["requestId"], "ws1");
     }
 
     #[tokio::test]
@@ -637,7 +721,7 @@ mod tests {
         let ctx = ctx_with(browser.clone());
         assert_eq!(
             call(&WsCaptureEnable, &ctx, Value::Null).await,
-            Ok("ws-capture installed; reload page to wrap pre-existing sockets".to_owned())
+            Ok("ws-capture installed; a socket that is open already is held from its next message on, or after a reload".to_owned())
         );
         assert_eq!(
             browser.calls(),
@@ -687,6 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_by_url_finds_wrapper_socket_sends_and_passes_on_state() {
+        let _scope = SCOPE.lock().await;
         let browser = Arc::new(FakeBrowser {
             evaluate: Some(Ok(Value::String("ok".to_owned()))),
             ..FakeBrowser::default()
@@ -738,8 +823,39 @@ mod tests {
         assert!(sent.contains("reopened"));
     }
 
+    // It answered at once that nothing holds the socket, or opened a second one and said that
+    // the first had closed.
+    #[tokio::test(start_paused = true)]
+    async fn ws_send_puts_the_wrapper_in_and_waits_for_the_socket() {
+        let _scope = SCOPE.lock().await;
+        for reconnect in [false, true] {
+            let browser = Arc::new(FakeBrowser {
+                evaluate: Some(Ok(json!(NOT_HELD))),
+                ..FakeBrowser::default()
+            });
+            let ctx = ctx_with(browser.clone());
+            let started = Instant::now();
+            let args = json!({ "url": "ws://a.test/ws", "payload": "hi", "reconnect": reconnect });
+            let told = call(&WsSend, &ctx, args).await.unwrap_err();
+            assert!((HOLD_WAIT..HOLD_WAIT * 2).contains(&started.elapsed()));
+            assert!(told.contains("within 2 s"), "{told}");
+            assert!(
+                told.contains("reconnect: true opens a new connection"),
+                "{told}"
+            );
+            let calls = browser.calls();
+            let wrapped = format!("evaluate:{WS_CAPTURE_SCRIPT}");
+            assert!(calls.iter().all(|call| call.starts_with(&wrapped)));
+            // A second connection only after the wait, and only when it was asked for.
+            let opens = |call: &String| call.contains("if (!true) return 'no-such-capture'");
+            assert!(!calls[..calls.len() - 1].iter().any(opens));
+            assert_eq!(opens(calls.last().unwrap()), reconnect);
+        }
+    }
+
     #[tokio::test]
     async fn ws_send_validates_args() {
+        let _scope = SCOPE.lock().await;
         let ctx = ToolContext::for_tests();
         assert_eq!(
             call(&WsSend, &ctx, json!({ "payload": "hi" })).await,
@@ -773,6 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn sending_by_capture_id_runs_expression_in_page() {
+        let _scope = SCOPE.lock().await;
         let browser = Arc::new(FakeBrowser {
             evaluate: Some(Ok(json!("ok"))),
             ..FakeBrowser::default()
@@ -782,17 +899,72 @@ mod tests {
             call(&WsSend, &ctx, json!({ "captureId": 3, "payload": "ping" })).await,
             Ok("sent to ws#3".to_owned())
         );
-        assert_eq!(
-            browser.calls(),
-            [format!(
-                "evaluate:{}",
-                build_send_expression(3, "ping", false)
-            )]
-        );
+        let sends = format!("evaluate:{}", build_send_expression(3, "ping", false));
+        assert_eq!(browser.calls().last(), Some(&sends));
+    }
+
+    /// Frames of a socket that is open pass no request hook.
+    #[tokio::test]
+    async fn no_frame_goes_to_a_socket_the_user_excluded() {
+        let _scope = SCOPE.lock().await;
+        use rever_scope::scope_rules::{clear_rules, set_rules};
+        let url = "wss://ws.kept.example.test/live";
+        let browser = Arc::new(FakeBrowser {
+            evaluate: Some(Ok(json!(url))),
+            ..FakeBrowser::default()
+        });
+        let ctx = ctx_with(browser.clone());
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["ws.kept.example.test".to_owned()],
+        });
+        let by_url = call(&WsSend, &ctx, json!({ "url": url, "payload": "x" })).await;
+        // An address may be relative to the page.
+        let relative = call(&WsSend, &ctx, json!({ "url": "/live", "payload": "x" })).await;
+        let by_id = call(&WsSend, &ctx, json!({ "captureId": 3, "payload": "x" })).await;
+        clear_rules();
+        for answer in [by_url, relative, by_id] {
+            assert!(answer.is_err_and(|error| error.contains("Out of scope")));
+        }
+        // The page was only asked where the socket goes.
+        assert_eq!(browser.calls().len(), 2);
+    }
+
+    /// `scope_set` holds for a frame as for the other senders, however the socket is named.
+    #[tokio::test]
+    async fn no_frame_goes_to_a_socket_outside_of_the_hosts_that_were_set() {
+        let _scope = SCOPE.lock().await;
+        let url = "wss://live.other.test/ws";
+        let browser = Arc::new(FakeBrowser {
+            evaluate: Some(Ok(json!(url))),
+            ..FakeBrowser::default()
+        });
+        let ctx = ctx_with(browser.clone());
+        let ways = [
+            json!({ "url": url, "payload": "x" }),
+            json!({ "url": "/ws", "payload": "x" }),
+            json!({ "captureId": 3, "payload": "x" }),
+        ];
+        rever_scope::scope::set_scope(&["shop.test"]);
+        for args in &ways {
+            let answer = call(&WsSend, &ctx, args.clone()).await;
+            let named = "Out of scope: other.test is not within the allowed scope [shop.test]";
+            assert!(answer.unwrap_err().starts_with(named), "{args}");
+        }
+        // The page was only asked where the socket goes.
+        let asked = browser.calls().len();
+        rever_scope::scope::set_scope(&["other.test"]);
+        let inside = call(&WsSend, &ctx, ways[2].clone()).await;
+        rever_scope::scope::clear_scope();
+        assert_eq!(asked, ways.len());
+        // Its answer is the made-up one above.
+        assert!(inside.is_err_and(|error| error.starts_with("ws_send failed")));
+        assert_eq!(browser.calls().len(), asked + 2);
     }
 
     #[tokio::test]
     async fn reports_failure_when_page_answers_other_than_ok() {
+        let _scope = SCOPE.lock().await;
         let answer = |value: Result<Value, String>| async move {
             let ctx = ctx_with(Arc::new(FakeBrowser {
                 evaluate: Some(value),

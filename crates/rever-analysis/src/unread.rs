@@ -9,9 +9,10 @@
 //!
 //! Untrusted text is walked once: nothing is run and nothing recurses.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex::{Captures, Regex};
 use rever_core::secret_scan::{PII_PATTERNS, SECRET_PATTERNS, mask_url_secrets};
@@ -43,6 +44,78 @@ pub struct Unread {
     /// 1-based line of the first unknown path.
     pub line: usize,
     pub code: String,
+    /// For each unknown path the code around it, as a part of [`Self::code`], and the line
+    /// that names the base it is joined with.
+    pub around: Vec<(Range<usize>, String)>,
+}
+
+impl Unread {
+    /// Whether each path of the piece stands in the same code in one of the pieces `read`,
+    /// and with its base. The other paths of a script become known one after the other, so
+    /// its pieces get shorter or start somewhere else.
+    pub fn was_read<'a>(&self, read: impl Iterator<Item = &'a str> + Clone) -> bool {
+        self.around.iter().all(|(code, base)| {
+            let code = &self.code[code.clone()];
+            read.clone()
+                .any(|read| read.contains(code) && read.contains(base.as_str()))
+        })
+    }
+}
+
+/// The scripts of a scan as a reader gets them: [`without_values`] and [`without_secrets`].
+/// Each reading of a site goes over all of its scripts, and most of them were there before.
+#[derive(Debug)]
+pub struct Masked {
+    /// By the content, since a page can bring one script under many names.
+    texts: Mutex<HashMap<Print, Arc<str>>>,
+    /// The bytes it keeps at most.
+    most: usize,
+}
+
+/// Its length, two hashes and whether it was cut stand for the content of a script.
+type Print = (usize, u64, u64, bool);
+
+/// What [`Masked`] keeps: as much as one reading gets.
+const KEPT: usize = 16 * 1024 * 1024;
+
+impl Default for Masked {
+    fn default() -> Self {
+        Self {
+            texts: Mutex::default(),
+            most: KEPT,
+        }
+    }
+}
+
+impl Masked {
+    /// The texts of `scripts`, each a body and whether it was cut. What no script of this
+    /// reading has is forgotten.
+    fn read(&self, scripts: &[(&str, bool)]) -> Vec<Arc<str>> {
+        let hash = |seed: u8, body: &str| {
+            let mut hasher = DefaultHasher::new();
+            (seed, body).hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::take(&mut *texts);
+        let mut bytes = 0;
+        let read = scripts.iter().map(|&(body, cut)| {
+            let print = (body.len(), hash(0, body), hash(1, body), cut);
+            if let Some(text) = texts.get(&print) {
+                return text.clone();
+            }
+            let text = before
+                .get(&print)
+                .cloned()
+                .unwrap_or_else(|| without_secrets(&masked(body, cut)).into());
+            if bytes + text.len() <= self.most {
+                bytes += text.len();
+                texts.insert(print, text.clone());
+            }
+            text
+        });
+        read.collect()
+    }
 }
 
 /// The pieces of `scripts`, each `(url, body)`, that spell an address none of `known` is,
@@ -50,17 +123,24 @@ pub struct Unread {
 /// ran before could have taken a bracket or a quote with it. `known` are the addresses the
 /// static pass read and the ones in traffic. A text joined with a base, a constant like
 /// `BASE = '/shop/ajax/'`, is an address too, and its piece begins with that base. `cut` are
-/// the URLs of the scripts whose body was cut at a limit.
-pub fn unread(scripts: &[(&str, &str)], known: &[&str], cut: &[&str]) -> Vec<Unread> {
+/// the URLs of the scripts whose body was cut at a limit, and `masked` keeps the texts for
+/// the next reading.
+pub fn unread(
+    scripts: &[(&str, &str)],
+    known: &[&str],
+    cut: &[&str],
+    masked: &Masked,
+) -> Vec<Unread> {
     let known: Vec<String> = known.iter().map(|known| pattern(known)).collect();
-    let bodies: Vec<String> = scripts
+    let bodies: Vec<(&str, bool)> = scripts
         .iter()
-        .map(|(url, script)| without_secrets(&masked(script, cut.contains(url))))
+        .map(|(url, script)| (*script, cut.contains(url)))
         .collect();
+    let texts = masked.read(&bodies);
     let read: Vec<(&str, &str)> = scripts
         .iter()
-        .zip(&bodies)
-        .map(|((url, _), body)| (*url, body.as_str()))
+        .zip(&texts)
+        .map(|((url, _), text)| (*url, &**text))
         .collect();
     let bases = Bases::new(&read);
     let mut out: Vec<Unread> = Vec::new();
@@ -71,18 +151,32 @@ pub fn unread(scripts: &[(&str, &str)], known: &[&str], cut: &[&str]) -> Vec<Unr
             .filter(|(name, _)| is_joined(body, name))
             .map(|(_, value)| value)
             .collect();
-        // The bases a piece needs that stand outside of it.
-        let mut heads: Vec<String> = Vec::new();
+        // The code around each path of the piece, and the base it needs.
+        let mut around: Vec<(Range<usize>, String)> = Vec::new();
         // The piece being grown: where it starts and ends, and its first path.
         let mut piece: Option<(usize, usize, usize)> = None;
-        let mut close = |piece: Option<(usize, usize, usize)>, heads: &mut Vec<String>| {
+        let mut close = |piece: Option<(usize, usize, usize)>,
+                         around: &mut Vec<(Range<usize>, String)>| {
             let Some((from, to, at)) = piece else { return };
-            let code = &body[boundary(body, from)..boundary(body, to)];
-            heads.retain(|head| !code.contains(head.trim_end()));
+            let from = boundary(body, from);
+            let code = &body[from..boundary(body, to)];
+            // The bases that stand outside of it go before it.
+            let mut head = String::new();
+            for (_, base) in around.iter() {
+                if !base.is_empty() && !code.contains(base.as_str()) && !head.contains(base) {
+                    head.push_str(base);
+                    head.push('\n');
+                }
+            }
+            let part = |at: usize| boundary(body, at) - from + head.len();
+            for (path, _) in around.iter_mut() {
+                *path = part(path.start)..part(path.end);
+            }
             out.push(Unread {
                 script: url.to_owned(),
                 line: body[..at].bytes().filter(|b| *b == b'\n').count() + 1,
-                code: heads.drain(..).chain([code.to_owned()]).collect(),
+                code: head + code,
+                around: std::mem::take(around),
             });
         };
         for literal in LITERAL.find_iter(body) {
@@ -108,18 +202,14 @@ pub fn unread(scripts: &[(&str, &str)], known: &[&str], cut: &[&str]) -> Vec<Unr
             piece = match near {
                 Some((start, _, at)) => Some((start, to, at)),
                 None => {
-                    close(piece, &mut heads);
+                    close(piece, &mut around);
                     Some((from, to, literal.start()))
                 }
             };
-            if let Some((name, value, _)) = base {
-                let head = format!("{name} = '{value}';\n");
-                if !heads.contains(&head) {
-                    heads.push(head);
-                }
-            }
+            let base = base.map(|(name, value, _)| format!("{name} = '{value}';"));
+            around.push((from..to, base.unwrap_or_default()));
         }
-        close(piece, &mut heads);
+        close(piece, &mut around);
     }
     out
 }
@@ -171,7 +261,7 @@ fn pattern(address: &str) -> String {
         None => address,
     };
     // A script and the traffic say the same one, also with a key in it. Two names are two.
-    let address = without_parts(address, |part| is_key(part) && !WORD_IN_NAME.is_match(part));
+    let address = without_parts(address, |part| is_key(part) && !is_mostly_words(part));
     let path = HOLE.replace_all(&address, "{}");
     // A hole that goes on after a `?` of its code: `/orders${a ? b : c}`.
     let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -300,7 +390,7 @@ fn masked(script: &str, cut: bool) -> String {
                         _ if regex => "...".to_owned(),
                         // Its field can be the key or the name of a user.
                         _ if names_a_field && !a_value(text, Place::default) => {
-                            without_parts(text, |part| is_key(part) || is_unsaid(part, 0))
+                            without_key_parts(text)
                         }
                         _ if a_value(text, || place(script, &last, to, open.last(), &mut uses)) => {
                             "...".to_owned()
@@ -765,9 +855,6 @@ fn is_method(text: &str) -> bool {
         .any(|method| text.eq_ignore_ascii_case(method))
 }
 
-/// Three small letters: a key has them by chance, a name has them.
-static WORD_IN_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("[a-z]{3}").expect("constant pattern"));
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[A-Z]?[a-z]+|[A-Z]+").expect("constant pattern"));
 
@@ -900,9 +987,9 @@ fn without_parts(text: &str, is_key: impl Fn(&str) -> bool) -> String {
 }
 
 /// Whether the part `text` of a path is a key and no word: `aB3xK9q2LmN8pR4t`,
-/// `aB-cD_eF-gH_iJ`. Small letters alone are a word (`batchprocess`) up to [`LONG_WORD`].
+/// `aB-cD_eF-gH_iJ`, `qwjzkxvbnmpl`.
 fn is_key(text: &str) -> bool {
-    if is_unsaid(text, LONG_WORD) {
+    if is_unsaid(text) {
         return true;
     }
     let digits = text.bytes().filter(u8::is_ascii_digit).count();
@@ -910,29 +997,100 @@ fn is_key(text: &str) -> bool {
     text.len() >= 10 && !is_worded(text) || long && digits >= 3
 }
 
-/// The letters of the longest word that a path has without a gap: `customerrecommendations`.
-const LONG_WORD: usize = 24;
-
-/// Whether `text` has twelve letters of one case or more that nobody could say: only `a` to
-/// `f`, or five consonants in a row, `qwjzkxvbnmpl`. Names that are written together have
-/// that too, so small letters up to `longest` are a word all the same.
-fn is_unsaid(text: &str, longest: usize) -> bool {
+/// Whether `text` has twelve letters of one case or more that are no words written together:
+/// only `a` to `f`, or two pairs of letters that words do not have, `qwjzkxvbnmpl`. No sign
+/// of it are five consonants in a row, `batchprocess`, nor a pair where a word can begin with
+/// the second letter: the `cj` and the `bq` of `syncjobqueue`.
+fn is_unsaid(text: &str) -> bool {
     static ONE_CASE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("[a-z]{12,}|[A-Z]{12,}").expect("constant pattern"));
-    static HEX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new("^[a-fA-F]+$").expect("constant pattern"));
-    static CONSONANTS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new("(?i:[bcdfghjklmnpqrstvwxz]{5})").expect("constant pattern"));
+    // What does not follow a letter in the words of a dictionary, nor in a short name of the
+    // trade like `txn`, `grpc`, `jwt` or `kvm`.
+    let unheard = |pair: &[u8]| {
+        let never: &str = match pair[0] {
+            b'b' => "qxz",
+            b'c' => "bgjwx",
+            b'd' => "qz",
+            b'f' => "djkpvxz",
+            b'g' => "jkvxz",
+            b'h' => "jvxz",
+            b'j' => "bcdfghjklmnrtvxyz",
+            b'k' => "jqxz",
+            b'l' => "jx",
+            b'm' => "jkxz",
+            b'p' => "jqvz",
+            b'q' => "abcdefghijkmopqsvwxyz",
+            b's' => "z",
+            b't' => "q",
+            b'u' => "w",
+            b'v' => "bfhjklqstwxz",
+            b'w' => "jqvz",
+            b'x' => "dgqrxz",
+            b'y' => "jqvy",
+            b'z' => "bcdfghjkmnpqrstvwx",
+            _ => "",
+        };
+        never.as_bytes().contains(&pair[1])
+    };
+    let begins_a_word = |rest: &[u8]| match rest {
+        [b'q', next, ..] => *next == b'u',
+        [_, next, ..] => b"aeiou".contains(next),
+        _ => false,
+    };
     ONE_CASE.find_iter(text).any(|run| {
-        let run = run.as_str();
-        let word = run.len() <= longest && run.bytes().all(|c| c.is_ascii_lowercase());
-        HEX.is_match(run) || !word && CONSONANTS.is_match(run)
+        let run = run.as_str().to_ascii_lowercase();
+        let run = run.as_bytes();
+        let pairs = run.windows(2).enumerate();
+        let odd = pairs.filter(|(at, pair)| unheard(pair) && !begins_a_word(&run[at + 1..]));
+        run.iter().all(u8::is_ascii_hexdigit) || odd.count() >= 2
     })
+}
+
+/// Whether half of `text` or more is words somebody could say: `getMyT1T2List` is one of
+/// those, and the `xkqp` of a key is there by chance.
+fn is_mostly_words(text: &str) -> bool {
+    static UNSAID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("(?i)[bcdfghjklmnpqrstvwxz]{4}|^[^aeiouy]+$").expect("constant pattern")
+    });
+    let words = WORD.find_iter(text).map(|word| word.as_str());
+    let said = words.filter(|word| {
+        word.len() >= 3
+            && word.ends_with(|c: char| c.is_ascii_lowercase())
+            && !UNSAID.is_match(word)
+    });
+    2 * said.map(str::len).sum::<usize>() >= text.len()
+}
+
+/// `text` with a `-` for each short name with a capital or a digit inside that stands in it
+/// as a word of its own: `getQnAList`, `s3-url-v2`. The `s3` of `k7s3mfqpzr` is a part of a
+/// key.
+fn without_short_names(text: &str) -> String {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"QnA|[BOP]2[BCOP]|b2[bc]|p2p|A4|M[Pp][34]|mp[34]|[iI]18[nN]|[lL]10[nN]|",
+            r"[aA]11[yY]|[eE]2[eE]|[sS]3|[oO]?[aA]uth2|[xX]509|[vV]\d{1,2}",
+        ))
+        .expect("constant pattern")
+    });
+    let gap = |c: Option<char>| c.is_none_or(|c| matches!(c, '-' | '_'));
+    let (mut out, mut end) = (String::with_capacity(text.len()), 0);
+    for name in NAMES.find_iter(text) {
+        let before = text[..name.start()].chars().next_back();
+        let after = text[name.end()..].chars().next();
+        let capital = name.as_str().starts_with(|c: char| c.is_ascii_uppercase());
+        let begins = gap(before) || capital && before.is_some_and(|c| c.is_ascii_lowercase());
+        if begins && (gap(after) || after.is_some_and(|c| c.is_ascii_uppercase())) {
+            out.push_str(&text[end..name.start()]);
+            out.push('-');
+            end = name.end();
+        }
+    }
+    out + &text[end..]
 }
 
 /// Whether `text` is words as code writes them: `getUserById`, `open-orders2`, `HOME_PAGE`,
 /// or a date. A key goes from small to capital letters and to digits more often, and so do
-/// a few short names: `getQnAList`, `s3-url-v2`.
+/// a few names ([`without_short_names`]).
 fn is_worded(text: &str) -> bool {
     const SHORT: [&str; 14] = [
         "as", "at", "by", "id", "in", "is", "my", "no", "of", "on", "or", "to", "up", "us",
@@ -941,17 +1099,10 @@ fn is_worded(text: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\d$").expect("constant pattern"));
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\d+").expect("constant pattern"));
-    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"QnA|[BOP]2[BCOP]|b2[bc]|p2p|A4|M[Pp][34]|mp[34]|[iI]18[nN]|[lL]10[nN]|",
-            r"[aA]11[yY]|[eE]2[eE]|[sS]3|[aA]uth2|[xX]509|(?:^|[-_])[vV]\d{1,2}(?:$|[-_])",
-        ))
-        .expect("constant pattern")
-    });
     if DATE.is_match(text) {
         return true;
     }
-    let text = NAMES.replace_all(text, "-");
+    let text = without_short_names(text);
     let has = |kind: fn(&u8) -> bool| text.as_bytes().iter().any(kind);
     let (small, capital) = (has(u8::is_ascii_lowercase), has(u8::is_ascii_uppercase));
     let mixed = capital && (small || has(u8::is_ascii_digit));
@@ -1037,6 +1188,49 @@ fn fixed_path(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::unread`] of a scan that reads for the first time.
+    fn unread(scripts: &[(&str, &str)], known: &[&str], cut: &[&str]) -> Vec<Unread> {
+        super::unread(scripts, known, cut, &Masked::default())
+    }
+
+    #[test]
+    fn a_script_is_masked_once_whatever_its_name_is() {
+        let kept = Masked::default();
+        let read = |bodies: &[&str]| {
+            let bodies: Vec<_> = bodies.iter().map(|body| (*body, false)).collect();
+            kept.read(&bodies)
+        };
+        let first = read(&["a('/one', 'Kim')", "b('/two')", "a('/one', 'Kim')"]);
+        assert_eq!(&*first[0], "a('/one', '...')");
+        let second = read(&["c('/three')", "a('/one', 'Kim')"]);
+        assert!(Arc::ptr_eq(&first[0], &first[2]) && Arc::ptr_eq(&first[0], &second[1]));
+        // One that was cut is another text, and what is gone from the site is forgotten.
+        let cut = kept.read(&[("a('/one', 'Kim')", true)]);
+        assert!(!Arc::ptr_eq(&first[0], &cut[0]));
+        assert_eq!(kept.texts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_masked_scripts_are_kept_up_to_a_limit() {
+        let kept = Masked {
+            most: 30,
+            ..Masked::default()
+        };
+        let bodies = [
+            "a('/one');b('/two')",
+            "a('/three');b('/four')",
+            "c('/five')",
+        ];
+        let bodies = bodies.map(|body| (body, false));
+        assert_eq!(kept.read(&bodies).len(), 3);
+        let bytes = |kept: &Masked| -> usize {
+            let texts = kept.texts.lock().unwrap();
+            texts.values().map(|text| text.len()).sum()
+        };
+        // The second one is too long for what is left, the third one is not.
+        assert_eq!(bytes(&kept), 19 + 10);
+    }
 
     #[test]
     fn a_path_is_read_out_of_a_template() {
@@ -1178,6 +1372,28 @@ mod tests {
             ("var API={base:'/api/base/'};relay(o.base+'drop')", 0),
         ];
         assert_eq!(cases.map(|(body, _)| (body, scripts(body))), cases);
+    }
+
+    #[test]
+    fn a_piece_was_read_when_each_of_its_paths_was() {
+        let one = "a('/one');".to_owned() + &"x;".repeat(200);
+        let two = "b('/two');".to_owned() + &"y;".repeat(200);
+        let body = one + &two + "c('/three');d(DEPOT + 'drop')";
+        let read = |scripts: &[(&str, &str)], known: &[&str]| unread(scripts, known, &[]);
+        let first = read(&[("s", &body)], &[]);
+        let was_read = |pieces: &[Unread]| {
+            let read = first.iter().map(|piece| piece.code.as_str());
+            pieces.iter().all(|piece| piece.was_read(read.clone()))
+        };
+        assert_eq!(first.len(), 1);
+        // One of the paths is known now, so the piece is another one.
+        let second = read(&[("t", &body)], &["/one"]);
+        assert!(second[0].code != first[0].code && was_read(&second));
+        // What the base is was not in it.
+        let depot = [("u", "const DEPOT = '/depot/';"), ("s", &*body)];
+        let third = read(&depot, &["/one", "/two", "/three", "/depot/"]);
+        assert!(third.len() == 1 && !was_read(&third), "{third:?}");
+        assert!(!was_read(&read(&[("s", "e('/four')")], &[])));
     }
 
     #[test]
@@ -1518,6 +1734,18 @@ load(`...
             "wirtschaftspruefung",
             "watchthrough",
             "customerrecommendations",
+            "listtxnrecords",
+            "xmlhttprequests",
+            "exportgrpcschema",
+            "verifyjwtsession",
+            "syncjobqueue",
+            "checkjobqueue",
+            "bulkjobqueue",
+            "taskjobqueue",
+            "backupjobqueue",
+            "markjobqueued",
+            "indexjobqueue",
+            "linuxkvmhosts",
         ];
         for name in names {
             for script in [
@@ -1525,6 +1753,7 @@ load(`...
                 format!("go(`/api/{name}/${{id}}/{name}`)"),
                 format!("go(BASE + '{name}')"),
                 format!("go('/api/{name}-list/{name}2')"),
+                format!("S={{\"{name}\":1}}"),
             ] {
                 assert_eq!(without_values(&script), script);
             }
@@ -1544,6 +1773,17 @@ load(`...
             "S={\"getQnAList\":1}",
         ] {
             assert_eq!(without_values(script), script);
+        }
+        // The letters and digits of such a name inside of a key say nothing.
+        for key in [
+            "k7s3mfqpzr",
+            "kqs3mfqpzotuba7d",
+            "a1b2c3e2efgh",
+            "x509k2mp3qrt",
+            "7qv2kzm3wx",
+        ] {
+            let script = format!("go('/share/{key}');S={{\"{key}\":1}}");
+            assert_eq!(without_values(&script), "go('/share/:id');S={\":id\":1}");
         }
         // One that is still taken for a key is not the other one the page called.
         let script = "go('/api/getT1T2List')";
@@ -1566,6 +1806,9 @@ load(`...
             ("S={\"Zk3aa81bQ02Kim45x\":1}", "S={\":id\":1}"),
             ("S={\"deadbeefcafebabe\":1}", "S={\":id\":1}"),
             ("S={\"qwjzkxvbnmpl\":1}", "S={\":id\":1}"),
+            ("a('/share/qwjzkxvbnmplrtgh')", "a('/share/:id')"),
+            ("a(BASE + 'zhqkvyxowpjr')", "a(BASE + ':id')"),
+            ("a('/INVITE/QWJZKXVBNMPL')", "a('/INVITE/:id')"),
             ("a('/share/deadbeefcafe')", "a('/share/:id')"),
             (
                 "a('/share/qwjzkxvbnmplrtghqwjzkxvbnmplrtgh')",
@@ -1588,7 +1831,14 @@ load(`...
         ] {
             assert_eq!(without_values(script), script);
         }
-        // The page called it with the key.
+        // The page called it with the key, also one with three small letters in a row.
+        let called = |key: &str| {
+            let known = format!("https://a.test/share/{key}");
+            unread(&[("s", "a('/share/' + token)")], &[&known], &[]).len()
+        };
+        let keys = ["aB3xkqp9LmN8pR4t", "9fkzq3Lmn7RtUv2w", "aBcDeFgHiJkLmNoP"];
+        assert_eq!(keys.map(called), [0, 0, 0]);
+        assert_eq!(called("latest"), 1);
         let known = ["/share/aB-cD_eF-gH_iJ-kL_9x/open"];
         let script = "a('/share/aB-cD_eF-gH_iJ-kL_9x/open')";
         assert_eq!(unread(&[("s", script)], &known, &[]), []);

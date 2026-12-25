@@ -230,7 +230,9 @@ mod tests {
             &dir.join("c.sock"),
             SECRET,
             None,
-            Arc::new(move |_, _| Reply::result(json!({"content":[{"type":"text","text":tabs}]}))),
+            Arc::new(move |_, _, _: &socket::Client| {
+                Reply::result(json!({"content":[{"type":"text","text":tabs}]}))
+            }),
         )
         .unwrap()
     }

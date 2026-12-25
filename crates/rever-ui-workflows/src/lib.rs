@@ -54,7 +54,11 @@ mod tests {
         let registry = default_registry();
         let ids: Vec<&str> = registry.list().iter().map(|kind| kind.id).collect();
         assert_eq!(ids, ["template", "macro", "pipeline", "cli"]);
-        let labels: Vec<&str> = registry.list().iter().map(|kind| kind.label).collect();
+        let labels: Vec<&str> = registry
+            .list()
+            .iter()
+            .map(|kind| rever_ui_kit::i18n::Lang::En.t(kind.label))
+            .collect();
         assert_eq!(labels, ["Template", "Macro", "Pipeline", "CLI"]);
     }
 
@@ -65,7 +69,10 @@ mod tests {
             let workflow = (kind.create)();
             assert_eq!(workflow.kind, kind.id);
             assert_eq!(workflow.name, "");
-            assert!(!kind.description.is_empty());
+            // A key without a text would be shown as it is.
+            for key in [Some(kind.description), kind.action_label] {
+                assert!(key.is_none_or(|key| rever_ui_kit::i18n::Lang::Ko.t(key) != key));
+            }
         }
     }
 

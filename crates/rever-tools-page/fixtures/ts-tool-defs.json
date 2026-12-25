@@ -360,7 +360,7 @@
   },
   {
     "name": "inject_add",
-    "description": "Add a persistent JavaScript snippet that will be injected on every page load for matching hosts. Optionally registers immediately on the current page.",
+    "description": "Add a persistent JavaScript snippet that will be injected on every page load for matching hosts. Optionally registers immediately on the current page. While the user has rules in the Scope editor they are asked first, for what the snippet sends in their own tabs is not held by the rules.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -416,7 +416,7 @@
   },
   {
     "name": "inject_toggle",
-    "description": "Enable or disable an injection snippet.",
+    "description": "Enable or disable an injection snippet. While the user has rules in the Scope editor they are asked before one is enabled, for what the snippet sends in their own tabs is not held by the rules.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -544,7 +544,7 @@
   },
   {
     "name": "wait_for_download",
-    "description": "Wait until a download finishes and return it (savePath, bytes, state). Call right after the click that starts a download. Returns a download that finished in the last 30s if you have not seen it yet, so calling it after a fast download is fine. Each download is returned once.",
+    "description": "Wait until a download you started finishes and return it (savePath, bytes, state). Call right after the click that starts a download. Returns a download that finished in the last 30s if you have not seen it yet, so calling it after a fast download is fine. Each download is returned once. list_downloads also has those of the user and of other agents.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

@@ -16,7 +16,7 @@ use rever_scope::redteam_tenants::{get_alt_session, set_alt_session};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
-    RequestSpec, build_raw_request, build_request_spec, parse_raw_response, restore_marker,
+    RequestSpec, build_request_spec, parse_raw_response, raw_request_of, restore_marker,
     send_raw_over_socket,
 };
 use serde_json::{Value, json};
@@ -372,14 +372,9 @@ fn raw_replay(
         credentials.cookie.as_deref(),
         credentials.authorization.as_deref(),
     );
-    let payload = build_raw_request(
-        &base.method,
-        &path_and_search,
-        &headers,
-        base.body.as_deref(),
-        &format!("{host}:{port}"),
-    );
-    match send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT) {
+    let host_line = format!("{host}:{port}");
+    let payload = raw_request_of(base, &path_and_search, &headers, &host_line);
+    match send_raw_over_socket(host, port, &payload, tls, RAW_TIMEOUT) {
         Ok(raw) => {
             let parsed = parse_raw_response(&raw);
             RawReply {

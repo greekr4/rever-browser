@@ -6,24 +6,50 @@
 //! here does what the tools use of it (decoding the mappings, the lookup on a
 //! generated line, and the normalised source names) the way that library does.
 
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use regex::Regex;
+use rever_scope::scope::limit_block;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
+use rever_analysis::script_analysis::is_cut;
+
 use crate::args::{Args, MAX_SAFE_INTEGER};
 use crate::js::{JS_NOT_SPACE, JS_SPACE, node_base64_decode};
-use crate::{ok_pretty, traffic};
+use crate::{CUT, ok_pretty, traffic};
 
-/// The parsed maps, by script requestId (the TypeScript's module-level cache).
+/// How many parsed maps are kept: one of a large site takes tens of megabytes.
+const MAX_MAPS: usize = 8;
+
+/// The parsed maps by script requestId, the one used last at the end.
 #[derive(Default)]
 pub struct SourceMapCache {
-    maps: Mutex<HashMap<String, Arc<TraceMap>>>,
+    maps: Mutex<Vec<(String, Arc<TraceMap>)>>,
+}
+
+impl SourceMapCache {
+    fn get(&self, script: &str) -> Option<Arc<TraceMap>> {
+        let mut maps = self.maps.lock().unwrap_or_else(|p| p.into_inner());
+        let at = maps.iter().position(|(id, _)| id == script)?;
+        let used = maps.remove(at);
+        let map = used.1.clone();
+        maps.push(used);
+        Some(map)
+    }
+
+    fn keep(&self, script: &str, map: Arc<TraceMap>) {
+        let mut maps = self.maps.lock().unwrap_or_else(|p| p.into_inner());
+        maps.retain(|(id, _)| id != script);
+        if maps.len() == MAX_MAPS {
+            maps.remove(0);
+        }
+        maps.push((script.to_owned(), map));
+    }
 }
 
 fn offset_to_line_col(body: &str, offset: usize) -> (usize, usize) {
@@ -529,11 +555,32 @@ fn data_url_json(mapping_url: &str) -> Result<String, String> {
     }
 }
 
-async fn fetch_map(fetch_url: &str) -> Result<String, String> {
-    let failed = |e: reqwest::Error| format!("fetch source map failed: {e}");
+/// How long the server of a source map may send nothing. A large map on a slow line takes
+/// longer in all.
+const MAP_SILENCE: Duration = Duration::from_secs(15);
+
+async fn fetch_map(fetch_url: &str, silence: Duration) -> Result<String, String> {
+    if let Some(block) = limit_block(fetch_url) {
+        return Err(block);
+    }
+    let failed = |e: reqwest::Error| {
+        if e.is_timeout() {
+            format!("fetch source map failed: the server sent nothing for {silence:?}")
+        } else {
+            format!("fetch source map failed: {e}")
+        }
+    };
     // Node's fetch does not read proxy settings from the environment.
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if limit_block(attempt.url().as_str()).is_some() {
+                attempt.stop()
+            } else {
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }
+        }))
+        .read_timeout(silence)
         .build()
         .map_err(failed)?;
     let resp = client.get(fetch_url).send().await.map_err(failed)?;
@@ -556,11 +603,7 @@ async fn load_source_map(
     script_request_id: &str,
 ) -> Result<Arc<TraceMap>, String> {
     let cache = ctx.state::<SourceMapCache>();
-    let cached = |cache: &SourceMapCache| {
-        let maps = cache.maps.lock().unwrap_or_else(|p| p.into_inner());
-        maps.get(script_request_id).cloned()
-    };
-    if let Some(tm) = cached(&cache) {
+    if let Some(tm) = cache.get(script_request_id) {
         return Ok(tm);
     }
 
@@ -578,7 +621,11 @@ async fn load_source_map(
         }
         // Find sourceMappingURL comment
         let Some(mapping_url) = MAPPING_URL.captures(body).and_then(|found| found.get(1)) else {
-            return Err(format!("no sourceMappingURL found in {script_request_id}"));
+            let mut why = format!("no sourceMappingURL found in {script_request_id}");
+            if is_cut(entry) {
+                why = format!("{why}: {CUT}, and the comment stands at the end");
+            }
+            return Err(why);
         };
         (entry.url.clone(), mapping_url.as_str().to_owned())
     };
@@ -595,7 +642,7 @@ async fn load_source_map(
                 .map_err(|_| format!("cannot resolve source map URL: {mapping_url}"))?
                 .to_string()
         };
-        fetch_map(&fetch_url).await?
+        fetch_map(&fetch_url, MAP_SILENCE).await?
     };
 
     let parsed = serde_json::from_str::<Value>(&map_json)
@@ -603,8 +650,7 @@ async fn load_source_map(
         .and_then(|parsed| TraceMap::new(&parsed))
         .map_err(|e| format!("failed to parse source map: {e}"))?;
     let tm = Arc::new(parsed);
-    let mut maps = cache.maps.lock().unwrap_or_else(|p| p.into_inner());
-    maps.insert(script_request_id.to_owned(), Arc::clone(&tm));
+    cache.keep(script_request_id, Arc::clone(&tm));
     Ok(tm)
 }
 
@@ -749,6 +795,7 @@ pub fn register(registry: &mut ToolRegistry) {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc;
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -1309,6 +1356,84 @@ mod tests {
             call(ListSources, &ctx, json!({ "requestId": "s1" })).await,
             expected
         );
+    }
+
+    /// Answers one request with `parts`, `pause` apart, and then keeps the connection open
+    /// for as long as the sender lives, 10 s at most.
+    fn serve_parts(parts: &[&'static str], pause: Duration) -> (String, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (open, over) = mpsc::channel::<()>();
+        let parts = parts.to_vec();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.read(&mut [0; 2048]);
+            for part in parts {
+                let _ = stream.write_all(part.as_bytes());
+                std::thread::sleep(pause);
+            }
+            let _ = over.recv_timeout(Duration::from_secs(10));
+        });
+        (format!("http://{address}/app.js.map"), open)
+    }
+
+    #[tokio::test]
+    async fn the_fetch_of_a_map_ends_when_the_server_goes_silent_and_not_while_it_sends() {
+        let silence = Duration::from_secs(1);
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+        // Nothing at all, and an answer that stops in its body.
+        for parts in [&[][..], &[head, "a"]] {
+            let (url, open) = serve_parts(parts, Duration::ZERO);
+            let answer = fetch_map(&url, silence).await;
+            drop(open);
+            let silent = "fetch source map failed: the server sent nothing for 1s";
+            assert_eq!(answer, Err(silent.to_owned()), "{parts:?}");
+        }
+        // A large map on a slow line: longer than that in all, never a pause for so long.
+        let parts = [head, "a", "b", "c", "d", "e"];
+        let (url, _open) = serve_parts(&parts, Duration::from_millis(300));
+        assert_eq!(fetch_map(&url, silence).await, Ok("abcde".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_map_the_user_excluded_is_not_fetched() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let (url, open) = serve_parts(
+            &["HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"],
+            Duration::ZERO,
+        );
+        let port = url
+            .split(':')
+            .nth(2)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec![format!("localhost:{port}/app*")],
+        });
+        let kept = fetch_map(&url, Duration::from_secs(1)).await;
+        clear_rules();
+        let fetched = fetch_map(&url, Duration::from_secs(1)).await;
+        drop(open);
+        assert!(kept.is_err_and(|error| error.contains("Out of scope")));
+        assert_eq!(fetched, Ok("{}".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_maps_that_were_used_last() {
+        let ids: Vec<String> = (0..=MAX_MAPS).map(|n| format!("s{n}")).collect();
+        let ctx = context(ids.iter().map(|id| inline(id, "a();", MAP)).collect());
+        let (last, first) = ids.split_last().unwrap();
+        // The oldest one is used again before one more comes.
+        for id in first.iter().chain([&ids[0], last]) {
+            load_source_map(&ctx, id).await.unwrap();
+        }
+        let cache = ctx.state::<SourceMapCache>();
+        let maps = cache.maps.lock().unwrap();
+        let kept: Vec<&str> = maps.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(kept, ["s2", "s3", "s4", "s5", "s6", "s7", "s0", "s8"]);
     }
 
     #[tokio::test]

@@ -17,21 +17,22 @@ use rever_cli_spec::cli_spec::{
     run_json_body,
 };
 use rever_core::call_kind::CallKind;
+use rever_core::kept_list::KeptList;
+use rever_core::traffic::host_of;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_state::format_json::try_pretty;
-use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::core::registry::{EditorProps, OnChange};
-use crate::core::types::Workflow;
+use crate::core::types::{Workflow, read_list, write_list};
 use crate::host::{CliRunPayload, CliRunResult, TrafficCall, WorkflowHost};
 use crate::js::js_trim;
 use crate::ui::{
     ButtonKind, MONO, SANS, Tokens, button, checkbox, clickable, field_label, fill, html_text,
-    input_box, new_input, text,
+    input_box, new_input, text, unread_lines,
 };
 
 /// How many recent API calls the request list offers.
@@ -41,7 +42,7 @@ const COPIED_MS: u64 = 1200;
 
 /// The `data` of a CLI workflow, whatever was saved: missing text is empty, a command
 /// that does not have a command's shape is left out, and a broken extract is dropped
-/// from its command (`attachExtract`).
+/// from its command (`attachExtract`). The editor keeps both in the saved data.
 pub fn as_cli(data: &Value) -> CliData {
     let text = |key: &str| {
         data.get(key)
@@ -53,17 +54,11 @@ pub fn as_cli(data: &Value) -> CliData {
         site: text("site"),
         title: text("title"),
         base_url: text("baseUrl"),
-        commands: data
-            .get("commands")
-            .and_then(Value::as_array)
-            .map(|commands| {
-                commands
-                    .iter()
-                    .filter_map(|command| CliCommand::deserialize(command).ok())
-                    .map(attach_extract)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        commands: read_list(data, "commands")
+            .0
+            .into_iter()
+            .map(attach_extract)
+            .collect(),
         writes: data.get("writes") == Some(&Value::Bool(true)),
     }
 }
@@ -77,6 +72,13 @@ pub fn recent_api_calls(traffic: &[TrafficCall]) -> Vec<&TrafficCall> {
         .filter(|entry| entry.kind.is_some_and(|kind| kind != CallKind::WebSocket))
         .take(MAX_CALLS)
         .collect()
+}
+
+/// A request of the list: the method, the host and the path. The list is of every tab, and
+/// two sites can have one path.
+pub fn call_line(entry: &TrafficCall) -> String {
+    let (host, path) = (host_of(&entry.url), request_path(&entry.url));
+    format!("{} {host}{path}", entry.method)
 }
 
 /// What a request is listed as: path and query, or the raw URL when it is not absolute.
@@ -125,13 +127,13 @@ pub fn format_run(result: &CliRunResult, lang: Lang) -> String {
             lang.t("workflow.cli.matched"),
             &[("count", count.as_str())],
         ));
-        lines.extend(note_text(result.note.as_deref(), lang));
     } else {
         lines.push(result.body.clone().unwrap_or_default());
         if result.body_cut == Some(true) {
             lines.push(lang.t("workflow.cli.bodyCut").to_owned());
         }
     }
+    lines.extend(note_text(result.note.as_deref(), lang));
     lines.retain(|line| !line.is_empty());
     lines.join("\n")
 }
@@ -152,6 +154,8 @@ enum Reveal {
 pub struct CliEditor {
     workflow: Workflow,
     data: CliData,
+    /// The saved commands that cannot be read.
+    kept: KeptList,
     on_change: OnChange,
     host: Rc<dyn WorkflowHost>,
     lang: Lang,
@@ -198,6 +202,7 @@ impl CliEditor {
                 .first()
                 .map(|command| command.name.clone())
                 .unwrap_or_default(),
+            kept: read_list::<CliCommand>(&props.workflow.data, "commands").1,
             workflow: props.workflow,
             data,
             on_change: props.on_change,
@@ -237,7 +242,9 @@ impl CliEditor {
 
     /// The commands or the writes switch changed: write them into the working copy.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.workflow.data = serde_json::to_value(&self.data).unwrap_or_default();
+        let fields = serde_json::to_value(&self.data).unwrap_or_default();
+        let (data, commands) = (&mut self.workflow.data, &self.data.commands);
+        write_list(data, fields, "commands", commands, &self.kept);
         self.changed(cx);
     }
 
@@ -531,11 +538,7 @@ impl Render for CliEditor {
                     checked,
                     &t,
                 ))
-                .child(div().flex_1().min_w_0().child(html_text(&format!(
-                    "{} {}",
-                    entry.method,
-                    request_path(&entry.url)
-                ))))
+                .child(div().flex_1().min_w_0().child(html_text(&call_line(entry))))
             });
             sections.push(
                 div()
@@ -590,8 +593,12 @@ impl Render for CliEditor {
                 button(
                     ("cli-command", index),
                     html_text(&format!(
-                        "{} · {} {} · {}",
-                        item.name, item.method, item.path, item.effect
+                        "{} · {} {}{} · {}",
+                        item.name,
+                        item.method,
+                        item.base_url(""),
+                        item.path,
+                        item.effect
                     )),
                     ButtonKind::Toggle(pressed),
                     true,
@@ -603,6 +610,8 @@ impl Render for CliEditor {
                 .into_any_element(),
             );
         }
+
+        sections.extend(unread_lines(self.kept.unread(), lang, &t));
 
         let writes = self.data.writes;
         sections.push(
@@ -943,6 +952,24 @@ mod tests {
         assert_eq!(request_path(""), "");
     }
 
+    #[test]
+    fn a_listed_call_names_its_host() {
+        let line = |url: &str| {
+            call_line(&TrafficCall {
+                url: url.into(),
+                ..call("1", Some(CallKind::Call))
+            })
+        };
+        assert_eq!(
+            line("https://a.test/api/items?q=1"),
+            "GET a.test/api/items?q=1"
+        );
+        assert_eq!(
+            line("http://localhost:3000/api/items"),
+            "GET localhost:3000/api/items"
+        );
+    }
+
     // Expected values read from `new URL(...)` under bun.
     #[test]
     fn request_path_matches_browser_url_parsing() {
@@ -1035,6 +1062,14 @@ mod tests {
         assert_eq!(
             format_run(&cut, Lang::En),
             format!("404\nnot found\n{}", Lang::En.t("workflow.cli.bodyCut"))
+        );
+        let led = CliRunResult {
+            note: Some("The site redirects to https://a.test/".into()),
+            ..result.clone()
+        };
+        assert_eq!(
+            format_run(&led, Lang::En),
+            "404\nnot found\nThe site redirects to https://a.test/"
         );
         assert_eq!(format_run(&CliRunResult::default(), Lang::En), "");
     }
@@ -1192,6 +1227,41 @@ mod view_tests {
         let last = changes.borrow().last().cloned().unwrap();
         assert_eq!(last.name, "My shop");
         assert_eq!(last.data["commands"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A command of a newer version: once it was left out, and the next change saved the CLI
+    /// without it.
+    #[gpui::test]
+    fn a_command_that_cannot_be_read_is_shown_and_stays_through_every_change(
+        cx: &mut TestAppContext,
+    ) {
+        let host = Rc::new(host());
+        *host.compiled.borrow_mut() = Some(Ok(compiled(&["1.3"])));
+        let mut listed = serde_json::to_value(&compiled(&["1.1"]).commands[0]).unwrap();
+        listed["extract"] = json!({ "selector": "", "fields": [] });
+        listed["retries"] = json!(3);
+        let newer = json!({ "name": "night-run", "effect": "maybe", "steps": [1, 2] });
+        let saved = json!({
+            "site": "shop", "title": "Shop", "baseUrl": "https://shop.test",
+            "commands": [newer, listed, 5], "writes": false, "limits": { "daily": 4 }
+        });
+        let (_, changes, cx) = open(&host, "Shop", saved.clone(), cx);
+        assert!(shown(cx, "unread-0") && shown(cx, "unread-1"));
+        assert!(!shown(cx, "unread-2"));
+
+        click(cx, "cli-writes");
+        let mut expected = saved;
+        expected["writes"] = json!(true);
+        assert_eq!(changes.borrow().last().unwrap().data, expected);
+        // Compiling again makes the other commands new.
+        click(cx, "cli-request-1.3");
+        click(cx, "cli-compile");
+        let compiled_again = changes.borrow().last().unwrap().data.clone();
+        assert_eq!(compiled_again["commands"][0], newer);
+        assert_eq!(compiled_again["commands"][2], 5);
+        assert_ne!(compiled_again["commands"][1], expected["commands"][1]);
+        assert_eq!(compiled_again["limits"], json!({ "daily": 4 }));
+        assert!(shown(cx, "unread-0") && shown(cx, "unread-1"));
     }
 
     #[gpui::test]

@@ -5,7 +5,7 @@
 //! the same rule answers. Off a proven host, and without a Red Team scan, everything passes.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex::Regex;
 use serde_json::Value;
@@ -15,6 +15,9 @@ use crate::fence::{
     self, FenceReason, Sender, is_loopback_host, is_verified_owned_host, judges_tools,
     operation_beyond_a_yes,
 };
+use crate::ip_guard;
+use crate::scope::{same_site, scope_block_for_url, site_block, socket_block};
+use crate::scope_rules::get_rules;
 
 /// How every sentence of this module starts.
 pub const NOT_SENT: &str = "Not sent, because";
@@ -57,32 +60,33 @@ static GRAPHQL_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("built-in pattern compiles")
 });
 
-/// The method a server that got `method` acts on when the header `name` is `value`. A DELETE
-/// stays one, whatever else is named.
-fn overridden<'a>(method: &'a str, name: &str, value: &'a str) -> &'a str {
+/// The method the header `name: value` asks a server to act on instead of the one of the
+/// request line.
+fn asked_method<'a>(name: &str, value: &'a str) -> Option<&'a str> {
     // Two headers of one name arrive as a list: the one that deletes counts.
     let mut named = value.split(',').map(str::trim);
     let first = named.next().unwrap_or_default();
-    let value = named
-        .find(|value| value.eq_ignore_ascii_case("DELETE"))
-        .unwrap_or(first);
+    let value = named.find(|value| deletes(value)).unwrap_or(first);
     let is_one = |known: &[&str], text: &str| known.iter().any(|k| k.eq_ignore_ascii_case(text));
     let writes = is_one(&["POST", "PUT", "PATCH", "DELETE"], value);
-    if writes && is_one(&METHOD_OVERRIDES, name) && !method.eq_ignore_ascii_case("DELETE") {
-        value
-    } else {
-        method
-    }
+    (writes && is_one(&METHOD_OVERRIDES, name)).then_some(value)
+}
+
+fn deletes(method: &str) -> bool {
+    method.eq_ignore_ascii_case("DELETE")
 }
 
 /// A request a tool is about to send.
+#[derive(Debug)]
 pub struct Outgoing<'a> {
-    /// The method the server acts on.
-    method: &'a str,
+    /// The method of the request line.
+    line: Cow<'a, str>,
+    /// The one a header asks the server to act on instead.
+    asked: Option<Cow<'a, str>>,
     url: Cow<'a, str>,
-    body: Option<&'a str>,
+    body: Option<Cow<'a, str>>,
     /// The name a header gives the operation.
-    operation: Option<&'a str>,
+    operation: Option<Cow<'a, str>>,
     /// A Next.js Server Action: its id names nothing.
     server_action: bool,
 }
@@ -95,21 +99,59 @@ impl<'a> Outgoing<'a> {
         body: Option<&'a str>,
     ) -> Self {
         let mut request = Self {
-            method,
+            line: method.into(),
+            asked: None,
             url: url.into(),
-            body,
+            body: body.map(Cow::from),
             operation: None,
             server_action: false,
         };
         for (name, value) in headers {
             let (name, value) = (name.as_ref(), value.as_ref());
-            request.method = overridden(request.method, name, value);
+            if let Some(asked) = asked_method(name, value)
+                && !request.asked.as_deref().is_some_and(deletes)
+            {
+                request.asked = Some(asked.into());
+            }
             if name.eq_ignore_ascii_case("x-apollo-operation-name") {
-                request.operation = Some(value);
+                request.operation = Some(value.into());
             }
             request.server_action |= name.eq_ignore_ascii_case("next-action");
         }
         request
+    }
+
+    /// The method the server acts on. A DELETE stays one, whatever else is named.
+    fn method(&self) -> &str {
+        let asked = self.asked.as_deref().filter(|_| !deletes(&self.line));
+        asked.unwrap_or(&self.line)
+    }
+
+    fn into_owned(self) -> Outgoing<'static> {
+        let own = |text: Cow<'a, str>| -> Cow<'static, str> { Cow::Owned(text.into_owned()) };
+        Outgoing {
+            line: own(self.line),
+            asked: self.asked.map(own),
+            url: own(self.url),
+            body: self.body.map(own),
+            operation: self.operation.map(own),
+            server_action: self.server_action,
+        }
+    }
+
+    /// Make it what the client sends to `next` when the server answers with `status`. A 307
+    /// and a 308 repeat it, and the others make a GET of a POST; its headers go along.
+    fn redirect(&mut self, status: u16, next: &str) {
+        let reads = match status {
+            301 | 302 => self.line == "POST",
+            303 => self.line != "HEAD",
+            _ => false,
+        };
+        if reads {
+            self.line = "GET".into();
+            self.body = None;
+        }
+        self.url = Cow::Owned(next.to_owned());
     }
 
     fn held(&self) -> Option<FenceReason> {
@@ -125,16 +167,16 @@ impl<'a> Outgoing<'a> {
     }
 
     fn held_for(&self, sender: Sender, server_action: bool) -> Option<FenceReason> {
-        fence::held_on_own_site(self.method, &self.url, sender, || {
-            let named = || fence::named_operation(&self.url, self.operation);
-            !known_and_harmless(&self.url, server_action, self.body)
+        fence::held_on_own_site(self.method(), &self.url, sender, || {
+            let named = || fence::named_operation(&self.url, self.operation.as_deref());
+            !known_and_harmless(&self.url, server_action, self.body.as_deref())
                 || (!self.queries() && named().is_some_and(|name| operation_beyond_a_yes(&name)))
         })
     }
 
     /// Whether the body is a GraphQL query, whatever its name is.
     fn queries(&self) -> bool {
-        self.body.is_some_and(is_graphql_query)
+        self.body.as_deref().is_some_and(is_graphql_query)
     }
 
     /// Keep the request for the report when it is a write.
@@ -142,20 +184,87 @@ impl<'a> Outgoing<'a> {
         if self.queries() {
             return None;
         }
-        fence::note_tool_write(self.method, &self.url)
+        fence::note_tool_write(self.method(), &self.url)
     }
 }
 
-/// What [`admit`] let go: tells the report the answer.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Admitted(Option<u64>);
+/// What [`admit`] let go. Its sender asks it about each redirect, and tells it the answer.
+/// The default is a request that is not the scan's.
+#[derive(Clone, Debug, Default)]
+pub struct Admitted(Option<Arc<Mutex<Sent>>>, ByHand);
+
+/// Whether the user sends it by hand: the rules of the Scope editor are for agents.
+type ByHand = bool;
+
+#[derive(Debug)]
+struct Sent {
+    request: Outgoing<'static>,
+    /// What the write fence had against it. Not every tool asks the fence, and one that sent
+    /// the request all the same may repeat it on the same site.
+    passed: Option<FenceReason>,
+    /// The entry of the report that waits for the answer.
+    write: Option<u64>,
+}
 
 impl Admitted {
+    fn new(request: Outgoing) -> Self {
+        let sent = Sent {
+            write: request.note(),
+            passed: fence::fence_reason(request.method(), &request.url),
+            request: request.into_owned(),
+        };
+        Self(Some(Arc::new(Mutex::new(sent))), false)
+    }
+
+    /// For a request of the user, with nothing to note.
+    pub fn by_hand() -> Self {
+        Self(None, true)
+    }
+
+    /// Whether the client may go on to `next`, where the server sends it with `status`:
+    /// that is a request of its own, and judged as one.
+    pub fn follows(&self, status: u16, next: &str) -> bool {
+        let blocked = if self.1 {
+            site_block(next)
+        } else {
+            scope_block_for_url(Some(next))
+        };
+        if blocked.is_some() {
+            return false;
+        }
+        let Some(sent) = &self.0 else {
+            return ip_guard::refusal("REDIRECT", next).is_none();
+        };
+        self.answered(status);
+        let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        let stays = same_site(&sent.request.url, next);
+        sent.request.redirect(status, next);
+        let method = sent.request.method();
+        if let Some(reason) = fence::fence_reason(method, next)
+            && !(stays && sent.passed == Some(reason))
+            && fence::is_fence_active()
+        {
+            fence::record_fence_block(method, next, reason);
+            return false;
+        }
+        if ip_guard::refusal(method, next).is_some() || refusal(&sent.request).is_some() {
+            return false;
+        }
+        sent.write = sent.request.note();
+        true
+    }
+
     /// The status the server answered with. 0 is no answer.
     pub fn answered(&self, status: u16) {
-        if let Some(write) = self.0
-            && status != 0
-        {
+        if status == 0 {
+            return;
+        }
+        let sent = self.0.as_ref();
+        let write = sent.and_then(|sent| {
+            let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+            sent.write.take()
+        });
+        if let Some(write) = write {
             fence::tool_write_answered(write, status);
         }
     }
@@ -166,7 +275,7 @@ impl Admitted {
 /// sends its own Server Actions, whose id says nothing: many a sign-in form is one.
 pub fn page_hold_reason(request: &Outgoing, sender: Sender) -> Option<FenceReason> {
     if request.body.is_none() {
-        return fence::held_on_own_site(request.method, &request.url, sender, || true);
+        return fence::held_on_own_site(request.method(), &request.url, sender, || true);
     }
     request.held_for(sender, false)
 }
@@ -174,17 +283,67 @@ pub fn page_hold_reason(request: &Outgoing, sender: Sender) -> Option<FenceReaso
 /// Why `request` does not go out, as the sentence its tool answers with. `None`: it may.
 pub fn refusal(request: &Outgoing) -> Option<String> {
     let reason = request.held()?;
-    fence::record_fence_block(request.method, &request.url, reason);
+    fence::record_fence_block(request.method(), &request.url, reason);
     Some(sentence(reason, &request.url))
+}
+
+/// Why a request that the hook judged and an agent holds does not go on with `headers`, the
+/// ones the agent gives it: one asks the server for another method, and nobody judges that.
+pub fn added_header_refusal<'a>(
+    method: &str,
+    url: &str,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    if !judges_tools() || is_loopback_host(url) || fence::is_session_lab_host(url) {
+        return None;
+    }
+    let mut headers = headers.into_iter();
+    let (name, _) = headers.find(|(name, value)| asked_method(name, value).is_some())?;
+    fence::record_fence_block(method, url, FenceReason::Mutation);
+    Some(format!(
+        "{NOT_SENT} {name} asks the server for another method than the one this request was \
+         judged by. It is still held: continue it without that header."
+    ))
 }
 
 /// [`refusal`] for a sender the request hook does not see. A write that may go out is kept
 /// for the report.
-pub fn admit(request: &Outgoing) -> Result<Admitted, String> {
-    match refusal(request) {
+pub fn admit(request: Outgoing) -> Result<Admitted, String> {
+    match refusal(&request) {
         Some(refusal) => Err(refusal),
-        None => Ok(Admitted(request.note())),
+        None => Ok(Admitted::new(request)),
     }
+}
+
+/// Why bytes do not go to `host:port` as they are, whoever sends them ([`socket_block`]): one
+/// of the request lines in them names an address that is kept. Bytes without one can still
+/// name a path to a server (`GET /x`, without a version), so none go to a host whose paths
+/// the user has a rule for.
+pub fn raw_block(host: &str, port: u16, tls: bool, payload: &[u8]) -> Option<String> {
+    let scheme = if tls { "https" } else { "http" };
+    let base = if host.contains(':') && !host.starts_with('[') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+    let text: String = payload.iter().copied().map(char::from).collect();
+    let mut lines = REQUEST_LINE.captures_iter(&text).peekable();
+    if lines.peek().is_none() {
+        return socket_block(&format!("{base}/")).or_else(|| {
+            get_rules().names_paths_at(&base).then(|| {
+                format!(
+                    "{NOT_SENT} no request line can be read in these bytes and the user has scope \
+                     rules for paths of this host. Write a whole request line."
+                )
+            })
+        });
+    }
+    lines.find_map(|line| {
+        let target = &line[2];
+        // Not every server resolves the dots: `/admin/../x` can be read as below `/admin`.
+        let below = target.replace("..", ".");
+        socket_block(&address(&base, target)).or_else(|| socket_block(&address(&base, &below)))
+    })
 }
 
 /// [`admit`] for bytes that go to `host:port` as they are. Bytes that start with no request
@@ -226,18 +385,32 @@ pub fn admit_raw(host: &str, port: u16, tls: bool, payload: &[u8]) -> Result<Adm
         .map(|(line, (&start, end))| {
             let (_, [method, target]) = line.extract();
             let request = &text[start..end];
-            let (head, body) = request
-                .split_once("\r\n\r\n")
-                .or_else(|| request.split_once("\n\n"))
-                .unwrap_or((request, ""));
+            let (head, body) = head_and_body(request);
             let headers = head.lines().filter_map(|line| line.split_once(':'));
             Outgoing::new(method, address(&base, target), headers, Some(body))
         })
         .collect();
     match requests.iter().find_map(refusal) {
         Some(refusal) => Err(refusal),
-        None => Ok(Admitted(requests.first().and_then(Outgoing::note))),
+        None => Ok(requests
+            .into_iter()
+            .next()
+            .map(Admitted::new)
+            .unwrap_or_default()),
     }
+}
+
+/// The head of `request` and what follows it. The first empty line ends the head, whichever
+/// line ending it has, as in [`is_one_request`].
+fn head_and_body(request: &str) -> (&str, &str) {
+    let mut end = 0;
+    for line in request.split_inclusive('\n') {
+        end += line.len();
+        if matches!(line, "\n" | "\r\n") {
+            break;
+        }
+    }
+    request.split_at(end)
 }
 
 /// Whether the raw `payload` ends with its first request: what follows the head is a body
@@ -324,6 +497,7 @@ fn sentence(reason: FenceReason, url: &str) -> String {
     let why = match reason {
         FenceReason::AuthInvalidation => "it would end the session",
         FenceReason::DestructivePath => "it deletes or cancels something",
+        FenceReason::OutOfScope => "the scope rules of the user keep this address out",
         _ if !covered => {
             "this is a real site of the user and they allowed no write to it in this scan"
         }
@@ -395,7 +569,8 @@ pub fn is_graphql_query(body: &str) -> bool {
 /// Whether the GraphQL `text` holds nothing a yes does not cover: without a mutation it
 /// only reads, whatever it is called. `None` when it is no GraphQL: a search has a `query`
 /// too, and one with a brace counts only at an address that takes `many` operations or when
-/// it starts as GraphQL does.
+/// it starts as GraphQL does. One that starts so and cannot be read counts there when the
+/// word for a mutation is in it: without the word no server changes anything for it.
 fn harmless_graphql(text: &str, many: bool) -> Option<bool> {
     const STARTS: [&str; 5] = ["{", "query", "mutation", "subscription", "fragment"];
     let starts = || {
@@ -405,9 +580,13 @@ fn harmless_graphql(text: &str, many: bool) -> Option<bool> {
             .find(|token| !token.starts_with([',', '#']))
             .is_some_and(|first| STARTS.contains(&first))
     };
-    (text.contains('{') && (many || starts())).then(|| {
-        mutations(text).is_some_and(|names| !names.into_iter().any(operation_beyond_a_yes))
-    })
+    if !text.contains('{') || !(many || starts()) {
+        return None;
+    }
+    match mutations(text) {
+        Some(names) => Some(!names.into_iter().any(operation_beyond_a_yes)),
+        None => (many || text.contains("mutation")).then_some(false),
+    }
 }
 
 /// The names a GraphQL `document` gives its mutations and what they call. Empty: it only
@@ -702,9 +881,20 @@ mod tests {
             "a{b",
             "<script>alert({a:1})</script>",
             "queries {a",
+            "{",
+            "{test",
+            "query {a",
         ] {
             assert!(harmless("/api/search", &call(text)), "{text}");
+            let form = format!("lang=en&query={text}");
+            assert!(harmless("/api/search", &form), "{form}");
         }
+        for form in ["query={{7*7}}", "query=hello {x}", "query={"] {
+            assert!(harmless("/api/search", form), "{form}");
+        }
+        // What such a body says next to the search still counts.
+        let deletes = r#"{"query":"{test","action":"delete"}"#;
+        assert!(!harmless("/api/search", deletes));
         // An address that takes GraphQL gets nothing it cannot read.
         assert!(!harmless("/graphql", &call("a{b")));
         for text in [
@@ -765,6 +955,9 @@ mod tests {
             format!("GET /x#/../logout HTTP/1.1\r\n{host}\r\n"),
             format!("DELETE https://other.example/notes/1 HTTP/1.1\r\n{host}\r\n"),
             format!("POST /notes HTTP/1.1\r\n{host}X-HTTP-Method: DELETE\r\n\r\n"),
+            // The body begins at the first empty line, whichever ending the lines have.
+            "POST /notes/1 HTTP/1.1\nHost: h\nContent-Length: 30\n\n_method=DELETE&x=\r\n\r\ntitle=x"
+                .to_owned(),
             // A request in the body of a harmless one.
             format!(
                 "POST / HTTP/1.1\r\n{host}Content-Length: 26\r\n\r\nGET /logout HTTP/1.1\r\n\r\n"
@@ -847,6 +1040,15 @@ mod tests {
             assert!(admit_raw("own.example.com.", 443, true, raw).is_err());
         }
         assert_eq!(why("POST", "https://own.example.com./notes", &[], None), "");
+        // The words of the subdomain count too.
+        set_owned_hosts(&["mail.example.com"]);
+        for host in ["mail.example.com", "mail.example.com."] {
+            let base = format!("https://{host}");
+            set_own_site_scan(Some(OwnSiteScan::Forms(base.clone())));
+            judge_tools();
+            let said = why("POST", &format!("{base}/api/profile"), &[], None);
+            assert!(said.contains("reaches people"), "{host}: {said}");
+        }
     }
 
     #[test]
@@ -894,7 +1096,7 @@ mod tests {
         scan(true);
         let send = |method: &'static str, path: &str, body: Option<&'static str>| {
             let url = format!("{OWN}{path}");
-            admit(&Outgoing::new::<str>(method, url, [], body)).unwrap()
+            admit(Outgoing::new::<str>(method, url, [], body)).unwrap()
         };
         send("GET", "/notes", None).answered(200);
         send("POST", "/graphql", Some(r#"{"query":"{ notes }"}"#)).answered(200);
@@ -935,6 +1137,127 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_is_judged_as_the_request_it_makes() {
+        let _clean = isolated(|| {
+            reset();
+            crate::scope::clear_scope();
+        });
+        scan(true);
+        let led = |method: &str, headers: &[(&str, &str)], status: u16, next: &str| {
+            let first = format!("{OWN}/notes/1");
+            let request = Outgoing::new(method, first, headers.iter().copied(), Some("title=x"));
+            admit(request).unwrap().follows(status, next)
+        };
+        for (method, status, path, goes) in [
+            // A 307 and a 308 repeat it, and so does a 302 what is no POST.
+            ("POST", 307, "/orders", false),
+            ("POST", 308, "/notes/1/delete", false),
+            ("PUT", 302, "/orders", false),
+            ("POST", 307, "/notes/2", true),
+            // Whether this one knows what it carries.
+            ("POST", 307, "/graphql", false),
+            // The others only read, and a read can end the session.
+            ("POST", 302, "/orders", true),
+            ("POST", 301, "/api/graphql", true),
+            ("PUT", 303, "/orders", true),
+            ("POST", 303, "/logout", false),
+            ("GET", 302, "/notes/1?action=delete", false),
+        ] {
+            let next = format!("{OWN}{path}");
+            assert_eq!(
+                led(method, &[], status, &next),
+                goes,
+                "{method} {status} {path}"
+            );
+            let held = get_fence_blocks()
+                .last()
+                .is_some_and(|block| block.url == next);
+            assert_eq!(held, !goes, "{method} {status} {path}");
+        }
+        // The headers go along, and the server reads the method there.
+        let put = [("X-HTTP-Method-Override", "PUT")];
+        assert!(!led("POST", &put, 303, &format!("{OWN}/orders")));
+        assert!(led("POST", &put, 303, &format!("{OWN}/notes/2")));
+        // The scope holds for the scan and for everyone else.
+        crate::scope::set_scope(&["own.example.com"]);
+        let away = "https://elsewhere.test/notes";
+        assert!(!led("POST", &[], 302, away) && !Admitted::default().follows(302, away));
+        assert!(Admitted::default().follows(307, &format!("{OWN}/orders")));
+    }
+
+    #[test]
+    fn each_hop_of_a_write_is_kept_with_its_own_answer() {
+        let _clean = isolated(reset);
+        scan(true);
+        let first = format!("{OWN}/notes");
+        let sent = admit(Outgoing::new::<str>("POST", first.as_str(), [], None)).unwrap();
+        let second = format!("{OWN}/notes/new");
+        assert!(sent.follows(307, &second));
+        assert!(sent.follows(303, &format!("{OWN}/notes/7")));
+        sent.answered(200);
+        let kept = tool_writes().0.into_iter();
+        let kept: Vec<_> = kept.map(|sent| (sent.write.url, sent.status)).collect();
+        assert_eq!(kept, [(first, Some(307)), (second, Some(303))]);
+    }
+
+    #[test]
+    fn the_write_fence_holds_a_redirect_as_it_holds_a_request() {
+        let _clean = isolated(|| {
+            reset();
+            fence::release_fence();
+        });
+        fence::acquire_fence();
+        let read = || {
+            let url = "https://foreign.example.com/start";
+            admit(Outgoing::new::<str>("GET", url, [], None)).unwrap()
+        };
+        assert!(!read().follows(302, "https://foreign.example.com/logout"));
+        // An address no request may reach, which nobody has to look up.
+        assert!(!read().follows(302, "http://192.0.2.1/"));
+        let held = get_fence_blocks();
+        // Nor may a request that is not the scan's.
+        assert!(!Admitted::default().follows(302, "http://192.0.2.1/"));
+        // A tool that posts a query without asking the fence may post it once more there, and
+        // only that. One that asked is held as the first request would have been.
+        let post = |url: &str| admit(Outgoing::new::<str>("POST", url, [], None)).unwrap();
+        let query = || post("https://93.184.216.34/graphql");
+        assert!(query().follows(308, "https://93.184.216.34/graphql/"));
+        assert!(!query().follows(307, "https://93.184.216.34/logout"));
+        assert!(!query().follows(307, "https://elsewhere.example.org/graphql"));
+        let asked = post("http://127.0.0.1:8099/notes");
+        assert!(!asked.follows(307, "https://foreign.example.com/notes"));
+        let reasons = held.iter().rev().take(2).map(|block| block.reason);
+        let reasons: Vec<_> = reasons.collect();
+        assert_eq!(
+            reasons,
+            [FenceReason::ForbiddenIp, FenceReason::AuthInvalidation]
+        );
+    }
+
+    #[test]
+    fn a_held_request_gets_no_header_that_asks_for_another_method() {
+        let _clean = isolated(reset);
+        let why =
+            |url: &str, name: &str, value: &str| added_header_refusal("GET", url, [(name, value)]);
+        let own = format!("{OWN}/notes/1");
+        scan(true);
+        for name in METHOD_OVERRIDES {
+            for value in ["DELETE", "put"] {
+                let said = why(&own, name, value).unwrap();
+                assert!(said.starts_with(NOT_SENT) && said.contains(name), "{said}");
+            }
+        }
+        assert_eq!(why(&own, "X-Note", "DELETE"), None);
+        // The practice sites of this computer take anything.
+        assert_eq!(
+            why("http://127.0.0.1:8099/", METHOD_OVERRIDES[0], "DELETE"),
+            None
+        );
+        set_own_site_scan(None);
+        assert_eq!(why(&own, METHOD_OVERRIDES[0], "DELETE"), None);
+    }
+
+    #[test]
     fn a_call_hears_what_was_held_while_it_ran() {
         let _clean = isolated(reset);
         scan(true);
@@ -968,6 +1291,15 @@ mod tests {
         fence::add_worker_tab("one", 8);
         assert!(held_since(since, "one").is_empty());
         fence::add_worker_tab("one", 7);
+        // A window of its tab, and one of that window. A tab of the user opens no such one.
+        for (window, opener) in [(9, 7), (10, 9), (11, 99)] {
+            fence::add_scan_window(window, opener);
+            let url = format!("{OWN}/orders/window/{window}");
+            fence::record_page_block(Some(window), "POST", &url, FenceReason::Mutation);
+        }
+        let heard = held_since(since, "one");
+        assert!(heard[0].contains("window/10") && heard[1].contains("window/9"));
+        assert!(!fence::is_scan_tab(11) && held_since(since, "two").is_empty());
         set_own_site_scan(Some(OwnSiteScan::Held));
         assert!(held_since(since, "one").is_empty());
     }

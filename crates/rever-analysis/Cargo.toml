@@ -21,5 +21,7 @@ regex = "1"
 url = "2"
 # encodeURIComponent / decodeURIComponent.
 percent-encoding = "2"
+# Which calls a list counts, and which paths are one endpoint.
+rever-cli-spec = { path = "../rever-cli-spec" }
 rever-core = { path = "../rever-core" }
 rever-scope = { path = "../rever-scope" }

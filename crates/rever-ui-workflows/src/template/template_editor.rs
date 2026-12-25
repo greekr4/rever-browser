@@ -1,6 +1,7 @@
 //! Port of `src/renderer/src/workflows/template/TemplateEditor.tsx` — a prompt template's name and body.
 
 use gpui::{AnyView, App, Context, Entity, Window, div, prelude::*, px};
+use rever_core::kept_list::set_fields;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::ThemeMode;
@@ -35,6 +36,7 @@ pub struct TemplateEditor {
     on_change: OnChange,
     name: Entity<TextInput>,
     body: Entity<TextArea>,
+    lang: Lang,
     theme_mode: ThemeMode,
 }
 
@@ -55,7 +57,7 @@ impl TemplateEditor {
         cx.observe(&body, |editor, body, cx| {
             let body = body.read(cx).text().to_owned();
             if TemplateData::from_value(&editor.workflow.data).body != body {
-                editor.workflow.data = TemplateData { body }.to_value();
+                set_fields(&mut editor.workflow.data, TemplateData { body }.to_value());
                 editor.changed(cx);
             }
         })
@@ -65,6 +67,7 @@ impl TemplateEditor {
             on_change: props.on_change,
             name,
             body,
+            lang,
             theme_mode: props.theme_mode,
         }
     }
@@ -98,11 +101,11 @@ impl Render for TemplateEditor {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(label().child("Name").child(
+            .child(label().child(self.lang.t("workflow.cli.name")).child(
                 input_box(&self.name, 28.0, 8.0, &t).debug_selector(|| "template-name".into()),
             ))
             .child(
-                label().child("Prompt").child(
+                label().child(self.lang.t("template.prompt")).child(
                     area_box(&self.body, 8, 12.0, 8.0, t.surface, &t)
                         .debug_selector(|| "template-body".into()),
                 ),
@@ -150,7 +153,7 @@ mod view_tests {
                 id: "w1".into(),
                 kind: "template".into(),
                 name: "Old".into(),
-                data: json!({ "body": "Hi" }),
+                data: json!({ "body": "Hi", "model": "small" }),
                 ..Default::default()
             },
             on_change: Rc::new({
@@ -172,7 +175,7 @@ mod view_tests {
         assert_eq!(changes.borrow().last().unwrap().name, "Older");
         assert_eq!(
             changes.borrow().last().unwrap().data,
-            json!({ "body": "Hi" })
+            json!({ "body": "Hi", "model": "small" })
         );
 
         let body = cx.debug_bounds("template-body").unwrap();
@@ -183,7 +186,11 @@ mod view_tests {
         cx.simulate_input("Line 2");
         cx.run_until_parked();
         let last = changes.borrow().last().cloned().unwrap();
-        assert_eq!(last.data, json!({ "body": "Line 1\nLine 2" }));
+        // What a newer version saved with it stays.
+        assert_eq!(
+            last.data,
+            json!({ "body": "Line 1\nLine 2", "model": "small" })
+        );
         assert_eq!(last.name, "Older");
         assert_eq!(last.id, "w1");
     }

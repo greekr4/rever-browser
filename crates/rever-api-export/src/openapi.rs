@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use rever_cli_spec::cli_spec::{CliParam, CliParamKind, REQUESTED_WITH, Record, XHR};
+use rever_cli_spec::cli_spec::{
+    BodyKind, CliParam, CliParamKind, Kinds, REQUESTED_WITH, Record, XHR, decode_uri_component,
+};
 use rever_core::call_kind::CallKind;
 use serde_json::{Map, Value, json};
 
@@ -63,19 +65,33 @@ pub fn openapi(bundle: &ApiBundle) -> Value {
             left_out.join(", ")
         ));
     }
+    let sign_in: Vec<&str> = bundle
+        .auth
+        .env
+        .iter()
+        .flatten()
+        .map(|(header, _)| header.as_str())
+        .collect();
+    if sign_in.len() > 1 {
+        // Postman and Bruno take the first and drop the rest without a word.
+        about.push_str(&format!(
+            " The sign-in has {} headers: {}. A tool that takes one of them needs the rest added by hand.",
+            sign_in.len(),
+            sign_in.join(", ")
+        ));
+    }
     let mut document = json!({
         "openapi": OPENAPI,
         // The standard wants a version, and no capture knows the one of the API.
         "info": { "title": bundle.title, "version": "0.0.0", "description": about },
         "servers": [{ "url": bundle.base_url }],
         "paths": paths,
+        // Empty says the same as left out, and the checkers of such files ask for it.
+        "security": [],
     });
-    let schemes: Map<String, Value> = bundle
-        .auth
-        .env
-        .iter()
-        .flatten()
-        .map(|(header, _)| (scheme_name(header), scheme(header)))
+    let schemes: Map<String, Value> = sign_in
+        .into_iter()
+        .map(|header| (scheme_name(header), scheme(header)))
         .collect();
     if !schemes.is_empty() {
         // Which calls need the sign-in is not known: all of its headers go with a call, or
@@ -128,17 +144,29 @@ fn slots(path: &str) -> impl Iterator<Item = &str> {
         .map(|(name, _)| name)
 }
 
-/// The JSON Schema type of a flag outside a JSON body.
-pub(crate) fn text_type(kind: CliParamKind) -> &'static str {
-    match kind {
+/// The JSON Schema types of a flag outside a JSON body: each it was seen with.
+pub(crate) fn text_types(param: &CliParam) -> Vec<&'static str> {
+    let types = param.seen().iter().map(|kind| match kind {
         CliParamKind::Int => "integer",
-        kind => JsonType::of(None, kind).schema_type(),
-    }
+        kind => JsonType::of(kind).schema_type(),
+    });
+    types.collect()
 }
 
-/// The JSON Schema type of the field `name` of the JSON body of `endpoint`.
-pub(crate) fn json_type(endpoint: &ApiEndpoint, name: &str, param: &CliParam) -> &'static str {
-    JsonType::of(endpoint.json_types.get(name).copied(), param.kind).schema_type()
+/// The JSON Schema types of the field `name` of the JSON body of `endpoint`: the one the
+/// bundle states, or else each it was seen with.
+pub(crate) fn json_types(
+    endpoint: &ApiEndpoint,
+    name: &str,
+    param: &CliParam,
+) -> Vec<&'static str> {
+    match endpoint.json_types.get(name) {
+        Some(stated) => vec![stated.schema_type()],
+        None => {
+            let seen = param.seen().iter();
+            seen.map(|kind| JsonType::of(kind).schema_type()).collect()
+        }
+    }
 }
 
 /// The operation of `endpoint` under `path`, which may have other slot names than the
@@ -152,17 +180,14 @@ fn operation(path: &str, endpoint: &ApiEndpoint, others: &[&str]) -> Value {
         if !summary.detail.is_empty() {
             notes.push(summary.detail.clone());
         }
+    } else {
+        let method = command.method.to_ascii_uppercase();
+        operation["summary"] = json!(format!("{method} {}", readable(path)));
     }
     match command.kind {
         CallKind::WebSocket => notes.push("Pages opened a WebSocket here.".to_owned()),
         CallKind::EventStream => notes.push("The answer is an event stream.".to_owned()),
         _ => {}
-    }
-    if !command.session_headers.is_empty() {
-        notes.push(format!(
-            "Pages sent a session header with it: {}.",
-            command.session_headers.join(", ")
-        ));
     }
     if !others.is_empty() {
         notes.push(format!(
@@ -193,11 +218,41 @@ fn operation(path: &str, endpoint: &ApiEndpoint, others: &[&str]) -> Value {
             (key, format!("The last status that was seen is {status}."))
         }
     };
-    operation["responses"] = json!({ key: { "description": said } });
+    let mut response = json!({ "description": said });
+    if !command.response_pointers.is_empty() {
+        let schema = answer(&command.response_pointers);
+        response["content"] = json!({ "application/json": { "schema": schema } });
+    }
+    operation["responses"] = json!({ key: response });
     operation
 }
 
-/// The path, query and header flags of `endpoint` as parameters under `path`.
+/// The schema of an answer with the names `pointers` hold. The compiler keeps no type of
+/// them, no name of a secret, and twelve at most.
+fn answer(pointers: &[String]) -> Value {
+    let names = pointers
+        .iter()
+        .map(|pointer| pointer.strip_prefix('/').unwrap_or(pointer));
+    let properties: Map<String, Value> = names.map(|name| (name.to_owned(), json!({}))).collect();
+    json!({
+        "type": "object",
+        "description": "Names that an answer had. There may be more.",
+        "properties": properties,
+    })
+}
+
+/// `path` with its letters of other scripts and its spaces readable. Where an escape hides
+/// anything else, such as a quote or a line break, all of `path` stays as it is: the title
+/// ends up in the comments of generated code.
+fn readable(path: &str) -> String {
+    let fine = |c: char| c == ' ' || path.contains(c) || (!c.is_ascii() && c.is_alphanumeric());
+    decode_uri_component(path)
+        .filter(|text| text.chars().all(fine))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// The path, query and header flags of `endpoint` as parameters under `path`, and the
+/// headers its calls had beside them.
 fn parameters(path: &str, endpoint: &ApiEndpoint) -> Vec<Value> {
     let command = &endpoint.command;
     let mut parameters = Vec::new();
@@ -206,23 +261,30 @@ fn parameters(path: &str, endpoint: &ApiEndpoint) -> Vec<Value> {
     let mut named = BTreeSet::new();
     for (name, own) in slots(path).zip(slots(&command.path)) {
         if named.insert(name) {
-            let kind = command.params.get(own).map(|param| text_type(param.kind));
-            let schema = kind.map_or_else(|| json!({}), schema);
+            let types = command.params.get(own).map(text_types);
+            let schema = types.map_or_else(|| json!({}), |types| schema(&types));
             parameters.push(parameter("path", name, true, schema));
         }
     }
     for (place, flags) in [("query", &command.query), ("header", &command.headers)] {
         for (name, param) in flags {
-            let schema = schema(text_type(param.kind));
+            let schema = schema(&text_types(param));
             parameters.push(parameter(place, name, param.required, schema));
         }
     }
     if command.fixed_headers.contains_key(REQUESTED_WITH)
         && !command.headers.contains_key(REQUESTED_WITH)
     {
-        let mut mark = parameter("header", REQUESTED_WITH, false, schema("string"));
+        // As an `enum`: a `const` makes openapi-python-client leave the endpoint out.
+        let only = json!({ "type": "string", "enum": [XHR] });
+        let mut mark = parameter("header", REQUESTED_WITH, false, only);
         mark["description"] = json!(format!("Pages send {XHR}, and some servers want it."));
         parameters.push(mark);
+    }
+    for name in &command.session_headers {
+        let mut token = parameter("header", name, false, schema(&["string"]));
+        token["description"] = json!("Pages sent a session token in it.");
+        parameters.push(token);
     }
     parameters
 }
@@ -236,49 +298,129 @@ fn parameter(place: &str, name: &str, required: bool, schema: Value) -> Value {
     parameter
 }
 
-/// The schema of a value of a JSON Schema type. Nothing is known of the items of an array.
-fn schema(kind: &str) -> Value {
-    match kind {
-        "array" => json!({ "type": kind, "items": {} }),
-        _ => json!({ "type": kind }),
+/// The schema of a value that was seen with `types`. Nothing is known of the items of an
+/// array, nor of the type of a field that was only ever null.
+fn schema(types: &[&str]) -> Value {
+    let mut schema = match types {
+        ["null"] => return json!({ "description": "Pages sent no value but null." }),
+        [one] => json!({ "type": one }),
+        several => json!({ "type": several }),
+    };
+    if types.contains(&"array") {
+        schema["items"] = json!({});
     }
+    if types.contains(&"object") {
+        any_fields(&mut schema);
+    }
+    schema
 }
 
-/// The body flags of `endpoint`, JSON, a form or both, each under the content type
-/// `rever api call` sends it with. The bundle does not keep the header of the capture.
+/// Says that the object of `schema` takes any field. The standard has that as its default,
+/// but openapi-typescript reads a bare object as one that has to be empty. Without the
+/// `default` Postman makes fields up.
+fn any_fields(schema: &mut Value) {
+    schema["additionalProperties"] = json!(true);
+    schema["default"] = json!({});
+}
+
+/// The bodies of `endpoint`, each under the media type pages sent it as. One with flags
+/// comes first, under the content type `rever api call` sends it with: some tools read the
+/// first alone.
 fn request_body(endpoint: &ApiEndpoint) -> Option<Value> {
     let command = &endpoint.command;
     let sent = command.body.as_ref();
     let json = sent.and_then(|body| body.json.as_ref());
     let form = sent.and_then(|body| body.form.as_ref());
     let mut content = Map::new();
-    if let Some(fields) = json.filter(|fields| !fields.is_empty()) {
-        let schema = object(fields, |name, param| json_type(endpoint, name, param));
-        content.insert("application/json".to_owned(), json!({ "schema": schema }));
+    let fields = json
+        .filter(|fields| !fields.is_empty())
+        .map(|fields| object(fields, |name, param| json_types(endpoint, name, param)));
+    let (mut flags, bare): (Vec<_>, Vec<_>) = command
+        .sent_as()
+        .into_iter()
+        .partition(|(_, kinds)| fields.is_some() && kinds.has(CliParamKind::Object));
+    let first = command.content_type(BodyKind::Json);
+    flags.sort_by_key(|(media, _)| media != first);
+    for (media, kinds) in flags {
+        let schema = body_schema(&media, kinds, fields.clone());
+        content.insert(media, json!({ "schema": schema }));
     }
     if let Some(fields) = form.filter(|fields| !fields.is_empty()) {
-        let schema = object(fields, |_, param| text_type(param.kind));
+        let schema = object(fields, |_, param| text_types(param));
         content.insert(
             "application/x-www-form-urlencoded".to_owned(),
             json!({ "schema": schema }),
         );
     }
     if command.multipart {
-        let schema =
-            json!({ "type": "object", "description": "The names of its fields are not known." });
+        let schema = upload(&command.upload_fields);
         content.insert(
             "multipart/form-data".to_owned(),
             json!({ "schema": schema }),
         );
     }
+    for (media, kinds) in bare {
+        let schema = body_schema(&media, kinds, None);
+        content.insert(media, json!({ "schema": schema }));
+    }
     (!content.is_empty()).then(|| json!({ "content": content }))
 }
 
-/// The schema of an object of `fields`, each of the type `kind` says.
-fn object(fields: &Record<CliParam>, kind: impl Fn(&str, &CliParam) -> &'static str) -> Value {
+/// The schema of a multipart form with the fields `names`, `true` for a file.
+fn upload(names: &Record<bool>) -> Value {
+    if names.is_empty() {
+        let mut schema =
+            json!({ "type": "object", "description": "The names of its fields are not known." });
+        any_fields(&mut schema);
+        return schema;
+    }
+    let properties: Map<String, Value> = names
+        .iter()
+        .map(|(name, file)| {
+            let schema = if *file { bytes() } else { schema(&["string"]) };
+            (name.clone(), schema)
+        })
+        .collect();
+    json!({ "type": "object", "properties": properties })
+}
+
+/// The schema of a file. The standard has other words for it since 3.1, which Postman and
+/// Bruno do not read.
+fn bytes() -> Value {
+    json!({ "type": "string", "format": "binary" })
+}
+
+/// The schema of a body that was sent as `media` with the JSON types `kinds`. `object` is
+/// the one of an object, when its fields are known.
+fn body_schema(media: &str, kinds: Kinds, object: Option<Value>) -> Value {
+    let types: Vec<&str> = kinds
+        .iter()
+        .map(|kind| JsonType::of(kind).schema_type())
+        .collect();
+    let text = ["json", "xml"].iter().any(|end| media.ends_with(end));
+    match object {
+        _ if types.is_empty() && (text || media.starts_with("text/")) => schema(&["string"]),
+        _ if types.is_empty() => bytes(),
+        None => schema(&types),
+        Some(object) if types.len() == 1 => object,
+        Some(mut object) => {
+            object["type"] = json!(types);
+            if types.contains(&"array") {
+                object["items"] = json!({});
+            }
+            object
+        }
+    }
+}
+
+/// The schema of an object of `fields`, each of the types `types` says.
+fn object(
+    fields: &Record<CliParam>,
+    types: impl Fn(&str, &CliParam) -> Vec<&'static str>,
+) -> Value {
     let properties: Map<String, Value> = fields
         .iter()
-        .map(|(name, param)| (name.clone(), schema(kind(name, param))))
+        .map(|(name, param)| (name.clone(), schema(&types(name, param))))
         .collect();
     let required: Vec<&String> = fields
         .iter()
@@ -298,6 +440,8 @@ fn scheme(header: &str) -> Value {
     if header.eq_ignore_ascii_case("cookie") {
         // `"in": "cookie"` wants the name of one cookie, which no export holds.
         scheme["description"] = json!("The whole Cookie header of the signed-in page.");
+    } else if header.eq_ignore_ascii_case("authorization") {
+        scheme["description"] = json!("The whole value, with its first word such as Bearer.");
     }
     scheme
 }
@@ -410,7 +554,7 @@ mod tests {
                 "info": {
                     "title": "a.test",
                     "version": "0.0.0",
-                    "description": "The API calls Rever Browser saw pages make to https://a.test. This is what was observed and it is not complete: an endpoint or a field that no page used is not here."
+                    "description": "The API calls Rever Browser saw pages make to https://a.test. This is what was observed and it is not complete: an endpoint or a field that no page used is not here. The sign-in has 2 headers: cookie, authorization. A tool that takes one of them needs the rest added by hand."
                 },
                 "servers": [{ "url": "https://a.test" }],
                 "paths": {
@@ -424,18 +568,30 @@ mod tests {
                             { "name": "page", "in": "query", "schema": { "type": "integer" } },
                             { "name": "q", "in": "query", "schema": { "type": "string" } }
                         ],
-                        "responses": { "200": { "description": "The last status that was seen is 200." } }
+                        "responses": { "200": {
+                            "description": "The last status that was seen is 200.",
+                            "content": { "application/json": { "schema": {
+                                "type": "object",
+                                "description": "Names that an answer had. There may be more.",
+                                "properties": { "id": {} }
+                            } } }
+                        } }
                     } },
                     "/orders": { "post": {
                         "operationId": "post-orders",
                         "tags": ["orders"],
-                        "description": "Pages sent a session header with it: x-csrf-token.",
+                        "summary": "POST /orders",
                         "parameters": [
                             { "name": "x-tenant", "in": "header", "schema": { "type": "string" } },
                             {
                                 "name": "x-requested-with", "in": "header",
-                                "schema": { "type": "string" },
+                                "schema": { "type": "string", "enum": ["XMLHttpRequest"] },
                                 "description": "Pages send XMLHttpRequest, and some servers want it."
+                            },
+                            {
+                                "name": "x-csrf-token", "in": "header",
+                                "schema": { "type": "string" },
+                                "description": "Pages sent a session token in it."
                             }
                         ],
                         "requestBody": { "content": { "application/json": { "schema": {
@@ -454,6 +610,7 @@ mod tests {
                     "/search": { "post": {
                         "operationId": "post-search",
                         "tags": ["search"],
+                        "summary": "POST /search",
                         "requestBody": { "content": { "application/x-www-form-urlencoded": { "schema": {
                             "type": "object",
                             "properties": {
@@ -470,9 +627,218 @@ mod tests {
                         "type": "apiKey", "in": "header", "name": "cookie",
                         "description": "The whole Cookie header of the signed-in page."
                     },
-                    "authorization": { "type": "apiKey", "in": "header", "name": "authorization" }
+                    "authorization": {
+                        "type": "apiKey", "in": "header", "name": "authorization",
+                        "description": "The whole value, with its first word such as Bearer."
+                    }
                 } }
             })
+        );
+    }
+
+    /// openapi-typescript reads a bare `"type": "object"` as one that has to be empty.
+    #[test]
+    fn an_object_of_which_no_field_is_known_takes_any_field() {
+        let bundle = bundle_of(&[(
+            "POST",
+            "/graphql",
+            json!({
+                "body": { "json": {
+                    "variables": flag("object"),
+                    "filter": { "kind": "object", "required": false, "types": ["object", "null"] },
+                } },
+                "multipart": true
+            }),
+        )]);
+        let content = operation_of(&bundle, "/graphql", "post")["requestBody"]["content"].clone();
+        assert_eq!(
+            content["application/json"]["schema"]["properties"],
+            json!({
+                "variables": { "type": "object", "additionalProperties": true, "default": {} },
+                "filter": {
+                    "type": ["object", "null"], "additionalProperties": true, "default": {}
+                }
+            })
+        );
+        assert_eq!(
+            content["multipart/form-data"]["schema"],
+            json!({
+                "type": "object", "additionalProperties": true, "default": {},
+                "description": "The names of its fields are not known."
+            })
+        );
+    }
+
+    #[test]
+    fn a_body_is_under_the_media_type_it_was_sent_as() {
+        let bundle = bundle_of(&[
+            (
+                "POST",
+                "/mixed",
+                json!({
+                    "body": { "json": { "a": flag("string") } },
+                    "bodyTypes": {
+                        "application/octet-stream": [],
+                        "application/vnd.api+json": ["object", "array"],
+                        "text/plain": ["array"]
+                    }
+                }),
+            ),
+            (
+                "POST",
+                "/bare",
+                json!({ "bodyTypes": {
+                    "application/json": ["object"], "application/xml": [], "text/plain": []
+                } }),
+            ),
+        ]);
+        let content = |path: &str| {
+            let body = operation_of(&bundle, path, "post")["requestBody"]["content"].clone();
+            let content = body.as_object().expect("a body").clone();
+            let schemas = content
+                .into_iter()
+                .map(|(media, it)| (media, it["schema"].clone()));
+            schemas.collect::<Vec<(String, Value)>>()
+        };
+        let expected = |schemas: Value| {
+            let schemas = schemas.as_object().expect("an object").clone();
+            schemas.into_iter().collect::<Vec<(String, Value)>>()
+        };
+        assert_eq!(
+            content("/mixed"),
+            expected(json!({
+                "application/vnd.api+json": {
+                    "type": ["object", "array"],
+                    "properties": { "a": { "type": "string" } },
+                    "items": {}
+                },
+                "application/octet-stream": { "type": "string", "format": "binary" },
+                "text/plain": { "type": "array", "items": {} }
+            }))
+        );
+        assert_eq!(
+            content("/bare"),
+            expected(json!({
+                "application/json": {
+                    "type": "object", "additionalProperties": true, "default": {}
+                },
+                "application/xml": { "type": "string" },
+                "text/plain": { "type": "string" }
+            }))
+        );
+    }
+
+    #[test]
+    fn the_fields_of_an_upload_have_their_names_and_a_file_is_one() {
+        let bundle = bundle_of(&[(
+            "POST",
+            "/files",
+            json!({ "multipart": true, "uploadFields": { "title": false, "file": true } }),
+        )]);
+        assert_eq!(
+            operation_of(&bundle, "/files", "post")["requestBody"]["content"],
+            json!({ "multipart/form-data": { "schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "file": { "type": "string", "format": "binary" }
+                }
+            } } })
+        );
+    }
+
+    #[test]
+    fn the_names_an_answer_had_are_in_the_response() {
+        // The compiler writes a name as a JSON pointer.
+        let named = json!({ "responsePointers": ["/id", "/name"], "lastStatus": 0 });
+        let bundle = bundle_of(&[("GET", "/items", named), ("GET", "/bare", json!({}))]);
+        let response = |path: &str, key: &str| {
+            operation_of(&bundle, path, "get")["responses"][key]["content"].clone()
+        };
+        assert_eq!(
+            response("/items", "default")["application/json"]["schema"]["properties"],
+            json!({ "id": {}, "name": {} })
+        );
+        assert_eq!(response("/bare", "200"), Value::Null);
+    }
+
+    /// Postman and Bruno have room for one sign-in and drop the rest without a word.
+    #[test]
+    fn only_a_sign_in_of_several_headers_says_that_a_tool_may_take_one() {
+        let about = |env: Value| {
+            let mut value: Value = serde_json::from_str(test_support::BUNDLE).expect("JSON");
+            value["auth"]["env"] = env;
+            let bundle = ApiBundle::from_json(&value.to_string()).expect("a bundle");
+            openapi(&bundle)["info"]["description"].to_string()
+        };
+        let one = about(json!({ "cookie": "A" }));
+        assert!(!one.contains("sign-in"), "{one}");
+        let two = about(json!({ "cookie": "A", "x-auth-key": "B" }));
+        assert!(
+            two.contains("The sign-in has 2 headers: cookie, x-auth-key."),
+            "{two}"
+        );
+    }
+
+    #[test]
+    fn an_operation_that_nobody_described_is_titled_by_its_path() {
+        // Two letters of Hangul as an address writes them. Any other escape stays one.
+        let word = "%EC%83%81%ED%92%88";
+        let title = |path: &str| {
+            let path = path.replace("WORD", word);
+            let bundle = bundle_of(&[("GET", path.as_str(), json!({}))]);
+            operation_of(&bundle, &path, "get")["summary"].clone()
+        };
+        assert_eq!(title("/api/WORD/{id0}"), "GET /api/\u{c0c1}\u{d488}/{id0}");
+        assert_eq!(title("/api/my%20WORD"), "GET /api/my \u{c0c1}\u{d488}");
+        for kept in ["/a%22%22%22", "/a%0Ab", "/a%E2%80%AEb", "/a%ff", "/100%"] {
+            assert_eq!(title(kept), format!("GET {kept}"));
+        }
+    }
+
+    /// OpenAPI 3.1 takes a list of types, and `null` is one.
+    #[test]
+    fn a_flag_that_was_seen_with_several_types_has_them_all() {
+        let seen =
+            |kind: &str, types: &[&str]| json!({ "kind": kind, "required": false, "types": types });
+        let bundle = bundle_of(&[(
+            "POST",
+            "/items",
+            json!({
+                "query": { "page": seen("int", &["int", "string"]) },
+                "body": {
+                    "json": {
+                        "parent": seen("int", &["int", "null"]),
+                        "rows": seen("array", &["null", "array"]),
+                        "filter": seen("string", &["null"]),
+                        // Edited by hand: what the bundle states counts.
+                        "zip": seen("int", &["int", "string"]),
+                    },
+                    "form": { "size": seen("int", &["string", "int"]) }
+                },
+                "jsonTypes": { "zip": "string" }
+            }),
+        )]);
+        let operation = operation_of(&bundle, "/items", "post");
+        assert_eq!(
+            operation["parameters"][0]["schema"],
+            json!({ "type": ["string", "integer"] })
+        );
+        let properties = |content: &str| {
+            operation["requestBody"]["content"][content]["schema"]["properties"].clone()
+        };
+        assert_eq!(
+            properties("application/json"),
+            json!({
+                "parent": { "type": ["number", "null"] },
+                "rows": { "type": ["array", "null"], "items": {} },
+                "filter": { "description": "Pages sent no value but null." },
+                "zip": { "type": "string" }
+            })
+        );
+        assert_eq!(
+            properties("application/x-www-form-urlencoded"),
+            json!({ "size": { "type": ["string", "integer"] } })
         );
     }
 
@@ -628,11 +994,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_without_a_sign_in_names_no_security() {
+    fn a_bundle_without_a_sign_in_has_an_empty_security_list() {
         let document = openapi(&bundle_of(&[("GET", "/a", json!({}))]));
         assert_eq!(
             (document.get("security"), document.get("components")),
-            (None, None)
+            (Some(&json!([])), None)
         );
     }
 

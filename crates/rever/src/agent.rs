@@ -8,20 +8,25 @@
 //! lines of `revb` commands that run without asking and that the risky-tool rules do not
 //! gate ([`line_runs_without_asking`]): the agent can read the capture and drive the
 //! page, but anything else (another program, a file, attack traffic) is asked about or
-//! refused.
+//! refused. On "Ask every time" only the lines that just read are
+//! ([`rever_tool_profile::asking`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rever_agent::agent_env::agent_env;
+use rever_agent::claude_cli::{ClaudeCliFinder, find_claude_cli};
 use rever_agent::claude_cli_protocol::{
     TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_scan_args,
     claude_cli_text_args, control_request, error_response, permission_denied, permission_response,
     to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
+use rever_chat_core::format_error::unfinished;
 use rever_chat_core::provider_notice::{Refusal, refusal_of};
+use rever_tool_profile::asking::line_only_reads;
 use rever_tool_profile::risky_tools::is_risky_tool_request;
 use rever_tool_profile::risky_tools::{
     asks_for_more_than_the_line, is_own_cli, own_cli_calls, own_cli_parts, part_revb_command,
@@ -196,6 +201,8 @@ pub enum AgentEvent {
     ToolResult(String, String),
     /// The turn finished normally.
     Done,
+    /// The turn ended without a whole answer, for this reason. The session goes on.
+    Unfinished(String),
     /// The turn or the CLI itself failed; the session is no longer usable.
     Failed(String),
     /// The agent waits for a yes or no before it runs a tool.
@@ -249,8 +256,9 @@ pub trait ChatAgent: Send {
     fn drain(&mut self) -> Vec<AgentEvent>;
     /// Use another model from the next message on, keeping the conversation.
     fn set_model(&mut self, model: &str) -> Result<(), String>;
-    /// The chat's auto-approve setting, at the start of a session and on every switch. Only
-    /// an agent that can review its own requests needs to know it.
+    /// The chat's auto-approve setting, at the start of a session and on every switch. With
+    /// it off the agent asks before each call that does something. A session that is not told
+    /// (a worker of a scan the user started) keeps it on.
     fn set_auto_approve(&mut self, _on: bool) {}
 }
 
@@ -267,6 +275,10 @@ impl ChatAgent for AgentSession {
     fn set_model(&mut self, model: &str) -> Result<(), String> {
         AgentSession::set_model(self, model).map_err(|error| error.to_string())
     }
+
+    fn set_auto_approve(&mut self, on: bool) {
+        self.auto_approve = on;
+    }
 }
 
 pub struct AgentSession {
@@ -282,6 +294,8 @@ pub struct AgentSession {
     outbox: Outbox,
     /// A session that only writes text: every tool request is refused.
     no_tools: bool,
+    /// The chat's setting ([`ChatAgent::set_auto_approve`]).
+    auto_approve: bool,
     /// A scan's worker. Nobody is there to ask: what it may not run by itself is refused
     /// with [`SCAN_DENIAL`].
     scan_worker: bool,
@@ -308,8 +322,9 @@ fn cli_args(model: Option<&str>) -> Vec<String> {
 }
 
 /// Whether a `can_use_tool` request is answered "allow" without asking — see the
-/// module comment. ToolSearch only loads tool schemas.
-fn auto_allowed(request: &Value) -> bool {
+/// module comment. ToolSearch only loads tool schemas. `red_team`: a worker of a running Red
+/// Team scan asks. A workflow can run beside it, and its steps get nothing from the scan.
+fn auto_allowed(request: &Value, auto_approve: bool, red_team: bool) -> bool {
     let name = request["tool_name"].as_str().unwrap_or_default();
     if name == "ToolSearch" {
         return true;
@@ -335,17 +350,16 @@ fn auto_allowed(request: &Value) -> bool {
     if allow.is_some_and(|allow| !allow_list_allows(command, allow)) {
         return false;
     }
-    let redteam = REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed);
-    redteam || line_runs_without_asking(&to_permission_request(SESSION_ID, request))
+    red_team || line_runs_without_asking(&to_permission_request(SESSION_ID, request), auto_approve)
 }
 
 /// Whether a chat answers an agent's permission request with yes by itself, whichever
 /// agent it is: the request is for a shell line of the app's own CLI without a risky tool,
-/// and for nothing beside the line.
-pub(crate) fn line_runs_without_asking(ask: &Value) -> bool {
+/// and for nothing beside the line. Without auto-approve the line has to only read, too.
+pub(crate) fn line_runs_without_asking(ask: &Value, auto_approve: bool) -> bool {
     ask.pointer("/toolCall/rawInput/command")
         .and_then(Value::as_str)
-        .is_some_and(is_own_cli)
+        .is_some_and(|line| is_own_cli(line) && (auto_approve || line_only_reads(line)))
         && !is_risky_tool_request(ask)
         && !asks_for_more_than_the_line(ask)
 }
@@ -403,8 +417,12 @@ fn scan_env<'a>(env: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
 
 fn cli_command(program: &str, cwd: &Path, args: &[String], env: &[(&str, String)]) -> Command {
     let mut cmd = Command::new(program);
+    // An app started from the Finder has a short PATH, and `claude` from npm is a script that
+    // looks there for its node. Only the PATH: the model of the CLI is the user's here.
+    let path = agent_env(program, &ClaudeCliFinder::new()).remove("PATH");
     cmd.args(args)
         .current_dir(cwd)
+        .envs(path.map(|path| ("PATH", path)))
         .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -413,29 +431,21 @@ fn cli_command(program: &str, cwd: &Path, args: &[String], env: &[(&str, String)
     cmd
 }
 
-/// `REVER_CLAUDE_CLI` wins; otherwise `claude` on PATH, then the usual install
-/// folders (an app started from the Finder has a minimal PATH).
+/// `REVER_CLAUDE_CLI` wins; otherwise the `claude` that the guide and the picker show as
+/// ready. An `env` with a PATH of its own names the place to look first.
 fn spawn_cli(cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<Child, String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let candidates = match std::env::var("REVER_CLAUDE_CLI") {
-        Ok(path) if !path.is_empty() => vec![path],
-        _ => vec![
-            "claude".to_owned(),
-            format!("{home}/.local/bin/claude"),
-            "/opt/homebrew/bin/claude".to_owned(),
-            "/usr/local/bin/claude".to_owned(),
-        ],
+    let program = match std::env::var("REVER_CLAUDE_CLI") {
+        Ok(path) if !path.is_empty() => Some(path),
+        _ => match env.iter().find(|(key, _)| *key == "PATH") {
+            Some((_, path)) => find_claude_cli(Some(path)),
+            None => ClaudeCliFinder::new().find().map(str::to_owned),
+        },
     };
-    let mut last_error = String::new();
-    for candidate in candidates {
-        match cli_command(&candidate, cwd, args, env).spawn() {
-            Ok(child) => return Ok(child),
-            Err(error) => last_error = format!("{candidate}: {error}"),
-        }
-    }
-    Err(format!(
-        "Claude Code CLI could not be started ({last_error})"
-    ))
+    let failed = |why: String| format!("Claude Code CLI could not be started ({why})");
+    let program = program.ok_or_else(|| failed("claude was not found".to_owned()))?;
+    cli_command(&program, cwd, args, env)
+        .spawn()
+        .map_err(|error| failed(format!("{program}: {error}")))
 }
 
 /// The stream-json control request that changes the session's model, as one line.
@@ -472,7 +482,8 @@ impl AgentSession {
         let mut session = Self::start(cwd, &args, &scan_env(env), wake, false)?;
         session.scan_worker = true;
         // Before its first prompt, so before its first call.
-        rever_tools_api::caller::add_scan_session(session.pid());
+        let started = rever_control::agent::process(session.pid()).map(|cli| cli.started);
+        rever_tools_api::caller::add_scan_session(session.pid(), started);
         Ok(session)
     }
 
@@ -543,6 +554,7 @@ impl AgentSession {
             usage_counted: Usage::default(),
             outbox,
             no_tools,
+            auto_approve: true,
             scan_worker: false,
             last_message: None,
             model: None,
@@ -596,20 +608,18 @@ impl AgentSession {
                 Some("control_request") => {
                     let id = message["request_id"].as_str().unwrap_or_default();
                     let request = &message["request"];
+                    let red_team =
+                        self.scan_worker && REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed);
                     let reply = if request["subtype"] != "can_use_tool" {
                         error_response(id, "unsupported control request")
                     } else if self.no_tools {
                         permission_denied(id, NO_TOOLS)
-                    } else if auto_allowed(request) {
+                    } else if auto_allowed(request, self.auto_approve, red_team) {
                         let allow =
                             json!({ "outcome": { "outcome": "selected", "optionId": "allow" } });
                         permission_response(id, &allow, request.get("input"))
-                    } else if let Some(reason) = public_denial(request) {
-                        permission_denied(id, reason)
-                    } else if self.scan_worker
-                        || REDTEAM_SCAN.load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        permission_denied(id, SCAN_DENIAL)
+                    } else if self.scan_worker {
+                        permission_denied(id, public_denial(request).unwrap_or(SCAN_DENIAL))
                     } else {
                         // Someone has to say yes: the answer comes through the outbox.
                         let (outbox, id) = (self.outbox.clone(), id.to_owned());
@@ -636,7 +646,16 @@ impl AgentSession {
                     }
                 }
                 Some("result") => events.push(match turn_outcome(&message, false) {
-                    TurnOutcome::StopReason(_) => AgentEvent::Done,
+                    // The event of the refusal says it already.
+                    _ if refusal_of(&message).is_some() => AgentEvent::Done,
+                    TurnOutcome::StopReason(reason) => match unfinished(&reason) {
+                        Some(why) => AgentEvent::Unfinished(why.to_owned()),
+                        None => AgentEvent::Done,
+                    },
+                    // The CLI takes the next message after a request that failed.
+                    TurnOutcome::Error(error) if message["subtype"] == "success" => {
+                        AgentEvent::Unfinished(error)
+                    }
                     TurnOutcome::Error(error) => AgentEvent::Failed(error),
                 }),
                 Some("rever_exit") => {
@@ -676,6 +695,11 @@ impl Drop for AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With auto-approve on, as a session starts.
+    fn auto_allowed(request: &Value) -> bool {
+        super::auto_allowed(request, true, false)
+    }
 
     #[test]
     fn keeps_the_agent_isolated_from_user_settings() {
@@ -746,6 +770,52 @@ mod tests {
         assert!(cmd.get_args().any(|arg| arg == "Task,Agent,Workflow"));
     }
 
+    // The guide showed the `claude` of npm as ready, and an app from the Finder did not look
+    // where it is. It is a script too, and the short PATH of such an app has no node for it.
+    #[test]
+    fn the_chat_starts_the_claude_that_the_guide_shows() {
+        use std::os::unix::fs::PermissionsExt;
+        const HOME_OF_ITS_OWN: &str = "REVER_TEST_HOME";
+        let Some(home) = std::env::var_os(HOME_OF_ITS_OWN) else {
+            let home = crate::scan::Scratch::new("npm");
+            let bin = home.path().join(".npm-global/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for (name, script) in [
+                ("claude", "#!/usr/bin/env node-of-this-test\n"),
+                ("node-of-this-test", "#!/bin/sh\necho '{\"ran\":true}'\n"),
+            ] {
+                std::fs::write(bin.join(name), script).unwrap();
+                let runs = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(bin.join(name), runs).unwrap();
+            }
+            // In a process of its own, for the environment.
+            let run = Command::new(std::env::current_exe().unwrap())
+                .arg("the_chat_starts_the_claude_that_the_guide_shows")
+                .env(HOME_OF_ITS_OWN, home.path())
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env_remove("REVER_CLAUDE_CLI")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        };
+        let home = PathBuf::from(home);
+        let shown = ClaudeCliFinder::new().find().map(PathBuf::from).unwrap();
+        // A real one in a folder of the whole computer comes first. It is not to be started.
+        if !shown.starts_with(&home) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = move || {
+            let _ = tx.send(());
+        };
+        let session = AgentSession::spawn(&home, None, wake).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(session.inbox.lock().unwrap()[0], json!({ "ran": true }));
+    }
+
     /// A session whose CLI is `cat`: what the session writes comes back as a line.
     fn echo_session(no_tools: bool) -> (AgentSession, BufReader<std::process::ChildStdout>) {
         let mut child = Command::new("cat")
@@ -764,6 +834,7 @@ mod tests {
             usage_counted: Usage::default(),
             outbox: Outbox::new(Arc::new(|| ())),
             no_tools,
+            auto_approve: true,
             scan_worker: false,
             last_message: None,
             model: None,
@@ -804,6 +875,47 @@ mod tests {
             assert_eq!(reply["response"]["request_id"], *id, "{line}");
             assert_eq!(reply["response"]["response"]["behavior"], "deny", "{line}");
         }
+    }
+
+    #[test]
+    fn the_end_of_a_turn_says_whether_there_is_an_answer() {
+        let end = |result: Value| {
+            let (mut session, _echo) = echo_session(false);
+            let mut message = json!({ "type": "result", "subtype": "success", "is_error": false,
+                "result": "", "stop_reason": "end_turn" });
+            for (key, value) in result.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            // The CLI writes its own words as a whole message that no model wrote.
+            session.inbox.lock().unwrap().extend([
+                json!({ "type": "assistant", "message": { "model": "<synthetic>",
+                    "content": [{ "type": "text", "text": message["result"] }] } }),
+                message,
+            ]);
+            session.drain()
+        };
+        let unfinished = |why: &str| [AgentEvent::Unfinished(why.to_owned())];
+        let limit = "You've hit your session limit · resets 3:45pm";
+        assert_eq!(
+            end(json!({ "is_error": true, "result": limit })),
+            unfinished(limit)
+        );
+        assert_eq!(
+            end(json!({ "stop_reason": "max_tokens" })),
+            unfinished("the reply hit the output limit")
+        );
+        assert_eq!(end(json!({})), [AgentEvent::Done]);
+        // The event of the refusal says it, and a scan goes on after one.
+        assert_eq!(
+            end(json!({ "is_error": true, "result": "x", "stop_reason": "refusal" })),
+            [AgentEvent::Refusal(Refusal::default()), AgentEvent::Done]
+        );
+        assert_eq!(
+            end(json!({ "subtype": "error_max_turns", "is_error": true, "errors": ["too many"] })),
+            [AgentEvent::Failed(
+                "Claude Code turn failed: too many".into()
+            )]
+        );
     }
 
     #[test]
@@ -984,6 +1096,57 @@ mod tests {
                 echo.read_line(&mut line).unwrap();
                 assert_eq!(line, permission_denied("r1", SCAN_DENIAL));
             }
+        }
+    }
+
+    /// A workflow can run beside a Red Team scan. What the scan allows is for its workers.
+    #[test]
+    fn a_session_that_is_no_scan_worker_gets_nothing_from_a_red_team_scan() {
+        let risky = request("Bash", json!({ "command": "revb call intruder_run '{}'" }));
+        let allowed = [true, false].map(|worker| super::auto_allowed(&risky, true, worker));
+        assert_eq!(allowed, [true, false]);
+    }
+
+    /// "Asks before an agent does something" is about every tool that does, and not about
+    /// what only reads.
+    #[test]
+    fn on_ask_every_time_the_user_is_asked_before_an_agent_does_something() {
+        let (mut session, mut echo) = echo_session(false);
+        let ask = |session: &mut AgentSession, tool: &str, input: Value| {
+            session.inbox.lock().unwrap().push(json!({
+                "type": "control_request",
+                "request_id": "r1",
+                "request": request(tool, input),
+            }));
+            session.drain()
+        };
+        let mut allowed = || {
+            let mut line = String::new();
+            echo.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            reply["response"]["response"]["behavior"] == "allow"
+        };
+        let does = [
+            "revb call cookie_delete '{\"name\":\"a\"}'",
+            "revb call browser_click '{\"ref\":\"r3\"}'",
+            "revb call console_eval '{\"code\":\"1\"}'",
+            "revb md https://a.test/",
+            "revb call list_requests '{}' && revb call scope_clear '{}'",
+        ];
+        for auto_approve in [false, true] {
+            ChatAgent::set_auto_approve(&mut session, auto_approve);
+            for line in does {
+                let events = ask(&mut session, "Bash", json!({ "command": line }));
+                let asked = matches!(events.as_slice(), [AgentEvent::Permission(_)]);
+                assert_eq!(asked, !auto_approve, "{line}: {events:?}");
+                assert!(asked || allowed(), "{line}");
+            }
+            for line in ["revb list", "revb call browser_snapshot '{}'"] {
+                let events = ask(&mut session, "Bash", json!({ "command": line }));
+                assert!(events.is_empty() && allowed(), "{line}: {events:?}");
+            }
+            let events = ask(&mut session, "ToolSearch", json!({ "query": "x" }));
+            assert!(events.is_empty() && allowed());
         }
     }
 

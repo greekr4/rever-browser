@@ -7,14 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use regex::Regex;
+use regex::{Captures, Regex};
+use rever_core::sweep::is_sweep_path;
 use rever_scope::findings_dedupe::{DedupableFinding, vuln_key_of};
 use rever_scope::findings_scope::{HasOrigin, canonical_origin_key, filter_by_origin, origin_of};
 use rever_scope::owned::owned_key;
 use rever_tools_api::tool::ToolContext;
 use rever_tools_redteam::findings::{
-    Finding, ReportBucket, clear_findings_for_site, list_findings, mask_pii, merge_reported,
-    report_bucket, reported, scan_findings,
+    Finding, ReportBucket, clear_findings_for_site, forget_removed, list_findings, mask_pii,
+    merge_reported, removed_findings, report_bucket, reported, scan_findings,
 };
 use rever_tools_redteam::weakness::{Claim, Place, differ};
 use rever_ui_kit::i18n::Lang;
@@ -25,6 +26,9 @@ use crate::scan::ScanRun;
 
 /// The newest files kept of one site.
 const KEEP: usize = 5;
+
+/// The newest removed findings kept in one of them.
+const KEEP_REMOVED: usize = 200;
 
 /// The tag of a finding that both scans have, while [`compare`] works: of the findings that
 /// a merge takes in, it keeps the tags.
@@ -47,6 +51,8 @@ struct Past {
     /// The scan after it cleared its findings from the store.
     cleared: bool,
     findings: Vec<Finding>,
+    /// Those that somebody removed: the next report has them as neither new nor gone.
+    removed: Vec<Finding>,
 }
 
 /// Whether the running scan could not file the findings of the last one, so that they are
@@ -69,20 +75,39 @@ pub(super) fn start(ctx: &ToolContext, target: &str, now: u64) {
     let newest = newest.and_then(|(at, path)| Some((at, read(&path)?)));
     // The scan that cleared the findings of that file left none of its own.
     let unfinished = newest.as_ref().is_some_and(|(_, past)| past.cleared);
-    let (at, past) = match newest {
+    let gone = removed_findings(ctx, target);
+    let known = newest.as_ref().map(|(_, past)| past.removed.clone());
+    let mut removed = known.unwrap_or_default();
+    let stay = !rows.is_empty();
+    let (at, mut past) = match newest {
         // The file of the scan that found them. Some can be changed or removed since then,
         // and what was removed is not to come back in a report.
-        Some((at, past)) if past.host.is_some() && !past.cleared => (at, past),
-        _ if rows.is_empty() => return,
-        _ => (now, Past::default()),
+        Some((at, past)) if past.host.is_some() && !past.cleared => {
+            let findings = rows;
+            (at, Past { findings, ..past })
+        }
+        _ if rows.is_empty() && gone.is_empty() => return,
+        // All that the unfinished scan had found was removed. The report compares with the
+        // file of the scan before it, which can have the same.
+        Some((at, mut past)) if rows.is_empty() => {
+            past.findings.retain(|f| !is_among(f, &gone));
+            (at, past)
+        }
+        _ => {
+            let past = Past {
+                stopped: unfinished,
+                findings: rows,
+                ..Past::default()
+            };
+            (now, past)
+        }
     };
-    let stay = !rows.is_empty();
-    let past = Past {
-        stopped: past.stopped || unfinished,
-        cleared: true,
-        findings: rows,
-        ..past
-    };
+    removed.extend(gone);
+    // A second finding about a weakness that is still listed can be removed too.
+    removed.retain(|f| !is_among(f, &past.findings));
+    removed.drain(..removed.len().saturating_sub(KEEP_REMOVED));
+    past.removed = removed;
+    past.cleared = true;
     if let Err(error) = file(&dir, &site, &past, at) {
         eprintln!("[scan] the old findings of this site stay, they could not be filed: {error}");
         unfiled.0.store(stay, Ordering::Relaxed);
@@ -104,10 +129,13 @@ pub(super) fn end(ctx: &ToolContext, scan: &ScanRun, now: u64) {
         pages: scan.pages_seen(),
         cleared: false,
         findings: filter_by_origin(list_findings(ctx), Some(&site), false),
+        removed: Vec::new(),
     };
     if let Err(error) = file(&folder(ctx), &site, &past, now) {
         eprintln!("[scan] the findings of this scan could not be filed: {error}");
     }
+    // What the scan itself took back was in no report.
+    forget_removed(ctx, scan.target());
 }
 
 /// The findings of `scan`: all of its site, as [`start`] cleared the older ones or could not
@@ -116,9 +144,34 @@ pub(super) fn findings(ctx: &ToolContext, scan: &ScanRun) -> Vec<Finding> {
     scan_findings(ctx, scan.target(), scan.started_ms)
 }
 
+/// How the part of a report about the last scan begins.
+pub(super) const SINCE: &str = "## Since the scan of ";
+
 /// The part of the report of `scan` about the last scan of the same host, with the empty
 /// line behind it. Empty when there was none.
 pub(super) fn since_last_scan(ctx: &ToolContext, scan: &ScanRun, findings: &[Finding]) -> String {
+    since(ctx, scan, findings, &[], u64::MAX)
+}
+
+/// [`since_last_scan`] for the finished `scan`, which filed its own findings meanwhile, when
+/// somebody removed some of them and `findings` are left: the removed ones are in no list.
+pub(super) fn since_without_removed(
+    ctx: &ToolContext,
+    scan: &ScanRun,
+    findings: &[Finding],
+) -> String {
+    let removed = removed_findings(ctx, scan.target());
+    since(ctx, scan, findings, &removed, scan.started_ms)
+}
+
+/// Compares with the newest file of the host that is not `later`, without the `removed`.
+fn since(
+    ctx: &ToolContext,
+    scan: &ScanRun,
+    findings: &[Finding],
+    removed: &[Finding],
+    later: u64,
+) -> String {
     if ctx.state::<Unfiled>().0.load(Ordering::Relaxed) {
         return "> The findings of the last scan could not be filed, so this report still lists \
                 them.\n\n"
@@ -132,22 +185,39 @@ pub(super) fn since_last_scan(ctx: &ToolContext, scan: &ScanRun, findings: &[Fin
         let tells = |f: &Finding| site == host || !f.text("url").is_empty();
         let mut scans = filed(&folder(ctx), &site)
             .into_iter()
+            .filter(|(at, _)| *at <= later)
             .filter_map(|(at, path)| {
                 let mut past = read(&path)?;
                 past.findings = of_host(&past.findings, &site, &host);
+                past.removed = of_host(&past.removed, &site, &host);
                 Some((at, past))
             });
-        let (at, last) = scans.find(|(_, past)| match &past.host {
-            Some(of) => *of == host,
-            None => past.findings.iter().any(tells),
+        // The newest file has the record of what was removed, and it can be of another host.
+        let mut newer = of_host(removed, &site, &host);
+        let (at, mut last) = scans.find(|(_, past)| {
+            let found = match &past.host {
+                Some(of) => *of == host,
+                None => past.findings.iter().chain(&past.removed).any(tells),
+            };
+            if !found {
+                newer.extend_from_slice(&past.removed);
+            }
+            found
         })?;
+        last.findings.retain(|f| !is_among(f, &newer));
+        last.removed.append(&mut newer);
         let new = of_host(findings, &site, &host);
+        let changes = compare(&last.findings, &last.removed, &new);
         let mut section = render(
-            &compare(&last.findings, &new),
+            &changes,
             // Without a host the time of the file is the start of the scan after it.
-            last.host.as_ref().map_or(seen_last(&last.findings), |_| at),
+            last.host.as_ref().map_or_else(
+                || seen_last(&last.findings).max(seen_last(&last.removed)),
+                |_| at,
+            ),
             last.stopped,
             missed_checks(scan) || scan.pages_seen() < last.pages,
+            not_called(ctx, scan, &changes),
         )?;
         if new.len() < findings.len() {
             section.push_str("_Findings on other hosts are not compared._\n\n");
@@ -161,6 +231,62 @@ pub(super) fn since_last_scan(ctx: &ToolContext, scan: &ScanRun, findings: &[Fin
 static OWN_ACCOUNT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/rever_[0-9a-f]+\b").expect("constant pattern"));
 
+/// A name in a path, up to its ending.
+static NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("/([0-9A-Za-z_-]+)").expect("constant pattern"));
+
+/// Whether a name in a path is an id that a library made up: a cuid, a ULID or a nanoid.
+/// `template_path` knows numbers, hex and UUIDs. The name of a user or of an article can be
+/// anything, and two of them are two addresses.
+fn is_made_up(name: &str) -> bool {
+    let runs = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .count();
+    let has = |of: fn(&char) -> bool| name.chars().any(|c| of(&c));
+    let (lower, upper) = (has(char::is_ascii_lowercase), has(char::is_ascii_uppercase));
+    let bare = name.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    // `aB`, `a1` and `1a`, as in no `Sprint-1-Week-2-Day-3`.
+    let mixed = name.as_bytes().windows(2).filter(|pair| {
+        let digits = pair.iter().filter(|byte| byte.is_ascii_digit()).count();
+        (pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+            || (digits == 1 && pair.iter().all(u8::is_ascii_alphanumeric))
+    });
+    let mixed = mixed.count() >= 5;
+    // The digits of a made-up id stand all over it, and those of a name together.
+    runs >= 3
+        && match name.len() {
+            21 => lower && upper && mixed,
+            24 | 25 => lower && !upper && bare,
+            26 => upper && !lower && bare,
+            _ => false,
+        }
+}
+
+/// `text` with the addresses in it as each scan would write them.
+fn spelled_alike(text: &str) -> String {
+    let text = text.replace("://www.", "://");
+    let text = text.replace("://127.0.0.1", "://localhost");
+    let text = OWN_ACCOUNT.replace_all(&text, "/:id");
+    let text = NAME.replace_all(&text, |found: &Captures| match &found[1] {
+        name if is_made_up(name) => "/:id".to_owned(),
+        _ => found[0].to_owned(),
+    });
+    text.into_owned()
+}
+
+/// `f` as [`spelled_alike`] in all its texts.
+fn alike_in_text(f: &Finding) -> Finding {
+    let mut f = f.clone();
+    for name in ["url", "body", "title", "machineEndpoint"] {
+        if f.0.contains_key(name) {
+            let text = spelled_alike(f.text(name));
+            f.0.insert(name.to_owned(), text.into());
+        }
+    }
+    f
+}
+
 /// The findings of `rows` on `host`, which spell it alike in their address. One without a
 /// full address can be on each host of its `site`.
 fn of_host(rows: &[Finding], site: &str, host: &str) -> Vec<Finding> {
@@ -168,19 +294,49 @@ fn of_host(rows: &[Finding], site: &str, host: &str) -> Vec<Finding> {
         Some(at) if f.text("url").contains("://") => at == host,
         _ => f.origin() == Some(site),
     };
-    let alike = |f: &Finding| {
-        let mut f = f.clone();
-        for name in ["url", "body", "title", "machineEndpoint"] {
-            if f.0.contains_key(name) {
-                let text = f.text(name).replace("://www.", "://");
-                let text = text.replace("://127.0.0.1", "://localhost");
-                let text = OWN_ACCOUNT.replace_all(&text, "/:id").into_owned();
-                f.0.insert(name.to_owned(), text.into());
-            }
-        }
-        f
-    };
-    rows.iter().filter(here).map(alike).collect()
+    rows.iter().filter(here).map(alike_in_text).collect()
+}
+
+/// How many endpoints of the findings that were not seen again no page called while `scan`
+/// ran. What a session sent by a tool leaves no call, so a finding of this scan at the
+/// endpoint counts as one. The sweep goes to its own paths each time.
+fn not_called(ctx: &ToolContext, scan: &ScanRun, changes: &Changes) -> usize {
+    let mut gone: Vec<Place> = Vec::new();
+    for f in &changes.not_seen {
+        let row = Row::of(f.clone());
+        // These are of the whole host, or of a token that each call can carry.
+        let one_endpoint = row.host_wide().is_none() && row.field("tokenKind").is_none();
+        let place = row.place.filter(|place| {
+            one_endpoint
+                && !is_sweep_path(place.path())
+                && !gone.iter().any(|known| known.is(place))
+        });
+        gone.extend(place);
+    }
+    if gone.is_empty() {
+        return 0;
+    }
+    let mut calls: Vec<(String, String)> = Vec::new();
+    calls.extend(
+        scan.tabs
+            .iter()
+            .map(|tab| ("GET".to_owned(), tab.url.clone())),
+    );
+    let capture = scan.capture.lock().unwrap();
+    let entries = capture.map.entries().iter();
+    calls.extend(entries.map(|ep| (ep.method.clone(), format!("{}{}", ep.origin, ep.path))));
+    drop(capture);
+    // The map of a scan has no documents.
+    let rows = ctx.traffic.lock().unwrap().live_snapshot();
+    let rows = rows.iter().filter(|row| row.started_at >= scan.started_ms);
+    calls.extend(rows.map(|row| (row.method.clone(), row.url.clone())));
+    let calls = calls
+        .iter()
+        .filter_map(|(method, url)| Place::of_call(method, &spelled_alike(url)));
+    let found = changes.new.iter().chain(&changes.still);
+    let looked_at: Vec<Place> = found.filter_map(Place::of).chain(calls).collect();
+    gone.retain(|place| !looked_at.iter().any(|call| call.is(place)));
+    gone.len()
 }
 
 /// Whether the scan is known to have run fewer checks than a full one.
@@ -283,8 +439,13 @@ struct Row {
     tags: Vec<String>,
     /// Something that an owner repairs, and no note.
     weakness: bool,
+    /// An entry of the inventory that names a weakness. It only counts for the other scan,
+    /// where that is one.
+    noted: bool,
     /// The other scan has it too.
     twin: bool,
+    /// Somebody removed it from the store.
+    removed: bool,
     finding: DedupableFinding,
 }
 
@@ -299,7 +460,9 @@ impl Row {
             address: address(&finding),
             tags,
             weakness: is_weakness(&finding),
+            noted: false,
             twin: false,
+            removed: false,
             finding,
         }
     }
@@ -344,16 +507,46 @@ fn is_weakness(f: &DedupableFinding) -> bool {
 /// Whether two findings of two scans are one weakness.
 type Rule = fn(&Row, &Row) -> bool;
 
+/// Whether one of `rows` is about the same weakness of the same host as `f`.
+fn is_among(f: &Finding, rows: &[Finding]) -> bool {
+    let row = |f: &Finding| reported(&[alike_in_text(f)]).pop().map(Row::of);
+    let host = |f: &Finding| host_of(f.text("url"));
+    let one = |other: &Finding| {
+        host(f).zip(host(other)).is_none_or(|(a, b)| a == b)
+            && row(f)
+                .zip(row(other))
+                .is_some_and(|(a, b)| same(&a, &b) || related(&a, &b))
+    };
+    rows.iter().any(one)
+}
+
 /// Compares what the scans stored, not the lines of their reports: the same findings do not
-/// always merge into the same line.
-fn compare(old: &[Finding], new: &[Finding]) -> Changes {
+/// always merge into the same line. The `removed` ones of the old scan are not gone when the
+/// new one does not have them, and not new when it does.
+fn compare(old: &[Finding], removed: &[Finding], new: &[Finding]) -> Changes {
     let rows = |found: &[Finding]| -> Vec<Row> {
         let found = reported(found).into_iter();
-        // An entry of the inventory is no weakness.
-        let found = found.filter(|f| f.category != "endpoint");
-        found.map(Row::of).collect()
+        // An entry of the inventory is no weakness, but a session can file one there.
+        let found = found.filter_map(|mut f| {
+            let noted = f.category == "endpoint";
+            if noted {
+                f.category = "vuln".to_owned();
+            }
+            let row = Row::of(f);
+            let names_one = row.weakness && row.claim.is_some();
+            (!noted || names_one).then_some(Row {
+                noted,
+                weakness: row.weakness && !noted,
+                ..row
+            })
+        });
+        found.collect()
     };
     let (mut old, mut new) = (rows(old), rows(new));
+    old.extend(rows(removed).into_iter().map(|row| Row {
+        removed: true,
+        ..row
+    }));
     // One finding can stand for several of the other scan, but not when it is only alike.
     let rules: [(Rule, bool); 3] = [(same, true), (related, true), (alike, false)];
     for (rule, several) in rules {
@@ -372,6 +565,8 @@ fn compare(old: &[Finding], new: &[Finding]) -> Changes {
             row.twin = twin;
         }
     }
+    old.retain(|row| !row.removed && (row.twin || !row.noted));
+    new.retain(|row| row.twin || !row.noted);
     let lines = |rows: Vec<Row>| -> (Vec<_>, Vec<_>) {
         let marked = rows.into_iter().map(|mut row| {
             row.finding.tags.extend(row.twin.then(|| TWIN.to_owned()));
@@ -448,9 +643,25 @@ fn related(a: &Row, b: &Row) -> bool {
 /// Whether two findings that are neither [`same`] nor [`related`] can be one all the same: a
 /// session words it in another way each time, and what its title says is no known kind.
 fn alike(a: &Row, b: &Row) -> bool {
+    let (tags_a, tags_b) = (&a.tags, &b.tags);
     if let Some((a, b)) = a.field("tokenKind").zip(b.field("tokenKind")) {
-        // A token that got an `exp` can still have its weak secret.
-        return a.split(" claims=").next() == b.split(" claims=").next();
+        // A token that got an `exp` can still have its weak secret, and so can one that got
+        // another algorithm or issuer. A graver issue than before is new.
+        const LESS: [&str; 3] = [
+            "jwt_exp_missing",
+            "jwt_exp_long_lived",
+            "jwt_sensitive_claims",
+        ];
+        let graver = |tags: &[String]| -> Vec<String> {
+            let named = tags.iter().filter(|tag| tag.starts_with("jwt_"));
+            let graver = named.filter(|tag| !LESS.contains(&tag.as_str()));
+            graver.cloned().collect()
+        };
+        let issue = |tag: &String| tag.starts_with("jwt_") && tags_b.contains(tag);
+        let issue = tags_a.iter().any(issue) && graver(tags_a) == graver(tags_b);
+        let (head_a, claims_a) = a.split_once(" claims=").unwrap_or((a, ""));
+        let (head_b, claims_b) = b.split_once(" claims=").unwrap_or((b, ""));
+        return head_a == head_b || (!claims_a.is_empty() && claims_a == claims_b && issue);
     }
     // Of these it is known that they are two.
     let two = (a.is_checked() && b.is_checked()) || (a.claim.is_some() && b.claim.is_some());
@@ -495,7 +706,13 @@ fn address(f: &DedupableFinding) -> String {
 }
 
 /// The section. `None` when neither scan has a weakness to list.
-fn render(changes: &Changes, last: u64, stopped: bool, missed_checks: bool) -> Option<String> {
+fn render(
+    changes: &Changes,
+    last: u64,
+    stopped: bool,
+    missed_checks: bool,
+    not_called: usize,
+) -> Option<String> {
     let mut groups = String::new();
     for (name, found) in [
         ("New", &changes.new),
@@ -536,10 +753,20 @@ fn render(changes: &Changes, last: u64, stopped: bool, missed_checks: bool) -> O
     } else if !changes.not_seen.is_empty() {
         groups.push_str("_Not seen again does not mean repaired._\n\n");
     }
+    if not_called > 0 {
+        let (endpoints, they) = match not_called {
+            1 => ("endpoint", "it"),
+            _ => ("endpoints", "they"),
+        };
+        groups.push_str(&format!(
+            "_The pages of this scan did not call {not_called} {endpoints} of what was not seen \
+             again, so {they} may not have been checked._\n\n"
+        ));
+    }
     // `2026-12-24T06:42:30.000Z` as `2026-12-24 06:42 UTC`, as in the head of the report.
     let last = rever_core::time::to_iso_string(last).unwrap_or_default();
     let last = last.get(..16).unwrap_or_default().replace('T', " ");
-    Some(format!("## Since the scan of {last} UTC\n\n{groups}"))
+    Some(format!("{SINCE}{last} UTC\n\n{groups}"))
 }
 
 #[cfg(test)]
@@ -639,6 +866,8 @@ mod tests {
                 "### Not seen again (1)",
                 "- **Machine probe fired: sqli (GET /search)** _(high)_ at `/search?q`",
                 "_Not seen again does not mean repaired._",
+                "_The pages of this scan did not call 1 endpoint of what was not seen again, so \
+                 it may not have been checked._",
             ]
         );
         assert!(!listed.contains("sqli"), "{listed}");
@@ -809,6 +1038,151 @@ mod tests {
         assert!(report.contains("### Not seen again (1)"), "{report}");
     }
 
+    /// Removes the finding of the check `check`, as `finding_remove` does.
+    fn remove(ctx: &ToolContext, check: &str) {
+        let all = list_findings(ctx);
+        let row = all.iter().find(|f| f.text("machineCheck") == check);
+        let args = json!({ "id": row.expect(check).text("id") });
+        let mut registry = rever_tools_api::tool::ToolRegistry::default();
+        rever_tools_redteam::findings::register(&mut registry);
+        let tool = registry.find("finding_remove").unwrap();
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(tool.call(ctx, args));
+        assert!(!answer.is_error, "{answer:?}");
+    }
+
+    #[test]
+    fn a_finding_removed_after_an_unfinished_scan_is_neither_gone_nor_new() {
+        let site = "localhost:3000";
+        let sqli = ("sqli", "http://localhost:3000/search?q=1");
+        let cors = ("cors", "http://localhost:3000/api/me");
+        // What the unfinished scan found, and whether the user leaves some of it.
+        for found in [&[sqli][..], &[sqli, cors]] {
+            for back in [false, true] {
+                let dir = Scratch::new("removed-unfinished");
+                let ctx = context(&dir);
+                scans(&ctx, site, 0, found, false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                started(&ctx, site);
+                for (check, url) in found {
+                    fires(&ctx, check, url);
+                }
+                remove(&ctx, "sqli");
+                let now = if back { found } else { &found[1..] };
+                let (report, _) = scans(&ctx, site, 1, now, false);
+                assert!(!report.contains("### Not seen again"), "{report}");
+                assert!(!report.contains("### New"), "{report}");
+                let still = format!("### Still there ({})", now.len());
+                assert_eq!(report.contains(&still), !now.is_empty(), "{report}");
+                // The record goes with the findings, and the scan after that needs none.
+                assert!(removed_findings(&ctx, "http://localhost:3000/").is_empty());
+                let (after, _) = scans(&ctx, site, 2, now, false);
+                assert!(!after.contains("### New"), "{after}");
+                assert!(!after.contains("### Not seen again"), "{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_finding_is_known_by_another_id_of_the_same_kind() {
+        let dir = Scratch::new("removed-id");
+        let ctx = context(&dir);
+        let site = "localhost:3000";
+        let at = |id: &str| format!("http://localhost:3000/posts/{id}");
+        scans(
+            &ctx,
+            site,
+            0,
+            &[("xss", &at("clx8k2j9f0001qw3h5t7y9z1a"))],
+            false,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        started(&ctx, site);
+        fires(&ctx, "xss", &at("clx9m4n1g0003ab6c8d2e5f7k"));
+        remove(&ctx, "xss");
+        let (report, _) = scans(&ctx, site, 1, &[], false);
+        assert!(!report.contains("### Not seen again"), "{report}");
+    }
+
+    #[test]
+    fn a_finding_removed_after_a_scan_of_another_host_is_not_gone() {
+        let dir = Scratch::new("removed-host");
+        let ctx = context(&dir);
+        let app = "https://app.example.test";
+        let sqli = ("sqli", "https://app.example.test/search?q=1");
+        let cors = ("cors", "https://api.example.test/b");
+        scans(&ctx, app, 1, &[sqli], false);
+        scans(&ctx, "https://api.example.test", 2, &[cors], false);
+        // This one does not get to its report.
+        started(&ctx, app);
+        fires(&ctx, sqli.0, sqli.1);
+        remove(&ctx, "sqli");
+        let (report, _) = scans(&ctx, app, 3, &[], false);
+        assert!(!report.contains("### Not seen again"), "{report}");
+    }
+
+    #[test]
+    fn a_removed_finding_of_the_scan_itself_is_new_in_the_next_one() {
+        let dir = Scratch::new("taken-back");
+        let ctx = context(&dir);
+        let site = "localhost:3000";
+        let sqli = ("sqli", "http://localhost:3000/search?q=1");
+        let scan = started(&ctx, site);
+        fires(&ctx, sqli.0, sqli.1);
+        remove(&ctx, "sqli");
+        end(&ctx, &scan, crate::app::now_ms());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (report, _) = scans(&ctx, site, 1, &[sqli], false);
+        assert!(report.contains("### New (1)"), "{report}");
+    }
+
+    #[test]
+    fn what_was_removed_after_a_scan_is_in_no_list_of_its_section() {
+        let dir = Scratch::new("removed-after");
+        let ctx = context(&dir);
+        let site = "localhost:3000";
+        for check in ["sqli", "cors"] {
+            fires(&ctx, check, &format!("http://{site}/{check}"));
+        }
+        let scan = started(&ctx, site);
+        for check in ["cors", "ssti", "xss"] {
+            fires(&ctx, check, &format!("http://{site}/{check}"));
+        }
+        let section = since_last_scan(&ctx, &scan, &findings(&ctx, &scan));
+        end(&ctx, &scan, scan.started_ms + 1);
+        assert!(section.contains("### New (2)"), "{section}");
+        assert!(section.contains("### Still there (1)"), "{section}");
+        remove(&ctx, "ssti");
+        remove(&ctx, "cors");
+        let section = since_without_removed(&ctx, &scan, &findings(&ctx, &scan));
+        assert!(section.contains("### New (1)"), "{section}");
+        assert!(section.contains("### Not seen again (1)"), "{section}");
+        for gone in ["cors", "ssti", "### Still there"] {
+            assert!(!section.contains(gone), "{section}");
+        }
+    }
+
+    #[test]
+    fn a_removed_finding_hides_no_other_one() {
+        let dir = Scratch::new("removed-other");
+        let ctx = context(&dir);
+        let site = "localhost:3000";
+        let sqli = ("sqli", "http://localhost:3000/search?q=1");
+        let cors = ("cors", "http://localhost:3000/api/me");
+        scans(&ctx, site, 0, &[sqli, cors], false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        started(&ctx, site);
+        fires(&ctx, sqli.0, sqli.1);
+        remove(&ctx, "sqli");
+        // CORS was repaired, and nobody removed it.
+        let (report, _) = scans(&ctx, site, 1, &[], false);
+        assert!(report.contains("### Not seen again (1)"), "{report}");
+        assert!(report.contains("fired: cors"), "{report}");
+        assert!(!report.contains("fired: sqli"), "{report}");
+    }
+
     #[test]
     fn a_report_says_that_the_scan_before_was_stopped() {
         let dir = Scratch::new("stopped");
@@ -859,6 +1233,78 @@ mod tests {
         let report = scan(3, "https://api.example.test", &on_api);
         assert!(report.contains("### Still there (1)"), "{report}");
         assert!(!report.contains("ssti"), "{report}");
+    }
+
+    #[test]
+    fn a_report_counts_the_endpoints_that_no_page_of_the_scan_called() {
+        let dir = Scratch::new("not-called");
+        let ctx = context(&dir);
+        started(&ctx, "localhost:3000");
+        let host = "http://localhost:3000";
+        for (check, path) in [
+            ("sqli", "/search?q=1"),
+            ("ssti", "/search?q=1"),
+            ("lfi", "/files/12"),
+            ("xss", "/posts/clx8k2j9f0001qw3h5t7y9z1a"),
+            ("race", "/coupon"),
+            ("idor", "/me"),
+            // The sweep asks for this path in each scan, and the headers are of each page.
+            ("exposure", "/.env"),
+            ("headers", "/login"),
+        ] {
+            fires(&ctx, check, &format!("{host}{path}"));
+        }
+        let mut scan = started(&ctx, "localhost:3000");
+        let call = |path: &str, resource: &str, at: u64| rever_core::traffic::RequestPatch {
+            request_id: path.to_owned(),
+            url: Some(format!("http://127.0.0.1:3000{path}")),
+            method: Some("GET".to_owned()),
+            resource_type: Some(resource.to_owned()),
+            started_at: Some(at),
+            ..Default::default()
+        };
+        let says = |scan: &ScanRun| {
+            let section = since_last_scan(&ctx, scan, &findings(&ctx, scan));
+            let line = section.lines().find(|line| line.contains("did not call"));
+            let count = line.and_then(|line| line.split("not call ").nth(1)?.split(' ').next());
+            count.map(str::to_owned)
+        };
+        let now = scan.started_ms;
+        // The user opened it before this scan.
+        ctx.traffic
+            .lock()
+            .unwrap()
+            .upsert(call("/coupon", "Document", now - 1), now);
+        assert_eq!(says(&scan).as_deref(), Some("5"));
+        // A call for another id, and one that is no longer in the store but in the map.
+        ctx.traffic
+            .lock()
+            .unwrap()
+            .upsert(call("/files/7", "Fetch", now), now);
+        scan.capture.lock().unwrap().map.observe(
+            &rever_core::traffic::StoredRequest {
+                request_id: "map".to_owned(),
+                method: "GET".to_owned(),
+                url: format!("{host}/posts/clx9m4n1g0003ab6c8d2e5f7k"),
+                resource_type: "Fetch".to_owned(),
+                ..Default::default()
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(says(&scan).as_deref(), Some("3"));
+        // A page of the scan, and another finding at the endpoint.
+        scan.tabs.push(crate::scan::ScanTab {
+            url: format!("{host}/search?q=2"),
+            status: crate::scan::TabStatus::Opening,
+            findings: 0,
+        });
+        fires(&ctx, "ssrf", &format!("{host}/me"));
+        assert_eq!(says(&scan).as_deref(), Some("1"));
+        ctx.traffic
+            .lock()
+            .unwrap()
+            .upsert(call("/coupon", "Document", now), now);
+        assert_eq!(says(&scan), None);
     }
 
     #[test]
@@ -930,6 +1376,16 @@ mod tests {
             let more = json!({ "machineCheck": "jwt", "tokenKind": kind });
             row(&title, "jwt", &format!("{site}{path}"), more)
         };
+        let signed = |alg: &str, path: &str, issue: &str| {
+            let kind = format!("alg={alg} typ=JWT iss=- claims=sub");
+            let more = json!({ "machineCheck": "jwt", "tokenKind": kind });
+            let title = format!("{alg}: {issue}");
+            row(&title, issue, &format!("{site}{path}"), more)
+        };
+        let filed = |title: &str, severity: &str| {
+            let more = json!({ "category": "endpoint", "severity": severity });
+            row(title, "lfi", &format!("{site}/files"), more)
+        };
         let cors_at = |path: &str, answer: &str| {
             let title = format!("Machine probe fired: cors (GET {path})");
             let body = format!("Target: GET {site}{path} {answer}");
@@ -964,7 +1420,7 @@ mod tests {
             Vec<Finding>,
             [&'static [&'static str]; 3],
         );
-        let cases: [Case; 28] = [
+        let cases: [Case; 34] = [
             (
                 "the same finding",
                 vec![sqli("fired")],
@@ -1226,9 +1682,53 @@ mod tests {
                 vec![note("GET /api/you"), cors()],
                 [&[], &["Machine probe fired: cors (GET /api/me)"], &[]],
             ),
+            (
+                "a weakness that the new scan filed in the inventory",
+                vec![model("GET /files: path traversal", "lfi", "/files")],
+                vec![filed("GET /files: LFI", "medium")],
+                [&[], &["GET /files: LFI"], &[]],
+            ),
+            (
+                "a note in the inventory that can say the opposite",
+                vec![model("GET /files: path traversal", "lfi", "/files")],
+                vec![filed("GET /files: LFI", "info")],
+                [&[], &[], &["GET /files: path traversal"]],
+            ),
+            (
+                "a weakness in the inventory is no line of its own",
+                vec![filed("GET /files: LFI", "medium"), cors()],
+                vec![filed("GET /files: LFI", "medium"), cors()],
+                [&[], &["Machine probe fired: cors (GET /api/me)"], &[]],
+            ),
+            (
+                "a token with another algorithm and the same weak secret",
+                vec![signed("HS256", "/a", "jwt_weak_secret")],
+                vec![signed("HS512", "/b", "jwt_weak_secret")],
+                [&[], &["HS512: jwt_weak_secret"], &[]],
+            ),
+            (
+                "a token with another algorithm and another issue",
+                vec![signed("HS256", "/a", "jwt_weak_secret")],
+                vec![signed("HS512", "/b", "jwt_exp_missing")],
+                [
+                    &["HS512: jwt_exp_missing"],
+                    &[],
+                    &["HS256: jwt_weak_secret"],
+                ],
+            ),
+            (
+                "a token with another algorithm and a graver issue",
+                vec![signed("HS256", "/a", "jwt_exp_missing")],
+                vec![signed("HS512", "/b", "jwt_exp_missing jwt_weak_secret")],
+                [
+                    &["HS512: jwt_exp_missing jwt_weak_secret"],
+                    &[],
+                    &["HS256: jwt_exp_missing"],
+                ],
+            ),
         ];
         for (name, old, new, expected) in cases {
-            let changes = compare(&old, &new);
+            let changes = compare(&old, &[], &new);
             let found = [&changes.new, &changes.still, &changes.not_seen].map(|group| {
                 let titles = group.iter().map(|f| f.title.as_str());
                 titles.collect::<Vec<_>>()
@@ -1236,6 +1736,7 @@ mod tests {
             assert_eq!(found, expected.map(<[_]>::to_vec), "{name}");
         }
     }
+
     #[test]
     fn a_line_says_when_it_can_be_a_finding_in_other_words() {
         let at = |title: &str, tags: &str, path: &str| {
@@ -1250,7 +1751,7 @@ mod tests {
             at("GET /.env: 민감 파일 노출", "exposure", "/.env"),
             at("GET /search: XSS", "xss", "/search?q=1"),
         ];
-        let section = render(&compare(&old, &new), 0, false, false).unwrap();
+        let section = render(&compare(&old, &[], &new), 0, false, false, 0).unwrap();
         let (_, not_seen) = section.split_once("### Not seen again (2)").unwrap();
         let mut lines: Vec<&str> = not_seen.lines().filter(|l| l.starts_with("- ")).collect();
         lines.sort_unstable();
@@ -1265,6 +1766,40 @@ mod tests {
     }
 
     #[test]
+    fn an_id_that_a_library_made_up_is_no_other_address() {
+        let found = |id: &str| {
+            let url = format!("http://localhost:3000/posts/{id}");
+            let title = format!("Stored XSS (GET /posts/{id})");
+            let rows = [row(&title, "xss", &url, Value::Null)];
+            of_host(&rows, "localhost:3000", "localhost:3000")
+        };
+        for (old, new) in [
+            ("clx8k2j9f0001qw3h5t7y9z1a", "clx9m4n1g0003ab6c8d2e5f7k"),
+            ("tz4a98xxat96iws9zmbrgj3a", "pfh0haxfpzowht3oi213cqos"),
+            ("01ARZ3NDEKTSV4RRFFQ69G5FAV", "01BX5ZZKBKACTAV9WEVGEMMVRZ"),
+            ("V1StGXR8_Z5jdHi6B-myT", "3kTMd7xQ0_pLz9aVbNc-w"),
+        ] {
+            let changes = compare(&found(old), &[], &found(new));
+            let lines = [&changes.new, &changes.still, &changes.not_seen].map(Vec::len);
+            assert_eq!(lines, [0, 1, 0], "{old}");
+        }
+        // The name of a user, of a product or of an article can be another one.
+        for (old, new) in [
+            ("kim-cheolsu", "lee-younghee"),
+            ("iphone15promax256gbblack", "iphone16promax512gbwhite"),
+            ("Sprint-1-Week-2-Day-3", "Sprint-1-Week-2-Day-4"),
+            (
+                "10-ways-to-learn-rust-in-2026",
+                "12-ways-to-learn-rust-in-2027",
+            ),
+        ] {
+            let changes = compare(&found(old), &[], &found(new));
+            let lines = [&changes.new, &changes.still, &changes.not_seen].map(Vec::len);
+            assert_eq!(lines, [1, 0, 1], "{old}");
+        }
+    }
+
+    #[test]
     fn the_account_of_a_scan_and_a_short_address_hide_no_finding() {
         let found = |user: &str, orders: &str| {
             let user = format!("http://localhost:3000/api/users/{user}");
@@ -1275,7 +1810,7 @@ mod tests {
             of_host(&rows, "localhost:3000", "localhost:3000")
         };
         let old = found("rever_1a2b", "http://localhost:3000/api/orders");
-        let changes = compare(&old, &found("rever_9c8d", "api/orders"));
+        let changes = compare(&old, &[], &found("rever_9c8d", "api/orders"));
         assert_eq!(changes.still.len(), 2);
         assert!(changes.not_seen.is_empty());
     }

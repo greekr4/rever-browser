@@ -481,14 +481,16 @@ pub const VISUALIZER_INIT_SCRIPT: &str = r#"
       // nested span in a clickable card reports pointer too, and boxing all of
       // them buries the one the user actually clicks. Document order
       // guarantees ancestors are seen first.
-      let p = el.parentElement
+      // A form gives its field for a name that every element has.
+      const above = (node) => Reflect.get(Object.getPrototypeOf(node), 'parentElement', node)
+      let p = above(el)
       let nested = false
       while (p) {
         if (seen.has(p)) {
           nested = true
           break
         }
-        p = p.parentElement
+        p = above(p)
       }
       if (nested) continue
       seen.add(el)

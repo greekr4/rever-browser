@@ -134,7 +134,7 @@
   },
   {
     "name": "browser_type",
-    "description": "Move the cursor to the input/textarea identified by ref, click to focus, then type the text with realistic per-keystroke timing. Press Enter with submit=true (default false). Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+    "description": "Move the cursor to the input/textarea identified by ref, click to focus, then type the text with realistic per-keystroke timing. Press Enter with submit=true (default false). Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab. There the text replaces what the field holds; without `tab` it is typed beside it.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -489,7 +489,7 @@
   },
   {
     "name": "browser_press_key",
-    "description": "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
+    "description": "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type without `tab` types beside what is there). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: Enter, Escape, Tab, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

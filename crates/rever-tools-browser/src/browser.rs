@@ -29,6 +29,7 @@ use rever_tools_api::utils::{Content, ResultStore, ToolResult, err, ok_image};
 use serde_json::{Value, json};
 
 use crate::cdp_eval::{eval_in_page, visualize};
+use crate::enter_key::{By, enter_refusal};
 use crate::explore_ledger::{ActionClaim, Called, Outcome, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
@@ -48,7 +49,7 @@ use crate::{
 
 /// `secretKind` of rever-snapshot's page script, for page code that runs outside
 /// it: 'password', 'otp', 'card' or ''. Keep the two in step.
-const SECRET_KIND_JS: &str = "(el) => {
+pub(crate) const SECRET_KIND_JS: &str = "(el) => {
     if (!el || el.nodeType !== 1) return '';
     const type = el.tagName.toUpperCase() === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
     const auto = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
@@ -304,8 +305,8 @@ fn called(request: &StoredRequest) -> Called {
         let mut headers = headers.iter();
         headers.any(|(name, value)| name.eq_ignore_ascii_case("content-length") && value == "0")
     });
-    let body = request.request_post_data.as_deref();
-    let body = body.or(empty.then_some(""));
+    let body = request.request_text();
+    let body = body.as_deref().or(empty.then_some(""));
     Called {
         method: request.method.clone(),
         url: request.url.clone(),
@@ -649,7 +650,7 @@ const NEVER_PRESSED: &str = "Skipped: a scan never sends a message or mail, pays
 ///
 /// A list or settings word ("결제 내역", "Purchase history") lifts only a pay noun.
 /// It never lifts a send, a leave or a pay verb: "계정 관리 탈퇴하기" still leaves.
-fn sends_pays_or_leaves(name: &str) -> bool {
+pub(crate) fn sends_pays_or_leaves(name: &str) -> bool {
     const SENDS_OR_LEAVES: [&str; 3] = ["send", "logout", "signout"];
     const SEND_OR_LEAVE_PARTS: [&str; 14] = [
         "sign out",
@@ -719,10 +720,14 @@ fn sends_pays_or_leaves(name: &str) -> bool {
 const NOT_ON_OWN_SITE: &str = "Skipped: this is a real site. A scan orders, deletes and \
     invites nothing there. Pick another element.";
 
+/// What a scan worker is told about a field with a text no worker typed.
+const THEIR_TEXT: &str = "Skipped: this field holds the user's own text and this is a real \
+    site. Leave it as it is and pick another element.";
+
 /// Whether a control named `name` orders, deletes or invites. A scan that sends forms to
 /// the user's own site is kept from these too: a lab is there to be changed and that
 /// site is not. Opening a list of orders changes nothing.
-fn changes_own_site(name: &str) -> bool {
+pub(crate) fn changes_own_site(name: &str) -> bool {
     const ORDERS: [&str; 4] = ["order", "purchase", "주문", "구매"];
     const VIEWS: [&str; 4] = ["history", "sort", "내역", "조회"];
     let lower = name.to_lowercase();
@@ -731,7 +736,8 @@ fn changes_own_site(name: &str) -> bool {
 }
 
 /// The names of [`changes_own_site`] that no list has: a link about orders shows them.
-fn deletes_or_invites(name: &str) -> bool {
+/// No other word of the name lifts one.
+pub(crate) fn deletes_or_invites(name: &str) -> bool {
     const CHANGES: [&str; 9] = [
         "delete",
         "remove",
@@ -859,7 +865,7 @@ gesture_tool!(
     BrowserType,
     ToolDef::new(
         "browser_type",
-        "Move the cursor to the input/textarea identified by ref, click to focus, then type the text with realistic per-keystroke timing. Press Enter with submit=true (default false). Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab.",
+        "Move the cursor to the input/textarea identified by ref, click to focus, then type the text with realistic per-keystroke timing. Press Enter with submit=true (default false). Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Refs from the previous snapshot are now stale. Pass `tab` (browser_tabs index) when the ref came from a background tab's snapshot — refs are per-tab. There the text replaces what the field holds; without `tab` it is typed beside it.",
         schema(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r7\""),
@@ -896,28 +902,44 @@ gesture_tool!(
             let action = format!("typed into {r}{suffix}");
             return snapshot_after(ctx, &before, Expect::DELAYED, &action).await;
         };
-        // Enter can send a message without an explicit press on its Send button.
-        if submit
-            && ctx.state::<ExploreShare>().is_worker(tab.number)
-            && !snapshotter_for(ctx, Some(tab.number))
-                .ref_entry(r)
-                .is_some_and(|entry| entry.role == "searchbox")
-        {
-            return Ok(
-                "Skipped: use submit=false outside search boxes. Never send messages or mail."
-                    .into(),
-            );
+        let worker = ctx.state::<ExploreShare>().is_worker(tab.number);
+        let by = match own_site_scan() {
+            _ if !worker => By::Agent,
+            Some(OwnSiteScan::Forms(_)) => By::OwnSiteScan,
+            _ => By::Scan,
+        };
+        if submit || by == By::OwnSiteScan {
+            let snapshotter = snapshotter_for(ctx, Some(tab.number));
+            let role = snapshotter.ref_entry(r).map(|entry| entry.role);
+            let role = role.as_deref().unwrap_or_default();
+            let field = snapshotter.enter_field(tab.browser.as_ref(), r).await?;
+            // A field can save what is in it when it loses the focus to the next press.
+            if by == By::OwnSiteScan && field.theirs && role != "searchbox" {
+                return Ok(THEIR_TEXT.into());
+            }
+            // Enter can send a message without an explicit press on its Send button.
+            if submit && let Some(refusal) = enter_refusal(&field, role, by) {
+                return if worker {
+                    Ok(refusal.to_owned())
+                } else {
+                    Err(format!("{refusal} Nothing was typed."))
+                };
+            }
         }
         let gate = Gate::ask(ctx, &tab, r);
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let (what, before) = type_ref_in(ctx, &tab, r, args.str("text"), submit)
+        let typed = type_ref_in(ctx, &tab, r, args.str("text"), submit.then_some(by))
             .await
             .inspect_err(|_| gate.failed(ctx))?;
         gate.typed(ctx, args.str("text"));
-        let action = format!("typed into {r} ({what}){suffix}");
-        let after = Some((&before, Expect::DELAYED));
+        let what = typed.what;
+        let action = match typed.refused {
+            None => format!("typed into {r} ({what}){suffix}"),
+            Some(refusal) => format!("typed into {r} ({what}). {refusal}"),
+        };
+        let after = Some((&typed.before, Expect::DELAYED));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
         gate.done(ctx, &called);
         Ok(text)
@@ -1409,7 +1431,7 @@ gesture_tool!(
     ToolDef::new(
         "browser_press_key",
         &format!(
-            "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type appends rather than replacing). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: {}. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
+            "Send a single key to the focused element — the only way to reach a keyboard-driven widget. Escape closes a dialog, ArrowDown moves a listbox or a slider, Tab moves focus, and Control+A then Delete clears a field (browser_type without `tab` types beside what is there). Pass ref to focus that element first WITHOUT clicking it, which matters when a click would dismiss or mis-select. Accepts one character, or: {}. Returns a fresh snapshot — DO NOT call browser_snapshot afterwards. Pass `tab` (browser_tabs index or id) to press in a background tab without selecting it; a ref then comes from that tab's snapshot.",
             named_keys().join(", ")
         ),
         schema(
@@ -1837,6 +1859,9 @@ fn extract_expression(
   const limit = {};
   const CAP = {PER_NODE_CHARS};
   const clip = (s) => s.length > CAP ? s.slice(0, CAP) + '…' : s;
+  // The fields of a form hide what every element has (`its` of the page script).
+  const its = found.its;
+  const tagOf = (el) => its(el).tagName.toUpperCase();
   const secretKind = {SECRET_KIND_JS};
   // What an outside caller may not read, one rule for every output. Near a secret
   // field (the field, what holds it, and everything in its wrapper: the nearest
@@ -1848,11 +1873,11 @@ fn extract_expression(
   const STATIC = {never_mirrored};
   const TOKEN = /csrf|xsrf|token|nonce|authenticity/i;
   const DOTS = '••••••••';
-  const tokenNamed = (el) => TOKEN.test(['name', 'id', 'property', 'http-equiv'].map((a) => el.getAttribute(a) || '').join(' '));
+  const tokenNamed = (el) => TOKEN.test(['name', 'id', 'property', 'http-equiv'].map((a) => its(el).getAttribute(a) || '').join(' '));
   const hides = (el, name, near) => {{
     if (!{mask}) return false;
     const n = String(name).toLowerCase();
-    const tag = el.tagName.toUpperCase();
+    const tag = tagOf(el);
     if (TOKEN.test(n)) return true;
     if (near && !STATIC.includes(n)) return true;
     if (n === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA')) {{
@@ -1863,24 +1888,28 @@ fn extract_expression(
   // Every element under `root`, into open shadow roots and template contents.
   const owner = new Map();
   const each = (root, fn) => {{
-    for (const el of Array.from(root.children || [])) {{
+    for (const el of Array.from(its(root).children || [])) {{
       fn(el);
-      if (el.shadowRoot) {{ owner.set(el.shadowRoot, el); each(el.shadowRoot, fn); }}
+      const shadow = its(el).shadowRoot;
+      if (shadow) {{ owner.set(shadow, el); each(shadow, fn); }}
       if (el.content && el.content.nodeType === 11) {{ owner.set(el.content, el); each(el.content, fn); }}
       each(el, fn);
     }}
   }};
-  const up = (n) => owner.get(n.parentNode) || (n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
+  const up = (n) => {{
+    const parent = its(n).parentNode;
+    return owner.get(parent) || (parent && its(parent).nodeType === 1 ? parent : null);
+  }};
   const WRAP = ['FORM', 'FIELDSET', 'LABEL'];
   const near = new Set();
   if ({mask}) {{
     const fields = [];
-    each(document, (el) => {{ if (secretKind(el)) fields.push(el); }});
+    each(document, (el) => {{ if (secretKind(its(el))) fields.push(el); }});
     for (const field of fields) {{
       let wrap = null;
       for (let p = field; p; p = up(p)) {{
         near.add(p);
-        if (!wrap && p !== field && WRAP.includes(p.tagName.toUpperCase())) wrap = p;
+        if (!wrap && p !== field && WRAP.includes(tagOf(p))) wrap = p;
       }}
       wrap = wrap || up(field);
       if (wrap) each(wrap, (el) => near.add(el));
@@ -1889,17 +1918,17 @@ fn extract_expression(
   // A copy of `live` with the rule applied, element by element; the copy has the
   // same shape, template contents included.
   const clean = (live) => {{
-    const copy = live.cloneNode(true);
+    const copy = its(live).cloneNode(true);
     const pair = (l, c) => {{
-      const ls = Array.from(l.children || []);
-      const cs = Array.from(c.children || []);
+      const ls = Array.from(its(l).children || []);
+      const cs = Array.from(its(c).children || []);
       ls.forEach((le, i) => {{
         const ce = cs[i];
         if (!ce) return;
-        for (const a of Array.from(ce.attributes)) {{
-          if (hides(le, a.name, near.has(le))) ce.setAttribute(a.name, DOTS);
+        for (const a of Array.from(its(ce).attributes)) {{
+          if (hides(le, a.name, near.has(le))) its(ce).setAttribute(a.name, DOTS);
         }}
-        if (le.tagName.toUpperCase() === 'TEXTAREA' && hides(le, 'value', near.has(le))) ce.textContent = DOTS;
+        if (tagOf(le) === 'TEXTAREA' && hides(le, 'value', near.has(le))) ce.textContent = DOTS;
         if (le.content && ce.content) pair(le.content, ce.content);
         pair(le, ce);
       }});
@@ -1910,14 +1939,14 @@ fn extract_expression(
   }};
   const htmlOf = (el) => {{
     // A textarea's markup is its text.
-    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
-    return ({mask} ? clean(el) : el).innerHTML || '';
+    if (tagOf(el) === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
+    return its({mask} ? clean(el) : el).innerHTML || '';
   }};
   const textOf = (el) => {{
-    if (el.tagName.toUpperCase() === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
-    const seen = el.innerText;
-    if (seen || !{mask}) return seen || el.textContent || '';
-    return clean(el).textContent || '';
+    if (tagOf(el) === 'TEXTAREA' && hides(el, 'value', near.has(el))) return DOTS;
+    const seen = its(el).innerText;
+    if (seen || !{mask}) return seen || its(el).textContent || '';
+    return its(clean(el)).textContent || '';
   }};
   const nodes = found.els;
   const matched = nodes.length;
@@ -1925,13 +1954,13 @@ fn extract_expression(
     const out = {{ index }};
     const shown = (name, v) => hides(el, name, near.has(el)) ? DOTS : v;
     if (fields.includes('text')) out.text = clip(textOf(el).trim());
-    if (fields.includes('href')) {{ const h = el.getAttribute('href'); if (h != null) out.href = el.href || h; }}
-    if (fields.includes('src')) {{ const s = el.getAttribute('src'); if (s != null) out.src = el.src || s; }}
+    if (fields.includes('href')) {{ const h = its(el).getAttribute('href'); if (h != null) out.href = el.href || h; }}
+    if (fields.includes('src')) {{ const s = its(el).getAttribute('src'); if (s != null) out.src = el.src || s; }}
     if (fields.includes('value') && 'value' in el) out.value = shown('value', el.value);
     if (fields.includes('html')) out.html = clip(htmlOf(el));
     if (attrs.length) {{
       const a = {{}};
-      for (const name of attrs) {{ const v = el.getAttribute(name); if (v != null) a[name] = shown(name, v); }}
+      for (const name of attrs) {{ const v = its(el).getAttribute(name); if (v != null) a[name] = shown(name, v); }}
       if (Object.keys(a).length) out.attrs = a;
     }}
     return out;
@@ -2352,6 +2381,8 @@ mod tests {
             outside.contains("#42 POST 200 https://a.test/api/save"),
             "{outside}"
         );
+        // The outside caller read the page last.
+        snapshot(&browser, &ctx).await;
         let inside = click().await.unwrap();
         assert!(
             inside.contains("#41 POST 200 https://bank.test/otp?n=HELDMARK"),
@@ -2380,7 +2411,7 @@ mod tests {
             "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
             "script:(\"setRefs\", {\"r1\":10})",
         );
-        let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":null})";
+        let focus = "script:(\"act\", {\"ref\":\"r1\",\"action\":\"focus\",\"value\":true})";
         let press = |x| {
             [
                 Input::MouseDown { x, y: 50.0 },
@@ -2389,7 +2420,8 @@ mod tests {
         };
         assert_eq!(click.0, [point, capture, set_refs]);
         assert_eq!(click.1, press(100.0));
-        assert_eq!(typed.0, [point, focus, capture, set_refs]);
+        let point = point.replace("null", "\"text\"");
+        assert_eq!(typed.0, [&point, focus, capture, set_refs]);
         let keys = [
             Input::Text {
                 text: "h".to_owned(),
@@ -2668,6 +2700,7 @@ mod tests {
         assert_eq!(
             one.calls(),
             [
+                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"press\",\"value\":null})",
                 "script:(\"act\", {\"ref\":\"r1\",\"action\":\"click\",\"value\":null})",
                 "script:(\"capture\", {\"maskSecrets\":false,\"maxShadowDepth\":5,\"maxScannedElements\":10000,\"maxFrameDepth\":5,\"maxFrames\":24})",
                 "script:(\"setRefs\", {\"r1\":10})",
@@ -2707,7 +2740,7 @@ mod tests {
                 browser: one.clone(),
             };
             let started = tokio::time::Instant::now();
-            type_ref_in(&ctx, &tab, "r1", "hello", submit)
+            type_ref_in(&ctx, &tab, "r1", "hello", submit.then_some(By::Agent))
                 .await
                 .unwrap();
             let waited = started.elapsed().as_millis();
@@ -2750,7 +2783,7 @@ mod tests {
         .unwrap();
         assert!(marks.take().is_empty());
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "private input", false)
+        type_ref_in(&ctx, &tab, "r1", "private input", None)
             .await
             .unwrap();
         let actions = marks.take();
@@ -2797,7 +2830,7 @@ mod tests {
         assert!(ctx.state::<ActionMarks>().take().is_empty());
         start_share(&ctx);
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "hello", false).await.unwrap();
+        type_ref_in(&ctx, &tab, "r1", "hello", None).await.unwrap();
         let marks = ctx.state::<ActionMarks>().take();
         let seen: Vec<_> = marks
             .iter()
@@ -2873,7 +2906,7 @@ mod tests {
             browser: one.clone(),
         };
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "hello", false).await.unwrap();
+        type_ref_in(&ctx, &tab, "r1", "hello", None).await.unwrap();
         assert!(ctx.state::<ActionMarks>().take().is_empty());
     }
 
@@ -2894,7 +2927,7 @@ mod tests {
                 number: 1,
                 browser: one.clone(),
             };
-            type_ref_in(&ctx, &tab, "r1", "blue plum", false)
+            type_ref_in(&ctx, &tab, "r1", "blue plum", None)
                 .await
                 .unwrap();
             let marks = ctx.state::<ActionMarks>().take();
@@ -2966,11 +2999,11 @@ mod tests {
             };
             assert!(response.starts_with("Skipped:"), "{name}");
             assert_eq!(clicks(&one), 0);
-            assert!(
-                !one.calls()
+            assert!(!one.calls().iter().any(|s| {
+                ["press", "setValue", "enter", "submit"]
                     .iter()
-                    .any(|s| s.contains("\"action\":\"submit\""))
-            );
+                    .any(|action| s.contains(&format!("\"action\":\"{action}\"")))
+            }));
         }
     }
 
@@ -3205,14 +3238,128 @@ mod tests {
             "{text}"
         );
         let calls = one.calls();
+        let act = |action: &str, value: &str| {
+            format!(
+                "script:(\"act\", {{\"ref\":\"r1\",\"action\":\"{action}\",\"value\":{value}}})"
+            )
+        };
         assert_eq!(
-            calls[..2],
+            calls[..5],
             [
-                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"setValue\",\"value\":\"hi\"})",
-                "script:(\"act\", {\"ref\":\"r1\",\"action\":\"submit\",\"value\":null})",
+                act("field", "null"),
+                act("setValue", "\"hi\""),
+                act("field", "null"),
+                act("keydown", "null"),
+                act("enter", "null"),
             ]
         );
         assert!(browser.inputs().is_empty() && one.inputs().is_empty());
+    }
+
+    /// [`typed_in`] with `submit`.
+    async fn submitted(role: &str, fields: &[&Value], worker: bool) -> (Option<String>, String) {
+        typed_in(role, fields, worker, true).await
+    }
+
+    /// The last thing a text did in a field of `role` the page describes as `fields`,
+    /// before the text and with it, and what the agent or the worker is told.
+    async fn typed_in(
+        role: &str,
+        fields: &[&Value],
+        worker: bool,
+        submit: bool,
+    ) -> (Option<String>, String) {
+        let (_, [one, _], ctx) = background_tabs();
+        let mut page = button_page("https://b.test/", "");
+        page["nodes"][1]["role"]["value"] = json!(role);
+        *one.capture.lock().unwrap() = Some(page);
+        if worker {
+            start_share(&ctx);
+        }
+        call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
+            .await
+            .unwrap();
+        one.calls.lock().unwrap().clear();
+        *one.fields.lock().unwrap() = fields.iter().copied().cloned().collect();
+        let args = json!({ "tab": 1, "ref": "r1", "text": "New", "submit": submit });
+        let said = call(&BrowserType, &ctx, args).await;
+        let act = one.calls().into_iter().rev().find_map(|call| {
+            ["enter", "submit", "setValue"]
+                .into_iter()
+                .find(|action| call.contains(&format!("\"action\":\"{action}\"")))
+                .map(str::to_owned)
+        });
+        (act, said.unwrap_or_else(|error| format!("error: {error}")))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enter_goes_where_a_text_stands_alone_and_nothing_is_typed_elsewhere() {
+        let rename = json!({ "line": true, "alone": true, "filled": true });
+        let chat = json!({ "line": true, "alone": true, "named": "Message" });
+        let mut with_send = rename.clone();
+        with_send["buttons"] = json!(["Send"]);
+        let notes = json!({ "form": true, "named": "Notes" });
+        for worker in [true, false] {
+            let (act, said) = submitted("textbox", &[&rename], worker).await;
+            assert_eq!(act.as_deref(), Some("enter"), "{said}");
+            assert!(
+                said.starts_with("typed into r1 (textbox) + submit\n"),
+                "{said}"
+            );
+            let (act, said) = submitted("textbox", &[&chat], worker).await;
+            assert_eq!(act, None, "{said}");
+            let refusal = if worker {
+                "Skipped:"
+            } else {
+                "error: Enter was not"
+            };
+            assert!(said.starts_with(refusal), "{said}");
+            // The button came with the text: the text stays and no key follows it.
+            let (act, said) = submitted("textbox", &[&rename, &with_send], worker).await;
+            assert_eq!(act.as_deref(), Some("setValue"), "{said}");
+            let first = said.lines().next().unwrap();
+            assert!(first.starts_with("typed into r1 (textbox). "), "{said}");
+            assert!(
+                !first.contains("+ submit") && !first.contains("Nothing was"),
+                "{said}"
+            );
+        }
+        // A field of several lines: Enter is a new line there, so its form is sent.
+        assert_eq!(submitted("textbox", &[&notes], true).await.0, None);
+        let (act, _) = submitted("textbox", &[&notes], false).await;
+        assert_eq!(act.as_deref(), Some("submit"));
+        // A search box that is no input.
+        let (act, _) = submitted("searchbox", &[&json!({ "form": true })], true).await;
+        assert_eq!(act.as_deref(), Some("submit"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_types_over_no_text_of_the_user_on_their_own_site() {
+        use rever_scope::fence::set_own_site_scan;
+        let _state = SCOPE.lock().await;
+        let theirs = json!({ "line": true, "alone": true, "filled": true, "theirs": true });
+        let empty = json!({ "line": true });
+        let acts = async || {
+            let mut acts = Vec::new();
+            for (role, field, submit) in [
+                ("textbox", &theirs, false),
+                ("textbox", &theirs, true),
+                ("textbox", &empty, false),
+                // What was looked up before is nothing to keep.
+                ("searchbox", &theirs, false),
+            ] {
+                acts.push(typed_in(role, &[field], true, submit).await.0);
+            }
+            acts
+        };
+        set_own_site_scan(Some(OwnSiteScan::Forms("https://b.test/".to_owned())));
+        let on_own_site = acts().await;
+        set_own_site_scan(None);
+        let set = Some("setValue".to_owned());
+        assert_eq!(on_own_site, [None, None, set.clone(), set.clone()]);
+        // A lab is there to be changed.
+        let enter = Some("enter".to_owned());
+        assert_eq!(acts().await, [set.clone(), enter, set.clone(), set]);
     }
 
     /// Two background tabs (webviews 8 and 9) on the same page with one "Save"
@@ -4951,7 +5098,7 @@ mod tests {
             "action",
         ];
         let fields = ["text", "href", "src", "value", "html"];
-        let select = "({ els: [__page, ...__page.querySelectorAll('*')] })";
+        let select = "({ els: [__page, ...__page.querySelectorAll('*')], its: __its })";
         let expr = extract_expression(select, &fields, &attrs, 500.0, mask);
         let file = std::env::temp_dir().join(format!(
             "rever-dom-extract-{}-{mask}.js",
@@ -4986,7 +5133,8 @@ mod tests {
     /// Every secret of the stand-in page: typed into a password field and mirrored
     /// into its attributes and its wrapper, hidden and token inputs, a CSRF meta tag,
     /// credentials in addresses (relative, srcset, meta refresh) and a CSP nonce.
-    const STUB_SECRETS: [&str; 19] = [
+    const STUB_SECRETS: [&str; 20] = [
+        "formvalue20",
         "siblingvalue12",
         "cousinvalue13",
         "tokenvalue14",

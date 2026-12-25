@@ -1,14 +1,7 @@
 //! rever: a GPUI interface around Servo page views.
 //!
-//! Usage: rever [--panel=NAME] [--say=TEXT] [--self-check=DIR] [--ui-shot=DIR] [URL]
+//! Usage: see `command_line`, and
 //!        rever api list <api.json> | rever api call <api.json> <command> [--flag value ...]
-//!   --panel=NAME      start with a bottom panel open (traffic, console, ...).
-//!   --say=TEXT        put TEXT in the chat composer 2 seconds after start; the user
-//!                     sends it. A debug build sends it itself (port harness).
-//!   --self-check=DIR  after 8 seconds write DIR/frame.png (the page as handed to the
-//!                     interface) and DIR/state.json, then quit. Used by the port harness.
-//!   --ui-shot=DIR     offscreen, write preview PNGs of the chip bar, command palette
-//!                     and decoder in light and dark themes to DIR, then quit.
 //!   api list, api call, api diff, api export
 //!                     run an API bundle and exit before any window opens.
 //!
@@ -22,8 +15,10 @@ mod agent_api;
 mod allocator;
 mod api_keys;
 mod app;
+mod arriving;
 mod bridge;
 mod chat_agents;
+mod command_line;
 mod cookie_import_tool;
 mod copy_curl;
 mod debug;
@@ -31,16 +26,20 @@ mod engine;
 mod intercept;
 mod memory;
 mod page_loads;
+#[cfg(test)]
+mod page_press_tests;
 mod page_settings;
 mod panels;
 mod permissions;
 mod profile_windows;
 mod scan;
+mod scan_ahead;
 mod scan_analysts;
 mod scan_credentials;
 mod scan_params;
 mod scan_report;
 mod scan_summary;
+mod second_start;
 mod setup_host;
 mod shell;
 mod shot;
@@ -52,14 +51,12 @@ mod workflow_agents;
 use std::ffi::OsString;
 use std::rc::Rc;
 
-use app::{Browser, Launch};
+use app::Browser;
 use gpui::{
     App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
 };
-use rever_core::address::normalize_address;
 use rever_ui_kit::text_input;
-use url::Url;
 
 fn main() {
     #[cfg(target_os = "macos")]
@@ -69,51 +66,21 @@ fn main() {
     if let Some(code) = rever_api_export::cli::run(&args, env!("CARGO_PKG_VERSION")) {
         std::process::exit(code);
     }
+    // So does a word that asks for no window, before any file of the profile is touched.
+    let launch = command_line::read(&args).unwrap_or_else(|answer| answer.give());
     // Taken after the start above, which would close the lock's descriptor.
     let data_dir = app::data_dir();
-    let _instance = match lock_data_dir(&data_dir) {
-        Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
+    let _instance = match second_start::take(&data_dir, &launch, second_start::PATIENCE) {
+        second_start::Turn::Mine(lock) => lock,
+        second_start::Turn::Shown => return,
+        second_start::Turn::NotShown(why) => {
             eprintln!(
-                "[rever] another Rever already uses {}. Exiting.",
+                "[rever] another Rever already uses {} and did not take over. Quit it first. ({why})",
                 data_dir.display()
             );
-            return;
-        }
-        Err(error) => {
-            eprintln!("[rever] cannot lock {}: {error}", data_dir.display());
-            None
+            std::process::exit(second_start::NOT_SHOWN);
         }
     };
-    // No URL: the app opens what the last run left open.
-    let mut url = None;
-    let (mut self_check, mut open_panel, mut say) = (None, None, None);
-    let mut ui_shot = None;
-    for arg in std::env::args().skip(1) {
-        if let Some(dir) = arg.strip_prefix("--self-check=") {
-            self_check = Some(dir.to_owned());
-        } else if let Some(dir) = arg.strip_prefix("--ui-shot=") {
-            ui_shot = Some(dir.to_owned());
-        } else if let Some(text) = arg.strip_prefix("--say=") {
-            say = Some(text.to_owned());
-        } else if let Some(name) = arg.strip_prefix("--panel=") {
-            // Only known panels: the name is also the chip's element id.
-            open_panel = app::all_panels().find(|panel| *panel == name);
-        } else {
-            url = Some(arg);
-        }
-    }
-    let url = url.map(|url| {
-        Url::parse(&normalize_address(&url)).expect("the URL argument is not a valid URL")
-    });
-    let launch = Launch {
-        url,
-        open_panel,
-        self_check,
-        say,
-        ui_shot,
-    };
-
     Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
         .with_assets(shell::Assets)
         .run(move |cx: &mut App| {
@@ -195,15 +162,15 @@ fn main() {
 }
 
 /// One app per data folder: a second process on the same folder would share the
-/// profile with the first and leave a window revb cannot reach. The kernel drops
-/// the lock when the process ends.
+/// profile with the first and leave a window revb cannot reach ([`second_start`] says
+/// what it does instead). The kernel drops the lock when the process ends.
 fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     std::fs::create_dir_all(dir)?;
     let file = std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("rever-instance.lock"))?;
+        .open(dir.join(profile_windows::INSTANCE_LOCK))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),

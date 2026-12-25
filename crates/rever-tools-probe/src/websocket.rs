@@ -30,7 +30,8 @@ use rever_scope::scope::scope_key;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
-    RequestSpec, build_raw_request, build_request_spec, parse_raw_response, send_raw_until_headers,
+    RequestSpec, build_raw_request, build_spec_ignoring_body, parse_raw_response,
+    send_raw_until_headers,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -431,7 +432,7 @@ impl Tool for WebsocketProbe {
                     .get(&request_id)
                     .and_then(|stored| stored.status)
                     .is_some_and(|status| status == 101);
-                match build_request_spec(&store, Some(&request_id), None) {
+                match build_spec_ignoring_body(&store, &request_id) {
                     Ok(spec) => (spec, handshake_ok),
                     Err(error) => return err(error),
                 }

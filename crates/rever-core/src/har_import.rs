@@ -5,10 +5,17 @@
 
 use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::traffic::{CallFrame, Headers, RELEASED_BODY, StoredRequest};
+use crate::traffic::{
+    CallFrame, EncodedBody, Headers, RELEASED_BODY, StoredRequest, encode_request_body,
+};
+
+/// How the `comment` of a body starts that a HAR of Rever has only the first part of.
+pub const CUT_BODY: &str = "truncated";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Skipped {
@@ -272,6 +279,29 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         .filter(|frames| !frames.is_empty());
     let body = text(content, "text");
     let released = body.is_none() && text(content, "comment") == Some(RELEASED_BODY);
+    let post_data = request.and_then(|request| request.get("postData"));
+    let posted = text(post_data, "text");
+    // The format has no name for a binary body here: this is the one it has for an answer.
+    // Other tools write a text like this too, and break its lines.
+    let bytes = posted
+        .filter(|_| text(post_data, "encoding") == Some("base64"))
+        .and_then(|posted| {
+            let line: String = posted.split_ascii_whitespace().collect();
+            let digits = line.trim_end_matches('=');
+            STANDARD_NO_PAD.decode(digits).ok()
+        });
+    let sent = match bytes {
+        Some(bytes) => Some(encode_request_body(bytes)),
+        None => posted.map(|text| EncodedBody {
+            text: text.to_owned(),
+            base64: false,
+            cut: false,
+        }),
+    };
+    // An answer that is there in part only: replaying does not need it, the reader does.
+    let part =
+        body.is_some() && text(content, "comment").is_some_and(|note| note.starts_with(CUT_BODY));
+    let cut = text(post_data, "comment").is_some_and(|note| note.starts_with(CUT_BODY));
 
     Some(StoredRequest {
         request_id,
@@ -292,7 +322,10 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
         mime_type: (!mime_type.is_empty()).then(|| mime_type.to_owned()),
         encoded_data_length: non_negative(transfer).map(|size| size as u64),
         request_headers: Some(header_record(request.and_then(|r| r.get("headers")))),
-        request_post_data: text(request.and_then(|r| r.get("postData")), "text").map(str::to_owned),
+        request_post_data_base64: sent.as_ref().and_then(|sent| sent.base64.then_some(true)),
+        request_post_data_truncated: (cut || sent.as_ref().is_some_and(|sent| sent.cut))
+            .then_some(true),
+        request_post_data: sent.map(|sent| sent.text),
         response_headers: Some(header_record(response.and_then(|r| r.get("headers")))),
         response_body: body.map(str::to_owned),
         response_body_base64: (body.is_some() && text(content, "encoding") == Some("base64"))
@@ -317,7 +350,7 @@ fn to_entry(raw: &Value, request_id: String) -> Option<StoredRequest> {
                 .collect()
         }),
         // A body Rever let go of under memory pressure comes back marked, not empty.
-        response_body_truncated: released.then_some(true),
+        response_body_truncated: (released || part).then_some(true),
         response_body_error: released.then(|| RELEASED_BODY.to_owned()),
         ..StoredRequest::default()
     })
@@ -546,6 +579,33 @@ mod tests {
             },
             "response": { "status": 204, "headers": [], "content": { "size": 0, "mimeType": "" } }
         })
+    }
+
+    #[test]
+    fn a_binary_request_body_is_taken_over_as_its_bytes() {
+        let posted = |post_data: Value| {
+            let mut entry = chrome_entry();
+            entry["request"]["postData"] = post_data;
+            har_to_entries(&har(vec![entry]), "imp1").unwrap().entries[0].clone()
+        };
+        let row = posted(json!({ "mimeType": "x", "text": "iVBOR/8=", "encoding": "base64" }));
+        assert_eq!(row.request_bytes().as_deref(), Some(&b"\x89PNG\xff"[..]));
+        assert_eq!(row.request_post_data_truncated, None);
+        // As other tools write it: with line breaks, without the padding, and of a text.
+        let wrapped = posted(json!({ "text": " iVBO\r\nR/8\n", "encoding": "base64" }));
+        assert_eq!(
+            wrapped.request_bytes().as_deref(),
+            Some(&b"\x89PNG\xff"[..])
+        );
+        let json = posted(json!({ "text": "eyJhIjoxfQ==", "encoding": "base64" }));
+        assert_eq!(json.request_post_data.as_deref(), Some("{\"a\":1}"));
+        assert_eq!(json.request_post_data_base64, None);
+        // Marked and no base64: the text is what there is.
+        let row = posted(json!({ "text": "a=1", "encoding": "base64" }));
+        assert_eq!(row.request_bytes().as_deref(), Some(&b"a=1"[..]));
+        // A part of a body is no body to send again.
+        let row = posted(json!({ "text": "a=1", "comment": "truncated (original 9 bytes)" }));
+        assert!(row.check_body_is_whole().is_err());
     }
 
     #[test]

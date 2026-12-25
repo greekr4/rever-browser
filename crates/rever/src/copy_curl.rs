@@ -2,9 +2,9 @@
 //! "Copy as cURL" of the request detail.
 
 use rever_analysis::codegen::{
-    CodegenInput, CodegenLang, CodegenOptions, NoReplay, generate_code, no_replay,
+    CodegenInput, CodegenLang, CodegenOptions, NoReplay, binary_curl, generate_code, no_replay,
 };
-use rever_core::traffic::{HOOK_ID, StoredRequest};
+use rever_core::traffic::StoredRequest;
 use rever_tools_api::tool::{Browser, Cookie};
 use rever_ui_kit::i18n::Lang;
 
@@ -17,7 +17,7 @@ pub(crate) async fn request_as_curl(
     // Rever answered the request itself: it is captured as the page made it, and the engine
     // adds the cookies only on the way to the network. One that went out without a cookie
     // was sent without a sign-in, and stays so.
-    let held = row.request_id.starts_with(HOOK_ID);
+    let held = row.seen_by_the_hook_only();
     let mut names = row.request_headers.iter().flatten().map(|(name, _)| name);
     let jar = if held && !names.any(|name| name.eq_ignore_ascii_case("cookie")) {
         browser.cookies(&row.url).await?
@@ -34,7 +34,9 @@ fn curl_line(row: &StoredRequest, jar: &[Cookie]) -> Result<String, &'static str
         return Err(match why {
             NoReplay::InlineScript => "drawer.curlInline",
             NoReplay::BodyCut => "drawer.curlBodyCut",
-            NoReplay::BodyNotText | NoReplay::BodyNul => "drawer.curlBodyNotText",
+            NoReplay::BodyNotText | NoReplay::BodyBinary | NoReplay::BodyNul => {
+                "drawer.curlBodyNotText"
+            }
         });
     }
     let mut headers = row.request_headers.clone().unwrap_or_default();
@@ -48,6 +50,9 @@ fn curl_line(row: &StoredRequest, jar: &[Cookie]) -> Result<String, &'static str
         request_headers: Some(&headers),
         request_post_data: row.request_post_data.as_deref(),
     };
+    if row.request_post_data_base64 == Some(true) {
+        return Ok(binary_curl(&request, false));
+    }
     let options = CodegenOptions {
         lang: CodegenLang::Curl,
         mask_secrets: Some(false),
@@ -60,7 +65,7 @@ fn curl_line(row: &StoredRequest, jar: &[Cookie]) -> Result<String, &'static str
 mod tests {
     use std::io::{Read, Write};
 
-    use rever_core::traffic::Headers;
+    use rever_core::traffic::{HOOK_ID, Headers};
     use rever_tools_api::tool::{BoxFuture, Tool, ToolContext};
 
     use super::*;
@@ -416,6 +421,53 @@ mod tests {
         assert_eq!(encodings.count(), 1, "{head}");
         assert_eq!(sent_body, body);
         assert_eq!(printed, "ok");
+    }
+
+    #[test]
+    fn a_binary_body_reaches_the_server_byte_for_byte() {
+        let upload = b"--b\r\nname=\"f\"\r\n\r\n\x89PNG\0\xff\xfe'$x\r\n--b--";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut arrived, mut chunk) = (Vec::new(), [0; 4096]);
+            while !arrived.ends_with(b"--b--") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "curl hung up");
+                arrived.extend_from_slice(&chunk[..read]);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            stream.write_all(answer).unwrap();
+            arrived
+        });
+        let kind = [("content-type", "multipart/form-data; boundary=b")];
+        let mut row = sent("POST", &format!("http://{address}/up"), &kind, None);
+        let kept = rever_core::traffic::encode_request_body(upload.to_vec());
+        row.request_post_data = Some(kept.text);
+        row.request_post_data_base64 = Some(kept.base64);
+        let headers = row.request_headers.as_mut().unwrap();
+        headers.insert("content-length".into(), upload.len().to_string());
+        let line = curl_line(&row, &[]).unwrap();
+        let line = line.replacen("| curl ", "| curl -q -sS --max-time 20 ", 1);
+        let output = std::process::Command::new("/bin/bash")
+            .args(["-c", &line])
+            .env_remove("BASH_ENV")
+            .env("NO_PROXY", "*")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{line}\n{output:?}");
+        assert_eq!(output.stdout, b"ok");
+        let arrived = server.join().unwrap();
+        let start = arrived.len() - upload.len();
+        assert_eq!(&arrived[start..], upload);
+        let head = String::from_utf8_lossy(&arrived[..start]).to_lowercase();
+        assert!(
+            head.contains("multipart/form-data; boundary=b\r\n"),
+            "{head}"
+        );
+        // The whole of it is there, so no part of the row says otherwise.
+        row.request_post_data_truncated = Some(true);
+        assert_eq!(curl_line(&row, &[]), Err("drawer.curlBodyCut"));
     }
 
     #[test]

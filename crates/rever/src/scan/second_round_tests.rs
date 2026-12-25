@@ -829,7 +829,7 @@ fn asked_by(mut scan: ScanRun) -> Vec<String> {
         prompts.push(prompt.to_owned());
         Err("no session in a test".to_owned())
     };
-    scan.pump_pool(&mut spawn, &[]);
+    scan.pump_pool(&mut spawn, &|| &[]);
     assert_eq!(prompts.len(), 3);
     prompts
 }
@@ -1010,7 +1010,7 @@ fn a_job_of_the_second_round_gets_a_tab_after_the_one_of_another_moved() {
         scan.pool.extend(at_work.then_some(turn));
         let lead = Lead::Calls(vec!["GET /api/b".to_owned()]);
         scan.second_round_jobs(vec![(page("orders"), lead)]);
-        scan.fill_slots(&[]);
+        scan.fill_slots(&|| &[]);
         assert_eq!(scan.explore_actions, [action]);
     }
 }
@@ -1073,4 +1073,215 @@ fn the_report_names_the_models_that_analysed() {
     };
     scan.analysts_ended("Analysts", answers);
     assert_eq!(scan.answered_by().as_deref(), Some("model-a and model-b"));
+}
+
+/// A scan whose pages are done, one button of each of `pages` not pressed.
+fn left_open(limit: Option<u32>, pages: &[(&str, &str)]) -> ScanRun {
+    let mut scan = ScanRun::api_scan(LAB, limit);
+    scan.set_explore(true, false);
+    scan.phase = Phase::Workers;
+    scan.share.start();
+    scan.share.add_worker(1, 1);
+    for (name, label) in pages {
+        let (url, key) = (page(name), shape_of(&page(name)).unwrap());
+        let control = rever_tools_browser::explore_ledger::Control {
+            label: format!("button \"{label}\""),
+            form: None,
+            read_only: false,
+        };
+        scan.share
+            .with(|ledger| ledger.saw(&key, &url, &[control], None));
+    }
+    scan
+}
+
+fn call(name: &str) -> NamedCall {
+    NamedCall {
+        call: name.to_owned(),
+        page: Some(page("cart")),
+    }
+}
+
+/// The kinds of the jobs that are out, in order.
+fn jobs(scan: &ScanRun) -> Vec<&'static str> {
+    let leads = scan.second.given_leads();
+    leads.iter().map(|lead| lead.role().name()).collect()
+}
+
+/// The pages of `scan` are done and its traffic is quiet: what it asks of the app.
+fn round(scan: &mut ScanRun) -> (bool, Vec<ScanAction>) {
+    let mut actions = Vec::new();
+    let goes_on = scan.second_round(&mut actions);
+    (goes_on, actions)
+}
+
+#[test]
+fn what_the_pages_left_open_goes_out_while_the_scripts_are_read() {
+    let mut scan = left_open(None, &[("cart", "Share"), ("team", "Invite")]);
+    assert_eq!(round(&mut scan), (true, vec![ScanAction::ReadSource]));
+    assert_eq!(jobs(&scan), ["second_look", "second_look"]);
+    // Nothing more until they are read, and then only the calls.
+    assert_eq!(round(&mut scan), (true, vec![]));
+    scan.source_read(vec![call("GET /api/a")]);
+    assert_eq!(round(&mut scan), (true, vec![]));
+    let last = scan.second.given_leads().pop();
+    assert_eq!((last, jobs(&scan).len()), (Some(calls(&["GET /api/a"])), 3));
+    // The next round reads the scripts again, and ends the scan when nothing is open.
+    scan.queue.clear();
+    scan.second_round_jobs(Vec::new());
+    assert_eq!(round(&mut scan), (true, vec![ScanAction::ReadSource]));
+    scan.source_read(vec![call("GET /api/a")]);
+    assert_eq!(round(&mut scan), (false, vec![]));
+}
+
+#[test]
+fn a_page_limit_waits_for_the_calls_when_it_could_cut_a_lead() {
+    let left = [("cart", "Share"), ("team", "Invite")];
+    // A quarter of eight is room for both whatever the scripts name.
+    for (limit, out) in [(8, 2), (4, 0)] {
+        let mut scan = left_open(Some(limit), &left);
+        assert_eq!(round(&mut scan), (true, vec![ScanAction::ReadSource]));
+        assert_eq!(jobs(&scan).len(), out, "{limit}");
+        let named = (0..5 * limit).map(|n| call(&format!("GET /api/n{n}")));
+        scan.source_read(named.collect());
+        assert!(round(&mut scan).0);
+        // The same are out in the end as when all of them were known at once.
+        let mut kinds = jobs(&scan);
+        kinds.sort_unstable();
+        assert_eq!(kinds.len(), limit as usize);
+        let of_ledger = scan.second.given_leads().into_iter();
+        let of_ledger = of_ledger.filter(|lead| matches!(lead, Lead::Controls { .. }));
+        assert_eq!(of_ledger.count(), if limit == 8 { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_joined_lead_waits_on_while_the_calls_go_out() {
+    // One page under two addresses.
+    let mut scan = left_open(None, &[("a", "More"), ("a?x=1", "More")]);
+    assert_eq!(round(&mut scan), (true, vec![ScanAction::ReadSource]));
+    assert_eq!(scan.second.given_leads(), [controls("More")]);
+    // The agent is at work when the scripts are read.
+    scan.source_read(vec![call("GET /api/a")]);
+    round(&mut scan);
+    assert_eq!(jobs(&scan).len(), 2);
+    scan.lead_failed(&page("a"), &controls("More"));
+    let open = scan.join_leads(Vec::new());
+    assert_eq!(open, on(&[("a?x=1", controls("More"))]));
+}
+
+/// Whether a pump asks for the scripts while one agent of `scan` works.
+fn reads_ahead(scan: &mut ScanRun) -> bool {
+    let still = Instant::now().checked_sub(QUIET_CAP).unwrap();
+    scan.quiet = Some(Quiet::new(still));
+    scan.pool = vec![look("team")];
+    let actions = scan.pump(&mut |_| Err("no session in a test".to_owned()), &[]);
+    actions.contains(&ScanAction::ReadSource)
+}
+
+#[test]
+fn the_scripts_are_read_beside_the_last_agents_when_no_page_waits() {
+    let mut scan = left_open(None, &[("cart", "Share")]);
+    scan.queue.push_back(Job::new(page("cart")));
+    assert!(!reads_ahead(&mut scan));
+    scan.queue.clear();
+    scan.awaiting_tab.clear();
+    // Once, whether it is answered or not.
+    assert!(reads_ahead(&mut scan) && !reads_ahead(&mut scan));
+    // The agents are done first: what they left goes out, and the scripts are read again
+    // when this reading ended. A session of it that runs is not cut off.
+    scan.pool.clear();
+    assert_eq!(round(&mut scan), (true, vec![]));
+    assert_eq!(jobs(&scan), ["second_look"]);
+    let named = rever_analysis::source_scan::SourceEndpoint {
+        method: "GET".to_owned(),
+        url: "/api/a".to_owned(),
+        script: page("app.js"),
+        ..Default::default()
+    };
+    let answers = Answers {
+        calls: vec![named.clone()],
+        named: vec![call("GET /api/static")],
+        ..Answers::default()
+    };
+    scan.analysts_ended("Source analyst", answers);
+    assert_eq!(scan.calls_ahead(), [named]);
+    assert_eq!(round(&mut scan), (true, vec![ScanAction::ReadSource]));
+    assert_eq!(jobs(&scan).len(), 1);
+}
+
+#[test]
+fn a_page_that_loads_lets_the_scripts_be_read_ahead_again() {
+    let mut scan = left_open(None, &[]);
+    assert!(reads_ahead(&mut scan));
+    scan.analysts_ended("Source analyst", Answers::default());
+    assert!(!reads_ahead(&mut scan));
+    scan.tab_opened(&page("cart"), Some(1));
+    assert!(reads_ahead(&mut scan));
+}
+
+#[test]
+fn the_readers_of_the_report_begin_beside_the_last_agents_of_a_round() {
+    let mut scan = left_open(None, &[]);
+    let asks = |scan: &mut ScanRun| {
+        let still = Instant::now().checked_sub(QUIET_CAP).unwrap();
+        scan.quiet = Some(Quiet::new(still));
+        scan.pool = vec![look("team")];
+        scan.pump(&mut |_| Err("no session in a test".to_owned()), &[])
+    };
+    let read = |scan: &mut ScanRun, who| scan.analysts_ended(who, Answers::default());
+    assert_eq!(asks(&mut scan), [ScanAction::ReadSource]);
+    read(&mut scan, "Source analyst");
+    // The explorers find the most of what the report is about.
+    assert_eq!(asks(&mut scan), []);
+    scan.note_given(&on(&[("team", controls("More"))]));
+    assert_eq!(asks(&mut scan), [ScanAction::ReadResults]);
+    assert_eq!(asks(&mut scan), []);
+    // A page that loads can bring more, and is waited for by the scripts first.
+    read(&mut scan, "Analysts");
+    scan.tab_opened(&page("cart"), Some(1));
+    assert_eq!(asks(&mut scan), [ScanAction::ReadSource]);
+    assert_eq!(asks(&mut scan), []);
+    read(&mut scan, "Source analyst");
+    assert_eq!(asks(&mut scan), [ScanAction::ReadResults]);
+}
+
+#[test]
+fn a_full_scan_reads_nothing_beside_its_agents() {
+    for (agents, reads) in [(1, false), (2, true)] {
+        let mut scan = left_open(None, &[]);
+        scan.set_agents(Some(agents));
+        scan.set_explore(true, false);
+        assert_eq!(reads_ahead(&mut scan), reads, "{agents}");
+    }
+}
+
+#[test]
+fn a_call_a_page_made_after_a_script_named_it_is_not_in_the_report() {
+    let mut scan = left_open(None, &[]);
+    let named = |url: &str| rever_analysis::source_scan::SourceEndpoint {
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        script: page("app.js"),
+        ..Default::default()
+    };
+    let answers = Answers {
+        calls: vec![named("/api/one"), named("/api/two")],
+        ..Answers::default()
+    };
+    scan.analysts_ended("Source analyst", answers);
+    let row = StoredRequest {
+        request_id: "r1".to_owned(),
+        url: page("api/one"),
+        method: "GET".to_owned(),
+        status: Some(200),
+        resource_type: "Fetch".to_owned(),
+        started_at: scan.since_ms + 1,
+        ..StoredRequest::default()
+    };
+    let capture = scan.capture.clone();
+    capture.lock().unwrap().map.observe(&row, &mut Vec::new());
+    scan.start_report();
+    let left: Vec<&str> = scan.analysis.calls.iter().map(|call| &*call.url).collect();
+    assert_eq!(left, ["/api/two"]);
 }

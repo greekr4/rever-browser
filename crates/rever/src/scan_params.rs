@@ -11,12 +11,10 @@
 //! shows its type only. A key of a JSON map that looks like data is written `{key}`.
 
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, Arrival, EndpointMap};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
-use rever_analysis::endpoint_template::is_id;
 use rever_api_export::capture::is_api_call;
 use rever_cli_spec::cli_spec::CliCommand;
 pub(crate) use rever_cli_spec::field_name::key_segment;
@@ -24,7 +22,7 @@ use rever_cli_spec::field_name::{is_uuid, long_hex};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::{CallKind, call_kind, http_address};
 use rever_core::secret_scan::{is_sensitive_field, is_sign_in_key};
-use rever_core::traffic::{StoredRequest, TrafficStore, file_ending};
+use rever_core::traffic::{StoredRequest, TrafficStore};
 use rever_scan_report::{EndpointRow, Table};
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
@@ -148,54 +146,6 @@ pub(crate) fn scan_row(row: &StoredRequest, since: u64, tabs: &HashSet<u64>) -> 
     row.started_at >= since && row.tab_id.is_some_and(|tab| tabs.contains(&tab))
 }
 
-/// The ending of a path segment `<id>.json` or `<id>.csv`, for the ids the shelf makes
-/// `{id0}.json` of. A name that only starts like a UUID (`20261223-1200-daily.json`) is
-/// none.
-fn file_of_id(segment: &str) -> Option<&str> {
-    let ending = file_ending(segment);
-    let id = segment.strip_suffix(ending)?;
-    let uuid = id.len() == 36 && id.split('-').count() == 5;
-    (!ending.is_empty() && !id.is_empty() && is_id(id) && (uuid || !id.contains('-')))
-        .then_some(ending)
-}
-
-/// `row` for the map of a scan, with `<id>.json` in its path written `:id.json`. The map
-/// itself would keep a row for each `<number>.json`. A copy has only the fields the map
-/// reads.
-pub(crate) fn map_row(row: &StoredRequest) -> Cow<'_, StoredRequest> {
-    let url = row.url.split(['?', '#']).next().unwrap_or_default();
-    // The host stands behind `scheme://` and is no segment of the path: `1688.com`.
-    let ending = |(at, segment)| file_of_id(segment).filter(|_| at > 2);
-    if !url
-        .split('/')
-        .enumerate()
-        .any(|part| ending(part).is_some())
-    {
-        return Cow::Borrowed(row);
-    }
-    let segments: Vec<Cow<str>> = url
-        .split('/')
-        .enumerate()
-        .map(|part| match ending(part) {
-            Some(ending) => format!(":id{ending}").into(),
-            None => part.1.into(),
-        })
-        .collect();
-    Cow::Owned(StoredRequest {
-        request_id: row.request_id.clone(),
-        method: row.method.clone(),
-        url: segments.join("/"),
-        resource_type: row.resource_type.clone(),
-        mime_type: row.mime_type.clone(),
-        request_headers: row.request_headers.clone(),
-        response_headers: row.response_headers.clone(),
-        status: row.status,
-        tab_id: row.tab_id,
-        started_at: row.started_at,
-        ..StoredRequest::default()
-    })
-}
-
 /// Per-scan budget for retained rows. Charge for the row, its strings and header
 /// entries, not just bodies. Never copy a stack or a binary response.
 const KEEP_BYTES: usize = 8 * 1024 * 1024;
@@ -209,6 +159,8 @@ pub(crate) struct ScanCapture {
     /// First sightings evicted between UI updates. No request bodies or headers.
     pending: Vec<Arrival>,
     kept: KeptCalls,
+    /// For the machine checks of a Red Team scan, which read only what the store has.
+    pub gone: crate::scan::GoneCalls,
     active: bool,
 }
 
@@ -219,6 +171,7 @@ impl Default for ScanCapture {
             tabs: HashSet::new(),
             pending: Vec::new(),
             kept: KeptCalls::default(),
+            gone: crate::scan::GoneCalls::default(),
             active: false,
         }
     }
@@ -241,13 +194,17 @@ impl ScanCapture {
             if !capture.active {
                 return;
             }
-            let eligible = scan_row(&row, since, &capture.tabs) && is_api_call(&row);
+            let of_scan = scan_row(&row, since, &capture.tabs);
+            let eligible = of_scan && is_api_call(&row);
+            if leaving && of_scan && purpose == crate::scan::ScanPurpose::RedTeam {
+                capture.gone.add(&row);
+            }
             if leaving {
                 if eligible {
                     let Self { map, pending, .. } = &mut *capture;
                     let before = map.entries().len();
                     let queued = pending.len();
-                    map.observe(&map_row(&row), pending);
+                    map.observe(&row, pending);
                     if map.entries().len() == before {
                         pending.truncate(queued);
                     }
@@ -266,7 +223,7 @@ impl ScanCapture {
         if self.active {
             for row in rows.iter().rev() {
                 if scan_row(row, since, &self.tabs) && is_api_call(row) {
-                    self.map.observe(&map_row(row), &mut arrivals);
+                    self.map.observe(row, &mut arrivals);
                 }
             }
         }
@@ -275,7 +232,12 @@ impl ScanCapture {
 
     /// Count `row` whatever tab sent it, and when.
     pub(crate) fn take_in(&mut self, row: &StoredRequest) {
-        self.map.observe(&map_row(row), &mut Vec::new());
+        self.map.observe(row, &mut Vec::new());
+    }
+
+    /// What left the traffic so far. The scan goes on.
+    pub(crate) fn kept(&self) -> KeptCalls {
+        self.kept.clone()
     }
 
     pub(crate) fn finish(&mut self) -> KeptCalls {
@@ -285,12 +247,13 @@ impl ScanCapture {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct KeptCalls {
     rows: std::collections::VecDeque<Sample>,
     bytes: usize,
 }
 
+#[derive(Clone)]
 struct Sample {
     group: u64,
     size: usize,
@@ -305,7 +268,7 @@ impl KeptCalls {
         if hidden_endpoint(kind_of(&row), &row.method, &row.url) {
             return;
         }
-        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&map_row(&row)) else {
+        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(&row) else {
             return;
         };
         // Group ids before a shelf command exists. Final assignment uses the
@@ -449,6 +412,7 @@ impl KeptCalls {
                 let saved = kept.remove(i);
                 if row.request_post_data.is_none() && saved.request_post_data.is_some() {
                     copy.request_post_data = saved.request_post_data;
+                    copy.request_post_data_base64 = saved.request_post_data_base64;
                     copy.request_post_data_truncated = saved.request_post_data_truncated;
                 }
                 if row.response_body.is_none() && saved.response_body.is_some() {
@@ -522,6 +486,7 @@ fn copy_metadata(row: &StoredRequest, budget: &mut usize) -> Option<StoredReques
         mime_type: row.mime_type.clone(),
         request_headers: row.request_headers.clone(),
         response_headers: row.response_headers.clone(),
+        request_post_data_base64: row.request_post_data_base64,
         request_post_data_truncated: row.request_post_data_truncated,
         response_body_truncated: row.response_body_truncated,
         ..Default::default()
@@ -742,11 +707,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
                 ));
             }
         }
-        match call
-            .request_post_data
-            .as_deref()
-            .filter(|body| !body.is_empty())
-        {
+        match call.request_text().filter(|body| !body.is_empty()) {
             None if call.request_post_data_truncated == Some(true) => out.cut_bodies += 1,
             None => {}
             Some(body)
@@ -754,7 +715,7 @@ pub(crate) fn params(endpoint: &ShelfEndpoint, calls: &[&StoredRequest]) -> Para
             {
                 out.cut_bodies += 1
             }
-            Some(body) => match read_body(body, content_type(call).as_deref()) {
+            Some(body) => match read_body(&body, content_type(call).as_deref()) {
                 Some(fields) => {
                     bodies += 1;
                     sent.extend(
@@ -1987,38 +1948,6 @@ mod tests {
             "the Red Team report"
         );
         assert!(red_team.endpoints.iter().all(|row| row.shelf.is_some()));
-    }
-
-    #[test]
-    fn the_map_of_a_scan_gets_the_ending_of_an_id_and_no_name() {
-        let id = "9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8";
-        let mapped = |path: &str| {
-            let row = StoredRequest {
-                url: format!("{BASE}{path}"),
-                ..Default::default()
-            };
-            map_row(&row).url.strip_prefix(BASE).unwrap().to_owned()
-        };
-        assert_eq!(mapped(&format!("/a/{id}.json/b?c=1")), "/a/:id.json/b");
-        assert_eq!(mapped("/users/12.JSON"), "/users/:id.JSON");
-        for path in [
-            &format!("/a/{id}"),
-            // A name that starts like a UUID. The shelf holds it as a name too.
-            "/reports/20261223-1200-daily.json",
-            &format!("/a/{id}.en.json"),
-            "/a/12.aGVsbG8gc2VjcmV0c2ln",
-            "/config.json?v=1",
-            "/.json",
-            "/",
-        ] {
-            assert_eq!(mapped(path), path);
-        }
-        // A host that reads like an id with an ending.
-        let row = StoredRequest {
-            url: "https://1688.com/a/12.json".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(map_row(&row).url, "https://1688.com/a/:id.json");
     }
 
     /// `/posts/<id>` and `/posts/<id>.json` are two endpoints, and the numbers of one

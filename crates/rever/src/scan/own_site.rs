@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rever_core::address::normalize_address;
-use rever_core::traffic::{Headers, StoredRequest};
+use rever_core::traffic::{Headers, LetGo, StoredRequest};
 use rever_scan_report::Table;
 use rever_scope::fence::{
     self, OwnSiteScan, OwnWrite, ToolWrite, is_loopback_host, is_read, is_verified_owned_host,
@@ -300,12 +300,19 @@ impl ScanRun {
     /// Keep `row` for the report when a page of this scan sent it to the user's own site
     /// and it may have changed something there.
     pub fn note_sent(&mut self, row: &StoredRequest) {
-        let body = row.request_post_data.as_deref();
-        let reads = is_read(&row.method) || body.is_some_and(own_send::is_graphql_query);
-        if row.started_at < self.started_ms || !self.asked_about(&row.url) || reads {
+        // One a rule let go tells what it carries when the engine reports it.
+        // The body last: this runs for every row at every look.
+        if matches!(row.let_go, LetGo::OnItsWay(_))
+            || row.started_at < self.started_ms
+            || is_read(&row.method)
+            || !self.asked_about(&row.url)
+            || row
+                .request_text()
+                .is_some_and(|body| own_send::is_graphql_query(&body))
+        {
             return;
         }
-        let held = row.request_id.starts_with(crate::intercept::HOOK_ID);
+        let held = row.kept_back();
         if held && fence::takes_many_operations(&row.url) {
             self.log_once(Lang::En.t("scan.log.ownOperations").to_owned());
         }
@@ -369,7 +376,7 @@ fn own_escalate_prompt(target: &str) -> String {
 }
 
 /// [`SEND_RULE`] for a scan that may send forms.
-const OWN_SEND_RULE: &str = "submit=true는 검색창에서만 쓴다. 폼은 끝까지 채운 뒤 그 폼의 단추를 눌러 한 번씩 보낸다. 사용자가 이 사이트에 폼을 보내도 된다고 했다. 머리말과 꼬리말처럼 여러 페이지에 똑같이 나오는 폼의 단추에 (pressed on ...) 표시가 있으면 이미 보낸 폼이니 다시 보내지 않는다. 메시지와 메일과 문의와 초대처럼 사람에게 가는 것은 보내지 않는다. 결제와 주문과 구매와 삭제와 탈퇴와 로그아웃은 누르지 않는다.";
+const OWN_SEND_RULE: &str = "submit=true는 검색창과 옆에 단추가 없는 빈 한 줄 입력칸에서만 쓴다. 폼은 끝까지 채운 뒤 그 폼의 단추를 눌러 한 번씩 보낸다. 사용자가 이 사이트에 폼을 보내도 된다고 했다. 머리말과 꼬리말처럼 여러 페이지에 똑같이 나오는 폼의 단추에 (pressed on ...) 표시가 있으면 이미 보낸 폼이니 다시 보내지 않는다. 메시지와 메일과 문의와 초대처럼 사람에게 가는 것은 보내지 않는다. 결제와 주문과 구매와 삭제와 탈퇴와 로그아웃은 누르지 않는다.";
 
 /// The part of [`OWN_SEND_RULE`] about a form that stands on several pages.
 const SENT_BEFORE: &str = " 머리말과 꼬리말처럼 여러 페이지에 똑같이 나오는 폼의 단추에 (pressed on ...) 표시가 있으면 이미 보낸 폼이니 다시 보내지 않는다.";
@@ -429,8 +436,8 @@ impl Sent {
         };
         let known = self.seen.insert(row.request_id.clone(), write).is_some();
         // What the user sent while they held the tab is not the scan's.
-        let body = row.request_post_data.as_deref();
-        if known || row.user_held || body.is_some_and(own_send::is_graphql_query) {
+        let query = |body: Cow<'_, str>| own_send::is_graphql_query(&body);
+        if known || row.user_held || row.request_text().is_some_and(query) {
             return;
         }
         self.list(SentRequest {
@@ -564,9 +571,8 @@ fn operation_of(row: &StoredRequest) -> String {
     });
     action.unwrap_or_else(|| {
         let body = row
-            .request_post_data
-            .as_deref()
-            .and_then(|body| serde_json::from_str::<Value>(body).ok());
+            .request_text()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok());
         url::Url::parse(&row.url)
             .map(|url| super::novelty::operation(&url, body.as_ref()))
             .unwrap_or_default()
@@ -1288,7 +1294,7 @@ mod tests {
         }
         let send = |method: &str, path: &str| {
             let url = format!("{OWN}{path}");
-            own_send::admit(&own_send::Outgoing::new::<str>(method, url, [], None))
+            own_send::admit(own_send::Outgoing::new::<str>(method, url, [], None))
         };
         send("POST", "api/search").unwrap().answered(500);
         send("PUT", "api/notes/7").unwrap();

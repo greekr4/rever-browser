@@ -144,13 +144,19 @@ tool!(
             replace_body: Some(text.clone()),
         };
         let id = rule.id.clone();
-        ctx.state::<InterceptState>().add_rule(rule).await?;
+        let state = ctx.state::<InterceptState>();
+        let note = state.note_on(&rule);
+        state.add_rule(rule).await?;
         ctx.state::<Overrides>().ids().insert(id.clone());
-        Ok(crate::pretty(&json!({
+        let mut answer = json!({
             "id": id,
             "urlPattern": url_pattern,
             "bytes": text.encode_utf16().count(),
-        })))
+        });
+        if let Some(note) = note {
+            answer["note"] = json!(note);
+        }
+        Ok(crate::pretty(&answer))
     }
 );
 
@@ -422,7 +428,7 @@ mod tests {
         let id = added["id"].as_str().unwrap();
 
         let rule = state
-            .matching_rule("https://a.test/static/main.js")
+            .matching_rule("https://a.test/static/main.js", Stage::Request)
             .unwrap();
         assert_eq!((rule.mode, rule.stage), (Mode::Modify, Stage::Request));
         assert_eq!(rule.replace_body.as_deref(), Some("한글 ok"));
@@ -436,6 +442,9 @@ mod tests {
             call(&OverrideRemove, &ctx, json!({ "id": id })).await,
             Ok(format!("removed {id}"))
         );
+        // A type no header can carry is not said to be set.
+        let args = json!({ "urlPattern": "*", "body": "x", "mimeType": "text/a\nb" });
+        assert!(call(&OverrideAdd, &ctx, args).await.is_err());
         assert!(state.rules().is_empty());
         assert_eq!(
             call(&OverrideRemove, &ctx, json!({ "id": id })).await,

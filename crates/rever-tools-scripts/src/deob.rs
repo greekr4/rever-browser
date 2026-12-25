@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rever_analysis::script_analysis::run_webcrack;
+use rever_analysis::script_analysis::{is_cut, run_webcrack};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err};
 use serde::Serialize;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::Args;
 use crate::js::{JS_SPACE, is_js_space, utf16_len, utf16_slice};
-use crate::{ok_pretty, traffic};
+use crate::{mark_cut, ok_pretty, traffic};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DetectResult {
@@ -111,10 +111,10 @@ pub fn detect(src: &str) -> DetectResult {
     }
 }
 
-/// The URL and body of a captured request; an unknown id and an empty body
-/// are the same error. A caller outside the app is refused one captured while
+/// The URL and body of a captured request and whether the body is only its start; an
+/// unknown id and an empty body are the same error. A caller outside the app is refused one captured while
 /// the user held the tab, as the control server refuses it.
-fn captured(ctx: &ToolContext, request_id: &str) -> Result<(String, String), String> {
+fn captured(ctx: &ToolContext, request_id: &str) -> Result<(String, String, bool), String> {
     let store = traffic(ctx);
     if store.get(request_id).is_some_and(|r| r.user_held) && rever_tools_api::caller::is_external()
     {
@@ -124,7 +124,7 @@ fn captured(ctx: &ToolContext, request_id: &str) -> Result<(String, String), Str
         .get(request_id)
         .and_then(|r| {
             let body = r.response_body.as_deref().filter(|b| !b.is_empty())?;
-            Some((r.url.clone(), body.to_owned()))
+            Some((r.url.clone(), body.to_owned(), is_cut(r)))
         })
         .ok_or_else(|| format!("no body for {request_id}"))
 }
@@ -153,19 +153,23 @@ impl Tool for DeobDetect {
 
 fn deob_detect(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("deob_detect", args)?;
-    let (url, src) = captured(ctx, args.str("requestId")?)?;
+    let (url, src, cut) = captured(ctx, args.str("requestId")?)?;
     let DetectResult {
         packer,
         confidence,
         evidence,
     } = detect(&src);
-    Ok(ok_pretty(&json!({
+    let mut answer = json!({
         "url": url,
         "bytes": utf16_len(&src),
         "packer": packer,
         "confidence": confidence,
         "evidence": evidence,
-    })))
+    });
+    if cut {
+        mark_cut(&mut answer);
+    }
+    Ok(ok_pretty(&answer))
 }
 
 pub struct DeobAuto;
@@ -207,7 +211,7 @@ fn eval_body(cur: &str) -> Option<&str> {
 
 async fn deob_auto(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("deob_auto", args)?;
-    let (url, src) = captured(ctx, args.str("requestId")?)?;
+    let (url, src, cut) = captured(ctx, args.str("requestId")?)?;
     let det = detect(&src);
     let mut steps = Vec::new();
     let mut cur = src;
@@ -262,13 +266,17 @@ async fn deob_auto(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String
         cur = body.to_owned();
     }
 
-    Ok(ok_pretty(&json!({
+    let mut answer = json!({
         "url": url,
         "detected": det,
         "steps": steps,
         "finalBytes": utf16_len(&cur),
         "preview": utf16_slice(&cur, 0, 2000),
-    })))
+    });
+    if cut {
+        mark_cut(&mut answer);
+    }
+    Ok(ok_pretty(&answer))
 }
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -304,6 +312,26 @@ mod tests {
             None => String::new(),
         };
         (result.is_error, text)
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_a_cut_script_says_so() {
+        let ctx = context("s1", "eval(function(p,a,c,k,e,d){}");
+        let args = json!({ "requestId": "s1" });
+        for cut in [false, true] {
+            let patch = RequestPatch {
+                request_id: "s1".into(),
+                response_body_truncated: cut.then_some(true),
+                ..RequestPatch::default()
+            };
+            traffic(&ctx).upsert(patch, 2);
+            let (_, detected) = call(DeobDetect, &ctx, args.clone()).await;
+            let (_, unpacked) = call(DeobAuto, &ctx, args.clone()).await;
+            for answer in [detected, unpacked] {
+                assert_eq!(answer.contains("\"truncated\": true"), cut, "{answer}");
+                assert_eq!(answer.contains("only the first 8 MiB"), cut, "{answer}");
+            }
+        }
     }
 
     #[test]

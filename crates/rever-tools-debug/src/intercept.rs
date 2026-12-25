@@ -9,9 +9,13 @@
 
 use std::collections::BTreeMap;
 
+use rever_core::secret_scan::{
+    is_credential_header, is_secret_named_header, mask, mask_body_secrets,
+};
 use rever_core::traffic::Headers;
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -22,9 +26,9 @@ use rever_formats::intercept_match::{
     CompiledRule, HasUrlPattern, compile_rules, find_matching_rule,
 };
 use rever_scope::fence::is_verified_owned_host;
-use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_scope::own_send::{Admitted, Outgoing, added_header_refusal, admit};
 use rever_scope::scope::{same_origin, same_site, scope_block_for_url};
-use rever_tools_api::caller::is_scans;
+use rever_tools_api::caller::{is_external, is_scans};
 use rever_tools_api::tool::{BoxFuture, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::{ResultStore, merge_replay_headers};
 use serde::de::DeserializeOwned;
@@ -85,6 +89,9 @@ impl HasUrlPattern for InterceptRule {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PausedRequest {
+    /// Whether the request waits to go out, or its answer to come in.
+    #[serde(skip)]
+    pub stage: Stage,
     pub request_id: String,
     pub url: String,
     pub method: String,
@@ -206,9 +213,26 @@ impl InterceptState {
         (out, rules)
     }
 
-    /// The first rule whose pattern matches the whole of `url`.
-    pub fn matching_rule(&self, url: &str) -> Option<InterceptRule> {
-        find_matching_rule(&lock(&self.rules), url).cloned()
+    /// The rule that decides about `url` at `stage`: the first one of that stage whose
+    /// pattern matches the whole of it. A log rule changes nothing, so it hides no other.
+    pub fn matching_rule(&self, url: &str, stage: Stage) -> Option<InterceptRule> {
+        let rules = lock(&self.rules);
+        let deciding = rules
+            .iter()
+            .filter(|compiled| compiled.rule.stage == stage && compiled.rule.mode != Mode::Log);
+        find_matching_rule(deciding, url).cloned()
+    }
+
+    /// What the tool that adds `rule` says about an earlier rule that keeps it from the
+    /// URLs both match.
+    pub fn note_on(&self, rule: &InterceptRule) -> Option<String> {
+        let first = self.matching_rule(&rule.url_pattern, rule.stage)?;
+        (rule.mode != Mode::Log).then(|| {
+            format!(
+                "rule {} ({}) came first and decides about every URL that both match",
+                first.id, first.url_pattern
+            )
+        })
     }
 
     pub fn pending(&self) -> Vec<PausedRequest> {
@@ -231,11 +255,6 @@ impl InterceptState {
         lock(&self.pending).retain(|held| held.request_id != request_id);
     }
 
-    /// The page went away: nothing it paused can be answered any more.
-    pub fn clear_pending(&self) {
-        lock(&self.pending).clear();
-    }
-
     pub fn set_engine(&self, engine: Arc<dyn InterceptEngine>) {
         *lock(&self.engine) = Some(engine);
     }
@@ -250,6 +269,7 @@ impl InterceptState {
     /// list (local overrides). A rule the engine cannot serve is taken back out
     /// and the engine's error returned.
     pub async fn add_rule(&self, rule: InterceptRule) -> Result<(), String> {
+        rule.check()?;
         let id = rule.id.clone();
         let (_, rules) = self.update_rules(|rules| rules.push(rule));
         let applied = self.engine().apply_rules(&rules).await;
@@ -274,11 +294,30 @@ impl InterceptState {
 
     /// Re-apply the rules to the page, as `applyFetchIntercept` did: nothing to
     /// do without a page, and a failure is not the tool's failure — the rule
-    /// change itself has happened.
+    /// change itself has happened. What the rules hold no more is let go.
     async fn apply(&self, rules: &[InterceptRule]) {
         let engine = self.engine();
-        if engine.has_target() {
-            let _ = engine.apply_rules(rules).await;
+        if !engine.has_target() {
+            return;
+        }
+        let _ = engine.apply_rules(rules).await;
+        for held in self.pending() {
+            // By the rules as they are now: another call may have changed them.
+            let rule = self.matching_rule(&held.url, held.stage);
+            let id = held.request_id;
+            // An error says that somebody decided on it in the meantime.
+            let _ = match rule.map(|rule| (rule.mode, rule.replace_body)) {
+                Some((Mode::Modify, None)) => continue,
+                Some((Mode::Block, _)) => engine.fail_request(&id, "BlockedByClient").await,
+                _ => {
+                    let as_it_was = ContinueRequest {
+                        request_id: id.clone(),
+                        ..ContinueRequest::default()
+                    };
+                    engine.continue_request(&as_it_was).await
+                }
+            };
+            self.release(&id);
         }
     }
 }
@@ -291,6 +330,46 @@ fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Option<T> {
 /// JavaScript truthiness of an optional string: absent and "" both mean "leave it".
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
+}
+
+impl InterceptRule {
+    /// Refuses what the engine would not do without a word.
+    fn check(&self) -> Result<(), String> {
+        let given = self.modify_headers.iter().flatten();
+        check_headers(given.map(|(name, value)| (name.as_str(), value.as_str())))?;
+        let headers = self.modify_headers.as_ref().is_some_and(|h| !h.is_empty());
+        match (self.mode, self.stage, &self.replace_body) {
+            (Mode::Modify, Stage::Request, None) if headers => Err(
+                "at the stage Request modifyHeaders are the headers of the answer in replaceBody, and there is none. To change the request itself leave them out and give them to intercept_continue. To change the response take the stage Response".to_owned(),
+            ),
+            (Mode::Modify, ..) => Ok(()),
+            (_, _, body) if headers || body.is_some() => {
+                Err("modifyHeaders and replaceBody need the mode modify".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The names and values of a tool's header list.
+fn given_headers(headers: &Option<Vec<HeaderEntry>>) -> impl Iterator<Item = (&str, &str)> {
+    let given = headers.iter().flatten();
+    given.map(|header| (header.name.as_str(), header.value.as_str()))
+}
+
+/// Refuses a header the engine would leave out without a word: one HTTP cannot carry.
+fn check_headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+    for (name, value) in headers {
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!("\"{name}\" is not a header name"));
+        }
+        if HeaderValue::from_str(value).is_err() {
+            return Err(format!(
+                "the value of the header {name} has characters a header cannot carry"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn header_list_schema(description: &str) -> Value {
@@ -320,7 +399,7 @@ tool!(
     InterceptAdd,
     ToolDef::new(
         "intercept_add",
-        "Add a network intercept rule. mode=log: auto-continues and records; mode=block: cancels the request; mode=modify: holds the request for manual intercept_continue/fulfill/fail.",
+        "Add a network intercept rule. mode=log: auto-continues and records; mode=block: cancels the request; mode=modify: holds the request for manual intercept_continue/fulfill/fail. The first block or modify rule of a stage that matches a URL decides. What nobody decides on goes on unchanged after a minute. A held request also goes on unchanged when its rule is removed, unless another rule matches it.",
         schema(
             json!({
                 "urlPattern": {
@@ -370,14 +449,20 @@ tool!(
             modify_headers,
             replace_body: text(args, "replaceBody").map(str::to_owned),
         };
+        rule.check()?;
+        let note = state.note_on(&rule);
         let (_, rules) = state.update_rules(|rules| rules.push(rule.clone()));
         state.apply(&rules).await;
-        Ok(pretty(&json!({
+        let mut answer = json!({
             "id": rule.id,
             "urlPattern": rule.url_pattern,
             "mode": rule.mode,
             "stage": rule.stage
-        })))
+        });
+        if let Some(note) = note {
+            answer["note"] = json!(note);
+        }
+        Ok(pretty(&answer))
     }
 );
 
@@ -388,8 +473,27 @@ tool!(
         "List all active intercept rules.",
         no_args()
     ),
-    |ctx, _args| { Ok(pretty(&ctx.state::<InterceptState>().rules())) }
+    |ctx, _args| {
+        let mut rules = ctx.state::<InterceptState>().rules();
+        if is_external() {
+            rules.iter_mut().for_each(mask_rule);
+        }
+        Ok(pretty(&rules))
+    }
 );
+
+/// `rule` as a caller outside the app may read it, whoever added it: the headers it sets
+/// and the body it sends as `get_request` shows those of a request.
+fn mask_rule(rule: &mut InterceptRule) {
+    for (name, value) in rule.modify_headers.iter_mut().flatten() {
+        if is_credential_header(name) || is_secret_named_header(name) {
+            *value = mask(value);
+        }
+    }
+    if let Some(body) = &mut rule.replace_body {
+        *body = mask_body_secrets(body).into_owned();
+    }
+}
 
 tool!(
     InterceptRemove,
@@ -477,6 +581,17 @@ tool!(
             url: non_empty(url).map(str::to_owned),
             method: non_empty(text(args, "method")).map(str::to_owned),
         };
+        check_headers(given_headers(&request.headers))?;
+        let held = state.pending().into_iter();
+        if let Some(held) = held
+            .filter(|_| is_scans())
+            .find(|r| r.request_id == request_id)
+        {
+            let given = given_headers(&request.headers);
+            if let Some(refusal) = added_header_refusal(&held.method, &held.url, given) {
+                return Err(refusal);
+            }
+        }
         engine.continue_request(&request).await?;
         state.release(request_id);
         Ok(format!("continued {request_id}"))
@@ -520,6 +635,11 @@ tool!(
             response_headers: arg(args, "headers"),
             body: non_empty(text(args, "body")).map(|body| BASE64.encode(body)),
         };
+        let status = u16::try_from(response_code).ok();
+        if status.is_none_or(|status| reqwest::StatusCode::from_u16(status).is_err()) {
+            return Err(format!("{response_code} is not an HTTP status"));
+        }
+        check_headers(given_headers(&request.response_headers))?;
         engine.fulfill_request(&request).await?;
         state.release(request_id);
         Ok(format!("fulfilled {request_id} with {response_code}"))
@@ -607,9 +727,10 @@ tool!(
         let Some(mut entry) = entry else {
             return Err(format!("unknown requestId: {request_id}"));
         };
-        // A captured body is stored as text, so neither that text nor a new body is in
-        // the encoding the capture names. One given in the overrides is sent.
-        if let Some(captured) = entry.request_headers.as_mut() {
+        // A text is not in the encoding the capture names, whether it was captured or is
+        // new. The bytes of a captured body are. One given in the overrides is sent.
+        let as_sent = overrides.body.is_none() && entry.request_post_data_base64 == Some(true);
+        if let Some(captured) = entry.request_headers.as_mut().filter(|_| !as_sent) {
             captured.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
         }
         let url = overrides.url.as_deref().unwrap_or(&entry.url);
@@ -661,24 +782,37 @@ tool!(
         } else {
             "GET"
         });
-        let sent_body = overrides
+        let captured_body = entry.request_bytes().filter(|_| carry);
+        let sent_bytes = overrides
             .body
             .as_deref()
-            .or(entry.request_post_data.as_deref().filter(|_| carry))
-            .unwrap_or("");
+            .map(str::as_bytes)
+            .or(captured_body.as_deref())
+            .unwrap_or_default();
+        // To read: what goes out are the bytes.
+        let sent_body = String::from_utf8_lossy(sent_bytes);
         let admitted = if is_scans() {
-            admit(&Outgoing::new(sent_method, url, &headers, Some(sent_body)))?
+            admit(Outgoing::new(sent_method, url, &headers, Some(&sent_body)))?
         } else {
             Admitted::default()
         };
-        let response = node_fetch(url, sent_method, &headers, sent_body, external).await?;
+        let response = node_fetch(
+            url,
+            sent_method,
+            &headers,
+            sent_bytes,
+            external,
+            &admitted,
+            REPLAY_LIMITS,
+        )
+        .await?;
         admitted.answered(response.status);
         let body_chars = response.body.encode_utf16().count();
         let kept = utf16_prefix(&response.body, REPLAY_KEPT_CHARS);
         // `pretty` masks the body it prints for an outside caller. The rest is read
         // through another tool, so it has to be masked before the cut.
         let full = if external && body_chars > REPLAY_BODY_CHARS {
-            rever_core::secret_scan::mask_body_secrets(kept)
+            mask_body_secrets(kept)
         } else {
             kept.into()
         };
@@ -686,9 +820,9 @@ tool!(
         let truncated = body.len() < full.len();
         // The echo masks secrets for an outside caller, as get_request shows the body.
         let shown_body = if external {
-            rever_core::secret_scan::mask_body_secrets(sent_body)
+            mask_body_secrets(&sent_body)
         } else {
-            sent_body.into()
+            (&*sent_body).into()
         };
         let mut answer = json!({
             "status": response.status,
@@ -759,20 +893,50 @@ fn is_token(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
+/// When a replay ends without its whole answer.
+#[derive(Clone, Copy)]
+struct ReplayLimits {
+    /// The server sent nothing for so long, before its answer or in the body.
+    silence: Duration,
+    /// From the connection to the last byte. A slow answer may take longer than `silence`.
+    /// But a call goes on when its agent is stopped, so an endless one has to end here.
+    total: Duration,
+}
+
+/// After `total` the control client has given up, and nobody waits for the answer.
+const REPLAY_LIMITS: ReplayLimits = ReplayLimits {
+    silence: Duration::from_secs(30),
+    total: Duration::from_secs(600),
+};
+
 /// Sends a request the way Node's `fetch(url, { method, headers, body })` does,
 /// and fails with the message `fetch` rejects with: the agent reads that text.
 /// `same_origin_redirects`: stop at a redirect to another origin and return it, so
 /// the headers of an outside caller's replay never follow it there. A redirect out of
 /// the scope, which a scan sets to its site, is returned to every caller. So is one that
-/// leaves a proven host, by the rule the checks have ([`same_site`]).
+/// leaves a proven host, by the rule the checks have ([`same_site`]). An exchange that
+/// goes past one of the `limits` fails.
 async fn node_fetch(
     url: &str,
     method: &str,
     headers: &Headers,
-    body: &str,
+    body: &[u8],
     same_origin_redirects: bool,
+    admitted: &Admitted,
+    limits: ReplayLimits,
 ) -> Result<Fetched, String> {
     let fetch_failed = || "fetch failed".to_owned();
+    let started = Instant::now();
+    let broke_off = |error: reqwest::Error, what: &str| {
+        let ReplayLimits { silence, total } = limits;
+        if !error.is_timeout() {
+            what.to_owned()
+        } else if started.elapsed() >= total {
+            format!("no full answer within {total:?}")
+        } else {
+            format!("the server sent nothing for {silence:?}")
+        }
+    };
 
     let parsed = reqwest::Url::parse(url).map_err(|_| format!("Failed to parse URL from {url}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -847,12 +1011,14 @@ async fn node_fetch(
             .entry(name)
             .or_insert(HeaderValue::from_static(value));
     }
-    if !body.is_empty() {
+    // fetch names the type of a text only.
+    if !body.is_empty() && std::str::from_utf8(body).is_ok() {
         header_map
             .entry(CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("text/plain;charset=UTF-8"));
     }
 
+    let admitted = admitted.clone();
     let redirects = reqwest::redirect::Policy::custom(move |attempt| {
         let next = attempt.url();
         let leaves = attempt.previous().first().is_some_and(|first| {
@@ -860,7 +1026,7 @@ async fn node_fetch(
                 || (is_verified_owned_host(first.as_str())
                     && !same_site(first.as_str(), next.as_str()))
         });
-        if leaves || scope_block_for_url(Some(next.as_str())).is_some() {
+        if leaves || !admitted.follows(attempt.status().as_u16(), next.as_str()) {
             attempt.stop()
         } else {
             // Node's fetch follows up to 20.
@@ -872,6 +1038,8 @@ async fn node_fetch(
         .redirect(redirects)
         .no_proxy()
         .http1_only()
+        .read_timeout(limits.silence)
+        .timeout(limits.total)
         .build()
         .map_err(|_| fetch_failed())?;
     let mut request = client.request(wire_method, parsed).headers(header_map);
@@ -882,7 +1050,10 @@ async fn node_fetch(
         // send no length at all, and some servers answer 411 to that.
         request = request.header(CONTENT_LENGTH, "0");
     }
-    let response = request.send().await.map_err(|_| fetch_failed())?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| broke_off(error, "fetch failed"))?;
 
     let status = response.status();
     let mut response_headers = BTreeMap::new();
@@ -911,7 +1082,7 @@ async fn node_fetch(
     let bytes = response
         .bytes()
         .await
-        .map_err(|_| "terminated".to_owned())?;
+        .map_err(|error| broke_off(error, "terminated"))?;
     // `Response.text()` decodes UTF-8 and drops a leading byte-order mark.
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     Ok(Fetched {
@@ -1042,6 +1213,7 @@ mod tests {
 
     fn held(id: &str, url: &str) -> PausedRequest {
         PausedRequest {
+            stage: Stage::Request,
             request_id: id.to_owned(),
             url: url.to_owned(),
             method: "POST".to_owned(),
@@ -1148,6 +1320,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn intercept_list_masks_the_login_in_a_rule_for_an_outside_agent() {
+        let context = ToolContext::for_tests();
+        let secrets = [
+            "opaque-bearer-0123456789",
+            "opaque-key-0123456789",
+            "opaque-google-0123456789",
+            "sid=opaque-session-0123",
+            "hunter2-hunter2",
+        ];
+        let args = json!({
+            "urlPattern": "*/orders",
+            "mode": "modify",
+            "modifyHeaders": {
+                "Authorization": format!("Bearer {}", secrets[0]),
+                "X-Api-Key": secrets[1],
+                "x-goog-api-key": secrets[2],
+                "cookie": secrets[3],
+                "x-tenant": "north"
+            },
+            "replaceBody": format!(r#"{{"user":"kim","password":"{}"}}"#, secrets[4])
+        });
+        call(&InterceptAdd, &context, args).await.unwrap();
+        let form = json!({
+            "urlPattern": "*/login",
+            "mode": "modify",
+            "replaceBody": format!("user=kim&password={}", secrets[4])
+        });
+        call(&InterceptAdd, &context, form).await.unwrap();
+
+        let list = || call(&InterceptList, &context, Value::Null);
+        let outside = rever_tools_api::caller::as_external(list()).await.unwrap();
+        for secret in secrets {
+            assert!(!outside.contains(secret), "{outside}");
+        }
+        // What the rules do stays readable.
+        for plain in ["*/orders", "x-goog-api-key", "north", "password", "kim"] {
+            assert!(outside.contains(plain), "{plain}: {outside}");
+        }
+        // The user's own agent reads its rules whole, and the rules send what they held.
+        let own = list().await.unwrap();
+        for secret in secrets {
+            assert!(own.contains(secret), "{own}");
+        }
+    }
+
+    #[tokio::test]
     async fn intercept_remove_deletes_rule_and_reapplies_remaining_rules() {
         let (engine, context) = context(FakeEngine::default());
         let state = context.state::<InterceptState>();
@@ -1174,19 +1392,134 @@ mod tests {
             .unwrap();
         assert_eq!(engine.calls(), ["apply:[*/b@Request]", "apply:[]"]);
         // The removed rule no longer matches anything.
-        assert_eq!(state.matching_rule("https://x.test/a"), None);
+        assert_eq!(
+            state.matching_rule("https://x.test/a", Stage::Request),
+            None
+        );
+    }
+
+    #[test]
+    fn a_log_rule_and_a_rule_of_the_other_stage_hide_no_rule() {
+        let state = InterceptState::default();
+        let response = |id: &str, mode| InterceptRule {
+            stage: Stage::Response,
+            ..rule(id, "*/api/*", mode)
+        };
+        state.set_rules(vec![
+            rule("log", "*", Mode::Log),
+            response("response log", Mode::Log),
+            response("response", Mode::Modify),
+            rule("request", "*/api/*", Mode::Block),
+            rule("late", "*/api/*", Mode::Modify),
+        ]);
+        let decides = |stage| {
+            let rule = state.matching_rule("https://x.test/api/1", stage);
+            rule.map(|rule| rule.id)
+        };
+        assert_eq!(decides(Stage::Request).as_deref(), Some("request"));
+        assert_eq!(decides(Stage::Response).as_deref(), Some("response"));
+        assert_eq!(state.matching_rule("https://x.test/", Stage::Request), None);
+    }
+
+    #[tokio::test]
+    async fn adding_a_rule_names_the_earlier_one_that_decides() {
+        let (_, context) = context(FakeEngine::default());
+        let state = context.state::<InterceptState>();
+        state.set_rules(vec![
+            rule("log", "*", Mode::Log),
+            rule("first", "*/api/*", Mode::Block),
+        ]);
+        let note = async |args: Value| {
+            let added = call(&InterceptAdd, &context, args).await.unwrap();
+            serde_json::from_str::<Value>(&added).unwrap()["note"].clone()
+        };
+        let pattern = "*/api/v1/*";
+        assert_eq!(
+            note(json!({ "urlPattern": pattern, "mode": "modify" })).await,
+            "rule first (*/api/*) came first and decides about every URL that both match"
+        );
+        for free in [
+            json!({ "urlPattern": pattern, "mode": "log" }),
+            json!({ "urlPattern": pattern, "mode": "block", "stage": "Response" }),
+            json!({ "urlPattern": "*/other/*", "mode": "block" }),
+        ] {
+            assert_eq!(note(free).await, Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_http_cannot_carry_is_refused_and_not_reported_as_set() {
+        let _scope = scope_guard();
+        let (engine, context) = context(FakeEngine::default());
+        let state = context.state::<InterceptState>();
+        state.hold(held("r1", "https://x.test/a"));
+        let header = |name: &str, value: &str| json!([{ "name": name, "value": value }]);
+        for (args, refusal) in [
+            (json!({ "responseCode": 99 }), "99 is not an HTTP status"),
+            (json!({ "responseCode": -1 }), "-1 is not an HTTP status"),
+            (
+                json!({ "responseCode": 70_000 }),
+                "70000 is not an HTTP status",
+            ),
+            (
+                json!({ "responseCode": 200, "headers": header("x a", "1") }),
+                "\"x a\" is not a header name",
+            ),
+            (
+                json!({ "responseCode": 200, "headers": header("x-a", "1\n2") }),
+                "the value of the header x-a has characters a header cannot carry",
+            ),
+        ] {
+            let mut args = args;
+            args["requestId"] = json!("r1");
+            let answer = call(&InterceptFulfill, &context, args).await;
+            assert_eq!(answer, Err(refusal.to_owned()));
+        }
+        let args = json!({ "requestId": "r1", "headers": header("x a", "1") });
+        assert!(call(&InterceptContinue, &context, args).await.is_err());
+        for (args, refusal) in [
+            (
+                json!({ "mode": "modify", "stage": "Response", "modifyHeaders": { "x a": "1" } }),
+                "is not a header name",
+            ),
+            // The request is held, and its answer or its release says the headers.
+            (
+                json!({ "mode": "modify", "modifyHeaders": { "x-a": "1" } }),
+                "give them to intercept_continue",
+            ),
+            (
+                json!({ "mode": "log", "modifyHeaders": { "x-a": "1" } }),
+                "need the mode modify",
+            ),
+            (
+                json!({ "mode": "block", "replaceBody": "" }),
+                "need the mode modify",
+            ),
+        ] {
+            let mut args = args;
+            args["urlPattern"] = json!("*");
+            let answer = call(&InterceptAdd, &context, args).await.unwrap_err();
+            assert!(answer.contains(refusal), "{answer}");
+        }
+        // Nothing was sent, and the request still waits.
+        assert!(engine.calls().is_empty() && state.rules().is_empty());
+        assert_eq!(state.pending().len(), 1);
     }
 
     #[test]
     fn first_rule_matching_whole_url_wins() {
         let state = InterceptState::default();
-        assert_eq!(state.matching_rule("https://x.test/api/v1/users"), None);
+        let api = "https://x.test/api/v1/users";
+        assert_eq!(state.matching_rule(api, Stage::Request), None);
         state.set_rules(vec![
             rule("first", "*/api/v1/*", Mode::Modify),
             rule("second", "*/api/*", Mode::Block),
-            rule("literal", "https://x.test/a.b?", Mode::Log),
+            rule("literal", "https://x.test/a.b?", Mode::Block),
         ]);
-        let matched = |url: &str| state.matching_rule(url).map(|rule| rule.id);
+        let matched = |url: &str| {
+            let rule = state.matching_rule(url, Stage::Request);
+            rule.map(|rule| rule.id)
+        };
         assert_eq!(
             matched("https://x.test/api/v1/users").as_deref(),
             Some("first")
@@ -1202,7 +1535,7 @@ mod tests {
         assert_eq!(matched("https://x.test/other"), None);
 
         // Replacing the list replaces what matches.
-        state.set_rules(vec![rule("only", "*", Mode::Log)]);
+        state.set_rules(vec![rule("only", "*", Mode::Block)]);
         assert_eq!(matched("https://x.test/other").as_deref(), Some("only"));
     }
 
@@ -1229,8 +1562,37 @@ mod tests {
                 .unwrap(),
             "[\n  {\n    \"requestId\": \"interception-1\",\n    \"url\": \"https://x.test/a2\",\n    \"method\": \"PUT\",\n    \"resourceType\": \"XHR\"\n  },\n  {\n    \"requestId\": \"interception-2\",\n    \"url\": \"https://x.test/b\",\n    \"method\": \"POST\",\n    \"resourceType\": \"XHR\"\n  }\n]"
         );
-        state.clear_pending();
+    }
+
+    #[tokio::test]
+    async fn a_removed_rule_lets_go_of_what_it_holds() {
+        let (engine, context) = context(FakeEngine::default());
+        let state = context.state::<InterceptState>();
+        state.set_rules(vec![
+            rule("r", "https://x.test/*", Mode::Modify),
+            rule("never", "https://x.test/delete*", Mode::Block),
+            rule("stays", "https://y.test/*", Mode::Modify),
+        ]);
+        state.hold(held("servo-1", "https://x.test/a"));
+        state.hold(held("servo-2", "https://x.test/delete?id=7"));
+        let other = held("servo-3", "https://y.test/b");
+        state.hold(other.clone());
+        let removed = call(&InterceptRemove, &context, json!({ "id": "r" })).await;
+        assert_eq!(removed, Ok("rule r removed".to_owned()));
+        assert_eq!(state.pending(), [other]);
+        let calls = engine.calls();
+        // As it was: nothing of it is changed.
+        let unchanged = ContinueRequest {
+            request_id: "servo-1".to_owned(),
+            ..ContinueRequest::default()
+        };
+        assert_eq!(calls[1], format!("continue:{unchanged:?}"));
+        // The rule behind the removed one says what becomes of the next.
+        assert_eq!(calls[2..], ["fail:servo-2:BlockedByClient"]);
+        // The other way to take a rule out, which local overrides use.
+        state.remove_rule("stays").await;
         assert!(state.pending().is_empty());
+        assert!(engine.calls().last().unwrap().contains("servo-3"));
     }
 
     #[tokio::test]
@@ -1311,6 +1673,45 @@ mod tests {
                 .is_ok()
         );
         clear_scope();
+    }
+
+    #[tokio::test]
+    async fn intercept_continue_adds_no_other_method_to_a_request_a_scan_judged() {
+        use rever_scope::fence::{
+            OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
+        };
+        let _scope = scope_guard();
+        let (engine, context) = context(FakeEngine::default());
+        let state = context.state::<InterceptState>();
+        let own = "https://own-site.invalid/notes/1";
+        for (id, url) in [("1", own), ("2", own), ("3", "http://127.0.0.1:1/notes/1")] {
+            state.hold(held(id, url));
+        }
+        let go = |id: &str, name: &str| {
+            let headers = json!([{ "name": name, "value": "DELETE" }]);
+            let args = json!({ "requestId": id, "headers": headers });
+            call(&InterceptContinue, &context, args)
+        };
+        let asks = "X-HTTP-Method-Override";
+        set_owned_hosts(&["own-site.invalid"]);
+        set_own_site_scan(Some(OwnSiteScan::Forms(
+            "https://own-site.invalid/".to_owned(),
+        )));
+        judge_tools();
+        let refused = go("1", asks).await;
+        let (waiting, sent) = (state.pending().len(), engine.calls().len());
+        let others = [
+            go("1", "X-Note").await,
+            // What the user asks an agent for, and a site on this computer.
+            rever_tools_api::caller::as_external(go("2", asks)).await,
+            go("3", asks).await,
+        ];
+        set_own_site_scan(None);
+        clear_owned_hosts();
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("Not sent, because "), "{refused}");
+        assert_eq!((waiting, sent), (3, 0));
+        assert_eq!(others.map(|answer| answer.is_ok()), [true; 3]);
     }
 
     #[tokio::test]
@@ -1500,6 +1901,61 @@ mod tests {
         patch
     }
 
+    /// Answers one request with `parts`, `pause` apart, and then keeps the connection open
+    /// for as long as the sender lives, 10 s at most.
+    fn serve_parts(parts: &[&'static str], pause: Duration) -> (String, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (open, over) = mpsc::channel::<()>();
+        let parts = parts.to_vec();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let _ = socket.read(&mut [0; 4096]);
+            for part in parts {
+                let _ = socket.write_all(part.as_bytes());
+                std::thread::sleep(pause);
+            }
+            let _ = over.recv_timeout(Duration::from_secs(10));
+        });
+        (format!("http://{address}/a"), open)
+    }
+
+    #[tokio::test]
+    async fn a_replay_ends_when_the_server_goes_silent_and_not_while_it_sends() {
+        let replayed = async |parts: &[&'static str], pause, limits| {
+            let (url, open) = serve_parts(parts, pause);
+            let (headers, admitted) = (Headers::new(), Admitted::default());
+            let answer = node_fetch(&url, "GET", &headers, b"", false, &admitted, limits).await;
+            drop(open);
+            answer.map(|answer| (answer.status, answer.body))
+        };
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+        let limits = ReplayLimits {
+            silence: Duration::from_secs(1),
+            total: Duration::from_secs(8),
+        };
+        // Nothing at all, and an answer that stops in its body.
+        for parts in [&[][..], &[head, "a"]] {
+            let answer = replayed(parts, Duration::ZERO, limits).await;
+            let silent = Err("the server sent nothing for 1s".to_owned());
+            assert_eq!(answer, silent, "{parts:?}");
+        }
+        // It takes longer than that in all and never pauses for so long.
+        let parts = [head, "a", "b", "c", "d", "e"];
+        let pause = Duration::from_millis(300);
+        let slow = replayed(&parts, pause, limits).await;
+        assert_eq!(slow, Ok((200, "abcde".to_owned())));
+        // Nobody can stop a replay, so one that would go on for good ends too.
+        let limits = ReplayLimits {
+            total: Duration::from_secs(1),
+            ..limits
+        };
+        let endless = replayed(&parts, pause, limits).await;
+        assert_eq!(endless, Err("no full answer within 1s".to_owned()));
+    }
+
     /// Serves one HTTP response on a loopback port; returns the origin and a
     /// channel that yields the request the client sent (head and body).
     fn serve_once(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
@@ -1601,8 +2057,14 @@ mod tests {
         set_own_site_scan(Some(OwnSiteScan::Held));
         judge_tools();
         let without_a_yes = replay(json!({})).await;
+        let to_orders = ["Location: https://own-site.invalid/orders"];
+        let led = http_response("307 Temporary Redirect", &to_orders, b"");
+        let (origin, _asked) = serve_once(led);
+        let led = replay(json!({ "url": format!("{origin}/notes") })).await;
         set_own_site_scan(None);
         clear_owned_hosts();
+        // The redirect came back, and nothing went on to the orders.
+        assert!(led.unwrap().contains("\"status\": 307"));
         for refused in [deleted, ordered, hidden, without_a_yes] {
             let refused = refused.unwrap_err();
             assert!(refused.starts_with("Not sent, because "), "{refused}");
@@ -1692,6 +2154,53 @@ mod tests {
         assert!(head.contains(&"sec-fetch-mode: cors".to_owned()));
         assert!(head.contains(&"accept-encoding: gzip, deflate".to_owned()));
         assert_eq!(body, sent_body);
+    }
+
+    /// An upload with a picture in it, which is no UTF-8.
+    const UPLOAD: &[u8] = b"--b\r\nname=\"f\"\r\n\r\n\x89PNG\0\xff\xfe\r\n--b--";
+
+    /// The bytes of one request that ends with `--b--`, answered with 200.
+    fn take_upload(listener: &TcpListener) -> Vec<u8> {
+        let (mut socket, _) = listener.accept().expect("a request");
+        let (mut arrived, mut chunk) = (Vec::new(), [0; 4096]);
+        while !arrived.ends_with(b"--b--") {
+            let read = socket.read(&mut chunk).expect("reads");
+            assert!(read > 0, "cut off after {} bytes", arrived.len());
+            arrived.extend_from_slice(&chunk[..read]);
+        }
+        let _ = socket.write_all(&http_response("200 OK", &[], b"ok"));
+        arrived
+    }
+
+    #[tokio::test]
+    async fn replay_request_sends_a_binary_body_byte_for_byte() {
+        let _scope = scope_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/upload", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || take_upload(&listener));
+        let (_, context) = cookie_context(&[]);
+        let sent = rever_core::traffic::encode_request_body(UPLOAD.to_vec());
+        let mut patch = capture(&context, "up", &url, "POST");
+        patch.request_headers = Some(Headers::from([
+            ("content-type".to_owned(), "multipart/form-data".to_owned()),
+            ("content-encoding".to_owned(), "gzip".to_owned()),
+        ]));
+        patch.request_post_data = Some(sent.text);
+        patch.request_post_data_base64 = Some(sent.base64);
+        lock(&context.traffic).upsert(patch, 1);
+
+        let args = json!({ "requestId": "up" });
+        let text = call(&ReplayRequest, &context, args).await.unwrap();
+        let arrived = server.join().expect("the server ends");
+        let start = arrived.len() - UPLOAD.len();
+        assert_eq!(&arrived[start..], UPLOAD);
+        let head = String::from_utf8_lossy(&arrived[..start]).to_lowercase();
+        let length = format!("content-length: {}\r\n", UPLOAD.len());
+        assert!(head.contains(&length), "{head}");
+        // These bytes are in the encoding the capture names.
+        assert!(head.contains("content-encoding: gzip\r\n"), "{head}");
+        // The echo is there to read.
+        assert!(text.contains("PNG"), "{text}");
     }
 
     #[tokio::test]
@@ -2330,6 +2839,7 @@ mod tests {
         let args = json!({
             "urlPattern": "*",
             "mode": "modify",
+            "stage": "Response",
             "modifyHeaders": { "x-b": "2", "10": "a", "2": "b", "x-a": "1", "01": "c" }
         });
         call(&InterceptAdd, &context, args).await.unwrap();

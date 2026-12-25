@@ -400,14 +400,16 @@ impl Render for ProfileMenu {
                         .text_color(theme.text)
                         .cursor_pointer()
                         .tooltip(tooltip(
-                            format!("Import a {} profile", browser.name),
+                            fill(lang.t("profile.importTitle"), &[("name", &browser.name)]),
                             &tokens,
                         ))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.toggle_browser(browser_id, cx)),
                         )
-                        // Written in Korean in the component, whatever the language.
-                        .child(format!("{}에서", browser.name))
+                        .child(fill(
+                            lang.t("profile.fromBrowser"),
+                            &[("name", &browser.name)],
+                        ))
                         .child(
                             div()
                                 // The system font's fallback draws these as a dot at this size.
@@ -435,9 +437,9 @@ impl Render for ProfileMenu {
                             .text_color(theme.text_2)
                             .cursor_pointer()
                             .tooltip(tooltip(
-                                format!(
-                                    "New profile \"{}\" seeded with {} cookies",
-                                    profile.name, browser.name
+                                fill(
+                                    lang.t("profile.seededTitle"),
+                                    &[("profile", &profile.name), ("browser", &browser.name)],
                                 ),
                                 &tokens,
                             ))

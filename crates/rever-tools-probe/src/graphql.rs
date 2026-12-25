@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, send};
+use rever_tools_http::{RequestSpec, build_spec_ignoring_body, send};
 use rever_tools_inspect::graphql::{INTROSPECTION_QUERY, IntrospectedType, introspection_types};
 use serde_json::{Value, json};
 
@@ -444,7 +444,7 @@ impl Tool for GraphqlProbe {
                 let response_body = store
                     .get(&request_id)
                     .and_then(|stored| stored.response_body.clone());
-                match build_request_spec(&store, Some(&request_id), None) {
+                match build_spec_ignoring_body(&store, &request_id) {
                     Ok(spec) => (response_body, spec),
                     Err(error) => return err(error),
                 }

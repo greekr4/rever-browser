@@ -32,7 +32,8 @@ pub enum CliEffect {
 }
 
 /// `(id, command)` → what the compiled CLI command does. `None` when the
-/// lookup itself failed, which the guard treats like any non-read answer.
+/// lookup itself failed, which the guard treats like any non-read answer. A caller that
+/// gives no lookup has every cli_run refused.
 pub type CliEffectLookup<'a> = dyn Fn(&str, &str) -> Option<CliEffect> + 'a;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -43,7 +44,7 @@ pub struct ForbiddenStep {
 
 pub fn macro_run_refusal(index: usize, tool: &str) -> String {
     format!(
-        "run_macro refused step {index} ({tool}): agent-invoked macros cannot run ALWAYS_RISKY_TOOLS, a non-GET replay_request/repeater_send, cli_writes, or a non-read cli_run. Call that tool directly so ACP can prompt, or so an API model can run it once it is advertised. The Workflows panel is unchanged."
+        "run_macro refused step {index} ({tool}): agent-invoked macros cannot run ALWAYS_RISKY_TOOLS, a non-GET replay_request/repeater_send, cli_writes, or a cli_run that is not known to only read, and an agent of the app runs no cli_run at all while the chat asks every time. Call that tool directly so ACP can prompt, or so an API model can run it once it is advertised. The Workflows panel is unchanged."
     )
 }
 
@@ -465,7 +466,7 @@ mod tests {
     fn refusal_text_differs_only_by_step_number_and_tool_name() {
         assert_eq!(
             macro_run_refusal(3, "cli_run"),
-            "run_macro refused step 3 (cli_run): agent-invoked macros cannot run ALWAYS_RISKY_TOOLS, a non-GET replay_request/repeater_send, cli_writes, or a non-read cli_run. Call that tool directly so ACP can prompt, or so an API model can run it once it is advertised. The Workflows panel is unchanged."
+            "run_macro refused step 3 (cli_run): agent-invoked macros cannot run ALWAYS_RISKY_TOOLS, a non-GET replay_request/repeater_send, cli_writes, or a cli_run that is not known to only read, and an agent of the app runs no cli_run at all while the chat asks every time. Call that tool directly so ACP can prompt, or so an API model can run it once it is advertised. The Workflows panel is unchanged."
         );
     }
 

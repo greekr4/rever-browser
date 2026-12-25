@@ -5,7 +5,7 @@
 //! call names its agent (see `rever_control::agent`), every agent tab records its
 //! agent, and the rules here keep one agent's work out of another's tabs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
@@ -13,13 +13,13 @@ use rever_scope::scope::scope_key;
 use rever_tools_api::caller::{AgentId, works_for_scan};
 use rever_tools_api::handoff::{ControlState, user_control_refusal};
 use rever_tools_api::tool::{
-    OUTSIDE_URL_REFUSAL, PopupReceipt, TabAgent, TabOwner, other_agent_tab_refusal,
+    DialogRecord, OUTSIDE_URL_REFUSAL, PopupReceipt, TabAgent, TabOwner, other_agent_tab_refusal,
 };
 use rever_ui_state::spaces as space_rules;
 use url::Url;
 
 use super::space::SCAN_SPACE;
-use super::{Browser, Tab, TabKind};
+use super::{Browser, Tab, TabKind, now_ms};
 use crate::bridge::{Command, Target};
 use crate::engine::{Engine, TabId};
 use crate::scan::ScanRun;
@@ -407,9 +407,11 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         Command::Viewport(_)
         | Command::AddInitScript(..)
         | Command::RemoveInitScript(..)
+        | Command::SetPageScripts(..)
         | Command::Decide(..)
         | Command::DropKeptPages(_)
         | Command::WriteClipboard(..)
+        | Command::ShowWindow(..)
         | Command::Tabs(_)
         | Command::SelectTab(..)
         | Command::OpenTab(..)
@@ -425,6 +427,24 @@ pub(crate) fn command_reach(command: &Command) -> (Option<Option<Target>>, bool)
         | Command::Toast(_)
         | Command::DownloadEnded(_)
         | Command::ByAgent(..) => (None, false),
+    }
+}
+
+/// Whether the page of a tab sends something because of `command`: it loads, gets an input or
+/// runs the script of a tool that acts (`acting`). A question on the pill, a wait for the
+/// user and a look at the page set nothing off.
+pub(crate) fn sets_off(command: &Command, acting: bool) -> bool {
+    match command {
+        Command::EvaluateIn(..) | Command::EvaluateTab(..) => acting,
+        Command::Navigate(..)
+        | Command::NavigateTab(..)
+        | Command::Back(..)
+        | Command::Forward(..)
+        | Command::Reload(_)
+        | Command::Input(..)
+        | Command::SetViewport(..)
+        | Command::ArmFiles(..) => true,
+        _ => false,
     }
 }
 
@@ -466,6 +486,50 @@ pub(crate) fn mark_call(
     }
 }
 
+/// Who acted in a tab since when, the latest last: an agent, or `None` for the user and the
+/// app itself. A file can take minutes, and it is of whoever acted when its request went out.
+#[derive(Clone, Default)]
+pub(crate) struct Actors(VecDeque<(u64, Option<AgentId>)>);
+
+impl Actors {
+    /// How many changes are kept.
+    const KEPT: usize = 32;
+
+    pub(crate) fn acts(&mut self, who: Option<&AgentId>, now: u64) {
+        if self.0.back().map(|(_, last)| last.as_ref()) == Some(who) {
+            return;
+        }
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, who.cloned()));
+    }
+
+    /// Who had acted last at `time`.
+    pub(crate) fn at(&self, time: u64) -> Option<AgentId> {
+        let (_, who) = self.0.iter().rev().find(|(since, _)| *since <= time)?;
+        who.clone()
+    }
+}
+
+/// Keep that `agent` acts in the tab its `command` works in ([`Tab::actors`]). Reading a page
+/// counts for nobody. `acting` as in [`agent_refusal`].
+pub(crate) fn mark_actor(
+    tabs: &mut [Tab],
+    active: usize,
+    command: &Command,
+    acting: bool,
+    agent: Option<&AgentId>,
+) {
+    let (target, acts) = command_reach(command);
+    let index = target
+        .filter(|_| acts || acting)
+        .and_then(|target| target_position(tabs, active, target));
+    if let Some(index) = index {
+        tabs[index].actors.acts(agent, now_ms());
+    }
+}
+
 /// The agent's call a dialog, a picker or a list that `tab` opens at `now` came from.
 /// `None`: it is the user's.
 // shortcut: a guess by time, as for popups (ACTING_WINDOW).
@@ -485,22 +549,73 @@ pub(crate) struct ArmedAnswer {
     pub text: Option<String>,
     pub by: Sender,
     pub at: Instant,
+    /// The tabs the user held then ([`user_held_tabs`]).
+    pub held: Vec<TabId>,
 }
 
 impl ArmedAnswer {
     /// Whether it is for a dialog that `tab` opens at `now`: in a tab of the agent that
     /// armed it, or one the agent's own call opened in a tab of the user. Any other dialog
-    /// is the user's, and one that comes late is not the one the agent meant.
+    /// is the user's, and one that comes late is not the one the agent meant. So is one in
+    /// a tab the user held then and gave back since, unless a call of the agent opened it:
+    /// it can be the end of what the user did there.
     pub(crate) fn is_for(&self, tabs: &[Tab], tab: TabId, now: Instant) -> bool {
         let Some(control) = tabs.iter().find(|open| open.id == tab).map(|t| &t.control) else {
             return false;
         };
-        let own = control.opened_by == TabOwner::Agent
-            && control.agent.is_some()
-            && control.agent == self.by.slot();
         let called = call_in(tabs, tab, now).is_some_and(|call| call.by == self.by)
             && dialog_for(Some(control), self.by.outside);
+        let own = self.owns(control) && !self.held.contains(&tab);
         now.saturating_duration_since(self.at) < ARMED_FOR && (own || called)
+    }
+
+    /// Whether the tab with `control` is one of the agent that armed it.
+    fn owns(&self, control: &TabControl) -> bool {
+        control.opened_by == TabOwner::Agent
+            && control.agent.is_some()
+            && control.agent == self.by.slot()
+    }
+}
+
+/// The tabs of `tabs` the user holds.
+pub(crate) fn user_held_tabs(tabs: &[Tab]) -> Vec<TabId> {
+    let held = |tab: &&Tab| {
+        let state = tab.control.state.as_ref();
+        state.is_some_and(ControlState::user_has_it)
+    };
+    tabs.iter().filter(held).map(|tab| tab.id).collect()
+}
+
+/// The armed answers, one for each agent: what one agent does, or the user in its tab,
+/// takes no other agent's answer away.
+#[derive(Default)]
+pub(crate) struct ArmedAnswers(Vec<ArmedAnswer>);
+
+impl ArmedAnswers {
+    /// Keep `answer` in place of the one its agent armed before.
+    pub(crate) fn arm(&mut self, answer: ArmedAnswer) {
+        self.0.retain(|armed| armed.by != answer.by);
+        self.0.push(answer);
+    }
+
+    /// The answer for a dialog that `tab` opens at `now`, used up with it. Of two the one
+    /// armed last.
+    pub(crate) fn take(&mut self, tabs: &[Tab], tab: TabId, now: Instant) -> Option<ArmedAnswer> {
+        let index = self
+            .0
+            .iter()
+            .rposition(|armed| armed.is_for(tabs, tab, now))?;
+        Some(self.0.remove(index))
+    }
+
+    /// The user holds `tab` from now on. An answer that the agent of the tab armed, or the
+    /// one that worked last in a tab of the user, would answer a dialog of theirs.
+    pub(crate) fn disarm(&mut self, tab: &Tab) {
+        self.0.retain(|armed| {
+            let called = tab.agent_call.is_some_and(|call| call.by == armed.by)
+                && dialog_for(Some(&tab.control), armed.by.outside);
+            !armed.owns(&tab.control) && !called
+        });
     }
 }
 
@@ -664,12 +779,37 @@ pub(crate) fn agent_refusal(
 }
 
 /// Whether a dialog in a tab with `control` is for the outside agent in `slot`: one
-/// of its own tabs or the user's, not another agent's. The app's own callers (`None`)
-/// and a closed tab's dialog are for everyone.
+/// of its own tabs or the user's, not another agent's nor one of a tab nobody knows. The
+/// app's own callers (no `slot`) hear of every one.
 pub(crate) fn dialog_for(control: Option<&TabControl>, slot: Option<Slot>) -> bool {
     slot.is_none()
         || control
-            .is_none_or(|control| control.opened_by != TabOwner::Agent || control.agent == slot)
+            .is_some_and(|control| control.opened_by != TabOwner::Agent || control.agent == slot)
+}
+
+/// A dialog of the history and the agents it concerns. Its tab can be closed by the time
+/// one of them asks, so the log keeps whose it was.
+// shortcut: by slot, so the agent that gets the slot of a gone one ([`MOST_AGENTS`]) hears
+// of its old dialogs. Keep the id instead when that many agents come by in one session.
+#[derive(Clone, Debug)]
+pub(crate) struct LoggedDialog {
+    pub record: DialogRecord,
+    /// Of the tab it opened in, then.
+    pub control: Option<TabControl>,
+    /// Who the app answered it for; `None` when the user did or nobody yet.
+    pub answered_for: Option<Sender>,
+}
+
+/// The dialogs of `log` that `by` hears of, oldest first. Each says whether it was
+/// answered for `by`.
+pub(crate) fn dialogs_for(log: &[LoggedDialog], by: Sender) -> Vec<DialogRecord> {
+    log.iter()
+        .filter(|logged| dialog_for(logged.control.as_ref(), by.outside))
+        .map(|logged| DialogRecord {
+            for_caller: logged.answered_for == Some(by),
+            ..logged.record.clone()
+        })
+        .collect()
 }
 
 /// Why a caller may not close `tab`. Only outside callers close tabs through tools,
@@ -742,6 +882,15 @@ pub(crate) fn target_position(
     }
 }
 
+/// The number of the tab a call that named `target` works in, also when it closed it.
+/// 0 when there is none.
+fn number_of(tabs: &[Tab], active: usize, target: Option<Target>) -> u32 {
+    match target {
+        Some(Target::Number(number)) => number,
+        _ => target_position(tabs, active, target).map_or(0, |index| tabs[index].id.0),
+    }
+}
+
 /// Where the tab the agent in `slot` works in is, when it is a worker of the scan whose
 /// tabs are `scan_tabs`: the one it drove last, else one it opened, else a page of its
 /// scan (a probe worker has no tab). `None` for every other agent: what it calls the
@@ -760,7 +909,14 @@ pub(crate) fn held_tab(tabs: &[Tab], slot: Slot, scan_tabs: Option<&[TabId]>) ->
         .filter_map(|index| Some((at(&tabs[index])?, index)))
         .max()
         .map(|(_, index)| index)
-        .or_else(|| tabs.iter().position(|tab| scan_tabs.contains(&tab.id)))
+        .or_else(|| {
+            let of_scan = |tab: &Tab| scan_tabs.contains(&tab.id);
+            // A window stays when the page that opened it gave its tab back. It is then in
+            // front of the pages, and it may show another site.
+            let page = |tab: &Tab| of_scan(tab) && tab.control.popup_from == 0;
+            let page = tabs.iter().position(page);
+            page.or_else(|| tabs.iter().position(of_scan))
+        })
 }
 
 /// `url` unless an outside caller asked for an address other than http, https or
@@ -791,16 +947,26 @@ impl Browser {
         Ok(())
     }
 
-    /// The popups of `agent`'s actions no result reported yet, each handed out once.
-    /// `None` takes every agent's. The agent of the app's chat has none of its own.
-    pub(super) fn take_popups(&mut self, agent: Option<&AgentId>) -> Vec<PopupReceipt> {
-        let slot = agent.map(|agent| self.sender(agent).slot());
+    /// The popups of `agent`'s actions no result reported yet, for a call that named the
+    /// tab `named`, each handed out once. No `agent` takes every agent's. The agent of the
+    /// app's chat has none of its own.
+    pub(super) fn take_popups(
+        &mut self,
+        agent: Option<&AgentId>,
+        named: Option<Target>,
+    ) -> Vec<PopupReceipt> {
+        let sender = agent.map(|agent| self.sender(agent));
+        // A worker of a scan runs one call at a time.
+        let works_in = sender
+            .and_then(|sender| sender.outside)
+            .map(|_| number_of(&self.tabs, self.active, named));
+        let slot = sender.map(Sender::slot);
         if slot == Some(None) {
             return Vec::new();
         }
         let slot = slot.flatten();
         let site = self.scan.as_ref().and_then(|scan| scope_key(scan.target()));
-        let mut receipts = take_popup_receipts(&mut self.tabs, slot, site.as_deref());
+        let mut receipts = take_popup_receipts(&mut self.tabs, slot, site.as_deref(), works_in);
         receipts.extend(take_closed_popups(&mut self.agent_popups_closed, slot));
         receipts
     }
@@ -837,14 +1003,26 @@ impl Browser {
 /// The popup tabs of `agent` (all, for `None`) among `tabs` whose note has not gone
 /// out, marked as reported now. A scan's window waits until it shows a page of the
 /// scan's `site`: reading a page outside of it ends the worker.
+///
+/// `works_in`: the number of the tab the asking call works in. An agent can run more calls
+/// at once (two `revb md`), and the receipt goes to one of them. So a window that an open
+/// agent tab opened waits for a call in that tab, which may close it with its own.
 fn take_popup_receipts(
     tabs: &mut [Tab],
     agent: Option<Slot>,
     site: Option<&str>,
+    works_in: Option<u32>,
 ) -> Vec<PopupReceipt> {
+    let elsewhere: Vec<u32> = tabs
+        .iter()
+        .filter(|tab| tab.control.opened_by == TabOwner::Agent)
+        .map(|tab| tab.id.0)
+        .filter(|number| works_in.is_some_and(|here| here != *number))
+        .collect();
     tabs.iter_mut()
         .filter(|tab| tab.control.popup_at != 0 && !tab.control.reported)
         .filter(|tab| agent.is_none() || tab.control.agent == agent)
+        .filter(|tab| works_in == Some(tab.id.0) || !elsewhere.contains(&tab.control.popup_from))
         .filter(|tab| {
             tab.space != SCAN_SPACE || site.is_some() && scope_key(&tab.url).as_deref() == site
         })
@@ -1511,8 +1689,49 @@ mod tests {
         assert!(!dialog_for(Some(&theirs), Some(CLAUDE)));
         assert!(dialog_for(Some(&mine), Some(CLAUDE)));
         assert!(dialog_for(Some(&users), Some(CLAUDE)));
-        assert!(dialog_for(None, Some(CLAUDE)));
+        assert!(!dialog_for(None, Some(CLAUDE)));
         assert!(dialog_for(Some(&theirs), None));
+    }
+
+    /// Codex's `revb md` tab raised an alert and is closed. Codex, the app's chat agent and
+    /// Claude each clicked in the user's tab.
+    #[test]
+    fn a_dialog_is_told_to_the_agent_it_was_answered_for_and_a_closed_tabs_to_its_own() {
+        let logged = |message: &str, control: TabControl, by| LoggedDialog {
+            record: DialogRecord {
+                ts: 1,
+                kind: "confirm".to_owned(),
+                message: message.to_owned(),
+                url: String::new(),
+                answer: None,
+                tab: 9,
+                user_held: false,
+                for_caller: false,
+            },
+            control: Some(control),
+            answered_for: by,
+        };
+        let (claude, codex, chat) = (outside(CLAUDE), outside(CODEX), Sender::default());
+        let log = [
+            logged("codex tab", TabControl::opened(Some(CODEX)), Some(codex)),
+            logged("codex click", TabControl::default(), Some(codex)),
+            logged("chat click", TabControl::default(), Some(chat)),
+            logged("claude click", TabControl::default(), Some(claude)),
+            logged("the user's", TabControl::default(), None),
+        ];
+        let heard = |by| -> Vec<(String, bool)> {
+            let dialogs = dialogs_for(&log, by).into_iter();
+            dialogs.map(|d| (d.message, d.for_caller)).collect()
+        };
+        let all = |own: &str| -> Vec<(String, bool)> {
+            let messages = log.iter().map(|logged| logged.record.message.clone());
+            messages
+                .map(|text| (text.clone(), text.starts_with(own)))
+                .collect()
+        };
+        assert_eq!(heard(claude), all("claude")[1..]);
+        assert_eq!(heard(codex), all("codex"));
+        assert_eq!(heard(chat), all("chat"));
     }
 
     #[test]
@@ -1552,7 +1771,7 @@ mod tests {
             popup(3, CODEX),
             owned(4, CLAUDE),
         ];
-        let first = take_popup_receipts(&mut tabs, Some(CLAUDE), None);
+        let first = take_popup_receipts(&mut tabs, Some(CLAUDE), None, None);
         assert_eq!(
             first,
             [PopupReceipt {
@@ -1562,12 +1781,54 @@ mod tests {
                 ..PopupReceipt::default()
             }]
         );
-        assert!(take_popup_receipts(&mut tabs, Some(CLAUDE), None).is_empty());
-        let codex = take_popup_receipts(&mut tabs, Some(CODEX), None);
+        assert!(take_popup_receipts(&mut tabs, Some(CLAUDE), None, None).is_empty());
+        let codex = take_popup_receipts(&mut tabs, Some(CODEX), None, None);
         assert_eq!(
             codex.iter().map(|popup| popup.number).collect::<Vec<_>>(),
             [3]
         );
+    }
+
+    /// Two `revb md` of one agent: each closes the windows of its own page only, so the
+    /// other one must not be told of them.
+    #[test]
+    fn a_window_of_an_agents_tab_waits_for_a_call_in_that_tab() {
+        let window = |number, opener| {
+            let mut tab = owned(number, CLAUDE);
+            tab.control.popup_at = 7;
+            tab.control.popup_from = opener;
+            tab
+        };
+        // The user's tab is in front. Claude reads a page in t5 and another one in t8.
+        let mut tabs = vec![
+            tab(1, TabOwner::User),
+            owned(5, CLAUDE),
+            window(7, 5),
+            owned(8, CLAUDE),
+        ];
+        let told = |tabs: &mut Vec<Tab>, named: Option<Target>| -> Vec<u32> {
+            let works_in = Some(number_of(tabs, 0, named));
+            let receipts = take_popup_receipts(tabs, Some(CLAUDE), None, works_in);
+            receipts.iter().map(|popup| popup.number).collect()
+        };
+        let named = |number| Some(Target::Number(number));
+        assert!(told(&mut tabs, named(8)).is_empty());
+        assert!(told(&mut tabs, Some(Target::Index(3))).is_empty());
+        // Opening the next page, and a click in the tab in front.
+        assert!(told(&mut tabs, None).is_empty());
+        assert_eq!(told(&mut tabs, named(5)), [7]);
+        assert!(told(&mut tabs, named(5)).is_empty());
+        // The call that closes the tab hears of the window it opened last.
+        tabs.push(window(9, 5));
+        tabs.remove(1);
+        assert_eq!(told(&mut tabs, named(5)), [9]);
+        // One of a tab that is gone, or of the user's, has no call of its own to wait for.
+        tabs.push(window(10, 5));
+        tabs.push(window(11, 1));
+        assert_eq!(told(&mut tabs, named(8)), [10, 11]);
+        // Who works in the window itself hears of it too.
+        tabs.push(window(12, 8));
+        assert_eq!(told(&mut tabs, named(12)), [12]);
     }
 
     #[test]
@@ -1580,7 +1841,7 @@ mod tests {
         let site = scope_key("https://shop.test/");
         let mut told = |url: &str| {
             tabs[1].url = url.to_owned();
-            take_popup_receipts(&mut tabs, Some(CLAUDE), site.as_deref())
+            take_popup_receipts(&mut tabs, Some(CLAUDE), site.as_deref(), None)
         };
         for early in ["", "about:blank", "https://ads.test/"] {
             assert_eq!(told(early), [], "{early}");
@@ -1757,12 +2018,12 @@ mod tests {
                     tabs.push(window);
                     let _ = answer.send(Ok(()));
                 }
-                Ok(Command::TakePopups(Some(id), answer)) => {
+                Ok(Command::TakePopups(Some(id), _, answer)) => {
                     let from = sender(&id, Some(&scan), &mut agents, &tabs, &mut closed);
                     let site = scope_key(scan.target());
-                    let told = from
-                        .slot()
-                        .map(|slot| take_popup_receipts(&mut tabs, Some(slot), site.as_deref()));
+                    let told = from.slot().map(|slot| {
+                        take_popup_receipts(&mut tabs, Some(slot), site.as_deref(), None)
+                    });
                     let _ = answer.send(Ok(told.unwrap_or_default()));
                 }
                 Ok(_) => panic!("a command of nobody"),
@@ -1831,7 +2092,7 @@ mod tests {
         let (dialogs, _) = futures::channel::oneshot::channel();
         for command in [
             Command::Tabs(list),
-            Command::TakePopups(None, popups),
+            Command::TakePopups(None, None, popups),
             Command::DialogHistory(20, None, dialogs),
             read(Some(Target::Number(9))),
         ] {
@@ -1844,6 +2105,75 @@ mod tests {
         assert_eq!(call_in(&tabs, TabId(2), now), Some(call(claude)));
         // The agent left: the next dialog is the user's.
         assert_eq!(call_in(&tabs, TabId(1), now + ACTING_WINDOW), None);
+    }
+
+    /// A wait for the user or a question on their tab must not make it the agent's.
+    #[test]
+    fn only_a_command_that_makes_a_page_send_makes_the_tab_the_agents() {
+        let page = |target| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::Page(target, answer)
+        };
+        let script = || {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::EvaluateIn(None, None, String::new(), answer)
+        };
+        let waits = {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::WaitForUser(3, answer)
+        };
+        let loads = {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::Reload(answer)
+        };
+        assert!(!sets_off(&page(None), true) && !sets_off(&waits, true));
+        assert!(sets_off(&loads, false));
+        assert!(sets_off(&script(), true) && !sets_off(&script(), false));
+    }
+
+    #[test]
+    fn a_download_is_of_the_agent_that_acted_when_its_request_went_out() {
+        let id = |raw| AgentId::from_wire(Some(raw));
+        let (claude, codex) = (id("pid:41:1"), id("pid:42:1"));
+        let mut actors = Actors::default();
+        assert_eq!(actors.at(100), None);
+        actors.acts(Some(&claude), 100);
+        actors.acts(Some(&claude), 150);
+        // The user scrolls, and another agent works on, while the file still comes.
+        actors.acts(None, 200);
+        actors.acts(Some(&codex), 300);
+        let owners = [99, 100, 199, 200, 299, 300].map(|time| actors.at(time));
+        let (claude, codex) = (Some(claude), Some(codex));
+        assert_eq!(owners, [None, claude.clone(), claude, None, None, codex]);
+    }
+
+    #[test]
+    fn an_agent_acts_in_the_tab_its_command_works_in() {
+        let id = |raw| AgentId::from_wire(Some(raw));
+        let (claude, codex) = (id("pid:41:1"), id("pid:42:1"));
+        let script = |target| {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::EvaluateIn(target, None, String::new(), answer)
+        };
+        let press = || {
+            let (answer, _) = futures::channel::oneshot::channel();
+            Command::Reload(answer)
+        };
+        let actors = |tabs: &[Tab]| -> Vec<Option<AgentId>> {
+            tabs.iter().map(|tab| tab.actors.at(u64::MAX)).collect()
+        };
+        let mut tabs = [tab(1, TabOwner::User), tab(2, TabOwner::User)];
+        let behind = Some(Target::Number(2));
+        // A click in a tab behind is a script. Each keeps the tab it works in.
+        mark_actor(&mut tabs, 0, &script(behind), true, Some(&claude));
+        mark_actor(&mut tabs, 0, &press(), true, Some(&codex));
+        assert_eq!(actors(&tabs), [Some(codex.clone()), Some(claude.clone())]);
+        // Reading the tab of the other takes nothing from it.
+        mark_actor(&mut tabs, 0, &script(behind), false, Some(&codex));
+        assert_eq!(actors(&tabs), [Some(codex), Some(claude.clone())]);
+        // The app itself loads the page in front.
+        mark_actor(&mut tabs, 0, &press(), false, None);
+        assert_eq!(actors(&tabs), [None, Some(claude)]);
     }
 
     #[test]
@@ -1871,6 +2201,90 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_keeps_the_answer_it_armed() {
+        let now = Instant::now();
+        let (claude, codex) = (outside(CLAUDE), outside(CODEX));
+        let mut tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
+        let mut answers = ArmedAnswers::default();
+        let arm = |answers: &mut ArmedAnswers, by, text: &str| {
+            answers.arm(ArmedAnswer {
+                accept: true,
+                text: Some(text.to_owned()),
+                by,
+                at: now,
+                held: Vec::new(),
+            });
+        };
+        let taken = |answers: &mut ArmedAnswers, tabs: &[Tab], tab| {
+            answers.take(tabs, TabId(tab), now).and_then(|a| a.text)
+        };
+        // Codex arms one between Claude's and the dialog of Claude's tab.
+        arm(&mut answers, claude, "old");
+        arm(&mut answers, claude, "claude");
+        arm(&mut answers, codex, "codex");
+        assert_eq!(taken(&mut answers, &tabs, 2).as_deref(), Some("claude"));
+        assert_eq!(taken(&mut answers, &tabs, 2), None);
+        assert_eq!(taken(&mut answers, &tabs, 3).as_deref(), Some("codex"));
+
+        // The user takes Codex's tab, which Claude has read a moment ago.
+        arm(&mut answers, claude, "claude");
+        arm(&mut answers, codex, "codex");
+        tabs[2].agent_call = Some(AgentCall {
+            at: now,
+            by: claude,
+        });
+        answers.disarm(&tabs[2]);
+        assert_eq!(taken(&mut answers, &tabs, 3), None);
+        assert_eq!(taken(&mut answers, &tabs, 2).as_deref(), Some("claude"));
+
+        // And the user's own tab, in which Claude worked.
+        arm(&mut answers, claude, "claude");
+        arm(&mut answers, codex, "codex");
+        tabs[0].agent_call = Some(AgentCall {
+            at: now,
+            by: claude,
+        });
+        answers.disarm(&tabs[0]);
+        assert_eq!(taken(&mut answers, &tabs, 1), None);
+        assert_eq!(taken(&mut answers, &tabs, 2), None);
+        assert_eq!(taken(&mut answers, &tabs, 3).as_deref(), Some("codex"));
+    }
+
+    /// Claude arms an answer for its tab t2 while the user signs in on its tab t4. The user
+    /// gives t4 back, and the page there asks about what the user did.
+    #[test]
+    fn an_answer_armed_while_the_user_held_a_tab_is_not_for_that_tab() {
+        let now = Instant::now();
+        let mut tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(4, CLAUDE)];
+        for state in [
+            ControlState::HandedOff {
+                reason: "Sign in".to_owned(),
+            },
+            ControlState::UserTookOver,
+        ] {
+            tabs[2].control.state = Some(state);
+            let answer = ArmedAnswer {
+                accept: true,
+                text: None,
+                by: outside(CLAUDE),
+                at: now,
+                held: user_held_tabs(&tabs),
+            };
+            assert_eq!(answer.held, [TabId(4)]);
+            tabs[2].control.state = Some(ControlState::Agent);
+            tabs[2].agent_call = None;
+            assert!(answer.is_for(&tabs, TabId(2), now));
+            assert!(!answer.is_for(&tabs, TabId(4), now));
+            // Claude goes on in t4 and clicks what it armed the answer for.
+            tabs[2].agent_call = Some(AgentCall {
+                at: now,
+                by: outside(CLAUDE),
+            });
+            assert!(answer.is_for(&tabs, TabId(4), now));
+        }
+    }
+
+    #[test]
     fn an_armed_answer_is_for_the_agent_that_armed_it_and_runs_out() {
         let now = Instant::now();
         let armed = |by| ArmedAnswer {
@@ -1878,6 +2292,7 @@ mod tests {
             text: None,
             by,
             at: now,
+            held: Vec::new(),
         };
         let (claude, codex, chat) = (outside(CLAUDE), outside(CODEX), Sender::default());
         let mut tabs = [tab(1, TabOwner::User), owned(2, CLAUDE), owned(3, CODEX)];
@@ -1925,6 +2340,18 @@ mod tests {
         // A probe worker has no tab. The pages of its scan are the site it works on.
         assert_eq!(held_tab(&tabs, 7, Some(&scan)), Some(1));
         assert_eq!(held_tab(&tabs, 7, Some(&[])), None);
+    }
+
+    #[test]
+    fn a_window_whose_page_closed_is_not_the_page_of_a_worker_without_a_tab() {
+        let mut window = tab(3, TabOwner::User);
+        window.control.popup_from = 2;
+        let mut tabs = vec![tab(1, TabOwner::User), window, tab(4, TabOwner::User)];
+        let scan = [TabId(2), TabId(3), TabId(4)];
+        assert_eq!(held_tab(&tabs, 7, Some(&scan)), Some(2));
+        // With nothing else left it is still better than the user's tab in front.
+        tabs.pop();
+        assert_eq!(held_tab(&tabs, 7, Some(&scan)), Some(1));
     }
 
     #[test]

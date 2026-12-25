@@ -36,9 +36,11 @@
     return lower.replace(/ς/g, "σ");
   };
   const styleOf = (el) => el.ownerDocument.defaultView.getComputedStyle(el);
+  // What every node has. A form gives its field of that name for `form.childNodes`.
+  const of = (node, name) => Reflect.get(Object.getPrototypeOf(node), name, node);
   // The element a node is drawn in: its parent, or the host when it is right under a
   // shadow root.
-  const holder = (node) => node.parentElement || node.getRootNode().host;
+  const holder = (node) => of(node, "parentElement") || node.getRootNode().host;
 
   const wanted = fold(query.replace(/\s+/g, " "));
 
@@ -144,23 +146,25 @@
     }
     const display = styleOf(el).display;
     if (display === "none") return;
-    const inline = (display === "inline" || display === "contents") && !BOX.test(el.localName);
+    const tag = of(el, "localName");
+    const inline = (display === "inline" || display === "contents") && !BOX.test(tag);
     if (!inline) endLine();
-    if (el.localName === "iframe") {
+    if (tag === "iframe") {
       if (el.clientWidth && el.clientHeight) yield* search(el.contentDocument, el);
-    } else if (!BOX.test(el.localName)) {
-      const slotted = el.localName === "slot" ? el.assignedNodes({ flatten: true }) : [];
-      const closed = el.localName === "details" && !el.open;
-      const root = el.shadowRoot || el;
+    } else if (!BOX.test(tag)) {
+      const slotted = tag === "slot" ? el.assignedNodes({ flatten: true }) : [];
+      const closed = tag === "details" && !el.open;
+      const root = of(el, "shadowRoot") || el;
       let index = 0;
       // A list of its own: the page may take nodes out between two pieces.
-      for (const node of slotted.length ? slotted : [...root.childNodes]) {
+      for (const node of slotted.length ? slotted : [...of(root, "childNodes")]) {
         if (found.length > limit) return;
         if (el === held?.node && index++ === held.offset) here = walked + text.length;
-        if (!node.isConnected || !slotted.length && node.parentNode !== root) continue;
-        if (closed && node.localName !== "summary") continue;
-        if (node.nodeType === 3 || node.nodeType === 4) add(node);
-        else if (node.nodeType === 1) yield* visit(node);
+        if (!node.isConnected || !slotted.length && of(node, "parentNode") !== root) continue;
+        if (closed && of(node, "localName") !== "summary") continue;
+        const type = of(node, "nodeType");
+        if (type === 3 || type === 4) add(node);
+        else if (type === 1) yield* visit(node);
       }
       if (el === held?.node) here ??= walked + text.length;
     }

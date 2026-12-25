@@ -22,6 +22,12 @@ pub const MAX_VISIBLE: usize = 3;
 const ENTER_MS: u64 = 200;
 /// The dialog message is cut to this many UTF-16 units, the unit of a JavaScript string.
 const MESSAGE_LIMIT: usize = 80;
+/// The widest notice.
+const WIDEST: f32 = 420.0;
+/// A page narrower than this has no room for a notice.
+const PAGE_ROOM: f32 = 300.0;
+/// Where the head of the chat ends, from the top of the window.
+const CHAT_HEAD: f32 = 124.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,9 +63,21 @@ pub enum PageEvent {
         what: UserFile,
         file: String,
     },
+    /// The saved scope, or a part of it, could not be read.
+    ScopeUnread,
     /// What the user changed could not be written to the disk.
     NotSaved {
         error: String,
+    },
+    /// The window of this profile did not open. Without an error it is open already.
+    WindowNotOpened {
+        name: String,
+        error: Option<String>,
+    },
+    /// The control server did not start, so an agent in this window has no tool. Without an
+    /// error another program answers for this data folder.
+    NoTools {
+        error: Option<String>,
     },
 }
 
@@ -72,6 +90,10 @@ pub enum UserFile {
     Workflows,
     Profiles,
     Logins,
+    /// The sites the user proved to own.
+    Hosts,
+    /// What the Client tab keeps of one site.
+    Requests,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,7 +179,14 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
                 lang.t("toast.dialogAnswered"),
                 &[
                     ("type", dialog_type),
-                    ("answer", if *accept { "OK" } else { "Cancel" }),
+                    (
+                        "answer",
+                        lang.t(if *accept {
+                            "common.ok"
+                        } else {
+                            "common.cancel"
+                        }),
+                    ),
                     ("message", &clip_message(message)),
                 ],
             ),
@@ -184,11 +213,31 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
                 UserFile::Workflows => "toast.unreadableWorkflows",
                 UserFile::Profiles => "toast.unreadableProfiles",
                 UserFile::Logins => "toast.unreadableLogins",
+                UserFile::Hosts => "toast.unreadableHosts",
+                UserFile::Requests => "toast.unreadableRequests",
             };
             (fill(lang.t(key), &[("file", file)]), None)
         }
+        PageEvent::ScopeUnread => (lang.t("scope.lost").to_owned(), None),
+        PageEvent::WindowNotOpened { name, error: None } => {
+            (fill(lang.t("toast.windowOpen"), &[("name", name)]), None)
+        }
+        PageEvent::WindowNotOpened {
+            name,
+            error: Some(error),
+        } => (
+            fill(
+                lang.t("toast.windowNotOpened"),
+                &[("name", name), ("error", error)],
+            ),
+            None,
+        ),
         PageEvent::NotSaved { error } => {
             (fill(lang.t("toast.notSaved"), &[("error", error)]), None)
+        }
+        PageEvent::NoTools { error: None } => (lang.t("toast.toolsTaken").to_owned(), None),
+        PageEvent::NoTools { error: Some(error) } => {
+            (fill(lang.t("toast.noTools"), &[("error", error)]), None)
         }
     }
 }
@@ -201,6 +250,8 @@ pub struct PageEventToast {
     /// `window.rev.downloads.reveal(id)`
     reveal: Reveal,
     look: LookFn,
+    /// The width of the chat at the right of the window.
+    chat: f32,
 }
 
 impl PageEventToast {
@@ -209,7 +260,13 @@ impl PageEventToast {
             queue: PageEventQueue::default(),
             reveal: Rc::new(reveal),
             look,
+            chat: 0.0,
         }
+    }
+
+    /// The window draws its chat this wide: the notices stay beside it, off its send button.
+    pub fn beside_chat(&mut self, width: f32) {
+        self.chat = width;
     }
 
     pub fn page_event(&mut self, event: PageEvent, cx: &mut Context<Self>) {
@@ -240,6 +297,17 @@ impl Render for PageEventToast {
         let tokens = Tokens::resolve(look.theme_mode, window);
         let theme = tokens.theme;
         let viewport = window.viewport_size();
+        let page = viewport.width - px(self.chat);
+        // A chat that leaves the page no room has its field at the bottom: there the notices
+        // are under its head.
+        let (anchor, at, room) = if page < px(PAGE_ROOM) {
+            let at = point(viewport.width - px(16.0), px(CHAT_HEAD));
+            (Anchor::TopRight, at, viewport.width)
+        } else {
+            let at = point(page - px(16.0), viewport.height - px(44.0));
+            (Anchor::BottomRight, at, page)
+        };
+        let widest = px(WIDEST).min(room - px(32.0));
 
         let toasts = self.queue.items().iter().map(|item| {
             let (message, reveal_id) = toast_content(look.lang, &item.event);
@@ -251,7 +319,7 @@ impl Render for PageEventToast {
                 .debug_selector(move || format!("page-event-toast-{key}"))
                 // The stack's `max-width`; a box placed in the window has no parent
                 // width to wrap against, so each notice carries the limit itself.
-                .max_w(px(420.0))
+                .max_w(widest)
                 .flex()
                 .items_center()
                 .gap(px(10.0))
@@ -300,13 +368,7 @@ impl Render for PageEventToast {
             .children(toasts);
 
         root.child(
-            deferred(
-                anchored()
-                    .anchor(Anchor::BottomRight)
-                    .position(point(viewport.width - px(16.0), viewport.height - px(44.0)))
-                    .child(stack),
-            )
-            .with_priority(Z_TOAST),
+            deferred(anchored().anchor(anchor).position(at).child(stack)).with_priority(Z_TOAST),
         )
     }
 }
@@ -406,6 +468,11 @@ mod tests {
             toast_content(Lang::En, &download(7, "interrupted")),
             ("Download interrupted: report.pdf".to_owned(), None)
         );
+        // The state is an English word, so the Korean notice does not show it.
+        assert_eq!(
+            toast_content(Lang::Ko, &download(7, "interrupted")),
+            ("report.pdf 다운로드가 중단되었습니다".to_owned(), None)
+        );
     }
 
     #[test]
@@ -429,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn the_notice_of_an_unread_scope_says_what_is_held_and_where_to_save_it_again() {
+        for (lang, words) in [
+            (
+                Lang::En,
+                ["agents and scans send nothing", "under Scope (Cmd+K)"],
+            ),
+            (Lang::Ko, ["아무것도 보내지 않습니다", "Scope(Cmd+K)에서"]),
+        ] {
+            let (said, button) = toast_content(lang, &PageEvent::ScopeUnread);
+            assert!(words.iter().all(|word| said.contains(word)), "{said}");
+            assert_eq!(button, None);
+        }
+    }
+
+    #[test]
     fn unreadable_file_notice_says_what_is_missing_and_where_the_old_file_is() {
         let file = "x.json.broken-1";
         for (what, en, ko) in [
@@ -436,6 +518,8 @@ mod tests {
             (UserFile::Workflows, "workflows", "워크플로"),
             (UserFile::Profiles, "profiles", "프로필"),
             (UserFile::Logins, "logins", "로그인"),
+            (UserFile::Hosts, "verified sites", "소유를 확인한 사이트"),
+            (UserFile::Requests, "requests", "요청"),
         ] {
             let event = PageEvent::Unreadable {
                 what,
@@ -454,6 +538,17 @@ mod tests {
             toast_content(Lang::En, &event).0,
             "Your changes could not be saved: No space left on device"
         );
+        let event = PageEvent::NoTools {
+            error: Some("no socket".into()),
+        };
+        assert_eq!(
+            toast_content(Lang::En, &event).0,
+            "The agent has no tools in this window: no socket"
+        );
+        assert_eq!(
+            toast_content(Lang::Ko, &PageEvent::NoTools { error: None }).0,
+            "이 창에서는 에이전트가 도구를 쓸 수 없습니다. 다른 프로그램이 같은 데이터 폴더를 쓰고 있습니다"
+        );
     }
 
     #[test]
@@ -471,7 +566,7 @@ mod tests {
         );
         assert_eq!(
             toast_content(Lang::Ko, &dialog("Leave site?", true)).0,
-            "에이전트 대신 페이지 confirm에 OK 응답: Leave site?"
+            "에이전트 대신 페이지 confirm에 확인 응답: Leave site?"
         );
     }
 
@@ -681,6 +776,33 @@ mod view_tests {
     }
 
     #[gpui::test]
+    fn a_notice_leaves_the_field_of_the_chat_free(cx: &mut TestAppContext) {
+        let (toast, _, cx) = toast(cx);
+        let window = cx.update(|window, _| window.viewport_size());
+        let (width, height) = (f32::from(window.width), window.height);
+        // Beside the page at its narrowest, and over all of it.
+        for (name, chat) in [
+            ("page-event-toast-1", 420.0),
+            ("page-event-toast-2", width - 360.0),
+            ("page-event-toast-3", width),
+        ] {
+            toast.update(cx, |toast, _| toast.beside_chat(chat));
+            push(download(1, &"interrupted ".repeat(20)), &toast, cx);
+            let notice = cx.debug_bounds(name).unwrap();
+            assert!(
+                notice.left() >= px(16.0) && notice.top() >= px(0.0),
+                "{chat}"
+            );
+            let beside = notice.right() <= px(width - chat - 16.0);
+            assert!(
+                beside || notice.bottom() < height / 2.0,
+                "{chat} {notice:?}"
+            );
+            wait(SHOW_MS, cx);
+        }
+    }
+
+    #[gpui::test]
     fn clicking_show_in_folder_reports_that_download(cx: &mut TestAppContext) {
         let (toast, revealed, cx) = toast(cx);
         push(download(7, "completed"), &toast, cx);
@@ -690,6 +812,38 @@ mod view_tests {
         assert_eq!(*revealed.borrow(), vec![7]);
         // The notice stays until its time is up.
         assert_eq!(showing(&toast, cx), vec![1]);
+    }
+
+    /// A notice in a window whose first start guide covers everything.
+    struct UnderGuide(Entity<PageEventToast>);
+
+    impl Render for UnderGuide {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let size = window.viewport_size();
+            let guide = div().w(size.width).h(size.height).occlude();
+            div().size_full().child(self.0.clone()).child(
+                deferred(anchored().position(point(px(0.0), px(0.0))).child(guide))
+                    .with_priority(10),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_notice_lies_over_the_first_start_guide(cx: &mut TestAppContext) {
+        let revealed: Rc<RefCell<Vec<i64>>> = Rc::default();
+        let (view, cx) = cx.add_window_view({
+            let revealed = revealed.clone();
+            move |_, cx| {
+                UnderGuide(cx.new(|_| {
+                    PageEventToast::new(move |id, _, _| revealed.borrow_mut().push(id), look())
+                }))
+            }
+        });
+        let toast = view.read_with(cx, |view, _| view.0.clone());
+        push(download(7, "completed"), &toast, cx);
+        let button = cx.debug_bounds("page-event-reveal-1").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(*revealed.borrow(), vec![7]);
     }
 
     #[gpui::test]
@@ -708,5 +862,22 @@ mod view_tests {
         assert_eq!(showing(&toast, cx), vec![1, 2]);
         assert!(cx.debug_bounds("page-event-reveal-1").is_none());
         assert!(cx.debug_bounds("page-event-reveal-2").is_none());
+    }
+
+    #[test]
+    fn a_window_that_does_not_open_says_why() {
+        let text = |lang, error: Option<&str>| {
+            let event = PageEvent::WindowNotOpened {
+                name: "Work".into(),
+                error: error.map(str::to_owned),
+            };
+            toast_content(lang, &event).0
+        };
+        assert_eq!(text(Lang::En, None), "The window of Work is open already.");
+        assert_eq!(
+            text(Lang::En, Some("no shell")),
+            "The window of Work did not open: no shell"
+        );
+        assert!(text(Lang::Ko, None).starts_with("Work "));
     }
 }

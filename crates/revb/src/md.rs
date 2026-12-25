@@ -4,7 +4,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use rever_control::client::ControlClient;
+use rever_control::client::{ControlClient, opened_tab};
 use serde_json::{Value, json};
 
 use crate::result;
@@ -88,6 +88,7 @@ pub fn read(
     token: &str,
     limit: Duration,
 ) -> Result<Value, String> {
+    client.closes_its_tabs();
     let mut reader = Reader {
         client,
         token,
@@ -97,10 +98,7 @@ pub fn read(
     let opened = reader.call("browser_tabs", args)?;
     // A window told here opened before this page could: it is of an earlier action.
     let mut notes = std::mem::take(&mut reader.notes);
-    let tab = opened
-        .strip_prefix("opened background tab ")
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(tab, _)| tab)
+    let tab = opened_tab(&opened)
         .ok_or("the app did not say which tab it opened. Check browser_tabs --action list.")?;
     let page = reader.page(tab, url, limit);
     let windows = reader.close(tab);
@@ -334,7 +332,7 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (log, left) = (calls.clone(), Mutex::new(snapshots));
-        let answer = move |call: socket::Call, _: socket::Access| {
+        let answer = move |call: socket::Call, _: socket::Access, _: &socket::Client| {
             let args = &call.args;
             let tab = args["tab"].as_str().unwrap_or("-");
             let what = args["action"].as_str().unwrap_or(&call.tool);
@@ -342,6 +340,8 @@ mod tests {
             log.lock().unwrap().push(format!("{what} {state}"));
             let mut failed = false;
             let text = match what {
+                // The app closes it, should revb end before it does.
+                "open" if !call.temporary => return Reply::error("this tab would stay"),
                 "open" => format!(
                     "opened background tab t5: {}\n0 * t1 user{NOTE}[popup] tab t4 opened https://b.test/",
                     args["url"]

@@ -27,7 +27,7 @@ const MAX_URL_PATTERN_CHARS: usize = 2048;
 
 /// Engine answers that mean the document is being swapped, not that a check
 /// failed: the page is between two documents, so the next poll may hold.
-const ENGINE_BUSY: [&str; 3] = ["InternalError", "DocumentNotFound", "WebViewNotReady"];
+pub(crate) const ENGINE_BUSY: [&str; 3] = ["InternalError", "DocumentNotFound", "WebViewNotReady"];
 
 /// The pieces of a `url` pattern between its `*`s. One piece is a substring
 /// match; more are a glob over the whole URL. Repeated stars count as one.

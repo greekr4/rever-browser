@@ -16,21 +16,13 @@ use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::ThemeMode;
 
 use super::registry::{EditorProps, WorkflowAction, WorkflowKind, WorkflowRegistry};
-use super::store::WorkflowsStore;
+use super::store::{MAX_WORKFLOWS, WorkflowsStore};
 use super::types::Workflow;
 use crate::host::WorkflowHost;
 use crate::js::js_trim;
-use crate::ui::{ButtonKind, SANS, Tokens, Z_DIALOG, button, shadow, single_line, text, tooltip};
-
-// Inline English in the component (not dictionary keys), kept as it is there.
-const NEW_LABEL: &str = "New:";
-const NO_KINDS: &str = "No workflow kinds installed.";
-const NO_WORKFLOWS: &str = "No saved workflows yet.";
-const SAVE: &str = "Save";
-const RUNNING: &str = "Running…";
-const RUN: &str = "Run";
-const DELETE_TITLE: &str = "Delete this workflow?";
-const UNTITLED: &str = "Untitled";
+use crate::ui::{
+    ButtonKind, SANS, Tokens, Z_DIALOG, button, shadow, single_line, text, tooltip, unread_lines,
+};
 
 /// A list action asked to put this text in the agent chat's input
 /// (`useChatDraft.getState().push(body)`).
@@ -146,7 +138,9 @@ impl WorkflowPanel {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = self.draft.take() {
+        // An agent may have taken the last place since the button was drawn: the draft stays.
+        let fits = |draft: &mut Draft| self.store.read(cx).has_room_for(&draft.workflow.id);
+        if let Some(draft) = self.draft.take_if(fits) {
             self.store.update(cx, |store, cx| {
                 // A failed write keeps the workflow in the list, as with `persist`.
                 let _ = store.upsert(draft.workflow);
@@ -239,7 +233,8 @@ impl WorkflowPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let kind = self.registry.get(&draft.workflow.kind);
-        let can_save = !js_trim(&draft.workflow.name).is_empty();
+        let fits = self.store.read(cx).has_room_for(&draft.workflow.id);
+        let can_save = fits && !js_trim(&draft.workflow.name).is_empty();
         let header = div()
             .flex()
             .flex_none()
@@ -248,7 +243,10 @@ impl WorkflowPanel {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(kind.map_or_else(|| draft.workflow.kind.clone(), |k| k.label.into())),
+                    .child(kind.map_or_else(
+                        || draft.workflow.kind.clone(),
+                        |k| self.lang.t(k.label).into(),
+                    )),
             )
             .child(
                 div()
@@ -268,23 +266,28 @@ impl WorkflowPanel {
                         ),
                     )
                     .child(
-                        button("workflow-save", SAVE, ButtonKind::Primary, can_save, t).when(
+                        button(
+                            "workflow-save",
+                            self.lang.t("common.save"),
+                            ButtonKind::Primary,
                             can_save,
-                            |save| {
-                                save.on_click(
-                                    cx.listener(|panel, _: &ClickEvent, _, cx| panel.save(cx)),
-                                )
-                            },
-                        ),
+                            t,
+                        )
+                        .when(can_save, |save| {
+                            save.on_click(
+                                cx.listener(|panel, _: &ClickEvent, _, cx| panel.save(cx)),
+                            )
+                        }),
                     ),
             );
         let body = match &draft.editor {
             // The editor scrolls itself, so the macro's Run bar can stay pinned under it.
             Some(editor) => div().flex_1().min_h_0().child(editor.clone()),
-            None => div().text_color(t.theme.text_dim).child(format!(
-                "No editor registered for kind “{}”.",
-                draft.workflow.kind
-            )),
+            None => div().text_color(t.theme.text_dim).child(
+                self.lang
+                    .t("workflow.noEditor")
+                    .replace("{kind}", &draft.workflow.kind),
+            ),
         };
         div()
             .size_full()
@@ -292,7 +295,18 @@ impl WorkflowPanel {
             .flex_col()
             .gap(px(10.0))
             .child(header)
+            .when(!fits, |panel| panel.child(self.no_room(t)))
             .child(body)
+    }
+
+    /// Why nothing new can be saved.
+    fn no_room(&self, t: &Tokens) -> impl IntoElement + use<> {
+        let line = self.lang.t("workflow.full");
+        text(11.0)
+            .debug_selector(|| "workflow-full".to_owned())
+            .flex_none()
+            .text_color(t.error)
+            .child(line.replace("{count}", &MAX_WORKFLOWS.to_string()))
     }
 
     fn render_row(
@@ -308,11 +322,11 @@ impl WorkflowPanel {
         let lang = self.lang;
 
         let action = kind.filter(|kind| kind.action.is_some()).map(|kind| {
-            let label = if busy {
-                RUNNING
+            let label = lang.t(if busy {
+                "workflow.cli.running"
             } else {
-                kind.action_label.unwrap_or(RUN)
-            };
+                kind.action_label.unwrap_or("workflow.cli.run")
+            });
             let id = workflow.id.clone();
             button(
                 ("workflow-action", index),
@@ -343,8 +357,11 @@ impl WorkflowPanel {
                     .text_color(t.theme.text_dim)
                     // text-transform: uppercase; GPUI has no letter-spacing (0.4px).
                     .child(
-                        kind.map_or_else(|| workflow.kind.clone(), |kind| kind.label.to_owned())
-                            .to_uppercase(),
+                        kind.map_or_else(
+                            || workflow.kind.clone(),
+                            |kind| lang.t(kind.label).to_owned(),
+                        )
+                        .to_uppercase(),
                     ),
             )
             .child(
@@ -403,6 +420,7 @@ impl WorkflowPanel {
 
     fn render_list(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let kinds = self.registry.list();
+        let fits = self.store.read(cx).has_room_for("");
         let new_row = div()
             .flex()
             .flex_none()
@@ -413,35 +431,42 @@ impl WorkflowPanel {
                 div()
                     .mr(px(4.0))
                     .text_color(t.theme.text_dim)
-                    .child(NEW_LABEL),
+                    .child(self.lang.t("workflow.new")),
             )
             .when(kinds.is_empty(), |row| {
-                row.child(div().text_color(t.theme.text_dim).child(NO_KINDS))
+                row.child(
+                    div()
+                        .text_color(t.theme.text_dim)
+                        .child(self.lang.t("workflow.noKinds")),
+                )
             })
             .children(kinds.iter().map(|kind| {
                 let id = kind.id;
                 button(
                     gpui::ElementId::Name(format!("workflow-new-{id}").into()),
-                    format!("+ {}", kind.label),
+                    format!("+ {}", self.lang.t(kind.label)),
                     ButtonKind::Plain,
-                    true,
+                    fits,
                     t,
                 )
-                .tooltip(tooltip(kind.description, t))
-                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
-                    panel.start_new(id, window, cx)
-                }))
+                .tooltip(tooltip(self.lang.t(kind.description), t))
+                .when(fits, |new| {
+                    new.on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                        panel.start_new(id, window, cx)
+                    }))
+                })
             }));
 
         let workflows = self.store.read(cx).workflows().to_vec();
-        let list = if workflows.is_empty() {
+        let unread = self.store.read(cx).unread();
+        let list = if workflows.is_empty() && unread.is_empty() {
             // `.panel-empty`
             text(11.0)
                 .px(px(12.0))
                 .py(px(24.0))
                 .text_center()
                 .text_color(t.theme.text_dim)
-                .child(NO_WORKFLOWS)
+                .child(self.lang.t("workflow.none"))
                 .into_any_element()
         } else {
             div()
@@ -459,6 +484,7 @@ impl WorkflowPanel {
                         .enumerate()
                         .map(|(index, workflow)| self.render_row(index, workflow, t, cx)),
                 )
+                .children(unread_lines(unread, self.lang, t))
                 .into_any_element()
         };
 
@@ -468,6 +494,7 @@ impl WorkflowPanel {
             .flex_col()
             .gap(px(10.0))
             .child(new_row)
+            .when(!fits, |panel| panel.child(self.no_room(t)))
             .child(list)
     }
 
@@ -482,7 +509,7 @@ impl WorkflowPanel {
     ) -> impl IntoElement + use<> {
         let viewport = window.viewport_size();
         let name = if pending.name.is_empty() {
-            UNTITLED.to_owned()
+            self.lang.t("workflow.untitled").to_owned()
         } else {
             single_line(&pending.name)
         };
@@ -510,7 +537,7 @@ impl WorkflowPanel {
             .child(
                 text(13.0)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(DELETE_TITLE),
+                    .child(self.lang.t("workflow.deleteTitle")),
             )
             .child(
                 text(12.0)
@@ -705,6 +732,21 @@ mod view_tests {
     }
 
     #[gpui::test]
+    fn a_saved_entry_that_cannot_be_read_is_shown_in_the_list(cx: &mut TestAppContext) {
+        let host = Rc::new(FakeHost::default());
+        let at = open(&host, vec![], cx);
+        assert!(!shown(at.cx, "unread-0"));
+        let list = json!({ "state": { "workflows": [{ "id": 5, "name": "Night run" }] } });
+        at.storage.set(STORAGE_KEY, &list.to_string()).unwrap();
+        at.store.update(at.cx, |store, cx| {
+            store.reload();
+            cx.notify();
+        });
+        at.cx.run_until_parked();
+        assert!(shown(at.cx, "unread-0"));
+    }
+
+    #[gpui::test]
     fn new_workflow_saves_only_once_name_is_entered(cx: &mut TestAppContext) {
         let host = Rc::new(FakeHost::default());
         let mut at = open(&host, vec![], cx);
@@ -737,6 +779,38 @@ mod view_tests {
             json!({ "body": "Explain this request." })
         );
         assert!(shown(at.cx, "workflow-row-0"));
+    }
+
+    #[gpui::test]
+    fn a_full_list_starts_no_new_workflow_and_says_why(cx: &mut TestAppContext) {
+        let host = Rc::new(FakeHost::default());
+        let saved = (0..MAX_WORKFLOWS).map(|n| template(&format!("w{n}"), "A", "body"));
+        let mut at = open(&host, saved.collect(), cx);
+        assert!(shown(at.cx, "workflow-full"));
+        click(at.cx, "workflow-new-template");
+        assert_eq!(at.draft(), None);
+        // One of them can still be changed.
+        click(at.cx, "workflow-edit-0");
+        assert!(!shown(at.cx, "workflow-full"));
+        retype(at.cx, "template-name", "Changed");
+        click(at.cx, "workflow-save");
+        assert_eq!(at.saved()[0].1, "Changed");
+        // An editor that was open before an agent took the last place keeps its text.
+        at.store.update(at.cx, |store, cx| {
+            store.remove("w0").unwrap();
+            cx.notify();
+        });
+        at.cx.run_until_parked();
+        click(at.cx, "workflow-new-template");
+        retype(at.cx, "template-name", "Mine");
+        at.store.update(at.cx, |store, cx| {
+            store.upsert_at(template("agent", "B", ""), 900).unwrap();
+            cx.notify();
+        });
+        at.cx.run_until_parked();
+        assert!(shown(at.cx, "workflow-full"));
+        click(at.cx, "workflow-save");
+        assert_eq!(at.draft().map(|draft| draft.name), Some("Mine".to_owned()));
     }
 
     #[gpui::test]

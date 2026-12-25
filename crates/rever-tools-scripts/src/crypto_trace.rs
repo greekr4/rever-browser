@@ -15,7 +15,9 @@ use crate::ok_pretty;
 // verify / digest / encrypt call records its inputs and outputs into a
 // window.__revCrypto buffer. No debugger pause needed — this reveals the HMAC
 // key, the signed message, and the resulting signature at call time. Guarded
-// against double-install; stops pushing once the buffer is deleted.
+// against double-install; stops pushing once the buffer is deleted. The wrapped
+// functions stay after a stop, so each is wrapped once: a second time its calls would
+// be recorded twice.
 const HOOK: &str = r#"(() => {
   if (window.__revCrypto) return 'already-installed';
   window.__revCrypto = [];
@@ -45,7 +47,8 @@ const HOOK: &str = r#"(() => {
   }
   function push(rec) {
     var b = window.__revCrypto;
-    if (!b || b.length >= MAX) return;
+    if (!b) return;
+    if (b.length >= MAX) { b.dropped = (b.dropped || 0) + 1; return; }
     rec.t = Date.now();
     b.push(rec);
   }
@@ -53,8 +56,8 @@ const HOOK: &str = r#"(() => {
   if (S) {
     function wrap(name, argFn, captureResult) {
       var orig = S[name];
-      if (typeof orig !== 'function') return;
-      S[name] = function () {
+      if (typeof orig !== 'function' || orig.__revTraced) return;
+      var traced = S[name] = function () {
         var args = arguments;
         try { push(Object.assign({ op: 'subtle.' + name, stack: stackOf() }, argFn(args))); } catch (e) {}
         var p = orig.apply(this, args);
@@ -66,6 +69,7 @@ const HOOK: &str = r#"(() => {
         }
         return p;
       };
+      traced.__revTraced = true;
     }
     wrap('importKey', function (a) { return { format: a[0], keyMaterial: preview(a[1]), algorithm: JSON.stringify(a[2]) }; }, false);
     wrap('sign', function (a) { return { algorithm: JSON.stringify(a[0]), message: preview(a[2]) }; }, true);
@@ -76,11 +80,11 @@ const HOOK: &str = r#"(() => {
   return 'installed';
 })();"#;
 
-/// The id of the init script that reinstalls the hook on every new document
-/// (the TypeScript's module-level `persistentScriptId`).
+/// The ids of the init scripts that reinstall the hook on every new document, one for each
+/// start (the TypeScript's module-level `persistentScriptId`).
 #[derive(Default)]
 pub struct CryptoTraceState {
-    persistent_script_id: Mutex<Option<String>>,
+    persistent_script_ids: Mutex<Vec<String>>,
 }
 
 fn no_arguments() -> Value {
@@ -107,10 +111,11 @@ async fn start(ctx: &ToolContext) -> Result<ToolResult, String> {
     // Survive reloads / run before page scripts on the next navigation.
     let identifier = ctx.browser.add_init_script(HOOK).await?;
     let state = ctx.state::<CryptoTraceState>();
-    *state
-        .persistent_script_id
+    state
+        .persistent_script_ids
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(identifier);
+        .unwrap_or_else(|p| p.into_inner())
+        .push(identifier);
     // Also install into the already-loaded page right now.
     let now = ctx.browser.evaluate(HOOK).await?;
     Ok(ok(json!({
@@ -162,6 +167,16 @@ async fn list(ctx: &ToolContext) -> Result<ToolResult, String> {
         out.insert("count".into(), count);
     }
     out.insert("records".into(), records);
+    // The buffer takes the first 200 records and counts the rest.
+    let dropped = ctx
+        .browser
+        .evaluate("(window.__revCrypto || {}).dropped || 0")
+        .await?;
+    if let Some(dropped) = dropped.as_u64().filter(|dropped| *dropped > 0) {
+        out.insert("notRecorded".into(), dropped.into());
+        let note = "The buffer is full, later records are only counted. Empty it with crypto_trace_stop and start again right before the action.";
+        out.insert("note".into(), note.into());
+    }
     Ok(ok_pretty(&out))
 }
 
@@ -183,12 +198,13 @@ impl Tool for CryptoTraceStop {
 
 async fn stop(ctx: &ToolContext) -> Result<ToolResult, String> {
     let state = ctx.state::<CryptoTraceState>();
-    let identifier = state
-        .persistent_script_id
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    if let Some(identifier) = identifier {
+    let identifiers = std::mem::take(
+        &mut *state
+            .persistent_script_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    for identifier in identifiers {
         // A hook that is already gone is as good as removed.
         let _ = ctx.browser.remove_init_script(&identifier).await;
     }
@@ -218,6 +234,7 @@ mod tests {
     struct FakeBrowser {
         /// What `JSON.stringify(window.__revCrypto || [])` answers.
         buffer: Mutex<Option<Value>>,
+        dropped: Mutex<u64>,
         hook_installed: Mutex<bool>,
         init_scripts: Mutex<Vec<(String, String)>>,
         calls: Mutex<Vec<String>>,
@@ -249,6 +266,9 @@ mod tests {
                 match expression {
                     "JSON.stringify(window.__revCrypto || [])" => {
                         Ok(self.buffer.lock().unwrap().clone().unwrap_or(json!("[]")))
+                    }
+                    "(window.__revCrypto || {}).dropped || 0" => {
+                        Ok(json!(*self.dropped.lock().unwrap()))
                     }
                     "void (delete window.__revCrypto)" => {
                         *self.buffer.lock().unwrap() = None;
@@ -317,7 +337,64 @@ mod tests {
         for name in ["importKey", "sign", "verify", "digest", "encrypt"] {
             assert!(HOOK.contains(&format!("wrap('{name}', ")), "{name}");
         }
-        assert_eq!(HOOK.lines().count(), 59);
+    }
+
+    /// Runs `script` in node on a page with the hook at hand, or `None` without node.
+    fn in_node(script: &str) -> Option<Value> {
+        let page = "globalThis.window = globalThis; const hook = process.env.HOOK;
+            const start = () => (0, eval)(hook), stop = () => { delete window.__revCrypto; };
+            const digest = () => crypto.subtle.digest('SHA-256', new Uint8Array([1, 2]));
+            const ops = () => window.__revCrypto.map((r) => r.op);
+            const say = (value) => console.log(JSON.stringify(value));";
+        let output = std::process::Command::new("node")
+            .env("HOOK", HOOK)
+            .args(["-e", &format!("{page}(async () => {{ {script} }})()")])
+            .output();
+        let Ok(output) = output else {
+            eprintln!("skipped: node is not installed");
+            return None;
+        };
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        Some(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    #[test]
+    fn a_call_is_recorded_once_after_stop_and_start_in_the_same_page() {
+        let ops = in_node(
+            "start(); await digest(); stop(); await digest(); start(); await digest(); say(ops());",
+        );
+        if let Some(ops) = ops {
+            assert_eq!(ops, json!(["subtle.digest", "subtle.digest:result"]));
+        }
+        // A function the page put back is wrapped again.
+        let ops = in_node(
+            "start(); stop(); delete crypto.subtle.digest; start(); await digest(); say(ops());",
+        );
+        if let Some(ops) = ops {
+            assert_eq!(ops, json!(["subtle.digest", "subtle.digest:result"]));
+        }
+    }
+
+    #[test]
+    fn the_buffer_counts_what_it_has_no_room_for() {
+        let counts = in_node(
+            "start(); for (let i = 0; i < 150; i++) await digest(); \
+             say([window.__revCrypto.length, window.__revCrypto.dropped]);",
+        );
+        if let Some(counts) = counts {
+            assert_eq!(counts, json!([200, 100]));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_says_how_many_records_there_was_no_room_for() {
+        let (ctx, browser) = context(FakeBrowser::default());
+        *browser.dropped.lock().unwrap() = 7;
+        let (_, text) = call(CryptoTraceList, &ctx).await;
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["notRecorded"], 7);
+        assert!(answer["note"].as_str().unwrap().contains("full"));
     }
 
     #[tokio::test]
@@ -458,6 +535,17 @@ mod tests {
             calls(&browser),
             ["evaluate void (delete window.__revCrypto)"]
         );
+    }
+
+    // Only the last one was known: the hook of the first start stayed in its tab for good.
+    #[tokio::test]
+    async fn stop_removes_the_script_of_every_start() {
+        let (ctx, browser) = context(FakeBrowser::default());
+        call(CryptoTraceStart, &ctx).await;
+        call(CryptoTraceStart, &ctx).await;
+        assert_eq!(browser.init_scripts.lock().unwrap().len(), 2);
+        call(CryptoTraceStop, &ctx).await;
+        assert!(browser.init_scripts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

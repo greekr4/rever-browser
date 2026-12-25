@@ -8,6 +8,7 @@ mod args;
 
 pub mod findings;
 pub mod fix_hints;
+pub mod kept;
 pub mod robots;
 pub mod scan;
 pub mod scope;
@@ -61,9 +62,11 @@ pub(crate) async fn active_url(ctx: &ToolContext) -> Option<String> {
 pub(crate) mod testing {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
 
     use rever_scope::fence::clear_lab_hosts;
     use rever_scope::scope::end_scan_scope;
+    use rever_tools_api::handoff::{Approval, ApprovalDetail};
     use rever_tools_api::tool::{
         BoxFuture, Browser, PageInfo, TabInfo, Tool, ToolContext, unsupported,
     };
@@ -99,7 +102,8 @@ pub(crate) mod testing {
         }
     }
 
-    /// A scan at work: the owner's tab in front and the page its worker holds behind it.
+    /// A scan at work: the owner's tab in front and the page its worker holds behind it. The
+    /// owner allows what they are asked.
     pub struct TwoTabs {
         pub front: &'static str,
         pub held: &'static str,
@@ -125,6 +129,15 @@ pub(crate) mod testing {
             };
             let tabs = vec![tab(self.front, false), tab(self.held, true)];
             Box::pin(async move { Ok(tabs) })
+        }
+
+        fn request_user_approval(
+            &self,
+            _: u32,
+            _: ApprovalDetail,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Approval, String>> {
+            Box::pin(async { Ok(Approval::Allowed) })
         }
     }
 

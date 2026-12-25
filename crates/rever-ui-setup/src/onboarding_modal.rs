@@ -774,7 +774,7 @@ mod tests {
             row.hint,
             Some(Hint {
                 title_key: "onboard.signInWith",
-                cmd: "claude login"
+                cmd: "claude auth login"
             })
         );
         assert_eq!(row.status_line(Lang::Ko), "로그인 필요");

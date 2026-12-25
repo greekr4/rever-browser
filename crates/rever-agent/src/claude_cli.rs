@@ -50,6 +50,12 @@ pub fn find_claude_cli_in(
     pick_claude_cli(&dirs, is_executable, windows)
 }
 
+/// The user's `claude` for a session whose PATH is `path_env`: what the guide shows as
+/// installed is what a chat starts.
+pub fn find_claude_cli(path_env: Option<&str>) -> Option<String> {
+    find_claude_cli_in(path_env, &extra_dirs(), is_executable, cfg!(windows))
+}
+
 /// Resolves the user's `claude` binary once (PATH + common dirs) and remembers
 /// the answer, including "not installed". The app keeps one for its lifetime.
 #[derive(Debug, Default)]
@@ -65,10 +71,7 @@ impl ClaudeCliFinder {
     }
 
     pub fn find(&self) -> Option<&str> {
-        self.find_with(|| {
-            let path = env_lossy("PATH");
-            find_claude_cli_in(path.as_deref(), &extra_dirs(), is_executable, cfg!(windows))
-        })
+        self.find_with(|| find_claude_cli(env_lossy("PATH").as_deref()))
     }
 
     fn find_with(&self, resolve: impl FnOnce() -> Option<String>) -> Option<&str> {

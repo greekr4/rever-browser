@@ -1294,7 +1294,7 @@ mod tests {
         );
         assert_eq!(
             setup_hint(AgentHealthStatus::NeedsLogin, claude),
-            Some(("onboard.signInWith", "claude login"))
+            Some(("onboard.signInWith", "claude auth login"))
         );
         // No sign-in command to show for this one.
         assert_eq!(

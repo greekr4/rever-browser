@@ -8,12 +8,12 @@ description = "Tools acting on the page: dialogs, DOM edits, storage, service wo
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
+# A saved script is asked about while the user has scope rules.
+rever-scope = { path = "../rever-scope" }
 # Local overrides are intercept rules, kept in the list the intercept tools use.
 rever-tools-debug = { path = "../rever-tools-debug" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-# The host glob of an injection snippet is a JavaScript regex in the TypeScript.
-regex = "1"
 # clear_site_data refuses a public suffix (com, co.kr) as an origin.
 psl = "2.1"
 url = "2"
@@ -24,5 +24,7 @@ uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
+# Reads the host glob of an injection snippet as a page does.
+regex = "1"
 rstest = "0.29"
 tokio = { version = "1", features = ["macros", "rt"] }

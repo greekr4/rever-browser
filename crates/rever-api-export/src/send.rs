@@ -1,13 +1,14 @@
 //! The transport of both runners: [`send_verified_same_origin`], the send path
 //! that checks the server certificate and talks to the bundle's own origin only.
 
-use rever_tools_http::{replay_spec, send_verified_same_origin};
+use rever_tools_http::{replay_spec, send_verified_same_origin, send_verified_sign_in};
 
 use crate::call::{BoxFuture, Reply, Request, TIMEOUT, Transport};
 
 /// Sends through [`send_verified_same_origin`] and gives the call core [`TIMEOUT`]
 /// for it. A redirect to another scheme, host or port comes back as its 3xx answer:
-/// no sign-in body, header or cookie goes there, and none of its cookies is kept.
+/// no sign-in body, header or cookie goes there, and none of its cookies is kept. The call
+/// that signs in goes through [`send_verified_sign_in`], for the cookies of its own answer.
 pub struct Verified;
 
 impl Transport for Verified {
@@ -19,7 +20,10 @@ impl Transport for Verified {
                 request.headers.clone(),
                 request.body.clone(),
             );
-            let outcome = send_verified_same_origin(&spec, TIMEOUT).await;
+            let outcome = match request.signs_in {
+                true => send_verified_sign_in(&spec, TIMEOUT).await,
+                false => send_verified_same_origin(&spec, TIMEOUT).await,
+            };
             // One pair per header, so a server that sets two cookies has two.
             let set_cookies = outcome
                 .headers
@@ -160,7 +164,28 @@ mod tests {
                 ("host".to_owned(), "another.example".to_owned()),
             ],
             body: Some(r#"{"a":1}"#.to_owned()),
+            signs_in: false,
         }
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_sign_in_is_the_one_with_its_cookie() {
+        let (site, port) = listener().await;
+        let to_page = "HTTP/1.1 303 See Other\r\nLocation: /home\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let requests = serve(site, vec![redirect(308, "/login/"), to_page.to_owned()]);
+
+        let reply = Verified
+            .send(&Request {
+                signs_in: true,
+                ..request(format!("http://127.0.0.1:{port}/login"))
+            })
+            .await;
+
+        assert_eq!((reply.status, reply.error), (303, None));
+        assert_eq!(reply.set_cookies, ["sid=abc; Path=/"]);
+        let requests = requests.lock().expect("not poisoned");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("POST /login/ "), "{}", requests[1]);
     }
 
     #[tokio::test]

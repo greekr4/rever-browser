@@ -32,13 +32,22 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Tab; 3] = [Tab::Overview, Tab::Headers, Tab::Body];
 
-    /// The tab names are not translated in the Electron app either.
+    /// The tab's name for the code: the id of its button.
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "overview",
             Tab::Headers => "headers",
             Tab::Body => "body",
         }
+    }
+
+    /// The tab's name on the screen.
+    fn title(self, lang: Lang) -> &'static str {
+        lang.t(match self {
+            Tab::Overview => "drawer.overview",
+            Tab::Headers => "drawer.headers",
+            Tab::Body => "drawer.body",
+        })
     }
 }
 
@@ -96,21 +105,25 @@ pub fn elapsed_label(data: &StoredRequest) -> String {
 }
 
 /// The label/value pairs of the overview tab, top to bottom.
-pub fn overview_fields(data: &StoredRequest) -> Vec<(&'static str, String)> {
+pub fn overview_fields(data: &StoredRequest, lang: Lang) -> Vec<(&'static str, String)> {
     let dash = || "—".to_owned();
     vec![
-        ("Method", data.method.clone()),
+        (lang.t("traffic.method"), data.method.clone()),
         ("URL", data.url.clone()),
-        ("Host", data.host.clone()),
-        ("Type", data.resource_type.clone()),
-        ("Status", data.status.map_or_else(dash, |s| s.to_string())),
+        (lang.t("drawer.host"), data.host.clone()),
+        (lang.t("traffic.type"), data.resource_type.clone()),
+        (
+            lang.t("traffic.status"),
+            data.status.map_or_else(dash, |s| s.to_string()),
+        ),
         ("MIME", data.mime_type.clone().unwrap_or_else(dash)),
         (
-            "Size",
-            data.encoded_data_length
-                .map_or_else(dash, |n| format!("{n} bytes")),
+            lang.t("traffic.size"),
+            data.encoded_data_length.map_or_else(dash, |n| {
+                lang.t("drawer.bytes").replace("{n}", &n.to_string())
+            }),
         ),
-        ("Elapsed", elapsed_label(data)),
+        (lang.t("drawer.elapsed"), elapsed_label(data)),
         ("requestId", data.request_id.clone()),
     ]
 }
@@ -286,10 +299,8 @@ impl TrafficDetailDrawer {
                 let view = JsonView::raw(body, content_type, lang, theme_mode);
                 Some(cx.new(|_| view))
             };
-            self.request_json = viewer(
-                data.request_post_data.as_deref(),
-                data.request_headers.as_ref(),
-            );
+            let sent = data.request_text();
+            self.request_json = viewer(sent.as_deref(), data.request_headers.as_ref());
             if let ResponseBody::Text(body) = response_body(data) {
                 self.response_json = viewer(body, data.response_headers.as_ref());
             }
@@ -408,7 +419,9 @@ impl TrafficDetailDrawer {
         let cut = |truncated: Option<bool>, selector: &'static str| {
             (truncated == Some(true)).then(|| {
                 let note = div().debug_selector(move || selector.into());
-                note.mt(px(4.0)).opacity(0.6).child("[truncated…]")
+                note.mt(px(4.0))
+                    .opacity(0.6)
+                    .child(self.lang.t("drawer.truncated"))
             })
         };
         let request_cut = || cut(data.request_post_data_truncated, "detail-request-cut");
@@ -430,20 +443,32 @@ impl TrafficDetailDrawer {
                     .mt(px(5.0))
                     .text_size(px(11.0))
                     .text_color(t.theme.status_error)
-                    .child(format!("error: {error}")),
+                    .child(self.lang.t("drawer.error").replace("{error}", error)),
             ),
             ResponseBody::Base64 { chars } => div().child(response_heading()).child(
                 div()
                     .mt(px(5.0))
                     .text_size(px(11.0))
                     .opacity(0.5)
-                    .child(format!("(base64-encoded binary, {chars} chars)"))
+                    .child(
+                        self.lang
+                            .t("drawer.base64")
+                            .replace("{n}", &chars.to_string()),
+                    )
                     .children(response_cut()),
             ),
-            ResponseBody::Text(_) => block("Response body", &self.response_json, response_cut()),
+            ResponseBody::Text(_) => block(
+                self.lang.t("drawer.responseBody"),
+                &self.response_json,
+                response_cut(),
+            ),
         };
         div()
-            .child(block("Request body", &self.request_json, request_cut()))
+            .child(block(
+                self.lang.t("drawer.requestBody"),
+                &self.request_json,
+                request_cut(),
+            ))
             .child(response)
             .into_any_element()
     }
@@ -540,15 +565,15 @@ impl Render for TrafficDetailDrawer {
             (LoadState::NotFound, _) => div()
                 .mt(px(12.0))
                 .opacity(0.5)
-                .child("Request no longer in capture buffer.")
+                .child(lang.t("drawer.gone"))
                 .into_any_element(),
             (LoadState::Error, _) => div()
                 .mt(px(12.0))
                 .text_color(t.theme.status_error)
-                .child("Failed to load request details.")
+                .child(lang.t("drawer.loadFailed"))
                 .into_any_element(),
             (LoadState::Loaded(data), Tab::Overview) => {
-                let (fields, params) = (overview_fields(data), parse_query_params(&data.url));
+                let (fields, params) = (overview_fields(data, lang), parse_query_params(&data.url));
                 self.overview(fields, params, cx)
             }
             (LoadState::Loaded(data), Tab::Headers) => {
@@ -652,7 +677,7 @@ impl Render for TrafficDetailDrawer {
                     .border_b_1()
                     .border_color(t.theme.border)
                     .children(Tab::ALL.map(|tab| {
-                        seg_button(tab.label(), tab.label(), self.tab == tab, &t)
+                        seg_button(tab.label(), tab.title(lang), self.tab == tab, &t)
                             .flex_1()
                             .flex()
                             .justify_center()
@@ -829,7 +854,7 @@ mod tests {
 
     #[test]
     fn overview_fills_missing_values_with_dash() {
-        let fields = overview_fields(&request());
+        let fields = overview_fields(&request(), Lang::En);
         let labels: Vec<_> = fields.iter().map(|(label, _)| *label).collect();
         assert_eq!(
             labels,
@@ -860,7 +885,7 @@ mod tests {
         data.mime_type = Some(String::new());
         data.encoded_data_length = Some(0);
         data.completed_at = Some(1_034);
-        let fields = overview_fields(&data);
+        let fields = overview_fields(&data, Lang::En);
         let values: Vec<_> = fields.iter().map(|(_, value)| value.as_str()).collect();
         // Present-but-empty values are shown, not replaced by a dash.
         assert_eq!(&values[4..8], ["0", "", "0 bytes", "34ms"]);
@@ -868,7 +893,7 @@ mod tests {
         data.status = Some(200);
         data.mime_type = Some("application/json".into());
         data.encoded_data_length = Some(15_360);
-        let fields = overview_fields(&data);
+        let fields = overview_fields(&data, Lang::En);
         let values: Vec<_> = fields.iter().map(|(_, value)| value.as_str()).collect();
         assert_eq!(&values[4..7], ["200", "application/json", "15360 bytes"]);
     }

@@ -268,6 +268,18 @@ static PARTICLE: LazyLock<Regex> = LazyLock::new(|| regex(r"([^/\p{Hangul}])\p{H
 static OPEN: LazyLock<Regex> =
     LazyLock::new(|| regex(r"\{[^{}/]*\}|<[^<>/]*>|\[[^\[\]/]*\]|/:[A-Za-z_][\w-]*|/\*"));
 
+/// `path` as the address of a call has it: `/plants/장미` is `/plants/%EC%9E%A5%EB%AF%B8`.
+fn escaped(path: String) -> String {
+    if path.is_ascii() {
+        return path;
+    }
+    let Ok(mut url) = url::Url::parse("http://localhost/") else {
+        return path;
+    };
+    url.set_path(&path);
+    url.path().to_owned()
+}
+
 /// The path with its ids and open values as `:id`, and without empty segments.
 fn folded(path: &str) -> String {
     let path = OPEN.replace_all(path, |found: &regex::Captures| {
@@ -278,7 +290,7 @@ fn folded(path: &str) -> String {
         }
     });
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    template_path(&format!("/{}", segments.join("/")))
+    template_path(&escaped(format!("/{}", segments.join("/"))))
 }
 
 /// Host and port of an address. One computer has several loopback names, and a socket has
@@ -344,6 +356,22 @@ impl Place {
             example: example.filter(|real| *real != path),
             path,
         })
+    }
+
+    /// The endpoint of a call.
+    pub fn of_call(method: &str, url: &str) -> Option<Self> {
+        let url = url::Url::parse(url).ok()?;
+        Some(Self {
+            host: host_of(&url),
+            site: origin_of(Some(url.as_str())),
+            method: method.to_ascii_uppercase(),
+            path: folded(url.path()),
+            example: None,
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     pub fn is(&self, other: &Self) -> bool {
@@ -809,6 +837,10 @@ mod tests {
             (
                 ("GET /plants/{code}: SQL injection", "", PLANT),
                 ("GET /plants/FERN-7: SQLi", "", PLANT),
+            ),
+            (
+                ("GET /plants/{code}: SQL injection", "", "/plants/장미"),
+                ("GET /plants/장미: SQLi", "", "/plants/장미"),
             ),
             // The address is the page that shows it, and the socket has the host of the page.
             (

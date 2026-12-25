@@ -1,8 +1,11 @@
+use std::cell::Cell;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{App, Context, Focusable, WeakEntity, Window};
+use gpui::{App, Context, Focusable, ScrollHandle, WeakEntity, Window};
+use rever_chat_core::provider_notice::Refusal;
 use rever_ui_chat::chat_history_menu::{ChatHistoryMenuProps, HistoryRow};
 use rever_ui_chat::model_picker::ModelPickerProps;
+use rever_ui_kit::i18n::Lang;
 use rever_ui_state::chat_history::new_conversation_id;
 use rever_ui_state::constants::AcpAgentId;
 
@@ -10,6 +13,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::agent::AgentEvent;
+use crate::scan::refusal_why;
 
 use super::{Browser, now_ms};
 
@@ -63,9 +67,81 @@ pub(super) fn queue_push(queue: &mut Vec<QueuedMessage>, seq: &mut u64, text: St
     id
 }
 
-/// Remove and return the front message (the next one to auto-send), if any.
-pub(super) fn queue_pop_front(queue: &mut Vec<QueuedMessage>) -> Option<QueuedMessage> {
-    (!queue.is_empty()).then(|| queue.remove(0))
+/// The queue takes its room from the log: a reader who is at the newest line stays there.
+/// Called before the queue grows, as `log` knows its size from the last frame only.
+pub(super) fn keep_newest_line(log: &ScrollHandle) {
+    if shows_end(log.offset().y.into(), log.max_offset().y.into()) {
+        log.scroll_to_bottom();
+    }
+}
+
+/// What takes room from the log while an answer comes (a draft of more lines, a question)
+/// leaves a reader at its very end there. Called in each draw: a scroll of any length lets go.
+pub(crate) fn hold_end(log: &ScrollHandle) {
+    if -log.offset().y >= log.max_offset().y {
+        log.scroll_to_bottom();
+    }
+}
+
+/// The queued row that is open in the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueEdit {
+    pub id: u64,
+    /// The row was next when a turn ended: the queue goes on once the edit is over.
+    pub held: bool,
+}
+
+/// Remove and return the message to send now that no turn runs. The row being edited is
+/// not sent with its old text: it holds the queue until the edit is over.
+pub(super) fn queue_next(
+    queue: &mut Vec<QueuedMessage>,
+    edit: &mut Option<QueueEdit>,
+) -> Option<QueuedMessage> {
+    let next = queue.first()?.id;
+    if let Some(edit) = edit.as_mut().filter(|edit| edit.id == next) {
+        edit.held = true;
+        return None;
+    }
+    Some(queue.remove(0))
+}
+
+/// End the edit: the row gets the `typed` text. One cleared to nothing is removed, as an
+/// empty composer sends nothing. Whether the queue waited for it.
+pub(super) fn queue_end_edit(
+    queue: &mut Vec<QueuedMessage>,
+    edit: &mut Option<QueueEdit>,
+    typed: &str,
+) -> bool {
+    let Some(edit) = edit.take() else {
+        return false;
+    };
+    let typed = typed.trim();
+    if typed.is_empty() {
+        queue_take(queue, edit.id);
+    } else if let Some(message) = queue.iter_mut().find(|m| m.id == edit.id) {
+        message.text = typed.to_owned();
+    }
+    edit.held
+}
+
+/// Open the row `id` in the editor. There is one editor, so what was `typed` for the row
+/// that is open now is kept, as with Enter. The text of the new row, and whether the queue
+/// waited for the edit that ended.
+pub(super) fn queue_start_edit(
+    queue: &mut Vec<QueuedMessage>,
+    edit: &mut Option<QueueEdit>,
+    typed: &str,
+    id: u64,
+) -> (Option<String>, bool) {
+    let waited = queue_end_edit(queue, edit, typed);
+    let text = queue.iter().find(|m| m.id == id).map(|m| m.text.clone());
+    *edit = text.is_some().then_some(QueueEdit { id, held: false });
+    (text, waited)
+}
+
+/// End the edit and leave the row its old text. Whether the queue waited for it.
+pub(super) fn queue_cancel_edit(edit: &mut Option<QueueEdit>) -> bool {
+    edit.take().is_some_and(|edit| edit.held)
 }
 
 /// Remove and return the message with `id`, leaving the rest in order.
@@ -140,6 +216,30 @@ pub(crate) fn reveal_step(mut reveal: Reveal, total: usize, now: Instant) -> Rev
         reveal.at = now;
     }
     reveal
+}
+
+/// One frame of reply `line`, of which `total` characters came so far: how many of them to
+/// draw. `log` is given for a reader who is at the newest line, and stays there in every
+/// frame that draws more, the one with the last characters too.
+pub(crate) fn reveal_frame(
+    reveal: &Cell<Reveal>,
+    line: usize,
+    total: usize,
+    now: Instant,
+    log: Option<&ScrollHandle>,
+) -> usize {
+    let mut before = reveal.get();
+    if before.line != line {
+        before = Reveal::start(line, now);
+    }
+    let next = reveal_step(before, total, now);
+    reveal.set(next);
+    if let Some(log) = log
+        && next.chars > before.chars
+    {
+        log.scroll_to_bottom();
+    }
+    next.chars
 }
 
 /// Whether a scrolled list shows its end: within a few lines of it counts, so a reader
@@ -250,6 +350,7 @@ pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
         }
     };
     match event {
+        AgentEvent::Unfinished(_) => finish_tools(chat),
         AgentEvent::Text(text) => {
             let reply = chat
                 .last_mut()
@@ -280,11 +381,43 @@ pub(super) fn apply_agent_event(chat: &mut Vec<ChatLine>, event: &AgentEvent) {
             }
         }
         AgentEvent::Done | AgentEvent::Failed(_) => finish_tools(chat),
-        // Shown as a prompt over the window, not as a line of the conversation.
+        // A permission is a prompt over the window, a refusal has [`note_refusal`].
         AgentEvent::Permission(_)
         | AgentEvent::Usage(_)
         | AgentEvent::Refusal(_)
         | AgentEvent::Model(_) => {}
+    }
+}
+
+/// Say in the conversation that Claude refused the message: without it the reply is empty or
+/// stops with no reason. The CLI tells one refusal in up to three lines, so a turn has one
+/// notice, the one that says the most.
+pub(super) fn note_refusal(chat: &mut Vec<ChatLine>, refusal: &Refusal, lang: Lang) {
+    let refused = format!("⚠ {}", lang.t("chat.refusedMessage"));
+    let text = format!("{refused} {}", refusal_why(lang, refusal));
+    let text = text.trim_end().to_owned();
+    let told = chat
+        .iter_mut()
+        .rev()
+        .take_while(|line| !line.from_user)
+        .find(|line| line.failed && line.text.starts_with(&refused));
+    match told {
+        Some(line) if line.text.len() >= text.len() => {}
+        Some(line) => line.text = text,
+        None => chat.push(ChatLine {
+            from_user: false,
+            text,
+            failed: true,
+            tool: None,
+        }),
+    }
+}
+
+/// The turn ended on the refusal that [`note_refusal`] told, and no other model took over:
+/// the notice also says what the user can do.
+pub(super) fn end_on_refusal(chat: &mut [ChatLine], lang: Lang) {
+    if let Some(notice) = chat.last_mut().filter(|line| line.failed) {
+        notice.text = format!("{} {}", notice.text, lang.t("chat.refusedNext"));
     }
 }
 
@@ -386,22 +519,30 @@ impl Browser {
         }
     }
 
+    /// Send what was typed in the composer.
     pub fn send_chat(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
+        self.views
+            .composer
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.send_message(text, cx);
+    }
+
+    /// Send `text`, which comes from the composer or the queue. A draft in the composer
+    /// stays as it is.
+    fn send_message(&mut self, text: &str, cx: &mut Context<Self>) {
         // One turn at a time: while a turn streams, Enter queues the message instead of
         // starting a second turn. It flushes in order as each turn ends.
         if self.agent_busy {
+            keep_newest_line(&self.chat_scroll);
             queue_push(
                 &mut self.chat_queue,
                 &mut self.chat_queue_seq,
                 text.to_owned(),
             );
-            self.views
-                .composer
-                .update(cx, |input, cx| input.set_text("", cx));
             cx.notify();
             return;
         }
@@ -411,9 +552,6 @@ impl Browser {
             failed: false,
             tool: None,
         });
-        self.views
-            .composer
-            .update(cx, |input, cx| input.set_text("", cx));
         // Sending is a move to the newest line, wherever the reader was.
         self.chat_scroll.scroll_to_bottom();
         // A session that has not seen the conversation gets it with the message.
@@ -434,73 +572,92 @@ impl Browser {
     /// running turn is stopped first (its session's history is replayed into the next
     /// one), so this is an interrupt-and-inject, not a second concurrent turn.
     pub(crate) fn send_queued_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        // A row that is being edited goes out as it reads now.
+        let waited = self.queue_edit.is_some_and(|edit| edit.id == id) && self.end_queue_edit(cx);
         let Some(message) = queue_take(&mut self.chat_queue, id) else {
+            // The edit had cleared it.
+            if waited {
+                self.send_next_queued(cx);
+            }
+            cx.notify();
             return;
         };
-        if self.editing_queue_id == Some(id) {
-            self.editing_queue_id = None;
-        }
         if self.agent_busy {
             self.stop_chat(cx);
         }
-        self.send_chat(&message.text, cx);
+        self.send_message(&message.text, cx);
     }
 
-    /// Flush the front queued message as the next turn, once the running one has ended.
-    pub(super) fn send_next_queued(&mut self, cx: &mut Context<Self>) {
-        if self.agent_busy {
+    /// Whether the chat can start a turn now. A scan and a check of a finding take no message.
+    pub(crate) fn takes_messages(&self) -> bool {
+        !self.agent_busy && !self.redteam_running && !self.checks_again()
+    }
+
+    /// Flush the front queued message as the next turn, once the running one has ended well,
+    /// or at the user's press. What cannot go now stays in the queue.
+    pub(crate) fn send_next_queued(&mut self, cx: &mut Context<Self>) {
+        if !self.takes_messages() {
             return;
         }
-        if let Some(message) = queue_pop_front(&mut self.chat_queue) {
-            if self.editing_queue_id == Some(message.id) {
-                self.editing_queue_id = None;
-            }
-            self.send_chat(&message.text, cx);
+        if let Some(message) = queue_next(&mut self.chat_queue, &mut self.queue_edit) {
+            self.send_message(&message.text, cx);
         }
     }
 
     /// Drop the queued message with `id`; the rest keep their order.
     pub(crate) fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         if queue_take(&mut self.chat_queue, id).is_some() {
-            if self.editing_queue_id == Some(id) {
-                self.editing_queue_id = None;
+            let edit = self.queue_edit.take_if(|edit| edit.id == id);
+            if edit.is_some_and(|edit| edit.held) {
+                self.send_next_queued(cx);
             }
             cx.notify();
         }
     }
 
-    /// Open the queued row `id` for editing, seeding the shared editor with its text.
+    /// Open the queued row `id` for editing, seeding the shared editor with its text. The
+    /// cursor goes into it.
     pub(crate) fn start_queue_edit(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(text) = self
-            .chat_queue
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.text.clone())
-        else {
+        self.pending_focus = Some(self.views.queue_editor.focus_handle(cx));
+        cx.notify();
+        if self.queue_edit.is_some_and(|edit| edit.id == id) {
             return;
-        };
-        self.editing_queue_id = Some(id);
-        self.views
-            .queue_editor
-            .update(cx, |input, cx| input.set_text(text, cx));
+        }
+        let typed = self.views.queue_editor.read(cx).text();
+        let (text, waited) =
+            queue_start_edit(&mut self.chat_queue, &mut self.queue_edit, typed, id);
+        if let Some(text) = text {
+            self.views
+                .queue_editor
+                .update(cx, |input, cx| input.set_text(text, cx));
+        }
+        if waited {
+            self.send_next_queued(cx);
+        }
+    }
+
+    /// Close the editor and leave its row as it was. The queue goes on when it waited for
+    /// that.
+    pub(crate) fn cancel_queue_edit(&mut self, cx: &mut Context<Self>) {
+        if queue_cancel_edit(&mut self.queue_edit) {
+            self.send_next_queued(cx);
+        }
         cx.notify();
     }
 
-    /// Write the editor's text back into the row being edited and close the editor.
+    /// Write the editor's text back into the row being edited and close the editor. The
+    /// queue goes on when it waited for that.
     pub(crate) fn commit_queue_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.editing_queue_id.take() else {
-            return;
-        };
-        let text = self.views.queue_editor.read(cx).text().trim().to_owned();
-        if let Some(message) = self.chat_queue.iter_mut().find(|m| m.id == id) {
-            if text.is_empty() {
-                // An edit cleared to nothing removes the row, as it does in the composer.
-                queue_take(&mut self.chat_queue, id);
-            } else {
-                message.text = text;
-            }
+        if self.end_queue_edit(cx) {
+            self.send_next_queued(cx);
         }
         cx.notify();
+    }
+
+    /// Close the editor into its row. Whether the queue waited for it.
+    fn end_queue_edit(&mut self, cx: &Context<Self>) -> bool {
+        let typed = self.views.queue_editor.read(cx).text();
+        queue_end_edit(&mut self.chat_queue, &mut self.queue_edit, typed)
     }
 
     /// Move the dragged queued row so it lands where `target` sits now.
@@ -535,7 +692,7 @@ impl Browser {
         }
         self.chat.clear();
         self.chat_queue.clear();
-        self.editing_queue_id = None;
+        self.queue_edit = None;
         self.forget_agent();
         self.conversation_id = fresh_conversation_id();
         cx.notify();
@@ -557,7 +714,7 @@ impl Browser {
         };
         self.chat = messages_to_lines(&saved.messages);
         self.chat_queue.clear();
-        self.editing_queue_id = None;
+        self.queue_edit = None;
         self.conversation_id = saved.id.clone();
         self.forget_agent();
         self.chat_scroll.scroll_to_bottom();

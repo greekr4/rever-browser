@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 use rever_core::secret_scan::{is_sign_in_key, mask};
-use rever_core::traffic::{HOOK_ID, Headers, StoredRequest};
+use rever_core::traffic::{Headers, StoredRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -428,8 +428,11 @@ pub enum NoReplay {
     InlineScript,
     /// The capture has only a part of the body, or none of it.
     BodyCut,
-    /// The body is no text, and the capture, which keeps it as text, has lost bytes of it.
+    /// The body is no text, and the capture of another tool or of an older Rever, which
+    /// keeps it as text, has lost bytes of it.
     BodyNotText,
+    /// The body is no text, and only the curl line can hold its bytes.
+    BodyBinary,
     /// The body has a NUL, which no argument of a command holds.
     BodyNul,
 }
@@ -447,6 +450,9 @@ impl NoReplay {
             NoReplay::BodyNotText => {
                 "The body of this request is not text and the capture has lost bytes of it, so no code can send it again."
             }
+            NoReplay::BodyBinary => {
+                "The body of this request is not text, and only the curl command here can send it. Ask for curl."
+            }
             NoReplay::BodyNul => {
                 "The body of this request has a NUL byte, which a curl command cannot hold. Ask for python or typescript."
             }
@@ -462,30 +468,20 @@ pub fn no_replay(row: &StoredRequest, lang: CodegenLang) -> Option<NoReplay> {
     if row.request_post_data_truncated == Some(true) {
         return Some(NoReplay::BodyCut);
     }
+    let binary = row.request_post_data_base64 == Some(true);
+    if binary && lang != CodegenLang::Curl {
+        return Some(NoReplay::BodyBinary);
+    }
     let body = row.request_post_data.as_deref();
     if lang == CodegenLang::Curl && body.is_some_and(|body| body.contains('\0')) {
         return Some(NoReplay::BodyNul);
     }
-    let header = |name: &str| {
-        let mut headers = row.request_headers.iter().flatten();
-        headers.find(|(key, _)| key.eq_ignore_ascii_case(name))
-    };
-    // An answer that came before the whole body was sent leaves the start of the body.
-    let sent = header("content-length").and_then(|(_, length)| length.parse::<usize>().ok());
-    let whole = sent.map(|sent| sent == body.map_or(0, str::len));
-    // The capture reads every body as UTF-8, and U+FFFD stands for what was none. The
-    // length does not tell: three lost bytes may make one of these, which has three too.
+    // A body that was read as UTF-8 has U+FFFD for what was none. The length does not
+    // tell: three lost bytes may make one of these, which has three too.
     if body.is_some_and(|body| body.contains('\u{fffd}')) {
         return Some(NoReplay::BodyNotText);
     }
-    // A rule's answer leaves no body in the capture, only the type of the one there was.
-    // The scan's fence, which answers 204, has the body read first: none means none.
-    let left_out = row.request_id.starts_with(HOOK_ID)
-        && row.status != Some(204)
-        && body.is_none()
-        && header("content-type").is_some()
-        && !["GET", "HEAD"].contains(&row.method.as_str());
-    (left_out || whole == Some(false)).then_some(NoReplay::BodyCut)
+    (row.body_left_out() || row.body_by_its_length().is_ne()).then_some(NoReplay::BodyCut)
 }
 
 pub fn emit_python(raw: &RequestIR, mask_secrets: bool, library: PythonLibrary) -> String {
@@ -534,6 +530,23 @@ pub fn emit_python(raw: &RequestIR, mask_secrets: bool, library: PythonLibrary) 
 }
 
 pub fn emit_curl(raw: &RequestIR, mask_secrets: bool) -> String {
+    // --data-raw: plain --data would read a file when the body starts with "@".
+    curl_line(raw, mask_secrets, |body| {
+        format!("  --data-raw {}", shq(body))
+    })
+}
+
+/// The curl line of a request whose body is no text: `request_post_data` is the base64 of
+/// its bytes. They reach curl through a pipe, since no argument can hold a NUL.
+pub fn binary_curl(input: &CodegenInput, mask_secrets: bool) -> String {
+    let ir = build_request_ir(input);
+    let line = curl_line(&ir, mask_secrets, |_| "  --data-binary @-".to_owned());
+    let base64 = shq(input.request_post_data.unwrap_or_default());
+    format!("printf %s {base64} | base64 --decode | {line}")
+}
+
+/// `body` writes the option that carries the body.
+fn curl_line(raw: &RequestIR, mask_secrets: bool, body: impl Fn(&str) -> String) -> String {
     let ir = apply_mask(raw, mask_secrets);
     let plain = !ir.method.is_empty() && ir.method.bytes().all(|b| b.is_ascii_uppercase());
     let method = if plain {
@@ -570,9 +583,8 @@ pub fn emit_curl(raw: &RequestIR, mask_secrets: bool) -> String {
         // `-b` takes a text without a `=` for the name of a file.
         parts.push(format!("  -H {}", shq(&format!("cookie: {cookie_str}"))));
     }
-    // --data-raw: plain --data would read a file when the body starts with "@".
-    if let Some(body) = &ir.body {
-        parts.push(format!("  --data-raw {}", shq(body)));
+    if let Some(sent) = &ir.body {
+        parts.push(body(sent));
     }
     for (needed, option) in [
         (compressed, "  --compressed"),
@@ -634,6 +646,8 @@ pub fn generate_code(input: &CodegenInput, opts: &CodegenOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rever_core::traffic::HOOK_ID;
+
     use super::*;
 
     fn headers(pairs: &[(&str, &str)]) -> Headers {

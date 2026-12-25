@@ -563,8 +563,9 @@ fn span(run: &[Unit]) -> Option<(usize, usize)> {
 /// segments, credential parameters and JWT values in the query and fragment.
 /// `inner` is set for a URL that is itself a parameter value: its delimiters
 /// may be percent-encoded, and a URL inside it is not looked into again.
-/// `None` when nothing is masked.
-fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
+/// `hides` says of the value of a credential parameter and of a token path segment whether
+/// it is masked. `None` when nothing is masked.
+fn mask_url_parts(text: &str, inner: bool, hides: fn(&str) -> bool) -> Option<String> {
     let all = units(text, inner);
     let is = |byte: u8| move |unit: &Unit| unit.byte == byte;
     let fragment = all.iter().position(is(b'#')).unwrap_or(all.len());
@@ -604,7 +605,8 @@ fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
             after_word = 2;
             continue;
         }
-        if is_jwt(&text_of) || (after_word > 0 && looks_like_path_token(&text_of)) {
+        let token = after_word > 0 && looks_like_path_token(&text_of) && hides(&text_of);
+        if token || is_jwt(&text_of) {
             masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
         }
         after_word = after_word.saturating_sub(1);
@@ -628,13 +630,13 @@ fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
                 continue;
             };
             let value = decoded(&pair[eq + 1..]);
-            if is_secret_param_among(name, &names) || is_jwt(&value) {
+            if (is_secret_param_among(name, &names) && hides(&value)) || is_jwt(&value) {
                 // No head or tail kept: a URL is copied around more than a header.
                 masks.push((start, end, "****".to_owned()));
             } else if !inner && (looks_like_url(&value) || value.starts_with('/')) {
                 // A URL as a value (`redirect_uri`, `next`), one level deep and left
                 // encoded as it came apart from what is masked.
-                if let Some(masked) = mask_url_parts(&text[start..end], true) {
+                if let Some(masked) = mask_url_parts(&text[start..end], true, hides) {
                     masks.push((start, end, masked));
                 }
             }
@@ -661,7 +663,7 @@ fn mask_url_parts(text: &str, inner: bool) -> Option<String> {
 /// path segments (a JWT, or 20 or more characters after `/reset/` and the
 /// like). A relative URL works too.
 pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
-    match mask_url_parts(url, false) {
+    match mask_url_parts(url, false, |_| true) {
         Some(masked) => Cow::Owned(masked),
         None => Cow::Borrowed(url),
     }
@@ -801,7 +803,7 @@ fn looks_like_form(body: &str) -> bool {
 
 /// A form body with its secret pairs masked, `None` when nothing is masked.
 fn mask_form(form: &str) -> Option<String> {
-    mask_url_parts(&format!("?{form}"), false).map(|masked| masked[1..].to_owned())
+    mask_url_parts(&format!("?{form}"), false, |_| true).map(|masked| masked[1..].to_owned())
 }
 
 /// A script key with a quoted string value: `password: 'p'`, `'token': "t"`.
@@ -1593,6 +1595,44 @@ pub fn mask_body_secrets(body: &str) -> Cow<'_, str> {
     }
 }
 
+/// The base64 of a binary body or frame as a caller outside the app may see it: `****`
+/// when its bytes, read as text, hold a secret. base64 would carry a password between the
+/// parts of an upload past [`mask_body_secrets`].
+pub fn mask_binary_body(base64: &str) -> Cow<'_, str> {
+    let text = crate::traffic::body_text(base64, true);
+    match mask_body_secrets(&text) {
+        Cow::Owned(_) => Cow::Owned("****".to_owned()),
+        Cow::Borrowed(_) => base64.into(),
+    }
+}
+
+/// How the base64 of gzip, zlib, zstd and zip starts.
+const PACKED: [&str; 7] = ["H4sI", "eA", "eF", "eJ", "eN", "KLUv", "UEsD"];
+
+/// The request body of `entry` as a caller outside the app may see it, `Owned` when
+/// something in it is hidden. Nobody can tell what is in a compressed one, so all of it is.
+/// Any other binary one is judged as a frame of a socket is ([`mask_binary_body`]).
+pub fn masked_request_body(entry: &StoredRequest) -> Option<Cow<'_, str>> {
+    let body = entry.request_post_data.as_deref()?;
+    if entry.request_post_data_base64 != Some(true) {
+        return Some(mask_body_secrets(body));
+    }
+    let header = |wanted: &str| {
+        let mut headers = entry.request_headers.iter().flatten();
+        let found = headers.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+        found.map_or(String::new(), |(_, value)| value.to_ascii_lowercase())
+    };
+    let packed = !["", "identity"].contains(&header("content-encoding").as_str())
+        || PACKED.iter().any(|start| body.starts_with(start))
+        // The first byte of a gRPC message says whether it is compressed.
+        || (header("content-type").contains("grpc") && body.starts_with("AQ"));
+    if packed {
+        Some(Cow::Owned("****".to_owned()))
+    } else {
+        Some(mask_binary_body(body))
+    }
+}
+
 /// Longest pair value starting with `/` that is still read as a relative URL.
 const MAX_RELATIVE_URL: usize = 8_192;
 
@@ -1718,18 +1758,26 @@ pub fn without_key_bodies(text: &str) -> Cow<'_, str> {
     // Line breaks can be written as in a string (`\n`), and so can a slash (`\/`). Words that
     // follow a BEGIN line are no key: its lines are long, and only the last one, a line of one
     // word, can be short. No key has a slash in its first letters, which name its kind, but a
-    // path has.
-    static CUT: LazyLock<Regex> = LazyLock::new(|| {
+    // path has. Behind a DEK-Info line the letters are encrypted, and any can come first.
+    // Two patterns: regex 1.13.1 lifts the repeated fields out of an alternation, and then
+    // the wrong branch wins (rust-lang/regex#1400).
+    static CUT: LazyLock<[Regex; 2]> = LazyLock::new(|| {
         let (gap, line) = (r"(?:\\+[nrt]|\s)", r"(?:\\+[nr]|[\r\n])");
         let letter = r"(?:[A-Za-z0-9+/=]|\\+/)";
         let field = r"(?:Proc-Type|DEK-Info|Version|Comment): [^\r\n\\]*";
-        let (first, last) = ("[A-Za-z0-9+]", r#"(?:$|[\r\n\\"'`])"#);
-        let lines = format!("{gap}*{first}{{4}}{letter}{{16,}}(?:{gap}*{letter}{{20,}})*");
+        let encrypted = r"DEK-Info: [^\r\n\\]*";
+        let last = r#"(?:$|[\r\n\\"'`])"#;
         let short = format!("{gap}*{line}{gap}*");
-        Regex::new(&format!(
-            "^(?:{gap}+{field})*(?:({lines})(?:({short}{letter}+){last})?|({short}{first}{letter}*){last})"
-        ))
-        .expect("a constant pattern")
+        let body = |first: &str| {
+            let lines = format!("{gap}*{first}{{4}}{letter}{{16,}}(?:{gap}*{letter}{{20,}})*");
+            format!("(?:({lines})(?:({short}{letter}+){last})?|({short}{first}{letter}*){last})")
+        };
+        let (any, named) = (body(letter), body("[A-Za-z0-9+]"));
+        [
+            format!("^(?:{gap}+{field})*{gap}+{encrypted}{any}"),
+            format!("^(?:{gap}+{field})*{named}"),
+        ]
+        .map(|pattern| Regex::new(&pattern).expect("a constant pattern"))
     });
     let mut out = String::new();
     let mut rest = text;
@@ -1739,7 +1787,7 @@ pub fn without_key_bodies(text: &str) -> Cow<'_, str> {
         let next = BEGIN.find(after).map_or(after.len(), |next| next.start());
         let near = &after[..after.floor_char_boundary(next.min(LONGEST))];
         let cut = || {
-            let found = CUT.captures(&after[..next])?;
+            let found = CUT.iter().find_map(|cut| cut.captures(&after[..next]))?;
             let parts = found.iter().skip(1).flatten();
             parts.map(|part| part.end()).max()
         };
@@ -1771,6 +1819,116 @@ pub fn redact_patterns(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `value` looks like a credential by itself, and not like a name, a path or words.
+/// In a random one letters and digits take turns every few characters. In quotes one piece
+/// with a digit is enough: `"hunter2hunter"`, but not the name `"oauth2AccessToken"`.
+fn looks_like_credential(value: &str, quoted: bool) -> bool {
+    let kind = |byte: u8| match byte {
+        b'0'..=b'9' => '0',
+        b'a'..=b'z' => 'a',
+        b'A'..=b'Z' => 'A',
+        _ => ' ',
+    };
+    let kinds: Vec<char> = value.bytes().map(kind).collect();
+    let count = |wanted: char| kinds.iter().filter(|kind| **kind == wanted).count();
+    let after = |first: char, next: char| {
+        let pair = |pair: &&[char]| **pair == [first, next];
+        kinds.windows(2).filter(pair).count()
+    };
+    let (digits, letters) = (count('0'), count('a') + count('A'));
+    let (into_word, humps) = (after('0', 'a'), after('a', 'A'));
+    let turns = into_word + humps + after('0', 'A') + after('a', '0') + after('A', '0');
+    let random = turns * 4 >= digits + letters || into_word >= 3;
+    let one_piece = value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !value.contains(['.', '-', '_', '/']);
+    digits > 0 && letters > 0 && (random || quoted && one_piece && (into_word > 0 || humps == 0))
+}
+
+/// `text` as a report may show it: of each secret the first and the last characters, and
+/// nothing of a short one. The name before a value stays, and so does the kind of a private
+/// key. Mail addresses and phone numbers are left alone. Masked text comes back as it is.
+/// What only stands behind a name (`token = localStorage.getItem`) is masked when it
+/// [looks like a credential](looks_like_credential): what is cut here is gone for good.
+pub fn mask_secret_values(text: &str) -> String {
+    mask_values(text, mask)
+}
+
+/// [`mask_secret_values`] for an address, which stays one: a secret in it is `****`. Of the
+/// parameters that [`mask_url_secrets`] masks, a value that looks like no credential stays:
+/// in `?token=1` and in `?key=<script>` it is what was tried.
+pub fn mask_address_values(url: &str) -> String {
+    let masked = mask_url_parts(url, false, |value| looks_like_credential(value, true));
+    mask_values(masked.as_deref().unwrap_or(url), |_| "****".to_owned())
+}
+
+/// `hide` gives what is shown of a long secret.
+fn mask_values(text: &str, hide: fn(&str) -> String) -> String {
+    /// Of a value this long the first and the last four characters are most of it.
+    const SHORT: usize = 16;
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)(?: BLOCK)?-----")
+            .expect("a constant pattern")
+    });
+    // What stands between a name and its value, also in Markdown (`**token**: `v``), and
+    // the scheme of an Authorization header.
+    const IS: &str = r#"["'`\\]*\*{0,2}\s*[:=]\*{0,2}\s*\*{0,2}["'`\\]*"#;
+    const SCHEME: &str = r"(?:(?i-u:bearer|basic|token)\s+)?";
+    // A token without a form of its own, behind a name that says what it is. An
+    // `address_id` is no session.
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        let kinds = "token|secret|session|sess(?:ion)?[_-]?id|passw(?:or)?d|auth(?:orization)?";
+        let key = "(?:api|secret|access|private)[_-]?key";
+        let name = format!("[a-z0-9_-]*(?:{kinds}|{key})|api key|(?:[a-z0-9]+[_-])*sid");
+        let value = "[A-Za-z0-9][A-Za-z0-9._~+/=%-]{15,}";
+        Regex::new(&format!(r"(?-u:\b)(?i-u:{name}){IS}{SCHEME}{value}"))
+            .expect("a constant pattern")
+    });
+    // What stands before the value in a match.
+    static LEAD: LazyLock<Regex> = LazyLock::new(|| {
+        let name = r#"["'`]?(?:(?i-u:api) )?[A-Za-z0-9_-]+"#;
+        Regex::new(&format!("^(?:{name}{IS})?{SCHEME}")).expect("a constant pattern")
+    });
+    let is_proof = |lead: &str, value: &str| {
+        let name = lead.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        is_page_cursor(&name.to_ascii_lowercase())
+            || !looks_like_credential(value, lead.ends_with(['"', '\'', '`']))
+    };
+    let shown = |whole: &str, by_name: bool| {
+        let (lead, value) = whole.split_at(LEAD.find(whole).map_or(0, |lead| lead.end()));
+        let bare = value.trim_end_matches(['"', '\'', '.']);
+        if by_name && is_proof(lead, bare) {
+            return whole.to_owned();
+        }
+        let masked = match bare.chars().count() {
+            0..=SHORT => "****".to_owned(),
+            _ => hide(bare),
+        };
+        format!("{lead}{masked}{}", &value[bare.len()..])
+    };
+    let text = without_key_bodies(text);
+    let mut out = KEY.replace_all(&text, "‹$1 hidden›").into_owned();
+    let tokens = PII_PATTERNS
+        .iter()
+        .filter(|pattern| pattern.kind == "oauth-token-field");
+    for pattern in SECRET_PATTERNS.iter().chain(tokens) {
+        let by_name = [
+            "bearer-token",
+            "generic-secret-assignment",
+            "oauth-token-field",
+        ]
+        .contains(&pattern.kind);
+        let masked = pattern
+            .re
+            .replace_all(&out, |found: &Captures| shown(&found[0], by_name));
+        if let Cow::Owned(masked) = masked {
+            out = masked;
+        }
+    }
+    NAMED
+        .replace_all(&out, |found: &Captures| shown(&found[0], true))
+        .into_owned()
 }
 
 /// Redact every string in a value in its natural (unescaped) form before it is
@@ -1823,9 +1981,9 @@ pub fn scan_request(entry: &StoredRequest) -> Vec<Hit> {
         hits.extend(scan_text(body, "response-body"));
         hits.extend(scan_sensitive_fields(body, "response-body"));
     }
-    if let Some(post_data) = &entry.request_post_data {
-        hits.extend(scan_text(post_data, "request-body"));
-        hits.extend(scan_sensitive_fields(post_data, "request-body"));
+    if let Some(post_data) = entry.request_text() {
+        hits.extend(scan_text(&post_data, "request-body"));
+        hits.extend(scan_sensitive_fields(&post_data, "request-body"));
     }
     // Sensitive request headers, reported by name regardless of value shape.
     for (name, value) in entry.request_headers.iter().flatten() {
@@ -2461,11 +2619,194 @@ mod tests {
         ] {
             assert_eq!(without_key_bodies(&text), shown);
         }
-        let encrypted = format!(
-            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{LETTERS}Ab0"
-        );
-        assert_eq!(redact(&encrypted), "‹private-key:----…---- (31 chars)›");
+        // The letters of an encrypted key can start with a slash.
+        for body in [
+            format!("{LETTERS}Ab0"),
+            format!("/x3K{LETTERS}Ab0"),
+            format!("ab/c{LETTERS}{LETTERS}Ab0"),
+            "/x3Kq".to_owned(),
+        ] {
+            let encrypted = format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{body}"
+            );
+            assert_eq!(redact(&encrypted), "‹private-key:----…---- (31 chars)›");
+        }
         assert!(matches!(without_key_bodies("no key"), Cow::Borrowed(_)));
+    }
+
+    /// Before regex 1.13.2 the second branch won (rust-lang/regex#1400), and a mask of this
+    /// shape left all but the first line of a cut encrypted key in the text.
+    #[test]
+    fn of_two_branches_that_start_with_the_same_fields_the_first_that_fits_hides_the_key() {
+        let key = format!(
+            "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\nab/c{LETTERS}{LETTERS}Ab0"
+        );
+        let fields = r"^(?:\n(?:Proc-Type|DEK-Info): [^\n]*)*";
+        let encrypted = format!(r"{fields}\nDEK-Info: [^\n]*[\nA-Za-z0-9+/=]+");
+        let mask = Regex::new(&format!(r"{encrypted}|{fields}\n+[A-Za-z0-9+/=]+")).unwrap();
+        assert_eq!(mask.find(&key).map(|found| found.end()), Some(key.len()));
+    }
+
+    #[test]
+    fn a_secret_in_a_text_keeps_its_name_and_its_ends() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXg";
+        let block = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----",
+            LETTERS.repeat(3)
+        );
+        let jwt = mask(JWT);
+        assert!(jwt.starts_with("eyJh…"), "{jwt}");
+        for (text, shown) in [
+            (
+                format!("In /app.js:\n{block}\nIt signs the tokens."),
+                "In /app.js:\n‹RSA PRIVATE KEY hidden›\nIt signs the tokens.".to_owned(),
+            ),
+            (
+                format!("GET /me takes {JWT} of another user"),
+                format!("GET /me takes {jwt} of another user"),
+            ),
+            (
+                format!("curl -H 'Authorization: Bearer {JWT}' http://a.test/me"),
+                format!("curl -H 'Authorization: Bearer {jwt}' http://a.test/me"),
+            ),
+            (
+                "Authorization: Bearer 0a1b2c3d4e5f60718293".to_owned(),
+                "Authorization: Bearer 0a1b…8293 (20 chars)".to_owned(),
+            ),
+            (
+                r#"{"api_key":"k9f8e7d6c5b4a39281","password": "hunter2hunter"}"#.to_owned(),
+                r#"{"api_key":"k9f8…9281 (18 chars)","password": "****"}"#.to_owned(),
+            ),
+            (
+                "Cookie: JSESSIONID=0A1B2C3D4E5F60718293; lang=ko".to_owned(),
+                "Cookie: JSESSIONID=0A1B…8293 (20 chars); lang=ko".to_owned(),
+            ),
+            (
+                "refresh_token=def502003a1b9c8d7e6f&grant=x".to_owned(),
+                "refresh_token=def5…7e6f (20 chars)&grant=x".to_owned(),
+            ),
+            (
+                "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfi".to_owned(),
+                "aws_secret_access_key = wJal…xRfi (28 chars)".to_owned(),
+            ),
+            (
+                "SECRET_KEY=0a1b2c3d4e5f60718293 and API key: 0a1b2c3d4e5f60718293".to_owned(),
+                "SECRET_KEY=0a1b…8293 (20 chars) and API key: 0a1b…8293 (20 chars)".to_owned(),
+            ),
+            (
+                "**access_token**: `0a1b2c3d4e5f60718293`".to_owned(),
+                "**access_token**: `0a1b…8293 (20 chars)`".to_owned(),
+            ),
+            (
+                "authorization: bearer 0a1b2c3d4e5f60718293".to_owned(),
+                "authorization: bearer 0a1b…8293 (20 chars)".to_owned(),
+            ),
+            (
+                "Authorization: Basic dXNlcjE6cGFzczEyMzQ1".to_owned(),
+                "Authorization: Basic dXNl…MzQ1 (20 chars)".to_owned(),
+            ),
+            (
+                "Set-Cookie: auth=0a1b2c3d4e5f6071; Path=/".to_owned(),
+                "Set-Cookie: auth=****; Path=/".to_owned(),
+            ),
+            (
+                "session: 1f0c9a52-7d1e-4b7e-9a51-0c9d5a1b2c3d".to_owned(),
+                "session: 1f0c…2c3d (36 chars)".to_owned(),
+            ),
+            (
+                "GET /items?pageToken=CAESEAoMCLmZ0roGEMDs7fYB&token=Zm9vYmFyMTIzNDU2Nzg5"
+                    .to_owned(),
+                "GET /items?pageToken=CAESEAoMCLmZ0roGEMDs7fYB&token=Zm9v…Nzg5 (20 chars)"
+                    .to_owned(),
+            ),
+            (
+                "token = 'AbCdEf12GhIjKl34MnOp' is sent, password: \"Summer2026\" too".to_owned(),
+                "token = 'AbCd…MnOp (20 chars)' is sent, password: \"****\" too".to_owned(),
+            ),
+            (
+                "const key = \"AKIAABCDEFGHIJKLMNOP\"; apiKey=\"P@ssw0rd!\"".to_owned(),
+                "const key = \"AKIA…MNOP (20 chars)\"; apiKey=\"****\"".to_owned(),
+            ),
+        ] {
+            assert_eq!(mask_secret_values(&text), shown);
+            // A finding is masked when it is stored and again when it is shown.
+            assert_eq!(mask_secret_values(&shown), shown);
+        }
+        // What proves something and is no credential of somebody: names, paths, calls, words.
+        let proofs = [
+            r#"const token = localStorage.getItem("accessToken");"#,
+            "const token = window.localStorage.oauth2Session.accessToken;",
+            "password: req.body.newPassword is written to the log",
+            "session: not-invalidated-after-30-minutes",
+            "token: RS256-to-HS256-confusion-works",
+            "secret = process.env.JWT_SECRET_V2 || defaultSecret",
+            "accessToken: response.data.accessToken2",
+            "api_key: config.services.maps.apiKey",
+            "let session = await getServerSession(authOptions)",
+            "Authorization: Bearer base64EncodedAccessToken",
+            "Authorization: Bearer user-supplied-token-of-step-2",
+            "auth: requireAdminRole2FA(request)",
+            r#"{"password": "is-stored-in-plain-text", "secret": "defaultJwtSecret"}"#,
+            r#"password = "${DB_PASSWORD}" and token = "oauth2AccessTokenName""#,
+            "SECRET_KEY=change-me-in-production",
+            "session_id = Math.random().toString(36)",
+            "sessionId=incrementing-by-1-for-each-login",
+            "token=sent-over-http-and-in-the-query-on-2026-12-24",
+            "auth=api/v2/internal/users/list-without-login",
+            "next_page_token: CAESEAoMCLmZ0roGEMDs7fYB",
+            "session: still-valid-after-the-logout",
+            r#"JWT HMAC secret recovered offline: "changeme""#,
+            "alg=HS256 typ=JWT iss=https://a.test claims=exp,sub",
+            "GET /api/orders/1f0c9a52-7d1e-4b7e-9a51-0c9d5a1b2c3d answered 200",
+            "GET /api/orders?address_id=1f0c9a52-7d1e-4b7e-9a51-0c9d5a1b2c3d answered 200",
+            "refresh_token: still-valid-after-logout",
+            "access_token: never-expires",
+            "Bearer authentication/authorization is missing",
+            "The token is accepted without a signature",
+        ];
+        let cut: Vec<String> = proofs
+            .iter()
+            .map(|proof| mask_secret_values(proof))
+            .filter(|shown| !proofs.contains(&shown.as_str()))
+            .collect();
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
+    #[test]
+    fn an_address_without_its_secrets_is_still_an_address() {
+        const TOKEN: &str = "0a1b2c3d4e5f60718293";
+        for (url, shown) in [
+            (
+                "https://api.a.test/v1/items?pageToken=CAESEAoMCLmZ0roGEMDs7fYB&limit=5".to_owned(),
+                "https://api.a.test/v1/items?pageToken=CAESEAoMCLmZ0roGEMDs7fYB&limit=5",
+            ),
+            (
+                format!("https://a.test/cb?access_token={TOKEN}&next=1"),
+                "https://a.test/cb?access_token=****&next=1",
+            ),
+            // No rule for addresses knows this name.
+            (
+                format!("https://a.test/files?access_key={TOKEN}"),
+                "https://a.test/files?access_key=****",
+            ),
+            (
+                format!("https://a.test/reset/{TOKEN}?password=hunter2"),
+                "https://a.test/reset/****?password=****",
+            ),
+            // What was tried is no secret.
+            (
+                "https://a.test/v1?token=1&pin=0000&key=%3Cscript%3Ealert(1)%3C/script%3E"
+                    .to_owned(),
+                "https://a.test/v1?token=1&pin=0000&key=%3Cscript%3Ealert(1)%3C/script%3E",
+            ),
+            (
+                "/session/not-invalidated-after-30-minutes".to_owned(),
+                "/session/not-invalidated-after-30-minutes",
+            ),
+        ] {
+            assert_eq!(mask_address_values(&url), shown);
+            assert_eq!(mask_secret_values(shown), shown);
+        }
     }
 
     #[test]

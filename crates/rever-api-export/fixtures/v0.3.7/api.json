@@ -1,0 +1,452 @@
+{
+  "version": 1,
+  "kind": "rever-api",
+  "generator": "rever 0.3.7",
+  "site": "shop-test",
+  "title": "shop.test",
+  "baseUrl": "https://shop.test",
+  "writes": false,
+  "auth": {
+    "mode": "env",
+    "env": {
+      "cookie": "REVER_API_COOKIE",
+      "x-api-key": "REVER_API_X_API_KEY"
+    }
+  },
+  "signIn": {
+    "command": "post-api-auth-login"
+  },
+  "csrf": "get-api-auth-csrf",
+  "headers": {
+    "user-agent": "rever-api"
+  },
+  "endpoints": [
+    {
+      "command": {
+        "name": "get-api-items",
+        "desc": "Observed GET 3 time(s), last status 200.",
+        "method": "GET",
+        "path": "/api/items",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {
+          "page": {
+            "kind": "int",
+            "required": false
+          },
+          "q": {
+            "kind": "string",
+            "required": false
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": [
+          "/items",
+          "/total"
+        ]
+      },
+      "tag": "items",
+      "calls": 3,
+      "lastStatus": 200,
+      "summary": {
+        "purpose": "Lists the items of the shop.",
+        "detail": "The page comes from page."
+      }
+    },
+    {
+      "command": {
+        "name": "post-api-items",
+        "desc": "Observed POST 2 time(s), last status 201.",
+        "method": "POST",
+        "path": "/api/items",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "body": {
+          "json": {
+            "title": {
+              "kind": "string",
+              "required": false
+            },
+            "qty": {
+              "kind": "int",
+              "required": false
+            },
+            "gift": {
+              "kind": "bool",
+              "required": false
+            },
+            "tags": {
+              "kind": "array",
+              "required": false
+            },
+            "box": {
+              "kind": "object",
+              "required": false
+            }
+          }
+        },
+        "sessionHeaders": [
+          "x-csrf-token"
+        ],
+        "headers": {
+          "idempotency-key": {
+            "kind": "string",
+            "required": false
+          },
+          "x-tenant": {
+            "kind": "string",
+            "required": false
+          }
+        },
+        "fixedHeaders": {
+          "x-requested-with": "XMLHttpRequest"
+        },
+        "responsePointers": [
+          "/id"
+        ]
+      },
+      "jsonTypes": {
+        "title": "string",
+        "qty": "number",
+        "gift": "bool",
+        "tags": "array",
+        "box": "object"
+      },
+      "tag": "items",
+      "calls": 2,
+      "lastStatus": 201
+    },
+    {
+      "command": {
+        "name": "delete-api-items-id0",
+        "desc": "Observed DELETE 1 time(s), last status 204.",
+        "method": "DELETE",
+        "path": "/api/items/{id0}",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {
+          "id0": {
+            "kind": "string",
+            "required": true
+          }
+        },
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "items",
+      "calls": 1,
+      "lastStatus": 204
+    },
+    {
+      "command": {
+        "name": "get-login",
+        "desc": "Observed GET 4 time(s), last status 200.",
+        "method": "GET",
+        "path": "/login",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {
+          "_rsc": {
+            "kind": "string",
+            "required": false
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "login",
+      "calls": 4,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-checkout",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/checkout",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {
+          "_rsc": {
+            "kind": "string",
+            "required": false
+          },
+          "next": {
+            "kind": "string",
+            "required": false
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "checkout",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-next-data-id0-loginjson",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/_next/data/{id0}/login.json",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {
+          "id0": {
+            "kind": "string",
+            "required": true
+          }
+        },
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "_next",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-posts-id0-edit",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/posts/{id0}/edit",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {
+          "id0": {
+            "kind": "string",
+            "required": true
+          }
+        },
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "posts",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-unsubscribe",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/unsubscribe",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {
+          "token": {
+            "kind": "string",
+            "required": false
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "unsubscribe",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "trace-api-debug",
+        "desc": "Observed TRACE 1 time(s), last status 405.",
+        "method": "TRACE",
+        "path": "/api/debug",
+        "effect": "unknown",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "debug",
+      "calls": 1,
+      "lastStatus": 405
+    },
+    {
+      "command": {
+        "name": "head-api-ping",
+        "desc": "Observed HEAD 1 time(s), last status 200.",
+        "method": "HEAD",
+        "path": "/api/ping",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "ping",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-live",
+        "desc": "Observed GET 1 time(s), last status 101.",
+        "method": "GET",
+        "path": "/live",
+        "kind": "webSocket",
+        "messages": {
+          "sent": 2,
+          "received": 5,
+          "sentFields": {
+            "join": "string"
+          },
+          "receivedFields": {
+            "price": "int"
+          }
+        },
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "live",
+      "calls": 1,
+      "lastStatus": 101
+    },
+    {
+      "command": {
+        "name": "get-news",
+        "desc": "Observed GET 1 time(s), no status.",
+        "method": "GET",
+        "path": "/news",
+        "kind": "eventStream",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "news",
+      "calls": 1,
+      "lastStatus": 0
+    },
+    {
+      "command": {
+        "name": "post-files",
+        "desc": "Observed POST 1 time(s), last status 200.",
+        "method": "POST",
+        "path": "/files",
+        "multipart": true,
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "files",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "post-api-auth-login",
+        "desc": "Observed POST 1 time(s), last status 200.",
+        "method": "POST",
+        "path": "/api/auth/login",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "body": {
+          "form": {
+            "user name": {
+              "kind": "string",
+              "required": false
+            },
+            "password": {
+              "kind": "string",
+              "required": false
+            }
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "auth",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-api-auth-csrf",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/api/auth/csrf",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "auth",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "post-contact",
+        "desc": "Observed POST 1 time(s), last status 200.",
+        "method": "POST",
+        "path": "/contact",
+        "kind": "form",
+        "effect": "write",
+        "evidenceRequestIds": [],
+        "params": {},
+        "query": {},
+        "body": {
+          "form": {
+            "email": {
+              "kind": "string",
+              "required": false
+            }
+          }
+        },
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "contact",
+      "calls": 1,
+      "lastStatus": 200
+    },
+    {
+      "command": {
+        "name": "get-reports-id0pdf",
+        "desc": "Observed GET 1 time(s), last status 200.",
+        "method": "GET",
+        "path": "/reports/{id0}.pdf",
+        "kind": "download",
+        "effect": "read",
+        "evidenceRequestIds": [],
+        "params": {
+          "id0": {
+            "kind": "string",
+            "required": true
+          }
+        },
+        "query": {},
+        "sessionHeaders": [],
+        "responsePointers": []
+      },
+      "tag": "reports",
+      "calls": 1,
+      "lastStatus": 200
+    }
+  ]
+}

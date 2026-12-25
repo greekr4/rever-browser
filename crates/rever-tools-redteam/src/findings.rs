@@ -12,19 +12,24 @@
 use std::cmp::Ordering;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{
+    LazyLock, Mutex, PoisonError,
+    atomic::{self, AtomicU64},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Captures, Regex};
 use rever_analysis::token_decode::{jwts_in, token_kind};
 use rever_core::kept_file;
+use rever_core::kept_list::KeptList;
+use rever_core::secret_scan::{mask_address_values, mask_secret_values};
 use rever_scope::findings_dedupe::{
     DedupableFinding, MergeResult, endpoint_key_of, is_scan_noise, is_token_claim, merge_duplicates,
 };
 use rever_scope::findings_scope::{
     ExportScope, HasOrigin, canonical_origin_key, filter_by_origin, origin_of, resolve_export_scope,
 };
-use rever_scope::scope::{get_scope, scope_block_for_url};
+use rever_scope::scope::{get_scope, site_block};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err, ok};
 use serde::{Deserialize, Serialize};
@@ -33,6 +38,7 @@ use uuid::Uuid;
 
 use crate::args::{strings, text, validate};
 use crate::fix_hints::fix_hint;
+use crate::kept::{Checked, KeptRequest};
 use crate::robots::RobotsNotes;
 use crate::weakness::{self, Claim, Place};
 use crate::{pretty, schema};
@@ -81,6 +87,25 @@ impl Finding {
 
     fn seen_again(&mut self) {
         self.0.insert("seenAt".into(), json!(now_ms()));
+        // What a check said before that is out of date.
+        self.0.shift_remove("checkedAgain");
+    }
+
+    /// The request a machine check found it with. `None` for a finding of a
+    /// model and for one from before the requests were kept.
+    pub fn kept_request(&self) -> Option<KeptRequest> {
+        KeptRequest::deserialize(self.0.get("keptRequest")?).ok()
+    }
+
+    /// What came of checking it again ([`save_check`]).
+    pub fn checked_again(&self) -> Option<Checked> {
+        checked_in(&self.0)
+    }
+
+    /// Writes down what came of checking it again, and changes nothing else: whether it
+    /// counts is the user's word.
+    pub fn note_check(&mut self, checked: Checked) {
+        self.0.insert("checkedAgain".into(), json!(checked));
     }
 
     /// Whether somebody showed that it is so, or took it as it is.
@@ -158,6 +183,10 @@ impl Finding {
     }
 }
 
+fn checked_in(fields: &Map<String, Value>) -> Option<Checked> {
+    Checked::deserialize(fields.get("checkedAgain")?).ok()
+}
+
 impl HasOrigin for Finding {
     fn origin(&self) -> Option<&str> {
         self.0.get("origin").and_then(Value::as_str)
@@ -219,14 +248,27 @@ static PHONE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("built-in pattern compiles")
 });
 
-/// Redact PII before a finding is stored or rendered. The body is free text a
-/// worker wrote and workers mask inconsistently (one scan masked an applicant
+/// An address in a text.
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i-u:https?|wss?)://[^\s`'"<>)\]]+"#).expect("built-in pattern compiles")
+});
+
+/// `text` without its secrets. Of a token or a key its name and its first and last characters
+/// stay, as proof ([`mask_secret_values`]), and one in an address is `****`.
+fn mask_secrets(text: &str) -> String {
+    let text = LINK.replace_all(text, |link: &Captures| mask_address_values(&link[0]));
+    mask_secret_values(&text)
+}
+
+/// Redact PII and secrets before a finding is stored or rendered. The body is free text
+/// a worker wrote and workers mask inconsistently (one scan masked an applicant
 /// email, the next pasted it raw into the report), so enforce it deterministically.
-/// Emails and KR phone numbers only — a Korean name can't be told from ordinary
-/// Korean prose without mangling the whole report. Idempotent: already-masked
-/// values carry no digits/`@`-run to re-hit.
+/// Of the secrets see [`mask_secrets`]. Of PII emails and KR phone numbers only: a Korean
+/// name can't be told from ordinary Korean prose without mangling the whole report.
+/// Idempotent: already-masked values carry no digits/`@`-run to re-hit.
 pub fn mask_pii(text: &str) -> String {
-    let emails_masked = EMAIL.replace_all(text, "${1}****${2}");
+    let text = mask_secrets(text);
+    let emails_masked = EMAIL.replace_all(&text, "${1}****${2}");
     PHONE
         .replace_all(&emails_masked, |found: &Captures| {
             let number = found.get(0).map_or("", |m| m.as_str());
@@ -238,6 +280,11 @@ pub fn mask_pii(text: &str) -> String {
         .into_owned()
 }
 
+/// [`mask_pii`] for an address, which stays one: a secret in it is `****`.
+fn mask_address(url: &str) -> String {
+    mask_pii(&mask_address_values(url))
+}
+
 /// `String.prototype.trim()`: JavaScript's whitespace has U+FEFF and lacks U+0085.
 fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
@@ -245,19 +292,36 @@ fn js_trim(text: &str) -> &str {
 
 const STORE_FILE: &str = "findings.json";
 
+/// The findings that somebody removed since the last scan of their site, next to
+/// [`STORE_FILE`], so that a report does not take one for repaired or for new.
+const REMOVED_FILE: &str = "findings-removed.json";
+
+/// The newest of them that are kept, over all sites.
+const REMOVED_KEPT: usize = 200;
+
 /// The findings of this app, loaded from `<data_dir>/findings.json` on first
 /// use, in the order they were first stored. Held in `ctx.state::<FindingStore>()`.
 #[derive(Default)]
-pub struct FindingStore(Mutex<StoreState>);
+pub struct FindingStore {
+    state: Mutex<StoreState>,
+    /// [`StoreState::saves`] for a reader that must not wait for a save.
+    version: AtomicU64,
+}
 
 #[derive(Default)]
 struct StoreState {
     loaded: bool,
     findings: Vec<Finding>,
+    /// The entries of the file that are no finding.
+    kept: KeptList,
+    /// What [`REMOVED_FILE`] has, the oldest first.
+    removed: Vec<Finding>,
     /// The file is there and could not be read. It gets another name before the first save.
     unreadable: bool,
     /// That name, until a tool has told it.
     untold: Option<String>,
+    /// How often the findings changed.
+    saves: u64,
 }
 
 /// JSON.stringify writes half of a surrogate pair as an escape (`\ud800`) and
@@ -297,22 +361,20 @@ fn without_lone_surrogates(text: &str) -> String {
 }
 
 /// A missing file has no findings. One that is there and cannot be read is an error, or the
-/// next save would take its place.
-fn load(path: &Path) -> Result<Vec<Finding>, String> {
+/// next save would take its place. An entry that is no finding goes back with the next save.
+fn load(path: &Path) -> Result<(Vec<Finding>, KeptList), String> {
     // Lossy, like Node's 'utf8' decoding: a stray byte must not empty the store.
     let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e.to_string()),
     };
     let entries = serde_json::from_str::<Vec<Value>>(&text)
         .or_else(|_| serde_json::from_str(&without_lone_surrogates(&text)))
         .map_err(|e| e.to_string())?;
+    let (entries, kept) = KeptList::read::<Map<String, Value>>(entries);
     let mut findings: Vec<Finding> = Vec::new();
-    for entry in entries {
-        let Value::Object(mut f) = entry else {
-            continue;
-        };
+    for mut f in entries {
         // Tolerate findings written before `category` / the evidence chain existed.
         let defaults = [
             ("category", json!("other")),
@@ -338,27 +400,51 @@ fn load(path: &Path) -> Result<Vec<Finding>, String> {
             None => findings.push(Finding(f)),
         }
     }
-    Ok(findings)
+    Ok((findings, kept))
 }
 
 impl StoreState {
     fn load(&mut self, path: &Path) {
         self.loaded = true;
         match load(path) {
-            Ok(findings) => self.findings = findings,
+            Ok((findings, kept)) => (self.findings, self.kept) = (findings, kept),
             Err(error) => {
                 eprintln!("[findings] load failed: {error}");
                 self.unreadable = true;
             }
         }
+        // Only a report reads it: one that is broken is not worth a word to a tool.
+        (self.removed, _) = load(&path.with_file_name(REMOVED_FILE))
+            .inspect_err(|error| eprintln!("[findings] {REMOVED_FILE} was not read: {error}"))
+            .unwrap_or_default();
+    }
+
+    /// Writes [`Self::removed`] next to `path`, the file of the findings. What the old file
+    /// has and [`load`] cannot read stays, in it or beside it.
+    fn save_removed(&mut self, path: &Path) {
+        let file = path.with_file_name(REMOVED_FILE);
+        let old = load(&file).map(|(_, kept)| kept);
+        let unreadable = old.is_err();
+        let extra = self.removed.len().saturating_sub(REMOVED_KEPT);
+        self.removed.drain(..extra);
+        let list = old.unwrap_or_default().write(&self.removed);
+        let saved = list
+            .and_then(|list| serde_json::to_vec_pretty(&list))
+            .map_err(std::io::Error::from)
+            .and_then(|text| kept_file::save(&file, &text, unreadable));
+        if let Err(error) = saved {
+            eprintln!("[findings] {REMOVED_FILE} was not written: {error}");
+        }
     }
 
     fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.saves += 1;
         if self.unreadable
-            && let Ok(findings) = load(path)
+            && let Ok((findings, kept)) = load(path)
         {
             // Somebody repaired it, or took it away, in the meantime.
             self.findings.splice(0..0, findings);
+            self.kept = kept;
             self.unreadable = false;
         }
         self.write(path)
@@ -366,7 +452,10 @@ impl StoreState {
     }
 
     fn write(&mut self, path: &Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&self.findings).map_err(|e| e.to_string())?;
+        let list = self.kept.write(&self.findings);
+        let text = list
+            .and_then(|list| serde_json::to_string_pretty(&list))
+            .map_err(|e| e.to_string())?;
         let saved = kept_file::save(path, text.as_bytes(), self.unreadable);
         if let Some(name) = saved.map_err(|e| e.to_string())? {
             eprintln!("[findings] the unreadable {STORE_FILE} is now {name}");
@@ -381,11 +470,19 @@ impl StoreState {
 fn with_state<R>(ctx: &ToolContext, f: impl FnOnce(&mut StoreState, &Path) -> R) -> R {
     let path = ctx.data_dir.join(STORE_FILE);
     let store = ctx.state::<FindingStore>();
-    let mut state = store.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut state = store.state.lock().unwrap_or_else(PoisonError::into_inner);
     if !state.loaded {
         state.load(&path);
     }
-    f(&mut state, &path)
+    let result = f(&mut state, &path);
+    store.version.store(state.saves, atomic::Ordering::Release);
+    result
+}
+
+/// Another number after each change of the findings.
+pub fn store_version(ctx: &ToolContext) -> u64 {
+    let store = ctx.state::<FindingStore>();
+    store.version.load(atomic::Ordering::Acquire)
 }
 
 /// Runs `f` on the findings. It returns its result and whether the store changed; a changed
@@ -436,23 +533,62 @@ fn newest_first(findings: &[Finding]) -> Vec<Finding> {
     list
 }
 
+/// The findings, the newest first and without a secret in their texts.
 pub fn list_findings(ctx: &ToolContext) -> Vec<Finding> {
-    with_store(ctx, |findings| (newest_first(findings), false))
+    let list = with_store(ctx, |findings| (newest_first(findings), false));
+    list.into_iter().map(without_secrets).collect()
+}
+
+/// A finding that was stored before the mask still has them.
+fn without_secrets(mut f: Finding) -> Finding {
+    for name in ["title", "body", "url", "reproCommand"] {
+        if let Some(Value::String(text)) = f.0.get_mut(name) {
+            *text = match name {
+                "url" => mask_address_values(text),
+                _ => mask_secrets(text),
+            };
+        }
+    }
+    f
 }
 
 /// A rescan of the same site must not inherit the previous app's findings —
 /// the origin scope (eTLD+1) cannot tell two apps apart when e.g. a new
 /// challenge is deployed on the same localhost port.
+/// The record of the removed ones goes with them.
 pub fn clear_findings_for_site(ctx: &ToolContext, url: &str) -> usize {
+    let Some(scope) = origin_of(Some(url)) else {
+        return 0;
+    };
+    forget_removed(ctx, url);
     with_store(ctx, |findings| {
-        let Some(scope) = origin_of(Some(url)) else {
-            return (0, false);
-        };
         let before = findings.len();
         findings.retain(|f| f.origin() != Some(scope.as_str()));
         let removed = before - findings.len();
         (removed, removed > 0)
     })
+}
+
+/// Drops the record of the removed findings of the site of `url`.
+pub fn forget_removed(ctx: &ToolContext, url: &str) {
+    let Some(scope) = origin_of(Some(url)) else {
+        return;
+    };
+    with_state(ctx, |state, path| {
+        let before = state.removed.len();
+        state.removed.retain(|f| f.origin() != Some(scope.as_str()));
+        if state.removed.len() < before {
+            state.save_removed(path);
+        }
+    });
+}
+
+/// The findings of the site of `url` that were removed one by one since the last
+/// [`clear_findings_for_site`]: what tells them from others, without their text.
+pub fn removed_findings(ctx: &ToolContext, url: &str) -> Vec<Finding> {
+    let scope = origin_of(Some(url));
+    let removed = with_state(ctx, |state, _| state.removed.clone());
+    filter_by_origin(removed, scope.as_deref(), false)
 }
 
 /// A deterministic machine-probe hit the scan persists on its own, without a
@@ -486,6 +622,8 @@ pub struct MachineFinding {
     /// The kind of token the finding is about ([`rever_analysis::token_decode::token_kind`]).
     /// Such a finding is stored once per kind and site.
     pub token_kind: Option<String>,
+    /// The request the check started from, to run it again later.
+    pub request: Option<KeptRequest>,
 }
 
 /// The open finding about a token of `kind` on this site. One that does not say its kind,
@@ -658,6 +796,7 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
         "machineCheck",
         "machineEndpoint",
         "tokenKind",
+        "keptRequest",
     ] {
         if let Some(value) = new.0.get(key)
             && (leads || !row.0.contains_key(key))
@@ -676,9 +815,10 @@ fn cited_token_kind<'a>(ctx: &ToolContext, cited: impl Iterator<Item = &'a str>)
     let traffic = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
     cited.filter_map(|id| traffic.get(id)).find_map(|request| {
         let headers = request.request_headers.iter().flat_map(|all| all.values());
+        let body = request.request_text();
         headers
             .map(String::as_str)
-            .chain(request.request_post_data.as_deref())
+            .chain(body.as_deref())
             .chain([request.url.as_str()])
             .flat_map(jwts_in)
             .find_map(token_kind)
@@ -708,7 +848,7 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             f.insert("severity".into(), json!(item.severity));
             f.insert("category".into(), json!(item.category));
             f.insert("body".into(), json!(mask_pii(&item.body)));
-            f.insert("url".into(), json!(mask_pii(&item.url)));
+            f.insert("url".into(), json!(mask_address(&item.url)));
             f.insert("evidenceIds".into(), json!([]));
             f.insert(
                 "status".into(),
@@ -720,7 +860,7 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             );
             f.insert("machineCheck".into(), json!(item.check));
             if let Some(endpoint) = &item.endpoint {
-                f.insert("machineEndpoint".into(), json!(mask_pii(endpoint)));
+                f.insert("machineEndpoint".into(), json!(mask_address(endpoint)));
             }
             if let Some(param) = &item.param {
                 f.insert("param".into(), json!(mask_pii(param)));
@@ -734,6 +874,9 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             let kind = item.token_kind.as_deref().map(mask_pii);
             if let Some(kind) = &kind {
                 f.insert("tokenKind".into(), json!(kind));
+            }
+            if let Some(request) = &item.request {
+                f.insert("keptRequest".into(), json!(request));
             }
             let new = Finding(f).capped();
             // A finding about a token goes by its kind, see `token_finding`.
@@ -777,10 +920,70 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             {
                 absorb(row, &new, what);
             }
+            let checkable = |f: &Finding| f.kept_request().is_some_and(|r| r.needs_scan.is_none());
+            if let Some(request) = new.0.get("keptRequest")
+                && !checkable(row)
+                && row.text("machineCheck") == item.check
+            {
+                row.0.insert("keptRequest".into(), request.clone());
+            }
             row.seen_again();
         }
         (added, true)
     })
+}
+
+/// Keeps what came of checking the finding `id` again.
+pub fn save_check(ctx: &ToolContext, id: &str, checked: Checked) {
+    with_store(ctx, |findings| {
+        let row = findings.iter_mut().find(|f| f.text("id") == id);
+        let found = row.map(|f| f.note_check(checked));
+        ((), found.is_some())
+    });
+}
+
+/// A finding as the Red Team tab lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    /// The machine check that found it. Empty when a model did.
+    pub check: String,
+    pub request: Option<KeptRequest>,
+    pub checked: Option<Checked>,
+}
+
+/// The findings the Red Team tab lists: those of the site of `target` and the ones of the
+/// scan on screen (`shown`), what is proven first. The inventory is left out.
+pub fn listed(ctx: &ToolContext, target: &str, shown: &[String]) -> Vec<Listed> {
+    let site = origin_of(Some(&rever_core::address::normalize_address(target)));
+    let mut rows = with_store(ctx, |findings| {
+        let of_tab = |f: &&Finding| {
+            let here = site.is_some() && canonical_origin_key(f.origin()) == site;
+            (here || shown.iter().any(|id| id == f.text("id")))
+                && !is_scan_noise(f.text("status"), &f.list("tags"))
+        };
+        let rows: Vec<Finding> = findings.iter().filter(of_tab).cloned().collect();
+        (rows, false)
+    });
+    rows = rows.into_iter().map(Finding::capped).collect();
+    let checkable = |f: &Finding| f.kept_request().is_some_and(|r| r.needs_scan.is_none());
+    rows.retain(|f| {
+        let bucket = report_bucket(f.text("category"), f.text("severity"), f.text("status"));
+        bucket != ReportBucket::Recon || checkable(f)
+    });
+    rows.sort_by_key(|f| std::cmp::Reverse(standing(f)));
+    rows.iter()
+        .map(|f| Listed {
+            id: f.text("id").to_owned(),
+            title: mask_pii(f.text("title")),
+            severity: f.text("severity").to_owned(),
+            check: f.text("machineCheck").to_owned(),
+            request: f.kept_request(),
+            checked: f.checked_again(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -897,6 +1100,10 @@ fn render_detail(f: &DedupableFinding, robots: &RobotsNotes, lines: &mut Vec<Str
         ));
         lines.push(String::new());
     }
+    if let Some(checked) = checked_in(&f.extra) {
+        lines.push(format!("**Machine check run again:** {}", checked.line()));
+        lines.push(String::new());
+    }
     if !f.evidence_ids.is_empty() {
         let evidence: Vec<String> = f.evidence_ids.iter().map(|e| format!("`{e}`")).collect();
         lines.push(format!("**Evidence:** {}", evidence.join(", ")));
@@ -999,9 +1206,12 @@ fn render_markdown(all: &[Finding], scope_note: Option<&str>, robots: &RobotsNot
             } else {
                 ""
             };
+            let checked = checked_in(&f.extra)
+                .map(|checked| format!(" · checked again: {}", checked.line()))
+                .unwrap_or_default();
             // A template literal prints an undefined label as "undefined".
             lines.push(format!(
-                "- **{}** _({}, {})_{evidence}{robots_mark}",
+                "- **{}** _({}, {})_{evidence}{robots_mark}{checked}",
                 mask_pii(&f.title),
                 severity_label(&f.severity).unwrap_or("undefined"),
                 category_label(&f.category).unwrap_or("undefined")
@@ -1024,7 +1234,7 @@ fn in_scope(site: &str) -> bool {
     get_scope().enabled
         && ["http", "https"]
             .iter()
-            .any(|scheme| scope_block_for_url(Some(&format!("{scheme}://{site}"))).is_none())
+            .any(|scheme| site_block(&format!("{scheme}://{site}")).is_none())
 }
 
 /// The site a finding is about: the one its own address names, then the one of the first
@@ -1145,6 +1355,11 @@ impl Tool for FindingAdd {
                     title: title.to_owned(),
                     body: body.to_owned(),
                     category: category.to_owned(),
+                    // The same path on another site is another endpoint.
+                    extra: origin
+                        .iter()
+                        .map(|origin| ("origin".to_owned(), json!(origin)))
+                        .collect(),
                     ..DedupableFinding::default()
                 });
                 if let Some(key) = key {
@@ -1193,7 +1408,7 @@ impl Tool for FindingAdd {
                 f.insert("category".into(), json!(category));
                 f.insert("body".into(), json!(mask_pii(body)));
                 if let Some(url) = url {
-                    f.insert("url".into(), json!(mask_pii(url)));
+                    f.insert("url".into(), json!(mask_address(url)));
                 }
                 if let Some(request_id) = request_id {
                     f.insert("requestId".into(), json!(request_id));
@@ -1326,6 +1541,10 @@ impl Tool for FindingList {
             if let Some(severity) = filter("severity") {
                 list.retain(|f| f.0.get("severity").and_then(Value::as_str) == Some(severity));
             }
+            // For the app's own check. The finding says what was found.
+            for f in &mut list {
+                f.0.shift_remove("keptRequest");
+            }
             ok(pretty(&list))
         })
     }
@@ -1452,14 +1671,38 @@ impl Tool for FindingRemove {
                 return refusal;
             }
             let id = text(&args, "id").unwrap_or_default();
-            answer_from_store(ctx, |findings| {
-                let before = findings.len();
-                findings.retain(|f| f.0.get("id").and_then(Value::as_str) != Some(id));
-                if findings.len() == before {
+            let mut removed = Vec::new();
+            let answer = answer_from_store(ctx, |findings| {
+                let gone = |f: &mut Finding| f.0.get("id").and_then(Value::as_str) == Some(id);
+                removed = findings.extract_if(.., gone).map(without_secrets).collect();
+                if removed.is_empty() {
                     return (err(format!("unknown finding: {id}")), false);
                 }
                 (ok(format!("removed {id}")), true)
-            })
+            });
+            for f in &mut removed {
+                // A finding is also known by the first address in its text.
+                let mut words = f.text("body").split_whitespace();
+                let link = words.find(|word| word.contains("://")).map(Value::from);
+                for name in [
+                    "body",
+                    "reproCommand",
+                    "evidenceIds",
+                    "requestId",
+                    "keptRequest",
+                    "checkedAgain",
+                ] {
+                    f.0.shift_remove(name);
+                }
+                f.0.extend(link.map(|link| ("body".to_owned(), link)));
+            }
+            if !removed.is_empty() {
+                with_state(ctx, |state, path| {
+                    state.removed.append(&mut removed);
+                    state.save_removed(path);
+                });
+            }
+            answer
         })
     }
 }
@@ -1469,6 +1712,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::kept::{CheckResult, NeedsScan};
     use crate::testing::{Page, TempDir, TwoTabs, call, isolated};
     use rever_scope::scope::set_scope;
 
@@ -1492,6 +1736,73 @@ mod tests {
         assert_eq!(mask_pii("phone 010-1234-5678"), "phone 010-****-****");
         assert_eq!(mask_pii("01012345678"), "010-****-****");
         assert_eq!(mask_pii("02-123-4567"), "02-****-****");
+    }
+
+    /// A finding of an agent that pasted what it found, and one from before the mask.
+    #[tokio::test]
+    async fn a_key_or_a_token_in_a_finding_is_in_no_file_and_in_no_report() {
+        const LETTERS: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        const TOKEN: &str = "0a1b2c3d4e5f60718293";
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{LETTERS}\n{LETTERS}\n-----END PRIVATE KEY-----");
+        let body = format!(
+            "GET /config.js answers\n{key}\nand access_token={TOKEN}. \
+             (http://127.0.0.1:8099/reset/{TOKEN}) opens."
+        );
+        let finding = json!({
+            "title": format!("Token of the admin in /config.js: access_token={TOKEN}"),
+            "body": body, "category": "secret", "severity": "high",
+            "url": format!("http://127.0.0.1:8099/config.js?access_token={TOKEN}"),
+            "reproCommand": format!("curl -H 'Authorization: Bearer {TOKEN}' http://127.0.0.1:8099/me"),
+        });
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        assert!(!call(&FindingAdd, &ctx, finding.clone()).await.0);
+        let row = list_findings(&ctx).remove(0);
+        assert_eq!(
+            row.text("url"),
+            "http://127.0.0.1:8099/config.js?access_token=****"
+        );
+        let mut old = finding;
+        old["id"] = json!("old");
+        old["origin"] = json!("localhost:8099");
+        old["status"] = json!("candidate");
+        let before = TempDir::new();
+        std::fs::write(before.path().join(STORE_FILE), json!([old]).to_string()).unwrap();
+        for (ctx, stored) in [(ctx, disk(&dir)), (before.ctx(None), String::new())] {
+            let site = Some("http://127.0.0.1:8099/");
+            let report = export_findings(&ctx, site, None, false).unwrap();
+            let (_, listed) = answer(&FindingList, &ctx, json!({})).await;
+            for text in [&stored, &report, &listed] {
+                assert!(!text.contains(LETTERS) && !text.contains(TOKEN), "{text}");
+            }
+            // What was found and where stays readable.
+            for proof in [
+                "Token of the admin in /config.js: access_token=0a1b…8293 (20 chars)",
+                "GET /config.js answers\n‹PRIVATE KEY hidden›\nand access_token=0a1b…8293 (20 chars).",
+                "Bearer 0a1b…8293",
+                "(http://127.0.0.1:8099/reset/****) opens",
+            ] {
+                assert!(report.contains(proof), "{report}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finding_keeps_its_code_and_its_page_cursor() {
+        const URL: &str = "https://a.test/items?pageToken=CAESEAoMCLmZ0roGEMDs7fYB&limit=5";
+        let body = format!(r#"`const token = localStorage.getItem("accessToken");` and {URL}"#);
+        let finding = json!({
+            "title": "password: req.body.newPassword is written to the log",
+            "body": body, "category": "secret", "severity": "low", "url": URL,
+        });
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        assert!(!call(&FindingAdd, &ctx, finding.clone()).await.0);
+        let row = list_findings(&ctx).remove(0);
+        for name in ["title", "body", "url"] {
+            assert_eq!(row.text(name), finding[name]);
+        }
     }
 
     #[test]
@@ -2084,11 +2395,9 @@ mod tests {
         assert_ne!(report, "No findings recorded yet for localhost:8099.");
     }
 
-    /// `finding_list` and `finding_export` hand an outside caller no credential
-    /// value of a finding URL (the report prints no `url` field, so its body is
-    /// a bare URL here); the app keeps the whole URL for its report.
+    /// The report prints no `url` field, so the body is a bare URL here.
     #[tokio::test]
-    async fn finding_urls_are_masked_for_external_callers_only() {
+    async fn a_token_in_a_finding_url_is_shown_to_no_caller() {
         let dir = TempDir::new();
         let ctx = dir.ctx(Some("http://127.0.0.1:8099/"));
         let url = "http://127.0.0.1:8099/cb?access_token=s3cr3t-t&q=1";
@@ -2103,16 +2412,17 @@ mod tests {
         async fn check(tool: &impl Tool, ctx: &ToolContext) {
             let (failed, inside) = call(tool, ctx, json!({})).await;
             assert!(!failed, "{inside}");
-            assert!(inside.contains("s3cr3t-t"), "{inside}");
             let (_, outside) =
                 rever_tools_api::caller::as_external(call(tool, ctx, json!({}))).await;
-            assert!(!outside.contains("s3cr3t-t"), "{outside}");
-            assert!(outside.contains("access_token=****&q=1"), "{outside}");
+            for text in [inside, outside] {
+                assert!(!text.contains("s3cr3t-t"), "{text}");
+                assert!(text.contains("access_token=****&q=1"), "{text}");
+            }
         }
         check(&FindingList, &ctx).await;
         check(&FindingExport, &ctx).await;
         let report = export_findings(&ctx, Some("http://127.0.0.1:8099/"), None, false).unwrap();
-        assert!(report.contains("s3cr3t-t"), "{report}");
+        assert!(report.contains("access_token=****&q=1"), "{report}");
     }
 
     // A machine check that fired must persist as a candidate without a model
@@ -2151,6 +2461,7 @@ mod tests {
             tags: vec!["machine-probe".to_owned(), "websocket".to_owned()],
             confirmed: false,
             token_kind: None,
+            request: None,
         };
 
         assert_eq!(persist_machine_findings(&ctx, vec![hmr]), 1);
@@ -2174,6 +2485,7 @@ mod tests {
             tags: vec!["machine-probe".to_owned(), "sqli".to_owned()],
             confirmed: false,
             token_kind: None,
+            request: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![sqli()]), 1);
 
@@ -2233,6 +2545,7 @@ mod tests {
             tags: ["machine-probe", "jwt", issue].map(str::to_owned).to_vec(),
             confirmed: false,
             token_kind: token_kind(token),
+            request: None,
         }
     }
 
@@ -2431,6 +2744,7 @@ mod tests {
             tags: vec!["machine-probe".to_owned(), "csrf".to_owned()],
             confirmed: true,
             token_kind: None,
+            request: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![proven]), 1);
         let list = list_findings(&ctx);
@@ -2475,6 +2789,7 @@ mod tests {
             tags: vec!["machine-probe".to_owned(), check.to_owned()],
             confirmed,
             token_kind: None,
+            request: None,
         }
     }
 
@@ -2997,6 +3312,267 @@ mod tests {
         }
     }
 
+    fn kept(url: &str) -> KeptRequest {
+        KeptRequest {
+            tool: "sqli_probe".to_owned(),
+            param: Some("q".to_owned()),
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            status: Some(200),
+            ..KeptRequest::default()
+        }
+    }
+
+    /// [`hit_in`] with the request that found it.
+    fn hit_with(request: KeptRequest) -> MachineFinding {
+        MachineFinding {
+            request: Some(request),
+            ..hit_in("q", "GET /search")
+        }
+    }
+
+    const KEPT_URL: &str = "http://127.0.0.1:8099/search?q=tea&lot=KEPT-LOT";
+
+    #[tokio::test]
+    async fn the_kept_request_is_in_no_report_and_in_no_answer_of_a_tool() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(Some("http://127.0.0.1:8099/"));
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        assert!(disk(&dir).contains("KEPT-LOT"));
+        let row = list_findings(&dir.ctx(None)).remove(0);
+        assert_eq!(row.kept_request(), Some(kept(KEPT_URL)));
+
+        let site = "http://127.0.0.1:8099/";
+        let texts = [
+            export_findings(&ctx, Some(site), None, false).unwrap(),
+            export_scan_findings(&ctx, site, scan_findings(&ctx, site, 0)),
+            call(&FindingList, &ctx, json!({})).await.1,
+            call(&FindingExport, &ctx, json!({})).await.1,
+        ];
+        for text in texts {
+            assert!(text.contains("sqli in q"), "{text}");
+            assert!(
+                !text.contains("KEPT-LOT") && !text.contains("sqli_probe"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_findings_file_of_0_3_8_loads_and_saves_without_loss() {
+        let dir = TempDir::new();
+        let old = json!([{
+            "id": "f1",
+            "title": "Machine probe confirmed: sqli in q (GET /search)",
+            "severity": "critical",
+            "category": "vuln",
+            "body": "Target: GET http://127.0.0.1:8099/search?q=1",
+            "url": "http://127.0.0.1:8099/search?q=1",
+            "origin": "localhost:8099",
+            "evidenceIds": ["r-1"],
+            "status": "confirmed",
+            "machineCheck": "sqli",
+            "machineEndpoint": "GET /search",
+            "param": "q",
+            "tags": ["machine-probe", "sqli"],
+            "createdAt": 1,
+            "seenAt": 2,
+            "somethingNewer": { "kept": true }
+        }]);
+        std::fs::write(dir.path().join(STORE_FILE), old.to_string()).unwrap();
+        let ctx = dir.ctx(None);
+        let listed = listed(&ctx, "127.0.0.1:8099", &[]);
+        assert_eq!(
+            (listed.len(), listed[0].check.as_str(), &listed[0].request),
+            (1, "sqli", &None)
+        );
+        // Another finding makes it write the file.
+        persist_machine_findings(&ctx, vec![hit("xss", "GET /b", "high", true)]);
+        let saved: Vec<Value> = serde_json::from_str(&disk(&dir)).unwrap();
+        assert_eq!(saved[0], old[0]);
+        assert_eq!(saved.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn checking_again_changes_nothing_but_its_result() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        let before = list_findings(&ctx).remove(0);
+        let id = before.text("id").to_owned();
+        let site = Some("http://127.0.0.1:8099/");
+        let report_before = export_findings(&ctx, site, None, false).unwrap();
+        let checked = |result| Checked {
+            result,
+            at: 1_798_000_000_000,
+        };
+        for result in [CheckResult::NotFound, CheckResult::Down] {
+            save_check(&ctx, &id, checked(result));
+            let mut row = list_findings(&dir.ctx(None)).remove(0);
+            assert_eq!(row.checked_again(), Some(checked(result)));
+            row.0.shift_remove("checkedAgain");
+            assert_eq!(row, before);
+        }
+        save_check(&ctx, "another", checked(CheckResult::StillThere));
+
+        save_check(&ctx, &id, checked(CheckResult::NotFound));
+        let report = export_findings(&ctx, site, None, false).unwrap();
+        let line = "\n\n**Machine check run again:** not found this time (2026-12-23 04:26 UTC)";
+        assert_eq!(report.matches(line).count(), 1, "{report}");
+        // It counts as before, and nothing says that it is fixed.
+        assert_eq!(report.replace(line, ""), report_before);
+
+        // A scan that finds it after that is the newer word.
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        assert_eq!(list_findings(&ctx)[0].checked_again(), None);
+    }
+
+    /// CORS is one weakness of the whole host in the report, and two rows in the list.
+    #[tokio::test]
+    async fn the_report_says_not_found_only_when_no_address_of_the_host_has_it() {
+        use CheckResult::{NotFound, SameSign};
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let sign = |endpoint| {
+            let mut found = hit("cors", endpoint, "medium", false);
+            // The text of a machine check names the address.
+            found.body = format!("{}.\nTarget: GET {}", found.body, found.url);
+            found
+        };
+        persist_machine_findings(&ctx, vec![sign("GET /api/a"), sign("GET /api/b")]);
+        let rows = listed(&ctx, "127.0.0.1:8099", &[]);
+        let [one, other] = [rows[0].id.as_str(), rows[1].id.as_str()];
+        let says = |results: &[(&str, CheckResult)]| {
+            for &(id, result) in results {
+                save_check(&ctx, id, Checked { result, at: 1 });
+            }
+            let site = Some("http://127.0.0.1:8099/");
+            let report = export_findings(&ctx, site, None, false).unwrap();
+            assert!(report.contains("## Needs verification (1)"), "{report}");
+            let line = report.lines().find(|line| line.contains("run again:"));
+            line.unwrap_or_default().to_owned()
+        };
+        // Nobody has looked at the other one yet.
+        assert_eq!(says(&[(one, NotFound)]), "");
+        // Whichever of the two leads.
+        for results in [
+            [(one, NotFound), (other, SameSign)],
+            [(one, SameSign), (other, NotFound)],
+        ] {
+            let line = says(&results);
+            assert!(line.contains("the same sign is still there"), "{line}");
+        }
+        let line = says(&[(one, NotFound), (other, NotFound)]);
+        assert!(line.contains("not found this time"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_of_another_site_with_the_same_path_is_saved() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let add = async |url: &str| {
+            let entry = json!({
+                "title": "GET /api/users", "body": "Lists the users", "category": "endpoint", "url": url
+            });
+            call(&FindingAdd, &ctx, entry).await.1
+        };
+        for url in ["https://a.test/api/users", "https://b.test/api/users"] {
+            let told = add(url).await;
+            assert!(!told.starts_with("not saved"), "{told}");
+            // The same one again.
+            let told = add(url).await;
+            assert!(told.starts_with("not saved: an endpoint finding"), "{told}");
+        }
+        assert_eq!(list_findings(&ctx).len(), 2);
+        let all = export_findings(&ctx, None, None, true).unwrap();
+        assert!(all.contains("## Attack surface & recon (2)"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn the_version_of_the_store_moves_with_a_change_and_not_with_a_look() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let mut last = store_version(&ctx);
+        let mut moved = || {
+            let before = std::mem::replace(&mut last, store_version(&ctx));
+            last != before
+        };
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        assert!(moved());
+        let id = listed(&ctx, "127.0.0.1:8099", &[]).remove(0).id;
+        list_findings(&ctx);
+        assert!(!moved());
+        let checked = Checked {
+            result: CheckResult::NotFound,
+            at: 1,
+        };
+        save_check(&ctx, "another", checked);
+        assert!(!moved());
+        save_check(&ctx, &id, checked);
+        assert!(moved());
+        // A tool of a session.
+        let model = ("GET /a: reflected XSS", "xss", "http://127.0.0.1:8099/a");
+        session_adds(&ctx, model, "medium", "candidate").await;
+        assert!(moved());
+        clear_findings_for_site(&ctx, KEPT_URL);
+        assert!(moved());
+    }
+
+    #[tokio::test]
+    async fn a_finding_takes_the_first_request_that_can_be_checked() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let not_kept = KeptRequest::not_kept("sqli_probe", NeedsScan::Private);
+        let request = || list_findings(&ctx).remove(0).kept_request();
+        persist_machine_findings(&ctx, vec![hit_in("q", "GET /search")]);
+        assert_eq!(request(), None);
+        persist_machine_findings(&ctx, vec![hit_with(not_kept.clone())]);
+        assert_eq!(request(), Some(not_kept.clone()));
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        assert_eq!(request(), Some(kept(KEPT_URL)));
+        // One that can be checked stays.
+        for next in [not_kept, kept("http://127.0.0.1:8099/search?q=2")] {
+            persist_machine_findings(&ctx, vec![hit_with(next)]);
+            assert_eq!(request(), Some(kept(KEPT_URL)));
+        }
+        assert_eq!(list_findings(&ctx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_tab_lists_the_findings_of_its_target_and_of_its_scan() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let search = "http://127.0.0.1:8099/search";
+        let model = ("GET /search?lang=: reflected XSS", "xss", search);
+        session_adds(&ctx, model, "medium", "candidate").await;
+        persist_machine_findings(&ctx, vec![hit_with(kept(KEPT_URL))]);
+        persist_machine_findings(&ctx, vec![hit("cors", "GET /me", "medium", true)]);
+        let mut api = hit("ssrf", "GET /fetch", "high", true);
+        api.url = "http://127.0.0.1:9000/fetch".to_owned();
+        persist_machine_findings(&ctx, vec![api]);
+        let titles = |target: &str, shown: &[String]| -> Vec<String> {
+            let rows = listed(&ctx, target, shown);
+            rows.into_iter().map(|row| row.title).collect()
+        };
+        // The proven one first, whatever the severity of the others is.
+        let own = titles("localhost:8099", &[]);
+        assert_eq!(own.len(), 3, "{own:?}");
+        assert!(
+            own[0].contains("cors") && own[1].contains("sqli"),
+            "{own:?}"
+        );
+        assert!(own[2].contains("reflected XSS"), "{own:?}");
+        let rows = listed(&ctx, "localhost:8099", &[]);
+        let checks: Vec<&str> = rows.iter().map(|row| row.check.as_str()).collect();
+        assert_eq!(checks, ["cors", "sqli", ""]);
+
+        let of_api = listed(&ctx, "localhost:9000", &[]);
+        assert_eq!(of_api.len(), 1);
+        assert_eq!(titles("localhost:8099", &[of_api[0].id.clone()]).len(), 4);
+        assert_eq!(titles("", &[]).len(), 0);
+        assert_eq!(titles("https://shop.example.com/", &[]).len(), 0);
+    }
+
     // A session that repeats what a check found names the parameter in its own way.
     #[tokio::test]
     async fn a_session_and_a_check_about_one_parameter_are_one_finding() {
@@ -3465,6 +4041,87 @@ mod tests {
         names
     }
 
+    #[tokio::test]
+    async fn a_removed_finding_leaves_a_record_until_its_site_is_cleared() {
+        const SITE: &str = "http://127.0.0.1:8099/";
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let found = ["GET /a", "GET /b"].map(|at| hit("xss", at, "medium", false));
+        persist_machine_findings(&ctx, found.to_vec());
+        let id = list_findings(&ctx)[0].text("id").to_owned();
+        assert!(!call(&FindingRemove, &ctx, json!({ "id": id })).await.0);
+
+        // Also after a restart, and without the text.
+        let ctx = dir.ctx(None);
+        let gone = removed_findings(&ctx, SITE);
+        assert_eq!((gone.len(), gone[0].text("id")), (1, id.as_str()));
+        assert!(!gone[0].0.contains_key("body"));
+        assert!(removed_findings(&ctx, "http://127.0.0.1:9000/").is_empty());
+
+        assert_eq!(clear_findings_for_site(&ctx, SITE), 1);
+        assert!(removed_findings(&dir.ctx(None), SITE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_of_the_removed_findings_stays() {
+        for (old, entries, files) in [(r#"[7,{"id":"x"}]"#, 3, 2), ("[{", 1, 3)] {
+            let dir = TempDir::new();
+            let file = dir.path().join(REMOVED_FILE);
+            std::fs::write(&file, old).unwrap();
+            let ctx = dir.ctx(None);
+            persist_machine_findings(&ctx, vec![hit("xss", "GET /a", "medium", false)]);
+            let id = list_findings(&ctx)[0].text("id").to_owned();
+            assert!(!call(&FindingRemove, &ctx, json!({ "id": id })).await.0);
+
+            let saved = std::fs::read_to_string(&file).unwrap();
+            let saved: Vec<Value> = serde_json::from_str(&saved).unwrap();
+            assert_eq!(saved.len(), entries, "{saved:?}");
+            assert_eq!(saved[entries - 1]["id"], json!(id));
+            // The findings, the removed ones, and the broken file under another name.
+            let names = std::fs::read_dir(dir.path()).unwrap();
+            let kept = names.map(|name| name.unwrap().path());
+            let kept: Vec<std::path::PathBuf> = kept.collect();
+            assert_eq!(kept.len(), files, "{kept:?}");
+            let holds = |file: &std::path::PathBuf| std::fs::read_to_string(file).unwrap() == old;
+            assert_eq!(kept.iter().any(holds), files == 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_of_removed_findings_has_an_address_and_no_secret() {
+        const TOKEN: &str = "0a1b2c3d4e5f60718293";
+        const LINK: &str = "http://127.0.0.1:8099/config.js";
+        let old = json!([{
+            "id": "old", "origin": "localhost:8099", "category": "vuln",
+            "title": format!("GET /config.js: API key: {TOKEN}"),
+            "body": format!("The script\n{LINK} has access_token={TOKEN}"),
+            "keptRequest": kept(&format!("{LINK}?access_token={TOKEN}")),
+        }]);
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join(STORE_FILE), old.to_string()).unwrap();
+        let ctx = dir.ctx(None);
+        assert!(!call(&FindingRemove, &ctx, json!({ "id": "old" })).await.0);
+        let record = std::fs::read_to_string(dir.path().join(REMOVED_FILE)).unwrap();
+        assert!(!record.contains(TOKEN), "{record}");
+        let gone = removed_findings(&ctx, "http://127.0.0.1:8099/");
+        assert_eq!(gone[0].text("body"), LINK);
+    }
+
+    #[tokio::test]
+    async fn the_record_of_removed_findings_keeps_the_newest() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let at = |at| hit("xss", &format!("GET /page-{at}"), "medium", false);
+        persist_machine_findings(&ctx, (0..=REMOVED_KEPT).map(at).collect());
+        let stored = with_store(&ctx, |findings| (findings.clone(), false));
+        for f in &stored {
+            call(&FindingRemove, &ctx, json!({ "id": f.text("id") })).await;
+        }
+        let gone = removed_findings(&dir.ctx(None), "http://127.0.0.1:8099/");
+        assert_eq!((stored.len(), gone.len()), (REMOVED_KEPT + 1, REMOVED_KEPT));
+        assert_eq!(gone[0].text("id"), stored[1].text("id"));
+    }
+
     // The next save once wrote over every finding of a file with one broken line.
     #[tokio::test]
     async fn a_broken_store_gets_another_name_before_the_first_save() {
@@ -3627,6 +4284,12 @@ mod tests {
         );
         let (is_error, _) = call(&FindingList, &ctx, json!({ "tag": "nope" })).await;
         assert!(!is_error);
+
+        // What is no finding is still there after a change.
+        with_store(&ctx, |findings| (findings.truncate(1), true));
+        let saved: Vec<Value> = serde_json::from_str(&disk(&dir)).unwrap();
+        assert_eq!(saved[..3], [json!(null), json!(7), json!("text")]);
+        assert_eq!((saved.len(), &saved[3]["id"]), (4, &json!("x")));
     }
 
     #[tokio::test]
@@ -3720,9 +4383,9 @@ mod tests {
         let site = json!({ "site": "https://www.shop.test/cart" });
         let (_, text) = call(&FindingExport, &ctx, site).await;
         assert!(text.starts_with("# Reversing Session Findings\n\n_site: shop.test_\n\n"));
-        // A site that is not a URL falls back to the tab.
+        // A site that is a bare host is not the one of the tab either.
         let (_, text) = call(&FindingExport, &ctx, json!({ "site": "shop.test" })).await;
-        assert!(text.starts_with("# Reversing Session Findings\n\n_site: localhost:1337_\n\n"));
+        assert!(text.starts_with("# Reversing Session Findings\n\n_site: shop.test_\n\n"));
         let all = json!({ "site": "https://www.shop.test/cart", "all": true });
         let (_, text) = call(&FindingExport, &ctx, all).await;
         assert!(text.starts_with("# Reversing Session Findings\n\n**2 confirmed"));

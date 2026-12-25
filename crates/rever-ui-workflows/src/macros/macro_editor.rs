@@ -9,6 +9,7 @@ use gpui::{
     px,
 };
 use regex::Regex;
+use rever_core::kept_list::KeptList;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_kit::theme::ThemeMode;
@@ -16,14 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::registry::{EditorProps, OnChange};
-use crate::core::types::{Workflow, new_id, now_ms};
+use crate::core::types::{Workflow, new_id, now_ms, read_list, write_list};
 use crate::host::{StepStatus, ToolInfo, WorkflowHost, WorkflowRunStep, WorkflowStepProgress};
 use crate::js::{js_number, js_trim, number_value, stringify_pretty, utf16_prefix};
 use crate::pipeline::resolve::{LookedUp, PLACEHOLDER, lookup, parse_vars};
 use crate::text_area::TextArea;
 use crate::ui::{
     ButtonKind, MONO, SANS, SelectOption, Tokens, area_box, button, field_label, html_text,
-    input_box, new_area, new_input, select, text, tooltip,
+    input_box, new_area, new_input, select, text, tooltip, unread_lines, unread_run,
 };
 
 /// Pseudo-tool: runs a prompt through the agent instead of a tool. Handled
@@ -63,19 +64,9 @@ impl MacroData {
     /// The `data` of a macro workflow. The TypeScript casts without looking; here a
     /// step that is not a step is skipped and anything else missing is empty.
     pub fn from_value(data: &Value) -> Self {
-        let steps = data
-            .get("steps")
-            .and_then(Value::as_array)
-            .map(|steps| {
-                steps
-                    .iter()
-                    .filter_map(|step| MacroStep::deserialize(step).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
         let vars = data.get("vars").and_then(Value::as_str).unwrap_or_default();
         Self {
-            steps,
+            steps: read_list(data, "steps").0,
             vars: vars.to_owned(),
         }
     }
@@ -148,39 +139,42 @@ pub fn resolve_steps(steps: &[MacroStep], vars_text: &str) -> Result<Vec<Workflo
     Ok(out)
 }
 
-// Inline English in the component (not dictionary keys), kept as it is there.
-const ADD_STEP: &str = "+ Add step";
-const LOADING_TOOLS: &str = "Loading tools…";
-const NO_STEPS: &str = "No steps yet.";
-const SELECT_TOOL: &str = "Select a tool…";
-const AI_HINT: (&str, &str, &str) = (
-    "Sends a prompt to the agent and captures its answer. Set ",
-    "json: true",
-    " to force a parseable JSON answer, then reference fields as {{name.field}} in later steps.",
-);
+/// The code between `macro.aiHintBefore` and `macro.aiHintAfter`.
+const AI_HINT_CODE: &str = "json: true";
 const AI_PLACEHOLDER: &str =
     r#"{ "prompt": "Summarise the page title", "json": true, "schema": "{ \"title\": string }" }"#;
 const TOOL_PLACEHOLDER: &str = r#"{ "url": "https://..." }"#;
-const INPUT_SCHEMA: &str = "input schema";
-const VARS_LABEL: &str = "Variables (JSON, optional) — reference as {{name}} in step inputs";
 const VARS_PLACEHOLDER: &str = r#"{ "user": "admin" }"#;
-const RUN_MACRO: &str = "▶ Run macro";
-const RUN_HINT: &str = "Runs on the active tab. Stops at the first failing step.";
-const NO_STEPS_TO_RUN: &str = "No steps to run";
 
 /// The line under a step while and after it runs.
-pub fn progress_line(progress: &WorkflowStepProgress) -> String {
+pub fn progress_line(progress: &WorkflowStepProgress, lang: Lang) -> String {
     match progress.status {
         StepStatus::Waiting => format!(
             "◐ {}",
-            progress.waiting_for.as_deref().unwrap_or("waiting…")
+            progress
+                .waiting_for
+                .as_deref()
+                .unwrap_or_else(|| lang.t("workflow.progress.waiting"))
         ),
-        StepStatus::Running => "● running…".to_owned(),
+        StepStatus::Running => format!("● {}", lang.t("workflow.progress.running")),
         StepStatus::Done => {
             let output = utf16_prefix(progress.output.as_deref().unwrap_or_default(), 200);
-            format!("✓ {}", if output.is_empty() { "done" } else { output })
+            format!(
+                "✓ {}",
+                if output.is_empty() {
+                    lang.t("workflow.progress.done")
+                } else {
+                    output
+                }
+            )
         }
-        StepStatus::Error => format!("✕ {}", progress.error.as_deref().unwrap_or("failed")),
+        StepStatus::Error => format!(
+            "✕ {}",
+            progress
+                .error
+                .as_deref()
+                .unwrap_or_else(|| lang.t("workflow.progress.failed"))
+        ),
     }
 }
 
@@ -221,6 +215,8 @@ struct StepFields {
 pub struct MacroEditor {
     workflow: Workflow,
     data: MacroData,
+    /// The saved steps that cannot be read.
+    kept: KeptList,
     on_change: OnChange,
     host: Rc<dyn WorkflowHost>,
     lang: Lang,
@@ -275,6 +271,7 @@ impl MacroEditor {
         .detach();
 
         let mut editor = Self {
+            kept: read_list::<MacroStep>(&props.workflow.data, "steps").1,
             workflow: props.workflow,
             data,
             on_change: props.on_change,
@@ -306,7 +303,8 @@ impl MacroEditor {
 
     /// The steps or the variables changed: write them into the working copy.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.workflow.data = self.data.to_value();
+        let (data, fields) = (&mut self.workflow.data, self.data.to_value());
+        write_list(data, fields, "steps", &self.data.steps, &self.kept);
         self.changed(cx);
     }
 
@@ -478,7 +476,8 @@ impl MacroEditor {
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
         let steps = match resolve_steps(&self.data.steps, &self.data.vars) {
-            Ok(steps) if steps.is_empty() => Err(NO_STEPS_TO_RUN.to_owned()),
+            _ if !self.kept.unread().is_empty() => Err(unread_run(&self.kept, self.lang)),
+            Ok(steps) if steps.is_empty() => Err(self.lang.t("macro.nothingToRun").to_owned()),
             other => other,
         };
         let steps = match steps {
@@ -540,11 +539,11 @@ impl MacroEditor {
 
         let mut options = Vec::with_capacity(self.tools.len() + 2);
         if step.tool.is_empty() {
-            options.push(SelectOption::new("", SELECT_TOOL));
+            options.push(SelectOption::new("", lang.t("workflow.selectTool")));
         }
         options.push(SelectOption::new(
             AI_TOOL,
-            format!("{AI_TOOL} — ask the AI"),
+            lang.t("macro.askAi").replace("{tool}", AI_TOOL),
         ));
         options.extend(
             self.tools
@@ -614,7 +613,11 @@ impl MacroEditor {
                 .text_color(dim)
         };
         let description = if step.tool == AI_TOOL {
-            let (before, code, after) = AI_HINT;
+            let (before, code, after) = (
+                lang.t("macro.aiHintBefore"),
+                AI_HINT_CODE,
+                lang.t("macro.aiHintAfter"),
+            );
             let run = |len: usize, family: &'static str| TextRun {
                 len,
                 font: font(family),
@@ -711,7 +714,7 @@ impl MacroEditor {
                         } else {
                             "▶"
                         }))
-                        .child(INPUT_SCHEMA),
+                        .child(lang.t("macro.inputSchema")),
                 )
                 .when(open, |details| {
                     details.child(
@@ -743,7 +746,7 @@ impl MacroEditor {
             text(11.0)
                 .debug_selector(move || format!("macro-progress-{index}"))
                 .text_color(color)
-                .child(html_text(&progress_line(progress)))
+                .child(html_text(&progress_line(progress, lang)))
         });
 
         div()
@@ -784,13 +787,17 @@ impl Render for MacroEditor {
             .items_center()
             .child(div().text_color(dim).child(self.lang.t("macro.steps")))
             .child(
-                button("macro-add-step", ADD_STEP, ButtonKind::Plain, has_tools, &t)
-                    .ml_auto()
-                    .when(has_tools, |add| {
-                        add.on_click(
-                            cx.listener(|editor, _: &ClickEvent, _, cx| editor.add_step(cx)),
-                        )
-                    }),
+                button(
+                    "macro-add-step",
+                    self.lang.t("macro.addStep"),
+                    ButtonKind::Plain,
+                    has_tools,
+                    &t,
+                )
+                .ml_auto()
+                .when(has_tools, |add| {
+                    add.on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.add_step(cx)))
+                }),
             );
         let steps: Vec<_> = self
             .data
@@ -806,13 +813,19 @@ impl Render for MacroEditor {
             .gap(px(6.0))
             .child(steps_head)
             .when(!has_steps, |section| {
-                section.child(div().text_color(dim).italic().child(if has_tools {
-                    NO_STEPS
-                } else {
-                    LOADING_TOOLS
-                }))
+                section.child(
+                    div()
+                        .text_color(dim)
+                        .italic()
+                        .child(self.lang.t(if has_tools {
+                            "macro.noSteps"
+                        } else {
+                            "workflow.loadingTools"
+                        })),
+                )
             })
-            .children(steps);
+            .children(steps)
+            .children(unread_lines(self.kept.unread(), self.lang, &t));
 
         let run_button = if self.running {
             button(
@@ -824,10 +837,16 @@ impl Render for MacroEditor {
             )
             .on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.cancel(cx)))
         } else {
-            button("macro-run", RUN_MACRO, ButtonKind::Primary, has_steps, &t)
-                .when(has_steps, |run| {
-                    run.on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.run(cx)))
-                })
+            button(
+                "macro-run",
+                self.lang.t("macro.run"),
+                ButtonKind::Primary,
+                has_steps,
+                &t,
+            )
+            .when(has_steps, |run| {
+                run.on_click(cx.listener(|editor, _: &ClickEvent, _, cx| editor.run(cx)))
+            })
         };
 
         text(12.0)
@@ -845,12 +864,17 @@ impl Render for MacroEditor {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(field_label(&t).child("Name").child(
-                        input_box(&self.name, 28.0, 8.0, &t).debug_selector(|| "macro-name".into()),
-                    ))
+                    .child(
+                        field_label(&t)
+                            .child(self.lang.t("workflow.cli.name"))
+                            .child(
+                                input_box(&self.name, 28.0, 8.0, &t)
+                                    .debug_selector(|| "macro-name".into()),
+                            ),
+                    )
                     .child(steps_section)
                     .child(
-                        field_label(&t).child(VARS_LABEL).child(
+                        field_label(&t).child(self.lang.t("macro.vars")).child(
                             area_box(&self.vars, 2, 11.0, 6.0, t.theme.surface_2, &t)
                                 .debug_selector(|| "macro-vars".into()),
                         ),
@@ -885,7 +909,7 @@ impl Render for MacroEditor {
                             .flex_1()
                             .min_w_0()
                             .text_color(dim)
-                            .child(RUN_HINT),
+                            .child(self.lang.t("macro.runHint")),
                     ),
             )
     }
@@ -895,6 +919,10 @@ impl Render for MacroEditor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn progress_line(progress: &WorkflowStepProgress) -> String {
+        super::progress_line(progress, Lang::En)
+    }
 
     fn step(tool: &str, input: &str) -> MacroStep {
         MacroStep {
@@ -1426,8 +1454,8 @@ mod view_tests {
         // 단계마다 마지막 진행이 남는다.
         let lines = editor.read_with(cx, |editor, _| {
             (
-                editor.progress.get(&0).map(progress_line),
-                editor.progress.get(&1).map(progress_line),
+                editor.progress.get(&0).map(|p| progress_line(p, Lang::En)),
+                editor.progress.get(&1).map(|p| progress_line(p, Lang::En)),
                 editor.running,
                 editor.run_error.clone(),
             )
@@ -1472,6 +1500,32 @@ mod view_tests {
         click(cx, "macro-run");
         assert_eq!(error(cx).as_deref(), Some("executor offline"));
         assert!(!editor.read_with(cx, |e, _| e.running));
+    }
+
+    #[gpui::test]
+    fn a_step_that_cannot_be_read_is_shown_and_stays_and_nothing_runs_without_it(
+        cx: &mut TestAppContext,
+    ) {
+        let host = Rc::new(host());
+        let newer = json!({ "id": "s2", "tool": { "server": "mail", "name": "send" } });
+        let mut longer = step("s3", "browser_click");
+        longer["retries"] = json!(3);
+        let saved = json!({
+            "steps": [step("s1", "browser_click"), newer, longer], "vars": "", "speed": "slow"
+        });
+        let (editor, changes, cx) = open(&host, saved.clone(), cx);
+        assert_eq!(ids(&editor, cx), ["s1", "s3"]);
+        assert!(shown(cx, "unread-0") && !shown(cx, "unread-1"));
+
+        click(cx, "macro-run");
+        let error = editor.read_with(cx, |e, _| e.run_error.clone());
+        assert!(error.is_some_and(|error| error.contains("“s2” cannot be read")));
+        assert!(host.runs.borrow().is_empty());
+
+        retype(cx, "macro-vars", "{}");
+        let mut expected = saved;
+        expected["vars"] = json!("{}");
+        assert_eq!(changes.borrow().last().unwrap().data, expected);
     }
 
     #[gpui::test]

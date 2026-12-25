@@ -31,7 +31,7 @@ use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
-    build_raw_request, build_request_spec, parse_raw_response, restore_marker, send_raw_over_socket,
+    build_request_spec, parse_raw_response, raw_request_of, restore_marker, send_raw_over_socket,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -316,14 +316,9 @@ fn raw_fetch(spec: &rever_tools_http::RequestSpec, u: &Url) -> Option<FetchReply
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let payload = build_raw_request(
-        &spec.method,
-        &path_and_search,
-        &headers,
-        spec.body.as_deref(),
-        &format!("{host}:{port}"),
-    );
-    let raw = send_raw_over_socket(host, port, payload.as_bytes(), tls, RAW_TIMEOUT).ok()?;
+    let host_line = format!("{host}:{port}");
+    let payload = raw_request_of(spec, &path_and_search, &headers, &host_line);
+    let raw = send_raw_over_socket(host, port, &payload, tls, RAW_TIMEOUT).ok()?;
     let parsed = parse_raw_response(&raw);
     Some(FetchReply {
         status: parsed.status,

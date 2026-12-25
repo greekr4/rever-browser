@@ -69,8 +69,34 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
 diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x __pycache__ -x *.pyc a/fetch/methods.rs b/fetch/methods.rs
 --- a/fetch/methods.rs	2026-12-22 19:00:00
-+++ b/fetch/methods.rs	2026-12-22 19:00:00
-@@ -857,6 +857,12 @@
++++ b/fetch/methods.rs	2026-12-24 21:00:00
+@@ -57,7 +57,7 @@
+ use crate::filemanager_thread::FileManager;
+ use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
+ use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
+-use crate::request_interceptor::RequestInterceptor;
++use crate::request_interceptor::{RequestInterceptor, judged_body};
+ use crate::subresource_integrity::is_response_integrity_valid;
+ 
+ pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
+@@ -550,12 +550,15 @@
+     let current_url = request.current_url();
+     let current_scheme = current_url.scheme();
+ 
++    // rever patch: read before the lock, for which every other request waits.
++    let judged = judged_body(request).await;
++
+     // Intercept the request and maybe override the response.
+     context
+         .request_interceptor
+         .lock()
+         .await
+-        .intercept_request(request, &mut response, &fetch_params.timing_info)
++        .intercept_request(request, judged, &mut response, &fetch_params.timing_info)
+         .await;
+ 
+     let mut response = match response {
+@@ -857,6 +860,12 @@
          }
          // overloaded similarly to process_response
          target.process_response_eof(request, &response);
@@ -576,27 +602,23 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
  #[derive(Clone)]
  pub struct RequestInterceptor {
      embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-@@ -30,10 +55,33 @@
+@@ -25,15 +50,29 @@
+     pub(crate) async fn intercept_request(
+         &self,
+         request: &mut Request,
++        body: Option<JudgedBody>,
+         response: &mut Option<Response>,
+         timing_info: &ResourceFetchTimingContainer,
      ) {
          let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
          let is_for_main_frame = matches!(request.destination, Destination::Document);
-+        // Stable per-tab key, as the tap in http_loader hashes it.
-+        let tab = request.target_webview_id.map(|id| {
-+            use std::hash::{Hash, Hasher};
-+            let mut hasher = std::hash::DefaultHasher::new();
-+            id.hash(&mut hasher);
-+            hasher.finish()
-+        });
 +        // rever patch: a redirect is judged by the address it leads to, not by the first.
 +        let url = request.current_url();
 +        let mut headers = request.headers.clone();
 +        headers.remove(FIRST_URL_HEADER);
 +        headers.remove(BODY_HEADER);
-+        let mut body_id = None;
-+        if crate::tap::wants_body(&url, &request.method, tab) {
-+            let id = crate::tap::keep_body(page_body(request.body.as_ref()).await);
-+            headers.insert(BODY_HEADER, http::HeaderValue::from(id));
-+            body_id = Some(id);
++        if let Some(JudgedBody(id)) = &body {
++            headers.insert(BODY_HEADER, http::HeaderValue::from(*id));
 +        }
 +        if request.redirect_count > 0 &&
 +            let Ok(first) = http::HeaderValue::from_str(request.url().as_str())
@@ -612,7 +634,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
              destination: request.destination,
              referrer_url: request.referrer.to_url().cloned(),
              is_for_main_frame,
-@@ -49,6 +97,7 @@
+@@ -49,6 +88,7 @@
  
          // TODO: use done_chan and run in CoreResourceThreadPool.
          let mut accumulated_body = Vec::new();
@@ -620,7 +642,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
          while let Some(message) = receiver.recv().await {
              match message {
                  WebResourceResponseMsg::Start(webresource_response) => {
-@@ -56,6 +105,10 @@
+@@ -56,6 +96,10 @@
                      let mut response_override =
                          Response::new(webresource_response.url.into(), timing);
                      response_override.headers = webresource_response.headers;
@@ -631,14 +653,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
                      response_override.status = HttpStatus::new(
                          webresource_response.status_code,
                          webresource_response.status_message,
-@@ -84,5 +137,169 @@
+@@ -84,5 +128,198 @@
                  WebResourceResponseMsg::DoNotIntercept => break,
              }
          }
-+        // A hook that did not look leaves it.
-+        if let Some(id) = body_id {
-+            crate::tap::drop_body(id);
-+        }
++        drop(body);
 +        // The request, its body included, then its answer: the embedder counts a call once
 +        // it has an answer, so the body is there by then. The answer is tapped even when
 +        // this fetch is dropped while the body is read, so the row always gets its status.
@@ -667,12 +686,42 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +                body,
 +                body_truncated,
 +                destination: format!("{:?}", request.destination),
-+                webview_id: tab,
++                webview_id: tab_key(request),
 +            });
 +            drop(answer);
 +        }
      }
  }
++
++/// rever patch: the stable key of the tab of `request`, as the tap in http_loader hashes it.
++fn tab_key(request: &Request) -> Option<u64> {
++    use std::hash::{Hash, Hasher};
++    request.target_webview_id.map(|id| {
++        let mut hasher = std::hash::DefaultHasher::new();
++        id.hash(&mut hasher);
++        hasher.finish()
++    })
++}
++
++/// rever patch: what a request carries, kept for the hook until this is dropped.
++pub(crate) struct JudgedBody(u64);
++
++impl Drop for JudgedBody {
++    fn drop(&mut self) {
++        crate::tap::drop_body(self.0);
++    }
++}
++
++/// rever patch: reads what `request` carries, when the hook has to know it. Done before
++/// [`RequestInterceptor::intercept_request`]: every request of every tab waits for its lock.
++pub(crate) async fn judged_body(request: &mut Request) -> Option<JudgedBody> {
++    let tab = tab_key(request);
++    if !crate::tap::wants_body(&request.current_url(), &request.method, tab) {
++        return None;
++    }
++    let body = page_body(request.body.as_ref()).await;
++    Some(JudgedBody(crate::tap::keep_body(body)))
++}
 +
 +/// rever patch: the answer the embedder gave a held request, tapped when dropped: after
 +/// the request's own event, or alone when the fetch is dropped while its body is read.
@@ -703,7 +752,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +    }
 +}
 +
-+/// rever patch: how long the read of a request's body waits for each chunk.
++/// rever patch: how long the read of a request's body may take.
 +const BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 +
 +/// rever patch: the body chunk stream of a request, as
@@ -712,7 +761,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +
 +/// rever patch: the body of a request that was answered here, read from the page as a
 +/// send would read it, and whether it was cut at [`HELD_BODY_MAX`]. Empty when the page
-+/// does not answer a chunk within `wait`, or the stream is closed or gone. Public for
++/// does not give all of it within `wait`, or the stream is closed or gone. Public for
 +/// the embedder's tests.
 +pub async fn held_body(stream: BodyStream, wait: std::time::Duration) -> (Vec<u8>, bool) {
 +    read_body(stream, wait, HELD_BODY_MAX)
@@ -771,7 +820,7 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +}
 +
 +/// rever patch: the body behind `stream` up to `max` bytes, and whether it was cut there.
-+/// `None` when the page does not answer a chunk within `wait`, or the stream is closed.
++/// `None` when the page does not give all of it within `wait`, or the stream is closed.
 +async fn read_body(
 +    stream: BodyStream,
 +    wait: std::time::Duration,
@@ -782,9 +831,11 @@ diff --color --color=never -ruN -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.js
 +        let ask = |message: BodyChunkRequest| stream.lock().as_ref()?.send(message).ok();
 +        ask(BodyChunkRequest::Connect(chan))?;
 +        ask(BodyChunkRequest::Chunk)?;
++        let until = std::time::Instant::now() + wait;
 +        let mut bytes = Vec::new();
 +        loop {
-+            match port.try_recv_timeout(wait).ok()? {
++            let left = until.saturating_duration_since(std::time::Instant::now());
++            match port.try_recv_timeout(left).ok()? {
 +                BodyChunkResponse::Chunk(chunk) => {
 +                    // Only the room left under the cap is copied.
 +                    let room = max - bytes.len();

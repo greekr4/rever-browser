@@ -106,7 +106,8 @@ impl Tool for PathProbe {
                 })
                 .collect();
             // In-page fetch bypasses send(), so check scope up front.
-            for u in &queue {
+            let baseline_url = format!("{base}{ABSENT_MARKER}{}", random_nonce());
+            for u in std::iter::once(&baseline_url).chain(&queue) {
                 if let Some(block) = scope_block_for_url(Some(u)) {
                     return err(block);
                 }
@@ -114,7 +115,6 @@ impl Tool for PathProbe {
 
             // Learn the "absent" response so a real hidden path is one whose
             // status differs from it.
-            let baseline_url = format!("{base}{ABSENT_MARKER}{}", random_nonce());
             let baseline_status = fetch_status(ctx, &baseline_url).await;
 
             // shortcut: probes sequentially (the `concurrency` arg is accepted
@@ -258,6 +258,26 @@ impl Tool for LfiProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sweep also asks the base for a path that is not there, to compare the others with.
+    #[tokio::test]
+    async fn a_base_that_is_kept_out_is_not_asked_for_the_measure_either() {
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        // A host no other test of this process sends to.
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec!["sweep.kept.example.test".to_owned()],
+        });
+        let args = json!({
+            "baseUrl": "https://sweep.kept.example.test",
+            "wordlist": ["https://sweep.open.example.test/a"],
+            "useDefault": false,
+        });
+        let answer = PathProbe.call(&ToolContext::for_tests(), args).await;
+        clear_rules();
+        let text = format!("{:?}", answer.content);
+        assert!(answer.is_error && text.contains("Out of scope"), "{text}");
+    }
 
     #[test]
     fn status_different_from_baseline_is_interesting() {

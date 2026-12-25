@@ -430,8 +430,7 @@ impl Render for ChatHistoryMenu {
                             .text_size(px(11.0))
                             .line_height(px(13.0))
                             .opacity(0.5)
-                            // Not in the dictionaries: the component has it inline.
-                            .child("No saved conversations yet."),
+                            .child(lang.t("chat.historyEmpty")),
                     )
                 } else {
                     // `listStyle`

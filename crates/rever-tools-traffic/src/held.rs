@@ -27,6 +27,7 @@ pub(crate) fn for_caller(entry: &StoredRequest) -> Cow<'_, StoredRequest> {
         request_headers: None,
         response_headers: None,
         request_post_data: hide(&entry.request_post_data),
+        request_post_data_base64: None,
         response_body: hide(&entry.response_body),
         response_body_base64: entry.response_body.as_ref().map(|_| false),
         initiator_stack: None,

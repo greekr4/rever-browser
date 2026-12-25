@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
-use crate::fence::FenceReason;
+use crate::fence::{
+    FenceReason, is_fence_active, is_lab_host, is_loopback_host, record_fence_block,
+};
 
 /// How long one resolution stays trusted. Short on purpose: the verdict must
 /// not outlive a DNS answer an attacker controls.
@@ -74,7 +76,8 @@ impl IpGuard {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
-        let host = parsed.host_str()?.to_owned();
+        // The resolver reads an IPv6 address without the brackets of a URL only.
+        let host = parsed.host_str()?.trim_matches(['[', ']']).to_owned();
         let addresses = self.resolved(&host);
         if addresses.is_empty() {
             return None;
@@ -104,6 +107,19 @@ static GUARD: LazyLock<IpGuard> = LazyLock::new(IpGuard::system);
 /// The shared guard the intercept path consults.
 pub fn block_reason(url: &str) -> Option<FenceReason> {
     GUARD.block_reason(url)
+}
+
+/// Why a tool does not send to `url` while the write fence is up, as the sentence it answers
+/// with. The request is kept with the others that were held.
+pub fn refusal(method: &str, url: &str) -> Option<String> {
+    if !is_fence_active() || is_loopback_host(url) || is_lab_host(url) {
+        return None;
+    }
+    let reason = block_reason(url)?;
+    record_fence_block(method, url, reason);
+    Some(format!(
+        "fence active: {reason:?} request recorded, not sent (host resolves only to forbidden addresses)"
+    ))
 }
 
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
@@ -281,6 +297,17 @@ mod tests {
     fn resolution_failure_does_not_block() {
         let guard = guard(&[]);
         assert_eq!(guard.block_reason("http://offline.test/x"), None);
+    }
+
+    #[test]
+    fn an_address_written_out_is_checked_as_it_is() {
+        for address in ["10.0.0.1", "[::ffff:a9fe:a9fe]", "[fd00::1]"] {
+            assert_eq!(
+                IpGuard::system().block_reason(&format!("http://{address}/")),
+                Some(FenceReason::ForbiddenIp),
+                "{address}"
+            );
+        }
     }
 
     #[test]

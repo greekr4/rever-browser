@@ -7,14 +7,14 @@
 //! it is translated for the `regex` crate, and what that engine cannot express
 //! (lookaround, backreferences) is reported as an invalid regex.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use rever_analysis::script_analysis::{
-    Category, GrepMatch, GrepOptions, ScriptFilter, detect_bundler, grep_body_safe, list_scripts,
-    pattern_for_category, run_webcrack,
+    Category, Found, GrepMatch, GrepOptions, ScriptFilter, detect_bundler, grep_body_safe, is_cut,
+    list_scripts, pattern_for_category, run_webcrack, scripts_without_text,
 };
-use rever_core::traffic::TrafficStore;
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, TrafficStore};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde::Serialize;
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::args::{Args, MAX_SAFE_INTEGER};
 use crate::js::{js_trim, utf16_len, utf16_slice};
 use crate::js_regex::js_regex;
-use crate::{ok_pretty, traffic};
+use crate::{CUT, mark_cut, ok_pretty, traffic, with_note};
 
 const CATEGORIES: [&str; 11] = [
     "api",
@@ -39,7 +39,8 @@ const CATEGORIES: [&str; 11] = [
     "rpc",
 ];
 
-fn get_script_body(store: &TrafficStore, request_id: &str) -> Result<String, String> {
+/// The text of a script and whether it is only its start.
+fn get_script_body(store: &TrafficStore, request_id: &str) -> Result<(String, bool), String> {
     let Some(entry) = store.get(request_id) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
@@ -53,7 +54,7 @@ fn get_script_body(store: &TrafficStore, request_id: &str) -> Result<String, Str
             "requestId {request_id} body is base64 (binary) — not a text script"
         ));
     }
-    Ok(body.to_owned())
+    Ok((body.to_owned(), is_cut(entry)))
 }
 
 enum Pattern {
@@ -128,19 +129,36 @@ struct ScriptRow<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mime_type: Option<&'a str>,
     bundler: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 fn list(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("list_scripts", args)?;
     let filter = ScriptFilter {
         host: args.opt_str("host")?.map(str::to_owned),
-        limit: Some(args.opt_int("limit", 1, Some(200))?.unwrap_or(30)),
         min_size: args.opt_int("minSize", 0, None)?.map(|size| size as u64),
         show_held: !rever_tools_api::caller::is_external(),
     };
+    let limit = args.opt_int("limit", 1, Some(200))?.unwrap_or(30);
     let store = traffic(ctx);
-    let rows: Vec<ScriptRow<'_>> = list_scripts(&store, &filter)
+    let scripts = list_scripts(&store, &filter);
+    let mut notes = Vec::new();
+    if scripts.len() > limit {
+        notes.push(format!(
+            "{} smaller scripts are not listed: raise limit (up to 200) or narrow with host.",
+            scripts.len() - limit
+        ));
+    }
+    match scripts_without_text(&store, &filter) {
+        0 => {}
+        gone => notes.push(format!(
+            "{gone} scripts are not listed because the store has no text of them (still loading, not kept or binary)."
+        )),
+    }
+    let rows: Vec<ScriptRow<'_>> = scripts
         .into_iter()
+        .take(limit)
         .map(|r| {
             let body = r.response_body.as_deref().unwrap_or("");
             ScriptRow {
@@ -150,10 +168,12 @@ fn list(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
                 size: utf16_len(body),
                 mime_type: r.mime_type.as_deref(),
                 bundler: detect_bundler(body).name,
+                truncated: is_cut(r),
             }
         })
         .collect();
-    Ok(ok_pretty(&rows))
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    Ok(with_note(ok_pretty(&rows), note))
 }
 
 pub struct GrepScript;
@@ -197,16 +217,23 @@ async fn grep_one(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
         before: args.opt_int("contextBefore", 0, Some(5000))?.unwrap_or(200),
         after: args.opt_int("contextAfter", 0, Some(5000))?.unwrap_or(400),
     };
-    let body = get_script_body(&traffic(ctx), request_id)?;
+    let (body, cut) = get_script_body(&traffic(ctx), request_id)?;
     let pattern = build_pattern(category, pattern)?;
-    let matches =
+    let Found { matches, more } =
         blocking(move || grep_body_safe(&body, pattern.regex(), &opts).map_err(|e| e.to_string()))
             .await?;
-    Ok(ok_pretty(&json!({
+    let mut answer = json!({
         "requestId": request_id,
         "totalShown": matches.len(),
         "matches": matches,
-    })))
+    });
+    if more > 0 {
+        answer["moreMatches"] = more.into();
+    }
+    if cut {
+        mark_cut(&mut answer);
+    }
+    Ok(ok_pretty(&answer))
 }
 
 pub struct GrepScripts;
@@ -223,7 +250,7 @@ impl Tool for GrepScripts {
                     "pattern": { "type": "string", "description": "Custom JS regex (overrides category)" },
                     "host": { "type": "string", "description": "Restrict to scripts from this host substring" },
                     "maxMatchesPerScript": { "type": "integer", "exclusiveMinimum": 0, "maximum": 50, "description": "Default 5" },
-                    "maxScripts": { "type": "integer", "exclusiveMinimum": 0, "maximum": 100, "description": "Default 30" }
+                    "maxScripts": { "type": "integer", "exclusiveMinimum": 0, "maximum": 100, "description": "Max matching scripts shown (default 30). All scripts are searched either way" }
                 }
             }),
         )
@@ -239,19 +266,56 @@ impl Tool for GrepScripts {
 struct ScriptMatches {
     request_id: String,
     url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
     matches: Vec<GrepMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    more_matches: Option<usize>,
+}
+
+/// Add what an answer over all scripts leaves out, where it does: how many matches there is
+/// no room for, how many scripts have no text to search and how many are cut.
+fn add_left_out(answer: &mut Value, counts: [(&str, usize); 3]) {
+    for (name, count) in counts.into_iter().filter(|(_, count)| *count > 0) {
+        answer[name] = count.into();
+    }
+}
+
+/// The ids and addresses of the scripts to look into, and how many have no text.
+fn scripts_to_search(ctx: &ToolContext, host: Option<&str>) -> (Vec<(String, String)>, usize) {
+    let filter = ScriptFilter {
+        host: host.map(str::to_owned),
+        min_size: None,
+        show_held: !rever_tools_api::caller::is_external(),
+    };
+    let store = traffic(ctx);
+    let scripts = list_scripts(&store, &filter).into_iter();
+    let scripts = scripts.map(|s| (s.request_id.clone(), s.url.clone()));
+    (scripts.collect(), scripts_without_text(&store, &filter))
+}
+
+/// The text of one script and whether it is cut. One at a time: a search over all of them
+/// neither holds the store nor has a second copy of the whole capture. The user can have
+/// taken the tab since the list was made, so `show_held` counts here too.
+fn text_of(
+    traffic: &Mutex<TrafficStore>,
+    request_id: &str,
+    show_held: bool,
+) -> Option<(String, bool)> {
+    let store = traffic.lock().unwrap_or_else(|p| p.into_inner());
+    let script = store.get(request_id)?;
+    if script.user_held && !show_held {
+        return None;
+    }
+    Some((script.response_body.clone()?, is_cut(script)))
 }
 
 async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("grep_scripts", args)?;
     let category = args.opt_enum("category", &CATEGORIES)?;
     let pattern = args.opt_str("pattern")?;
-    let filter = ScriptFilter {
-        host: args.opt_str("host")?.map(str::to_owned),
-        limit: Some(args.opt_int("maxScripts", 1, Some(100))?.unwrap_or(30)),
-        min_size: None,
-        show_held: !rever_tools_api::caller::is_external(),
-    };
+    let host = args.opt_str("host")?;
+    let shown = args.opt_int("maxScripts", 1, Some(100))?.unwrap_or(30);
     let opts = GrepOptions {
         max: args
             .opt_int("maxMatchesPerScript", 1, Some(50))?
@@ -260,37 +324,52 @@ async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
         after: 200,
     };
     let pattern = build_pattern(category, pattern)?;
-    // Copied out so the store is not locked while the searches run.
-    let scripts: Vec<(String, String, String)> = list_scripts(&traffic(ctx), &filter)
-        .into_iter()
-        .map(|s| {
-            let body = s.response_body.clone().unwrap_or_default();
-            (s.request_id.clone(), s.url.clone(), body)
-        })
-        .collect();
-    let scanned = scripts.len();
-    let results = blocking(move || {
+    let (scripts, mut without_text) = scripts_to_search(ctx, host);
+    let traffic = ctx.traffic.clone();
+    // Asked here: the thread below does not know who calls.
+    let show_held = !rever_tools_api::caller::is_external();
+    let answer = blocking(move || {
         let mut results = Vec::new();
-        for (request_id, url, body) in scripts {
-            let matches =
+        let (mut scanned, mut matching, mut cut) = (0, 0, 0);
+        for (request_id, url) in scripts {
+            // One that left the capture since is as good as one without a text.
+            let Some((body, truncated)) = text_of(&traffic, &request_id, show_held) else {
+                without_text += 1;
+                continue;
+            };
+            scanned += 1;
+            cut += usize::from(truncated);
+            let Found { matches, more } =
                 grep_body_safe(&body, pattern.regex(), &opts).map_err(|e| e.to_string())?;
             if matches.is_empty() {
                 continue;
             }
-            results.push(ScriptMatches {
-                request_id,
-                url,
-                matches,
-            });
+            matching += 1;
+            if results.len() < shown {
+                results.push(ScriptMatches {
+                    request_id,
+                    url,
+                    truncated,
+                    matches,
+                    more_matches: (more > 0).then_some(more),
+                });
+            }
         }
-        Ok(results)
+        let mut answer = json!({
+            "scriptsScanned": scanned,
+            "scriptsWithMatches": matching,
+        });
+        let counts = [
+            ("matchingScriptsNotShown", matching - results.len()),
+            ("scriptsWithoutText", without_text),
+            ("scriptsCutAt8MiB", cut),
+        ];
+        add_left_out(&mut answer, counts);
+        answer["results"] = json!(results);
+        Ok(answer)
     })
     .await?;
-    Ok(ok_pretty(&json!({
-        "scriptsScanned": scanned,
-        "scriptsWithMatches": results.len(),
-        "results": results,
-    })))
+    Ok(ok_pretty(&answer))
 }
 
 pub struct ExtractContext;
@@ -324,12 +403,17 @@ fn extract(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let byte_offset = args.int("byteOffset", 0, None)?;
     let before = args.opt_int("before", 0, Some(50_000))?.unwrap_or(500);
     let after = args.opt_int("after", 0, Some(50_000))?.unwrap_or(4000);
-    let body = get_script_body(&traffic(ctx), request_id)?;
+    let (body, cut) = get_script_body(&traffic(ctx), request_id)?;
     let size = utf16_len(&body);
+    let cut = if cut {
+        format!(", {CUT}")
+    } else {
+        String::new()
+    };
     let start = byte_offset.saturating_sub(before);
     let end = size.min(byte_offset.saturating_add(after));
     Ok(ok(format!(
-        "# bytes {start}..{end} of requestId {request_id} (size {size})\n\n{}",
+        "# bytes {start}..{end} of requestId {request_id} (size {size}{cut})\n\n{}",
         utf16_slice(&body, start, end)
     )))
 }
@@ -356,8 +440,12 @@ impl Tool for DetectBundler {
 
 fn bundler(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("detect_bundler", args)?;
-    let body = get_script_body(&traffic(ctx), args.str("requestId")?)?;
-    Ok(ok_pretty(&detect_bundler(&body)))
+    let (body, cut) = get_script_body(&traffic(ctx), args.str("requestId")?)?;
+    let mut answer = json!(detect_bundler(&body));
+    if cut {
+        mark_cut(&mut answer);
+    }
+    Ok(ok_pretty(&answer))
 }
 
 pub struct DeobfuscateScript;
@@ -382,14 +470,19 @@ impl Tool for DeobfuscateScript {
 
 async fn deobfuscate(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("deobfuscate_script", args)?;
-    let body = get_script_body(&traffic(ctx), args.str("requestId")?)?;
-    let out = blocking(move || run_webcrack(&body)).await?;
+    let (body, cut) = get_script_body(&traffic(ctx), args.str("requestId")?)?;
+    let note = cut.then(|| format!("[{CUT}]"));
+    let out = blocking(move || run_webcrack(&body))
+        .await
+        .map_err(|error| match &note {
+            Some(note) => format!("{error}\n\n{note}"),
+            None => error,
+        })?;
     if js_trim(&out).is_empty() {
-        return Ok(ok(
-            "(webcrack returned empty output — likely a Vite/Rollup bundle)",
-        ));
+        let empty = "(webcrack returned empty output — likely a Vite/Rollup bundle)";
+        return Ok(with_note(ok(empty), note));
     }
-    Ok(ok(out))
+    Ok(with_note(ok(out), note))
 }
 
 /// `/assets/…` paths a bundle spells out, deduped in source order.
@@ -401,6 +494,22 @@ static ASSET_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 static IMPORT_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"import\(\s*["']([^"']{1,200})["']"#).expect("dynamic import pattern")
 });
+
+/// An address without its query and fragment: the same file whatever its cache mark says.
+fn without_query(address: &str) -> &str {
+    address.split(['?', '#']).next().unwrap_or(address)
+}
+
+/// How the address of a reference ends. For `./` and `../` it is the whole address, seen
+/// from the script it stands in.
+fn wanted(reference: &str, script_url: &str) -> String {
+    let reference = without_query(reference);
+    let resolved = reference
+        .starts_with('.')
+        .then(|| reqwest::Url::parse(script_url).ok()?.join(reference).ok())
+        .flatten();
+    resolved.map_or_else(|| reference.to_owned(), String::from)
+}
 
 /// What a bundle references but the traffic store has never seen: the
 /// lazy-loaded surface of a code-split app (hashed chunks behind routes, auth
@@ -429,65 +538,67 @@ impl Tool for BundleAssets {
 
 fn bundle_assets(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String> {
     let args = Args::new("bundle_assets", args)?;
-    let host = args.opt_str("host")?.map(str::to_owned);
+    let host = args.opt_str("host")?;
     let limit = args.opt_int("limit", 1, Some(200))?.unwrap_or(50);
-    let store = traffic(ctx);
-    let scripts = list_scripts(
-        &store,
-        &ScriptFilter {
-            host,
-            limit: Some(200),
-            min_size: None,
-            show_held: !rever_tools_api::caller::is_external(),
-        },
-    );
+    let (scripts, mut without_text) = scripts_to_search(ctx, host);
     // A ref that matches any URL the store already holds (by suffix) is not
     // uncaptured: the chunk may have been fetched another way.
-    let captured: Vec<&str> = store
-        .list(&rever_core::traffic::ListFilter::default())
-        .iter()
-        .map(|row| row.url.as_str())
+    let captured: Vec<String> = traffic(ctx)
+        .list(&ListFilter {
+            limit: Some(MAX_ENTRIES),
+            ..ListFilter::default()
+        })
+        .into_iter()
+        .map(|row| without_query(&row.url).to_owned())
         .collect();
-    let scanned = scripts.len();
+    let (mut scanned, mut cut) = (0, 0);
     let mut refs: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    'outer: for entry in scripts {
-        let Some(body) = entry.response_body.as_deref() else {
+    let show_held = !rever_tools_api::caller::is_external();
+    for (request_id, url) in scripts {
+        let Some((body, truncated)) = text_of(&ctx.traffic, &request_id, show_held) else {
+            without_text += 1;
             continue;
         };
+        scanned += 1;
+        cut += usize::from(truncated);
         let mut found: Vec<(&str, &'static str)> = Vec::new();
-        for m in ASSET_REF_RE.find_iter(body) {
-            found.push((m.as_str(), "asset"));
-        }
-        for caps in IMPORT_REF_RE.captures_iter(body) {
+        for caps in IMPORT_REF_RE.captures_iter(&body) {
             let Some(spec) = caps.get(1) else { continue };
             let spec = spec.as_str();
             if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
                 found.push((spec, "import"));
             }
         }
+        for m in ASSET_REF_RE.find_iter(&body) {
+            found.push((m.as_str(), "asset"));
+        }
         for (reference, kind) in found {
-            if captured.iter().any(|url| url.ends_with(reference)) {
+            let wanted = wanted(reference, &url);
+            if captured.iter().any(|url| url.ends_with(&wanted)) || !seen.insert(wanted) {
                 continue;
             }
-            if !seen.insert((reference.to_owned(), kind)) {
-                continue;
-            }
-            refs.push(json!({
-                "ref": reference,
-                "kind": kind,
-                "referencedBy": entry.url,
-            }));
-            if refs.len() >= limit {
-                break 'outer;
+            if refs.len() < limit {
+                refs.push(json!({
+                    "ref": reference,
+                    "kind": kind,
+                    "referencedBy": url,
+                }));
             }
         }
     }
-    Ok(ok_pretty(&json!({
+    let mut answer = json!({
         "scriptsScanned": scanned,
-        "uncapturedRefs": refs.len(),
-        "refs": refs
-    })))
+        "uncapturedRefs": seen.len(),
+    });
+    let counts = [
+        ("refsNotShown", seen.len() - refs.len()),
+        ("scriptsWithoutText", without_text),
+        ("scriptsCutAt8MiB", cut),
+    ];
+    add_left_out(&mut answer, counts);
+    answer["refs"] = json!(refs);
+    Ok(ok_pretty(&answer))
 }
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -964,18 +1075,162 @@ mod tests {
   ]
 }"#
         );
+        // The limit is for what is shown, not for what is searched.
         let found = json_of(
             GrepScripts,
             &ctx,
-            json!({ "pattern": "hmacSign", "host": "a.test", "maxScripts": 1 }),
+            json!({ "pattern": "hmacSign", "maxScripts": 1 }),
         )
         .await;
-        assert_eq!(found["scriptsScanned"], 1);
+        assert_eq!(found["scriptsScanned"], 3);
+        assert_eq!(found["scriptsWithMatches"], 2);
+        assert_eq!(found["matchingScriptsNotShown"], 1);
+        assert_eq!(found["results"].as_array().unwrap().len(), 1);
         let found = json_of(GrepScripts, &ctx, json!({ "category": "hooks" })).await;
         assert_eq!(
             found,
             json!({ "scriptsScanned": 3, "scriptsWithMatches": 0, "results": [] })
         );
+    }
+
+    /// `count` rows of their own type that come after what is in the store.
+    fn add_later(ctx: &ToolContext, count: usize, resource_type: &str) {
+        for n in 0..count {
+            let url = format!("http://a.test/later/{n}");
+            let row = RequestPatch {
+                resource_type: Some(resource_type.into()),
+                ..script(&format!("later-{n}"), &url, "x")
+            };
+            traffic(ctx).upsert(row, 1000);
+        }
+    }
+
+    /// The line after the answer, if there is one.
+    async fn note_of(tool: impl Tool, ctx: &ToolContext, args: Value) -> Option<String> {
+        let result = tool.call(ctx, args).await;
+        let note = result.content.into_iter().nth(1);
+        note.map(|Content::Text { text }| text)
+    }
+
+    #[tokio::test]
+    async fn the_first_bundle_of_the_page_is_searched_after_hundreds_of_scripts() {
+        let ctx = context(vec![script(
+            "main",
+            "http://a.test/main.js",
+            "function signRequest(){}",
+        )]);
+        add_later(&ctx, 200, "Script");
+        let args = json!({ "pattern": "signRequest" });
+        let found = json_of(GrepScripts, &ctx, args).await;
+        assert_eq!(found["scriptsScanned"], 201);
+        assert_eq!(found["results"][0]["requestId"], "main");
+        // The largest is listed first, and the answer says how many are not listed.
+        let rows = json_of(ListScripts, &ctx, json!({})).await;
+        assert_eq!(rows[0]["requestId"], "main");
+        let note = note_of(ListScripts, &ctx, json!({})).await.unwrap();
+        assert!(
+            note.starts_with("171 smaller scripts are not listed"),
+            "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_was_fetched_is_never_called_missing() {
+        let main = r#"import("./chunk-L.js"); import("../lib/x.js?v=2"); import("./gone.js");
+            "/assets/first.js" "/assets/more-1.js" import("/assets/more-2.js")"#;
+        let ctx = context(vec![
+            script("main", "http://a.test/assets/main.js", main),
+            script("first", "http://a.test/assets/first.js?h=1", "1"),
+            script("chunk", "http://a.test/assets/chunk-L.js", "1"),
+            script("lib", "http://a.test/lib/x.js", "1"),
+            // The same path on another host is another file.
+            script("other", "http://b.test/assets/gone.js", "1"),
+        ]);
+        add_later(&ctx, 120, "Fetch");
+        let out = json_of(BundleAssets, &ctx, json!({ "limit": 1 })).await;
+        // Only what no row of the capture has, and all of it is counted.
+        assert_eq!(out["uncapturedRefs"], 3);
+        assert_eq!(out["refsNotShown"], 2);
+        let out = json_of(BundleAssets, &ctx, json!({})).await;
+        assert_eq!(out["refsNotShown"], Value::Null);
+        let mut refs: Vec<&str> = out["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["ref"].as_str().unwrap())
+            .collect();
+        refs.sort_unstable();
+        assert_eq!(
+            refs,
+            ["./gone.js", "/assets/more-1.js", "/assets/more-2.js"]
+        );
+    }
+
+    #[tokio::test]
+    async fn says_what_it_could_not_search() {
+        let ctx = context(vec![
+            RequestPatch {
+                response_body_truncated: Some(true),
+                ..script(
+                    "cut",
+                    "http://a.test/cut.js",
+                    "var a = 1; import('/assets/a.js')",
+                )
+            },
+            RequestPatch {
+                response_body: None,
+                response_body_truncated: Some(true),
+                ..script("gone", "http://a.test/gone.js", "")
+            },
+        ]);
+        let found = json_of(GrepScripts, &ctx, json!({ "pattern": "var" })).await;
+        let assets = json_of(BundleAssets, &ctx, json!({})).await;
+        for answer in [&found, &assets] {
+            assert_eq!(answer["scriptsWithoutText"], 1, "{answer}");
+            assert_eq!(answer["scriptsCutAt8MiB"], 1, "{answer}");
+        }
+        assert_eq!(found["results"][0]["truncated"], true);
+        let rows = json_of(ListScripts, &ctx, json!({})).await;
+        assert_eq!(rows[0]["truncated"], true);
+        let note = note_of(ListScripts, &ctx, json!({})).await.unwrap();
+        assert!(
+            note.starts_with("1 scripts are not listed because"),
+            "{note}"
+        );
+        // About one script: no match in the start of it is not "no match".
+        let args = json!({ "requestId": "cut", "pattern": "nope" });
+        let one = json_of(GrepScript, &ctx, args).await;
+        let bundler = json_of(DetectBundler, &ctx, json!({ "requestId": "cut" })).await;
+        for answer in [one, bundler] {
+            assert_eq!(answer["truncated"], true);
+            assert_eq!(answer["note"], CUT);
+        }
+        let args = json!({ "requestId": "cut", "byteOffset": 0 });
+        let (_, text) = call(ExtractContext, &ctx, args).await;
+        assert!(
+            text.starts_with(&format!("# bytes 0..33 of requestId cut (size 33, {CUT})")),
+            "{text}"
+        );
+        let args = json!({ "requestId": "cut" });
+        let (_, text) = call(crate::sourcemap::ListSources, &ctx, args).await;
+        assert!(text.contains(&format!("in cut: {CUT}")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn says_when_there_are_more_matches_than_it_shows() {
+        let body = format!("sign(1);{}", " ".repeat(300)).repeat(6);
+        let ctx = context(vec![script("s1", "http://a.test/1.js", &body)]);
+        for (max, more) in [(4, json!(2)), (6, Value::Null)] {
+            let args = json!({ "requestId": "s1", "pattern": "sign", "maxMatches": max });
+            let one = json_of(GrepScript, &ctx, args).await;
+            assert_eq!(one["totalShown"], max);
+            assert_eq!(one["moreMatches"], more);
+            let args = json!({ "pattern": "sign", "maxMatchesPerScript": max });
+            let all = json_of(GrepScripts, &ctx, args).await;
+            let script = &all["results"][0];
+            assert_eq!(script["matches"].as_array().unwrap().len(), max);
+            assert_eq!(script["moreMatches"], more);
+        }
     }
 
     #[tokio::test]
@@ -1090,5 +1345,8 @@ mod tests {
         assert_eq!(text, rever_tools_api::handoff::HELD_REQUEST_REFUSAL);
         let (_, free) = as_external(call(ListScripts, &ctx, json!({}))).await;
         assert!(free.contains("app.js"), "{free}");
+        // Also for one that was not held yet when the list of scripts was made.
+        assert_eq!(text_of(&ctx.traffic, "held", false), None);
+        assert!(text_of(&ctx.traffic, "held", true).is_some());
     }
 }

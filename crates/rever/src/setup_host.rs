@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use crate::api_keys::{ApiProvider, set_api_key};
 use crate::app::{AGENT_STORAGE_KEY, Browser, data_dir, now_ms};
 use crate::profile_windows::{
-    Profiles, WindowSpec, ephemeral_folder, leave_cookies, open_window, proxy_uri,
+    Profiles, WindowSpec, ephemeral_folder, is_open, leave_cookies, open_window, proxy_uri,
     restart_with_proxy, this_window,
 };
 use crate::storage_host::{
@@ -122,14 +122,17 @@ impl SetupBridge {
         let Some(file) = self.profiles.borrow_mut().take_untold() else {
             return;
         };
+        let what = UserFile::Profiles;
+        self.tell(PageEvent::Unreadable { what, file }, cx);
+    }
+
+    fn tell(&self, event: PageEvent, cx: &mut App) {
         let app = self.app.clone();
         // The app may be the caller, and is not to be updated twice at once.
         cx.defer(move |cx| {
-            let what = UserFile::Profiles;
             let _ = app.update(cx, |app, cx| {
-                app.page_toast.update(cx, |toast, cx| {
-                    toast.page_event(PageEvent::Unreadable { what, file }, cx);
-                });
+                app.page_toast
+                    .update(cx, |toast, cx| toast.page_event(event, cx));
             });
         });
     }
@@ -320,8 +323,13 @@ impl SetupHost for SetupBridge {
         };
         if self.importing.borrow_mut().remove(&profile.id) {
             *self.awaits_cookies.borrow_mut() = Some(profile.clone());
-        } else if let Err(error) = self.open(self.profile_window(&profile, url)) {
-            eprintln!("rever: {error}");
+            return profile.id;
+        }
+        let spec = self.profile_window(&profile, url);
+        let open = is_open(&spec.folder);
+        if let Err(error) = self.open(spec) {
+            let (name, error) = (profile.name, (!open).then_some(error));
+            self.tell(PageEvent::WindowNotOpened { name, error }, cx);
         }
         profile.id
     }

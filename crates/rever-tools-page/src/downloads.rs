@@ -6,7 +6,6 @@
 //! `Content-Disposition: attachment`) and records it in [`DownloadState`], which
 //! these tools read. Files are saved to `~/Downloads/Rever`.
 
-use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode_str;
-use rever_tools_api::caller::is_external;
+use rever_tools_api::caller::{AgentId, is_external, sender};
 use rever_tools_api::tool::{ToolDef, ToolRegistry};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -58,6 +57,13 @@ pub struct DownloadRecord {
     /// The tab it came in, by its WebView key.
     #[serde(skip)]
     pub tab: Option<u64>,
+    /// When its request went out, in epoch milliseconds: whoever acted in the tab then
+    /// started it.
+    #[serde(skip)]
+    pub sent_at: u64,
+    /// Its row in the captured traffic.
+    #[serde(skip)]
+    pub row: String,
 }
 
 /// A file a site sends, as the answer describes it.
@@ -68,6 +74,8 @@ pub struct Incoming<'a> {
     pub mime: &'a str,
     pub user_held: bool,
     pub tab: Option<u64>,
+    pub sent_at: u64,
+    pub row: &'a str,
 }
 
 impl Incoming<'_> {
@@ -86,6 +94,8 @@ impl Incoming<'_> {
             ended_at: Some(now),
             user_held: self.user_held,
             tab: self.tab,
+            sent_at: self.sent_at,
+            row: self.row.to_owned(),
         }
     }
 }
@@ -97,8 +107,8 @@ pub struct DownloadState {
     records: Mutex<Vec<DownloadRecord>>,
     /// Hears of every download whose body came. The app connects it at start.
     listener: Mutex<Option<Listener>>,
-    /// Ids `wait_for_download` has already returned, so each is returned once.
-    reported: Mutex<HashSet<u64>>,
+    /// The downloads `wait_for_download` has not returned yet, each with who started it.
+    unseen: Mutex<Vec<(u64, Option<AgentId>)>>,
     next_id: AtomicU64,
     /// `~/Downloads/Rever`.
     dir: PathBuf,
@@ -252,7 +262,7 @@ impl DownloadState {
         Self {
             records: Mutex::new(Vec::new()),
             listener: Mutex::new(None),
-            reported: Mutex::new(HashSet::new()),
+            unseen: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             dir,
             ask_where_to_save: Mutex::new(false),
@@ -303,12 +313,31 @@ impl DownloadState {
         record
     }
 
+    /// Record a download that broke off, of `size` bytes as far as the site said: nothing is
+    /// saved. The listener does not hear of it: who calls this knows.
+    pub fn broke_off(&self, file: &Incoming, size: u64, now: u64) -> DownloadRecord {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let record = DownloadRecord {
+            state: "interrupted".to_owned(),
+            received_bytes: 0,
+            ..file.ended(id, size, now)
+        };
+        self.add(&mut locked(&self.records), record.clone());
+        record
+    }
+
     fn add(&self, records: &mut Vec<DownloadRecord>, record: DownloadRecord) {
         records.push(record);
         if records.len() > MAX_RECORDS {
             let dropped = records.remove(0);
-            locked(&self.reported).remove(&dropped.id);
+            locked(&self.unseen).retain(|(id, _)| *id != dropped.id);
         }
+    }
+
+    /// Who started the download `id`: an agent, or `None` for the user and the app itself.
+    /// Only the window knows, so `wait_for_download` returns none before it said so.
+    pub fn started_by(&self, id: u64, who: Option<AgentId>) {
+        locked(&self.unseen).push((id, who));
     }
 
     /// Write `body` to a file of its own next to where it goes, so nobody takes half a
@@ -363,18 +392,26 @@ impl DownloadState {
         records[records.len().saturating_sub(limit)..].to_vec()
     }
 
-    /// The next finished download not yet returned that ended in the last 30s.
+    /// The next finished download the caller started, not yet returned, that ended in the
+    /// last 30s.
     fn take_next(&self, now: u64) -> Option<DownloadRecord> {
         let records = locked(&self.records);
-        let mut reported = locked(&self.reported);
-        let outside = is_external();
-        let found = records.iter().find(|record| {
-            !(outside && record.user_held)
-                && record.state != "progressing"
-                && !reported.contains(&record.id)
-                && record.ended_at.unwrap_or(0) >= now.saturating_sub(RECENT_MS)
-        })?;
-        reported.insert(found.id);
+        let mut unseen = locked(&self.unseen);
+        let (caller, outside) = (sender(), is_external());
+        let mine = |id: u64| {
+            unseen
+                .iter()
+                .position(|(unseen, who)| *unseen == id && *who == caller)
+        };
+        let (at, found) = records
+            .iter()
+            .filter(|record| {
+                !(outside && record.user_held)
+                    && record.state != "progressing"
+                    && record.ended_at.unwrap_or(0) >= now.saturating_sub(RECENT_MS)
+            })
+            .find_map(|record| Some((mine(record.id)?, record)))?;
+        unseen.remove(at);
         Some(found.clone())
     }
 }
@@ -410,7 +447,7 @@ tool!(
     WaitForDownload,
     ToolDef::new(
         "wait_for_download",
-        "Wait until a download finishes and return it (savePath, bytes, state). Call right after the click that starts a download. Returns a download that finished in the last 30s if you have not seen it yet, so calling it after a fast download is fine. Each download is returned once.",
+        "Wait until a download you started finishes and return it (savePath, bytes, state). Call right after the click that starts a download. Returns a download that finished in the last 30s if you have not seen it yet, so calling it after a fast download is fine. Each download is returned once. list_downloads also has those of the user and of other agents.",
         schema(
             json!({
                 "timeoutMs": {
@@ -436,7 +473,7 @@ tool!(
                 return Ok(pretty(&json!(download)));
             }
             if Instant::now() >= deadline {
-                return Ok("no download finished before the timeout".to_owned());
+                return Ok("no download you started finished before the timeout. list_downloads shows the others".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -584,6 +621,7 @@ mod tests {
             );
             assert_eq!((record.received_bytes, record.total_bytes), (0, 3));
             assert_eq!(state.saved_file(record.id), None);
+            state.started_by(record.id, None);
             // The agent that waits for it hears of the failure.
             assert_eq!(state.take_next(NOW), Some(record));
         };
@@ -613,6 +651,21 @@ mod tests {
         fails(&state, "no-such-folder/a.zip");
         assert_eq!(files(&state), 0);
         std::fs::remove_dir(&state.dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_broke_off_is_listed_and_saves_nothing() {
+        let state = temp();
+        let record = state.broke_off(&file("http://x/a.zip", "a.zip"), 9, NOW);
+        assert_eq!(
+            (record.state.as_str(), record.save_path.as_str()),
+            ("interrupted", "")
+        );
+        assert_eq!((record.received_bytes, record.total_bytes), (0, 9));
+        assert_eq!(state.list(5), std::slice::from_ref(&record));
+        state.started_by(record.id, None);
+        assert_eq!(state.take_next(NOW), Some(record));
+        assert!(!state.dir.exists());
     }
 
     #[test]
@@ -660,13 +713,55 @@ mod tests {
     fn wait_returns_each_finished_download_once_and_skips_old_ones() {
         let state = temp();
         state.record(&file("http://x/a.zip", "a.zip"), b"A", NOW);
+        // The window has not said yet who started it.
+        assert_eq!(state.take_next(NOW).map(|d| d.id), None);
+        state.started_by(1, None);
         // Returned once, then not again.
         assert_eq!(state.take_next(NOW).map(|d| d.id), Some(1));
         assert_eq!(state.take_next(NOW).map(|d| d.id), None);
         // A download that ended more than 30s ago is not returned.
         state.record(&file("http://x/b.zip", "b.zip"), b"B", NOW);
+        state.started_by(2, None);
         assert_eq!(state.take_next(NOW + 31_000).map(|d| d.id), None);
         let _ = std::fs::remove_dir_all(&state.dir);
+    }
+
+    #[tokio::test]
+    async fn each_agent_waits_for_the_download_it_started() {
+        use rever_tools_api::caller::as_external_agent;
+        let (_, ctx) = context(FakeBrowser::answering([]));
+        let state = ctx.state::<DownloadState>();
+        state.set_ask_where_to_save(true);
+        let agents = ["pid:41:1", "pid:42:1"].map(|id| Some(AgentId::from_wire(Some(id))));
+        let [first, second] = agents.clone();
+        // The user's comes first, then one of each agent.
+        for (name, who) in [
+            ("user.pdf", None),
+            ("first.pdf", first.clone()),
+            ("second.pdf", second.clone()),
+        ] {
+            let ended = state.record(&file("https://a.test/", name), b"", now_ms());
+            state.started_by(ended.id, who);
+        }
+        let wait = |who: &Option<AgentId>| {
+            let who = who.clone().unwrap();
+            let args = json!({ "timeoutMs": 1 });
+            as_external_agent(who, call(&WaitForDownload, &ctx, args))
+        };
+        let got = wait(&second).await.unwrap();
+        assert!(got.contains("second.pdf"), "{got}");
+        let got = wait(&first).await.unwrap();
+        assert!(got.contains("first.pdf"), "{got}");
+        for who in &agents {
+            let got = wait(who).await.unwrap();
+            assert_eq!(
+                got,
+                "no download you started finished before the timeout. list_downloads shows the others"
+            );
+        }
+        // The app itself takes what no agent started.
+        let got = call(&WaitForDownload, &ctx, json!({ "timeoutMs": 1 })).await;
+        assert!(got.unwrap().contains("user.pdf"));
     }
 
     #[tokio::test]
@@ -708,7 +803,7 @@ mod tests {
         }
         assert_eq!(
             call(&WaitForDownload, &ctx, json!({ "timeoutMs": 1 })).await,
-            Ok("no download finished before the timeout".to_owned())
+            Ok("no download you started finished before the timeout. list_downloads shows the others".to_owned())
         );
     }
 
@@ -717,14 +812,14 @@ mod tests {
         let (_, ctx) = context(FakeBrowser::answering([]));
         let state = ctx.state::<DownloadState>();
         state.set_ask_where_to_save(true);
-        state.record(
-            &Incoming {
-                user_held: true,
-                ..file("https://bank.test/statement", "MARKER.pdf")
-            },
-            b"",
-            now_ms(),
-        );
+        let held = Incoming {
+            user_held: true,
+            ..file("https://bank.test/statement", "MARKER.pdf")
+        };
+        for who in [Some(AgentId::legacy()), None] {
+            let ended = state.record(&held, b"", now_ms());
+            state.started_by(ended.id, who);
+        }
         let outside = rever_tools_api::caller::as_external;
         let listed = outside(call(&ListDownloads, &ctx, json!({})));
         let listed = listed.await.unwrap();

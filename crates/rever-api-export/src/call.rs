@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use rever_cli_spec::cli_spec::{
-    CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, build_cli_request,
-    command_flag_names, run_gate, scrub_secrets,
+    BodyKind, CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, body_kind,
+    build_cli_request, command_flag_names, run_gate, scrub_secrets,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -21,6 +21,7 @@ use crate::bundle::{
     ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SentWith, SignInCall, USER_AGENT,
     is_sign_in_path, walks,
 };
+use crate::openapi::json_types;
 
 /// How long one request may take, as long as the Client shelf waits for the same call.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,6 +37,8 @@ pub struct Request {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Whether it is the call that signs in: its own answer has the cookies of the login.
+    pub signs_in: bool,
 }
 
 /// What the transport answered. `status` is 0 when nothing arrived, and `error`
@@ -242,7 +245,7 @@ impl KeptSignIn {
 
     /// Keeps what the site set in `reply` to a request for `url`: a cookie it set,
     /// or one it took back. A cookie that has ended is dropped.
-    // shortcut: the cookies of a followed same-origin redirect's 3xx are lost and a cookie without Path takes the first URL's default path, since reqwest's redirect policy shows no headers; follow redirects by hand in send_verified_same_origin if an API signs in through one.
+    // shortcut: the cookies of a followed same-origin redirect's 3xx are lost and a cookie without Path takes the first URL's default path, since reqwest's redirect policy shows no headers. The sign-in call follows none that leads to a page; follow redirects by hand in send_verified_same_origin if another call has to keep such a cookie.
     fn keep_cookies(&self, reply: &Reply, url: &str) {
         let (Ok(url), false) = (Url::parse(url), reply.set_cookies.is_empty()) else {
             return;
@@ -450,7 +453,11 @@ impl Runner {
         }
         // The request builder types a JSON field off its text. The body is made
         // here instead, at the type the capture held.
-        let json = json_body(endpoint, flags)?;
+        let sends = body_kind(command, flags).map_err(CallError::Refused)?;
+        let json = match sends {
+            Some(BodyKind::Json) => json_body(endpoint, flags)?,
+            _ => None,
+        };
         let mut headers: Vec<(String, String)> = self
             .bundle
             .headers
@@ -467,15 +474,12 @@ impl Runner {
         {
             headers.insert(0, ("user-agent".to_owned(), USER_AGENT.to_owned()));
         }
-        let is_json = json.is_some();
         let body = json.or(built.body);
-        if body.is_some() {
-            let content_type = if is_json {
-                "application/json"
-            } else {
-                "application/x-www-form-urlencoded"
-            };
-            headers.push(("content-type".to_owned(), content_type.to_owned()));
+        if let Some(sends) = sends.filter(|_| body.is_some()) {
+            headers.push((
+                "content-type".to_owned(),
+                command.content_type(sends).to_owned(),
+            ));
         }
         // A header flag can be a sign-in header too (`x-auth-key`). The one given wins.
         let sign_in = self.sign_in(command, &built.url).into_iter();
@@ -485,6 +489,7 @@ impl Runner {
             method: built.method,
             headers,
             body,
+            signs_in: self.bundle.is_sign_in(command),
         })
     }
 
@@ -518,8 +523,21 @@ impl Runner {
             reply,
             endpoint.command.effect,
             &self.bundle.auth,
-            self.bundle.sign_in.as_ref(),
+            self.bundle
+                .sign_in
+                .as_ref()
+                .filter(|_| !self.brings_its_own()),
         )
+    }
+
+    /// Whether the sign-in of the bundle or of the environment goes with a call. It comes
+    /// before the one the sign-in call keeps, so that call is no help when it has expired.
+    fn brings_its_own(&self) -> bool {
+        match &self.credentials {
+            Credentials::Headers(_) => true,
+            Credentials::Partly { set, .. } => !set.is_empty(),
+            Credentials::None => false,
+        }
     }
 
     /// Keeps the token when `endpoint` is the call that signs in and the site took
@@ -846,7 +864,9 @@ pub(crate) fn session_header(name: &str) -> bool {
 }
 
 /// The JSON body of the command with every flag that has a value, each at the type
-/// it goes out as. `None` when the command has no JSON field or no flag was given.
+/// it goes out as: the one the bundle states or, for a field that was seen with several,
+/// the one of the value given. `None` when the command has no JSON field or no flag was
+/// given.
 fn json_body(endpoint: &ApiEndpoint, flags: &Record<String>) -> Result<Option<String>, CallError> {
     let Some(fields) = endpoint
         .command
@@ -861,8 +881,17 @@ fn json_body(endpoint: &ApiEndpoint, flags: &Record<String>) -> Result<Option<St
     for (name, param) in fields {
         match flags.get(name).filter(|value| !value.is_empty()) {
             Some(text) => {
-                let kind = JsonType::of(endpoint.json_types.get(name).copied(), param.kind);
-                object.insert(name.clone(), json_value(kind, name, text)?);
+                let value = match endpoint.json_types.get(name) {
+                    Some(stated) => json_value(*stated, name, text)?,
+                    None if param.has_one_type() => {
+                        json_value(JsonType::of(param.kind), name, text)?
+                    }
+                    None => param.json_value(text).ok_or_else(|| {
+                        let types = json_types(endpoint, name, param).join(" or ");
+                        CallError::Refused(format!("{name} must have JSON type {types}."))
+                    })?,
+                };
+                object.insert(name.clone(), value);
             }
             None if param.required => return Err(CallError::Missing(name.clone())),
             None => {}
@@ -898,6 +927,12 @@ fn json_value(kind: JsonType, name: &str, text: &str) -> Result<Value, CallError
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
             _ => Err(CallError::NotABool(name.to_owned())),
+        },
+        JsonType::Null => match text {
+            "null" => Ok(Value::Null),
+            _ => Err(CallError::Refused(format!(
+                "{name} must have JSON type null."
+            ))),
         },
     }
 }
@@ -941,7 +976,7 @@ fn cut(text: &str, max: usize) -> &str {
 /// What to do about a 401 or a 403. A sign-in is a snapshot of the session the
 /// export saw, so it goes stale.
 fn sign_in_hint(auth: &Auth, sign_in: Option<&SignInCall>) -> String {
-    // A bundle that knows its sign-in call needs nothing else of the reader.
+    // A bundle that knows its sign-in call, and sends no other sign-in, needs nothing else.
     if let Some(sign_in) = sign_in {
         return format!(
             "The sign-in is missing or has expired. Call `{}` once and the calls behind the sign-in carry it.",
@@ -984,6 +1019,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::folder::Export;
     use crate::test_support::{bundle as fixture, flags as values, ok, runner};
 
     /// The origin of the fixture bundle.
@@ -1780,7 +1816,7 @@ mod tests {
                 error: None,
                 set_cookies: Vec::new(),
             };
-            let runner = Runner::new(signing_in(BY_NAME), Credentials::None, site);
+            let runner = Runner::new(signing_in(BY_NAME), Credentials::None, site.clone());
             let text = runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
@@ -1788,6 +1824,49 @@ mod tests {
             assert!(text.contains(
                 "The sign-in is missing or has expired. Call `post-api-items` once and the calls behind the sign-in carry it."
             ));
+            // The one of the export goes first, so another sign-in call would not help.
+            let mut bundle = signing_in(BY_NAME);
+            bundle.auth = file_auth("secrets.json");
+            let stale = Credentials::Headers(values(&[("cookie", "sid=old")]));
+            let runner = Runner::new(bundle, stale, site);
+            let text = runner
+                .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+            assert!(
+                text.ends_with("The sign-in in secrets.json is missing or has expired. Export the bundle again with your sign-in included."),
+                "{text}"
+            );
+        }
+
+        /// A form login: the site answers with a cookie and a way to a page, and with no JSON.
+        #[tokio::test]
+        async fn the_cookie_of_a_sign_in_without_json_goes_with_the_next_calls() {
+            let site = Arc::new(Site {
+                login: Reply {
+                    status: 303,
+                    set_cookies: sets(&["sid=s3cr3t; Path=/; HttpOnly"]),
+                    ..ok("")
+                },
+                read: ok("{}"),
+                sent: Mutex::new(Vec::new()),
+            });
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site.clone());
+            let shown = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+            assert!(
+                shown.starts_with("HTTP 303") && !shown.contains("s3cr3t"),
+                "{shown}"
+            );
+            runner
+                .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
+                .await
+                .expect("the read answers");
+            let sent = requests(&site);
+            assert_eq!((sent[0].signs_in, sent[1].signs_in), (true, false));
+            assert_eq!(header(&sent[1], "cookie").as_deref(), Some("sid=s3cr3t"));
         }
     }
 
@@ -1938,20 +2017,8 @@ mod tests {
                 json: None,
                 form: Some(
                     [
-                        (
-                            "a".to_owned(),
-                            CliParam {
-                                kind: CliParamKind::String,
-                                required: false,
-                            },
-                        ),
-                        (
-                            "ok".to_owned(),
-                            CliParam {
-                                kind: CliParamKind::Bool,
-                                required: false,
-                            },
-                        ),
+                        ("a".to_owned(), CliParam::new(CliParamKind::String, false)),
+                        ("ok".to_owned(), CliParam::new(CliParamKind::Bool, false)),
                     ]
                     .into_iter()
                     .collect(),
@@ -2089,6 +2156,65 @@ mod tests {
                 .plan(&runner.bundle().endpoints[0], &values(&[("title", "Cap")]))
                 .expect("plans");
             assert_eq!(request.body.as_deref(), Some(r#"{"title":"Cap"}"#));
+        }
+
+        /// `openapi.json` (its first body), `api.curl.sh` and a call of the runner.
+        #[rstest]
+        #[case::usual(&["application/json; charset=utf-8"], "application/json")]
+        #[case::other(&["application/vnd.api+json"], "application/vnd.api+json")]
+        #[case::beacon(&["text/plain;charset=UTF-8"], "text/plain")]
+        #[case::several(&["application/csp-report", "application/json"], "application/json")]
+        fn the_document_the_script_and_the_runner_send_the_same_content_type(
+            #[case] sent: &[&str],
+            #[case] expected: &str,
+        ) {
+            let mut shelf = Shelf::default();
+            // A body without fields does not take the place of the one with flags.
+            let bare = [("application/a-list", "[1]")];
+            let fields = sent.iter().map(|media| (*media, r#"{"title":"Hat"}"#));
+            for (now, (content_type, body)) in (1_000..).zip(bare.into_iter().chain(fields)) {
+                let call = CapturedCall {
+                    request_id: now.to_string(),
+                    method: "POST".to_owned(),
+                    url: "https://a.test/items".to_owned(),
+                    resource_type: Some("XHR".to_owned()),
+                    status: Some(200),
+                    request_headers: Some(values(&[("Content-Type", content_type)])),
+                    request_post_data: Some(body.to_owned()),
+                    ..CapturedCall::default()
+                };
+                shelf.ingest(&[call], now);
+            }
+            let said = |bundle: &ApiBundle| {
+                let (root, rever) = (Path::new("/nowhere"), Path::new("rever"));
+                let files = Export::of_bundle(bundle.clone(), 0, root, rever, None).files;
+                let document: Value = serde_json::from_str(&files.openapi_json).expect("JSON");
+                let body = &document["paths"]["/items"]["post"]["requestBody"]["content"];
+                let first = body.as_object().and_then(|content| content.keys().next());
+                let mut script = files.api_curl_sh.lines();
+                let line = script.find(|line| line.starts_with("curl "));
+                let (_, header) = line
+                    .and_then(|line| line.split_once("'content-type: "))
+                    .expect("the header in the script");
+                let (runner, _) = runner(bundle, Credentials::None, ok(""));
+                let request = runner
+                    .plan(&runner.bundle().endpoints[0], &values(&[("title", "Cap")]))
+                    .expect("plans");
+                [
+                    first.expect("a body").clone(),
+                    header.split('\'').next().unwrap_or_default().to_owned(),
+                    request.headers.into_iter().collect::<Record<String>>()["content-type"].clone(),
+                ]
+            };
+            let mut bundle = ApiBundle::from_site(&shelf.sites()[0], &Record::new());
+            bundle.writes = true;
+            assert_eq!(said(&bundle), [expected; 3]);
+            // A file of an older Rever does not know what was sent.
+            let mut old = serde_json::to_value(&bundle).expect("serializes");
+            let command = old["endpoints"][0]["command"].as_object_mut();
+            command.expect("a command").remove("bodyTypes");
+            let old = ApiBundle::from_json(&old.to_string()).expect("reads");
+            assert_eq!(said(&old), ["application/json"; 3]);
         }
 
         #[test]
@@ -2261,6 +2387,97 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&body).expect("JSON"), input);
             assert!(json_body(endpoint, &values(&[("title", "[]")])).is_err());
             assert!(json_body(endpoint, &values(&[("done", "invalid")])).is_err());
+        }
+
+        /// The bundle of a site whose page posted `bodies` to one address, one after the
+        /// other.
+        fn posted(bodies: &[&str]) -> ApiBundle {
+            let calls: Vec<CapturedCall> = bodies
+                .iter()
+                .enumerate()
+                .map(|(at, body)| CapturedCall {
+                    request_id: at.to_string(),
+                    method: "POST".to_owned(),
+                    url: format!("{ORIGIN}/api/items"),
+                    status: Some(200),
+                    request_post_data: Some((*body).to_owned()),
+                    ..CapturedCall::default()
+                })
+                .collect();
+            let mut shelf = Shelf::default();
+            for call in calls {
+                shelf.ingest(&[call], 1);
+            }
+            let site = shelf.site(ORIGIN).expect("the site");
+            let mut bundle = ApiBundle::from_site(site, &Record::new());
+            bundle.writes = true;
+            // As it is read from its file.
+            let text = serde_json::to_string(&bundle).expect("writes");
+            ApiBundle::from_json(&text).expect("reads")
+        }
+
+        fn planned(bundle: &ApiBundle, flags: &[(&str, &str)]) -> Result<Request, String> {
+            let (runner, _) = runner(bundle, Credentials::None, ok(""));
+            runner
+                .plan(&runner.bundle().endpoints[0], &values(flags))
+                .map_err(failure)
+        }
+
+        #[test]
+        fn a_field_that_was_null_first_goes_out_at_the_type_of_the_value() {
+            let bundle = posted(&[
+                r#"{"parentId":null,"filter":null,"id":1,"note":"a"}"#,
+                r#"{"parentId":12,"filter":{"tag":"a"},"id":"abc","note":"b"}"#,
+            ]);
+            for (flags, body) in [
+                (&[("parentId", "12")][..], r#"{"parentId":12}"#),
+                (&[("parentId", "null")], r#"{"parentId":null}"#),
+                (&[("filter", r#"{"tag":"b"}"#)], r#"{"filter":{"tag":"b"}}"#),
+                (&[("id", "7")], r#"{"id":7}"#),
+                (&[("id", "abc")], r#"{"id":"abc"}"#),
+                // A field with one type stays as it is.
+                (&[("note", "7")], r#"{"note":"7"}"#),
+            ] {
+                let request = planned(&bundle, flags).expect("plans");
+                assert_eq!(request.body.as_deref(), Some(body), "{flags:?}");
+            }
+            assert_eq!(
+                planned(&bundle, &[("parentId", "abc")]),
+                Err("parentId must have JSON type number or null.".to_owned())
+            );
+            // The bundle states the type of a field that has one.
+            let stated = &bundle.endpoints[0].json_types;
+            assert_eq!(stated.keys().collect::<Vec<_>>(), ["note"]);
+        }
+
+        #[test]
+        fn flags_of_the_form_send_the_form_where_an_endpoint_takes_json_too() {
+            let bundle = posted(&[r#"{"username":"a"}"#, "user=a&pass=b"]);
+            let sent = |flags: &[(&str, &str)]| -> Result<(String, Option<String>), String> {
+                let request = planned(&bundle, flags)?;
+                let kind = request.headers.into_iter();
+                let kind = kind.filter(|(name, _)| name == "content-type");
+                Ok((
+                    kind.map(|(_, value)| value).collect::<String>(),
+                    request.body,
+                ))
+            };
+            assert_eq!(
+                sent(&[("user", "a"), ("pass", "b")]),
+                Ok((
+                    "application/x-www-form-urlencoded".to_owned(),
+                    Some("user=a&pass=b".to_owned())
+                ))
+            );
+            assert_eq!(
+                sent(&[("username", "a")]),
+                Ok((
+                    "application/json".to_owned(),
+                    Some(r#"{"username":"a"}"#.to_owned())
+                ))
+            );
+            let refused = sent(&[("username", "a"), ("pass", "b")]).expect_err("flags of both");
+            assert!(refused.contains("one call sends one body"), "{refused}");
         }
     }
 
@@ -2538,10 +2755,7 @@ mod tests {
         #[test]
         fn a_sign_in_header_given_as_a_flag_goes_out_once() {
             let mut bundle = fixture();
-            let flag = CliParam {
-                kind: CliParamKind::String,
-                required: false,
-            };
+            let flag = CliParam::new(CliParamKind::String, false);
             bundle.endpoints[0]
                 .command
                 .headers

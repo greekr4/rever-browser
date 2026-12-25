@@ -17,6 +17,8 @@ use regex::{Captures, Regex};
 use rever_tools_api::tool::{BoxFuture, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::time::{Instant, sleep};
 
 use crate::bridge::{ToolOutcome, call_tool};
@@ -96,6 +98,11 @@ impl StepProgress {
 }
 
 type Run = Arc<AtomicBool>;
+
+tokio::task_local! {
+    /// The run whose step is at work: a run that step starts ends with it.
+    static OUTER_RUN: Run;
+}
 
 fn cancelled(run: &Run) -> bool {
     run.load(Ordering::SeqCst)
@@ -297,6 +304,30 @@ pub struct AgentDef {
     pub args: Vec<String>,
 }
 
+/// The chat stands on "Ask every time": the user says yes to each call of an agent that does
+/// something. The app keeps it in the state of the tools for what an agent starts here.
+#[derive(Default)]
+pub struct AskEveryTime {
+    on: AtomicBool,
+    turned: Notify,
+}
+
+impl AskEveryTime {
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+        self.turned.notify_waiters();
+    }
+
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// Ends when the user turns the switch after this call.
+    pub fn turned(&self) -> Notified<'_> {
+        self.turned.notified()
+    }
+}
+
 /// What an AI step needs of the app: the agent router's session calls and the
 /// settings' key check. The app plugs its own in with
 /// `ctx.state::<AiAgentsSlot>().set(…)`; until then an AI step fails with a
@@ -375,9 +406,33 @@ impl AiAgentsSlot {
     }
 }
 
+/// The session of the AI steps of a run. It ends with the run, also with one that is
+/// dropped halfway because its client hung up: it is a process of its own.
 struct AiSession {
     id: String,
     agent_id: String,
+    agents: Option<Arc<dyn AiAgents>>,
+}
+
+impl AiSession {
+    async fn close(mut self) {
+        if let Some(agents) = self.agents.take() {
+            let _ = agents.kill_session(&self.id).await;
+        }
+    }
+}
+
+impl Drop for AiSession {
+    fn drop(&mut self) {
+        if let (Some(agents), Ok(runtime)) =
+            (self.agents.take(), tokio::runtime::Handle::try_current())
+        {
+            let id = std::mem::take(&mut self.id);
+            runtime.spawn(async move {
+                let _ = agents.kill_session(&id).await;
+            });
+        }
+    }
 }
 
 fn pick_agent_id(requested: Option<&str>, agents: &dyn AiAgents) -> String {
@@ -423,7 +478,7 @@ pub fn strip_fences(text: &str) -> &str {
 ///
 /// Returns the text to show and the value to save.
 async fn run_ai_step(
-    agents: &dyn AiAgents,
+    agents: &Arc<dyn AiAgents>,
     raw: &Value,
     session: &mut Option<AiSession>,
     cwd: &str,
@@ -433,18 +488,22 @@ async fn run_ai_step(
         return Err(format!("{AI_TOOL} requires a \"prompt\""));
     }
 
-    let agent_id = pick_agent_id(raw.get("agent").and_then(Value::as_str), agents);
+    let agent_id = pick_agent_id(raw.get("agent").and_then(Value::as_str), agents.as_ref());
     if session
         .as_ref()
         .is_none_or(|open| open.agent_id != agent_id)
     {
         if let Some(open) = session.take() {
-            let _ = agents.kill_session(&open.id).await;
+            open.close().await;
         }
         let id = agents.spawn_session(&agent_def_for(&agent_id), cwd).await?;
         // Kept as soon as it exists, so the end of the run closes it even when
         // the prompt below fails.
-        *session = Some(AiSession { id, agent_id });
+        *session = Some(AiSession {
+            id,
+            agent_id,
+            agents: Some(agents.clone()),
+        });
     }
     let Some(open) = session.as_ref() else {
         return Err("no agent session".to_owned());
@@ -496,7 +555,8 @@ pub struct RunOptions {
     /// Where an AI step's agent starts. Defaults to the process's directory.
     pub cwd: Option<String>,
     /// A detached run neither supersedes the run in flight nor is superseded:
-    /// `run_steps` calls from sessions working in parallel must not cut each other short.
+    /// `run_steps` and `run_macro` calls from sessions working in parallel must not cut
+    /// each other short. One that a step of another run started ends with that run.
     pub detached: bool,
 }
 
@@ -509,7 +569,7 @@ pub async fn run_workflow(
     // Supersede any in-flight run, unless this one stands apart.
     let runs = ctx.state::<WorkflowRuns>();
     let run = if opts.detached {
-        Run::default()
+        OUTER_RUN.try_with(Run::clone).unwrap_or_default()
     } else {
         runs.begin()
     };
@@ -545,11 +605,12 @@ pub async fn run_workflow(
                             .map(|dir| dir.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     });
-                    run_ai_step(agents.as_ref(), &input, &mut ai_session, &cwd)
+                    run_ai_step(&agents, &input, &mut ai_session, &cwd)
                         .await
                         .map(|(text, value)| (text, false, value))
                 } else {
-                    call_tool(ctx, &step.tool, input)
+                    OUTER_RUN
+                        .scope(run.clone(), call_tool(ctx, &step.tool, input))
                         .await
                         .map(|ToolOutcome { text, is_error }| (text.clone(), is_error, json!(text)))
                 }
@@ -576,9 +637,11 @@ pub async fn run_workflow(
         }
     }
     if let Some(session) = ai_session {
-        let _ = agents.kill_session(&session.id).await;
+        session.close().await;
     }
-    runs.end(&run);
+    if !opts.detached {
+        runs.end(&run);
+    }
     results
 }
 
@@ -705,7 +768,8 @@ pub async fn run_pipeline(
                     taken: None,
                 };
                 on_progress(progress(PipeStatus::Running));
-                let outcome = match call_tool(ctx, tool, input.clone()).await {
+                let call = OUTER_RUN.scope(run.clone(), call_tool(ctx, tool, input.clone()));
+                let outcome = match call.await {
                     Ok(outcome) => outcome,
                     Err(text) => ToolOutcome {
                         text,
@@ -1235,6 +1299,31 @@ mod tests {
             ..RunOptions::default()
         };
         run_workflow(&ctx, steps, &mut |_| {}, &opts).await
+    }
+
+    #[tokio::test]
+    async fn a_run_that_is_dropped_halfway_ends_its_ai_session() {
+        let agents = FakeAgents::replying(vec![Ok(vec![chunk("hi")])]);
+        let run = tokio::spawn({
+            let agents = agents.clone();
+            async move {
+                let mut wait = step("echo", json!({}));
+                wait.delay = Some(600_000.0);
+                run_ai(
+                    agents,
+                    &[step(AI_TOOL, json!({ "prompt": "say hi" })), wait],
+                )
+                .await
+            }
+        });
+        while agents.log().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        // What the drop spawned runs before this task again.
+        tokio::task::yield_now().await;
+        assert_eq!(agents.log().last().unwrap(), "kill s0");
     }
 
     #[tokio::test]

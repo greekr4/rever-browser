@@ -10,6 +10,7 @@
 //! presses; the rest of the overlay lets them through to the page.
 
 use std::f32::consts::TAU;
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -241,6 +242,30 @@ pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
             }
             lines.join("\n")
         }
+        ApprovalDetail::LabTarget { sites } => {
+            let line = |site: &String| {
+                let site = clean_line(site);
+                // An address of the network has ports and nothing below it.
+                let whole = site.ends_with(']') || site.parse::<Ipv4Addr>().is_ok();
+                let port = !whole && site.contains(':');
+                match lang {
+                    _ if port => site,
+                    Lang::En if whole => format!("{site} (all ports)"),
+                    Lang::Ko if whole => format!("{site} (모든 포트)"),
+                    Lang::En => format!("{site} and its subdomains"),
+                    Lang::Ko => format!("{site} (하위 도메인 포함)"),
+                }
+            };
+            sites.iter().map(line).collect::<Vec<_>>().join("\n")
+        }
+        ApprovalDetail::PageScript { hosts } => {
+            let hosts = clean_line(hosts);
+            match lang {
+                _ if !hosts.chars().all(|glob| matches!(glob, '*' | '?')) => hosts,
+                Lang::En => format!("{hosts} (every site)"),
+                Lang::Ko => format!("{hosts} (모든 사이트)"),
+            }
+        }
     };
     approval_lines(&text)
 }
@@ -348,6 +373,8 @@ pub fn pill_content(lang: Lang, state: &HandoffPillState) -> PillContent {
             ..own(match detail {
                 ApprovalDetail::UploadFile { .. } => "handoff.askUpload",
                 ApprovalDetail::ClearSiteData { .. } => "handoff.askClearSite",
+                ApprovalDetail::LabTarget { .. } => "handoff.askLabTarget",
+                ApprovalDetail::PageScript { .. } => "handoff.askPageScript",
             })
         },
     }
@@ -700,7 +727,7 @@ impl Render for HandoffPill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rever_core::approval::{ORIGIN_LIMIT, SITE_LIMIT};
+    use rever_core::approval::{LAB_SITE_LIMIT, LAB_SITES, ORIGIN_LIMIT, SITE_LIMIT};
 
     fn waiting(reason: Option<&str>) -> HandoffPillState {
         HandoffPillState::WaitingForUser {
@@ -738,7 +765,7 @@ mod tests {
             pill_content(Lang::En, &waiting(None)),
             PillContent {
                 label: None,
-                text: "Finish signing in, then press Continue".into(),
+                text: "Do the step on this page, then press Continue.".into(),
                 detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("Continue", HandoffAction::Continue),
@@ -749,7 +776,7 @@ mod tests {
             pill_content(Lang::Ko, &waiting(None)),
             PillContent {
                 label: None,
-                text: "로그인을 마치고 계속을 누르세요".into(),
+                text: "이 페이지에서 할 일을 마친 뒤 계속을 누르세요.".into(),
                 detail: Vec::new(),
                 dot: Dot::Live,
                 primary: ("계속", HandoffAction::Continue),
@@ -771,7 +798,7 @@ mod tests {
         let blank = waiting(Some(" \n\u{202E}"));
         let ko = pill_content(Lang::Ko, &blank);
         assert_eq!(ko.label, None);
-        assert_eq!(ko.text, "로그인을 마치고 계속을 누르세요");
+        assert_eq!(ko.text, "이 페이지에서 할 일을 마친 뒤 계속을 누르세요.");
     }
 
     #[test]
@@ -1050,6 +1077,67 @@ mod tests {
             assert!(lines[0].contains(&host), "{lines:?}");
             assert!(lines[1].contains(&widest), "{lines:?}");
             assert!(lines[2].contains(&origin), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_lab_targets_names_every_site_whole() {
+        let sites = ["example.com", "10.0.0.5:8443", "10.0.0.6"];
+        let asked = ApprovalDetail::LabTarget {
+            sites: sites.map(str::to_owned).to_vec(),
+        };
+        assert_eq!(
+            detail_lines(Lang::En, &asked),
+            [
+                "example.com and its subdomains",
+                "10.0.0.5:8443",
+                "10.0.0.6 (all ports)"
+            ]
+        );
+        assert_eq!(
+            detail_lines(Lang::Ko, &asked),
+            [
+                "example.com (하위 도메인 포함)",
+                "10.0.0.5:8443",
+                "10.0.0.6 (모든 포트)"
+            ]
+        );
+        let content = pill_content(Lang::Ko, &HandoffPillState::Approval(asked));
+        assert_eq!(content.primary, ("허용", HandoffAction::Allow));
+        assert!(content.text.contains("실제로"), "{}", content.text);
+        let longest = format!("{}.test", "b".repeat(LAB_SITE_LIMIT - 5));
+        let all = ApprovalDetail::LabTarget {
+            sites: vec![longest.clone(); LAB_SITES],
+        };
+        for lang in [Lang::En, Lang::Ko] {
+            let lines = detail_lines(lang, &all);
+            assert_eq!(lines.len(), LAB_SITES);
+            assert!(
+                lines.iter().all(|line| line.contains(&longest)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_script_names_its_hosts_and_the_scope() {
+        let asked = |hosts: &str| ApprovalDetail::PageScript {
+            hosts: hosts.to_owned(),
+        };
+        for (lang, every, words) in [
+            (Lang::En, "* (every site)", ["your own tabs", "your scope"]),
+            (Lang::Ko, "* (모든 사이트)", ["내 탭", "스코프와 상관없이"]),
+        ] {
+            assert_eq!(detail_lines(lang, &asked("*")), [every]);
+            let longest = format!("*.{}.test", "b".repeat(SITE_LIMIT - 7));
+            assert_eq!(detail_lines(lang, &asked(&longest)), [longest]);
+            let content = pill_content(lang, &HandoffPillState::Approval(asked("*.a.test")));
+            assert_eq!(content.primary.1, HandoffAction::Allow);
+            assert!(
+                words.iter().all(|word| content.text.contains(word)),
+                "{}",
+                content.text
+            );
         }
     }
 

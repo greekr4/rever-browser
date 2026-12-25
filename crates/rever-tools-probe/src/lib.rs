@@ -219,6 +219,89 @@ mod tests {
         seen
     }
 
+    #[tokio::test]
+    async fn only_a_probe_that_sends_the_captured_body_refuses_one_that_was_not_kept_whole() {
+        let mut store = TrafficStore::default();
+        let none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.";
+        // Each with its type and what is left of its body.
+        for (id, url, content_type, kept) in [
+            ("call", "https://a.test/graphql", "application/json", None),
+            ("socket", "wss://a.test/live", "text/plain", None),
+            ("soap", "https://a.test/soap", "application/soap+xml", None),
+            ("start", "https://a.test/a", "text/plain", Some("a,b,c")),
+            ("xml", "https://a.test/b", "text/plain", Some("<?xml ")),
+        ] {
+            let headers = [
+                ("Authorization".to_owned(), format!("Bearer {none}")),
+                ("Content-Type".to_owned(), content_type.to_owned()),
+            ];
+            store.upsert(
+                RequestPatch {
+                    request_id: id.to_owned(),
+                    url: Some(url.to_owned()),
+                    method: Some("POST".to_owned()),
+                    request_headers: Some(headers.into_iter().collect()),
+                    request_post_data: kept.map(str::to_owned),
+                    request_post_data_truncated: Some(true),
+                    ..RequestPatch::default()
+                },
+                1,
+            );
+        }
+        let ctx = ToolContext::new(
+            Arc::new(Mutex::new(store)),
+            Arc::new(NoBrowser),
+            std::env::temp_dir(),
+        );
+        let mut registry = ToolRegistry::default();
+        super::register(&mut registry);
+        // Each with whether it answers. Nothing is sent to the site in any of these.
+        for (tool, args, answers) in [
+            ("graphql_probe", json!({ "activeConfirm": false }), true),
+            // What is left has to say whether the body is XML: its type or its start.
+            ("xxe_probe", json!({ "active": false }), false),
+            (
+                "xxe_probe",
+                json!({ "requestId": "soap", "active": false }),
+                true,
+            ),
+            (
+                "xxe_probe",
+                json!({ "requestId": "start", "active": false }),
+                true,
+            ),
+            (
+                "xxe_probe",
+                json!({ "requestId": "xml", "active": false }),
+                true,
+            ),
+            ("http_smuggling_probe", json!({ "active": false }), true),
+            (
+                "websocket_probe",
+                json!({ "requestId": "socket", "activeConfirm": false }),
+                true,
+            ),
+            ("cors_probe", json!({ "activeConfirm": false }), true),
+            ("cache_poison_probe", json!({ "active": false }), true),
+            ("jwt_probe", json!({}), true),
+            // The body may have had the token.
+            ("jwt_probe", json!({ "location": "body" }), false),
+            ("csrf_probe", json!({ "activeConfirm": false }), false),
+            ("cors_probe", json!({}), false),
+            ("cache_poison_probe", json!({}), false),
+            ("sqli_probe", json!({ "param": "q" }), false),
+        ] {
+            let mut args = args;
+            if args.get("requestId").is_none() {
+                args["requestId"] = "call".into();
+            }
+            let result = registry.find(tool).unwrap().call(&ctx, args.clone()).await;
+            let text = format!("{:?}", result.content);
+            assert_eq!(!result.is_error, answers, "{tool} {args}: {text}");
+            assert_eq!(text.contains("was not kept whole"), !answers, "{tool}");
+        }
+    }
+
     const FIELD_PROBES: [&str; 6] = [
         "payload_probe",
         "crlf_test",

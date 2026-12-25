@@ -8,6 +8,8 @@ description = "Tools for script and WASM analysis, execution traces, listeners a
 [dependencies]
 rever-tools-api = { path = "../rever-tools-api" }
 rever-core = { path = "../rever-core" }
+# The rules of the user hold for the fetch of a source map too.
+rever-scope = { path = "../rever-scope" }
 # Script listing, grep, bundler detection and the webcrack runner.
 rever-analysis = { path = "../rever-analysis" }
 # exec-trace and listener formatting, and the script registry.

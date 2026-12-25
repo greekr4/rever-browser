@@ -9,9 +9,10 @@ pub(crate) mod collaborator;
 pub(crate) mod comparer;
 pub(crate) mod decoder;
 pub(crate) mod find;
+pub(crate) mod findings_list;
 pub(crate) mod intruder;
 pub(crate) mod match_replace;
-mod page;
+pub(crate) mod page;
 pub(crate) mod palette;
 pub(crate) mod preedit;
 mod redteam;
@@ -192,6 +193,17 @@ fn text_tip(
     }
 }
 
+/// The tabs, the toolbar, the bookmarks and the chip bar are 158 high together. The rest
+/// of this stays for the page.
+const PANEL_ROOM: f32 = 200.0;
+
+/// How high the bottom panel is in a window `window` high: what the user dragged it to,
+/// cut back so that its upper edge, which has the handle and the close button, is in sight.
+pub(crate) fn panel_height_in(window: f32, wanted: f32) -> f32 {
+    let most = (window - PANEL_ROOM).max(80.0);
+    wanted.clamp(160.0, 900.0).min(most)
+}
+
 /// The page with the bottom panel either floating over its lower edge (the default:
 /// opening, closing or resizing it never changes the page area, so the webview and its
 /// layout viewport stay the same size) or docked below it, taking the page's height as
@@ -284,6 +296,11 @@ impl Render for Browser {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        // The queued row that was being edited is closed or gone, and its field with it.
+        if self.queue_edit.is_none() && self.views.queue_editor.focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.views.composer.focus_handle(cx), cx);
+        }
         if window.focused(cx).is_none() {
             window.focus(&self.root_focus, cx);
         }
@@ -312,8 +329,9 @@ impl Render for Browser {
             return self.shortcut_handlers(root, cx);
         }
         // Opening and closing the bottom panel slides to the new height, as the chat does.
+        let panel_open = panel_height_in(window.viewport_size().height.into(), self.panel_height);
         let panel_target = if self.open_panel.is_some() {
-            self.panel_height
+            panel_open
         } else {
             0.0
         };
@@ -340,7 +358,10 @@ impl Render for Browser {
             TabKind::ScanSetup => self.scan_setup_page(&theme, cx),
             TabKind::Scan => self.scan_page(&theme, cx),
         };
-        let panel = shown_panel.map(|panel| self.panel(panel, &theme, cx).into_any_element());
+        let panel = shown_panel.map(|panel| {
+            let view = self.panel(panel, panel_open, &theme, cx);
+            view.into_any_element()
+        });
         // The chat panel takes what the user gave it, as far as the window allows.
         let window_width: f32 = window.viewport_size().width.into();
         // A sidebar takes its width from what the page and the chat share.
@@ -369,6 +390,12 @@ impl Render for Browser {
             }
         };
         self.chat_drawn = chat_width;
+        // The guide of the first start covers the chat, and beside the chat a notice would lie
+        // on the guide.
+        let guide = self.onboarding.read(cx).is_visible();
+        let beside = if guide { 0.0 } else { chat_width };
+        self.page_toast
+            .update(cx, |toast, _| toast.beside_chat(beside));
         let chip_bar = self
             .chip_bar(&theme, app_dark, window_width - chat_width, cx)
             .into_any_element();
@@ -620,6 +647,17 @@ mod panel_layout_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bottom_panel_keeps_its_upper_edge_in_the_window() {
+        // It was made 800 high in a high window: a lower one shows less of it.
+        assert_eq!(panel_height_in(1200.0, 800.0), 800.0);
+        assert_eq!(panel_height_in(700.0, 800.0), 500.0);
+        assert_eq!(panel_height_in(1200.0, 2000.0), 900.0);
+        assert_eq!(panel_height_in(1200.0, 20.0), 160.0);
+        assert_eq!(panel_height_in(300.0, 280.0), 100.0);
+        assert!(panel_height_in(0.0, 280.0) > 0.0);
+    }
 
     #[test]
     fn app_provides_star_icons_and_kit_provides_the_rest() {

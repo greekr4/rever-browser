@@ -51,6 +51,7 @@ impl Browser {
     pub(super) fn panel(
         &self,
         panel: &'static str,
+        height: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -69,7 +70,7 @@ impl Browser {
         // `.chip-panel-bottom`
         div()
             .relative()
-            .h(px(self.panel_height))
+            .h(px(height))
             .flex()
             .flex_col()
             .flex_none()
@@ -77,8 +78,8 @@ impl Browser {
             .border_t_1()
             .border_color(theme.border_2)
             .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<PanelDrag>, _, cx| {
-                    this.on_panel_drag(f32::from(event.event.position.y), cx)
+                cx.listener(|this, event: &DragMoveEvent<PanelDrag>, window, cx| {
+                    this.on_panel_drag(f32::from(event.event.position.y), window, cx)
                 }),
             )
             // A drag handle over the top edge resizes the panel up/down.
@@ -94,9 +95,8 @@ impl Browser {
                     .hover(|style| style.bg(gpui::rgba(0x4a8fff66)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, _| {
-                            this.panel_drag =
-                                Some((f32::from(event.position.y), this.panel_height));
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            this.panel_drag = Some((f32::from(event.position.y), height));
                         }),
                     )
                     .on_drag(PanelDrag, |_, _, _, cx| cx.new(|_| gpui::Empty)),

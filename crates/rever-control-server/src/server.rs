@@ -6,25 +6,31 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rever_scope::fence::ruled_out_since;
 use rever_scope::own_send::{NOT_SENT, held_since};
 use rever_scope::scope::{scope_off_warning, site_of};
 use rever_tool_profile::external_access::{
     APPROVAL_REQUIRED, DRIVE_TOOLS, READ_TOOLS, external_may_call, refusal_message,
 };
-use rever_tools_api::caller::{AgentId, as_action, as_external_agent, as_own_agent};
+use rever_tools_api::caller::{
+    AgentId, as_action, as_external_agent, as_own_agent, works_for_scan,
+};
 use rever_tools_api::handoff::{
     ControlState, HELD_REQUEST_REFUSAL, HIDING_TOOLS, PAGE_READS, held_refusal, names_held_request,
 };
-use rever_tools_api::tool::{Browser, TabInfo, Tool, ToolContext, ToolDef, ToolRegistry, one_line};
+use rever_tools_api::tool::{
+    Browser, TabInfo, TabRef, Tool, ToolContext, ToolDef, ToolRegistry, one_line,
+};
 use rever_tools_api::utils::{Content, ToolResult, err};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::runtime::Handle;
 
+use rever_control::client::opened_tab;
 use rever_control::paging::ToolResultMore;
-use rever_control::socket::{Access, Reply};
+use rever_control::socket::{Access, Call, Client, Reply};
 use rever_control::tool_profile::ToolProfileSet;
 use rever_control::tool_profile_state::ToolProfileState;
 use rever_control::write_private_file;
@@ -178,6 +184,10 @@ fn with_page_notes(
             one_line(&filename)
         ));
     }
+    if !READ_TOOLS.contains(&tool_name) {
+        let since = u64::try_from(since).unwrap_or(0);
+        lines.extend(ruled_out_since(since, worker.map(AgentId::as_str)));
+    }
     let said = |Content::Text { text }: &Content| text.contains(NOT_SENT);
     if let Some(worker) = worker.filter(|_| !outside && !READ_TOOLS.contains(&tool_name))
         && !res.content.iter().any(said)
@@ -195,8 +205,9 @@ fn with_page_notes(
     res
 }
 
-/// Tell an outside agent about the dialogs its call raised. The app never accepts
-/// its confirm or prompt for it, so the note says how to get an OK from the user.
+/// Tell an outside agent about the dialogs its call raised, and of no other agent's: it
+/// did not cause them and would repeat the wrong action. The app never accepts its confirm
+/// or prompt for it, so the note says how to get an OK from the user.
 async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browser) -> ToolResult {
     let Ok((_, dialogs)) = browser.dialog_history(20).await else {
         return res;
@@ -205,7 +216,7 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
     let lines: Vec<String> = dialogs
         .into_iter()
         // Only an outside caller is told: never of a tab the user held.
-        .filter(|dialog| !dialog.user_held)
+        .filter(|dialog| !dialog.user_held && dialog.for_caller)
         .filter_map(|dialog| {
             let answer = dialog
                 .answer
@@ -233,10 +244,15 @@ async fn with_dialog_notes(mut res: ToolResult, since: i64, browser: &dyn Browse
 /// Tell an outside agent or a scan's worker about windows its actions opened. Each
 /// became a tab of the agent's, so the note gives the id to read it by or to close it
 /// with. The app hands each one out once, to the agent whose action opened it, so a
-/// popup that opened after an earlier call ended is told at that agent's next call.
+/// popup that opened after an earlier call ended is told at that agent's next call in the
+/// `tab` it came from.
 /// Which of its own processes is a scan's worker the app knows: any other gets none.
-async fn with_popup_notes(mut res: ToolResult, browser: &dyn Browser) -> ToolResult {
-    let Ok(popups) = browser.take_popups().await else {
+async fn with_popup_notes(
+    mut res: ToolResult,
+    tab: Option<TabRef>,
+    browser: &dyn Browser,
+) -> ToolResult {
+    let Ok(popups) = browser.take_popups(tab).await else {
         return res;
     };
     let mut lines: Vec<String> = popups
@@ -435,6 +451,7 @@ impl Shared {
         args: Value,
         access: Access,
         agent: Option<AgentId>,
+        client: &Client,
     ) -> ToolResult {
         let non_browser = !name.starts_with("browser_");
         if non_browser {
@@ -464,11 +481,12 @@ impl Shared {
         let context = self.context.clone();
         let page = self.page.clone();
         let caller = agent.clone();
+        let named = TabRef::parse(args.get("tab")).ok().flatten();
         // A drive tool acts on the page even where it only runs a script, so the app
         // refuses it in another agent's tab; reading that tab stays open.
         let reads = READ_TOOLS.contains(&name);
         // Its own task, so a tool that panics fails one call, not the session.
-        let call = self.runtime.spawn(async move {
+        let mut call = self.runtime.spawn(async move {
             let _busy = AgentBusy::enter(page);
             let call = as_tool_call(tool.call(&context, args));
             if reads {
@@ -477,7 +495,17 @@ impl Shared {
                 as_caller(access, caller, as_action(call)).await
             }
         });
-        match call.await {
+        // What a check of a scan finds counts, also when the shell of its worker gave up
+        // waiting.
+        let may_stop = !works_for_scan(agent.as_ref()) && !RUNS_TO_ITS_END.contains(&name);
+        let ended = tokio::select! {
+            ended = &mut call => ended,
+            () = hung_up(client), if may_stop => {
+                call.abort();
+                call.await
+            }
+        };
+        match ended {
             Ok(res) => {
                 // The SDK refused bad arguments before the wrapped handler ran,
                 // so that refusal never carried notes: nothing "ran".
@@ -495,7 +523,7 @@ impl Shared {
                             Access::ReadOnly => with_dialog_notes(res, since, browser).await,
                             Access::Full => res,
                         };
-                        with_popup_notes(res, browser).await
+                        with_popup_notes(res, named, browser).await
                     })
                     .await
                 } else {
@@ -513,6 +541,18 @@ impl Shared {
                 err(panic_message(failure))
             }
         }
+    }
+}
+
+/// Calls that go on without their client: a tab that opens must be known, so that it can be
+/// closed, the owner must hear of logins that came in, and a question that the owner did not
+/// answer must hold the next one back.
+const RUNS_TO_ITS_END: [&str; 3] = ["browser_tabs", "clear_site_data", "import_browser_cookies"];
+
+/// Ends once `client` hung up.
+async fn hung_up(client: &Client) {
+    while !client.gone() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -739,13 +779,23 @@ fn panic_message(failure: tokio::task::JoinError) -> String {
 
 /// Hands one socket call to the `Shared` dispatch.
 fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
-    Arc::new(move |call: rever_control::socket::Call, access: Access| {
+    Arc::new(move |call: Call, access: Access, client: &Client| {
         let name = call.tool;
         let args = call.args;
         // Not a tool: the CLI's catalog, so `revb list` and `revb describe`
         // need no second protocol.
         if name == "__catalog" {
             return shared.catalog(args["tool"].as_str(), access);
+        }
+        // Nor this: the app was started once more on this data folder, and the one that
+        // runs has the window. Not for an agent, which moves no view of the user: neither
+        // for one of the app nor for one that calls through revb, which says who it is.
+        if name == "__show" && access == Access::ReadOnly && call.agent.is_none() {
+            let shown = shared.context.browser.show_window(args["url"].as_str());
+            return match shared.runtime.block_on(shown) {
+                Ok(()) => Reply::result(Value::Bool(true)),
+                Err(error) => Reply::error(error),
+            };
         }
         let tool = match shared.open_tool(&name, access) {
             Ok(tool) => tool,
@@ -801,6 +851,7 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
             Access::ReadOnly => Some(AgentId::from_wire(call.agent.as_deref())),
             Access::Full => call.agent.as_deref().map(AgentId::own),
         };
+        let (opens, caller) = (call.temporary && name == "browser_tabs", agent.clone());
         // A socket thread is not a runtime thread, so blocking here is safe.
         let result = runtime.block_on(async move {
             // A request captured while the user held its tab: only the tools that
@@ -831,14 +882,33 @@ fn socket_handler(shared: Arc<Shared>) -> rever_control::socket::Handler {
                 }
             }
             inner
-                .call_with_activity(tool, &name, args, access, agent)
+                .call_with_activity(tool, &name, args, access, agent, client)
                 .await
         });
+        if opens && let Some(tab) = opened_number(&result) {
+            let shared = shared.clone();
+            // As the same agent, so a tab the user took over stays. One the client closed
+            // itself is no tab any more: numbers are not used again.
+            client.at_end(move || {
+                // Inside the call: the browser reads who asks at the moment it is asked.
+                let close = async { shared.context.browser.close_tab(tab).await };
+                let close = as_tool_call(as_action(close));
+                let _ = shared.runtime.block_on(as_caller(access, caller, close));
+            });
+        }
         match serde_json::to_value(result) {
             Ok(value) => rever_control::socket::Reply::result(value),
             Err(e) => rever_control::socket::Reply::error(e.to_string()),
         }
     })
+}
+
+/// The number of the tab that a call of `browser_tabs` opened.
+fn opened_number(result: &ToolResult) -> Option<u32> {
+    let Some(Content::Text { text }) = result.content.first().filter(|_| !result.is_error) else {
+        return None;
+    };
+    opened_tab(text)?.strip_prefix('t')?.parse().ok()
 }
 
 // ── Start and stop ──────────────────────────────────────────────────────────
@@ -925,19 +995,18 @@ pub fn start_with(
         runtime: runtime.handle().clone(),
     });
 
-    let socket_path = context.data_dir.join("control.sock");
     let version = shared.version.clone();
     let control = rever_control::socket::serve(
-        &socket_path,
+        &context.data_dir.join("control.sock"),
         &token,
         options.trusted_root,
         socket_handler(shared),
     )
     .map_err(|e| format!("failed to open the control socket: {e}"))?;
 
-    let url = socket_path.to_string_lossy().into_owned();
+    let url = control.path().to_string_lossy().into_owned();
     eprintln!("[control] listening on {url}");
-    write_endpoint_file(&endpoint_file, &url, Some(&socket_path), &token, &version);
+    write_endpoint_file(&endpoint_file, &url, Some(control.path()), &token, &version);
 
     Ok(ToolServer {
         url,
@@ -1066,6 +1135,17 @@ mod tests {
         fence::set_own_site_scan(None);
         fence::clear_owned_hosts();
         assert_eq!(said, [1, 0, 0, 0, 0, 0]);
+        // Every agent hears why its click went nowhere when a rule of the user kept it.
+        fence::agent_acts(9, None, Some(chat.as_str()));
+        let url = "https://shop.test/logout";
+        fence::record_page_block(Some(9), "GET", url, FenceReason::OutOfScope);
+        let said = [
+            click(false, &chat),
+            click(true, &chat),
+            click(true, &session),
+            notes("grep_scripts", "found", false, Some(&chat)),
+        ];
+        assert_eq!(said, [1, 1, 0, 0]);
     }
 
     #[test]

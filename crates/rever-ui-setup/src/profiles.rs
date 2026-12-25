@@ -133,7 +133,9 @@ impl ProfilesStore {
     }
 
     /// Create a persistent profile named after a real browser profile, seeded with that
-    /// profile's cookies (all hosts), then open a tab in it.
+    /// profile's cookies (all hosts), then open a tab in it. The profile is only there for
+    /// the cookies: when they cannot be had it goes again, or every try would leave one.
+    /// Until then it is not listed, so nobody can have used what is deleted.
     pub fn import_from_browser(
         &mut self,
         browser: &BrowserInfo,
@@ -142,7 +144,7 @@ impl ProfilesStore {
     ) -> Task<Result<ImportProfileResult, String>> {
         // New persistent profile named after the source browser profile, sourced from
         // the browser (e.g. name "태균", source "Chrome").
-        let created = self.create(
+        let created = self.host.create_profile(
             src_profile.name.clone(),
             ProfileKind::Persistent,
             Some(browser.name.clone()),
@@ -159,10 +161,26 @@ impl ProfilesStore {
             let profile = created.await?;
             // open_tab makes this profile's partition the active session, so the import
             // below lands in it.
-            this.update(cx, |this, cx| this.open_tab(&profile, cx))
-                .map_err(app_gone)?
-                .await?;
-            let result = cx.update(|cx| host.browser_import(opts, cx)).await?;
+            let opened = match this.update(cx, |this, cx| this.open_tab(&profile, cx)) {
+                Ok(opened) => opened.await,
+                Err(gone) => Err(app_gone(gone)),
+            };
+            let result = match opened {
+                Ok(()) => cx.update(|cx| host.browser_import(opts, cx)).await,
+                Err(error) => Err(error),
+            };
+            if result.as_ref().is_ok_and(|result| result.ok) {
+                let _ = this.update(cx, |this, cx| {
+                    this.profiles.push(profile);
+                    cx.notify();
+                });
+            } else {
+                let removed = cx.update(|cx| host.delete_profile(profile.id, cx)).await;
+                if let Err(error) = removed {
+                    eprintln!("rever: the empty profile was not removed: {error}");
+                }
+            }
+            let result = result?;
             Ok(ImportProfileResult {
                 ok: result.ok,
                 imported: result.imported,
@@ -456,8 +474,29 @@ mod tests {
             .unwrap();
         assert!(!result.ok);
         assert_eq!(result.error.as_deref(), Some("Keychain access denied"));
-        // The profile and its tab exist all the same, as in the TypeScript.
-        assert_eq!(ids(&store, cx), ["p-태균"]);
+    }
+
+    // Each try whose Keychain prompt was refused left one more profile without a cookie.
+    #[gpui::test]
+    async fn a_failed_import_leaves_no_profile_behind(cx: &mut TestAppContext) {
+        for (failing, import) in [
+            (None, Some(Err("Keychain access denied".to_owned()))),
+            (None, Some(Ok(BrowserImportResult::default()))),
+            (Some("register_tab_partition"), None),
+        ] {
+            let (host, store) = store(cx);
+            let (browser, source) = chrome();
+            host.failing.borrow_mut().extend(failing);
+            *host.import.borrow_mut() = import;
+            let result = store
+                .update(cx, |store, cx| {
+                    store.import_from_browser(&browser, &source, cx)
+                })
+                .await;
+            assert!(!result.is_ok_and(|result| result.ok));
+            assert_eq!(host.calls().last().unwrap(), "delete_profile p-태균");
+            assert!(ids(&store, cx).is_empty());
+        }
     }
 
     #[gpui::test]

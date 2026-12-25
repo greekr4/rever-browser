@@ -45,7 +45,7 @@ struct HitEntry {
 }
 
 /// The selection of one markdown element instance.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Active {
     owner: u64,
     /// The glyph the press landed on: its first and last byte boundary. Both
@@ -57,6 +57,9 @@ struct Active {
     down_point: P32,
     /// Whether the drag passed the threshold and selected anything.
     live: bool,
+    /// The text the drag selected. A reply that is still written can change it, and then
+    /// other text lies between the two ends.
+    text: Option<String>,
 }
 
 /// The fixed end of the selection: the glyph the press landed on stays
@@ -225,6 +228,7 @@ pub(crate) fn mouse_down(owner: u64, event: &MouseDownEvent) -> bool {
             head: hit,
             down_point: event.position.into(),
             live: false,
+            text: None,
         })
     });
     true
@@ -274,6 +278,7 @@ pub(crate) fn mouse_move(owner: u64, event: &MouseMoveEvent) -> bool {
         if let Some(hit) = hit {
             active.head = hit;
         }
+        active.text = text_between(active, owner);
         true
     })
 }
@@ -310,7 +315,10 @@ fn block_range(active: &Active, owner: u64, ordinal: usize) -> Option<(usize, us
 /// The highlight rectangles of the active selection in `owner`, in window
 /// space.
 pub(crate) fn highlight(owner: u64) -> Vec<Bounds<Pixels>> {
-    let active = state(|s| *s.active.borrow());
+    if selected_text(owner).is_none() {
+        return Vec::new();
+    }
+    let active = state(|s| s.active.borrow().clone());
     let Some(active) = active else {
         return Vec::new();
     };
@@ -377,14 +385,20 @@ fn next_boundary(text: &str, at: usize, end: usize) -> usize {
     next
 }
 
-/// The selected text of `owner`, blocks joined the way they were laid out.
+/// The selected text of `owner`, blocks joined the way they were laid out. `None` once the
+/// message has other text in that place.
 pub(crate) fn selected_text(owner: u64) -> Option<String> {
-    let active = state(|s| *s.active.borrow())?;
+    let active = state(|s| s.active.borrow().clone())?;
+    text_between(&active, owner).filter(|text| active.text.as_ref() == Some(text))
+}
+
+/// The text that lies between the two ends of the selection now.
+fn text_between(active: &Active, owner: u64) -> Option<String> {
     let entries = state(|s| s.hits.borrow().get(&owner).cloned())?;
     let mut out = String::new();
     let mut any = false;
     for entry in entries {
-        let Some((start, end)) = block_range(&active, owner, entry.ordinal) else {
+        let Some((start, end)) = block_range(active, owner, entry.ordinal) else {
             continue;
         };
         let end = end.min(entry.text.len());
@@ -394,7 +408,8 @@ pub(crate) fn selected_text(owner: u64) -> Option<String> {
         if any {
             out.push_str("\n\n");
         }
-        out.push_str(&entry.text[start..end]);
+        // An end from before a change can be inside a character now.
+        out.push_str(entry.text.get(start..end)?);
         any = true;
     }
     any.then_some(out)
@@ -545,6 +560,7 @@ mod tests {
             head,
             down_point: P32::default(),
             live: true,
+            text: None,
         }
     }
 

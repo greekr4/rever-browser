@@ -149,7 +149,7 @@ impl ConsoleLog {
 
 /// The expressions that were run, and where Up/Down currently points
 /// (`historyRef` and `histIdxRef`; `None` is the component's -1).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CommandHistory {
     items: Vec<String>,
     index: Option<usize>,
@@ -242,6 +242,15 @@ impl ConsolePanel {
     /// Put `text` in the command line, as if it had been typed.
     pub fn set_input(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    /// Take over the command line and the commands run in `before`, whose place this panel
+    /// takes in another language or theme.
+    pub fn take_over(&mut self, before: &Entity<Self>, cx: &mut Context<Self>) {
+        let before = before.read(cx);
+        let text = before.input.read(cx).text().to_owned();
+        self.history = before.history.clone();
+        self.set_input(text, cx);
     }
 
     // A panic elsewhere while the store was locked must not take the panel down too.
@@ -888,6 +897,24 @@ mod tests {
         assert_eq!(t.input(), "b");
         t.cx.simulate_keystrokes("ctrl-down");
         assert_eq!(t.input(), "");
+    }
+
+    #[gpui::test]
+    fn a_panel_made_again_keeps_the_command_line_and_its_commands(cx: &mut TestAppContext) {
+        let t = open(cx);
+        t.cx.simulate_input("ran");
+        t.cx.simulate_keystrokes("enter");
+        t.cx.simulate_input("typ");
+        let (before, store) = (t.panel.clone(), t.store.clone());
+        let after = t.cx.new(|cx| {
+            let mut panel = ConsolePanel::new(store, Lang::Ko, ThemeMode::Dark, cx);
+            panel.take_over(&before, cx);
+            panel
+        });
+        after.read_with(t.cx, |panel, cx| {
+            assert_eq!(panel.input.read(cx).text(), "typ");
+            assert_eq!(panel.history.items, ["ran"]);
+        });
     }
 
     #[gpui::test]

@@ -41,10 +41,11 @@ const CURSOR_WIDTH: Pixels = px(2.);
 pub struct TextArea {
     focus_handle: FocusHandle,
     content: String,
-    /// What `set_text` was given, while it differs from `content` and nothing was edited
-    /// since. A `<textarea>` shows CRLF and CR as LF, but React keeps the string it was
-    /// given until the first edit: an untouched body is sent again byte for byte.
-    unedited: Option<String>,
+    /// The text with the line ends it was given, while they differ from those of `content`,
+    /// which has LF for each: the shaper draws no CR. An edit changes both, so that the
+    /// lines nobody touched are sent again byte for byte. A field of one line has the text
+    /// it was given only until the first edit, which leaves the line breaks out.
+    given: Option<String>,
     placeholder: SharedString,
     /// An `<input>` instead of a `<textarea>`: no line breaks, no wrapping.
     single_line: bool,
@@ -80,7 +81,7 @@ impl TextArea {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
-            unedited: None,
+            given: None,
             placeholder: placeholder.into(),
             single_line: false,
             enter_submits: false,
@@ -142,14 +143,14 @@ impl TextArea {
 
     /// The value as the component's state holds it, not what the field displays.
     pub fn text(&self) -> &str {
-        self.unedited.as_deref().unwrap_or(&self.content)
+        self.given.as_deref().unwrap_or(&self.content)
     }
 
     /// Replace the text and put the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let text = text.into();
         self.content = self.displayed(&text).into_owned();
-        self.unedited = (self.content != text).then_some(text);
+        self.given = (self.content != text).then_some(text);
         self.edits += 1;
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
@@ -552,12 +553,18 @@ impl TextArea {
     }
 
     fn splice(&mut self, range: &Range<usize>, new_text: &str) {
-        // Replacing nothing with nothing (Backspace at the start) is not an edit.
-        if !(range.is_empty() && new_text.is_empty()) {
-            self.unedited = None;
-            self.edits += 1;
-        }
+        let given = self.given.take();
         self.content.replace_range(range.clone(), new_text);
+        // Replacing nothing with nothing (Backspace at the start) is not an edit.
+        if range.is_empty() && new_text.is_empty() {
+            self.given = given;
+        } else {
+            self.edits += 1;
+            self.given = given
+                .filter(|_| !self.single_line)
+                .map(|given| splice_given(&given, range, new_text))
+                .filter(|given| *given != self.content);
+        }
         self.reveal_cursor = true;
     }
 }
@@ -1060,6 +1067,39 @@ fn row_in_line(wraps: &[usize], in_line: usize) -> usize {
 /// The line breaks of a `<textarea>` value: CRLF and a lone CR both read as LF.
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The edit of `range` in the text shown, made in `given`, the same text with line ends of
+/// its own. A new line ends as the one it was put in, as those it takes the place of, or as
+/// the one before.
+fn splice_given(given: &str, range: &Range<usize>, new_text: &str) -> String {
+    // A CRLF is one byte of the text shown.
+    let mut at = 0;
+    let mut advance = |shown: usize| {
+        for _ in 0..shown {
+            at += 1 + usize::from(given.as_bytes()[at..].starts_with(b"\r\n"));
+        }
+        at
+    };
+    let start = advance(range.start);
+    let end = advance(range.len());
+    let (before, old, after) = (&given[..start], &given[start..end], &given[end..]);
+    let ends = ["\r\n", "\n", "\r"];
+    let first = |text: &str| {
+        let text = &text[text.find(['\r', '\n'])?..];
+        ends.into_iter().find(|end| text.starts_with(end))
+    };
+    let last = |text: &str| {
+        let text = &text[..=text.rfind(['\r', '\n'])?];
+        ends.into_iter().find(|end| text.ends_with(end))
+    };
+    let line_end = first(after).or_else(|| first(old)).or_else(|| last(before));
+    let rest = new_text.replace('\n', line_end.unwrap_or("\n")) + after;
+    // A CR of its own and an LF that come together would read as one line end.
+    match before.strip_suffix('\r') {
+        Some(before) if rest.starts_with('\n') => [before, "\n", &rest].concat(),
+        _ => [before, &rest].concat(),
+    }
 }
 
 /// Byte range of every typed line, without its line break. Never empty: "" is one empty line.
@@ -1591,22 +1631,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn crlf_text_stays_as_is_until_edited_then_reads_as_lf(cx: &mut TestAppContext) {
-        // textarea 는 CRLF·CR 을 LF 로 보여주지만, React 상태는 첫 입력 전까지 받은 문자열 그대로다.
+    fn an_edit_keeps_the_line_ends_of_the_other_lines(cx: &mut TestAppContext) {
         let (area, cx) = open(cx);
         set(&area, cx, "SEND\r\nid:1\rbody");
         assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody");
-        // 화면에는 세 줄이다.
+        // It shows three lines, and moving the cursor is no edit.
         assert_eq!(area.read_with(cx, |area, _| area.last_lines.len()), 3);
-        // 커서 이동은 입력이 아니다.
         cx.simulate_keystrokes("up down home end");
         assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody");
         cx.simulate_input("!");
-        assert_eq!(text(&area, cx), "SEND\nid:1\nbody!");
-        // 줄바꿈이 LF 뿐인 글은 처음부터 그대로다.
+        assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody!");
+        // A new line ends as the one it was put in.
+        cx.simulate_keystrokes("cmd-a left end enter");
+        cx.simulate_input("한");
+        assert_eq!(text(&area, cx), "SEND\r\n한\r\nid:1\rbody!");
+        // Backspace takes a line end whole.
+        cx.simulate_keystrokes("backspace backspace");
+        assert_eq!(text(&area, cx), "SEND\r\nid:1\rbody!");
+        // What takes the place of all of it ends its lines the same way.
+        cx.write_to_clipboard(ClipboardItem::new_string("x\ny\n".into()));
+        cx.simulate_keystrokes("cmd-a cmd-v");
+        assert_eq!(text(&area, cx), "x\r\ny\r\n");
+        // Also after a line that ends otherwise.
+        set(&area, cx, "POST /\n\n--b\r\nhi\r\n--b--");
+        cx.simulate_keystrokes("home shift-up shift-up cmd-v");
+        assert_eq!(text(&area, cx), "POST /\n\nx\r\ny\r\n--b--");
+        // A CR and an LF that come together would be one line end.
+        set(&area, cx, "a\rX\nb\r\nc");
+        cx.simulate_keystrokes("cmd-a left right right delete");
+        assert_eq!(text(&area, cx), "a\n\nb\r\nc");
+        // A text with LF alone is as it is shown.
         set(&area, cx, "a\nb");
-        assert_eq!(text(&area, cx), "a\nb");
-        assert_eq!(area.read_with(cx, |area, _| area.unedited.clone()), None);
+        cx.simulate_input("!");
+        assert_eq!(text(&area, cx), "a\nb!");
+        assert_eq!(area.read_with(cx, |area, _| area.given.clone()), None);
     }
 
     #[gpui::test]
@@ -1616,7 +1674,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-a left backspace");
         assert_eq!(text(&area, cx), "a\r\nb");
         cx.simulate_keystrokes("delete");
-        assert_eq!(text(&area, cx), "\nb");
+        assert_eq!(text(&area, cx), "\r\nb");
     }
 
     #[gpui::test]

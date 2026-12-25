@@ -115,6 +115,8 @@ pub(crate) struct Handoffs {
 /// After a Deny, uploads on that tab or to that origin are refused this long without
 /// a question.
 const UPLOAD_DENY_QUIET: Duration = Duration::from_secs(30);
+/// What the agent is told in that time.
+const UPLOAD_QUIET: &str = "The user denied an upload on this tab or site less than 30 seconds ago. Nothing was asked or uploaded. Do not ask again for this task unless the user tells you to.";
 
 impl Handoffs {
     /// Answer a wait at once when the user does not hold the tab (or it is gone);
@@ -166,7 +168,7 @@ impl Handoffs {
             .iter()
             .any(|(id, from, _)| *id == tab || (!origin.is_empty() && *from == origin));
         if is_upload(&detail) && denied {
-            let _ = answer.send(Ok(Approval::Denied));
+            let _ = answer.send(Err(UPLOAD_QUIET.to_owned()));
             return None;
         }
         self.tickets += 1;
@@ -208,6 +210,25 @@ impl Handoffs {
         true
     }
 
+    /// What a press on the pill of `tab`, which is in this `state`, does (see
+    /// [`after_press`]). Stop also denies the question that waits there. One about another
+    /// site only shows on this tab, so its Stop changes a tab no more than without it.
+    fn press(
+        &mut self,
+        tab: TabId,
+        state: Option<&ControlState>,
+        action: HandoffAction,
+    ) -> Option<(ControlState, Option<UserOutcome>)> {
+        let about_tab = self.approval_on(tab).is_some_and(|asked| {
+            is_upload(&asked.detail)
+                || matches!(&asked.detail, ApprovalDetail::ClearSiteData { origin, .. } if *origin == asked.origin)
+        });
+        if action == HandoffAction::Stop {
+            self.answer_approval(tab, Approval::Denied);
+        }
+        after_press(state, about_tab, action)
+    }
+
     /// The approval with this ticket ran out of time: the pill drops it.
     fn expire(&mut self, ticket: u64) -> bool {
         let Some(at) = self
@@ -242,8 +263,8 @@ impl Handoffs {
 
 /// What the user's press on the pill does to a tab's state, and what an agent
 /// waiting on it learns. `None` when the press does nothing in that state.
-/// `asking`: an approval waits on the tab, so Stop works on any tab but a stopped
-/// one (the approval is denied).
+/// `asking`: an approval about the page of the tab waits, so Stop works on any tab but a
+/// stopped one (the approval is denied).
 fn after_press(
     state: Option<&ControlState>,
     asking: bool,
@@ -290,12 +311,14 @@ fn pill_state(
 }
 
 /// The green ring around an agent tab's favicon: `Some(true)` pulses while the tab
-/// waits for the user. A user's tab and a stopped one get none.
+/// waits for the user. A user's tab gets one only while a question waits on it, so that
+/// the user finds the question again from another tab. A stopped tab gets none.
 pub(crate) fn favicon_ring(state: Option<&ControlState>, asking: bool) -> Option<bool> {
-    match state? {
-        ControlState::Stopped => None,
-        ControlState::HandedOff { .. } => Some(true),
-        _ => Some(asking),
+    match state {
+        Some(ControlState::Stopped) => None,
+        Some(ControlState::HandedOff { .. }) => Some(true),
+        Some(_) => Some(asking),
+        None => asking.then_some(true),
     }
 }
 
@@ -342,7 +365,7 @@ fn held_command_refusal(
             tabs.iter().position(|tab| tab.id == *id)?
         }
         // These act on the shown tab whatever tab the call named.
-        Command::Reload(_) | Command::SetViewport(..) | Command::ArmDialog(..) => active,
+        Command::Reload(_) | Command::SetViewport(..) => active,
         Command::SelectTab(index, _) => {
             // The user's view and keys stay on the tab they hold or answer on.
             // The refusal names the asked tab and the shown tab the user is on.
@@ -500,20 +523,17 @@ impl Browser {
                 self.handoffs.answer_approval(id, approval);
             }
             _ => {
-                let asking = self.handoffs.approval_on(id).is_some();
-                let Some((next, outcome)) = after_press(tab.control.state.as_ref(), asking, action)
-                else {
-                    return;
+                let state = tab.control.state.as_ref();
+                let Some((next, outcome)) = self.handoffs.press(id, state, action) else {
+                    return cx.notify();
                 };
-                if next == ControlState::Stopped {
-                    self.handoffs.answer_approval(id, Approval::Denied);
-                }
                 if next == ControlState::UserTookOver {
-                    self.dialog_answer = None;
+                    self.dialog_answers.disarm(tab);
                 }
                 // Files an agent armed never reach a picker of a tab the user holds.
                 if next.user_has_it() {
                     super::upload_arm::disarm(&mut self.upload_arms, id.0);
+                    self.engine.user_acts(id);
                 }
                 tab.control.state = Some(next);
                 if let Some(outcome) = outcome {
@@ -565,12 +585,16 @@ impl Browser {
     /// A real click or key press of the user in the page. Synthetic input of the
     /// agents goes to the engine without passing here, so it never counts.
     pub(crate) fn user_touched_page(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        self.engine.user_acts(tab.id);
+        tab.actors.acts(None, super::now_ms());
+        tab.user_did = Some(std::time::Instant::now());
+        let tab = &self.tabs[self.active];
         if takes_over(tab, || self.agent_on(tab)) {
             self.tabs[self.active].control.state = Some(ControlState::UserTookOver);
-            self.dialog_answer = None;
+            self.dialog_answers.disarm(&self.tabs[self.active]);
             super::upload_arm::disarm(&mut self.upload_arms, self.tabs[self.active].id.0);
             self.sync_held_tabs();
             cx.notify();
@@ -612,8 +636,11 @@ impl Browser {
         if !self.handoffs.handed.contains(&id) {
             self.handoffs.handed.push(id);
         }
+        // What the page does from here on is for the user, also when they never touch it: a
+        // sign in they approve on their phone.
+        self.engine.user_acts(id);
         // An answer armed before the hand-off would answer the user's dialog.
-        self.dialog_answer = None;
+        self.dialog_answers.disarm(&self.tabs[index]);
         super::upload_arm::disarm(&mut self.upload_arms, id.0);
         self.sync_held_tabs();
         cx.notify();
@@ -865,6 +892,30 @@ mod tests {
         assert_eq!(after_press(None, false, HandoffAction::Stop), None);
     }
 
+    #[test]
+    fn stop_on_a_question_about_another_site_leaves_the_users_own_tab_as_it_is() {
+        let stopped = Some((ControlState::Stopped, Some(UserOutcome::Stopped)));
+        let agent = Some(ControlState::Agent);
+        let own_file = || upload("a.pdf");
+        let other_site = || clear("shop.test");
+        for (state, detail, after) in [
+            (None, other_site(), None),
+            (None, own_file(), stopped.clone()),
+            (None, clear("mail.test"), stopped.clone()),
+            // An agent works in this one.
+            (agent.clone(), other_site(), stopped.clone()),
+            (agent, own_file(), stopped),
+        ] {
+            let mut handoffs = Handoffs::default();
+            let (sender, mut answered) = oneshot::channel();
+            handoffs.ask(TabId(3), "https://mail.test".into(), detail, sender);
+            let pressed = handoffs.press(TabId(3), state.as_ref(), HandoffAction::Stop);
+            assert_eq!(pressed, after, "{state:?}");
+            // It is a no in every case, which holds the site that was asked about.
+            assert_eq!(answered.try_recv(), Ok(Some(Ok(Approval::Denied))));
+        }
+    }
+
     mod refusals {
         use rever_tools_api::tool::TabOwner;
 
@@ -929,14 +980,12 @@ mod tests {
         }
 
         #[test]
-        fn viewport_and_dialog_answers_on_a_held_shown_tab_are_refused() {
+        fn a_viewport_on_a_held_shown_tab_is_refused_and_an_armed_answer_is_not() {
             let tabs = tabs(Some(ControlState::UserTookOver));
-            for command in [
-                Command::SetViewport(true, answer()),
-                Command::ArmDialog(true, None, answer()),
-            ] {
-                assert!(refusal(&tabs, false, &command).is_some());
-            }
+            assert!(refusal(&tabs, false, &Command::SetViewport(true, answer())).is_some());
+            // It is for a dialog in a tab of the agent, which goes on behind the user's.
+            let arm = Command::ArmDialog(true, None, answer());
+            assert_eq!(refusal(&tabs, false, &arm), None);
             let free = self::tabs(None);
             assert_eq!(
                 refusal(&free, false, &Command::SetViewport(true, answer())),
@@ -1174,6 +1223,8 @@ mod tests {
 
     #[test]
     fn after_a_deny_uploads_on_that_tab_are_refused_for_a_while() {
+        // The user was not asked about this file, so the agent is not told that they said no.
+        let quiet = || Ok(Some(Err(UPLOAD_QUIET.to_owned())));
         let mut handoffs = Handoffs::default();
         // Each asker stays alive: an approval whose asker went away is withdrawn.
         let (sender, _asker) = oneshot::channel();
@@ -1184,7 +1235,7 @@ mod tests {
             handoffs.ask(TabId(3), "https://a.test".into(), upload("a.pdf"), again),
             None
         );
-        assert_eq!(again_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
+        assert_eq!(again_answer.try_recv(), quiet());
         assert!(handoffs.approval_on(TabId(3)).is_none());
         // A new tab of the same site is refused too.
         let (same_site, mut same_site_answer) = oneshot::channel();
@@ -1197,7 +1248,7 @@ mod tests {
             ),
             None
         );
-        assert_eq!(same_site_answer.try_recv(), Ok(Some(Ok(Approval::Denied))));
+        assert_eq!(same_site_answer.try_recv(), quiet());
         // Another tab of another site, and another kind on the same tab, still ask.
         let (other, _other_asker) = oneshot::channel();
         assert!(
@@ -1282,7 +1333,9 @@ mod tests {
             Some(false)
         );
         assert_eq!(favicon_ring(Some(&ControlState::Stopped), true), None);
-        assert_eq!(favicon_ring(None, true), None);
+        // A user's tab has one only while it holds a question.
+        assert_eq!(favicon_ring(None, false), None);
+        assert_eq!(favicon_ring(None, true), Some(true));
     }
 
     /// What a held tab left outside the store: a dialog the app answered and a
@@ -1342,6 +1395,7 @@ mod tests {
                     }),
                     tab: 1,
                     user_held: true,
+                    for_caller: true,
                 };
                 Ok((true, vec![dialog]))
             })
@@ -1571,7 +1625,7 @@ mod tests {
             filename: "MARKERF.pdf",
             mime: "application/pdf",
             user_held: true,
-            tab: None,
+            ..Default::default()
         };
         downloads.record(&statement, b"", 1);
         let outside = ServerOptions {

@@ -21,6 +21,7 @@
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rever_core::kept_file;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::fence::set_owned_hosts;
+use crate::scope::typed_host;
 
 /// The well-known path the file method publishes the token at.
 pub const WELL_KNOWN_PATH: &str = "/.well-known/rever-verify.txt";
@@ -71,20 +73,41 @@ struct Book {
 #[derive(Clone, Debug)]
 pub struct OwnedHostStore {
     path: PathBuf,
+    /// The new name of a file that could not be read, until somebody asked for it.
+    set_aside: Arc<Mutex<Option<String>>>,
 }
 
 impl OwnedHostStore {
     pub fn new(dir: &Path) -> Self {
         Self {
             path: dir.join(FILE),
+            set_aside: Arc::default(),
         }
+    }
+
+    /// The name that a change gave to the old file because not all of it could be read.
+    /// Told once.
+    pub fn take_set_aside(&self) -> Option<String> {
+        self.set_aside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Read the file and push its hosts into the fence's in-memory list, so the
     /// fence steps aside for them. Call once at startup. A missing or corrupt
-    /// file loads nothing.
-    pub fn load_into_fence(&self) {
-        self.sync_fence(&self.read().0);
+    /// file loads nothing. One that could not be read, or not all of it, gets another
+    /// name here and not at the next change: that may never come, and the user would
+    /// hear of the same file at every start.
+    pub fn load_into_fence(&self) -> std::io::Result<()> {
+        let (book, whole) = self.read();
+        self.sync_fence(&book);
+        if whole {
+            return Ok(());
+        }
+        let _lock = Lock::take(&self.path)?;
+        let (book, whole) = self.read();
+        self.write(&book, whole)
     }
 
     /// The verified hosts, newest first.
@@ -161,6 +184,11 @@ impl OwnedHostStore {
     fn write(&self, book: &Book, whole: bool) -> std::io::Result<()> {
         if let Some(aside) = kept_file::save(&self.path, &serde_json::to_vec(book)?, !whole)? {
             eprintln!("rever: {FILE} could not be read. It is kept as {aside}");
+            let mut set_aside = self
+                .set_aside
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *set_aside = Some(aside);
         }
         Ok(())
     }
@@ -205,7 +233,14 @@ pub fn owned_key(input: &str) -> Option<String> {
     } else {
         let rest = s.strip_prefix("*.").unwrap_or(&s);
         let hp = rest.split('/').next().unwrap_or("");
-        split_host_port(hp)?
+        let (host, port) = split_host_port(hp)?;
+        // An address has another spelling of a name that is not ASCII.
+        let host = if host.is_ascii() {
+            host
+        } else {
+            typed_host(&host)?
+        };
+        (host, port)
     };
     // `example.com.` is `example.com`, written out to the root.
     let host = host.trim_end_matches('.');
@@ -392,6 +427,11 @@ mod tests {
             Some("staging.example.com:8443")
         );
         assert_eq!(owned_key("https://./"), None);
+        // An address has the ASCII spelling of such a name.
+        assert_eq!(
+            owned_key("\u{d55c}\u{ae00}.kr:8443").as_deref(),
+            Some("xn--bj0bj06e.kr:8443")
+        );
         assert_eq!(owned_key("  "), None);
         assert_eq!(owned_key("bad host"), None);
     }
@@ -490,7 +530,7 @@ mod tests {
             .unwrap();
         clear_owned_hosts();
         assert!(!is_verified_owned_host("https://staging.example.com/"));
-        OwnedHostStore::new(&dir.path).load_into_fence();
+        OwnedHostStore::new(&dir.path).load_into_fence().unwrap();
         assert!(is_verified_owned_host("https://staging.example.com/"));
     }
 
@@ -530,10 +570,41 @@ mod tests {
         let dir = Dir::new("corrupt");
         let store = OwnedHostStore::new(&dir.path);
         assert!(store.list().is_empty());
+        store.load_into_fence().unwrap();
+        assert!(!dir.path.join(FILE).exists());
         std::fs::write(dir.path.join(FILE), "{ broken").unwrap();
         assert!(store.list().is_empty());
-        store.load_into_fence();
+        store.load_into_fence().unwrap();
         assert!(!is_verified_owned_host("https://staging.example.com/"));
+    }
+
+    /// The user hears of a file at the start that finds it, with the name it has then.
+    #[test]
+    fn a_start_keeps_a_broken_file_under_another_name_and_the_next_one_is_quiet() {
+        const HOST: &str = r#"{"host":"a.example.com","verified_ms":1,"method":"dns-txt"}"#;
+        for (broken, left) in [
+            ("{ broken".to_owned(), 0),
+            (
+                format!(r#"{{"hosts":[{HOST},{{"host":"b.test","method":"new"}}]}}"#),
+                1,
+            ),
+        ] {
+            let dir = Dir::new("start");
+            std::fs::write(dir.path.join(FILE), &broken).unwrap();
+            let store = OwnedHostStore::new(&dir.path);
+            store.load_into_fence().unwrap();
+            let aside = store.take_set_aside().expect("told");
+            assert_ne!(aside, FILE);
+            assert_eq!(
+                std::fs::read_to_string(dir.path.join(aside)).unwrap(),
+                broken
+            );
+            let next = OwnedHostStore::new(&dir.path);
+            next.load_into_fence().unwrap();
+            assert_eq!(next.take_set_aside(), None, "told again");
+            assert_eq!(next.list().len(), left);
+            assert_eq!(is_verified_owned_host("https://a.example.com/"), left == 1);
+        }
     }
 
     // The next verified host once took the place of all the others.
@@ -555,6 +626,7 @@ mod tests {
             std::fs::write(dir.path.join(FILE), &broken).unwrap();
             assert_eq!(store.list().len(), left);
             assert!(!store.remove("c.example.com").unwrap());
+            assert_eq!(store.take_set_aside(), None);
             assert_eq!(
                 std::fs::read_to_string(dir.path.join(FILE)).unwrap(),
                 broken
@@ -573,6 +645,8 @@ mod tests {
             };
             assert_eq!(file, FILE);
             assert!(aside.starts_with("trusted-hosts.json.broken-"), "{aside}");
+            assert_eq!(store.take_set_aside().as_ref(), Some(aside));
+            assert_eq!(store.take_set_aside(), None);
             assert_eq!(
                 std::fs::read_to_string(dir.path.join(aside)).unwrap(),
                 broken

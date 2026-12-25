@@ -2,9 +2,10 @@
 //! and `export_client`.
 
 use rever_analysis::codegen::{
-    CodegenInput, CodegenLang, CodegenOptions, PythonLibrary, generate_code, no_replay,
+    CodegenInput, CodegenLang, CodegenOptions, PythonLibrary, binary_curl, generate_code, no_replay,
 };
 use rever_core::traffic::{Headers, ListFilter};
+use rever_scope::scope::same_origin;
 use rever_tools_api::tool::{BoxFuture, Cookie, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Map, Value, json};
@@ -75,14 +76,19 @@ async fn auth_dump(ctx: &ToolContext, origin: Option<&str>) -> Result<String, St
     // Cookies
     let cookies = ctx.browser.cookies(&origin).await?;
 
-    // localStorage + sessionStorage
-    let storage = match ctx.browser.evaluate(STORAGE_EXPRESSION).await? {
+    // localStorage + sessionStorage, and whose they are: only a page reads its own.
+    let expression = format!("JSON.stringify([location.origin, {STORAGE_EXPRESSION}])");
+    let read = ctx.browser.evaluate(&expression).await?;
+    let read = json_parse(&to_js_string(Some(&read))).map_err(|e| e.to_string())?;
+    let page = read[0].as_str().unwrap_or_default();
+    let storage = match &read[1] {
         Value::Null => json!({ "ls": {}, "ss": {} }),
-        value => json_parse(&to_js_string(Some(&value))).map_err(|e| e.to_string())?,
+        value => json_parse(&to_js_string(Some(value))).map_err(|e| e.to_string())?,
     };
     if storage.is_null() {
         return Err("Cannot read properties of null (reading 'ls')".into());
     }
+    let of_page = origin == page || same_origin(&origin, page);
 
     // Recent auth headers from the traffic store
     let mut header_hits = Vec::new();
@@ -113,9 +119,15 @@ async fn auth_dump(ctx: &ToolContext, origin: Option<&str>) -> Result<String, St
     out.insert("origin".into(), json!(origin));
     out.insert("cookies".into(), cookies.iter().map(cookie_json).collect());
     for (key, name) in [("ls", "localStorage"), ("ss", "sessionStorage")] {
-        if let Some(entries) = storage.get(key) {
+        if let Some(entries) = storage.get(key).filter(|_| of_page) {
             out.insert(name.into(), entries.clone());
         }
+    }
+    if !of_page {
+        let note = format!(
+            "localStorage and sessionStorage were not read: auth_dump reads those of the open page only, and that is {page}. Open a page of the origin to read its own."
+        );
+        out.insert("storageNote".into(), json!(note));
     }
     out.insert("recentAuthHeaders".into(), Value::Array(header_hits));
     Ok(json_stringify(&Value::Object(out), true))
@@ -135,20 +147,27 @@ fn export(ctx: &ToolContext, args: &Value, options: CodegenOptions) -> ToolResul
         .then(|| entry.request_headers.as_ref().map(placeholder_headers))
         .flatten();
     // The same body rule as get_request, not codegen's older name list.
-    let body = entry.request_post_data.as_deref().map(|body| {
-        if external {
-            rever_core::secret_scan::mask_body_secrets(body)
-        } else {
-            body.into()
-        }
-    });
+    let binary = entry.request_post_data_base64 == Some(true);
+    let body = match external {
+        true => rever_core::secret_scan::masked_request_body(&entry),
+        false => entry.request_post_data.as_deref().map(Into::into),
+    };
     let input = CodegenInput {
         method: &entry.method,
         url: &crate::shown_url(&entry.url),
         request_headers: placeholders.as_ref().or(entry.request_headers.as_ref()),
         request_post_data: body.as_deref(),
     };
-    ok(generate_code(&input, &options))
+    if !binary {
+        return ok(generate_code(&input, &options));
+    }
+    // Only a curl line gets here. The mask of a binary body leaves none of it.
+    if body.as_deref() == Some("****") {
+        return err(
+            "The body of this request is not text and may hold a secret, so it is not shown.",
+        );
+    }
+    ok(binary_curl(&input, options.mask_secrets.unwrap_or(true)))
 }
 
 /// Request headers as an outside caller may see them in generated code: every
@@ -194,7 +213,7 @@ impl Tool for AuthDump {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "auth_dump",
-            "Dump authentication state for an origin: cookies, localStorage, sessionStorage, and recent auth-related request headers (Authorization, Cookie, X-CSRF-Token, X-API-Key).",
+            "Dump authentication state for an origin: cookies, localStorage, sessionStorage (both only when the open page is of that origin), and recent auth-related request headers (Authorization, Cookie, X-CSRF-Token, X-API-Key).",
             json!({
                 "type": "object",
                 "properties": {
@@ -367,7 +386,7 @@ mod tests {
                     return Ok(json!(self.origin));
                 }
                 self.record("storage".into());
-                Ok(self.storage.clone())
+                Ok(json!(json!([self.origin, self.storage]).to_string()))
             })
         }
 
@@ -602,6 +621,35 @@ mod tests {
             .map(|asked| asked.clone())
             .unwrap_or_default();
         assert_eq!(asked, ["cookies https://other.test:8443", "storage"]);
+    }
+
+    #[tokio::test]
+    async fn the_storages_of_the_open_page_are_shown_for_its_own_origin_only() {
+        let ctx = context(Arc::new(shop_page()));
+        for origin in [
+            "https://other.test:8443",
+            "https://api.shop.test",
+            "http://shop.test",
+            "not a url",
+        ] {
+            let (failed, text) = run(&AuthDump, &ctx, json!({ "origin": origin })).await;
+            assert!(!failed, "{text}");
+            let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+            for storage in ["localStorage", "sessionStorage"] {
+                assert!(answer.get(storage).is_none(), "{origin}: {text}");
+            }
+            // Not empty: not read, and the page that was.
+            let note = answer["storageNote"].as_str().unwrap_or_default();
+            assert!(note.contains("not read"), "{origin}: {text}");
+            assert!(note.contains("that is https://shop.test."), "{text}");
+            assert!(answer["cookies"].is_array(), "{text}");
+        }
+        for origin in ["https://shop.test", "https://SHOP.test:443/path?x=1"] {
+            let (_, text) = run(&AuthDump, &ctx, json!({ "origin": origin })).await;
+            let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+            assert_eq!(answer["localStorage"]["token"], "t", "{origin}: {text}");
+            assert!(answer.get("storageNote").is_none(), "{origin}: {text}");
+        }
     }
 
     #[tokio::test]
@@ -906,6 +954,55 @@ print(resp.status_code, resp.text[:500])"#;
             httpx
                 .replace("import httpx", "import requests")
                 .replace("httpx.Client()", "requests.Session()")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_is_exported_as_a_curl_line_without_its_secrets() {
+        let ctx = ToolContext::for_tests();
+        for (id, body) in [
+            ("plain", &b"name=\"note\"\r\n\r\nhi \xff"[..]),
+            (
+                "secret",
+                b"name=\"password\"\r\n\r\nhunter2hunter2\xff\r\n--b--",
+            ),
+        ] {
+            let whole = [&b"--b\r\nContent-Disposition: form-data; "[..], body].concat();
+            let kept = rever_core::traffic::encode_request_body(whole);
+            let patch = RequestPatch {
+                method: Some("POST".into()),
+                request_post_data: Some(kept.text),
+                request_post_data_base64: Some(kept.base64),
+                ..captured(id, "https://shop.test/save", 1, &[])
+            };
+            store(&ctx, patch);
+        }
+        let export = |id: &str, lang: &str| {
+            run(
+                &ExportClient,
+                &ctx,
+                json!({ "requestId": id, "lang": lang }),
+            )
+        };
+        let (failed, line) = export("plain", "curl").await;
+        assert!(
+            !failed && line.contains(" | base64 --decode | curl -X POST "),
+            "{line}"
+        );
+        assert!(line.contains("--data-binary @-"), "{line}");
+        let (failed, why) = export("plain", "python").await;
+        assert!(failed && why.contains("Ask for curl"), "{why}");
+        let inside = export("secret", "curl").await;
+        assert!(
+            !inside.0 && inside.1.contains("--data-binary"),
+            "{}",
+            inside.1
+        );
+        let outside = rever_tools_api::caller::as_external(export("secret", "curl")).await;
+        assert!(
+            outside.0 && outside.1.contains("may hold a secret"),
+            "{}",
+            outside.1
         );
     }
 

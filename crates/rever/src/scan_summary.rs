@@ -25,6 +25,7 @@ use rever_scan_report::{EndpointRow, ReportInput, Summary};
 use serde_json::Value;
 
 use crate::agent::{AgentEvent, ChatAgent};
+use crate::scan::Seats;
 use crate::scan_params::key_segment;
 use crate::scan_report::scrub;
 use rever_ui_kit::i18n::Lang;
@@ -364,6 +365,33 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
+    /// `model` wrote one of the answers.
+    fn answered_by(&mut self, model: Option<String>) {
+        let Some(name) = model else { return };
+        match &mut self.model {
+            Some(names) if names.split(" and ").any(|known| known == name) => {}
+            Some(names) => *names += &format!(" and {name}"),
+            None => self.model = Some(name),
+        }
+    }
+
+    /// What another step of the same scan came to. An endpoint it summarized again is the
+    /// newer one.
+    pub(crate) fn add(&mut self, other: Self) {
+        let again = |key: &&Key| self.summaries.contains_key(*key);
+        let again = other.summaries.keys().filter(again).count();
+        self.asked = (self.asked + other.asked).saturating_sub(again);
+        self.calls += other.calls;
+        self.tokens += other.tokens;
+        self.left_out += other.left_out;
+        self.bound = other.bound.or(self.bound);
+        self.failed = other.failed.or(self.failed.take());
+        self.summaries.extend(other.summaries);
+        for name in other.model.iter().flat_map(|names| names.split(" and ")) {
+            self.answered_by(Some(name.to_owned()));
+        }
+    }
+
     /// The one panel line about the step.
     pub(crate) fn log_line(&self) -> String {
         let mut line = format!(
@@ -404,38 +432,62 @@ impl Outcome {
     }
 }
 
-/// Summarize `items` in batches of [`BATCH`], in order, until all are sent or a bound
-/// of `limits` is reached.
-pub(crate) fn summarize(
+/// The items of a step and what came of them. Each of its models takes the next batch.
+struct Batches<'a> {
     lang: Lang,
     limits: Limits,
-    items: &[Item],
-    model: &mut dyn Model,
-    stop: &AtomicBool,
-    progress: &mut dyn FnMut(&Outcome),
-) -> Outcome {
-    let started = Instant::now();
-    let mut out = Outcome {
-        asked: items.len(),
-        ..Outcome::default()
-    };
-    progress(&out);
-    let mut sent = 0;
-    // What the last call spent: the next one is taken to spend as much.
-    let mut last = 0;
-    for batch in items.chunks(BATCH) {
+    items: &'a [Item],
+    started: Instant,
+    state: Mutex<State>,
+}
+
+struct State {
+    out: Outcome,
+    sent: usize,
+    /// What the last call spent: the next one is taken to spend as much.
+    last: u64,
+}
+
+impl<'a> Batches<'a> {
+    fn new(lang: Lang, limits: Limits, items: &'a [Item]) -> Self {
+        let out = Outcome {
+            asked: items.len(),
+            ..Outcome::default()
+        };
+        Self {
+            lang,
+            limits,
+            items,
+            started: Instant::now(),
+            state: Mutex::new(State {
+                out,
+                sent: 0,
+                last: 0,
+            }),
+        }
+    }
+
+    /// The next batch and the time its call may take, unless the step ended or a bound of
+    /// its limits is reached.
+    fn next(&self, stop: &AtomicBool) -> Option<(&'a [Item], Duration)> {
+        let mut state = lock(&self.state);
+        let State { out, sent, last } = &mut *state;
+        let limits = self.limits;
+        if out.failed.is_some() || out.bound.is_some() || *sent >= self.items.len() {
+            return None;
+        }
         if stop.load(Ordering::Relaxed) {
             out.failed = Some(STOPPED.to_owned());
-            break;
+            return None;
         }
         let left = limits
             .time
-            .map(|time| (time, time.saturating_sub(started.elapsed())));
+            .map(|time| (time, time.saturating_sub(self.started.elapsed())));
         out.bound = if let Some(calls) = limits.calls.filter(|calls| out.calls >= *calls) {
             Some(Bound::Calls(calls))
         } else if let Some(tokens) = limits
             .tokens
-            .filter(|tokens| out.tokens + last > *tokens || out.tokens >= *tokens)
+            .filter(|tokens| out.tokens + *last > *tokens || out.tokens >= *tokens)
         {
             Some(Bound::Tokens(tokens))
         } else if let Some((time, _)) = left.filter(|(_, left)| left.is_zero()) {
@@ -444,44 +496,100 @@ pub(crate) fn summarize(
             None
         };
         if out.bound.is_some() {
-            out.left_out = items.len() - sent;
-            break;
+            out.left_out = self.items.len() - *sent;
+            return None;
         }
         out.calls += 1;
-        sent += batch.len();
+        let from = *sent;
+        *sent = (from + BATCH).min(self.items.len());
         let within = left.map_or(CALL_TIME, |(_, left)| left.min(CALL_TIME));
-        let answer = match model.ask(&prompt(batch, lang), within, stop) {
-            Ok(answer) => answer,
-            Err(why) => {
-                out.failed = Some(sentence(&why));
-                break;
-            }
-        };
-        out.tokens += answer.tokens;
-        if let Some(name) = answer.model {
-            match &mut out.model {
-                Some(names) if names.split(" and ").any(|known| known == name) => {}
-                Some(names) => *names += &format!(" and {name}"),
-                None => out.model = Some(name),
-            }
-        }
-        last = answer.tokens;
-        match parse(&answer.text, batch.len()) {
-            Ok(found) => {
-                out.summaries.extend(
-                    found
-                        .into_iter()
-                        .map(|(at, summary)| (batch[at].key.clone(), summary)),
-                );
-                progress(&out);
-            }
-            Err(why) => {
-                out.failed = Some(why);
-                break;
+        Some((&self.items[from..*sent], within))
+    }
+
+    /// Ask `model` for batch after batch, each in a seat of the scan, until none is left.
+    /// `progress` gets what the whole step has after each answer.
+    fn run(
+        &self,
+        model: &mut dyn Model,
+        seats: (&Seats, usize),
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(&Outcome),
+    ) {
+        loop {
+            // Without a seat the step was stopped, which the next batch says.
+            let _seat = seats.0.reader(seats.1, stop);
+            let Some((batch, within)) = self.next(stop) else {
+                return;
+            };
+            let answer = model.ask(&prompt(batch, self.lang), within, stop);
+            let mut state = lock(&self.state);
+            let State { out, last, .. } = &mut *state;
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(why) => {
+                    out.failed.get_or_insert(sentence(&why));
+                    return;
+                }
+            };
+            out.tokens += answer.tokens;
+            *last = answer.tokens;
+            out.answered_by(answer.model);
+            match parse(&answer.text, batch.len()) {
+                Ok(found) => {
+                    out.summaries.extend(
+                        found
+                            .into_iter()
+                            .map(|(at, summary)| (batch[at].key.clone(), summary)),
+                    );
+                    progress(out);
+                }
+                Err(why) => {
+                    out.failed.get_or_insert(why);
+                    return;
+                }
             }
         }
     }
-    out
+}
+
+/// Summarize `items` with one model.
+#[cfg(test)]
+pub(crate) fn summarize(
+    lang: Lang,
+    limits: Limits,
+    items: &[Item],
+    model: &mut dyn Model,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(&Outcome),
+) -> Outcome {
+    let batches = Batches::new(lang, limits, items);
+    progress(&lock(&batches.state).out);
+    batches.run(model, (&Seats::default(), 0), stop, progress);
+    batches.state.into_inner().unwrap().out
+}
+
+/// [`summarize`] with one session for each of `models` at once, as far as `seats` has room
+/// for them and leaves the spare ones free.
+pub(crate) fn summarize_together<M: Model + Send>(
+    lang: Lang,
+    limits: Limits,
+    items: &[Item],
+    models: Vec<M>,
+    seats: (&Seats, usize),
+    stop: &AtomicBool,
+    progress: &(dyn Fn(&Outcome) + Sync),
+) -> Outcome {
+    let batches = Batches::new(lang, limits, items);
+    std::thread::scope(|scope| {
+        for mut model in models.into_iter().take(items.len().div_ceil(BATCH)) {
+            let batches = &batches;
+            scope.spawn(move || {
+                batches.run(&mut model, seats, stop, &mut |now| progress(now));
+            });
+        }
+    });
+    let state = batches.state.into_inner();
+    state.unwrap_or_else(PoisonError::into_inner).out
 }
 
 /// What every prompt starts with. The language rule and the endpoint lines follow,
@@ -650,7 +758,7 @@ where
                             model,
                         });
                     }
-                    AgentEvent::Failed(why) => return Err(why),
+                    AgentEvent::Unfinished(why) | AgentEvent::Failed(why) => return Err(why),
                     AgentEvent::ToolCall(name, _) => {
                         return Err(format!("the model tried to run the tool {name}"));
                     }
@@ -695,8 +803,12 @@ pub(crate) struct Job {
     /// Where summaries are kept between scans: the app's data folder in a scan, none
     /// in a test that does not set one.
     pub(crate) store: Option<crate::summary_store::Store>,
+    /// The seats of the scan: its other sessions run beside the step.
+    pub(crate) seats: Arc<Seats>,
     /// The summaries of the scan's endpoints an earlier scan made ([`Self::reuse`]).
     reused: Summaries,
+    /// What the scan had summarized before the step ([`crate::scan_ahead`]).
+    pub(crate) ahead: Outcome,
 }
 
 impl Default for Job {
@@ -712,7 +824,9 @@ impl Default for Job {
             limit: NO_LIMIT.time.map(|time| time + GRACE),
             lang: Lang::En,
             store: None,
+            seats: Arc::default(),
             reused: Summaries::new(),
+            ahead: Outcome::default(),
         }
     }
 }
@@ -741,8 +855,8 @@ impl Job {
     }
 
     /// Run the step for the scan that started at `scan`, with the summaries `reused`
-    /// from an earlier scan ([`Self::reuse`]) for the endpoints not in `items`. The
-    /// outcome holds both. A stopped scan's step ends at once without the model. `wake`
+    /// from an earlier scan ([`Self::reuse`]) for the endpoints not in `items`. Each of
+    /// `models` works on a batch at the same time. The outcome holds both. A stopped scan's step ends at once without the model. `wake`
     /// is called when the step ends, and at [`Self::limit`], where a step still running
     /// is ended with what it has.
     pub(crate) fn start(
@@ -751,12 +865,13 @@ impl Job {
         label: Option<String>,
         items: Vec<Item>,
         reused: Summaries,
-        mut model: impl Model + Send + 'static,
+        models: Vec<impl Model + Send + 'static>,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
         self.scan = Some(scan);
         self.model = label;
         self.reused = reused;
+        self.ahead = Outcome::default();
         self.stop = Arc::default();
         let first = Outcome {
             asked: items.len(),
@@ -776,6 +891,7 @@ impl Job {
             self.result.clone(),
         );
         let (limits, lang, store) = (self.limits, self.lang, self.store.clone());
+        let seats = self.seats.clone();
         if let Some(limit) = self.limit {
             let watchdog = wake.clone();
             std::thread::spawn(move || {
@@ -792,7 +908,7 @@ impl Job {
         );
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                summarize(lang, limits, &items, &mut model, &stop, &mut |now| {
+                summarize_together(lang, limits, &items, models, (&seats, 0), &stop, &|now| {
                     *lock(&progress) = now.clone();
                 })
             }))
@@ -831,7 +947,8 @@ impl Job {
         if !self.started(scan) {
             return None;
         }
-        let mut outcome = lock(&self.result).clone()?;
+        let mut outcome = self.ahead.clone();
+        outcome.add(lock(&self.result).clone()?);
         outcome.summaries.extend(self.reused.clone());
         Some(Outcome {
             model: outcome.model.or_else(|| self.model.clone()),
@@ -1038,7 +1155,7 @@ mod tests {
             answer(prompt)
         });
         let nothing = left.is_empty();
-        job.start(7, None, left, reused, model, move || {
+        job.start(7, None, left, reused, vec![model], move || {
             let _ = tx.lock().unwrap().send(());
         });
         if !nothing {
@@ -1136,10 +1253,7 @@ mod tests {
     #[test]
     fn an_item_names_fields_statuses_and_the_response_shape() {
         let mut endpoint = structure("POST", "/api/cart/{id0}");
-        let param = CliParam {
-            kind: CliParamKind::String,
-            required: true,
-        };
+        let param = CliParam::new(CliParamKind::String, true);
         endpoint.command.params.insert("id0".to_owned(), param);
         endpoint.command.query.insert("page".to_owned(), param);
         endpoint.command.body = Some(CliBody {
@@ -1655,7 +1769,7 @@ mod tests {
             None,
             items(&rows, &[]),
             Summaries::new(),
-            fake(answer_all),
+            vec![fake(answer_all)],
             move || {
                 let _ = tx.lock().unwrap().send(());
             },
@@ -1667,6 +1781,41 @@ mod tests {
         assert_eq!(job.outcome(8), None);
     }
 
+    /// Answers when `together` of them are asked at once.
+    struct Meeting(Arc<std::sync::Barrier>);
+
+    impl Model for Meeting {
+        fn ask(&mut self, prompt: &str, _: Duration, _: &AtomicBool) -> Result<Answer, String> {
+            self.0.wait();
+            Ok(Answer {
+                text: answer_all(prompt)?,
+                tokens: 10,
+                model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn the_batches_of_a_step_are_asked_at_the_same_time() {
+        let rows: Vec<EndpointRow> = (0..3 * BATCH)
+            .map(|at| row("GET", &format!("/api/n{at}"), false))
+            .collect();
+        let together = Arc::new(std::sync::Barrier::new(3));
+        let models = (0..5).map(|_| Meeting(together.clone())).collect();
+        let (seats, stop) = (Seats::default(), AtomicBool::new(false));
+        let items = items(&rows, &[]);
+        let out = summarize_together(
+            Lang::En,
+            NO_LIMIT,
+            &items,
+            models,
+            (&seats, 0),
+            &stop,
+            &|_| (),
+        );
+        assert_eq!((out.summaries.len(), out.calls), (3 * BATCH, 3));
+    }
+
     #[test]
     fn a_job_with_nothing_to_summarize_ends_at_once() {
         let mut job = Job::default();
@@ -1675,7 +1824,7 @@ mod tests {
             None,
             Vec::new(),
             Summaries::new(),
-            fake(answer_all),
+            vec![fake(answer_all)],
             || (),
         );
         assert_eq!(job.outcome(7).map(|o| o.calls), Some(0));
@@ -1692,7 +1841,7 @@ mod tests {
             Some("made-up-model".to_owned()),
             items(&rows, &[]),
             Summaries::new(),
-            fake(|_| panic!("made-up model bug")),
+            vec![fake(|_| panic!("made-up model bug"))],
             move || {
                 let _ = tx.lock().unwrap().send(());
             },
@@ -1784,10 +1933,7 @@ mod tests {
     #[test]
     fn data_used_as_a_key_never_reaches_the_model() {
         let mut endpoint = structure("POST", "/api/scores");
-        let param = CliParam {
-            kind: CliParamKind::String,
-            required: true,
-        };
+        let param = CliParam::new(CliParamKind::String, true);
         endpoint.command.body = Some(CliBody {
             json: Some(
                 [
@@ -1872,7 +2018,14 @@ mod tests {
             entered,
             left,
         };
-        job.start(7, None, items(&rows, &[]), Summaries::new(), model, || ());
+        job.start(
+            7,
+            None,
+            items(&rows, &[]),
+            Summaries::new(),
+            vec![model],
+            || (),
+        );
         entered_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the second call");
@@ -1889,7 +2042,7 @@ mod tests {
             Some("made-up-model".to_owned()),
             items(&rows, &[]),
             Summaries::new(),
-            fake(|_| panic!("the model was called")),
+            vec![fake(|_| panic!("the model was called"))],
             || (),
         );
         let outcome = job.outcome(7).expect("an outcome at once");

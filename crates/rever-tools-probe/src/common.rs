@@ -109,6 +109,7 @@ pub fn apply_payload(base: &RequestSpec, payload: &str, form_body: bool) -> Requ
             .map(|(name, value)| (name.clone(), value.replace('§', payload)))
             .collect(),
         body: base.body.as_deref().map(in_body),
+        binary_body: base.binary_body.clone(),
     }
 }
 
@@ -547,6 +548,7 @@ mod tests {
                 .into_iter()
                 .collect::<Headers>(),
             body: Some(r#"{"text":"§"}"#.to_owned()),
+            binary_body: None,
         };
         // A quote and a backslash are escaped, so the body stays one JSON string.
         let out = apply_payload(&base, "\"\\", false);
@@ -645,6 +647,7 @@ mod tests {
                 .into_iter()
                 .collect::<Headers>(),
             body: Some("f=§".to_owned()),
+            binary_body: None,
         };
         let out = apply_payload(&base, "a b", true);
         assert_eq!(out.url, "http://x/?q=a%20b");

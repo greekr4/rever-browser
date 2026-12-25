@@ -54,6 +54,7 @@ macro_rules! gesture_tool {
 pub mod action_marks;
 pub mod browser;
 pub mod cdp_eval;
+mod enter_key;
 pub mod explore_ledger;
 pub mod explore_share;
 pub mod gestures;
@@ -676,6 +677,9 @@ pub(crate) mod test_support {
         pub evaluations: Mutex<VecDeque<Result<Value, String>>>,
         /// Answers of the snapshot script's `act`, in order; a default once they run out.
         pub actions: Mutex<VecDeque<Value>>,
+        /// What `act` says about a field that may get an Enter, in order; the last one
+        /// stays. A default when there is none.
+        pub fields: Mutex<VecDeque<Value>>,
         /// What the snapshot script's `capture` reports; `None` makes it fail.
         pub capture: Mutex<Option<Value>>,
         /// What `capture` reports after the next click: the page the click led to.
@@ -777,6 +781,22 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A call of the page script without the number of the snapshot, which every test
+    /// counts up.
+    fn unnumbered(call: &str) -> String {
+        let digit = |c: char| c.is_ascii_digit();
+        if let Some((head, rest)) = call.split_once("\"taken\":") {
+            let rest = rest.trim_start_matches(digit).trim_start_matches(',');
+            return format!("{head}{rest}");
+        }
+        match call.rsplit_once(", ") {
+            Some((head, number)) if number.trim_end_matches(')').chars().all(digit) => {
+                format!("{head})")
+            }
+            _ => call.to_owned(),
+        }
+    }
+
     impl Browser for FakeBrowser {
         fn page(&self) -> BoxFuture<'_, Result<PageInfo, String>> {
             Box::pin(async {
@@ -832,7 +852,7 @@ pub(crate) mod test_support {
                     let call = expression
                         .rfind("\n)(")
                         .map_or("", |at| &expression[at + 2..]);
-                    self.record(format!("script:{call}"));
+                    self.record(format!("script:{}", unnumbered(call)));
                     if call.starts_with("(\"capture\"") {
                         if let Some((_, page)) = self.chapter() {
                             return Ok(page);
@@ -852,6 +872,13 @@ pub(crate) mod test_support {
                     {
                         *self.capture.lock().unwrap() = Some(page);
                     }
+                    if call.contains("\"action\":\"field\"") {
+                        let mut fields = self.fields.lock().unwrap();
+                        let next = fields.get(1).is_some().then(|| fields.pop_front());
+                        if let Some(field) = next.flatten().or_else(|| fields.front().cloned()) {
+                            return Ok(json!({ "ok": field }));
+                        }
+                    }
                     if let Some(answer) = self.actions.lock().unwrap().pop_front() {
                         return Ok(answer);
                     }
@@ -861,6 +888,8 @@ pub(crate) mod test_support {
                         || call.contains("\"action\":\"focusSecret\"")
                     {
                         json!({ "ok": "" })
+                    } else if call.contains("\"action\":\"field\"") {
+                        json!({ "ok": { "line": true, "form": true } })
                     } else {
                         json!({ "ok": true })
                     });

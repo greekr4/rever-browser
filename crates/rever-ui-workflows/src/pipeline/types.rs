@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::core::types::{new_id, now_ms};
+use crate::core::types::{new_id, now_ms, read_list};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,19 +68,9 @@ impl PipelineData {
     /// The `data` of a pipeline workflow. The TypeScript casts without looking; here a
     /// node that is not a node is skipped and anything else missing is empty.
     pub fn from_value(data: &Value) -> Self {
-        let nodes = data
-            .get("nodes")
-            .and_then(Value::as_array)
-            .map(|nodes| {
-                nodes
-                    .iter()
-                    .filter_map(|node| PipeNode::deserialize(node).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
         let vars = data.get("vars").and_then(Value::as_str).unwrap_or_default();
         Self {
-            nodes,
+            nodes: read_list(data, "nodes").0,
             vars: vars.to_owned(),
         }
     }

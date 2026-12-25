@@ -37,6 +37,37 @@ pub(crate) fn save_report_html(
     save_report(prefix, target, "html", html)
 }
 
+/// The one file a finished scan has for its HTML report, and a hash of what it holds.
+#[derive(Default)]
+pub struct ReportFile(Option<(std::path::PathBuf, u64)>);
+
+impl ReportFile {
+    /// Puts `html` into the file, which `create` makes the first time, and gives its path.
+    /// A file that is still there and got the same `html` stays as it is.
+    pub(crate) fn hold(
+        &mut self,
+        html: &str,
+        create: impl FnOnce(&str) -> std::io::Result<std::path::PathBuf>,
+    ) -> std::io::Result<std::path::PathBuf> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hasher = DefaultHasher::new();
+        html.hash(&mut hasher);
+        let new = hasher.finish();
+        let path = match self.0.take() {
+            Some((path, held)) if held == new && path.exists() => path,
+            Some((path, held)) => {
+                // Kept also when the write fails: the next try is for the same file.
+                self.0 = Some((path.clone(), held));
+                std::fs::write(&path, html)?;
+                path
+            }
+            None => create(html)?,
+        };
+        self.0 = Some((path.clone(), new));
+        Ok(path)
+    }
+}
+
 /// An API scan's map, as `~/Downloads/apiscan-<host>-<date>-<time>.md`.
 pub(crate) fn save_api_map(target: &str, map: &str) -> std::io::Result<std::path::PathBuf> {
     save_report("apiscan", target, "md", map)
@@ -287,6 +318,27 @@ mod tests {
         assert_eq!(identity(ApiScan, Lang::Ko), ("API 스캔 보고서", "api-scan"));
         assert_eq!(identity(RedTeam, Lang::En), ("Red Team Report", "redteam"));
         assert_eq!(identity(RedTeam, Lang::Ko), ("레드팀 보고서", "redteam"));
+    }
+
+    #[test]
+    fn a_scan_has_one_report_file_that_changes_only_with_the_report() {
+        let name = format!("rever-report-file-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = ReportFile::default();
+        let mut open = |html: &str| file.hold(html, |html| write_new(&dir, "a", "html", html));
+        let path = open("one").unwrap();
+        // The user marked something in it. The same report leaves that alone.
+        std::fs::write(&path, "one, marked").unwrap();
+        assert_eq!(open("one").unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one, marked");
+        // A check again changed the report, and then the file is gone.
+        assert_eq!(open("two").unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(open("two").unwrap(), path);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use rever_tools_api::caller::AgentId;
 use rever_tools_api::handoff::{Approval, ApprovalDetail, UserOutcome};
 use rever_tools_api::tool::{
     BoxFuture, Browser, Cookie, DialogRecord, Input, LoadState, OriginStorage, PageInfo,
-    PopupReceipt, TabInfo,
+    PopupReceipt, TabInfo, TabRef,
 };
 use rever_tools_page::downloads::DownloadRecord;
 use serde_json::Value;
@@ -27,6 +27,8 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 
 /// What [`Command::NavigateTab`] answers when its tab is closed.
 pub const TAB_GONE: &str = "the tab is closed";
+/// What every command answers when the app ends.
+pub const WINDOW_CLOSED: &str = "the browser window is closed";
 
 /// The tab a page command acts on: by index (`for_tab`), or by the tab's stable
 /// number (`for_tab_number`), which never falls onto another tab.
@@ -56,6 +58,8 @@ pub enum Command {
     Viewport(Answer<(u32, u32)>),
     AddInitScript(String, Answer<String>),
     RemoveInitScript(String, Answer<()>),
+    /// The scripts of every page, in the place of the ones of the last time.
+    SetPageScripts(Vec<String>, Answer<()>),
     /// The agent's decision for a request a modify rule holds.
     Decide(String, crate::intercept::Decision, Answer<()>),
     /// The rules for what pages get changed: close the pages kept for going back, which
@@ -64,6 +68,8 @@ pub enum Command {
     WriteClipboard(String, Answer<()>),
     /// Mobile mode on or off.
     SetViewport(bool, Answer<()>),
+    /// The app was started once more, perhaps with an address: the window comes to the front.
+    ShowWindow(Option<String>, Answer<()>),
     Tabs(Answer<Vec<TabInfo>>),
     SelectTab(usize, Answer<()>),
     /// Open a URL in a tab without selecting it; answers the new tab's index and id.
@@ -77,9 +83,10 @@ pub enum Command {
     WaitForUser(u32, Answer<UserOutcome>),
     /// An approval on the pill of the tab with this number, for at most the duration.
     AskApproval(u32, ApprovalDetail, std::time::Duration, Answer<Approval>),
-    /// The popups of this agent's actions not reported yet; each is handed out once.
-    /// `None` takes every agent's, a process of the app's own that works for no scan none.
-    TakePopups(Option<AgentId>, Answer<Vec<PopupReceipt>>),
+    /// The popups of this agent's actions not reported yet, for a call that named the
+    /// target; each is handed out once. No agent takes every agent's, a process of the
+    /// app's own that works for no scan none.
+    TakePopups(Option<AgentId>, Option<Target>, Answer<Vec<PopupReceipt>>),
     ArmDialog(bool, Option<String>, Answer<()>),
     /// The last dialogs; an outside agent's id leaves out those of other agents' tabs.
     DialogHistory(usize, Option<AgentId>, Answer<(bool, Vec<DialogRecord>)>),
@@ -179,9 +186,11 @@ impl Command {
             | Command::CloseTab(_, answer)
             | Command::HandOff(_, _, answer)
             | Command::RemoveInitScript(_, answer)
+            | Command::SetPageScripts(_, answer)
             | Command::Decide(_, _, answer)
             | Command::DropKeptPages(answer)
             | Command::WriteClipboard(_, answer)
+            | Command::ShowWindow(_, answer)
             | Command::ClearDialogs(answer)
             | Command::SetDialogAutoDismiss(_, answer)
             | Command::SetCookie(_, _, answer) => drop(answer.send(Err(error))),
@@ -189,7 +198,7 @@ impl Command {
             Command::WaitForUser(_, answer) => drop(answer.send(Err(error))),
             Command::AskApproval(_, _, _, answer) => drop(answer.send(Err(error))),
             Command::ClearOriginStorage(_, _, answer) => drop(answer.send(Err(error))),
-            Command::TakePopups(_, answer) => drop(answer.send(Err(error))),
+            Command::TakePopups(.., answer) => drop(answer.send(Err(error))),
             Command::DialogHistory(_, _, answer) => drop(answer.send(Err(error))),
             Command::Viewport(answer) => drop(answer.send(Err(error))),
             Command::AddInitScript(_, answer) => drop(answer.send(Err(error))),
@@ -263,11 +272,11 @@ impl AppBrowser {
         let _ = self.wake.unbounded_send(());
         Box::pin(async move {
             if !sent {
-                return Err("the browser window is closed".to_owned());
+                return Err(WINDOW_CLOSED.to_owned());
             }
             answered
                 .await
-                .unwrap_or_else(|_| Err("the browser window is closed".to_owned()))
+                .unwrap_or_else(|_| Err(WINDOW_CLOSED.to_owned()))
         })
     }
 }
@@ -378,6 +387,10 @@ impl Browser for AppBrowser {
         self.ask(Command::Tabs)
     }
 
+    fn show_window<'a>(&'a self, url: Option<&'a str>) -> BoxFuture<'a, Result<(), String>> {
+        self.ask(|answer| Command::ShowWindow(url.map(str::to_owned), answer))
+    }
+
     fn select_tab(&self, index: usize) -> BoxFuture<'_, Result<(), String>> {
         self.ask(|answer| Command::SelectTab(index, answer))
     }
@@ -408,9 +421,13 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::AskApproval(number, detail, timeout, answer))
     }
 
-    fn take_popups(&self) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
+    fn take_popups(&self, tab: Option<TabRef>) -> BoxFuture<'_, Result<Vec<PopupReceipt>, String>> {
         let agent = rever_tools_api::caller::sender();
-        self.ask(|answer| Command::TakePopups(agent, answer))
+        let target = tab.map(|tab| match tab {
+            TabRef::Index(index) => Target::Index(index),
+            TabRef::Number(number) => Target::Number(number),
+        });
+        self.ask(|answer| Command::TakePopups(agent, target, answer))
     }
 
     fn cookies<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<Cookie>, String>> {
@@ -421,18 +438,12 @@ impl Browser for AppBrowser {
         self.ask(|answer| Command::SetCookie(url.to_owned(), cookie, answer))
     }
 
-    fn delete_cookie<'a>(
-        &'a self,
-        url: &'a str,
-        name: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        // A cookie that has already expired replaces the stored one and is dropped.
-        let expired = Cookie {
-            name: name.to_owned(),
-            expires: Some(0.0),
-            ..Cookie::default()
-        };
-        self.ask(|answer| Command::SetCookie(url.to_owned(), expired, answer))
+    fn delete_cookie<'a>(&'a self, cookie: &'a Cookie) -> BoxFuture<'a, Result<(), String>> {
+        // A cookie that has already expired replaces the stored one and is dropped. From
+        // https, or the engine keeps a Secure one.
+        let (path, expired) = rever_tools_page::site_data::expiry(cookie);
+        let url = format!("https://{}{path}", cookie.domain.trim_start_matches('.'));
+        self.ask(|answer| Command::SetCookie(url, expired, answer))
     }
 
     fn clear_origin_storage<'a>(
@@ -482,6 +493,10 @@ impl Browser for AppBrowser {
 
     fn remove_init_script<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         self.ask(|answer| Command::RemoveInitScript(id.to_owned(), answer))
+    }
+
+    fn set_page_scripts(&self, sources: Vec<String>) -> BoxFuture<'_, Result<(), String>> {
+        self.ask(|answer| Command::SetPageScripts(sources, answer))
     }
 
     fn set_viewport_mode(&self, mobile: bool) -> BoxFuture<'_, Result<(), String>> {
@@ -808,7 +823,7 @@ mod tests {
         let id = rever_tools_api::caller::AgentId::from_wire(Some("pid:42:7"));
         let call = async {
             drop(browser.reload());
-            drop(browser.take_popups());
+            drop(browser.take_popups(Some(TabRef::Number(5))));
         };
         rever_control_server::as_tool_call(rever_tools_api::caller::as_external_agent(
             id.clone(),
@@ -821,7 +836,10 @@ mod tests {
         let Ok(Command::ByAgent(popups, ..)) = queue.try_recv() else {
             panic!("the popup claim carries no agent mark");
         };
-        assert!(matches!(&*popups, Command::TakePopups(Some(agent), _) if *agent == id));
+        assert!(matches!(
+            &*popups,
+            Command::TakePopups(Some(agent), Some(Target::Number(5)), _) if *agent == id
+        ));
         // A drive tool's page command says it acts, so the app treats a script or a
         // look at the page as driving its tab.
         let click = async { drop(browser.screenshot()) };

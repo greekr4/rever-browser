@@ -138,7 +138,7 @@ fn main() {
         });
         let exceptions = cx.new(|cx| {
             let mut panel = ExceptionsPanel::new(store, lang, theme_mode, cx);
-            panel.toggle(0, cx);
+            panel.toggle(1, cx);
             panel
         });
         cx.new(|_| Preview {

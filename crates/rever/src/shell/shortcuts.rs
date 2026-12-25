@@ -2,8 +2,8 @@
 //! page never receives Cmd+W and the like.
 
 use gpui::{
-    App, Context, Div, Focusable, KeyBinding, MouseButton, NavigationDirection, Window, actions,
-    prelude::*,
+    App, Context, Div, FocusHandle, Focusable, KeyBinding, MouseButton, NavigationDirection,
+    Window, actions, prelude::*,
 };
 use rever_ui_kit::text_input::SelectAll;
 use rever_ui_markdown::CopySelection;
@@ -125,6 +125,19 @@ fn cycle(active: usize, count: usize, forward: bool) -> usize {
     }
 }
 
+/// A field that goes away with its panel keeps the focus, and from there no key reaches
+/// the shortcuts of the root: the root takes it. The page keeps its own, as it comes back.
+pub(crate) fn field_gone(
+    page: &FocusHandle,
+    root: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !page.is_focused(window) {
+        window.focus(root, cx);
+    }
+}
+
 impl Browser {
     fn select_number(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
         // The numbers count the tabs of the space that is shown.
@@ -232,7 +245,7 @@ impl Browser {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
-    use gpui::{FocusHandle, TestAppContext, div};
+    use gpui::{TestAppContext, div};
 
     /// A root that records the view-toggle actions it receives, so a test can
     /// check a keystroke reaches the handler the way the shell wires it up.
@@ -284,6 +297,8 @@ mod binding_tests {
         root_focus: FocusHandle,
         page_focus: FocusHandle,
         address_focus: FocusHandle,
+        /// The field of an open panel.
+        panel_focus: Option<FocusHandle>,
         bookmarks: bool,
     }
 
@@ -296,6 +311,7 @@ mod binding_tests {
                 .track_focus(&self.page_focus)
                 .on_key_down(cx.listener(|_, _: &gpui::KeyDownEvent, _, cx| cx.stop_propagation()));
             let address = div().track_focus(&self.address_focus);
+            let panel = self.panel_focus.as_ref();
             div()
                 .track_focus(&self.root_focus)
                 .on_action(cx.listener(|this, _: &ToggleBookmarks, _, cx| {
@@ -304,17 +320,25 @@ mod binding_tests {
                 }))
                 .child(page)
                 .child(address)
+                .children(panel.map(|field| div().track_focus(field)))
         }
     }
 
     /// Dispatch the real Cmd+Shift+B keystroke with focus on `where_focus` ("page",
-    /// "address", or "none") and return whether the toggle fired.
+    /// "address", "none", or the field of a panel that then closes) and return whether the
+    /// toggle fired.
     fn toggles_from(cx: &mut TestAppContext, where_focus: &str) -> bool {
         cx.update(bind_keys);
         let (shell, cx) = cx.add_window_view(|window, cx| {
             let (root_focus, page_focus, address_focus) =
                 (cx.focus_handle(), cx.focus_handle(), cx.focus_handle());
+            let panel_focus = cx.focus_handle();
+            cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
+                field_gone(&this.page_focus, &this.root_focus, window, cx)
+            })
+            .detach();
             match where_focus {
+                "panel" => window.focus(&panel_focus, cx),
                 "page" => window.focus(&page_focus, cx),
                 "address" => window.focus(&address_focus, cx),
                 _ => window.blur(cx),
@@ -323,8 +347,14 @@ mod binding_tests {
                 root_focus,
                 page_focus,
                 address_focus,
+                panel_focus: Some(panel_focus),
                 bookmarks: false,
             }
+        });
+        cx.run_until_parked();
+        shell.update(cx, |shell, cx| {
+            shell.panel_focus = None;
+            cx.notify();
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("cmd-shift-b");
@@ -340,6 +370,21 @@ mod binding_tests {
     #[gpui::test]
     fn cmd_shift_b_toggles_from_a_text_input(cx: &mut TestAppContext) {
         assert!(toggles_from(cx, "address"));
+    }
+
+    #[gpui::test]
+    fn cmd_shift_b_toggles_after_the_panel_of_a_field_in_use_closed(cx: &mut TestAppContext) {
+        assert!(toggles_from(cx, "panel"));
+    }
+
+    #[gpui::test]
+    fn the_page_keeps_the_focus_while_it_is_not_drawn(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let (page, root) = (cx.focus_handle(), cx.focus_handle());
+            window.focus(&page, cx);
+            field_gone(&page, &root, window, cx);
+            assert!(page.is_focused(window));
+        });
     }
 
     #[gpui::test]

@@ -16,6 +16,6 @@ rever-tool-profile = { path = "../rever-tool-profile" }
 rever-scope = { path = "../rever-scope" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 # The token's random bytes.
 getrandom = "0.3"

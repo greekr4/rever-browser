@@ -32,7 +32,7 @@ use rever_core::traffic::Headers;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_request_spec, restore_marker, send_raw_until_headers};
+use rever_tools_http::{build_spec_ignoring_body, restore_marker, send_raw_until_headers};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -356,7 +356,7 @@ impl Tool for HttpSmugglingProbe {
 
             let (base, signals) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-                let base = match build_request_spec(&store, Some(&request_id), None) {
+                let base = match build_spec_ignoring_body(&store, &request_id) {
                     Ok(spec) => restore_marker(spec),
                     Err(error) => return err(error),
                 };
@@ -422,9 +422,18 @@ impl Tool for HttpSmugglingProbe {
                     .collect(),
             );
             let vulnerable = !findings.is_empty();
-            // Without a finding the answer would read as "no signal".
+            // Without a finding the answer would read as "no signal". What the technique that
+            // did run saw goes along.
             if !vulnerable && !not_tested.is_empty() {
-                return err(active_note);
+                not_tested.extend(runs.iter().map(|run| {
+                    format!(
+                        "{} ran with {:?} ms. {}",
+                        run.technique.label(),
+                        run.attack_ms,
+                        run.verdict.note
+                    )
+                }));
+                return err(not_tested.join(" "));
             }
 
             ok(crate::pretty(&json!({
@@ -652,17 +661,59 @@ mod tests {
         );
     }
 
+    /// The answer of the probe for a captured `GET` of `url` behind a proxy.
+    async fn probed(url: String) -> (bool, String) {
+        let ctx = ToolContext::for_tests();
+        let request = rever_core::traffic::RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some(url),
+            method: Some("GET".to_owned()),
+            response_headers: Some([("Via".to_owned(), "1.1 proxy".to_owned())].into()),
+            ..Default::default()
+        };
+        ctx.traffic.lock().unwrap().upsert(request, 1);
+        let result = HttpSmugglingProbe
+            .call(&ctx, json!({ "requestId": "r" }))
+            .await;
+        let rever_tools_api::utils::Content::Text { text } =
+            result.content.into_iter().next().unwrap();
+        (result.is_error, text)
+    }
+
+    #[tokio::test]
+    async fn a_technique_that_ran_is_told_next_to_one_that_did_not() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The site is gone after the three requests of the first technique.
+        std::thread::spawn(move || {
+            let mut open = Some(listener);
+            for left in (0..3).rev() {
+                let (mut socket, _) = open.as_ref().unwrap().accept().unwrap();
+                if left == 0 {
+                    open = None;
+                }
+                let _ = socket.read(&mut [0u8; 2048]);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let (is_error, text) = probed(format!("http://127.0.0.1:{port}/x")).await;
+        assert!(
+            is_error && text.starts_with("TE.CL was not tested. "),
+            "{text}"
+        );
+        assert!(text.contains("CL.TE ran with ["), "{text}");
+    }
+
     #[tokio::test]
     async fn a_probe_whose_requests_were_held_is_not_tested_and_not_clean() {
         use std::io::{Read as _, Write as _};
         use std::sync::{Arc, Mutex};
 
-        use rever_core::traffic::RequestPatch;
         use rever_scope::fence::{
             OwnSiteScan, clear_owned_hosts, judge_tools, set_own_site_scan, set_owned_hosts,
         };
         use rever_scope::own_send::NOT_SENT;
-        use rever_tools_api::utils::Content;
 
         // A name of this computer that no rule takes for one: `localhost`, written out to
         // the root. The probe connects to the first address of a name, as `bind` does.
@@ -681,21 +732,10 @@ mod tests {
                 let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
-        let ctx = ToolContext::for_tests();
-        let request = RequestPatch {
-            request_id: "r".to_owned(),
-            url: Some(format!("http://localhost.:{port}/x")),
-            method: Some("GET".to_owned()),
-            response_headers: Some([("Via".to_owned(), "1.1 proxy".to_owned())].into()),
-            ..Default::default()
-        };
-        ctx.traffic.lock().unwrap().upsert(request, 1);
         let probe = async || {
-            let args = json!({ "requestId": "r" });
-            let result = HttpSmugglingProbe.call(&ctx, args).await;
-            let Content::Text { text } = result.content.into_iter().next().unwrap();
+            let (is_error, text) = probed(format!("http://localhost.:{port}/x")).await;
             let methods = std::mem::take(&mut *methods.lock().unwrap());
-            (result.is_error, text, methods)
+            (is_error, text, methods)
         };
 
         set_owned_hosts(&["localhost"]);

@@ -133,6 +133,9 @@ pub struct RepeaterRequestSpec {
     pub headers: Headers,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// `body` is the base64 of a body that is no text, and goes out as its bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_base64: bool,
 }
 
 /// The answer of `repeater:send-raw`. A send that never got a response has status 0
@@ -149,6 +152,9 @@ pub struct RepeaterResponse {
     pub time_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The tab it was sent from, as `t3 shop.test`, when a page sent it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -160,15 +166,30 @@ pub struct HistoryEntry {
     pub ts: u64,
 }
 
+/// What the capture knows of the page that sent a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Source {
+    /// The number of its tab, the `3` of `t3`.
+    pub tab: Option<u32>,
+    /// The origin of the page, where that is known and need not be the one of the request.
+    pub page: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct RepeaterStore {
     active: Option<RepeaterRequestSpec>,
     source_request_id: Option<String>,
     source_label: Option<String>,
+    source: Option<Source>,
+    /// Why the loaded request came without its body: the capture has a part of it at most.
+    /// It is not sent like that. A body the user enters takes its place.
+    body_missing: Option<String>,
     // Bumped on every load_from_traffic so the UI can reliably switch to the
     // Repeater panel even when the SAME request is re-sent (source_request_id
     // would be unchanged and would not trigger a reaction on its own).
     load_nonce: u64,
+    /// The load whose request is on its way.
+    sending: u64,
     history: Vec<HistoryEntry>,
     loading: bool,
     error: Option<String>,
@@ -202,6 +223,29 @@ impl RepeaterStore {
         self.source_label.as_deref()
     }
 
+    /// Where the loaded request came from. `None` for one that no page sent: it was typed.
+    pub fn source(&self) -> Option<&Source> {
+        self.source.as_ref()
+    }
+
+    /// The host's word on where the request it just loaded came from.
+    pub fn set_source(&mut self, source: Option<Source>) {
+        self.source = source;
+    }
+
+    /// Why the loaded request waits for a body, while it does: the capture did not keep its
+    /// own whole.
+    pub fn missing_body(&self) -> Option<&str> {
+        let method = self.active.as_ref()?.method.as_str();
+        let why = self.body_missing.as_deref();
+        why.filter(|_| !matches!(method, "GET" | "HEAD"))
+    }
+
+    /// Whether the body is not the one the page sent, and waits for one.
+    pub fn body_cut(&self) -> bool {
+        self.missing_body().is_some()
+    }
+
     pub fn load_nonce(&self) -> u64 {
         self.load_nonce
     }
@@ -225,6 +269,8 @@ impl RepeaterStore {
             self.error = Some("request not found".to_owned());
             return;
         };
+        let whole = stored.check_body_is_whole();
+        let body = stored.request_post_data.clone().filter(|_| whole.is_ok());
         self.active = Some(RepeaterRequestSpec {
             url: stored.url.clone(),
             method: if stored.method.is_empty() {
@@ -233,8 +279,11 @@ impl RepeaterStore {
                 stored.method.clone()
             },
             headers: stored.request_headers.iter().flatten().collect(),
-            body: stored.request_post_data.clone(),
+            body_base64: body.is_some() && stored.request_post_data_base64 == Some(true),
+            body,
         });
+        self.body_missing = whole.err();
+        self.source = None;
         self.source_request_id = Some(request_id.to_owned());
         self.source_label = Some(format!("{} {}", stored.method, stored.url));
         self.load_nonce += 1;
@@ -243,6 +292,9 @@ impl RepeaterStore {
     }
 
     pub fn set_active(&mut self, request: RepeaterRequestSpec) {
+        if request.body.is_some() {
+            self.body_missing = None;
+        }
         self.active = Some(request);
     }
 
@@ -250,6 +302,8 @@ impl RepeaterStore {
     /// is what the toolbar shows as its source.
     pub fn load_request(&mut self, request: RepeaterRequestSpec, label: &str) {
         self.active = Some(request);
+        self.body_missing = None;
+        self.source = None;
         self.source_request_id = None;
         self.source_label = Some(label.to_owned());
         self.load_nonce += 1;
@@ -258,16 +312,24 @@ impl RepeaterStore {
     }
 
     /// The first half of `send`: the request to hand to `repeater:send-raw`, or nothing
-    /// when no request is loaded. Pass the same request to [`Self::finish_send`], so the
+    /// when no request is loaded, or when its body is missing, which [`Self::error`] then
+    /// says. Pass the same request to [`Self::finish_send`], so the
     /// history shows what was sent even if the editor moved on meanwhile.
     pub fn begin_send(&mut self) -> Option<RepeaterRequestSpec> {
         let active = self.active.clone()?;
+        if let Some(why) = self.missing_body().map(str::to_owned) {
+            self.error = Some(why);
+            return None;
+        }
         self.loading = true;
+        self.sending = self.load_nonce;
         self.error = None;
         Some(active)
     }
 
-    /// The second half of `send`. `Err` is the IPC call itself failing (the `catch`).
+    /// The second half of `send`. `Err` is the IPC call itself failing (the `catch`). The
+    /// answer to a request that made place for another one is dropped: the history is of the
+    /// loaded one.
     pub fn finish_send(
         &mut self,
         request: RepeaterRequestSpec,
@@ -275,6 +337,9 @@ impl RepeaterStore {
         now_ms: u64,
     ) {
         self.loading = false;
+        if self.sending != self.load_nonce {
+            return;
+        }
         match result {
             Ok(response) => {
                 self.error = response.error.clone();
@@ -301,6 +366,8 @@ impl RepeaterStore {
     /// Unloads the request. `loading` and the load counter stay as they are.
     pub fn clear(&mut self) {
         self.active = None;
+        self.body_missing = None;
+        self.source = None;
         self.source_request_id = None;
         self.source_label = None;
         self.history.clear();
@@ -429,6 +496,7 @@ mod tests {
             method: "GET".into(),
             headers: [("accept", "*/*")].into_iter().collect(),
             body: None,
+            body_base64: false,
         };
         assert_eq!(
             serde_json::to_value(&spec).unwrap(),
@@ -519,6 +587,91 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_body_is_loaded_as_base64() {
+        let mut request = stored("POST", "https://a.test/");
+        request.request_post_data = Some("iVD/".to_owned());
+        request.request_post_data_base64 = Some(true);
+        let mut store = RepeaterStore::new();
+        store.load_from_traffic("r1", Some(&request));
+        let active = store.active().unwrap();
+        assert_eq!(
+            (active.body.as_deref(), active.body_base64),
+            (Some("iVD/"), true)
+        );
+        let sent = serde_json::to_value(active).unwrap();
+        assert_eq!(sent["bodyBase64"], true);
+    }
+
+    /// The capture cut the body, or emptied it to stay within its memory: a send would be
+    /// another request.
+    #[test]
+    fn a_request_whose_body_was_not_kept_whole_waits_for_one() {
+        for kept in [Some("{\"a\":1,\"b\":".to_owned()), None] {
+            let mut request = stored("PUT", "https://a.test/items/7");
+            request.request_post_data = kept;
+            request.request_post_data_truncated = Some(true);
+            let mut store = RepeaterStore::new();
+            store.load_from_traffic("r1", Some(&request));
+            assert_eq!(store.active().unwrap().body, None);
+            assert!(store.missing_body().is_some() && store.error().is_none());
+            assert_eq!(store.begin_send(), None);
+            assert!(!store.loading());
+            assert!(store.error().unwrap().contains("was not kept whole"));
+
+            // Another edit brings no body back. One the user enters is theirs.
+            let mut edited = store.active().unwrap().clone();
+            edited.url = "https://a.test/items/8".into();
+            store.set_active(edited.clone());
+            assert_eq!(store.begin_send(), None);
+            edited.body = Some("{}".into());
+            store.set_active(edited.clone());
+            assert_eq!(store.missing_body(), None);
+            assert_eq!(store.begin_send(), Some(edited));
+        }
+        // Sent as a GET it has none to miss.
+        let mut request = stored("POST", "https://a.test/");
+        request.request_post_data_truncated = Some(true);
+        let mut store = RepeaterStore::new();
+        store.load_from_traffic("r1", Some(&request));
+        let mut edited = store.active().unwrap().clone();
+        edited.method = "GET".into();
+        store.set_active(edited);
+        assert!(store.begin_send().is_some());
+        // The next request is judged on its own.
+        store.load_from_traffic("r2", Some(&stored("POST", "https://a.test/")));
+        assert!(store.begin_send().is_some());
+    }
+
+    #[test]
+    fn the_source_of_a_request_goes_with_the_request() {
+        let mut store = loaded();
+        let source = Source {
+            tab: Some(3),
+            page: Some("https://a.test".into()),
+        };
+        assert_eq!(store.source(), None);
+        store.set_source(Some(source.clone()));
+        assert_eq!(store.source(), Some(&source));
+        store.load_from_traffic("r2", Some(&stored("GET", "https://a.test/")));
+        assert_eq!(store.source(), None);
+        store.set_source(Some(source));
+        store.load_request(RepeaterRequestSpec::default(), "GET /saved");
+        assert_eq!(store.source(), None);
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_another_load_is_not_shown_as_of_that_one() {
+        let mut store = loaded();
+        let sent = store.begin_send().unwrap();
+        store.load_from_traffic("r2", Some(&stored("GET", "https://b.test/")));
+        store.finish_send(sent, Ok(response(200)), 1);
+        assert!(store.history().is_empty() && !store.loading());
+        let sent = store.begin_send().unwrap();
+        store.finish_send(sent, Ok(response(204)), 2);
+        assert_eq!(store.history()[0].request.url, "https://b.test/");
+    }
+
+    #[test]
     fn empty_method_becomes_get_but_source_label_stays_as_received() {
         let mut store = RepeaterStore::new();
         let mut request = stored("", "https://a.test/");
@@ -530,6 +683,32 @@ mod tests {
         assert!(active.headers.is_empty());
         assert_eq!(active.body, None);
         assert_eq!(store.source_label(), Some(" https://a.test/"));
+    }
+
+    #[test]
+    fn a_body_the_store_cut_is_marked_for_as_long_as_the_request_is_loaded() {
+        let whole = stored("POST", "https://a.test/");
+        let mut left_out = whole.clone();
+        (
+            left_out.request_post_data,
+            left_out.request_post_data_truncated,
+        ) = (None, Some(true));
+        let mut store = RepeaterStore::new();
+        store.load_from_traffic("r1", Some(&left_out));
+        assert!(store.body_cut());
+        // An edit does not bring the rest back.
+        let mut edited = store.active().unwrap().clone();
+        edited.method = "PUT".into();
+        store.set_active(edited);
+        assert!(store.body_cut());
+        store.load_from_traffic("r2", Some(&whole));
+        assert!(!store.body_cut());
+        store.load_from_traffic("r1", Some(&left_out));
+        store.load_request(RepeaterRequestSpec::default(), "saved");
+        assert!(!store.body_cut());
+        store.load_from_traffic("r1", Some(&left_out));
+        store.clear();
+        assert!(!store.body_cut());
     }
 
     #[test]

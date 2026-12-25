@@ -119,9 +119,8 @@ impl Browser {
     /// The preedit a `contenteditable` withholds, drawn at its caret (see
     /// [`preedit_box`]).
     pub(super) fn preedit_overlay(&self, theme: &Theme) -> Option<AnyElement> {
-        let (text, caret) = self
-            .preedit
-            .shown(self.composing.as_deref(), self.engine.ime_is_form_control())?;
+        let form = self.engine.ime_is_form_control(self.active_id());
+        let (text, caret) = self.preedit.shown(self.composing.as_deref(), form)?;
         let bounds = self.page_bounds.get();
         let zoom = self.engine.page_zoom(self.active_id());
         Some(preedit_box(text, caret, bounds, self.mobile, zoom, theme)?.into_any_element())
@@ -130,10 +129,8 @@ impl Browser {
     /// The input method marked text: a `contenteditable` cannot show what is being
     /// composed, so ask the page where its caret is and draw the preedit there.
     pub(super) fn locate_preedit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(asked) = self
-            .preedit
-            .marked(self.engine.ime_is_form_control(), self.composing.as_deref())
-        else {
+        let form = self.engine.ime_is_form_control(self.active_id());
+        let Some(asked) = self.preedit.marked(form, self.composing.as_deref()) else {
             return self.hide_preedit(cx);
         };
         let (answer, answered) = oneshot::channel();

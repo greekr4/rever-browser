@@ -1,5 +1,6 @@
-//! Port of `src/shared/endpoint-template.ts` — folds id-like path segments so
-//! requests to the same endpoint group together.
+//! Port of `src/shared/endpoint-template.ts` — folds id-like path segments, for the pages
+//! a scan explores and the findings it compares. What counts as one endpoint is asked of
+//! [`rever_core::endpoint_path`], which takes `KIT-1` and `u6` for ids too.
 
 use std::borrow::Cow;
 

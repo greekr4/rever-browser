@@ -28,8 +28,8 @@ fn create() -> Workflow {
 pub fn kind() -> WorkflowKind {
     WorkflowKind {
         id: "pipeline",
-        label: "Pipeline",
-        description: "A branch-aware flow of tool calls with if/then/else conditions.",
+        label: "workflow.kind.pipeline",
+        description: "workflow.kind.pipeline.hint",
         create,
         editor: pipeline_editor::open,
         action_label: None,
@@ -56,7 +56,7 @@ mod tests {
     fn list_has_no_action_button() {
         let kind = kind();
         assert_eq!(kind.id, "pipeline");
-        assert_eq!(kind.label, "Pipeline");
+        assert_eq!(kind.label, "workflow.kind.pipeline");
         assert_eq!(kind.action_label, None);
         assert!(kind.action.is_none());
     }

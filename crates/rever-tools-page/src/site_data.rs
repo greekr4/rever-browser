@@ -17,18 +17,15 @@ use std::time::{Duration, Instant};
 
 use rever_core::approval::ORIGIN_LIMIT;
 use rever_tools_api::caller::is_external;
-use rever_tools_api::handoff::{Approval, ApprovalDetail, ControlState};
+use rever_tools_api::handoff::{APPROVAL_TIMEOUT, Approval, ApprovalDetail, approval_tab};
 use rever_tools_api::tool::{Cookie, OriginStorage, TabInfo, ToolContext, ToolDef};
 use serde_json::json;
 use url::Url;
 
 use crate::{Args, schema};
 
-/// How long the owner has to answer the pill.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// How long a Deny keeps the tool from asking again about the same site.
-const DENY_HOLD: Duration = Duration::from_secs(300);
+pub(crate) const DENY_HOLD: Duration = Duration::from_secs(300);
 
 /// How long an unanswered question does: the owner may have been away.
 const TIMEOUT_HOLD: Duration = Duration::from_secs(120);
@@ -135,16 +132,6 @@ fn parent_domain<'a>(host: &str, cookie: &'a Cookie) -> Option<&'a str> {
     (!domain.eq_ignore_ascii_case(host)).then_some(domain)
 }
 
-/// The tab the owner is asked on: the one they are looking at. The question names
-/// the site below it, so any visible tab will do; a background tab never shows the
-/// pill. Not a tab the owner stopped the agent in.
-fn approval_tab(tabs: &[TabInfo]) -> Option<u32> {
-    tabs.iter()
-        .find(|tab| tab.active)
-        .filter(|tab| tab.control != Some(ControlState::Stopped))
-        .map(|tab| tab.number)
-}
-
 fn count(count: usize, one: &str, many: &str) -> String {
     match count {
         1 => format!("1 {one}"),
@@ -210,11 +197,12 @@ async fn origin_cookies(
 }
 
 /// The path to set it from and the cookie that deletes `cookie`: same name, domain
-/// and path, already expired. A cookie whose domain is the host goes without a
-/// Domain attribute, so a `__Host-` cookie is accepted; the engine matches it by
-/// its domain all the same.
-pub fn expiry(host: &str, cookie: &Cookie) -> (String, Cookie) {
-    let domain = cookie.domain.trim_start_matches('.');
+/// and path, already expired. The domain stands as the engine keeps it, which tells
+/// `Example.com` from `example.com`. Only a `__Host-` cookie goes without one, or the
+/// engine takes none of that name.
+pub fn expiry(cookie: &Cookie) -> (String, Cookie) {
+    let prefix = cookie.name.get(..7).unwrap_or_default();
+    let host_only = prefix.eq_ignore_ascii_case("__Host-");
     let path = if cookie.path.starts_with('/') {
         cookie.path.clone()
     } else {
@@ -222,10 +210,10 @@ pub fn expiry(host: &str, cookie: &Cookie) -> (String, Cookie) {
     };
     let expired = Cookie {
         name: cookie.name.clone(),
-        domain: if domain.eq_ignore_ascii_case(host) {
+        domain: if host_only {
             String::new()
         } else {
-            domain.to_owned()
+            cookie.domain.trim_start_matches('.').to_owned()
         },
         path: path.clone(),
         secure: cookie.secure,
@@ -337,7 +325,7 @@ async fn run(ctx: &ToolContext, args: &Args) -> Result<String, String> {
     }
 
     for cookie in &found {
-        let (path, expired) = expiry(&host, cookie);
+        let (path, expired) = expiry(cookie);
         // A failure shows in the count read back below.
         let _ = ctx
             .browser
@@ -403,6 +391,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use rever_tools_api::caller::as_external;
+    use rever_tools_api::handoff::ControlState;
     use rever_tools_api::tool::{BoxFuture, Browser, TabOwner, ToolContext};
     use serde_json::{Value, json};
 

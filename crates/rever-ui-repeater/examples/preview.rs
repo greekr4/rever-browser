@@ -15,7 +15,7 @@ use rever_core::traffic::{RequestPatch, StoredRequest, TrafficStore, WsDirection
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::{Theme, ThemeMode};
 use rever_ui_repeater::{
-    RepeaterPanel, RepeaterRequestSpec, RepeaterResponse, RepeaterSender, RepeaterStore,
+    RepeaterPanel, RepeaterRequestSpec, RepeaterResponse, RepeaterSender, RepeaterStore, Source,
     WsRepeaterPanel,
 };
 use rever_ui_websocket::{LiveSocket, SendOutcome, SendRequest, WsHost};
@@ -77,6 +77,7 @@ fn response(status: u32, status_text: &str, body: &str, time_ms: u64) -> Repeate
         body_byte_length: body.len() as u64,
         time_ms,
         error: None,
+        sent_from: Some("t3 api.exchange.test".into()),
     }
 }
 
@@ -86,9 +87,21 @@ const ORDER_BODY: &str = r#"{"id":"ord_9f2c","symbol":"BTC-KRW","side":"buy","st
 struct FakeSender;
 
 impl RepeaterSender for FakeSender {
-    fn send_raw(&self, _spec: RepeaterRequestSpec) -> Result<RepeaterResponse, String> {
+    fn send_raw(
+        &self,
+        _spec: RepeaterRequestSpec,
+        _: Option<&Source>,
+    ) -> Result<RepeaterResponse, String> {
         std::thread::sleep(Duration::from_millis(400));
         Ok(response(201, "Created", ORDER_BODY, 412))
+    }
+
+    fn sends_header(&self, name: &str) -> bool {
+        !["cookie", "origin"].contains(&name)
+    }
+
+    fn is_page(&self) -> bool {
+        true
     }
 }
 

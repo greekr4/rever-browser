@@ -306,6 +306,12 @@ impl Browser {
                     .gap(px(12.0))
                     .children(rows),
             )
+            .children(self.match_replace_kept.unread().into_iter().map(|name| {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_dim)
+                    .child(lang.t("kept.unread").replace("{name}", &name))
+            }))
             .child(
                 div()
                     .flex()

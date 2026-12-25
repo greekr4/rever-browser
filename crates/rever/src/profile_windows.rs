@@ -8,12 +8,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use rever_core::kept_file;
+use rever_core::kept_list::KeptList;
 use rever_tools_api::tool::Cookie;
 use rever_ui_setup::host::{BrowserProfile, ProfileKind};
 use rever_ui_setup::profiles::DEFAULT_PROFILE_ID;
-use rever_ui_state::tabs::{ProxyConfig, ProxyScheme};
+use rever_ui_state::tabs::{NEW_TAB_URL, ProxyConfig, ProxyScheme};
 use url::Url;
 
 /// The proxy of this window's process, as the engine takes it; empty for none.
@@ -23,8 +25,11 @@ pub(crate) const LABEL_ENV: &str = "REVER_WINDOW_LABEL";
 const EPHEMERAL_ENV: &str = "REVER_EPHEMERAL";
 const DATA_DIR_ENV: &str = "REVER_USER_DATA_DIR";
 
-/// Written by the launcher: the process that owns a window's data folder.
+/// Written by the launcher: its process, which owns a window's data folder, and when that
+/// started.
 const OWNER_FILE: &str = "owner.pid";
+/// Held by the app as long as it runs on a data folder.
+pub(crate) const INSTANCE_LOCK: &str = "rever-instance.lock";
 /// Written by a window that wants to start again with another proxy.
 const NEXT_PROXY_FILE: &str = "next-proxy";
 const EPHEMERAL_PREFIX: &str = "ephemeral-";
@@ -36,7 +41,7 @@ const PROFILES_FILE: &str = "profiles.json";
 /// A folder marked ephemeral is deleted once its window is gone.
 const LAUNCHER: &str = r#"
 dir=$REVER_USER_DATA_DIR
-mkdir -p "$dir" && echo $$ > "$dir/owner.pid"
+mkdir -p "$dir" && echo "$$ $(LC_ALL=C TZ=UTC0 ps -o lstart= -p $$)" > "$dir/owner.pid"
 while :; do
   "$@"
   [ -f "$dir/next-proxy" ] || break
@@ -109,19 +114,45 @@ pub(crate) fn engine_proxy() -> Option<String> {
     std::env::var(PROXY_ENV).ok().filter(|uri| !uri.is_empty())
 }
 
-fn alive(pid: &str) -> bool {
-    !pid.is_empty()
-        && pid.bytes().all(|byte| byte.is_ascii_digit())
-        && Command::new("kill")
-            .args(["-0", pid])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+/// When the process `pid` started, in the words of the launcher.
+fn started(pid: &str) -> Option<String> {
+    let ps = Command::new("ps")
+        .args(["-o", "lstart=", "-p", pid])
+        .envs([("LC_ALL", "C"), ("TZ", "UTC0")])
+        .output()
+        .ok()?;
+    let at = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+    (!at.is_empty()).then_some(at)
 }
 
-/// Whether a window is running on this data folder.
+/// Whether this process was started on the folder of a window whose launcher is still there,
+/// and not by it. That one starts the next app on the folder, or deletes it.
+pub(crate) fn is_anothers(folder: &Path) -> bool {
+    this_window().is_none() && has_launcher(folder)
+}
+
+/// Whether the launcher that opened this folder's window still waits for it. A process that
+/// got the launcher's number after a restart of the computer started at another time.
+fn has_launcher(folder: &Path) -> bool {
+    let owner = std::fs::read_to_string(folder.join(OWNER_FILE)).unwrap_or_default();
+    let owner = owner.trim().split_once(' ');
+    owner.is_some_and(|(pid, at)| started(pid).as_deref() == Some(at.trim()))
+}
+
+/// Whether an app runs on this data folder.
+fn is_locked(folder: &Path) -> bool {
+    std::fs::File::open(folder.join(INSTANCE_LOCK)).is_ok_and(|lock| {
+        matches!(
+            lock.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+/// Whether a window is running on this data folder. Its launcher is there also while the app
+/// starts, and the app also when somebody ended the launcher.
 pub(crate) fn is_open(folder: &Path) -> bool {
-    std::fs::read_to_string(folder.join(OWNER_FILE)).is_ok_and(|pid| alive(pid.trim()))
+    has_launcher(folder) || is_locked(folder)
 }
 
 /// A window to open: a process of this app on its own data folder.
@@ -137,12 +168,13 @@ pub(crate) struct WindowSpec {
 
 fn launch(app: &Path, spec: &WindowSpec) -> Command {
     let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(LAUNCHER).arg("sh").arg(app);
+    // A window that is given no address opens what it left open. A blank tab is none: it
+    // would be one more beside those tabs.
+    if spec.url != NEW_TAB_URL {
+        command.arg(&spec.url);
+    }
     command
-        .arg("-c")
-        .arg(LAUNCHER)
-        .arg("sh")
-        .arg(app)
-        .arg(&spec.url)
         .env(DATA_DIR_ENV, &spec.folder)
         .env(PROXY_ENV, spec.proxy.as_deref().unwrap_or_default())
         .env(EPHEMERAL_ENV, if spec.ephemeral { "1" } else { "" })
@@ -175,7 +207,7 @@ pub(crate) fn open_window(app: &Path, spec: &WindowSpec) -> Result<(), String> {
 /// Ask the launcher to start this window again with another proxy (`None`: without
 /// one). The caller quits the app; its tabs come back from its own storage.
 pub(crate) fn restart_with_proxy(folder: &Path, proxy: Option<&str>) -> Result<(), String> {
-    if !is_open(folder) {
+    if !has_launcher(folder) {
         return Err("this window cannot change its proxy: open a proxy window".to_owned());
     }
     let file = folder.join(NEXT_PROXY_FILE);
@@ -213,7 +245,9 @@ pub(crate) fn sweep_ephemeral(profiles_dir: &Path) {
 }
 
 /// Cookies brought from another browser for a profile whose window is not open yet:
-/// each process has its own jar, so the window takes them in when it starts.
+/// each process has its own jar, so the window takes them in when it starts. Servo writes
+/// the jar only when it ends, so the file stays until then ([`jar_is_written`]): a window
+/// that crashed takes them in again.
 const HANDOFF_FILE: &str = "import-cookies.json";
 
 pub(crate) fn leave_cookies(folder: &Path, cookies: &[Cookie]) -> Result<(), String> {
@@ -224,29 +258,23 @@ pub(crate) fn leave_cookies(folder: &Path, cookies: &[Cookie]) -> Result<(), Str
                 "name": cookie.name, "value": cookie.value, "domain": cookie.domain,
                 "path": cookie.path, "expires": cookie.expires,
                 "httpOnly": cookie.http_only, "secure": cookie.secure,
+                "sameSite": cookie.same_site,
             })
         })
         .collect();
-    let file = folder.join(HANDOFF_FILE);
-    std::fs::create_dir_all(folder)
-        .and_then(|()| std::fs::write(&file, serde_json::Value::from(rows).to_string()))
-        .map_err(|error| format!("the cookies were not handed over: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    let bytes = serde_json::Value::from(rows).to_string();
+    kept_file::save_private(&folder.join(HANDOFF_FILE), bytes.as_bytes(), false)
+        .map(drop)
+        .map_err(|error| format!("the cookies were not handed over: {error}"))
 }
 
-/// The cookies left for this window, if any; the file is gone once they are read.
-pub(crate) fn take_cookies(folder: &Path) -> Vec<Cookie> {
-    let file = folder.join(HANDOFF_FILE);
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Vec::new();
-    };
-    let _ = std::fs::remove_file(&file);
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
+/// The cookies left for this window, if any.
+pub(crate) fn left_cookies(folder: &Path) -> Vec<Cookie> {
+    let rows: Vec<serde_json::Value> = kept_file::read_json(&folder.join(HANDOFF_FILE))
+        .inspect_err(|error| eprintln!("rever: {HANDOFF_FILE}: {error}"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let text =
         |row: &serde_json::Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
     rows.iter()
@@ -258,15 +286,31 @@ pub(crate) fn take_cookies(folder: &Path) -> Vec<Cookie> {
             expires: row["expires"].as_f64(),
             http_only: row["httpOnly"].as_bool().unwrap_or(false),
             secure: row["secure"].as_bool().unwrap_or(false),
-            same_site: None,
+            same_site: row["sameSite"].as_str().map(str::to_owned),
         })
         .collect()
+}
+
+/// Servo, which was `started` for this window, ended and wrote its cookie `jar`. What was left
+/// for the window by then is in it, unless the jar is an older one that could not be written
+/// again. What came later was not read: it is for the next window.
+pub(crate) fn jar_is_written(jar: &Path, started: SystemTime) {
+    let Some(folder) = jar.parent().and_then(Path::parent) else {
+        return;
+    };
+    let left = folder.join(HANDOFF_FILE);
+    let written = |file: &Path| file.metadata().and_then(|file| file.modified()).ok();
+    if written(&left).is_some_and(|at| at <= started) && written(jar) >= Some(started) {
+        let _ = std::fs::remove_file(left);
+    }
 }
 
 /// The named profiles: the saved ones, and the incognito ones of this run.
 pub(crate) struct Profiles {
     base: PathBuf,
     saved: Vec<BrowserProfile>,
+    /// The entries of the saved list that cannot be read. Their folders stay too.
+    kept: KeptList,
     incognito: Vec<BrowserProfile>,
     /// The list is there and could not be read: the first save gives it another name.
     unreadable: bool,
@@ -277,12 +321,17 @@ pub(crate) struct Profiles {
 impl Profiles {
     /// `base` is the data folder of the app's first window.
     pub(crate) fn load(base: &Path) -> Self {
-        let saved = kept_file::read_json(&base.join(PROFILES_FILE))
+        let saved = kept_file::read_json::<Vec<serde_json::Value>>(&base.join(PROFILES_FILE))
             .inspect_err(|error| eprintln!("rever: {PROFILES_FILE}: {error}"));
         let unreadable = saved.is_err();
+        let (saved, kept) = KeptList::read(saved.ok().flatten().unwrap_or_default());
+        for name in kept.unread() {
+            eprintln!("rever: {PROFILES_FILE}: the profile {name} cannot be read");
+        }
         Self {
             base: base.to_owned(),
-            saved: saved.ok().flatten().unwrap_or_default(),
+            saved,
+            kept,
             incognito: Vec::new(),
             unreadable,
             untold: unreadable.then(|| PROFILES_FILE.to_owned()),
@@ -317,7 +366,7 @@ impl Profiles {
     fn save(&mut self) -> Result<(), String> {
         let file = self.base.join(PROFILES_FILE);
         let mut write = || -> std::io::Result<()> {
-            let bytes = serde_json::to_vec_pretty(&self.saved)?;
+            let bytes = serde_json::to_vec_pretty(&self.kept.write(&self.saved)?)?;
             if let Some(aside) = kept_file::save(&file, &bytes, self.unreadable)? {
                 self.untold = Some(aside);
             }
@@ -396,6 +445,19 @@ impl Profiles {
     }
 }
 
+/// The launcher's mark for a process of this number that started at `at`.
+#[cfg(test)]
+fn mark(folder: &Path, pid: u32, at: &str) {
+    std::fs::write(folder.join(OWNER_FILE), format!("{pid} {at}\n")).unwrap();
+}
+
+/// The mark of a launcher that is there: this process stands in for it.
+#[cfg(test)]
+pub(crate) fn mark_open(folder: &Path) {
+    let pid = std::process::id();
+    mark(folder, pid, &started(&pid.to_string()).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,12 +481,13 @@ mod tests {
         dir
     }
 
-    /// The pid of a process that has ended.
-    fn dead_pid() -> String {
-        let mut child = Command::new("true").spawn().unwrap();
-        let pid = child.id().to_string();
+    /// The mark of a launcher that has ended.
+    fn mark_ended(folder: &Path) {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let at = started(&child.id().to_string()).unwrap();
+        child.kill().unwrap();
         child.wait().unwrap();
-        pid
+        mark(folder, child.id(), &at);
     }
 
     #[test]
@@ -477,6 +540,38 @@ mod tests {
 
     // The next new profile once wrote over the whole list, and the folders of the others
     // with their logins had no entry any more.
+    /// One profile of a newer version once took every other one out of the menu.
+    #[test]
+    fn a_profile_that_cannot_be_read_stays_in_the_list_and_the_others_open() {
+        let base = scratch("kept-profile");
+        let work = Profiles::load(&base)
+            .create("Work", ProfileKind::Persistent, None, 1)
+            .unwrap();
+        let file = base.join(PROFILES_FILE);
+        let list = |file: &Path| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+        };
+        let newer = serde_json::json!({ "id": "p9", "name": "Tor", "kind": "onion" });
+        let mut saved = list(&file);
+        saved.as_array_mut().unwrap().insert(0, newer.clone());
+        std::fs::write(&file, saved.to_string()).unwrap();
+
+        let mut profiles = Profiles::load(&base);
+        assert_eq!(profiles.take_untold(), None);
+        assert!(profiles.list().contains(&work));
+        profiles
+            .create("Home", ProfileKind::Persistent, None, 2)
+            .unwrap();
+        profiles.remove(&work.id).unwrap();
+        let left = list(&file);
+        assert_eq!(
+            (&left[0], &left[1]["name"]),
+            (&newer, &serde_json::json!("Home"))
+        );
+        assert_eq!(left.as_array().map(Vec::len), Some(2));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn a_broken_profile_list_gets_another_name_before_the_first_save() {
         const BROKEN: &str = r#"[{"id":"p1","name":"Work","kind":"persi"#;
@@ -555,7 +650,7 @@ mod tests {
             .unwrap();
         let folder = profiles.folder(&work).unwrap();
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(OWNER_FILE), std::process::id().to_string()).unwrap();
+        mark_open(&folder);
 
         assert!(profiles.remove(&work.id).is_err());
         assert!(folder.exists());
@@ -563,14 +658,74 @@ mod tests {
     }
 
     #[test]
-    fn folder_counts_as_open_only_while_owner_process_is_alive() {
+    fn folder_counts_as_open_only_while_its_launcher_is_there() {
         let folder = scratch("open");
         assert!(!is_open(&folder));
-        std::fs::write(folder.join(OWNER_FILE), std::process::id().to_string()).unwrap();
+        mark_open(&folder);
         assert!(is_open(&folder));
-        std::fs::write(folder.join(OWNER_FILE), dead_pid()).unwrap();
+        mark_ended(&folder);
+        assert!(!is_open(&folder));
+        // The number of the launcher belongs to another process now: this one.
+        mark(&folder, std::process::id(), "Thu Jan  1 00:00:00 1970");
+        assert!(!is_open(&folder));
+        // The mark of an earlier version says only the number.
+        let pid = std::process::id().to_string();
+        std::fs::write(folder.join(OWNER_FILE), pid).unwrap();
         assert!(!is_open(&folder));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // Somebody ended the launcher, and the window is still there: a second one, or deleting
+    // the profile, would take the folder away under it.
+    #[test]
+    fn folder_counts_as_open_while_an_app_holds_its_lock() {
+        let base = scratch("locked");
+        let mut profiles = Profiles::load(&base);
+        let work = profiles
+            .create("Work", ProfileKind::Persistent, None, 1)
+            .unwrap();
+        let folder = profiles.folder(&work).unwrap();
+        let lock = crate::lock_data_dir(&folder).unwrap().unwrap();
+        assert!(is_open(&folder));
+        assert!(profiles.remove(&work.id).is_err());
+        // Without a launcher nothing would open the window again.
+        assert!(restart_with_proxy(&folder, None).is_err());
+        lock.unlock().unwrap();
+        assert!(!is_open(&folder));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_leaves_a_mark_that_is_known_again() {
+        let dir = scratch("mark");
+        let (folder, known) = (dir.join("p1"), dir.join("known"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = fake_app(&dir, &dir.join("runs.log"));
+        // It stays until the test has looked at the mark.
+        let script = format!(
+            "#!/bin/sh\nuntil [ -f '{}' ]; do sleep 0.05; done\n",
+            known.display()
+        );
+        std::fs::write(&app, script).unwrap();
+        let spec = WindowSpec {
+            folder: folder.clone(),
+            url: NEW_TAB_URL.to_owned(),
+            proxy: None,
+            ephemeral: false,
+            label: "Work".to_owned(),
+        };
+        let mut launcher = launch(&app, &spec).spawn().unwrap();
+        let waited = std::time::Instant::now();
+        while !is_open(&folder) && waited.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let open = is_open(&folder);
+        std::fs::write(&known, "").unwrap();
+        assert!(launcher.wait().unwrap().success());
+        assert!(open);
+        assert!(!is_open(&folder));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -584,8 +739,8 @@ mod tests {
         for folder in [&stale, &live, &saved] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        std::fs::write(stale.join(OWNER_FILE), dead_pid()).unwrap();
-        std::fs::write(live.join(OWNER_FILE), std::process::id().to_string()).unwrap();
+        mark_ended(&stale);
+        mark_open(&live);
 
         sweep_ephemeral(&dir);
 
@@ -660,23 +815,73 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // A profile's window got `about:blank` as its address. It opened that alone and saved it
+    // over the tabs it had left open.
+    #[cfg(unix)]
     #[test]
-    fn handed_off_cookies_are_read_back_unchanged_only_once() {
+    fn a_window_that_is_to_open_a_blank_tab_gets_no_address() {
+        let dir = scratch("no-address");
+        let log = dir.join("runs.log");
+        std::fs::write(format!("{}.again", log.display()), "").unwrap();
+        let app = fake_app(&dir, &log);
+        let spec = WindowSpec {
+            folder: dir.join("p1"),
+            url: NEW_TAB_URL.to_owned(),
+            proxy: None,
+            ephemeral: false,
+            label: "Work".to_owned(),
+        };
+
+        assert!(launch(&app, &spec).status().unwrap().success());
+
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "|\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handed_off_cookies_are_there_until_the_jar_is_written() {
         let folder = scratch("handoff");
-        let cookie = Cookie {
-            name: "sid".to_owned(),
+        let cookie = |name: &str, same_site: Option<&str>| Cookie {
+            name: name.to_owned(),
             value: "a=b; \"quoted\"".to_owned(),
             domain: ".a.test".to_owned(),
             path: "/".to_owned(),
             expires: Some(1_900_000_000.5),
             http_only: true,
             secure: true,
-            same_site: None,
+            same_site: same_site.map(str::to_owned),
         };
-        leave_cookies(&folder, std::slice::from_ref(&cookie)).unwrap();
+        let cookies = [cookie("sid", Some("Strict")), cookie("theme", None)];
+        let jar = folder.join("servo-profile").join("cookie_jar.json");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, "{}").unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let date = |at| {
+            let file = std::fs::File::options().write(true).open(&jar);
+            file.unwrap().set_modified(at).unwrap();
+        };
+        leave_cookies(&folder, &cookies).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let left = folder.join(HANDOFF_FILE).metadata().unwrap();
+            assert_eq!(left.permissions().mode() & 0o777, 0o600);
+        }
 
-        assert_eq!(take_cookies(&folder), [cookie]);
-        assert!(take_cookies(&folder).is_empty());
+        let now = SystemTime::now();
+        // The window crashed, or the disk was full when it ended: the next one needs them.
+        assert_eq!(left_cookies(&folder), cookies);
+        date(now - day);
+        jar_is_written(&jar, now);
+        assert_eq!(left_cookies(&folder), cookies);
+        // The window was open before they were there: it never read them.
+        date(now + day);
+        jar_is_written(&jar, now - day);
+        assert_eq!(left_cookies(&folder), cookies);
+
+        jar_is_written(&jar, now);
+        assert!(!folder.join(HANDOFF_FILE).exists());
+        assert!(left_cookies(&folder).is_empty());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -684,7 +889,7 @@ mod tests {
     fn window_launched_outside_launcher_cannot_restart_with_new_proxy() {
         let folder = scratch("norestart");
         assert!(restart_with_proxy(&folder, Some("http://a:1")).is_err());
-        std::fs::write(folder.join(OWNER_FILE), std::process::id().to_string()).unwrap();
+        mark_open(&folder);
         restart_with_proxy(&folder, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(folder.join(NEXT_PROXY_FILE)).unwrap(),

@@ -17,17 +17,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest, TrafficStore};
 use serde::{Deserialize, Serialize};
 
 pub use crate::grep_worker::GrepTimeoutError;
-use crate::grep_worker::{GREP_TIMEOUT_MS, RawMatch, Utf16Offsets, exec_all, exec_regex};
+use crate::grep_worker::{GREP_TIMEOUT_MS, Utf16Offsets, exec_all};
 use crate::{JS_SPACE_CLASS, utf16_len, utf16_prefix_len, utf16_suffix_start};
 
 #[derive(Clone, Debug, Default)]
 pub struct ScriptFilter {
     pub host: Option<String>,
-    pub limit: Option<usize>,
     pub min_size: Option<u64>,
     /// Keep what was captured while the user held the tab. Off by default, so a
     /// filter built with `..Default::default()` fails closed; only a caller inside
@@ -35,29 +34,55 @@ pub struct ScriptFilter {
     pub show_held: bool,
 }
 
-pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&'a StoredRequest> {
-    let limit = filter.limit.unwrap_or(50);
+/// Every script row of the capture the filter lets through, newest first, with a body or
+/// without.
+fn script_rows<'a>(
+    store: &'a TrafficStore,
+    filter: &ScriptFilter,
+) -> impl Iterator<Item = &'a StoredRequest> {
+    let show_held = filter.show_held;
     let rows = store.list(&ListFilter {
         method_or_type: Some("Script".into()),
         host: filter.host.clone(),
-        limit: Some(limit.max(50)),
+        limit: Some(MAX_ENTRIES),
         ..ListFilter::default()
     });
+    rows.into_iter().filter(move |r| show_held || !r.user_held)
+}
+
+/// The text of a script, if the store has one.
+fn text_of(r: &StoredRequest) -> Option<&str> {
+    let text = r.response_body.as_deref().filter(|text| !text.is_empty())?;
+    (r.response_body_base64 != Some(true)).then_some(text)
+}
+
+/// Every captured script with a text, largest first. A caller that shows only some of them
+/// cuts the list itself and can say how many it left out.
+pub fn list_scripts<'a>(store: &'a TrafficStore, filter: &ScriptFilter) -> Vec<&'a StoredRequest> {
     let min_size = filter.min_size.unwrap_or(0);
-    let mut sized: Vec<(usize, &StoredRequest)> = rows
-        .into_iter()
-        .filter(|r| filter.show_held || !r.user_held)
+    let mut sized: Vec<(usize, &StoredRequest)> = script_rows(store, filter)
         .filter_map(|r| {
-            let body = r.response_body.as_deref().filter(|b| !b.is_empty())?;
-            let len = utf16_len(body);
-            (r.response_body_base64 != Some(true)
-                && r.encoded_data_length.unwrap_or(len as u64) >= min_size)
-                .then_some((len, r))
+            let len = utf16_len(text_of(r)?);
+            (r.encoded_data_length.unwrap_or(len as u64) >= min_size).then_some((len, r))
         })
         .collect();
     // Stable, like Array.prototype.sort: equal sizes stay newest first.
     sized.sort_by_key(|(len, _)| Reverse(*len));
-    sized.into_iter().take(limit).map(|(_, r)| r).collect()
+    sized.into_iter().map(|(_, r)| r).collect()
+}
+
+/// How many captured scripts have no text to look into: the body is still loading, was not
+/// kept, is binary or empty (an answer 304 has none).
+pub fn scripts_without_text(store: &TrafficStore, filter: &ScriptFilter) -> usize {
+    script_rows(store, filter)
+        .filter(|r| text_of(r).is_none())
+        .count()
+}
+
+/// Whether the store has only the start of this body: it keeps
+/// [`rever_core::traffic::MAX_BODY_CHARS`] of one.
+pub fn is_cut(r: &StoredRequest) -> bool {
+    r.response_body.is_some() && r.response_body_truncated == Some(true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -184,37 +209,45 @@ struct Assembler<'b, 'k> {
     // pattern that happens to look alike is not filtered.
     urls: bool,
     opts: GrepOptions,
-    seen: HashSet<(&'k str, usize)>,
-    out: Vec<GrepMatch>,
+    /// The texts of the 200 units the search is in.
+    seen: HashSet<&'k str>,
+    bucket: usize,
+    found: Found,
+}
+
+/// What a search found: the first matches, up to the limit, and how many come after them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub matches: Vec<GrepMatch>,
+    pub more: usize,
 }
 
 impl<'b, 'k> Assembler<'b, 'k> {
-    fn new(body: &'b str, regex: &Regex, opts: &GrepOptions) -> Self {
-        Self {
-            body,
-            urls: std::ptr::eq(regex, pattern_for_category(Category::Urls)),
-            opts: *opts,
-            seen: HashSet::new(),
-            out: Vec::new(),
-        }
-    }
-
     fn full(&self) -> bool {
-        self.out.len() >= self.opts.max
+        self.found.matches.len() >= self.opts.max
     }
 
     fn offer(&mut self, index: usize, byte_index: usize, text: &'k str) {
         if self.urls && URL_NOISE.is_match(text) {
             return;
         }
-        if !self.seen.insert((text, index / 200)) {
+        // Matches come in order, so a bucket that is left never comes back.
+        if self.bucket != index / 200 {
+            self.bucket = index / 200;
+            self.seen.clear();
+        }
+        if !self.seen.insert(text) {
+            return;
+        }
+        if self.full() {
+            self.found.more += 1;
             return;
         }
         let before = self.body.get(..byte_index).unwrap_or("");
         let start = utf16_suffix_start(before, self.opts.before);
         let end = byte_index + text.len();
         let end = end + utf16_prefix_len(self.body.get(end..).unwrap_or(""), self.opts.after);
-        self.out.push(GrepMatch {
+        self.found.matches.push(GrepMatch {
             offset: index,
             text: text.to_owned(),
             snippet: self.body.get(start..end).unwrap_or(text).to_owned(),
@@ -222,39 +255,51 @@ impl<'b, 'k> Assembler<'b, 'k> {
     }
 }
 
+fn is_urls(regex: &Regex) -> bool {
+    std::ptr::eq(regex, pattern_for_category(Category::Urls))
+}
+
+/// Offers every match to an [`Assembler`] until `stop`, which is asked before each one with
+/// whether the assembler is full.
+fn search(
+    body: &str,
+    regex: &Regex,
+    urls: bool,
+    opts: &GrepOptions,
+    mut stop: impl FnMut(bool) -> bool,
+) -> Found {
+    let mut assembler = Assembler {
+        body,
+        urls,
+        opts: *opts,
+        seen: HashSet::new(),
+        bucket: 0,
+        found: Found::default(),
+    };
+    let mut offsets = Utf16Offsets::new(body);
+    for m in exec_all(body, regex) {
+        if stop(assembler.full()) {
+            break;
+        }
+        if !m.is_empty() {
+            assembler.offer(offsets.at(m.start()), m.start(), m.as_str());
+        }
+    }
+    assembler.found
+}
+
+/// The first `opts.max` matches. It stops there and does not count what comes after.
 pub fn grep_body(body: &str, regex: &Regex, opts: &GrepOptions) -> Vec<GrepMatch> {
     // Over the size ceiling: empty result
     if too_large(body) {
         return Vec::new();
     }
-    let mut assembler = Assembler::new(body, regex, opts);
-    let mut offsets = Utf16Offsets::new(body);
-    for (attempt, m) in exec_all(body, regex).enumerate() {
-        if assembler.full() || attempt >= GREP_MAX_EXEC_ATTEMPTS {
-            break;
-        }
-        if m.is_empty() {
-            continue;
-        }
-        assembler.offer(offsets.at(m.start()), m.start(), m.as_str());
-    }
-    assembler.out
-}
-
-fn assemble_matches(
-    body: &str,
-    regex: &Regex,
-    raw: &[RawMatch],
-    opts: &GrepOptions,
-) -> Vec<GrepMatch> {
-    let mut assembler = Assembler::new(body, regex, opts);
-    for r in raw {
-        if assembler.full() {
-            break;
-        }
-        assembler.offer(r.index, r.byte_index, &r.text);
-    }
-    assembler.out
+    let mut attempts = 0;
+    let stop = |full| {
+        attempts += 1;
+        full || attempts > GREP_MAX_EXEC_ATTEMPTS
+    };
+    search(body, regex, is_urls(regex), opts, stop).matches
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,37 +350,22 @@ fn run_with_timeout<T: Send + 'static>(
         })
 }
 
-/// Run `regex` against `body` on a thread with a hard timeout. `max` caps the
-/// number of raw matches collected. Fails with `GrepError::Timeout` on overrun.
-/// The TypeScript defaults `timeout_ms` to `GREP_TIMEOUT_MS`.
-pub fn exec_regex_with_timeout(
-    body: &str,
-    regex: &Regex,
-    max: usize,
-    timeout_ms: u64,
-) -> Result<Vec<RawMatch>, GrepError> {
-    // The thread outlives this call on timeout, so it owns its inputs.
-    let (body, regex) = (body.to_owned(), regex.clone());
-    run_with_timeout(timeout_ms, move |cancelled| {
-        exec_regex(&body, &regex, max, cancelled)
-    })
-}
-
 /// Like grep_body, but runs the search on a thread with a wall-clock timeout so
-/// an agent-supplied pattern can't freeze the caller. Fails with
+/// an agent-supplied pattern can't freeze the caller, and goes on to the end of the
+/// body to count the matches after the first `opts.max`. Fails with
 /// `GrepError::Timeout` on overrun.
-pub fn grep_body_safe(
-    body: &str,
-    regex: &Regex,
-    opts: &GrepOptions,
-) -> Result<Vec<GrepMatch>, GrepError> {
+pub fn grep_body_safe(body: &str, regex: &Regex, opts: &GrepOptions) -> Result<Found, GrepError> {
     if too_large(body) {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
-    // Collect a generous multiple of the caller's limit so dedup still fills it.
-    let max = opts.max.saturating_mul(20).saturating_add(100);
-    let raw = exec_regex_with_timeout(body, regex, max, GREP_TIMEOUT_MS)?;
-    Ok(assemble_matches(body, regex, &raw, opts))
+    let urls = is_urls(regex);
+    // The thread outlives this call on timeout, so it owns its inputs.
+    let (body, regex, opts) = (body.to_owned(), regex.clone(), *opts);
+    run_with_timeout(GREP_TIMEOUT_MS, move |cancelled| {
+        search(&body, &regex, urls, &opts, |_| {
+            cancelled.load(Ordering::Relaxed)
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -560,8 +590,8 @@ mod tests {
             after: 2,
         };
         let safe = grep_body_safe(body, &re("TOKEN"), &opts).unwrap();
-        assert_eq!(safe, grep_body(body, &re("TOKEN"), &opts));
-        assert_eq!(safe.len(), 1);
+        assert_eq!(safe.matches, grep_body(body, &re("TOKEN"), &opts));
+        assert_eq!((safe.matches.len(), safe.more), (1, 0));
     }
 
     #[test]
@@ -596,7 +626,8 @@ mod tests {
             before: 0,
             after: 0,
         };
-        assert_eq!(grep_body_safe(&body, &re("(a+)+$"), &opts), Ok(vec![]));
+        let found = grep_body_safe(&body, &re("(a+)+$"), &opts);
+        assert_eq!(found, Ok(Found::default()));
     }
 
     // ── patternForCategory ──────────────────────────────────────────────────
@@ -711,13 +742,32 @@ mod tests {
     // ── not in the TypeScript suite ─────────────────────────────────────────
 
     #[test]
-    fn narrows_script_list_by_limit_and_host() {
+    fn a_large_script_is_listed_first_however_many_came_after_it() {
+        let mut store = script_store();
+        for n in 0..450 {
+            // The first one is an answer 304, which has no body.
+            let body = if n == 0 { "" } else { "x" };
+            store.upsert(
+                RequestPatch {
+                    request_id: format!("chunk-{n}"),
+                    url: Some(format!("https://a/chunk-{n}.js")),
+                    resource_type: Some("Script".into()),
+                    response_body: Some(body.into()),
+                    ..RequestPatch::default()
+                },
+                0,
+            );
+        }
+        let all = list_scripts(&store, &ScriptFilter::default());
+        assert_eq!(ids(&all[..2]), ["s2", "s1"]);
+        assert_eq!(all.len(), 452);
+        // The binary one, the one with no body and the empty one.
+        assert_eq!(scripts_without_text(&store, &ScriptFilter::default()), 3);
+    }
+
+    #[test]
+    fn narrows_script_list_by_host() {
         let store = script_store();
-        let limited = ScriptFilter {
-            limit: Some(1),
-            ..ScriptFilter::default()
-        };
-        assert_eq!(ids(&list_scripts(&store, &limited)), ["s2"]);
         let other_host = ScriptFilter {
             host: Some("b".into()),
             ..ScriptFilter::default()
@@ -817,16 +867,28 @@ mod tests {
         let body = "x".repeat(30_000);
         let opts = GrepOptions { max: 1000, ..OPTS };
         assert_eq!(grep_body(&body, &re("x"), &opts).len(), 50);
-        // The safe variant caps raw matches instead: max * 20 + 100.
+        // The safe variant goes to the end and counts what it does not show.
         let small = GrepOptions { max: 5, ..OPTS };
-        assert_eq!(grep_body_safe(&body, &re("x"), &small).unwrap().len(), 1);
+        let found = grep_body_safe(&body, &re("x"), &small).unwrap();
+        assert_eq!((found.matches.len(), found.more), (5, 145));
+    }
+
+    #[test]
+    fn an_address_after_hundreds_of_noise_hosts_is_found() {
+        let noise = r#""http://www.w3.org/2000/svg","#.repeat(300);
+        let body = format!(r#"{noise}"https://api.example.com/v1/sign""#);
+        let opts = GrepOptions { max: 1, ..OPTS };
+        let found = grep_body_safe(&body, pattern_for_category(Category::Urls), &opts).unwrap();
+        assert_eq!(found.matches[0].text, "https://api.example.com/v1/sign");
+        assert_eq!(found.more, 0);
     }
 
     #[test]
     fn returns_empty_result_when_body_over_10mb() {
         let body = format!("TOKEN{}", " ".repeat(GREP_BODY_MAX_BYTES));
         assert!(grep_body(&body, &re("TOKEN"), &OPTS).is_empty());
-        assert_eq!(grep_body_safe(&body, &re("TOKEN"), &OPTS), Ok(vec![]));
+        let found = grep_body_safe(&body, &re("TOKEN"), &OPTS);
+        assert_eq!(found, Ok(Found::default()));
         // The ceiling counts UTF-16 units: 4MB of Hangul is 12MB of bytes.
         let hangul = format!("TOKEN{}", "가".repeat(4 * 1024 * 1024));
         assert_eq!(grep_body(&hangul, &re("TOKEN"), &OPTS).len(), 1);
@@ -840,6 +902,7 @@ mod tests {
         assert!(
             grep_body_safe(body, pattern_for_category(Category::Urls), &OPTS)
                 .unwrap()
+                .matches
                 .is_empty()
         );
     }
@@ -942,9 +1005,9 @@ mod tests {
     }
 
     #[test]
-    fn timed_search_returns_raw_matches_up_to_max() {
-        let found = exec_regex_with_timeout("a a a a", &re("a"), 3, GREP_TIMEOUT_MS).unwrap();
-        assert_eq!(found.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 2, 4]);
+    fn a_search_that_is_told_to_stop_stops() {
+        let found = search("a a a", &re("a"), false, &OPTS, |_| true);
+        assert_eq!(found, Found::default());
     }
 
     #[test]

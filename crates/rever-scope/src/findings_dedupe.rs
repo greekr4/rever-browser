@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::findings_scope::{canonical_origin_key, origin_of};
 use crate::js_regex;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -107,6 +108,19 @@ fn host_path_of(text: &str) -> Option<String> {
     })
 }
 
+/// `key` of `f`, which names the `place` ([`host_path_of`]), with the site `f` was filed
+/// under: the entries of two sites never share a key, also when both name a path alone or
+/// the same foreign address. A place on that site says it already.
+fn of_site(f: &DedupableFinding, place: &str, key: String) -> String {
+    let filed = f.extra.get("origin").and_then(serde_json::Value::as_str);
+    let host = place.split('/').next().unwrap_or_default();
+    let named = origin_of(Some(&format!("https://{host}")));
+    match canonical_origin_key(filed) {
+        Some(site) if named.as_ref() != Some(&site) => format!("{key}|{site}"),
+        _ => key,
+    }
+}
+
 /// Identity of an endpoint finding: host + path of the first URL in the
 /// title/body (query stripped), or the first bare absolute path when no URL
 /// appears. None = no key (never deduped) — only 'endpoint' inventory entries
@@ -115,7 +129,8 @@ pub fn endpoint_key_of(f: &DedupableFinding) -> Option<String> {
     if f.category != "endpoint" {
         return None;
     }
-    host_path_of(&format!("{}\n{}", f.title, f.body))
+    let place = host_path_of(&format!("{}\n{}", f.title, f.body))?;
+    Some(of_site(f, &place, place.clone()))
 }
 
 // Class of a vuln claim, matched on title + tags. Order matters: specific
@@ -250,9 +265,11 @@ pub fn vuln_key_of(f: &DedupableFinding) -> Option<String> {
             .next()
             .filter(|h| !h.is_empty())
             .unwrap_or(&ep);
-        return Some(format!("vulnlike|{class}|{host}"));
+        return Some(of_site(f, &ep, format!("vulnlike|{class}|{host}")));
     }
-    Some(format!("vulnlike|{class}|{ep}|{}", vuln_param_of(&f.title)))
+    let param = vuln_param_of(&f.title);
+    let key = format!("vulnlike|{class}|{ep}|{param}");
+    Some(of_site(f, &ep, key))
 }
 
 fn dedup_key_of(f: &DedupableFinding) -> Option<String> {
@@ -284,6 +301,21 @@ fn js_length(s: &str) -> usize {
 /// Whether somebody proved the weakness of `f`. A note proves none.
 fn proven(f: &DedupableFinding) -> bool {
     matches!(f.status.as_str(), "validated" | "confirmed") && f.severity != "info"
+}
+
+/// How much the last "Check again" of `f` leaves standing. A finding that nobody checked
+/// again stands as the scan found it, which is more than one that was not found any more.
+fn left_standing(f: &DedupableFinding) -> u8 {
+    let Some(checked) = f.extra.get("checkedAgain") else {
+        return 1;
+    };
+    match checked["result"].as_str() {
+        Some("stillThere") => 4,
+        Some("sameSign") => 3,
+        Some("notFound") => 0,
+        // It could not be checked.
+        _ => 2,
+    }
 }
 
 /// Merge findings that share a key (endpoint inventory: host+path; vuln claims:
@@ -321,6 +353,15 @@ fn absorb_finding(prev: DedupableFinding, f: DedupableFinding) -> DedupableFindi
     primary.tags = tags;
     primary.evidence_ids = evidence_ids;
     primary.created_at = primary.created_at.min(absorbed.created_at);
+    // Together they never say less than one of them.
+    if left_standing(&absorbed) > left_standing(&primary) {
+        if let Some(checked) = absorbed.extra.get("checkedAgain") {
+            let checked = checked.clone();
+            primary.extra.insert("checkedAgain".to_owned(), checked);
+        } else {
+            primary.extra.shift_remove("checkedAgain");
+        }
+    }
     if !primary_outranks {
         // The status goes with the severity: a proven note does not prove what the other
         // one only guesses.
@@ -521,6 +562,35 @@ mod tests {
     fn uses_first_absolute_path_as_key_when_no_url() {
         let k = endpoint_key_of(&f("calc — 비인증 API (/api/comments)", "관측만"));
         assert_eq!(k.as_deref(), Some("/api/comments"));
+    }
+
+    #[test]
+    fn a_report_over_all_sites_merges_no_two_of_them() {
+        for (title, category) in [
+            ("GET /api/users", "endpoint"),
+            ("Next.js route (/api/users)", "endpoint"),
+            ("Calls https://cdn.test/v1/users", "endpoint"),
+            ("SQL injection in /api/users", "vuln"),
+            ("Open CORS on /api/users", "vuln"),
+            // Of the class that has one key for a whole host.
+            ("CORS answers the Origin https://evil.example", "vuln"),
+        ] {
+            let of = |id: &str, origin: &str| {
+                let mut found = f(title, "seen in the traffic");
+                found.id = id.to_owned();
+                found.category = category.to_owned();
+                found.extra.insert("origin".to_owned(), origin.into());
+                found
+            };
+            let list = vec![
+                of("1", "localhost:8099"),
+                of("2", "b.test"),
+                of("3", "127.0.0.1:8099"),
+            ];
+            let whole = merge_duplicates(list, |_, _, _| false);
+            let ids: Vec<&str> = whole.merged.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(ids, ["1", "2"], "{title}");
+        }
     }
 
     #[test]
@@ -1057,6 +1127,46 @@ mod tests {
         assert_eq!(raw, encoded);
     }
 
+    #[test]
+    fn a_merged_finding_never_says_less_than_one_of_its_parts() {
+        let checked = |id: &str, body: &str, result: Option<&str>| {
+            let mut found = f("GET /api/users", &format!("https://x.com/api/users {body}"));
+            found.id = id.to_owned();
+            if let Some(result) = result {
+                let said = serde_json::json!({ "result": result, "at": 1 });
+                found.extra.insert("checkedAgain".to_owned(), said);
+            }
+            found
+        };
+        // The one that leaves more standing comes first. Of the last two one was not checked.
+        let order = [
+            Some("stillThere"),
+            Some("sameSign"),
+            Some("signedOut"),
+            None,
+            Some("notFound"),
+        ];
+        let pairs = (0..order.len()).flat_map(|a| (0..order.len()).map(move |b| (a, b)));
+        for (a, b) in pairs {
+            let (first, second, whole) = (order[a], order[b], order[a.min(b)]);
+            // The one with the longer text leads.
+            for bodies in [
+                ["long ".repeat(9), String::new()],
+                [String::new(), "long ".repeat(9)],
+            ] {
+                let list = vec![
+                    checked("a", &bodies[0], first),
+                    checked("b", &bodies[1], second),
+                ];
+                let result = merge_duplicate_endpoints(list);
+                assert_eq!(result.merged.len(), 1);
+                let said = result.merged[0].extra.get("checkedAgain");
+                let said = said.and_then(|said| said["result"].as_str());
+                assert_eq!(said, whole, "{first:?} {second:?}");
+            }
+        }
+    }
+
     // ── Rust-only: the JSON shape that replaces the TypeScript generic ──────
 
     #[test]
@@ -1071,7 +1181,7 @@ mod tests {
             parse(serde_json::json!({
                 "id": "b", "title": "B", "body": "https://x.com/api/users", "category": "endpoint",
                 "severity": "low", "status": "candidate", "tags": [], "evidenceIds": [],
-                "createdAt": 10, "origin": "other"
+                "createdAt": 10, "origin": "x.com"
             })),
         ]
         .into_iter()

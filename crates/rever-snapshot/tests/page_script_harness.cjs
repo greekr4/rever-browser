@@ -56,11 +56,14 @@ class El {
     node.parentNode = this
     this.childNodes.push(node)
   }
-  get children() { return this.childNodes.filter((n) => n.nodeType === 1) }
-  get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null }
+  get children() { return real(this).childNodes.filter((n) => real(n).nodeType === 1) }
+  get parentElement() {
+    const parent = real(this).parentNode
+    return parent && real(parent).nodeType === 1 ? parent : null
+  }
   get ownerDocument() {
     let node = this
-    while (node && node.nodeType !== 9) node = node.parentNode || node.host
+    while (node && real(node).nodeType !== 9) node = real(node).parentNode || node.host
     return node
   }
   getAttribute(name) { return name in this.attrs ? this.attrs[name] : null }
@@ -74,18 +77,20 @@ class El {
   matches(selector) { return selector === ':disabled' && this.disabled === true }
   closest(selector) {
     const tags = selector.toUpperCase().split(',')
-    for (let p = this.parentElement; p; p = p.parentElement) if (tags.includes(p.tagName)) return p
+    for (let p = real(this).parentElement; p; p = real(p).parentElement) if (tags.includes(real(p).tagName)) return p
     return null
   }
   get textContent() {
-    return this.childNodes.map((n) => (n.nodeType === 3 ? n.data : n.textContent)).join('')
+    return real(this).childNodes.map((n) => (real(n).nodeType === 3 ? n.data : real(n).textContent)).join('')
   }
   contains(node) {
-    for (let p = node; p; p = p.parentNode) if (p === this) return true
+    for (let p = node; p; p = real(p).parentNode) if (p === this) return true
     return false
   }
   focus() { this.ownerDocument.activeElement = this }
   scrollIntoView() { this.scrolled = true }
+  querySelectorAll(selector) { return queryAll(this, selector) }
+  addEventListener(type, handler) { this.on = { ...this.on, [type]: handler } }
   dispatchEvent(event) {
     this.events.push(event.type)
     const handler = this.on && this.on[event.type]
@@ -98,14 +103,31 @@ class El {
   }
 }
 
-const el = (tag, spec, ...kids) => new El(tag, spec, kids)
+const el = (tag, spec, ...kids) => tag === 'form' ? formOf(new El(tag, spec, kids)) : new El(tag, spec, kids)
+
+// A form gives its field with that name before what it has itself, as in a browser. What it has
+// itself is on its prototype, and this file asks there.
+const OWN = Symbol('own')
+const real = (node) => (node && node[OWN]) || node
+function formOf(own) {
+  let parent = null
+  Object.defineProperty(own, 'parentNode', { get: () => parent, set(node) { parent = node } })
+  const form = Object.create(own, { [OWN]: { value: own } })
+  for (const field of own.childNodes.flatMap((kid) => [kid, ...(kid.childNodes || [])])) {
+    const name = field.attrs && field.attrs.name
+    if (name) Object.defineProperty(form, name, { get: () => field, set(value) { own[name] = value } })
+  }
+  for (const kid of own.childNodes) kid.parentNode = form
+  return form
+}
 
 // The CSS a stand-in document understands: tag, #id, .class and tag.class. Anything else
 // throws, as a browser does for a selector it cannot parse.
 function simpleMatch(node, selector) {
+  if (selector === '*') return true
   const m = /^([a-z][a-z0-9-]*)?(?:#([\w-]+))?(?:\.([\w-]+))?$/i.exec(selector)
   if (!m || selector === '') throw new Error('SyntaxError: not a valid selector')
-  if (m[1] && node.tagName !== m[1].toUpperCase()) return false
+  if (m[1] && real(node).tagName !== m[1].toUpperCase()) return false
   if (m[2] && node.attrs.id !== m[2]) return false
   if (m[3] && !String(node.attrs.class || '').split(/\s+/).includes(m[3])) return false
   return true
@@ -116,8 +138,8 @@ function queryAll(root, selector) {
   simpleMatch({ tagName: '', attrs: {} }, selector)
   const out = []
   const walk = (node) => {
-    for (const kid of node.nodeType === 9 ? [node.documentElement] : node.childNodes) {
-      if (kid.nodeType !== 1) continue
+    for (const kid of real(node).nodeType === 9 ? [node.documentElement] : real(node).childNodes) {
+      if (real(kid).nodeType !== 1) continue
       if (simpleMatch(kid, selector)) out.push(kid)
       walk(kid)
     }
@@ -181,14 +203,15 @@ function makeDocument(title, url, view, root) {
 function computedStyle(node) {
   const style = Object.assign({}, STYLE_DEFAULTS, node.style)
   if (!style.display) {
-    style.display = node.tagName === 'HEAD' ? 'none'
-      : INLINE.has(node.tagName) ? 'inline'
-      : INLINE_BLOCK.has(node.tagName) ? 'inline-block'
+    const tag = real(node).tagName
+    style.display = tag === 'HEAD' ? 'none'
+      : INLINE.has(tag) ? 'inline'
+      : INLINE_BLOCK.has(tag) ? 'inline-block'
       : 'block'
   }
   for (const key of Object.keys(INHERITED)) {
     let value
-    for (let p = node; p && value === undefined; p = p.parentNode || p.host) {
+    for (let p = node; p && value === undefined; p = real(p).parentNode || p.host) {
       value = p.style && p.style[key]
     }
     style[key] = value === undefined ? INHERITED[key] : value
@@ -791,7 +814,7 @@ globalThis.document = doc
     pasteValue: pasteBox.value,
     pasteDefault: put({ ref: 'r49' }, 'bc', { paste: true, guard: true }),
     pasteDefaultValue: plainPaste.value,
-    pasteDefaultEvents: plainPaste.events,
+    pasteDefaultEvents: plainPaste.events.slice(),
     notEditable: put({ ref: 'r50' }, 'x', guard),
     flipInBeforeinput: put({ ref: 'r51' }, 'secret', guard),
     flipInPaste: put({ ref: 'r52' }, 'secret', { paste: true, guard: true }),
@@ -900,6 +923,272 @@ globalThis.document = doc
   script('capture', limits)
   script('setRefs', { r1: id(kept[0]), r2: id(kept[1]), r3: id(kept[2]) })
   out.typedOver = kept.map((field, i) => [act({ ref: 'r' + (i + 1) }, 'setValue', 'new'), field.value, field.events.length])
+  globalThis.document = doc
+}
+
+// ---- where a press and keys on a ref go ----------------------------------------
+
+{
+  const box = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height })
+  const button = (name, rect) => el('button', { rect }, name)
+  const input = (type, value, rect) => el('input', { attrs: { type }, rect, props: { type, value } })
+  // A link that goes on in the next line: text of the paragraph is between its two parts.
+  const link = el('a', { attrs: { href: '/next' }, rect: [0, 10, 400, 40] }, 'a link of two lines')
+  link.getClientRects = () => [box(300, 10, 100, 20), box(0, 30, 100, 20)]
+  const text = el('p', { rect: [0, 10, 400, 40] }, 'text ', link)
+  const over = (attrs, style, rect) => el('div', { attrs, style, rect }, 'over')
+  const covers = {
+    link: [link, text, box(100, 10, 200, 40)],
+    fixed: [button('a', [0, 100, 100, 20]), over({}, { position: 'fixed' }, [0, 90, 900, 40])],
+    sticky: [button('b', [0, 150, 100, 20]), over({}, { position: 'sticky' }, [0, 140, 900, 40])],
+    entry: [button('c', [0, 200, 100, 20]), over({ role: 'option' }, { position: 'absolute' }, [0, 190, 200, 40])],
+    placeholder: [input('text', '', [0, 250, 200, 20]), over({}, { position: 'absolute' }, [0, 250, 200, 20])],
+    label: [input('text', '', [0, 300, 200, 20]), over({ role: 'button' }, { position: 'absolute' }, [60, 302, 80, 16])]
+  }
+  const field = input('text', 'kept', [920, 0, 60, 20])
+  const plain = el('div', { rect: [920, 30, 60, 20] }, 'plain')
+  plain.focus = () => {}
+  const wrapper = el('div', { rect: [920, 60, 60, 20] }, input('text', '', [920, 60, 60, 20]))
+  const opener = button('Search', [920, 90, 60, 20])
+  const locked = Object.assign(input('text', '', [920, 120, 60, 20]), { readOnly: true })
+  const tick = input('checkbox', 'on', [920, 150, 20, 20])
+  const held = (type, value, take) => {
+    const node = input(type, '', [920, 180, 60, 20])
+    delete node.value
+    Object.defineProperty(node, 'value', { get: () => value, set: (v) => { value = take(String(v)) } })
+    return node
+  }
+  const number = held('number', '7', (v) => (/^-?\d*\.?\d*$/.test(v) ? v : ''))
+  const range = held('range', '5', (v) => String(Math.min(10, Number(v) || 5)))
+  const digits = input('text', '12', [920, 240, 60, 20])
+  digits.on = { input: () => { digits.value = digits.value.replace(/\D/g, '') } }
+  const option = (value) => el('option', { props: { value, label: value, selected: value === 'b' } }, value)
+  const select = (more) => {
+    const options = [option('a'), option('b')]
+    return el('select', { rect: [920, 210, 60, 20], props: { options, ...more } }, ...options)
+  }
+  const chosen = select()
+  const off = select({ disabled: true })
+  const all = { ...Object.fromEntries(Object.entries(covers).map(([name, [node]]) => [name, node])),
+    field, plain, wrapper, opener, locked, tick, number, range, digits, chosen, off }
+  const nodes = Object.entries(all).filter(([name]) => name !== 'link').map(([, node]) => node)
+  const pressDoc = makeDocument('Press', 'https://shop.test/press', win, el('html', { rect: [0, 0, 1000, 800] },
+    el('body', { rect: [0, 0, 1000, 800] }, text, ...nodes, ...Object.values(covers).slice(1).map(([, cover]) => cover))))
+  pressDoc.elementFromPoint = (x, y) => {
+    const at = (r) => x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    const hit = Object.values(covers).find(([, cover, part]) => at(part || cover.getBoundingClientRect()))
+    if (hit) return hit[1]
+    return Object.values(all).find((node) => node.getClientRects().some(at)) || null
+  }
+  globalThis.document = pressDoc
+  script('capture', limits)
+  const ref = {}
+  Object.keys(all).forEach((name, i) => { ref[name] = { ref: 'r' + (i + 1), taken: 7 } })
+  script('setRefs', Object.fromEntries(Object.entries(ref).map(([name, { ref }]) => [ref, id(all[name])])), 7)
+  // The field has the focus, then a press moves it (or not) and keys follow.
+  const typeInto = (name, moves, from = field) => {
+    pressDoc.activeElement = from
+    const pointed = act(ref[name], 'point', 'text')
+    if (JSON.parse(pointed).error) return [pointed, 'no press']
+    if (moves) {
+      from.on.blur()
+      pressDoc.activeElement = moves
+    }
+    return [act(ref[name], 'focus', true), Object.keys(all).find((key) => all[key] === pressDoc.activeElement) || 'other']
+  }
+  out.refs = {
+    own: act(ref.field, 'text'),
+    older: act({ ref: 'r1', taken: 6 }, 'press'),
+    unnumbered: act({ ref: 'r1' }, 'focus'),
+    point: Object.fromEntries(Object.keys(covers).map((name) => [name, act(ref[name], 'point')])),
+    marked: act(ref.fixed, 'point', true),
+    keys: {
+      field: typeInto('field'),
+      plain: typeInto('plain'),
+      wrapper: typeInto('wrapper', wrapper.children[0]),
+      opener: typeInto('opener', all.placeholder),
+      openerKeepsAway: typeInto('opener'),
+      // A cell whose keys go to a field elsewhere, which had the focus before.
+      cell: typeInto('plain', all.placeholder, all.placeholder),
+      // Another field that takes the focus back.
+      other: typeInto('digits', field),
+      locked: typeInto('locked'),
+      tick: typeInto('tick')
+    },
+    text: [['tick', 'x'], ['number', 'abc'], ['number', '12'], ['range', '150'], ['range', '8'], ['digits', 'abc']]
+      .map(([name, text]) => [act(ref[name], 'setValue', text), all[name].value]),
+    select: [['chosen', ['z']], ['chosen', ['a']], ['off', ['a']]]
+      .map(([name, values]) => [act(ref[name], 'select', values), all[name].options.map((o) => o.selected), all[name].events.length])
+  }
+  // Without a press before it a key goes to the element it names or nowhere.
+  pressDoc.activeElement = field
+  out.refs.key = act(ref.plain, 'focus')
+
+  // A key while a field has the focus: for its list, for the option it marks and another one,
+  // and for a row around the field, which can have the focus itself or not.
+  const keyFor = (name, attrs) => {
+    const item = (id) => Object.assign(el('li', { attrs: { id, role: 'option' }, rect: [0, 0, 90, 20] }, id), { focus() {} })
+    const nodes = { one: item('one'), two: item('two') }
+    nodes.list = Object.assign(el('ul', { attrs: { id: 'list', role: 'listbox' }, rect: [0, 0, 90, 40] }, nodes.one, nodes.two), { focus() {} })
+    nodes.combo = Object.assign(input('text', '', [0, 50, 90, 20]), { attrs: { type: 'text', ...attrs } })
+    nodes.row = el('div', { attrs: { tabindex: '0' }, rect: [0, 50, 200, 20] }, nodes.combo)
+    nodes.plainRow = Object.assign(el('div', { rect: [0, 50, 200, 20] }, nodes.row), { focus() {} })
+    const page = makeDocument('Keys', 'https://shop.test/keys', win, el('html', { rect: [0, 0, 1000, 800] },
+      el('body', { rect: [0, 0, 1000, 800] }, nodes.plainRow, nodes.list)))
+    nodes.combo.getRootNode = () => page
+    globalThis.document = page
+    script('capture', limits)
+    script('setRefs', { r1: id(nodes[name]) }, 9)
+    page.activeElement = nodes.combo
+    return [act({ ref: 'r1', taken: 9 }, 'focus'), Object.keys(nodes).find((key) => nodes[key] === page.activeElement)]
+  }
+  const combo = { role: 'combobox', 'aria-controls': 'list' }
+  const marking = { role: 'combobox', 'aria-owns': 'gone', 'aria-activedescendant': 'two' }
+  out.keysFor = {
+    list: keyFor('list', combo),
+    listOfMarked: keyFor('list', marking),
+    marked: keyFor('two', marking),
+    other: keyFor('one', { ...combo, ...marking }),
+    unmarked: keyFor('one', combo),
+    // A tab or a button that opens a panel controls it too, and takes no keys for it.
+    panel: keyFor('list', { 'aria-controls': 'list' }),
+    row: keyFor('row', {}),
+    plainRow: keyFor('plainRow', {})
+  }
+
+  // What an Enter in a field is judged by.
+  const facts = (node, form, after) => {
+    const page = makeDocument('Facts', 'https://shop.test/facts', win, el('html', { rect: [0, 0, 1000, 800] },
+      el('body', { rect: [0, 0, 1000, 800] }, form ? el('form', { rect: [0, 0, 300, 90] }, node) : node)))
+    for (const box of [node, ...page.documentElement.children[0].children]) {
+      box.querySelector = () => null
+      box.getRootNode = () => ({ querySelectorAll: () => [] })
+    }
+    globalThis.document = page
+    script('capture', limits)
+    script('setRefs', { r1: id(node) }, 10)
+    if (after) after((text) => act({ ref: 'r1', taken: 10 }, 'setValue', text))
+    return act({ ref: 'r1', taken: 10 }, 'field')
+  }
+  const editor2 = () => el('div', { attrs: { contenteditable: '' }, rect: [0, 0, 200, 60], props: { isContentEditable: true } }, 'Hello')
+  const phone = (change) => {
+    const node = input('text', '', [0, 0, 200, 20])
+    return facts(node, false, (type) => change(node, type))
+  }
+  out.facts = {
+    editorInForm: facts(editor2(), true),
+    editorAlone: facts(editor2(), false),
+    // The page writes the text in its own form: at once, or when the field is left.
+    atOnce: phone((node, type) => { node.on = { input: () => { node.value = '+82 ' + node.value } }; type('1012345678') }),
+    later: phone((node, type) => { type('01012345678'); node.value = '010-1234-5678' }),
+    // Another text took its place.
+    another: phone((node, type) => { type('01012345678'); node.value = '010-1234-0000' }),
+    signs: phone((node, type) => { type('??'); node.value = '!!' }),
+    korean: phone((node, type) => { type('홍길동'); node.value = '김철수' })
+  }
+
+  // What else can lie at the centre, each in a page of its own. `top`: what is on top of
+  // what, from the top.
+  const at = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom
+  const scene = (target, kids, top) => {
+    const page = makeDocument('Scene', 'https://shop.test/scene', win, el('html', { rect: [0, 0, 1000, 800] },
+      el('body', { rect: [0, 0, 1000, 800] }, ...kids)))
+    page.elementFromPoint = (x, y) => top.find((node) => !(node.cut && node.cut()) && node.getClientRects().some((r) => at(r, x, y))) || page.documentElement.children[0]
+    globalThis.document = page
+    script('capture', limits)
+    script('setRefs', { r1: id(target) }, 8)
+    return act({ ref: 'r1', taken: 8 }, 'point')
+  }
+  const under = (node, ...over) => scene(node, [node, ...over], [...over, node])
+  const absolute = { position: 'absolute' }
+  const banner = el('div', { rect: [10, 10, 900, 90], shadow: [el('div', { rect: [10, 10, 900, 90], style: { position: 'fixed' } }, 'Cookies')] })
+  banner.shadowRoot.elementFromPoint = () => banner.shadowRoot.childNodes[0]
+  const list = (scrolls) => {
+    const row = el('li', { attrs: { role: 'option' }, rect: [10, 105, 200, 30] }, 'Row')
+    if (scrolls) row.scrollIntoView = () => { row.rect = [10, 50, 200, 30] }
+    const box = el('ul', { rect: [10, 10, 200, 100], style: { overflow: 'auto' } }, row)
+    row.cut = () => row.rect[1] > 100
+    return scene(row, [box], [row, box])
+  }
+  const small = input('checkbox', 'on', [99, 20, 1, 1])
+  const terms = el('a', { attrs: { href: '/terms' }, rect: [140, 10, 20, 24] }, 'terms')
+  const label = el('label', { rect: [100, 10, 100, 24] }, small, terms)
+  small.labels = [label]
+  // A row under a note, with its own button in the part that is free. The button in the
+  // middle of a row. A file input nobody sees over its button.
+  const row = (left) => el('div', { attrs: { tabindex: '0' }, rect: [10, 10, 400, 40] }, button('Delete', [left, 15, 60, 20]))
+  const noted = row(280)
+  const note = el('div', { rect: [0, 0, 250, 60], style: { position: 'fixed' } })
+  const middle = row(180)
+  const upload = button('Upload', [10, 10, 100, 20])
+  const file = el('input', { attrs: { type: 'file' }, rect: [0, 0, 300, 100], style: { ...absolute, opacity: '0' }, props: { type: 'file' } })
+  // The hidden field of an editor under what the editor draws.
+  const keys = el('textarea', { rect: [10, 8, 100, 10] })
+  const lines = el('div', { rect: [10, 10, 400, 200] }, 'code')
+  const editor = el('div', { rect: [10, 10, 400, 200] },
+    el('div', { rect: [10, 10, 3, 0], style: { overflow: 'hidden' } }, keys), lines)
+  // A link of a component around what the page puts in its slot.
+  const slot = el('slot', { rect: [10, 10, 100, 20] })
+  const inner = el('a', { attrs: { href: '/pricing' }, rect: [10, 10, 100, 20], style: { cursor: 'pointer' } }, slot)
+  const given = Object.assign(el('span', { rect: [10, 10, 100, 20], style: { cursor: 'pointer' } }, 'Pricing'), { assignedSlot: slot })
+  const component = el('my-link', { rect: [10, 10, 100, 20], shadow: [inner] }, given)
+  component.shadowRoot.elementFromPoint = () => given
+  inner.getRootNode = () => component.shadowRoot
+  out.scenes = {
+    noted: scene(noted, [noted, note], [note, noted.childNodes[0], noted]),
+    middle: scene(middle, [middle], [middle.childNodes[0], middle]),
+    upload: under(upload, file),
+    editor: scene(keys, [editor], [lines, editor]),
+    slotted: scene(inner, [component], []),
+    entry: under(button('Save', [10, 10, 100, 20]), el('div', { rect: [10, 10, 200, 60], style: absolute, props: { onclick() {} } }, 'Red')),
+    mask: under(button('Save', [10, 10, 100, 20]), el('div', { rect: [10, 10, 500, 500], style: absolute })),
+    badge: under(button('Inbox', [10, 10, 200, 40]), el('span', { rect: [100, 20, 20, 20], style: absolute }, '3')),
+    preview: under(el('a', { attrs: { href: '/watch' }, rect: [10, 10, 200, 100] }, 'Video'), button('Preview', [80, 40, 60, 40])),
+    banner: under(button('Buy', [10, 10, 100, 20]), banner),
+    below: list(true),
+    shut: list(false),
+    option: scene(chosen.childNodes[0], [chosen], [chosen]),
+    toggle: scene(small, [label], [terms, label])
+  }
+  globalThis.document = doc
+}
+
+// ---- a form whose fields have the names of what every element has -------------------
+
+{
+  // The same form twice. In the second one its fields hide what the form has itself.
+  const hiding = ['tagName', 'nodeType', 'localName', 'children', 'childNodes', 'parentNode', 'parentElement',
+    'matches', 'closest', 'contains', 'textContent', 'innerText', 'focus', 'form', 'title', 'labels', 'control',
+    'getAttribute', 'hasAttribute']
+  const read = (names) => {
+    const fields = ['note', ...names].map((name, i) => el('input', {
+      attrs: { name, type: 'text', 'aria-label': 'Field ' + i }, rect: [0, 20 * i, 200, 20], props: { type: 'text', value: '' }
+    }))
+    const send = el('button', { rect: [0, 400, 100, 20] }, 'Send')
+    const form = el('form', { attrs: { title: 'Order', tabindex: '0' }, rect: [0, 0, 300, 420] }, ...fields, send)
+    let sent = 0
+    form.requestSubmit = () => { sent++ }
+    const body = el('body', { rect: [0, 0, 1000, 800] }, form)
+    const page = makeDocument('Order', 'https://shop.test/order', win, el('html', { rect: [0, 0, 1000, 800] }, body))
+    for (const node of [body, form, send, ...fields]) Object.assign(node, { getRootNode: () => page, querySelector: () => null })
+    for (const control of [send, ...fields]) control.form = form
+    page.elementFromPoint = () => send
+    page.querySelectorAll = (what) => what.includes(',') ? [...fields, send] : queryAll(page, what)
+    globalThis.document = page
+    const { nodes, layout, click } = JSON.parse(script('capture', limits))
+    const outline = nodes.map((node) => [node.role.value, node.name && node.name.value, (node.properties || []).length])
+    script('setRefs', { r1: id(form), r2: id(send), r3: id(fields[0]) }, 1)
+    const act = (ref, action, value) => script('act', { ref, action, value, taken: 1 })
+    return {
+      outline, boxes: layout.documents[0].layout.bounds, click,
+      point: act('r2', 'point'), text: act('r1', 'text'), focus: act('r1', 'focus'),
+      submit: act('r3', 'submit'), typed: act('r3', 'setValue', 'boots'), field: act('r3', 'field'), sent,
+      found: [script('selectAll', { selector: 'form' }).els.length, act('r1', 'secret')],
+      role: script('act', { selector: 'role=button[name="Send"]', action: 'point' })
+    }
+  }
+  const plain = read(hiding.map((_, i) => 'field' + i))
+  out.hidingForm = { plain, hiding: read(hiding) }
   globalThis.document = doc
 }
 

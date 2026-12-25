@@ -15,6 +15,7 @@
 //! shortcut: the debugger follows the tab that was selected when it first
 //! connected; reconnect per tab when the tools learn to address tabs.
 
+use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -29,6 +30,12 @@ use rever_tools_debug::debugger::{
 use serde_json::{Value, json};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many loaded scripts are kept.
+// shortcut: the list goes by age, because Servo sends the scripts of every tab and does
+// not say when a page is gone. A page that loaded before 5,000 others gets no new
+// breakpoint until it loads again.
+const MAX_SOURCES: usize = 5_000;
 
 /// The port of Servo's debugging server and its token, once it has started.
 pub type Endpoint = Arc<Mutex<Option<(u16, String)>>>;
@@ -52,10 +59,20 @@ struct Wanted {
 /// What the reader thread and the calls share.
 #[derive(Default)]
 struct Shared {
-    /// Loaded scripts: source actor and URL.
-    sources: Mutex<Vec<(String, String)>>,
+    /// Loaded scripts, the newest last: source actor and URL.
+    sources: Mutex<VecDeque<(String, String)>>,
     wanted: Mutex<Vec<Wanted>>,
     next_id: Mutex<u64>,
+}
+
+impl Shared {
+    fn add_source(&self, actor: &str, url: &str) {
+        let mut sources = locked(&self.sources);
+        if sources.len() == MAX_SOURCES {
+            sources.pop_front();
+        }
+        sources.push_back((actor.to_owned(), url.to_owned()));
+    }
 }
 
 struct Connection {
@@ -159,6 +176,8 @@ impl ServoDebugger {
     ) -> Result<T, String> {
         let mut connection = locked(&self.connection);
         if connection.is_none() {
+            // Servo sends every loaded script again, under new names.
+            locked(&self.shared.sources).clear();
             *connection = Some(self.connect()?);
         }
         let Some(open) = connection.as_mut() else {
@@ -309,17 +328,23 @@ impl ServoDebugger {
             )?;
             let frames = listed["frames"].as_array().cloned().unwrap_or_default();
             let sources = locked(&shared.sources).clone();
-            let url_of = |frame: &Value| {
+            let source_of = |frame: &Value| {
                 let actor = frame["where"]["actor"].as_str().unwrap_or_default();
                 let found = sources.iter().find(|(source, _)| source == actor);
-                found.map(|(_, url)| url.clone()).unwrap_or_default()
+                found.map(|(_, url)| url.clone())
             };
+            let url_of = |frame: &Value| source_of(frame).unwrap_or_default();
 
             if let Some(top) = frames.first() {
-                let (url, line) = (url_of(top), top["where"]["line"].as_u64().unwrap_or(0));
+                let (url, line) = (source_of(top), top["where"]["line"].as_u64().unwrap_or(0));
+                // A script that left the list has no address here: its line has to do.
+                let is_at = |w: &Wanted| match &url {
+                    Some(url) => w.set.iter().any(|(set, _)| set == url),
+                    None => true,
+                };
                 let condition = locked(&shared.wanted)
                     .iter()
-                    .find(|w| w.line == line && w.set.iter().any(|(set, _)| *set == url))
+                    .find(|w| w.line == line && is_at(w))
                     .and_then(|w| w.condition.clone());
                 if let Some(condition) = condition {
                     let actor = top["actor"].as_str().unwrap_or_default();
@@ -407,7 +432,7 @@ fn read_loop(
                         else {
                             continue;
                         };
-                        locked(&shared.sources).push((actor.to_owned(), url.to_owned()));
+                        shared.add_source(actor, url);
                         added = true;
                     }
                 }
@@ -568,5 +593,32 @@ impl DebugEngine for ServoDebugger {
             }
         });
         Box::pin(async move { evaluated })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_script_list_keeps_the_newest_and_starts_empty_with_a_connection() {
+        let debugger = ServoDebugger::new(Endpoint::default(), Weak::new());
+        for n in 0..MAX_SOURCES + 3 {
+            debugger
+                .shared
+                .add_source(&format!("source{n}"), "https://a.test/app.js");
+        }
+        {
+            let sources = locked(&debugger.shared.sources);
+            assert_eq!(sources.len(), MAX_SOURCES);
+            assert_eq!(sources.front().unwrap().0, "source3");
+            assert_eq!(
+                sources.back().unwrap().0,
+                format!("source{}", MAX_SOURCES + 2)
+            );
+        }
+        // No server runs here, so this only gets as far as the attempt.
+        assert!(debugger.with(|_, _| Ok(())).is_err());
+        assert!(locked(&debugger.shared.sources).is_empty());
     }
 }

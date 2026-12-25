@@ -4,12 +4,15 @@
 //! its shape, so a malformed schema surfaced as the message of whatever
 //! TypeError JavaScript threw. Those messages are reproduced here.
 
+use std::time::Duration;
+
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use rever_scope::own_send::{Outgoing, refusal};
+use rever_scope::ip_guard;
+use rever_scope::own_send::{Admitted, Outgoing, admit};
 use rever_scope::scope::{same_site, scope_block_for_url};
 use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
-use rever_tools_api::utils::{ToolResult, err, ok};
+use rever_tools_api::utils::{Content, ToolResult, err, ok};
 use serde_json::{Map, Value, json};
 
 use crate::args::validate;
@@ -237,6 +240,10 @@ fn describe_response(status: u16, text: &str) -> Result<ToolResult, String> {
     Ok(ok(json_stringify(&Value::Object(out), true)))
 }
 
+/// The most a query may take, from the connection to the last byte of the answer: what the
+/// probes give `send()`.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// POSTs the introspection query `body` the way Node's `fetch` did and returns the
 /// status with the body decoded as UTF-8. Errors carry the message `fetch`
 /// rejected with.
@@ -244,6 +251,8 @@ async fn post_query(
     url: &str,
     headers: &[(String, String)],
     body: String,
+    admitted: Admitted,
+    limit: Duration,
 ) -> Result<(u16, String), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| format!("Failed to parse URL from {url}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -263,13 +272,21 @@ async fn post_query(
             .map_err(|_| format!("Headers.append: \"{value}\" is an invalid header value."))?;
         header_map.append(header_name, header_value);
     }
-    let fetch_failed = |_| "fetch failed".to_owned();
+    let failed = |error: reqwest::Error, what: &str| {
+        if error.is_timeout() {
+            format!("no full answer within {limit:?}")
+        } else {
+            what.to_owned()
+        }
+    };
     // Up to 20 redirects as Node's fetch, and as `send()` on the site of `url` only.
-    let redirects = reqwest::redirect::Policy::custom(|attempt| {
-        let first = attempt.previous().first();
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        let (first, next) = (attempt.previous().first(), attempt.url().as_str());
         if attempt.previous().len() >= 20 {
             attempt.error("too many redirects")
-        } else if first.is_some_and(|url| same_site(url.as_str(), attempt.url().as_str())) {
+        } else if first.is_some_and(|url| same_site(url.as_str(), next))
+            && admitted.follows(attempt.status().as_u16(), next)
+        {
             attempt.follow()
         } else {
             attempt.stop()
@@ -279,23 +296,62 @@ async fn post_query(
     let client = reqwest::Client::builder()
         .redirect(redirects)
         .no_proxy()
+        .timeout(limit)
         .build()
-        .map_err(fetch_failed)?;
+        .map_err(|error| failed(error, "fetch failed"))?;
     let response = client
         .post(parsed)
         .headers(header_map)
         .body(body)
         .send()
         .await
-        .map_err(fetch_failed)?;
+        .map_err(|error| failed(error, "fetch failed"))?;
     let status = response.status().as_u16();
     let body = response
         .bytes()
         .await
-        .map_err(|_| "terminated".to_owned())?;
+        .map_err(|error| failed(error, "terminated"))?;
     // `Response.text()` drops a leading byte-order mark.
     let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&body);
     Ok((status, String::from_utf8_lossy(body).into_owned()))
+}
+
+/// The login of the captured request `request_id` for a query to `url`: its
+/// [`REUSED_HEADERS`] when it was captured on the site of `url`, as a redirect takes a login
+/// along ([`same_site`]). Else none, and what the answer says of it.
+fn captured_login(
+    ctx: &ToolContext,
+    request_id: &str,
+    url: &str,
+) -> (Vec<(String, String)>, Option<String>) {
+    let store = traffic(ctx);
+    let Some(entry) = store.get(request_id) else {
+        return (Vec::new(), None);
+    };
+    let login: Vec<(String, String)> = entry
+        .request_headers
+        .iter()
+        .flatten()
+        .filter(|(name, _)| REUSED_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if login.is_empty() || same_site(&entry.url, url) {
+        return (login, None);
+    }
+    // With its port: two apps of one machine differ in nothing else.
+    let host = |url: &str| match reqwest::Url::parse(url) {
+        Ok(url) => match (url.host_str().unwrap_or_default(), url.port()) {
+            (host, Some(port)) => format!("{host}:{port}"),
+            (host, None) => host.to_owned(),
+        },
+        Err(_) => "another address".to_owned(),
+    };
+    let note = format!(
+        "[login not sent] Request {request_id} was captured on {}, so the query to {} carried none of its login. For a query with a login pass a requestId of that site.",
+        host(&entry.url),
+        host(url)
+    );
+    (Vec::new(), Some(note))
 }
 
 async fn graphql_introspect(ctx: &ToolContext, args: &Value) -> ToolResult {
@@ -304,28 +360,35 @@ async fn graphql_introspect(ctx: &ToolContext, args: &Value) -> ToolResult {
     let body = json_stringify(&json!({ "query": INTROSPECTION_QUERY }), false);
     // The login of the captured request goes along, so this client goes only where the
     // `send()` of the other tools does.
-    let request = Outgoing::new::<str>("POST", url, [], Some(&body));
-    let refused = || refusal(&request).filter(|_| is_scans());
-    if let Some(refused) = scope_block_for_url(Some(url)).or_else(refused) {
-        return err(refused);
+    let blocked = scope_block_for_url(Some(url)).or_else(|| ip_guard::refusal("POST", url));
+    if let Some(blocked) = blocked {
+        return err(blocked);
     }
+    let admitted = if is_scans() {
+        admit(Outgoing::new::<str>("POST", url, [], Some(&body)))
+    } else {
+        Ok(Admitted::default())
+    };
+    let admitted = match admitted {
+        Ok(admitted) => admitted,
+        Err(refusal) => return err(refusal),
+    };
     let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+    let mut note = None;
     if let Some(request_id) = text("requestId").filter(|id| !id.is_empty()) {
-        let store = traffic(ctx);
-        let captured = store
-            .get(request_id)
-            .and_then(|entry| entry.request_headers.as_ref());
-        for (name, value) in captured.into_iter().flatten() {
-            if REUSED_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) {
-                headers.push((name.clone(), value.clone()));
-            }
-        }
+        let (login, left_out) = captured_login(ctx, request_id, url);
+        headers.extend(login);
+        note = left_out;
     }
-    let answer = match post_query(url, &headers, body).await {
+    let answer = match post_query(url, &headers, body, admitted, SEND_TIMEOUT).await {
         Ok((status, body)) => describe_response(status, &body),
         Err(message) => Err(message),
     };
-    answer.unwrap_or_else(err)
+    let mut answer = answer.unwrap_or_else(err);
+    answer
+        .content
+        .extend(note.map(|text| Content::Text { text }));
+    answer
 }
 
 pub struct GraphqlIntrospect;
@@ -343,7 +406,7 @@ impl Tool for GraphqlIntrospect {
                         "description": "GraphQL endpoint URL (e.g. https://site/graphql)"
                     },
                     "requestId": {
-                        "description": "Optional: reuse this captured request's headers (cookies/authorization)",
+                        "description": "Optional: reuse this captured request's headers (cookies/authorization). They are sent to the site they were captured on only",
                         "type": "string"
                     }
                 },
@@ -831,10 +894,10 @@ mod tests {
                     ("content-type", "text/plain"),
                     ("accept", "text/html"),
                 ])),
-                ..request("with-auth", "https://shop.test/api")
+                ..request("with-auth", &format!("{base}/api"))
             },
         );
-        store(&ctx, request("no-headers", "https://shop.test/other"));
+        store(&ctx, request("no-headers", &format!("{base}/other")));
         for id in ["with-auth", "no-headers", "unknown"] {
             let args = json!({ "url": base, "requestId": id });
             let (failed, text) = run(&GraphqlIntrospect, &ctx, args).await;
@@ -861,6 +924,70 @@ mod tests {
         for request in [no_headers, unknown] {
             assert!(!request.contains("authorization"));
             assert!(!request.contains("cookie"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_of_another_site_is_not_sent_and_the_answer_says_so() {
+        // A public host, and another port of this machine, which is another app.
+        let strange = ["https://shop.test/api", "http://127.0.0.1:1/api"];
+        let (base, server) = serve(vec![(200, "", b"{}".to_vec()); 3]);
+        let ctx = ToolContext::for_tests();
+        let login = headers(&[("Authorization", "Bearer secret"), ("cookie", "sid=1")]);
+        for (id, url) in [("shop", strange[0]), ("port", strange[1])] {
+            let captured = RequestPatch {
+                request_headers: Some(login.clone()),
+                ..request(id, url)
+            };
+            store(&ctx, captured);
+        }
+        store(&ctx, request("open", strange[0]));
+        let asked = base.trim_start_matches("http://");
+        for (id, host) in [("shop", "shop.test"), ("port", "127.0.0.1:1")] {
+            let args = json!({ "url": base, "requestId": id });
+            let answer = GraphqlIntrospect.call(&ctx, args).await;
+            let texts: Vec<&str> = answer
+                .content
+                .iter()
+                .map(|Content::Text { text }| text.as_str())
+                .collect();
+            let note = format!(
+                "[login not sent] Request {id} was captured on {host}, so the query to {asked} carried none of its login. For a query with a login pass a requestId of that site."
+            );
+            assert_eq!(texts, [disabled(200, "null", "{}"), note]);
+        }
+        // There was no login to leave out.
+        let args = json!({ "url": base, "requestId": "open" });
+        assert_eq!(GraphqlIntrospect.call(&ctx, args).await.content.len(), 1);
+        let requests = server.join().unwrap_or_default();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert!(
+                !request.contains("secret") && !request.contains("sid=1"),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_login_goes_to_another_host_of_its_site() {
+        let ctx = ToolContext::for_tests();
+        store(
+            &ctx,
+            RequestPatch {
+                request_headers: Some(headers(&[("cookie", "sid=1"), ("accept", "*/*")])),
+                ..request("www", "https://www.shop.test/")
+            },
+        );
+        let sent = |url: &str| captured_login(&ctx, "www", url).0.len();
+        assert_eq!(sent("https://api.shop.test/graphql"), 1);
+        for url in [
+            "https://shop.test.evil.test/graphql",
+            "https://othershop.test/graphql",
+            "https://192.0.2.1/graphql",
+            "not a url",
+        ] {
+            assert_eq!(sent(url), 0, "{url}");
         }
     }
 
@@ -925,13 +1052,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_that_never_answers_ends_the_query_at_its_limit() {
+        use std::sync::mpsc;
+
+        let limit = Duration::from_millis(300);
+        // Nothing at all, and an answer that stops in its body.
+        for part in ["", "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{"] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a free local port");
+            let address = listener.local_addr().expect("the bound address");
+            let (done, over) = mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(part.as_bytes());
+                // The connection stays open until the query is over.
+                let _ = over.recv();
+            });
+            let url = format!("http://{address}");
+            let query = post_query(&url, &[], "{}".to_owned(), Admitted::default(), limit);
+            let answer = tokio::time::timeout(Duration::from_secs(10), query).await;
+            drop(done);
+            let _ = server.join();
+            assert_eq!(
+                answer.expect("the query ends by itself"),
+                Err("no full answer within 300ms".to_owned()),
+                "{part:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_header_value_fails_with_fetch_error_message() {
         let ctx = ToolContext::for_tests();
         store(
             &ctx,
             RequestPatch {
                 request_headers: Some(headers(&[("cookie", "a\nb")])),
-                ..request("bad", "https://shop.test/api")
+                ..request("bad", "http://127.0.0.1:1/api")
             },
         );
         let args = json!({ "url": "http://127.0.0.1:1/x", "requestId": "bad" });
@@ -969,9 +1128,28 @@ mod tests {
         )));
         fence::judge_tools();
         let allowed = send("own-site.invalid").await.1;
+        scope::clear_scope();
+        // Where a redirect leads is judged too. No rule takes this address for loopback.
+        let (base, _server) = serve(vec![(307, "Location: /orders\r\n", Vec::new())]);
+        let own = base.replace("127.0.0.1", "[::ffff:7f00:1]");
+        fence::set_owned_hosts(&[own.trim_start_matches("http://")]);
+        fence::set_own_site_scan(Some(fence::OwnSiteScan::Forms(own.clone())));
+        fence::judge_tools();
+        let args = json!({ "url": format!("{own}/graphql") });
+        let led = run(&GraphqlIntrospect, &ctx, args).await.1;
         fence::set_own_site_scan(None);
         fence::clear_owned_hosts();
-        scope::clear_scope();
+        assert_eq!(led, "response was not JSON (status 307): ");
+        // Under the write fence it goes to no address inside the network.
+        fence::acquire_fence();
+        let inside = run(
+            &GraphqlIntrospect,
+            &ctx,
+            json!({ "url": "http://192.0.2.1/graphql" }),
+        );
+        let inside = inside.await.1;
+        fence::release_fence();
+        assert!(inside.starts_with("fence active: ForbiddenIp"), "{inside}");
         assert!(held.starts_with(rever_scope::own_send::NOT_SENT), "{held}");
         assert_eq!(allowed, "fetch failed");
         // It asks for the user and not for the scan.

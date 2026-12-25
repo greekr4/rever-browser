@@ -89,15 +89,17 @@ pub fn agent() -> Option<AgentId> {
     })
 }
 
-/// The processes the app started for the sessions of a scan, by pid. One stays in the list
-/// after its end: a call it made may still be sending.
-static SCAN_SESSIONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The processes the app started for the sessions of a scan, by pid and start time: the
+/// system gives a pid again. One stays in the list after its end: a call it made may still
+/// be sending.
+static SCAN_SESSIONS: Mutex<Vec<(u32, Option<u64>)>> = Mutex::new(Vec::new());
 
-/// What the process `pid` asks for from now on is a scan's ([`works_for_scan`]).
-pub fn add_scan_session(pid: u32) {
+/// What the process `pid` that `started` then asks for from now on is a scan's
+/// ([`works_for_scan`]). `None`, when nobody could read the start, stands for any.
+pub fn add_scan_session(pid: u32, started: Option<u64>) {
     let mut sessions = SCAN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    if !sessions.contains(&pid) {
-        sessions.push(pid);
+    if !sessions.contains(&(pid, started)) {
+        sessions.push((pid, started));
     }
 }
 
@@ -111,15 +113,18 @@ pub fn works_for_scan(sender: Option<&AgentId>) -> bool {
     let Some(process) = id.as_str().strip_prefix(AgentId::OWN) else {
         return false;
     };
-    let pid = process
-        .strip_prefix("pid:")
-        .and_then(|rest| rest.split(':').next())
-        .and_then(|pid| pid.parse().ok());
+    let named = process.strip_prefix("pid:").and_then(|rest| {
+        let (pid, started) = rest.split_once(':')?;
+        Some((pid.parse::<u32>().ok()?, started.parse::<u64>().ok()?))
+    });
     // A process of the app's own that nobody can name may be a session's.
-    pid.is_none_or(|pid| {
-        let sessions = SCAN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.contains(&pid)
-    })
+    let Some((pid, started)) = named else {
+        return true;
+    };
+    let sessions = SCAN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    sessions
+        .iter()
+        .any(|&(known, since)| known == pid && since.is_none_or(|since| since == started))
 }
 
 /// [`works_for_scan`] for the running call.
@@ -187,10 +192,16 @@ mod tests {
     async fn only_a_session_of_the_scan_and_the_app_itself_work_for_a_scan() {
         // Pids no other test uses: the list is one for the whole process.
         let (session, chat) = (AgentId::own("pid:900001:7"), AgentId::own("pid:900002:7"));
-        add_scan_session(900_001);
+        add_scan_session(900_001, Some(7));
+        // The process that has the pid of a session after its end.
+        let next = AgentId::own("pid:900001:8");
         assert!(is_scans(), "a check of the app's own");
         assert!(as_own_agent(session, async { is_scans() }).await);
         assert!(!as_own_agent(chat, async { is_scans() }).await);
+        assert!(!as_own_agent(next, async { is_scans() }).await);
+        // Nobody could read when this one started.
+        add_scan_session(900_003, None);
+        assert!(works_for_scan(Some(&AgentId::own("pid:900003:9"))));
         assert!(!as_external(async { is_scans() }).await);
         // An outside agent that names the session's process is outside.
         let forged = AgentId::from_wire(Some("pid:900001:7"));

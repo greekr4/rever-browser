@@ -119,6 +119,7 @@ pub enum JsonType {
     Bool,
     Object,
     Array,
+    Null,
 }
 
 impl JsonType {
@@ -130,19 +131,21 @@ impl JsonType {
             Self::Bool => "boolean",
             Self::Object => "object",
             Self::Array => "array",
+            Self::Null => "null",
         }
     }
 
-    /// The type a flag goes out as: the one the bundle states, or else the one its
-    /// kind says. The compiler keeps the captured JSON type as that kind.
-    pub fn of(captured: Option<Self>, kind: CliParamKind) -> Self {
-        captured.unwrap_or(match kind {
+    /// The type of a field that was seen as `kind`: the compiler keeps the captured JSON
+    /// type as that.
+    pub fn of(kind: CliParamKind) -> Self {
+        match kind {
             CliParamKind::String => Self::String,
             CliParamKind::Int => Self::Number,
             CliParamKind::Bool => Self::Bool,
             CliParamKind::Object => Self::Object,
             CliParamKind::Array => Self::Array,
-        })
+            CliParamKind::Null => Self::Null,
+        }
     }
 }
 
@@ -160,8 +163,8 @@ pub struct Summary {
 #[serde(rename_all = "camelCase")]
 pub struct ApiEndpoint {
     pub command: CliCommand,
-    /// The JSON type each captured body field had. A field left out, as in a bundle
-    /// edited by hand, takes the type its `kind` says.
+    /// The JSON type each captured body field had. A field left out, as one that was seen
+    /// with several types or in a bundle edited by hand, takes the types of its flag.
     #[serde(
         default,
         rename = "jsonTypes",
@@ -511,7 +514,7 @@ impl ApiBundle {
                         ..endpoint.command.clone()
                     },
                     // The compiler keeps the JSON type the capture held as the kind of
-                    // each body field, so the bundle states it for every one.
+                    // each body field, so the bundle states it for every one that has one.
                     json_types: json_types(&endpoint.command),
                     tag: endpoint.tag.clone(),
                     calls: endpoint.calls,
@@ -642,8 +645,8 @@ impl ApiBundle {
     }
 }
 
-/// The JSON type of each JSON body field of `command`, from the kind the compiler
-/// gave it off the capture.
+/// The JSON type of each JSON body field of `command` that was seen with one, from the
+/// kind the compiler gave it off the capture.
 fn json_types(command: &CliCommand) -> Record<JsonType> {
     command
         .body
@@ -651,7 +654,8 @@ fn json_types(command: &CliCommand) -> Record<JsonType> {
         .and_then(|body| body.json.as_ref())
         .into_iter()
         .flatten()
-        .map(|(name, param)| (name.clone(), JsonType::of(None, param.kind)))
+        .filter(|(_, param)| param.has_one_type())
+        .map(|(name, param)| (name.clone(), JsonType::of(param.kind)))
         .collect()
 }
 

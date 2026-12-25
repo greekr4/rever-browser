@@ -1,9 +1,13 @@
 //! `fetch_body`.
 
+use std::time::Duration;
+
 use base64::Engine as _;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use rever_core::traffic::Headers;
-use rever_scope::own_send::{Admitted, Outgoing, admit};
+use rever_scope::ip_guard;
+use rever_scope::own_send::{Outgoing, admit};
+use rever_scope::scope::{limit_block, rule_block};
 use rever_tools_api::caller::is_scans;
 use rever_tools_api::tool::{ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, ok};
@@ -49,7 +53,7 @@ tool!(
     FetchBody,
     ToolDef::new(
         "fetch_body",
-        "Force-retrieve the response body for a captured request whose body was skipped (image, video, audio and font bodies are not kept) or dropped (served from cache / a service worker). Tries the body the engine still holds first, then re-fetches the URL reusing the original request headers (so auth/cookies still apply). Binary bodies are returned base64. Use when you decided after the fact that you need a body list_requests/get_request does not have.",
+        "Force-retrieve the response body for a captured request whose body was skipped (image, video, audio and font bodies are not kept) or dropped (served from cache / a service worker). Tries the body the engine still holds first, then re-fetches the URL reusing the original request headers (so auth/cookies still apply) and the original body. Binary bodies are returned base64. Use when you decided after the fact that you need a body list_requests/get_request does not have.",
         schema(
             json!({
                 "requestId": { "type": "string", "description": "requestId from list_requests" }
@@ -62,7 +66,7 @@ tool!(
 
 async fn fetch_body(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, String> {
     let request_id = args.required_str("requestId")?;
-    let (url, method, headers) = {
+    let (url, method, headers, sent) = {
         let store = store(ctx);
         let Some(entry) = store.get(request_id) else {
             return Err(format!("unknown requestId: {request_id}"));
@@ -79,10 +83,13 @@ async fn fetch_body(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, St
             });
             return Ok(ok(already.to_string()));
         }
+        // The answer to a request without its body, or with a part of it, is another one.
+        entry.check_body_is_whole()?;
         (
             entry.url.clone(),
             entry.method.clone(),
             entry.request_headers.clone().unwrap_or_default(),
+            entry.request_bytes().unwrap_or_default().into_owned(),
         )
     };
 
@@ -91,11 +98,11 @@ async fn fetch_body(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult, St
     // copy of a body, so this goes on as the TypeScript does once that copy
     // has been evicted.
 
-    // 2) Re-fetch the URL with the original request headers.
+    // 2) Re-fetch the URL with the original request headers and the original body.
     if !is_http_url(&url) {
         return Err("no live CDP body and the URL is not http(s) — cannot re-fetch".to_owned());
     }
-    let (status, buf, byte_length) = refetch(&url, &method, &headers).await?;
+    let (status, buf, byte_length) = refetch(&url, &method, &headers, sent, SILENCE_LIMIT).await?;
     let truncated = byte_length > MAX_BYTES;
     let binary = looks_binary(&buf);
     let body = if binary {
@@ -201,13 +208,19 @@ fn fetch_headers(captured: &Headers, method: &str, https: bool) -> Result<Header
     Ok(headers)
 }
 
+/// How long a server may send nothing. A long download that goes on is no hanging one.
+const SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
 /// Status, the first `MAX_BYTES` of the body, and the body's full length. A
 /// failure is worded as Node's fetch() words it, checked in the order fetch()
-/// checks: header characters, the URL, the method, header syntax, the network.
+/// checks: header characters, the URL, the method, header syntax, the network. A server
+/// that sends nothing for `silence`, before its answer or in the body, fails too.
 async fn refetch(
     url: &str,
     method: &str,
     headers: &Headers,
+    body: Vec<u8>,
+    silence: Duration,
 ) -> Result<(u16, Vec<u8>, usize), String> {
     for (name, value) in headers {
         if !is_dropped_header(name) {
@@ -221,27 +234,68 @@ async fn refetch(
             "Request cannot be constructed from a URL that includes credentials: {url}"
         ));
     }
+    if let Some(block) = rule_block(url) {
+        return Err(block);
+    }
     let method = fetch_method(method)?;
-    let sent = fetch_headers(headers, method.as_str(), parsed.scheme() == "https")?;
+    let mut sent = fetch_headers(headers, method.as_str(), parsed.scheme() == "https")?;
+    let has_body =
+        !body.is_empty() && ![reqwest::Method::GET, reqwest::Method::HEAD].contains(&method);
+    if has_body {
+        // The client writes the length of what it sends.
+        sent.remove(CONTENT_LENGTH);
+    }
     // This repeats the request, a write too, and the request hook does not see it.
     let admitted = if is_scans() {
-        admit(&Outgoing::new(method.as_str(), url, headers, None))?
+        let text = String::from_utf8_lossy(&body);
+        let body = has_body.then_some(&*text);
+        Some(admit(Outgoing::new(method.as_str(), url, headers, body))?)
     } else {
-        Admitted::default()
+        None
     };
-    // fetch() reports every network failure with these two words.
-    let failed = |_| "fetch failed".to_owned();
+    // fetch() has two words for a network failure, and none for a silent server.
+    let failed = |error: reqwest::Error, what: &str| {
+        if error.is_timeout() {
+            format!("the server sent nothing for {silence:?}")
+        } else {
+            what.to_owned()
+        }
+    };
+    let judge = admitted.clone();
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        let (status, next) = (attempt.status().as_u16(), attempt.url().as_str());
+        let goes = match &judge {
+            Some(judge) => judge.follows(status, next),
+            // It gets once more what a page of the user got, so the hosts of the scope do
+            // not count. Their rules for agents do.
+            None => limit_block(next).is_none() && ip_guard::refusal("REDIRECT", next).is_none(),
+        };
+        if goes {
+            // Node's fetch follows up to 20.
+            reqwest::redirect::Policy::limited(20).redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    });
     let client = reqwest::Client::builder()
-        // Node's fetch follows up to 20 redirects and ignores the proxy
-        // environment variables.
-        .redirect(reqwest::redirect::Policy::limited(20))
+        .redirect(redirects)
+        // Node's fetch ignores the proxy environment variables.
         .no_proxy()
+        .read_timeout(silence)
         .build()
-        .map_err(failed)?;
-    let request = client.request(method, parsed).headers(sent);
-    let mut response = request.send().await.map_err(failed)?;
+        .map_err(|error| failed(error, "fetch failed"))?;
+    let mut request = client.request(method, parsed).headers(sent);
+    if has_body {
+        request = request.body(body);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| failed(error, "fetch failed"))?;
     let status = response.status().as_u16();
-    admitted.answered(status);
+    if let Some(admitted) = &admitted {
+        admitted.answered(status);
+    }
     // The TypeScript buffers the whole body and then cuts it; reading in chunks
     // gives the same result without holding more than the cap.
     let mut buf = Vec::new();
@@ -250,7 +304,7 @@ async fn refetch(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "terminated".to_owned())?
+        .map_err(|error| failed(error, "terminated"))?
     {
         byte_length += chunk.len();
         let room = MAX_BYTES.saturating_sub(buf.len()).min(chunk.len());
@@ -293,6 +347,48 @@ mod tests {
             let _ = socket.write_all(&response);
         });
         (format!("http://127.0.0.1:{port}/data?x=1"), head)
+    }
+
+    /// Answers one request with `parts`, `pause` apart, and then keeps the connection open
+    /// for as long as the sender lives, 10 s at most.
+    fn serve_parts(parts: &[&'static str], pause: Duration) -> (String, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (open, over) = mpsc::channel::<()>();
+        let parts = parts.to_vec();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let _ = socket.read(&mut [0; 4096]);
+            for part in parts {
+                let _ = socket.write_all(part.as_bytes());
+                std::thread::sleep(pause);
+            }
+            let _ = over.recv_timeout(Duration::from_secs(10));
+        });
+        (format!("http://{address}/data"), open)
+    }
+
+    #[tokio::test]
+    async fn a_body_ends_when_the_server_goes_silent_and_not_while_it_sends() {
+        let silence = Duration::from_secs(1);
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+        for parts in [&[][..], &[head, "a"]] {
+            let (url, open) = serve_parts(parts, Duration::ZERO);
+            let answer = refetch(&url, "GET", &Headers::new(), Vec::new(), silence).await;
+            drop(open);
+            assert_eq!(
+                answer,
+                Err("the server sent nothing for 1s".to_owned()),
+                "{parts:?}"
+            );
+        }
+        // It takes longer than that in all and never pauses for so long.
+        let parts = [head, "a", "b", "c", "d", "e"];
+        let (url, _open) = serve_parts(&parts, Duration::from_millis(300));
+        let answer = refetch(&url, "GET", &Headers::new(), Vec::new(), silence).await;
+        assert_eq!(answer, Ok((200, b"abcde".to_vec(), 5)));
     }
 
     fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
@@ -402,6 +498,13 @@ mod tests {
                 answers.push(call(&FetchBody, &ctx, json!({ "requestId": id })).await);
             }
         }
+        // Where a redirect leads is judged too.
+        let led = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://own-site.invalid/orders\r\n\
+                   Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, _asked) = serve_once(led.as_bytes().to_vec());
+        put(&ctx, request("4", &url, "POST", "XHR"), 100);
+        let led = call(&FetchBody, &ctx, json!({ "requestId": "4" })).await;
+        assert!(led.unwrap().contains("\"status\":307"));
         // The delete of an outside agent is not the scan's.
         let outside = call(&FetchBody, &ctx, json!({ "requestId": "3" }));
         let outside = rever_tools_api::caller::as_external(outside).await;
@@ -414,6 +517,60 @@ mod tests {
             .map(|answer| answer.as_ref().unwrap_err() == "fetch failed")
             .collect();
         assert_eq!(went, [true, false, false, true, true, false], "{answers:?}");
+    }
+
+    /// The hosts of the scope do not count for a body the user's page got already. What they
+    /// excluded does, whoever asks.
+    #[tokio::test]
+    async fn a_body_the_user_excluded_is_not_fetched_again() {
+        let _scope = crate::test_support::SCOPE.lock().await;
+        use rever_scope::scope_rules::{ScopeRules, clear_rules, set_rules};
+        let ctx = ToolContext::for_tests();
+        let (url, asked) = serve_once(http_response("200 OK", b"private"));
+        let port = url
+            .split(':')
+            .nth(2)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        set_rules(ScopeRules {
+            include: Vec::new(),
+            exclude: vec![format!("localhost:{port}/data*")],
+        });
+        put(&ctx, request("kept", &url, "GET", "XHR"), 100);
+        let args = json!({ "requestId": "kept" });
+        let answer = rever_tools_api::caller::as_external(call(&FetchBody, &ctx, args)).await;
+        clear_rules();
+        assert!(answer.unwrap_err().contains("Out of scope"));
+        assert!(asked.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_a_scans_redirect_stops_at_the_scope_of_the_user() {
+        let _scope = crate::test_support::SCOPE.lock().await;
+        let ctx = ToolContext::for_tests();
+        rever_scope::scope::set_scope(&["shop.test"]);
+        let mut fetched = Vec::new();
+        for id in ["scan", "user"] {
+            let (picture, _asked) = serve_once(http_response("200 OK", b"picture"));
+            let led = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {picture}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let (avatar, _asked) = serve_once(led.into_bytes());
+            put(&ctx, request(id, &avatar, "GET", "XHR"), 100);
+            let call = call_json(&FetchBody, &ctx, json!({ "requestId": id }));
+            fetched.push(match id {
+                "scan" => call.await,
+                _ => rever_tools_api::caller::as_external(call).await,
+            });
+        }
+        rever_scope::scope::clear_scope();
+        let fetched = fetched.iter().map(|out| (&out["status"], &out["body"]));
+        let fetched: Vec<_> = fetched.collect();
+        assert_eq!(
+            fetched,
+            [(&json!(302), &json!("")), (&json!(200), &json!("picture"))]
+        );
     }
 
     #[test]
@@ -737,6 +894,28 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_is_fetched_again_with_its_body_or_not_at_all() {
+        let ctx = ToolContext::for_tests();
+        let (url, head) = serve_once(http_response("200 OK", b"found"));
+        for (id, body, cut) in [("1", r#"{"q":"x"}"#, None), ("2", r#"{"q":"#, Some(true))] {
+            let mut search = request(id, &url, "POST", "XHR");
+            search.request_post_data = Some(body.to_owned());
+            search.request_post_data_truncated = cut;
+            put(&ctx, search, 100);
+        }
+        let out = call_json(&FetchBody, &ctx, json!({ "requestId": "1" })).await;
+        assert_eq!(out["body"], "found");
+        let head = head.recv().expect("request head");
+        assert!(head.contains("content-length: 9\r\n"), "{head}");
+        let refused = call(&FetchBody, &ctx, json!({ "requestId": "2" })).await;
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("request 2 was not kept whole"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

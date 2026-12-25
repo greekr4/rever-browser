@@ -135,7 +135,7 @@ tool!(
         let url = non_empty(args.opt_str("url"));
         let domain = non_empty(args.opt_str("domain"));
         let path = non_empty(args.opt_str("path"));
-        // `Browser` deletes by URL only, so a domain and path become the URL they scope.
+        // Cookies are found by the URL they go to, so a domain and path become one.
         let url = match (url, domain) {
             (Some(url), _) => url.to_owned(),
             (None, Some(domain)) => format!(
@@ -148,7 +148,19 @@ tool!(
                 return Err("At least one of the url and domain needs to be specified".to_owned());
             }
         };
-        ctx.browser.delete_cookie(&url, name).await?;
+        let bare = |domain: &str| domain.trim_start_matches('.').to_ascii_lowercase();
+        let mut found = ctx.browser.cookies(&url).await?;
+        found.retain(|cookie| {
+            cookie.name == name
+                && domain.is_none_or(|domain| bare(&cookie.domain) == bare(domain))
+                && path.is_none_or(|path| cookie.path == path)
+        });
+        if found.is_empty() {
+            return Ok(format!("no cookie {name} there, nothing was deleted"));
+        }
+        for cookie in &found {
+            ctx.browser.delete_cookie(cookie).await?;
+        }
         Ok(format!("deleted cookie {name}"))
     }
 );
@@ -482,43 +494,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_cookie_by_url_or_domain() {
-        let (browser, ctx) = context(FakeBrowser::default());
-        assert_eq!(
-            call(
-                &CookieDelete,
-                &ctx,
-                json!({ "name": "sid", "url": "https://a.test/x" })
-            )
-            .await,
-            Ok("deleted cookie sid".to_owned())
+    async fn deletes_each_cookie_by_its_own_domain_and_path() {
+        let at = |name: &str, domain: &str, path: &str| Cookie {
+            domain: domain.to_owned(),
+            path: path.to_owned(),
+            ..cookie(name, None, None)
+        };
+        let (parent, host, deep) = (
+            "delete_cookie:sid:a.test:/",
+            "delete_cookie:sid:www.a.test:/",
+            "delete_cookie:sid:www.a.test:/app",
         );
-        assert!(
-            call(
-                &CookieDelete,
-                &ctx,
-                json!({ "name": "sid", "domain": ".a.test", "path": "/app" })
-            )
-            .await
-            .is_ok()
-        );
-        assert!(
-            call(
-                &CookieDelete,
-                &ctx,
-                json!({ "name": "sid", "domain": "b.test" })
-            )
-            .await
-            .is_ok()
-        );
-        assert_eq!(
-            browser.calls(),
-            [
-                "delete_cookie:https://a.test/x:sid",
-                "delete_cookie:https://a.test/app:sid",
-                "delete_cookie:https://b.test/:sid"
-            ]
-        );
+        let cases = [
+            (
+                json!({ "name": "sid", "url": "https://www.a.test/app/x" }),
+                "https://www.a.test/app/x",
+                vec![parent, host, deep],
+            ),
+            (
+                json!({ "name": "sid", "domain": ".A.test" }),
+                "https://A.test/",
+                vec![parent],
+            ),
+            (
+                json!({ "name": "sid", "domain": "www.a.test", "path": "/app" }),
+                "https://www.a.test/app",
+                vec![deep],
+            ),
+            (
+                json!({ "name": "none", "url": "https://www.a.test/" }),
+                "https://www.a.test/",
+                vec![],
+            ),
+        ];
+        for (args, asked, deleted) in cases {
+            let (browser, ctx) = context(FakeBrowser {
+                cookies: vec![
+                    at("sid", "a.test", "/"),
+                    at("sid", "www.a.test", "/"),
+                    at("sid", "www.a.test", "/app"),
+                    at("theme", "www.a.test", "/"),
+                ],
+                ..FakeBrowser::default()
+            });
+            let said = call(&CookieDelete, &ctx, args).await.unwrap();
+            let none = deleted.is_empty();
+            assert_eq!(said.starts_with("no cookie none there"), none, "{said}");
+            let mut calls = vec![format!("cookies:{asked}")];
+            calls.extend(deleted.into_iter().map(str::to_owned));
+            assert_eq!(browser.calls(), calls);
+        }
     }
 
     #[tokio::test]

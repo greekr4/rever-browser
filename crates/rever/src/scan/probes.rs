@@ -407,7 +407,7 @@ pub fn run_probes(
 
 /// One probe tool called in this process, the way the control server calls it. The
 /// probe tools wait on sockets with timers, so they get a runtime that has them.
-fn run_probe(
+pub(super) fn run_probe(
     tool: &Arc<dyn rever_tools_api::tool::Tool>,
     context: &Arc<rever_tools_api::tool::ToolContext>,
     args: serde_json::Value,
