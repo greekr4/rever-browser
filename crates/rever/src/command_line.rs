@@ -11,6 +11,7 @@ use crate::app::{Launch, all_panels};
 const USAGE: &str = "\
 usage: rever [options] [address]
        rever api list <api.json> | rever api call <api.json> <command> [--flag value ...]
+       rever api check <api.json> | rever api, for all of its commands
 
 Opens the browser with the tabs it was left with, and the address in one more tab. A
 Rever that runs already comes to the front and opens the address. Exit status 3: it did not.

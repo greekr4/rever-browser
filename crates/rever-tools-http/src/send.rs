@@ -3,6 +3,7 @@
 //! fence rule: out-of-scope URLs are refused, and while the fence is active a
 //! state-changing request is recorded instead of sent.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,14 +103,22 @@ pub struct SendOutcome {
     pub status: u16,
     /// Lowercased header names → values, as the TypeScript keyed them.
     pub headers: Vec<(String, String)>,
+    /// The address that answered, after the redirects that were followed.
+    pub url: String,
     pub body: String,
+    /// The body goes on after what `body` has of it.
+    pub cut: bool,
+    /// The body is not UTF-8 text, and U+FFFD stands in `body` for the bytes that are not.
+    pub lossy: bool,
     pub elapsed_ms: u64,
     pub error: Option<String>,
     /// The usual case behind `error`, whose text does not name it.
     pub no_answer: Option<NoAnswer>,
+    /// The request reached no server: a gate held it, or no connection came about.
+    pub unsent: bool,
 }
 
-/// The usual cases in which a request that was sent gets no answer.
+/// The usual cases in which a request gets no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoAnswer {
     NoHost,
@@ -166,6 +175,7 @@ impl SendOutcome {
     fn refused(error: String) -> Self {
         SendOutcome {
             error: Some(error),
+            unsent: true,
             ..SendOutcome::default()
         }
     }
@@ -249,11 +259,26 @@ pub async fn send_verified_sign_in(spec: &RequestSpec, timeout: Duration) -> Sen
     send_gated(spec, timeout, true, Redirects::Repeated).await
 }
 
+/// [`send_verified_same_origin`] that follows a redirect only to an address that `passes`.
+pub async fn send_verified_passing(
+    spec: &RequestSpec,
+    timeout: Duration,
+    passes: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> SendOutcome {
+    send_gated(spec, timeout, true, Redirects::Passing(Box::new(passes))).await
+}
+
+/// How long a connection may take to come about, TLS included. A host that drops packets
+/// would take the whole time of the request, and then nobody knows whether it was sent.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The most redirects one send follows.
 const MAX_REDIRECTS: usize = 20;
 
+/// Whether a request to the first address may be redirected to the second one.
+type Stays = Box<dyn Fn(&reqwest::Url, &reqwest::Url) -> bool + Send + Sync>;
+
 /// Which redirects a send follows.
-#[derive(Clone, Copy)]
 enum Redirects {
     None,
     /// Up to [`MAX_REDIRECTS`], to any host.
@@ -262,6 +287,8 @@ enum Redirects {
     SameOrigin,
     /// [`Redirects::SameOrigin`], and only those that send the same request again.
     Repeated,
+    /// [`Redirects::SameOrigin`], and only to an address that passes this.
+    Passing(Box<dyn Fn(&str) -> bool + Send + Sync>),
     /// Up to [`MAX_REDIRECTS`], on the site of the first URL only.
     SameSite,
 }
@@ -269,7 +296,10 @@ enum Redirects {
 impl Redirects {
     /// `admitted` judges each one on the site as it did the request.
     fn policy(self, admitted: Admitted) -> reqwest::redirect::Policy {
-        let stays: fn(&reqwest::Url, &reqwest::Url) -> bool = match self {
+        let repeated = matches!(self, Self::Repeated);
+        let same_origin =
+            |first: &reqwest::Url, next: &reqwest::Url| first.origin() == next.origin();
+        let stays: Stays = match self {
             Self::None => return reqwest::redirect::Policy::none(),
             Self::Any => {
                 return reqwest::redirect::Policy::custom(|attempt| {
@@ -280,13 +310,16 @@ impl Redirects {
                     }
                 });
             }
-            Self::SameOrigin | Self::Repeated => |first, next| first.origin() == next.origin(),
-            Self::SameSite => |first, next| same_site(first.as_str(), next.as_str()),
+            Self::SameOrigin | Self::Repeated => Box::new(same_origin),
+            Self::Passing(passes) => {
+                Box::new(move |first, next| same_origin(first, next) && passes(next.as_str()))
+            }
+            Self::SameSite => Box::new(|first, next| same_site(first.as_str(), next.as_str())),
         };
         reqwest::redirect::Policy::custom(move |attempt| {
             let (first, next) = (attempt.previous().first(), attempt.url());
             let status = attempt.status().as_u16();
-            let another = matches!(self, Self::Repeated) && !matches!(status, 307 | 308);
+            let another = repeated && !matches!(status, 307 | 308);
             if another {
                 attempt.stop()
             } else if attempt.previous().len() >= MAX_REDIRECTS {
@@ -398,10 +431,18 @@ async fn send_unfenced(
     // A probe's targets are scoped / owned (loopback, lab, or an authorized host),
     // where self-signed certs are the norm — same rationale as raw_http's
     // AcceptAnyCert. A hand-sent request goes to any site, so it verifies.
+    // A redirect is the answer of a server that has the request.
+    let moved = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&moved);
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        seen.store(true, Ordering::Relaxed);
+        redirects.redirect(attempt)
+    });
     let client = match reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_tls)
         .redirect(redirects)
         .timeout(timeout)
+        .connect_timeout(timeout.min(CONNECT_TIMEOUT))
         .build()
     {
         Ok(client) => client,
@@ -421,12 +462,14 @@ async fn send_unfenced(
                 elapsed_ms: elapsed_ms(started),
                 error: Some(error.to_string()),
                 no_answer: NoAnswer::of(&error),
+                unsent: error.is_connect() && !moved.load(Ordering::Relaxed),
                 ..SendOutcome::default()
             };
         }
     };
 
     let status = response.status().as_u16();
+    let url = response.url().to_string();
     let headers = response
         .headers()
         .iter()
@@ -439,31 +482,58 @@ async fn send_unfenced(
     let endless = response.headers().get(reqwest::header::CONTENT_TYPE);
     let endless = endless.is_some_and(|kind| kind.as_bytes().starts_with(EVENTS.as_bytes()));
     if endless {
+        let (start, ended) = start_of(response).await;
+        let (body, lossy) = text_of(&start, !ended);
         return SendOutcome {
             status,
             headers,
-            body: String::from_utf8_lossy(&start_of(response).await).into_owned(),
+            url,
+            body,
+            cut: !ended,
+            lossy,
             elapsed_ms: elapsed_ms(started),
             ..SendOutcome::default()
         };
     }
     // The request left: a body that breaks off keeps its status but says why.
-    let (body, error) = match response.bytes().await {
+    let (body, lossy, cut, error) = match response.bytes().await {
         Ok(bytes) => {
             let slice = &bytes[..bytes.len().min(MAX_BODY_BYTES)];
-            (String::from_utf8_lossy(slice).into_owned(), None)
+            let cut = slice.len() < bytes.len();
+            let (body, lossy) = text_of(slice, cut);
+            (body, lossy, cut, None)
         }
-        Err(error) => (String::new(), Some(format!("{BODY_BROKE_OFF}: {error}"))),
+        Err(error) => (
+            String::new(),
+            false,
+            false,
+            Some(format!("{BODY_BROKE_OFF}: {error}")),
+        ),
     };
 
     SendOutcome {
         status,
         headers,
+        url,
         body,
+        cut,
+        lossy,
         elapsed_ms: elapsed_ms(started),
         error,
-        no_answer: None,
+        ..SendOutcome::default()
     }
+}
+
+/// `bytes` as text, and whether some of them were none and got replaced. Half a character
+/// at the end of a body that was `cut` is left out.
+fn text_of(bytes: &[u8], cut: bool) -> (String, bool) {
+    let whole = match std::str::from_utf8(bytes) {
+        Err(error) if cut && error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        _ => bytes,
+    };
+    let text = String::from_utf8_lossy(whole);
+    let lossy = matches!(text, Cow::Owned(_));
+    (text.into_owned(), lossy)
 }
 
 /// The kind of an answer that goes on for as long as somebody listens.
@@ -471,17 +541,19 @@ pub const EVENTS: &str = "text/event-stream";
 /// How long it is listened to.
 const LISTEN: Duration = Duration::from_secs(2);
 
-/// What an answer that never ends sent in the first two seconds.
-async fn start_of(mut response: reqwest::Response) -> Vec<u8> {
+/// What an answer that can go on for ever sent in the first two seconds, and whether that
+/// was all of it.
+async fn start_of(mut response: reqwest::Response) -> (Vec<u8>, bool) {
     let mut start = Vec::new();
     let end = tokio::time::Instant::now() + LISTEN;
-    while let Ok(Ok(Some(piece))) = tokio::time::timeout_at(end, response.chunk()).await {
-        start.extend_from_slice(&piece);
-        if start.len() >= MAX_BODY_BYTES {
-            break;
+    while start.len() < MAX_BODY_BYTES {
+        match tokio::time::timeout_at(end, response.chunk()).await {
+            Ok(Ok(Some(piece))) => start.extend_from_slice(&piece),
+            Ok(Ok(None)) => return (start, true),
+            _ => break,
         }
     }
-    start
+    (start, false)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -539,7 +611,7 @@ pub(crate) mod tests {
         let page = spec(&format!("http://127.0.0.1:{port}/news"), "GET");
         let out = runtime.block_on(send(&page, Duration::from_secs(20)));
         assert_eq!((out.status, &out.error), (200, &None));
-        assert!(out.body.starts_with("data: tick"), "{out:?}");
+        assert!(out.cut && out.body.starts_with("data: tick"), "{out:?}");
         assert!(out.elapsed_ms < 10_000, "{}", out.elapsed_ms);
     }
 
@@ -1268,6 +1340,8 @@ pub(crate) mod tests {
         for port in [port(&silent), nobody] {
             let request = spec(&format!("http://127.0.0.1:{port}/"), "GET");
             let out = send_verified(&request, Duration::from_millis(200)).await;
+            // The one that was taken can have been read.
+            assert_eq!(out.unsent, port == nobody);
             cases.push(out.no_answer);
         }
         // A lookup that finds nothing, without asking a name server.
@@ -1283,6 +1357,70 @@ pub(crate) mod tests {
         assert_eq!(
             cases,
             [NoAnswer::TimedOut, NoAnswer::Refused, NoAnswer::NoHost].map(Some)
+        );
+    }
+
+    // The clock goes on to the next timer as soon as nothing else is left to do.
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_connection_that_never_comes_about_is_no_sent_request() {
+        let _serial = serial();
+        // It is taken, and nobody ever answers the TLS greeting.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let request = spec(&format!("https://127.0.0.1:{port}/"), "POST");
+        let started = tokio::time::Instant::now();
+        let out = send_verified(&request, Duration::from_secs(30)).await;
+        assert_eq!(
+            (out.status, out.no_answer, out.unsent),
+            (0, Some(NoAnswer::TimedOut), true)
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_request_that_was_redirected_counts_as_sent() {
+        let _serial = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Nobody is there for the second request.
+            drop(listener);
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut socket, &mut request).unwrap();
+            let answer = "HTTP/1.1 307 Moved\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            std::io::Write::write_all(&mut socket, answer.as_bytes()).unwrap();
+        });
+        let request = spec(&format!("http://127.0.0.1:{port}/a"), "POST");
+        let out = send_verified_same_origin(&request, Duration::from_secs(5)).await;
+        server.join().unwrap();
+        assert_eq!(
+            (out.status, out.no_answer, out.unsent),
+            (0, Some(NoAnswer::Refused), false)
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_no_text_is_told_from_one_that_has_the_character_for_it() {
+        let of = |text: &str, lossy| (text.to_owned(), lossy);
+        assert_eq!(text_of(b"caf\xc3\xa9", false), of("caf\u{e9}", false));
+        assert_eq!(text_of(b"\x89PNG", false), of("\u{fffd}PNG", true));
+        // A site can send the character itself.
+        assert_eq!(text_of("\u{fffd}".as_bytes(), false), of("\u{fffd}", false));
+        // The cut went through a character.
+        assert_eq!(text_of(b"caf\xc3", true), of("caf", false));
+        assert_eq!(text_of(b"caf\xc3", false), of("caf\u{fffd}", true));
+        assert_eq!(
+            text_of(b"\xffcaf\xc3", true),
+            of("\u{fffd}caf\u{fffd}", true)
         );
     }
 

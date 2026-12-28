@@ -3,7 +3,7 @@
 //! must fire.
 
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -12,6 +12,8 @@ use rever_core::traffic::{RequestPatch, TrafficStore};
 use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
 use rever_tools_api::utils::Content;
 use serde_json::{Value, json};
+
+use super::listening::Listening;
 
 /// One request as the site got it.
 #[derive(Clone, Debug)]
@@ -72,6 +74,7 @@ fn read_request(socket: &mut TcpStream) -> Option<Asked> {
 /// A site on a loopback port, what it was asked, and the app that captured some of it.
 struct Site {
     port: u16,
+    _open: Listening,
     seen: Arc<Mutex<Vec<Asked>>>,
     ctx: ToolContext,
 }
@@ -80,35 +83,35 @@ impl Site {
     /// Every call is answered in a thread of its own, as the calls of a burst need it. An
     /// answer may start with header lines of its own and an empty one.
     fn new(answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
         let (log, answer) = (seen.clone(), Arc::new(answer));
-        std::thread::spawn(move || {
-            for socket in listener.incoming() {
-                let Ok(mut socket) = socket else { return };
-                let (log, answer) = (log.clone(), answer.clone());
-                std::thread::spawn(move || {
-                    let Some(asked) = read_request(&mut socket) else {
-                        return;
-                    };
-                    log.lock().unwrap().push(asked.clone());
-                    let (status, text) = answer(&asked);
-                    let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("X: y", &text));
-                    let _ = write!(
-                        socket,
-                        "HTTP/1.1 {status} X\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
+        let open = Listening::new(move |mut socket| {
+            let (log, answer) = (log.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let Some(asked) = read_request(&mut socket) else {
+                    return;
+                };
+                log.lock().unwrap().push(asked.clone());
+                let (status, text) = answer(&asked);
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("X: y", &text));
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
         });
         let ctx = ToolContext::new(
             Arc::new(Mutex::new(TrafficStore::default())),
             Arc::new(NoBrowser),
             std::env::temp_dir(),
         );
-        Self { port, seen, ctx }
+        Self {
+            port: open.port,
+            _open: open,
+            seen,
+            ctx,
+        }
     }
 
     /// The app captured this call and its answer, after the ones captured before.

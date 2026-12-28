@@ -61,6 +61,8 @@ mod host_header;
 mod http_smuggling;
 mod idor;
 mod jwt;
+#[cfg(test)]
+mod listening;
 mod nosqli;
 mod oauth;
 mod open_redirect;
@@ -143,12 +145,14 @@ pub(crate) fn pretty(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::sync::{Arc, Mutex};
 
     use rever_core::traffic::{RequestPatch, TrafficStore};
     use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
     use serde_json::{Value, json};
+
+    use super::listening::Listening;
 
     /// One request as the server read it: its target and its body.
     fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
@@ -183,26 +187,20 @@ mod tests {
         body: &str,
         param: &str,
     ) -> Vec<(String, String)> {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let log = seen.clone();
-        std::thread::spawn(move || {
-            for socket in listener.incoming() {
-                let Ok(mut socket) = socket else { return };
-                if let Some(request) = read_request(&mut socket) {
-                    log.lock().unwrap().push(request);
-                }
-                let _ = socket.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                );
+        let site = Listening::new(move |mut socket| {
+            if let Some(request) = read_request(&mut socket) {
+                log.lock().unwrap().push(request);
             }
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         });
         let mut store = TrafficStore::default();
         let headers = [("Content-Type".to_owned(), content_type.to_owned())];
         let request = RequestPatch {
             request_id: "r".to_owned(),
-            url: Some(format!("http://127.0.0.1:{port}/search{query}")),
+            url: Some(format!("http://127.0.0.1:{}/search{query}", site.port)),
             method: Some("POST".to_owned()),
             request_headers: Some(headers.into_iter().collect()),
             request_post_data: Some(body.to_owned()),

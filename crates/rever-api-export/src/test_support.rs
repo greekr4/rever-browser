@@ -190,8 +190,7 @@ pub(crate) fn ok(body: &str) -> Reply {
     Reply {
         status: 200,
         body: body.to_owned(),
-        error: None,
-        set_cookies: Vec::new(),
+        ..Reply::default()
     }
 }
 

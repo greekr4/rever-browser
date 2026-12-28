@@ -598,6 +598,121 @@ const CHANGES: &[&str] = &[
     "unauth",
 ];
 
+/// More words that can name a change. Each of them names reads too, so an export does not
+/// count them. A check does, since it sends on its own ([`effect_of`]).
+const MAY_CHANGE: &[&str] = &[
+    "clear",
+    "archive",
+    "unarchive",
+    "restore",
+    "join",
+    "leave",
+    "start",
+    "run",
+    "rerun",
+    "retry",
+    "sync",
+    "import",
+    "claim",
+    "mark",
+    "unmark",
+    "dismiss",
+    "block",
+    "unblock",
+    "mute",
+    "unmute",
+    "pin",
+    "unpin",
+    "star",
+    "unstar",
+    "close",
+    "reopen",
+    "lock",
+    "unlock",
+    "set",
+    "unset",
+    "assign",
+    "unassign",
+    "apply",
+    "grant",
+    "deny",
+    "decline",
+    "ban",
+    "unban",
+    "kick",
+    "kill",
+    "abort",
+    "pause",
+    "resume",
+    "suspend",
+    "finish",
+    "complete",
+    "acknowledge",
+    "ack",
+    "snooze",
+    "hide",
+    "unhide",
+    "move",
+    "rename",
+    "merge",
+    "clone",
+    "duplicate",
+    "undo",
+    "revert",
+    "rollback",
+    "flush",
+    "wipe",
+    "trash",
+    "empty",
+    "refresh",
+    "renew",
+    "rotate",
+    "generate",
+    "regenerate",
+    "rebuild",
+    "reindex",
+    "resend",
+    "refund",
+    "charge",
+    "buy",
+    "reserve",
+    "release",
+    "register",
+    "signup",
+    "enroll",
+    "verify",
+    "connect",
+    "disconnect",
+    "attach",
+    "detach",
+    "link",
+    "unlink",
+    "share",
+    "unshare",
+    "upvote",
+    "downvote",
+    "unfavorite",
+    "optin",
+    "optout",
+    "install",
+    "uninstall",
+    "deploy",
+    "reboot",
+    "shutdown",
+];
+
+/// The starts of words that are written as one, such as `deleteuser`. For a check too.
+const CHANGE_STARTS: &[&str] = &[
+    "delete",
+    "remove",
+    "destroy",
+    "logout",
+    "signout",
+    "unsubscribe",
+    "deactivate",
+    "cancel",
+];
+
 const SECRET_WORDS: &[&str] = &[
     "tokens",
     "cookies",
@@ -917,26 +1032,58 @@ const CHANGE_PHRASES: &[&str] = &[
     "mark-seen",
 ];
 
+/// The words in `text` of an address or a form as a server reads them. A broken escape
+/// stays as it is and hides nothing beside it.
+fn decoded(text: &str) -> String {
+    form_urlencoded::parse(text.as_bytes())
+        .map(|(name, value)| format!("{name}={value}&"))
+        .collect()
+}
+
 /// Whether `value` holds a [`CHANGES`] word or a [`CHANGE_PHRASES`] phrase, past camel
 /// case, separators and percent encoding.
 pub fn dangerous_intent(value: &str) -> bool {
-    let decoded =
-        decode_uri_component(&value.replace('+', " ")).unwrap_or_else(|| value.to_owned());
-    let mut split = String::with_capacity(decoded.len());
+    names_change(&decoded(value))
+}
+
+/// Whether what is sent along, `raw` as it goes out, holds a GraphQL mutation or what
+/// [`dangerous_intent`] looks for.
+fn acts(raw: &str) -> bool {
+    let sent = decoded(raw);
+    MUTATION_RE.is_match(&sent) || names_change(&sent)
+}
+
+/// Whether `value` holds a word that may name a change ([`MAY_CHANGE`], [`CHANGE_STARTS`]).
+fn may_change(value: &str) -> bool {
+    words_of(&decoded(value)).iter().any(|word| {
+        MAY_CHANGE.contains(&word.as_str())
+            || CHANGE_STARTS.iter().any(|start| word.starts_with(start))
+    })
+}
+
+/// The words of `text` in lower case, past camel case and separators.
+fn words_of(text: &str) -> Vec<String> {
+    let mut split = String::with_capacity(text.len());
     let mut previous = '\0';
-    for c in decoded.chars() {
+    for c in text.chars() {
         if c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || previous.is_ascii_digit()) {
             split.push('-');
         }
         split.push(c);
         previous = c;
     }
-    let lower = split.to_lowercase();
-    let words: Vec<&str> = lower
+    split
+        .to_lowercase()
         .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
         .filter(|word| !word.is_empty())
-        .collect();
-    if words.iter().any(|word| CHANGES.contains(word)) {
+        .map(str::to_owned)
+        .collect()
+}
+
+/// [`dangerous_intent`] of a text without percent encoding.
+fn names_change(text: &str) -> bool {
+    let words = words_of(text);
+    if words.iter().any(|word| CHANGES.contains(&word.as_str())) {
         return true;
     }
     let joined = words.join("-");
@@ -1762,25 +1909,49 @@ fn effect_for(method: &str, template: &str, name: &str, raw: &str, page: bool) -
     match upper.as_str() {
         "HEAD" | "OPTIONS" => CliEffect::Read,
         "GET" => {
-            let acts = MUTATION_RE.is_match(raw)
-                || dangerous_intent(raw)
-                || (dangerous_intent(template) && !page);
-            if acts {
+            if acts(raw) || (dangerous_intent(template) && !page) {
                 CliEffect::Write
             } else {
                 CliEffect::Read
             }
         }
         "POST" | "PUT" | "PATCH" | "DELETE" => CliEffect::Write,
-        _ if dangerous_intent(template)
-            || dangerous_intent(name)
-            || dangerous_intent(raw)
-            || MUTATION_RE.is_match(raw) =>
-        {
-            CliEffect::Write
-        }
+        _ if dangerous_intent(template) || dangerous_intent(name) || acts(raw) => CliEffect::Write,
         _ => CliEffect::Unknown,
     }
+}
+
+/// What a call of `command` with the values `given` does, judged as a captured call is
+/// ([`effect_for`]), and a HEAD or an OPTIONS by its words too. [`CliCommand::effect`] is
+/// not asked: a file can say anything there. `strict` is for a call that nobody named, sent
+/// among others: a word that only may name a change counts too, and a page with a form is a
+/// read only when it goes out with the mark of the site's router.
+pub fn effect_of(command: &CliCommand, given: &Record<String>, strict: bool) -> CliEffect {
+    let (path, fixed) = command
+        .path
+        .split_once('?')
+        .unwrap_or((command.path.as_str(), ""));
+    let sent = || given.iter().filter(|(_, value)| !value.is_empty());
+    // What goes along and not what could: the router's mark makes a page only then.
+    let keys: Vec<&str> = query_keys(fixed)
+        .filter(|key| !key.is_empty())
+        .chain(sent().map(|(name, _)| name.as_str()))
+        .collect();
+    let page = page_path(path, &keys, routed(path, keys.iter().copied()))
+        && (!strict || keys.contains(&"_rsc"));
+    let mut raw = fixed.to_owned();
+    for (name, value) in sent() {
+        raw.push_str(&format!("&{name}={value}"));
+    }
+    if strict && (may_change(path) || may_change(&raw)) {
+        return CliEffect::Write;
+    }
+    // Many servers run what a GET does for a HEAD too.
+    let method = match command.method.to_ascii_uppercase().as_str() {
+        "HEAD" | "OPTIONS" => "GET",
+        _ => command.method.as_str(),
+    };
+    effect_for(method, path, &command.name, &raw, page)
 }
 
 /// The fields of a captured request body.
@@ -1911,7 +2082,10 @@ fn absorb(cluster: &mut Cluster, call: &CapturedCall, url: &Url, path_values: &[
             .filter(|(name, value)| !xhr_mark(name, value))
             .filter_map(|(name, _)| Some((header_flag(name)?, ""))),
     );
-    let pointers = json_pointers(call.response_body.as_deref());
+    // The names of an error say nothing of the answer.
+    let answer = call.response_body.as_deref();
+    let refused = call.status.is_some_and(|status| status >= 400);
+    let pointers = json_pointers(answer.filter(|_| !refused));
     if pointers.len() > cluster.pointers.len() {
         cluster.pointers = pointers;
     }
@@ -4788,10 +4962,13 @@ mod tests {
             "sign_out",
             "logOff",
             "markRead",
+            // A broken escape hides nothing beside it.
+            "/%/%6Cogout",
+            "/%FF/%6Cogout",
         ] {
             assert!(dangerous_intent(risky), "{risky}");
         }
-        // A broken escape leaves the text undecoded.
+        // It is no separator.
         for harmless in ["getUsers", "address", "signature", "%zzdelete", ""] {
             assert!(!dangerous_intent(harmless), "{harmless}");
         }
@@ -6154,6 +6331,20 @@ mod tests {
     }
 
     #[test]
+    fn the_names_of_a_refusal_are_no_names_of_the_answer() {
+        let answered = |status: u16, body: &str| CapturedCall {
+            status: Some(status),
+            response_body: Some(body.to_owned()),
+            ..call(&format!("r{status}"), "https://t.example/me")
+        };
+        let refused = answered(401, r#"{"error":"no","message":"who","path":"/me"}"#);
+        let calls = [refused.clone(), answered(200, r#"{"id":1}"#)];
+        let names = |calls: &[CapturedCall]| compile(calls).commands[0].response_pointers.clone();
+        assert_eq!(names(&calls), ["/id"]);
+        assert_eq!(names(&[refused]), Vec::<String>::new());
+    }
+
+    #[test]
     fn effect_is_judged_by_method_and_mutation_words() {
         let judged = |method: &str, path: &str| {
             let mut data = compile(&[CapturedCall {
@@ -6270,6 +6461,10 @@ mod tests {
             // The page words read only in the path: in the query they name an action.
             "/x?action=create",
             "/x?query=mutation+x",
+            "/x?query=%0Amutation%7Bempty%7D",
+            "/x?query=%6Dutation%7Bempty%7D",
+            // A broken escape in one part hides nothing in another.
+            "/x?q=100%&do=%61pprove",
             // A script's own GET can act on what the session holds.
             "/login",
             "/api/cart/checkout",
@@ -6288,6 +6483,86 @@ mod tests {
         }
         assert_eq!(judged("POST", "/portfolio/create"), CliEffect::Write);
         assert_eq!(judged("TRACE", "/item/create"), CliEffect::Write);
+    }
+
+    #[test]
+    fn the_effect_of_a_command_does_not_come_from_its_file() {
+        let judged_as = |strict: bool, path: &str, given: &[(&str, &str)]| {
+            let command = CliCommand {
+                effect: CliEffect::Read,
+                query: record([("_rsc", optional(CliParamKind::String))]),
+                ..command("get-it", "GET", path)
+            };
+            let given = given
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+            effect_of(&command, &given.collect(), strict)
+        };
+        let judged = |path: &str, given: &[(&str, &str)]| judged_as(false, path, given);
+        for (path, given) in [
+            ("/items", &[][..]),
+            ("/items", &[("q", "Hat")]),
+            ("/items/{id0}", &[("id0", "7")]),
+            // A page the router fetches, with its mark. This one is a page without it too.
+            ("/login", &[("_rsc", "1a2b3")]),
+            ("/portfolio/create", &[("_rsc", "1a2b3")]),
+            ("/portfolio/create", &[]),
+            ("/items?sort=name", &[]),
+        ] {
+            assert_eq!(judged(path, given), CliEffect::Read, "{path} {given:?}");
+        }
+        for (path, given) in [
+            ("/account/delete", &[][..]),
+            ("/account/%64elete", &[]),
+            ("/graphql?query=mutation%7Bempty%7D", &[]),
+            ("/graphql?query=%0Amutation%7Bempty%7D", &[]),
+            ("/graphql?query=%0Amutation%7Bempty%7D", &[("q", "100%")]),
+            ("/items?action=cancel", &[]),
+            ("/graphql", &[("q", "mutation{empty}")]),
+            ("/items", &[("q", "cancel")]),
+            ("/items/{id0}", &[("id0", "delete")]),
+            ("/items/{id0}/edit", &[("id0", "delete")]),
+            ("/%/%6Cogout", &[]),
+            ("/portfolio/create", &[("title", "Hat")]),
+            // Without the mark it is a call like that of a script.
+            ("/login", &[]),
+            ("/login", &[("_rsc", "")]),
+        ] {
+            assert_eq!(judged(path, given), CliEffect::Write, "{path} {given:?}");
+        }
+        for method in ["HEAD", "options"] {
+            let command = |path| command("ask-it", method, path);
+            let effect = |path| effect_of(&command(path), &Record::new(), false);
+            assert_eq!(effect("/account/delete"), CliEffect::Write, "{method}");
+            assert_eq!(effect("/items"), CliEffect::Read, "{method}");
+        }
+        // A call that nobody named is a read only without a doubt.
+        for (path, given) in [
+            ("/portfolio/create", &[][..]),
+            ("/cart/add", &[]),
+            ("/api/items/update", &[]),
+            ("/deleteuser", &[]),
+            ("/orders/cancelled", &[]),
+            ("/notifications/clear", &[]),
+            ("/items/archive", &[]),
+            ("/api/setLanguage", &[]),
+            ("/items", &[("q", "archive")]),
+        ] {
+            assert_eq!(judged(path, given), CliEffect::Read, "{path} {given:?}");
+            let strict = judged_as(true, path, given);
+            assert_eq!(strict, CliEffect::Write, "{path} {given:?}");
+        }
+        for (path, given) in [
+            ("/items", &[("q", "Hat")][..]),
+            ("/articles/pinned", &[]),
+            ("/archives/2026", &[]),
+            ("/settings", &[]),
+            ("/login", &[("_rsc", "1a2b3")]),
+            ("/portfolio/create", &[("_rsc", "1a2b3")]),
+        ] {
+            let strict = judged_as(true, path, given);
+            assert_eq!(strict, CliEffect::Read, "{path} {given:?}");
+        }
     }
 
     #[test]

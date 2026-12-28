@@ -180,6 +180,16 @@ pub struct ApiEndpoint {
 }
 
 impl ApiEndpoint {
+    /// The names an answer had, as far as the capture tells: those at the top of a JSON
+    /// object, no name of a secret, twelve at most. An answer that is a list has none.
+    pub fn answer_names(&self) -> Vec<&str> {
+        self.command
+            .response_pointers
+            .iter()
+            .map(|pointer| pointer.strip_prefix('/').unwrap_or(pointer))
+            .collect()
+    }
+
     /// Why this crate cannot call it: it is a socket or a stream the capture never saw
     /// end, or it takes a multipart form and no other body. `None` for every other
     /// endpoint.

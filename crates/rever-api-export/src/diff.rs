@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::bundle::{ApiBundle, ApiEndpoint};
 use crate::openapi::{json_types, shape, text_types};
+use crate::pick::one_line as plain;
 
 /// The sign-in headers an export from before 0.3.8 names. Of any other it says nothing.
 const FIRST_NAMED: [&str; 3] = ["cookie", "authorization", "x-api-key"];
@@ -336,13 +337,6 @@ fn moved(what: &str, before: Vec<String>, now: Vec<String>) -> Vec<String> {
     let gone = before.iter().filter(|name| !now.contains(name));
     new.map(|name| format!("new {what}: {name}"))
         .chain(gone.map(|name| format!("{what} not in the new export: {name}")))
-        .collect()
-}
-
-/// `text` on one line of a terminal: a captured name may hold any character.
-fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 

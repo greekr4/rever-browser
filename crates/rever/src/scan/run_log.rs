@@ -437,10 +437,13 @@ pub(crate) struct Scratch(PathBuf);
 #[cfg(test)]
 impl Scratch {
     pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Tests side by side ask for the same name in the same millisecond.
+        static MADE: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "rever-scan-logs-{name}-{}-{}",
             std::process::id(),
-            crate::app::now_ms()
+            MADE.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("a temp folder");

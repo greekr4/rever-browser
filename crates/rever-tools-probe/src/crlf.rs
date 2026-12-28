@@ -448,7 +448,7 @@ mod tests {
             body: body.to_owned(),
             elapsed_ms: 1,
             error: error.map(str::to_owned),
-            no_answer: None,
+            ..SendOutcome::default()
         };
         let plain = sent(PLAIN);
         let text = plain.text.as_str();

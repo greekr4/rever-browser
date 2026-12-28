@@ -2,7 +2,8 @@
 //! Every run is killed at a limit, so a binary that opened a window instead of
 //! answering fails the test instead of hanging it.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,7 +214,7 @@ fn api_list_shows_the_command_without_sending_a_request() {
 }
 
 #[test]
-fn api_call_names_an_unknown_command_and_exits_one() {
+fn api_call_names_an_unknown_command_and_exits_two() {
     let bundle = Bundle::write();
     let mut command = rever(&["api", "call"]);
     command.arg(&bundle.0).arg("nope");
@@ -221,10 +222,109 @@ fn api_call_names_an_unknown_command_and_exits_one() {
     assert_eq!(
         (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
         (
-            Some(1),
+            Some(2),
             "",
             "rever api: unknown command \"nope\". The bundle has get-api-me.\n"
         )
+    );
+}
+
+/// A site on this computer that gives `answers` one after the other, one to each
+/// connection. Its address.
+fn site(answers: &'static [&'static str]) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let address = format!("http://{}", server.local_addr().expect("address"));
+    thread::spawn(move || {
+        for answer in answers {
+            let (mut socket, _) = server.accept().expect("a client");
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = write!(socket, "HTTP/1.1 {answer}");
+        }
+    });
+    address
+}
+
+/// A file that holds the bundle of `address` with a read that had the names `id` and `name`.
+fn bundle_of(address: &str) -> Bundle {
+    let bundle = Bundle::write();
+    let text = std::fs::read_to_string(&bundle.0).expect("reads");
+    let text = text.replace("https://shop.test", address).replace(
+        r#""responsePointers": []"#,
+        r#""responsePointers": ["/id", "/name"]"#,
+    );
+    std::fs::write(&bundle.0, text).expect("writes the bundle");
+    bundle
+}
+
+#[test]
+fn api_call_prints_the_body_alone_and_its_exit_code_tells_a_refusal() {
+    let address = site(&[
+        "200 OK\r\nConnection: close\r\n\r\n[{\"id\":1,\"name\":\"Hat\"},{\"id\":2}]",
+        "404 Not Found\r\nConnection: close\r\n\r\n{\"error\":\"gone\"}",
+    ]);
+    let bundle = bundle_of(&address);
+    let file = bundle.0.to_str().expect("UTF-8");
+    let call = [
+        "api",
+        "call",
+        file,
+        "--fields",
+        "id",
+        "--limit",
+        "1",
+        "get-api-me",
+    ];
+    let ran = run_at_an_empty_home(&call);
+    assert_eq!(
+        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+        (Some(0), "[{\"id\":1}]\n", "HTTP 200\n")
+    );
+    let ran = run_at_an_empty_home(&call);
+    assert_eq!(
+        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+        (Some(1), "{\"error\":\"gone\"}\n", "HTTP 404\n")
+    );
+}
+
+#[test]
+fn api_check_says_what_changed_with_its_exit_code() {
+    let address = site(&[
+        "200 OK\r\nConnection: close\r\n\r\n{\"id\":1,\"name\":\"Hat\"}",
+        "200 OK\r\nConnection: close\r\n\r\n{\"error\":\"moved\"}",
+        "401 Unauthorized\r\nConnection: close\r\n\r\n",
+    ]);
+    let bundle = bundle_of(&address);
+    let file = bundle.0.to_str().expect("UTF-8");
+    let ran = run_at_an_empty_home(&["api", "check", file]);
+    assert_eq!(
+        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+        (
+            Some(0),
+            "same            get-api-me  HTTP 200\n\nAsked 1 of 1 command(s): 0 changed, 0 without a verdict, 1 as before.\n",
+            ""
+        )
+    );
+    let ran = run_at_an_empty_home(&["api", "check", file, "--json"]);
+    let report: Value = serde_json::from_str(&ran.stdout).expect("JSON alone");
+    assert_eq!(
+        (
+            ran.code,
+            &report["changed"],
+            &report["commands"][0]["missing"]
+        ),
+        (Some(1), &json!(true), &json!(["id", "name"]))
+    );
+    let ran = run_at_an_empty_home(&["api", "check", file]);
+    assert_eq!(ran.code, Some(2), "{}", ran.stdout);
+    assert!(ran.stdout.starts_with("signed out "), "{}", ran.stdout);
+    // The values file is read before anything is sent.
+    let ran = run_at_an_empty_home(&["api", "check", file, "--values", "/no/such/file.json"]);
+    assert_eq!((ran.code, ran.stdout.as_str()), (Some(2), ""));
+    assert!(
+        ran.stderr
+            .starts_with("rever api: /no/such/file.json: cannot read it: "),
+        "{}",
+        ran.stderr
     );
 }
 

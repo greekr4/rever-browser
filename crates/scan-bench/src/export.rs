@@ -804,11 +804,7 @@ impl Callers<'_> {
             .stdin(Stdio::null())
             .output()
         {
-            Ok(output) if output.status.success() => Answer::of_output(&output.stdout),
-            Ok(output) => Answer {
-                error: Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-                ..Answer::default()
-            },
+            Ok(output) => Answer::of_output(&output.stdout, &output.stderr),
             Err(error) => Answer {
                 error: Some(format!("{} api call: {error}", self.app.display())),
                 ..Answer::default()
@@ -915,7 +911,7 @@ impl Outcome {
     }
 }
 
-/// What a runner answered to one call: the first line `HTTP <status>` and the body.
+/// What a runner answered to one call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Answer {
     status: Option<u16>,
@@ -925,21 +921,29 @@ struct Answer {
 }
 
 impl Answer {
-    /// The stdout of a `rever api call` that ended well.
-    fn of_output(stdout: &[u8]) -> Self {
-        let text = String::from_utf8_lossy(stdout);
-        let text: &str = &text;
-        let (status, body) = text.split_once('\n').unwrap_or((text, ""));
+    /// What a `rever api call` wrote: the body on stdout, and on stderr a line `HTTP <status>`
+    /// or else why nothing was answered.
+    fn of_output(stdout: &[u8], stderr: &[u8]) -> Self {
+        let status_in = |line: &str| line.strip_prefix("HTTP ")?.trim().parse().ok();
+        let said = String::from_utf8_lossy(stderr);
+        let mut body = String::from_utf8_lossy(stdout).into_owned();
+        let mut status = said.lines().find_map(status_in);
+        // A build up to 0.3.10 wrote the status as the first line of stdout.
+        let (first, rest) = body.split_once('\n').unwrap_or((body.as_str(), ""));
+        if status.is_none()
+            && let Some(old) = status_in(first)
+        {
+            status = Some(old);
+            body = rest.to_owned();
+        }
         Self {
-            status: status
-                .strip_prefix("HTTP ")
-                .and_then(|status| status.trim().parse().ok()),
-            body: body.to_owned(),
-            ..Self::default()
+            status,
+            body,
+            error: status.is_none().then(|| said.trim().to_owned()),
         }
     }
 
-    /// The JSON value the body starts with. A hint printed after it is not part of it.
+    /// The JSON value the body starts with.
     fn json(&self) -> Option<Value> {
         let start = self.body.find(['{', '['])?;
         serde_json::Deserializer::from_str(&self.body[start..])
@@ -1564,10 +1568,17 @@ mod tests {
         serde_json::from_str(text).expect("a bundle")
     }
 
+    /// The answer of a call that wrote the first line of `text` on stderr and the rest on
+    /// stdout.
+    fn answer(text: &str) -> Answer {
+        let (said, body) = text.split_once('\n').unwrap_or((text, ""));
+        Answer::of_output(body.as_bytes(), said.as_bytes())
+    }
+
     /// What a runner answered, with the hits the copy logged meanwhile.
     fn replied(text: &str, hits: &[Hit]) -> Replied {
         Replied {
-            answer: Answer::of_output(text.as_bytes()),
+            answer: answer(text),
             hits: Some(hits.to_vec()),
         }
     }
@@ -1655,7 +1666,7 @@ mod tests {
             &endpoint,
             key.account_of(endpoint.role()),
             Replied {
-                answer: Answer::of_output(text.as_bytes()),
+                answer: answer(text),
                 hits: hits.map(<[Hit]>::to_vec),
             },
         )
@@ -2366,6 +2377,20 @@ mod tests {
         #[test]
         fn any_success_passes_when_the_key_names_no_status() {
             assert_eq!(reasons(LIST, "HTTP 204\n", None), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_build_that_wrote_the_status_on_stdout_is_still_read() {
+            let new = Answer::of_output(b"{\"id\":1}", b"a note\nHTTP 201\n");
+            let old = Answer::of_output(b"HTTP 201\n{\"id\":1}", b"a note\n");
+            assert_eq!((new.status, &new.error), (Some(201), &None));
+            assert_eq!(new, old);
+        }
+
+        #[test]
+        fn a_call_that_got_no_answer_gives_what_the_runner_said() {
+            let error = "rever api: error sending request: the connection was refused";
+            assert_eq!(reasons(LIST, error, None), [error]);
         }
 
         #[test]

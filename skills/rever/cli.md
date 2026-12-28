@@ -428,7 +428,22 @@ they are large.
 An `api.json` the user exported from Rever needs no revb but `rever api`, which is
 part of the app's own program. `api list api.json` after
 `"/Applications/Rever Browser.app/Contents/MacOS/rever"` lists its commands, and
-`api call api.json <command> --flag value` runs one.
+`api call api.json <command> --flag value` runs one. stdout has the body alone, so it
+can go into `jq`. The status is on stderr, and the exit code is 0 for a 2xx or 3xx
+answer, 1 for a refusal, no answer or a body that is cut or no text, and 2 for a call
+that was not sent, be it a wrong one or no connection to the site.
+For a short answer put `--fields name,price` and `--limit 10` in front of the command
+name. A HAR file saved in Chrome's network panel becomes an `api.json` with
+`api export capture.har`.
+
+`api check api.json` asks the commands that read, one after the other, and says which no
+longer answer as the export says. It leaves out what the export marks as a write, reads
+sent with POST, downloads, and what it can recognize as a write by a word in the address
+or an input, such as delete or archive. It cannot recognize all of them. `--only
+<command>` asks a single command, also one left out for a word like archive. Exit code 0
+is nothing changed in what it asked, 1 something changed, 2 no verdict, for example
+signed out. Inputs come from a file of the user:
+`--values values.json` with `{"<command>": {"<flag>": "<value>"}}`.
 
 ## Secrets
 
