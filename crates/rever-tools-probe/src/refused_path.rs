@@ -449,6 +449,7 @@ fn user_headers(rows: &[Arc<StoredRequest>], cookies: Option<String>) -> Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listening::Listening;
 
     #[test]
     fn a_path_has_about_ten_other_spellings() {
@@ -478,24 +479,23 @@ mod tests {
     }
 
     /// A site on this computer that answers with `answer` to a path and its headers.
-    fn serve(answer: fn(&str, &str) -> (u16, String)) -> Url {
+    fn serve(answer: fn(&str, &str) -> (u16, String)) -> Listening {
         use std::io::{Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let site = format!("http://{}/", server.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for mut socket in server.incoming().flatten() {
-                let mut head = [0; 4096];
-                let read = socket.read(&mut head).unwrap_or(0);
-                let head = String::from_utf8_lossy(&head[..read]).into_owned();
-                let (status, body) = answer(head.split(' ').nth(1).unwrap_or_default(), &head);
-                let length = body.len();
-                let _ = write!(
-                    socket,
-                    "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-                );
-            }
-        });
-        Url::parse(&site).unwrap()
+        Listening::new(move |mut socket| {
+            let mut head = [0; 4096];
+            let read = socket.read(&mut head).unwrap_or(0);
+            let head = String::from_utf8_lossy(&head[..read]).into_owned();
+            let (status, body) = answer(head.split(' ').nth(1).unwrap_or_default(), &head);
+            let length = body.len();
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        })
+    }
+
+    fn address(site: &Listening) -> Url {
+        Url::parse(&format!("http://127.0.0.1:{}/", site.port)).unwrap()
     }
 
     #[test]
@@ -503,8 +503,8 @@ mod tests {
         const REFUSED: &str = "<p>Not for you</p>";
         const LIST: &str = "<h1>People</h1><li>Ann Bell</li><li>Carl Dorn</li>";
         let user = User { headers: vec![] };
-        let opens = |site: Url| {
-            let open = open(&user, &site, "/desk/people", "");
+        let opens = |site: &Listening| {
+            let open = open(&user, &address(site), "/desk/people", "");
             open.map(|open| open.way.how)
         };
         // The rule knows one spelling, the router all.
@@ -513,7 +513,7 @@ mod tests {
             true => (200, LIST.to_owned()),
             false => (404, "<p>No such page</p>".to_owned()),
         });
-        assert_eq!(opens(typed), Some("first letter"));
+        assert_eq!(opens(&typed), Some("first letter"));
         // The front believes a header, and the first page is another one.
         let front = serve(|path, head| match path {
             "/desk/people" => (403, REFUSED.to_owned()),
@@ -521,7 +521,7 @@ mod tests {
             "/" => (200, "<p>Welcome to the desk</p>".to_owned()),
             _ => (404, "<p>No such page</p>".to_owned()),
         });
-        assert_eq!(opens(front), Some("X-Rewrite-URL"));
+        assert_eq!(opens(&front), Some("X-Rewrite-URL"));
         // One page for all, with the address in it and with other entries at each call.
         let all = serve(|path, _| {
             static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(7);
@@ -548,7 +548,7 @@ mod tests {
             }
         });
         for _ in 0..5 {
-            assert_eq!(opens(all.clone()), None);
+            assert_eq!(opens(&all), None);
         }
         // A list for the staff has a field for the password of a new one, and a login for
         // everybody else.
@@ -561,7 +561,7 @@ mod tests {
         let user = User {
             headers: vec![("Cookie".to_owned(), "s=1".to_owned())],
         };
-        let open = open(&user, &staff, "/desk/people", "");
+        let open = open(&user, &address(&staff), "/desk/people", "");
         assert_eq!(open.map(|open| open.way.how), Some("first letter"));
     }
 

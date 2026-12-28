@@ -24,8 +24,8 @@ pub use request_spec::{
 };
 pub use send::{
     NoAnswer, STOPPED, SendOutcome, send, send_fenced, send_once, send_verified,
-    send_verified_same_origin, send_verified_sign_in, sent_on_this_thread, stop_on, take_held,
-    unanswered_on_this_thread,
+    send_verified_passing, send_verified_same_origin, send_verified_sign_in, sent_on_this_thread,
+    stop_on, take_held, unanswered_on_this_thread,
 };
 
 /// Registers the tools in catalog order.

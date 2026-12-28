@@ -137,7 +137,7 @@ pub(crate) fn shape(path: &str) -> String {
 }
 
 /// The names of the slots of `path`, in order.
-fn slots(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn slots(path: &str) -> impl Iterator<Item = &str> {
     path.split('{')
         .skip(1)
         .filter_map(|part| part.split_once('}'))
@@ -219,21 +219,19 @@ fn operation(path: &str, endpoint: &ApiEndpoint, others: &[&str]) -> Value {
         }
     };
     let mut response = json!({ "description": said });
-    if !command.response_pointers.is_empty() {
-        let schema = answer(&command.response_pointers);
+    let names = endpoint.answer_names();
+    if !names.is_empty() {
+        let schema = answer(&names);
         response["content"] = json!({ "application/json": { "schema": schema } });
     }
     operation["responses"] = json!({ key: response });
     operation
 }
 
-/// The schema of an answer with the names `pointers` hold. The compiler keeps no type of
-/// them, no name of a secret, and twelve at most.
-fn answer(pointers: &[String]) -> Value {
-    let names = pointers
-        .iter()
-        .map(|pointer| pointer.strip_prefix('/').unwrap_or(pointer));
-    let properties: Map<String, Value> = names.map(|name| (name.to_owned(), json!({}))).collect();
+/// The schema of an answer with `names`. The compiler keeps no type of them.
+fn answer(names: &[&str]) -> Value {
+    let properties = names.iter().map(|name| ((*name).to_owned(), json!({})));
+    let properties: Map<String, Value> = properties.collect();
     json!({
         "type": "object",
         "description": "Names that an answer had. There may be more.",

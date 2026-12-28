@@ -1,7 +1,9 @@
 //! The transport of both runners: [`send_verified_same_origin`], the send path
 //! that checks the server certificate and talks to the bundle's own origin only.
 
-use rever_tools_http::{replay_spec, send_verified_same_origin, send_verified_sign_in};
+use rever_tools_http::{
+    NoAnswer, replay_spec, send_verified_passing, send_verified_same_origin, send_verified_sign_in,
+};
 
 use crate::call::{BoxFuture, Reply, Request, TIMEOUT, Transport};
 
@@ -9,6 +11,7 @@ use crate::call::{BoxFuture, Reply, Request, TIMEOUT, Transport};
 /// for it. A redirect to another scheme, host or port comes back as its 3xx answer:
 /// no sign-in body, header or cookie goes there, and none of its cookies is kept. The call
 /// that signs in goes through [`send_verified_sign_in`], for the cookies of its own answer.
+/// The redirects of a check have to pass its rule too.
 pub struct Verified;
 
 impl Transport for Verified {
@@ -20,9 +23,12 @@ impl Transport for Verified {
                 request.headers.clone(),
                 request.body.clone(),
             );
-            let outcome = match request.signs_in {
-                true => send_verified_sign_in(&spec, TIMEOUT).await,
-                false => send_verified_same_origin(&spec, TIMEOUT).await,
+            let outcome = match request.rule.clone() {
+                Some(rule) => {
+                    send_verified_passing(&spec, TIMEOUT, move |to| rule.follows(to)).await
+                }
+                None if request.signs_in => send_verified_sign_in(&spec, TIMEOUT).await,
+                None => send_verified_same_origin(&spec, TIMEOUT).await,
             };
             // One pair per header, so a server that sets two cookies has two.
             let set_cookies = outcome
@@ -31,13 +37,36 @@ impl Transport for Verified {
                 .filter(|(name, _)| name == "set-cookie")
                 .map(|(_, value)| value.clone())
                 .collect();
+            let led_to = match outcome.redirect() {
+                Some(location) => Some(location.to_owned()),
+                None => Some(outcome.url).filter(|url| !url.is_empty() && *url != request.url),
+            };
+            // The text of the client does not say what went wrong.
+            let error = outcome.error.map(|error| match outcome.no_answer {
+                Some(why) if outcome.unsent => said(why).to_owned(),
+                Some(why) => format!("{error}: {}", said(why)),
+                None => error,
+            });
             Reply {
                 status: outcome.status,
                 body: outcome.body,
-                error: outcome.error,
+                error,
                 set_cookies,
+                cut: outcome.cut,
+                lossy: outcome.lossy,
+                led_to,
+                unsent: outcome.unsent,
             }
         })
+    }
+}
+
+fn said(why: NoAnswer) -> &'static str {
+    match why {
+        NoAnswer::NoHost => "the host was not found",
+        NoAnswer::Refused => "the connection was refused",
+        NoAnswer::TimedOut => "it took too long",
+        NoAnswer::Certificate => "the certificate of the site is not valid",
     }
 }
 
@@ -50,10 +79,15 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::call::{Credentials, Runner};
+    use crate::test_support::{bundle, flags};
 
     /// Answers one connection after another with the next of `answers`, each once
     /// the whole request is in, and keeps every request it got.
-    fn serve(listener: TcpListener, answers: Vec<String>) -> Arc<Mutex<Vec<String>>> {
+    fn serve(
+        listener: TcpListener,
+        answers: Vec<impl Into<Vec<u8>> + Send + 'static>,
+    ) -> Arc<Mutex<Vec<String>>> {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&requests);
         tokio::spawn(async move {
@@ -82,7 +116,7 @@ mod tests {
                 kept.lock()
                     .expect("not poisoned")
                     .push(String::from_utf8_lossy(&received).into_owned());
-                socket.write_all(answer.as_bytes()).await.expect("answers");
+                socket.write_all(&answer.into()).await.expect("answers");
             }
         });
         requests
@@ -128,6 +162,10 @@ mod tests {
             .await;
 
         assert_eq!((reply.status, reply.error.as_deref()), (status, None));
+        assert_eq!(
+            reply.led_to,
+            Some(format!("http://{host}:{other_port}/take"))
+        );
         assert!(
             reached.lock().expect("not poisoned").is_empty(),
             "the other server got {:?}",
@@ -136,7 +174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_within_the_origin_is_followed() {
+    async fn a_redirect_within_the_origin_is_followed_and_named() {
         let (site, port) = listener().await;
         let requests = serve(site, vec![redirect(307, "/api/next"), DONE.to_owned()]);
 
@@ -145,6 +183,10 @@ mod tests {
             .await;
 
         assert_eq!((reply.status, reply.body.as_str()), (200, "done"));
+        assert_eq!(
+            reply.led_to,
+            Some(format!("http://127.0.0.1:{port}/api/next"))
+        );
         let requests = requests.lock().expect("not poisoned");
         assert_eq!(requests.len(), 2);
         assert!(
@@ -152,6 +194,20 @@ mod tests {
             "{}",
             requests[1]
         );
+    }
+
+    #[tokio::test]
+    async fn an_address_with_odd_characters_is_no_redirect() {
+        let (site, port) = listener().await;
+        serve(site, vec![DONE.to_owned()]);
+        let mut bundle = bundle();
+        bundle.base_url = format!("http://127.0.0.1:{port}");
+        let runner = Runner::new(bundle, Credentials::None, Arc::new(Verified));
+        let given = flags(&[("id0", "it's a^b|c\u{e9}"), ("sig", "it's a^b|c\u{e9}")]);
+
+        let answer = runner.call(&runner.bundle().endpoints[0], &given).await;
+
+        assert_eq!(answer.expect("answers").led_to, None);
     }
 
     fn request(url: String) -> Request {
@@ -165,6 +221,7 @@ mod tests {
             ],
             body: Some(r#"{"a":1}"#.to_owned()),
             signs_in: false,
+            rule: None,
         }
     }
 
@@ -224,6 +281,7 @@ mod tests {
             (reply.status, reply.body.as_str(), reply.error.as_deref()),
             (201, "{\"a\":1}", None)
         );
+        assert_eq!((reply.led_to, reply.cut), (None, false));
         let received = server.await.expect("the server ends");
         for line in [
             "post /api/items http/1.1",
@@ -240,7 +298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_that_is_not_there_answers_with_an_error_and_no_status() {
+    async fn a_server_that_is_not_there_gets_nothing_and_that_is_said() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let url = format!("http://{}/x", listener.local_addr().expect("address"));
         drop(listener);
@@ -248,6 +306,43 @@ mod tests {
         let reply = Verified.send(&request(url)).await;
 
         assert_eq!((reply.status, reply.body.as_str()), (0, ""));
-        assert!(reply.error.is_some(), "{reply:?}");
+        assert_eq!(
+            (reply.error.as_deref(), reply.unsent),
+            (Some("the connection was refused"), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_no_text_says_so() {
+        let (site, port) = listener().await;
+        let image = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x89PNG";
+        serve(site, vec![image.to_vec(), DONE.into()]);
+        let mut lossy = Vec::new();
+        for _ in 0..2 {
+            let request = request(format!("http://127.0.0.1:{port}/api/image"));
+            lossy.push(Verified.send(&request).await.lossy);
+        }
+        assert_eq!(lossy, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_longer_than_what_is_read_says_so() {
+        let (site, port) = listener().await;
+        let long = "x".repeat(600 * 1024);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long}",
+            long.len()
+        );
+        serve(site, vec![answer]);
+
+        let reply = Verified
+            .send(&request(format!("http://127.0.0.1:{port}/api/all")))
+            .await;
+
+        assert!(
+            reply.cut && reply.body.len() < long.len(),
+            "{}",
+            reply.body.len()
+        );
     }
 }

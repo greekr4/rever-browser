@@ -2,7 +2,7 @@
 //!
 //! Usage: see `command_line`, and
 //!        rever api list <api.json> | rever api call <api.json> <command> [--flag value ...]
-//!   api list, api call, api diff, api export
+//!   api list, api call, api check, api diff, api export
 //!                     run an API bundle and exit before any window opens.
 //!
 //! `app` holds the window's state, `panels` the panel crates' views and what they need

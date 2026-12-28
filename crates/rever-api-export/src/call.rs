@@ -1,5 +1,5 @@
 //! The call core: a bundle, an endpoint and flag values become one request, and
-//! the answer becomes the text a command prints. Nothing here opens a
+//! what comes back becomes an [`Answer`] without secrets. Nothing here opens a
 //! connection: the request goes through a [`Transport`].
 
 use std::future::Future;
@@ -13,20 +13,20 @@ use rever_cli_spec::cli_spec::{
     BodyKind, CliCommand, CliEffect, OUTCOME_UNKNOWN, Record, WRITES_DISABLED, body_kind,
     build_cli_request, command_flag_names, run_gate, scrub_secrets,
 };
+use rever_core::secret_scan::mask_url_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::bundle::{
-    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SentWith, SignInCall, USER_AGENT,
+    ApiBundle, ApiEndpoint, Auth, AuthMode, JsonType, LoadError, SentWith, USER_AGENT,
     is_sign_in_path, walks,
 };
+use crate::check::Rule;
 use crate::openapi::json_types;
 
 /// How long one request may take, as long as the Client shelf waits for the same call.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-/// The most bytes of a body a result carries.
-pub const BODY_MAX: usize = 64 * 1024;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -39,6 +39,8 @@ pub struct Request {
     pub body: Option<String>,
     /// Whether it is the call that signs in: its own answer has the cookies of the login.
     pub signs_in: bool,
+    /// For a request of a check: where a redirect of it may lead.
+    pub(crate) rule: Option<Rule>,
 }
 
 /// What the transport answered. `status` is 0 when nothing arrived, and `error`
@@ -50,6 +52,30 @@ pub struct Reply {
     pub error: Option<String>,
     /// What the site set: every `Set-Cookie` header of the answer.
     pub set_cookies: Vec<String>,
+    /// The body goes on after what `body` has of it.
+    pub cut: bool,
+    /// The body is not UTF-8 text, so some of its bytes were replaced.
+    pub lossy: bool,
+    /// The address a redirect of the site leads to, whether it was followed or not.
+    pub led_to: Option<String>,
+    /// There was no connection to the site, so the request never went out.
+    pub unsent: bool,
+}
+
+/// What the site answered to one call, with every secret masked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub body: String,
+    /// The body goes on after what `body` has of it.
+    pub cut: bool,
+    /// The body is not UTF-8 text, so some of its bytes were replaced.
+    pub lossy: bool,
+    /// See [`Reply::led_to`]. The secrets in it are masked.
+    pub led_to: Option<String>,
+    /// What there is to say beside the body, a line each: a variable that is not set, or
+    /// what to do about a 401.
+    pub notes: Vec<String>,
 }
 
 /// Sends one request. The call core has run the write gate and the origin check
@@ -81,6 +107,9 @@ pub enum CallError {
     /// The request builder refused the command, with its own message.
     #[error("{0}")]
     Refused(String),
+    /// There was no connection to the site, and why. A write can be sent again too.
+    #[error("the request never reached {0}: {1}")]
+    NotSent(String, String),
     /// The request was not answered. A read can be sent again.
     #[error("{0}")]
     SendFailed(String),
@@ -89,6 +118,13 @@ pub enum CallError {
         OUTCOME_UNKNOWN
     )]
     OutcomeUnknown,
+}
+
+impl CallError {
+    /// Whether the request went out. Every other error is about the call itself.
+    pub fn was_sent(&self) -> bool {
+        matches!(self, Self::SendFailed(_) | Self::OutcomeUnknown)
+    }
 }
 
 /// The sign-in the requests carry.
@@ -113,6 +149,10 @@ pub struct Runner {
     credentials: Credentials,
     transport: Arc<dyn Transport>,
     kept: Option<Arc<KeptSignIn>>,
+    /// Whether it sends nothing that may write ([`Runner::only_reads`]).
+    only_reads: bool,
+    /// The one command that the user named for a check.
+    named: Option<String>,
 }
 
 /// What a runner keeps of the site's answers: the token after the call that signs
@@ -379,6 +419,8 @@ impl Runner {
             credentials,
             transport,
             kept: None,
+            only_reads: false,
+            named: None,
         }
     }
 
@@ -386,6 +428,16 @@ impl Runner {
     #[must_use]
     pub fn keeping_sign_in(mut self, kept: Option<Arc<KeptSignIn>>) -> Self {
         self.kept = kept;
+        self
+    }
+
+    /// A runner that sends no write, whatever the bundle says of one. For the command that
+    /// the user `named` it takes the word of the export where there is only a doubt.
+    #[must_use]
+    pub(crate) fn only_reads(mut self, named: Option<&str>) -> Self {
+        crate::check::only_reads(&mut self.bundle);
+        self.only_reads = true;
+        self.named = named.map(str::to_owned);
         self
     }
 
@@ -484,50 +536,76 @@ impl Runner {
         // A header flag can be a sign-in header too (`x-auth-key`). The one given wins.
         let sign_in = self.sign_in(command, &built.url).into_iter();
         headers.extend(sign_in.filter(|(name, _)| !given.contains(name)));
-        Ok(Request {
+        let mut request = Request {
             url: built.url,
             method: built.method,
             headers,
             body,
             signs_in: self.bundle.is_sign_in(command),
-        })
+            rule: None,
+        };
+        if self.only_reads {
+            let rule = Rule::new(command, self.named.as_deref());
+            if let Some(why) = rule.refuses(&request, flags) {
+                return Err(CallError::Refused(why));
+            }
+            request.rule = Some(rule);
+        }
+        Ok(request)
     }
 
-    /// Plans, sends, and answers `HTTP <status>`, the body and the notes. `Err`
-    /// says why nothing is answered.
+    /// Plans, sends, and gives what the site answered. `Err` says why nothing is
+    /// answered.
     pub async fn call(
         &self,
         endpoint: &ApiEndpoint,
         flags: &Record<String>,
-    ) -> Result<String, CallError> {
+    ) -> Result<Answer, CallError> {
         // A call `plan` refuses sends nothing, not even the CSRF call before it.
         let planned = self.plan(endpoint, flags)?;
         self.fetch_csrf(endpoint, &planned.url).await;
         let request = self.plan(endpoint, flags)?;
-        for note in self.unset_variables(&request) {
-            eprintln!("rever api: {note}");
-        }
         let reply = self.transport.send(&request).await;
         self.kept
             .as_ref()
             .inspect(|kept| kept.keep_cookies(&reply, &request.url));
         self.keep_sign_in(endpoint, &reply);
-        let reply = match self.bundle.is_sign_in(&endpoint.command) {
-            true => Reply {
-                body: masked_sign_in(&reply.body),
-                ..reply
-            },
-            false => reply,
-        };
-        present(
-            reply,
-            endpoint.command.effect,
-            &self.bundle.auth,
-            self.bundle
-                .sign_in
-                .as_ref()
-                .filter(|_| !self.brings_its_own()),
-        )
+        if let Some(error) = reply.error.as_deref().filter(|error| !error.is_empty()) {
+            return Err(match endpoint.command.effect {
+                _ if reply.unsent => {
+                    CallError::NotSent(self.bundle.base_url.clone(), scrub_secrets(error))
+                }
+                CliEffect::Read => CallError::SendFailed(scrub_secrets(error)),
+                // A write may have arrived, and its error could hold a secret.
+                _ => CallError::OutcomeUnknown,
+            });
+        }
+        let mut notes = self.unset_variables(&request);
+        let mut body = scrub_secrets(&reply.body);
+        let mut led_to = reply
+            .led_to
+            .map(|address| mask_url_secrets(&address).into_owned());
+        if self.bundle.is_sign_in(&endpoint.command) {
+            // The site can hand out the session there too, under any name.
+            led_to = led_to
+                .and_then(|it| it.split([';', '?', '#']).next().map(str::to_owned))
+                .filter(|path| !path.is_empty());
+            body = masked_sign_in(&body).unwrap_or_else(|| {
+                notes.push("The answer of the sign-in is not JSON and is not shown.".to_owned());
+                String::new()
+            });
+        }
+        if matches!(reply.status, 401 | 403) {
+            notes.push(self.sign_in_hint());
+        }
+        Ok(Answer {
+            status: reply.status,
+            body,
+            cut: reply.cut,
+            lossy: reply.lossy,
+            led_to,
+            notes,
+        })
     }
 
     /// Whether the sign-in of the bundle or of the environment goes with a call. It comes
@@ -537,6 +615,43 @@ impl Runner {
             Credentials::Headers(_) => true,
             Credentials::Partly { set, .. } => !set.is_empty(),
             Credentials::None => false,
+        }
+    }
+
+    /// What to do about a 401 or a 403. A sign-in is a snapshot of the session the
+    /// export saw, so it goes stale.
+    pub(crate) fn sign_in_hint(&self) -> String {
+        // A bundle that knows its sign-in call, and sends no other sign-in, needs nothing else.
+        if let Some(sign_in) = &self.bundle.sign_in
+            && !self.brings_its_own()
+        {
+            return format!(
+                "The sign-in is missing or has expired. Call `{}` once and the calls behind the sign-in carry it.",
+                sign_in.command
+            );
+        }
+        let auth = &self.bundle.auth;
+        match auth.mode {
+            AuthMode::None => {
+                "The bundle was exported without a sign-in. Export it again and include your sign-in."
+                    .to_owned()
+            }
+            AuthMode::Env => {
+                let variables: Vec<&str> = auth
+                    .env
+                    .iter()
+                    .flatten()
+                    .map(|(_, variable)| variable.as_str())
+                    .collect();
+                format!(
+                    "The sign-in is missing or has expired. Set {} again or export the bundle again with your sign-in included.",
+                    variables.join(" and ")
+                )
+            }
+            AuthMode::File => format!(
+                "The sign-in in {} is missing or has expired. Export the bundle again with your sign-in included.",
+                auth.file.as_deref().unwrap_or("the sign-in file")
+            ),
         }
     }
 
@@ -565,7 +680,7 @@ impl Runner {
     /// variable is not set. None when no variable is: a call without any sign-in can be
     /// meant so, and the 401 of one that needs it names them all.
     /// Each says how many of the signed-in calls had the header, when the bundle knows.
-    fn unset_variables(&self, request: &Request) -> Vec<String> {
+    pub(crate) fn unset_variables(&self, request: &Request) -> Vec<String> {
         let Credentials::Partly { set, missing } = &self.credentials else {
             return Vec::new();
         };
@@ -588,6 +703,17 @@ impl Runner {
                 )
             })
             .collect()
+    }
+
+    /// The variables of the sign-in that are not set. None for a bundle with a call that
+    /// signs in, which goes without them.
+    pub(crate) fn unset(&self) -> Vec<String> {
+        match &self.credentials {
+            Credentials::Partly { missing, .. } if self.bundle.sign_in.is_none() => {
+                missing.values().cloned().collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The sign-in of a request to `command`: the sign-in of the bundle or the
@@ -748,8 +874,9 @@ struct SignInFile {
 
 /// The answer of the sign-in as it is shown: its JSON with every text value as
 /// `****`, so a token of any shape stays out of the terminal and the model. Numbers,
-/// bools and the field names stay. An answer that is no JSON is not shown.
-fn masked_sign_in(body: &str) -> String {
+/// bools and the field names stay. `None` for an answer that is no JSON, which is not
+/// shown.
+fn masked_sign_in(body: &str) -> Option<String> {
     fn mask(value: &mut Value) {
         match value {
             Value::String(text) => "****".clone_into(text),
@@ -761,10 +888,9 @@ fn masked_sign_in(body: &str) -> String {
     match serde_json::from_str::<Value>(body) {
         Ok(mut value) => {
             mask(&mut value);
-            value.to_string()
+            Some(value.to_string())
         }
-        Err(_) if body.trim().is_empty() => String::new(),
-        Err(_) => "[The answer of the sign-in is not JSON and is not shown.]".to_owned(),
+        Err(_) => body.trim().is_empty().then(String::new),
     }
 }
 
@@ -812,7 +938,7 @@ fn token_field(value: &Value) -> Option<&Value> {
 }
 
 /// `key` as lower case letters and digits, so that `access_token` and `accessToken` are one name.
-fn reads_as(key: &str) -> String {
+pub(crate) fn reads_as(key: &str) -> String {
     key.chars()
         .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
@@ -831,8 +957,13 @@ fn read_sign_in_file(path: &Path) -> Result<SignInFile, LoadError> {
             "other users can read it. Run chmod 600 on it".to_owned(),
         ));
     }
-    let file: SignInFile = serde_json::from_str(&text)
-        .map_err(|error| failed(format!("not a sign-in file: {error}")))?;
+    let file: SignInFile = serde_json::from_str(&text).map_err(|error| {
+        // The text of the error can quote a value.
+        failed(format!(
+            "not a sign-in file: line {} does not fit",
+            error.line().max(1)
+        ))
+    })?;
     Ok(file)
 }
 
@@ -934,76 +1065,6 @@ fn json_value(kind: JsonType, name: &str, text: &str) -> Result<Value, CallError
                 "{name} must have JSON type null."
             ))),
         },
-    }
-}
-
-/// The text a call answers with, or why nothing is answered.
-fn present(
-    reply: Reply,
-    effect: CliEffect,
-    auth: &Auth,
-    sign_in: Option<&SignInCall>,
-) -> Result<String, CallError> {
-    if let Some(error) = reply.error.as_deref().filter(|error| !error.is_empty()) {
-        return Err(match effect {
-            CliEffect::Read => CallError::SendFailed(scrub_secrets(error)),
-            // A write may have arrived, and its error could hold a secret.
-            _ => CallError::OutcomeUnknown,
-        });
-    }
-    let body = scrub_secrets(&reply.body);
-    let kept = cut(&body, BODY_MAX);
-    let mut text = format!("HTTP {}\n{kept}", reply.status);
-    if kept.len() < body.len() {
-        text.push_str("\n[The body was cut at 64 KiB.]");
-    }
-    if matches!(reply.status, 401 | 403) {
-        text.push('\n');
-        text.push_str(&sign_in_hint(auth, sign_in));
-    }
-    Ok(text)
-}
-
-/// The first `max` bytes of `text`, up to a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// What to do about a 401 or a 403. A sign-in is a snapshot of the session the
-/// export saw, so it goes stale.
-fn sign_in_hint(auth: &Auth, sign_in: Option<&SignInCall>) -> String {
-    // A bundle that knows its sign-in call, and sends no other sign-in, needs nothing else.
-    if let Some(sign_in) = sign_in {
-        return format!(
-            "The sign-in is missing or has expired. Call `{}` once and the calls behind the sign-in carry it.",
-            sign_in.command
-        );
-    }
-    match auth.mode {
-        AuthMode::None => {
-            "The bundle was exported without a sign-in. Export it again and include your sign-in."
-                .to_owned()
-        }
-        AuthMode::Env => {
-            let variables: Vec<&str> = auth
-                .env
-                .iter()
-                .flatten()
-                .map(|(_, variable)| variable.as_str())
-                .collect();
-            format!(
-                "The sign-in is missing or has expired. Set {} again or export the bundle again with your sign-in included.",
-                variables.join(" and ")
-            )
-        }
-        AuthMode::File => format!(
-            "The sign-in in {} is missing or has expired. Export the bundle again with your sign-in included.",
-            auth.file.as_deref().unwrap_or("the sign-in file")
-        ),
     }
 }
 
@@ -1112,9 +1173,7 @@ mod tests {
                 Arc::new(Self {
                     login: Reply {
                         status,
-                        body: login.to_owned(),
-                        error: None,
-                        set_cookies: Vec::new(),
+                        ..ok(login)
                     },
                     read: ok(""),
                     sent: Mutex::new(Vec::new()),
@@ -1325,18 +1384,15 @@ mod tests {
         #[tokio::test]
         async fn the_token_is_never_printed() {
             let (runner, _) = signed_in(signing_in(BY_NAME), LOGIN_ANSWER);
-            let text = runner
+            let answer = runner
                 .call(&runner.bundle().endpoints[1], &values(&[]))
                 .await
                 .expect("the sign-in call answers");
             assert_eq!(
-                (
-                    text.contains(TOKEN),
-                    text.contains(r#""accessToken":"****""#),
-                ),
-                (false, true),
-                "{text}"
+                answer.body,
+                r#"{"accessToken":"****","user":{"id":"****"}}"#
             );
+            assert_eq!(answer.notes, Vec::<String>::new());
         }
 
         #[tokio::test]
@@ -1344,29 +1400,47 @@ mod tests {
             let answer = r#"{"session":"sess_9f8e7d6c5b4a","user":{"id":"u1","roles":["admin"]},"expiresIn":3600,"ok":true}"#;
             let (runner, _) = signed_in(signing_in(BY_NAME), answer);
 
-            let text = runner
+            let shown = runner
                 .call(&runner.bundle().endpoints[1], &values(&[]))
                 .await
                 .expect("the sign-in call answers");
 
-            let (status, body) = text.split_once('\n').expect("a status line");
-            assert_eq!(status, "HTTP 200");
+            assert_eq!(shown.status, 200);
             assert_eq!(
-                serde_json::from_str::<Value>(body).expect("the masked answer is JSON"),
+                serde_json::from_str::<Value>(&shown.body).expect("the masked answer is JSON"),
                 json!({"session":"****","user":{"id":"****","roles":["****"]},"expiresIn":3600,"ok":true})
             );
+        }
+
+        #[tokio::test]
+        async fn a_redirect_of_the_sign_in_is_named_by_its_path_alone() {
+            let mut site = Site::new(302, "");
+            Arc::get_mut(&mut site).expect("one owner").login.led_to =
+                Some("https://a.test/home;s=0A1B2C?ticket=ST-1#x".to_owned());
+            let runner = keeping(signing_in(BY_NAME), Credentials::None, site);
+
+            let answer = runner
+                .call(&runner.bundle().endpoints[1], &values(&[]))
+                .await
+                .expect("the sign-in call answers");
+
+            assert_eq!(answer.led_to.as_deref(), Some("https://a.test/home"));
         }
 
         #[tokio::test]
         async fn a_sign_in_answer_that_is_no_json_is_not_printed() {
             let (runner, _) = signed_in(signing_in(BY_NAME), "token=sess_9f8e7d6c5b4a");
 
-            let text = runner
+            let answer = runner
                 .call(&runner.bundle().endpoints[1], &values(&[]))
                 .await
                 .expect("the sign-in call answers");
 
-            assert!(!text.contains("sess_9f8e7d6c5b4a"), "{text}");
+            assert_eq!(answer.body, "");
+            assert_eq!(
+                answer.notes,
+                ["The answer of the sign-in is not JSON and is not shown."]
+            );
         }
 
         #[tokio::test]
@@ -1640,10 +1714,8 @@ mod tests {
         #[tokio::test]
         async fn a_cookie_the_site_takes_back_is_dropped() {
             let answer = |body: &str, cookies: &[&str]| Reply {
-                status: 200,
-                body: body.to_owned(),
-                error: None,
                 set_cookies: sets(cookies),
+                ..ok(body)
             };
             let site = Arc::new(Site {
                 login: answer(LOGIN_ANSWER, &["sid=abc; Path=/"]),
@@ -1812,30 +1884,33 @@ mod tests {
             let mut site = Site::new(200, LOGIN_ANSWER);
             Arc::get_mut(&mut site).expect("one owner").read = Reply {
                 status: 401,
-                body: r#"{"error":"unauthenticated"}"#.to_owned(),
-                error: None,
-                set_cookies: Vec::new(),
+                ..ok(r#"{"error":"unauthenticated"}"#)
             };
             let runner = Runner::new(signing_in(BY_NAME), Credentials::None, site.clone());
-            let text = runner
+            let answer = runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("the read answers");
-            assert!(text.contains(
-                "The sign-in is missing or has expired. Call `post-api-items` once and the calls behind the sign-in carry it."
-            ));
+            assert_eq!(
+                answer.notes,
+                [
+                    "The sign-in is missing or has expired. Call `post-api-items` once and the calls behind the sign-in carry it."
+                ]
+            );
             // The one of the export goes first, so another sign-in call would not help.
             let mut bundle = signing_in(BY_NAME);
             bundle.auth = file_auth("secrets.json");
             let stale = Credentials::Headers(values(&[("cookie", "sid=old")]));
             let runner = Runner::new(bundle, stale, site);
-            let text = runner
+            let answer = runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("the read answers");
-            assert!(
-                text.ends_with("The sign-in in secrets.json is missing or has expired. Export the bundle again with your sign-in included."),
-                "{text}"
+            assert_eq!(
+                answer.notes,
+                [
+                    "The sign-in in secrets.json is missing or has expired. Export the bundle again with your sign-in included."
+                ]
             );
         }
 
@@ -1856,10 +1931,8 @@ mod tests {
                 .call(&runner.bundle().endpoints[1], &values(&[]))
                 .await
                 .expect("the sign-in call answers");
-            assert!(
-                shown.starts_with("HTTP 303") && !shown.contains("s3cr3t"),
-                "{shown}"
-            );
+            assert_eq!(shown.status, 303);
+            assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");
             runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
@@ -2491,7 +2564,14 @@ mod tests {
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("answers");
-            assert_eq!(answer, "HTTP 200\n{\"id\":7}");
+            assert_eq!(
+                answer,
+                Answer {
+                    status: 200,
+                    body: r#"{"id":7}"#.to_owned(),
+                    ..Answer::default()
+                }
+            );
             assert_eq!(fake.sent().len(), 1);
         }
 
@@ -2505,27 +2585,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_body_is_masked_and_cut_at_64_kib() {
-            let reply = Reply {
-                body: format!("Bearer abcdefghijklmnop{}", "é".repeat(50_000)),
-                ..ok("")
-            };
+        async fn a_body_is_masked() {
+            let reply = ok(r#"{"note":"Bearer abcdefghijklmnop"}"#);
             let (runner, _) = runner(&fixture(), Credentials::None, reply);
             let answer = runner
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("answers");
-            let (status, rest) = answer.split_once('\n').expect("a status line");
-            let (body, note) = rest.split_once('\n').expect("a note");
-            assert_eq!(
-                (
-                    status,
-                    note,
-                    body.starts_with("Bearer ****"),
-                    body.len() >= BODY_MAX - 1
-                ),
-                ("HTTP 200", "[The body was cut at 64 KiB.]", true, true)
-            );
+            assert_eq!(answer.body, r#"{"note":"Bearer ****"}"#);
         }
 
         #[tokio::test]
@@ -2546,6 +2613,32 @@ mod tests {
             assert_eq!(
                 failure(error),
                 "action_outcome_unknown. The request was sent and no answer came back. Check whether it arrived before you send it again."
+            );
+        }
+
+        #[rstest]
+        #[case::a_read(0, &[("id0", "7")])]
+        #[case::a_write(1, &[("title", "Hat")])]
+        #[tokio::test]
+        async fn a_call_that_never_left_does_not_say_that_it_was_sent(
+            #[case] endpoint: usize,
+            #[case] flags: &[(&str, &str)],
+        ) {
+            let mut bundle = fixture();
+            bundle.writes = true;
+            let reply = Reply {
+                unsent: true,
+                ..failed("the host was not found")
+            };
+            let (runner, _) = runner(&bundle, Credentials::None, reply);
+            let error = runner
+                .call(&runner.bundle().endpoints[endpoint], &values(flags))
+                .await
+                .expect_err("no answer");
+            assert!(!error.was_sent());
+            assert_eq!(
+                failure(error),
+                "the request never reached https://api.shop.test: the host was not found"
             );
         }
 
@@ -2582,11 +2675,12 @@ mod tests {
                 .call(&runner.bundle().endpoints[0], &values(&[("id0", "7")]))
                 .await
                 .expect("answers");
+            assert_eq!((answer.status, answer.body.as_str()), (status, ""));
             assert_eq!(
-                answer,
-                format!(
-                    "HTTP {status}\n\nThe sign-in is missing or has expired. Set REVER_API_COOKIE and REVER_API_AUTHORIZATION again or export the bundle again with your sign-in included."
-                )
+                answer.notes,
+                [
+                    "The sign-in is missing or has expired. Set REVER_API_COOKIE and REVER_API_AUTHORIZATION again or export the bundle again with your sign-in included."
+                ]
             );
         }
 
@@ -2607,8 +2701,10 @@ mod tests {
                 .await
                 .expect("answers");
             assert_eq!(
-                answer,
-                "HTTP 401\n\nThe bundle was exported without a sign-in. Export it again and include your sign-in."
+                answer.notes,
+                [
+                    "The bundle was exported without a sign-in. Export it again and include your sign-in."
+                ]
             );
         }
 
@@ -2629,8 +2725,10 @@ mod tests {
                 .await
                 .expect("answers");
             assert_eq!(
-                answer,
-                "HTTP 403\n\nThe sign-in in secrets.json is missing or has expired. Export the bundle again with your sign-in included."
+                answer.notes,
+                [
+                    "The sign-in in secrets.json is missing or has expired. Export the bundle again with your sign-in included."
+                ]
             );
         }
 
@@ -2863,16 +2961,21 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
-        fn a_sign_in_file_that_is_not_json_is_refused() {
+        fn a_sign_in_file_that_does_not_read_is_refused_without_its_text() {
             let scratch = Scratch::new();
-            let path = scratch.file("secrets.json", "cookie=a", 0o600);
-            let error = Credentials::load(&file_auth("secrets.json"), &scratch.0, ORIGIN, |_| None)
-                .expect_err("refused");
-            assert!(
-                error
-                    .to_string()
-                    .starts_with(&format!("{}: not a sign-in file: ", path.display()))
-            );
+            for text in ["cookie=a", r#"{"headers":"sid=SECRET"}"#] {
+                let path = scratch.file("secrets.json", text, 0o600);
+                let auth = file_auth("secrets.json");
+                let error =
+                    Credentials::load(&auth, &scratch.0, ORIGIN, |_| None).expect_err("refused");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "{}: not a sign-in file: line 1 does not fit",
+                        path.display()
+                    )
+                );
+            }
         }
 
         #[test]

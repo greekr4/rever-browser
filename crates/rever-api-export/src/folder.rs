@@ -661,10 +661,20 @@ List commands and flags, then adapt the example to the command you want.
 {call}
 ```
 
+A call prints the body of the answer on stdout, so it can go into `jq`, and the status on stderr. Its exit code is 0 for a 2xx or 3xx answer, 1 for a refusal, no answer or a body that was cut or is no text, and 2 for a call that was not sent: a wrong one, or no connection to the site. In front of the command name, `--fields name,price` keeps only these names of a JSON answer and `--limit 10` the first entries of its lists.
+
 `{API_JSON}` describes the commands. `{API_CURL_SH}` shows curl examples.
 Review each line individually because the script includes writes.
 `{OPENAPI_JSON}` describes the same API as OpenAPI 3.1. Import it into Postman, Insomnia or another API tool.
 {listed_only}
+## Check it later
+
+```sh
+{check}
+```
+
+It asks the commands that read, one after the other, and says which of them no longer answer as this export says. It never sends a command that this export marks as a write, and it leaves out what it can recognize as one by a word in the address or an input, such as delete or archive. It cannot recognize all of them. `--only <command>` asks a single command. Reads that are sent with POST and downloads are left out too, and it names them. A command that needs an input takes it from a file of yours: `--values values.json`, with `{{"<command>": {{"<flag>": "<value>"}}}}` in it. That file holds real values, so keep it out of this folder. A timer needs the variables of the sign-in too, if this export names any.
+
 {signing_in}## Turn writes on
 
 `{API_JSON}` defaults to `"writes": false`. Set it to `true` only if you intend to send writes.
@@ -675,6 +685,11 @@ Review each line individually because the script includes writes.
 "#,
         title = bundle.title,
         base = bundle.base_url,
+        check = format_args!(
+            "{} api check {}",
+            single_quoted(&rever.to_string_lossy()),
+            single_quoted(&api_json.to_string_lossy())
+        ),
         signing_in = signing_in,
     )
 }
@@ -1027,6 +1042,24 @@ mod tests {
                 "`openapi.json` describes the same API as OpenAPI 3.1. Import it into Postman, Insomnia",
                 &files.list_command,
                 &files.call_command,
+            ] {
+                assert!(
+                    files.readme.contains(text),
+                    "{text} is missing from:\n{}",
+                    files.readme
+                );
+            }
+        }
+
+        #[test]
+        fn readme_says_where_an_answer_goes_and_how_to_check_it_later() {
+            let files = export(&shelf_site(), Path::new(ROOT)).files;
+            for text in [
+                "A call prints the body of the answer on stdout",
+                "and the status on stderr",
+                &format!("```sh\n'{REVER}' api check '{BUNDLE}'\n```"),
+                r#"with `{"<command>": {"<flag>": "<value>"}}` in it"#,
+                "keep it out of this folder",
             ] {
                 assert!(
                     files.readme.contains(text),

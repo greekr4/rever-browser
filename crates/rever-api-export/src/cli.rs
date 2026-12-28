@@ -1,4 +1,4 @@
-//! Export, list, call and compare API bundles before opening a browser window.
+//! Export, list, call, check and compare API bundles before opening a browser window.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -6,25 +6,68 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rever_cli_spec::cli_spec::{Record, describe_cli};
+use rever_cli_spec::cli_spec::{CliEffect, Record, describe_cli};
 
 use crate::bundle::{ApiBundle, LoadError};
-use crate::call::{Credentials, KeptSignIn, Runner, Transport};
+use crate::call::{Answer, CallError, Credentials, KeptSignIn, Runner, Transport};
 use crate::capture::Capture;
+use crate::check;
 use crate::diff::compare;
 use crate::folder::{API_JSON, Export, SIGN_IN_JSON, default_root, dropped_note, released_note};
+use crate::pick::{Pick, one_line};
 use crate::send::Verified;
 
 const USAGE: &str = "usage:
-  rever api call <api.json> <command> [--flag value ...]
-    Run one command of an API bundle and print the answer.
+  rever api call <api.json> [--fields a,b] [--limit n] <command> [--flag value ...]
+    Run one command of an API bundle. stdout gets the body of the answer and nothing
+    else. stderr gets a line HTTP <status>, where a redirect led, and every note.
+    --fields and --limit go in front of the command name. Behind it every flag is one
+    of the API, also one that is called --limit. --fields keeps the names you give and
+    what leads to them, as near to the top of a JSON answer as all of them are found, so
+    in a list those of each entry. A read whose list is empty, such as a search without
+    hits, cannot tell whether a name is right: it is printed whole, with a note and exit
+    code 0. --limit keeps the first entries of each list, but not of the lists inside of
+    an entry. Only a 2xx answer is filtered. One that is no JSON is printed as it came,
+    with a note and exit code 1.
+    A body is cut at 64 KiB, with a note and exit code 1. At most 512 KiB are read, or two
+    seconds of an open stream, and --fields and --limit need an answer that was read to
+    its end. A body that is not UTF-8 text, such as an image, loses bytes, with a note and
+    exit code 1.
+  rever api check <api.json> [--values <file.json>] [--only <command>] [--json]
+    Ask each command that reads, one after the other, and say whether it still answers
+    as the export says. It asks no question. The first argument is an api.json or its
+    folder. It sends GET, HEAD and OPTIONS only, and leaves out what it can recognize as
+    a write by a word in the address or an input, such as delete or archive. It cannot
+    recognize all of them. A redirect to such an address is not followed. --only asks a
+    single command, also one that was left out for a word like archive, but none with a
+    word like delete.
+    An export holds no values. A command that needs an input takes it from a file of
+    yours, as {\"get-items-id0\": {\"id0\": \"7\"}}. No export ever holds that file.
+    What counts as a change: another kind of status (200 to 500), or more than half of
+    the known names gone from the answer. A name that is missing alone is only told,
+    since one answer often lacks what another one had. After a 400, a 422 or missing
+    names it says \"cannot tell\" when an input that the command knows was not given,
+    and so it does when a variable of the sign-in is not set.
+    What it does not see: names deeper down, the entries of a list, values, and an error
+    that comes with a 200 and the usual names. \"same status\" says that there was nothing
+    but the status to compare. Reads that are sent with POST, such as GraphQL, downloads
+    and open connections are \"not checked\".
   rever api diff <old> <new>
-    Compare two exports, each an api.json or its folder. The exit code is 0 when
-    nothing changed, 1 when something did and 2 when one of them cannot be read.
+    Compare two exports, each an api.json or its folder.
   rever api export <site.json | capture.har> [--out <dir>] [--site <origin>]
     Write a CLI bundle from a saved site or HAR capture.
   rever api list <api.json> [command]
-    List the commands of an API bundle with their flags, or one command.";
+    List the commands of an API bundle with their flags, or one command.
+
+exit codes:
+  0  call: a 2xx or 3xx answer. diff: nothing changed. check: nothing changed in the
+     commands that it asked. Its last line says how many that were.
+  1  call: a 4xx or 5xx answer, no answer, one that was cut or is no text, or one that
+     --fields and --limit do not fit. check and diff: something changed.
+  2  It could not run and sent nothing: a wrong command, flag or file. call: also when no
+     connection to the site came about, or none in 10 seconds. check: nothing changed,
+     but a command that was asked gave no verdict (signed out, rate limited, no answer,
+     cannot tell), or none was asked.";
 
 /// What an old `rever mcp ...` registration gets instead of a browser window.
 const MCP_REMOVED: &str = "rever: MCP was removed. Use revb for the app, or rever api list and rever api call for a bundle.";
@@ -32,11 +75,19 @@ const MCP_REMOVED: &str = "rever: MCP was removed. Use revb for the app, or reve
 /// What `rever` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `rever api call <api.json> <command> [--flag value ...]`
+    /// `rever api call <api.json> [--fields a,b] [--limit n] <command> [--flag value ...]`
     Call {
         bundle: PathBuf,
+        pick: Pick,
         command: String,
         flags: Vec<(String, String)>,
+    },
+    /// `rever api check <api.json> [--values <file>] [--only <command>] [--json]`
+    Check {
+        bundle: PathBuf,
+        values: Option<PathBuf>,
+        only: Option<String>,
+        json: bool,
     },
     /// `rever api diff <old> <new>`
     Diff { old: PathBuf, new: PathBuf },
@@ -60,6 +111,7 @@ impl Command {
         match words {
             ["mcp", ..] => Err(MCP_REMOVED.to_owned()),
             ["api", "call", rest @ ..] => call_command(rest).map(Some),
+            ["api", "check", rest @ ..] => check_command(rest).map(Some),
             ["api", "diff", old, new] => Ok(Some(Self::Diff {
                 old: old.into(),
                 new: new.into(),
@@ -79,31 +131,84 @@ impl Command {
     }
 }
 
+/// The name and the value of the flag `word`, which is `--name=value` or takes the next of
+/// `rest`.
+fn flag<'a>(word: &'a str, rest: &mut std::slice::Iter<'_, &'a str>) -> Option<(&'a str, &'a str)> {
+    let flag = word.strip_prefix("--").filter(|flag| !flag.is_empty())?;
+    match flag.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Some((name, value)),
+        _ => Some((flag, *rest.next()?)),
+    }
+}
+
 /// `rever api call` from the words after `call`.
 fn call_command(words: &[&str]) -> Result<Command, String> {
-    let [bundle, command, rest @ ..] = words else {
-        return Err(USAGE.to_owned());
-    };
-    let mut flags = Vec::new();
-    let mut rest = rest.iter();
-    while let Some(word) = rest.next() {
-        let flag = word
-            .strip_prefix("--")
-            .filter(|flag| !flag.is_empty())
-            .ok_or_else(|| USAGE.to_owned())?;
-        let (name, value) = match flag.split_once('=') {
-            Some((name, value)) if !name.is_empty() => (name.to_owned(), value.to_owned()),
-            _ => {
-                let value = *rest.next().ok_or_else(|| USAGE.to_owned())?;
-                (flag.to_owned(), value.to_owned())
+    let mut rest = words.iter();
+    let mut pick = Pick::default();
+    let mut named = Vec::new();
+    // Up to the command name every flag is an option of this program.
+    while named.len() < 2 {
+        let word = *rest.next().ok_or(USAGE)?;
+        if !word.starts_with("--") {
+            named.push(word);
+            continue;
+        }
+        let (name, value) = flag(word, &mut rest).ok_or(USAGE)?;
+        match name {
+            "fields" => {
+                let fields = value.split(',').map(str::trim);
+                pick.fields
+                    .extend(fields.filter(|it| !it.is_empty()).map(str::to_owned));
+                if pick.fields.is_empty() {
+                    return Err("rever api: --fields needs names, as in --fields name,price".into());
+                }
             }
-        };
-        flags.push((name, value));
+            "limit" => {
+                let limit = value.parse::<usize>().ok().filter(|limit| *limit > 0);
+                pick.limit = Some(limit.ok_or("rever api: --limit needs a whole number above 0")?);
+            }
+            _ => {
+                return Err(format!(
+                    "rever api: unknown option --{name}. In front of the command name go --fields and --limit, and behind it the flags of the API."
+                ));
+            }
+        }
+    }
+    let mut flags = Vec::new();
+    while let Some(word) = rest.next() {
+        let (name, value) = flag(word, &mut rest).ok_or(USAGE)?;
+        flags.push((name.to_owned(), value.to_owned()));
     }
     Ok(Command::Call {
-        bundle: bundle.into(),
-        command: command.to_string(),
+        bundle: named[0].into(),
+        pick,
+        command: named[1].to_owned(),
         flags,
+    })
+}
+
+/// `rever api check` from the words after `check`.
+fn check_command(words: &[&str]) -> Result<Command, String> {
+    let (mut bundle, mut values, mut only, mut json) = (None, None, None, false);
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if *word == "--json" {
+            json = true;
+        } else if word.starts_with("--") {
+            match flag(word, &mut rest).ok_or(USAGE)? {
+                ("values", file) => values = Some(file.into()),
+                ("only", command) => only = Some(command.to_owned()),
+                _ => return Err(USAGE.to_owned()),
+            }
+        } else if bundle.replace(PathBuf::from(word)).is_some() {
+            return Err(USAGE.to_owned());
+        }
+    }
+    Ok(Command::Check {
+        bundle: bundle.ok_or(USAGE)?,
+        values,
+        only,
+        json,
     })
 }
 
@@ -115,14 +220,9 @@ fn export_command(words: &[&str]) -> Result<Command, String> {
     let (mut out, mut site) = (default_root(), None);
     let mut rest = rest.iter();
     while let Some(word) = rest.next() {
-        let flag = word
-            .strip_prefix("--")
-            .filter(|flag| !flag.is_empty())
-            .ok_or_else(|| USAGE.to_owned())?;
-        let mut value = || rest.next().ok_or_else(|| USAGE.to_owned());
-        match flag {
-            "out" => out = PathBuf::from(value()?),
-            "site" => site = Some((*value()?).to_owned()),
+        match flag(word, &mut rest).ok_or(USAGE)? {
+            ("out", dir) => out = PathBuf::from(dir),
+            ("site", origin) => site = Some(origin.to_owned()),
             _ => return Err(USAGE.to_owned()),
         }
     }
@@ -133,7 +233,7 @@ fn export_command(words: &[&str]) -> Result<Command, String> {
     })
 }
 
-/// What one `rever api call` printed and how it ended.
+/// What one `rever api` command prints and how it ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
     pub stdout: String,
@@ -162,12 +262,13 @@ fn execute(command: Command, version: &str) -> i32 {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("rever: cannot start its runtime: {error}");
-            return 1;
+            return 2;
         }
     };
     match command {
         Command::Call {
             bundle,
+            pick,
             command,
             flags,
         } => {
@@ -175,7 +276,47 @@ fn execute(command: Command, version: &str) -> i32 {
                 Ok(opened) => opened.runner(Arc::new(Verified)),
                 Err(error) => return print(failed(format!("rever api: {error}"))),
             };
-            print(runtime.block_on(call(runner, &command, &flags)))
+            print(runtime.block_on(call(runner, &pick, &command, &flags)))
+        }
+        Command::Check {
+            bundle,
+            values,
+            only,
+            json,
+        } => {
+            let opened = match open(&bundle) {
+                Ok(opened) => opened,
+                Err(error) => return print(failed(format!("rever api: {error}"))),
+            };
+            let values = match values.map(|file| read_values(&file, &opened.bundle)) {
+                Some(Err(error)) => return print(failed(format!("rever api: {error}"))),
+                Some(Ok(values)) => values,
+                None => Record::new(),
+            };
+            let runner = opened.runner(Arc::new(Verified));
+            // A site can take its time, so a line is printed as soon as it is known.
+            let each = |checked: &check::Checked| {
+                if !json {
+                    print(Output {
+                        stdout: format!("{checked}\n"),
+                        ..Output::default()
+                    });
+                }
+            };
+            print(
+                match runtime.block_on(check::check(runner, &values, only.as_deref(), each)) {
+                    Ok(report) => Output {
+                        stdout: if json {
+                            report.json()
+                        } else {
+                            report.summary()
+                        },
+                        code: report.code(),
+                        ..Output::default()
+                    },
+                    Err(error) => failed(format!("rever api: {error}")),
+                },
+            )
         }
         Command::Diff { old, new } => print(diff(&old, &new)),
         Command::Export { input, out, site } => print(export(
@@ -199,7 +340,7 @@ pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
     let known = command.is_none_or(|command| bundle.endpoint(command).is_some());
     Output {
         stdout: format!("{}\n", listed.trim_end()),
-        code: if known { 0 } else { 1 },
+        code: if known { 0 } else { 2 },
         ..Output::default()
     }
 }
@@ -208,10 +349,7 @@ pub fn list(bundle: &ApiBundle, command: Option<&str>) -> Output {
 /// `api.json` or its folder. 0 when nothing changed, 1 when something did, and 2 when
 /// one of them cannot be read, so a script can tell a change from a failure.
 pub fn diff(old: &Path, new: &Path) -> Output {
-    let load = |path: &Path| match path.is_dir() {
-        true => ApiBundle::load(&path.join(API_JSON)),
-        false => ApiBundle::load(path),
-    };
+    let load = |path: &Path| ApiBundle::load(&file_of(path));
     match load(old).and_then(|old| Ok((old, load(new)?))) {
         Ok((old, new)) => {
             let diff = compare(&old, &new);
@@ -221,11 +359,24 @@ pub fn diff(old: &Path, new: &Path) -> Output {
                 ..Output::default()
             }
         }
-        Err(error) => Output {
-            code: 2,
-            ..failed(format!("rever api: {error}"))
-        },
+        Err(error) => failed(format!("rever api: {error}")),
     }
+}
+
+/// The `api.json` that `path` names: itself, or the one in it when it is a folder.
+fn file_of(path: &Path) -> PathBuf {
+    match path.is_dir() {
+        true => path.join(API_JSON),
+        false => path.to_owned(),
+    }
+}
+
+/// The inputs of a check in the file at `path`.
+fn read_values(path: &Path, bundle: &ApiBundle) -> Result<Record<Record<String>>, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read it: {error}"))
+        .and_then(|text| check::values(&text, bundle))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// `rever api export` of the capture file at `input`: the bundle folder under `out`,
@@ -333,10 +484,11 @@ impl Opened {
     }
 }
 
-/// The bundle file at `path` and the sign-in it names. A sign-in file is named
-/// relative to the bundle, so it sits in its folder.
+/// The bundle file at `path`, or in the folder `path`, and the sign-in it names. A sign-in
+/// file is named relative to the bundle, so it sits in its folder.
 pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
-    let bundle = ApiBundle::load(path)?;
+    let path = file_of(path);
+    let bundle = ApiBundle::load(&path)?;
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -356,27 +508,130 @@ pub(crate) fn open(path: &Path) -> Result<Opened, LoadError> {
     })
 }
 
-/// `rever api call` of one command. 0 when the site answered, 1 when it did not.
-pub async fn call(runner: Runner, command: &str, flags: &[(String, String)]) -> Output {
-    let endpoint = match runner.command(command) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return failed(format!("rever api: {error}")),
-    };
+/// The most bytes of a body that are printed.
+const BODY_MAX: usize = 64 * 1024;
+
+/// `rever api call` of one command: the part of the answer that `pick` asks for.
+pub async fn call(
+    runner: Runner,
+    pick: &Pick,
+    command: &str,
+    flags: &[(String, String)],
+) -> Output {
     let flags: Record<String> = flags.iter().cloned().collect();
-    match runner.call(endpoint, &flags).await {
-        Ok(answer) => Output {
-            stdout: format!("{answer}\n"),
-            ..Output::default()
-        },
-        Err(error) => failed(format!("rever api: {error}")),
+    let mut unset = Vec::new();
+    let answered = match runner.command(command) {
+        Ok(endpoint) => {
+            let answer = runner.call(endpoint, &flags).await;
+            // An answer has these lines in its notes. A call that cannot be planned has none.
+            if answer.is_err()
+                && let Ok(request) = runner.plan(endpoint, &flags)
+            {
+                unset = runner.unset_variables(&request);
+            }
+            answer.map(|answer| shown(answer, pick, endpoint.command.effect))
+        }
+        Err(error) => Err(error),
+    };
+    match answered {
+        Ok(output) => output,
+        Err(error) => {
+            let more = match &error {
+                CallError::UnknownFlag(name, _) if Pick::OPTIONS.contains(&name.as_str()) => {
+                    format!(" The --{name} of rever goes in front of the command name.")
+                }
+                _ => String::new(),
+            };
+            unset.push(format!("rever api: {error}{more}"));
+            Output {
+                code: if error.was_sent() { 1 } else { 2 },
+                ..failed(unset.join("\n"))
+            }
+        }
     }
 }
 
-/// A run that failed: it says why on stderr and exits 1.
+/// What is printed of `answer`: the body on stdout, and on stderr its status and whatever
+/// there is to say. 0 for a 2xx or a 3xx whose body is whole. Never 2: the call was sent.
+fn shown(answer: Answer, pick: &Pick, effect: CliEffect) -> Output {
+    let mut said = vec![format!("HTTP {}", answer.status)];
+    if let Some(address) = &answer.led_to {
+        said.push(format!(
+            "The site redirected the call to {}.",
+            one_line(address)
+        ));
+    }
+    said.extend(answer.notes);
+    let mut code = if matches!(answer.status, 200..=399) {
+        0
+    } else {
+        1
+    };
+    let mut body = answer.body;
+    // A refusal is no place to look for the names of a good answer.
+    let filtered = matches!(answer.status, 200..=299) && !pick.is_all();
+    if filtered && !body.trim().is_empty() {
+        match serde_json::from_str(&body) {
+            // shortcut: a number with more than 17 digits is rounded; keep the raw text of
+            // each value when an API sends such numbers outside of quotes.
+            Ok(value) => match pick.of(value, effect) {
+                Ok((value, note)) => {
+                    body = value.to_string();
+                    said.extend(note);
+                }
+                Err(error) => {
+                    said.push(format!("rever api: {error}"));
+                    code = 1;
+                    // A read can be sent again. The answer of a write comes once.
+                    if effect == CliEffect::Read {
+                        body.clear();
+                    }
+                }
+            },
+            Err(_) => {
+                let why = match answer.cut {
+                    true => "The answer was not read to its end",
+                    false => "The answer is no JSON",
+                };
+                said.push(format!("{why}, so --fields and --limit left it as it is."));
+                code = 1;
+            }
+        }
+    }
+    if answer.lossy {
+        said.push("The body is not UTF-8 text, so some of its bytes were replaced.".to_owned());
+        code = 1;
+    }
+    let kept = body.floor_char_boundary(BODY_MAX);
+    if kept < body.len() {
+        body.truncate(kept);
+        let more = match pick.is_all() && !answer.cut {
+            true => " --fields and --limit in front of the command name make it shorter.",
+            false => "",
+        };
+        said.push(format!(
+            "The body was cut at 64 KiB, so it is not whole.{more}"
+        ));
+        code = 1;
+    } else if answer.cut {
+        said.push("This is the start of the body. It goes on after that.".to_owned());
+        code = 1;
+    }
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    Output {
+        stdout: body,
+        stderr: format!("{}\n", said.join("\n")),
+        code,
+    }
+}
+
+/// A command that could not run: it says why on stderr and exits 2.
 fn failed(message: String) -> Output {
     Output {
         stderr: format!("{message}\n"),
-        code: 1,
+        code: 2,
         ..Output::default()
     }
 }
@@ -396,11 +651,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::call::Reply;
     use crate::test_support::{Fake, Scratch, bundle as fixture, flags, ok};
 
     fn call_of(command: &str, flags: &[(&str, &str)]) -> Command {
         Command::Call {
             bundle: "api.json".into(),
+            pick: Pick::default(),
             command: command.to_owned(),
             flags: flags
                 .iter()
@@ -439,6 +696,67 @@ mod tests {
             );
         }
 
+        #[rstest]
+        #[case::behind_the_bundle(&["api", "call", "api.json", "--fields", "name, price", "--limit=10", "get-items", "--limit", "3"][..])]
+        #[case::in_front_of_the_bundle(&["api", "call", "--limit", "10", "--fields=name", "--fields", "price", "api.json", "get-items", "--limit=3"][..])]
+        fn options_go_in_front_of_the_command_and_flags_of_the_api_behind_it(
+            #[case] words: &[&str],
+        ) {
+            assert_eq!(
+                Command::parse(words),
+                Ok(Some(Command::Call {
+                    bundle: "api.json".into(),
+                    pick: Pick {
+                        fields: vec!["name".to_owned(), "price".to_owned()],
+                        limit: Some(10),
+                    },
+                    command: "get-items".to_owned(),
+                    flags: vec![("limit".to_owned(), "3".to_owned())],
+                }))
+            );
+        }
+
+        #[rstest]
+        #[case::another_option(&["--q", "Rust"][..], "unknown option --q")]
+        #[case::no_names(&["--fields", " ,"][..], "--fields needs names")]
+        #[case::no_entries(&["--limit", "0"][..], "--limit needs a whole number")]
+        #[case::no_number(&["--limit", "ten"][..], "--limit needs a whole number")]
+        fn an_option_that_does_not_fit_says_why(#[case] options: &[&str], #[case] said: &str) {
+            let words = [&["api", "call", "api.json"], options, &["get-items"]].concat();
+            let error = Command::parse(&words).expect_err("refused");
+            assert!(error.starts_with(&format!("rever api: {said}")), "{error}");
+        }
+
+        #[test]
+        fn check_takes_a_bundle_a_values_file_and_one_command() {
+            assert_eq!(
+                Command::parse(&[
+                    "api",
+                    "check",
+                    "api.json",
+                    "--values",
+                    "v.json",
+                    "--only=get-items",
+                    "--json",
+                ]),
+                Ok(Some(Command::Check {
+                    bundle: "api.json".into(),
+                    values: Some("v.json".into()),
+                    only: Some("get-items".to_owned()),
+                    json: true,
+                }))
+            );
+            assert_eq!(
+                Command::parse(&["api", "check", "folder"]),
+                Ok(Some(Command::Check {
+                    bundle: "folder".into(),
+                    values: None,
+                    only: None,
+                    json: false,
+                }))
+            );
+        }
+
         #[test]
         fn export_takes_a_capture_file_an_output_folder_and_a_site() {
             assert_eq!(
@@ -474,6 +792,11 @@ mod tests {
         #[rstest]
         #[case::api_alone(&["api"][..])]
         #[case::call_without_a_command(&["api", "call", "api.json"][..])]
+        #[case::an_option_and_no_command(&["api", "call", "api.json", "--limit", "3"][..])]
+        #[case::check_without_a_bundle(&["api", "check", "--json"][..])]
+        #[case::check_with_two(&["api", "check", "a.json", "b.json"][..])]
+        #[case::check_with_an_unknown_option(&["api", "check", "a.json", "--write", "x"][..])]
+        #[case::check_values_without_a_file(&["api", "check", "a.json", "--values"][..])]
         #[case::a_flag_without_a_value(&["api", "call", "api.json", "c", "--id0"][..])]
         #[case::a_bare_word(&["api", "call", "api.json", "c", "id0", "7"][..])]
         #[case::an_empty_flag(&["api", "call", "api.json", "c", "--=7"][..])]
@@ -497,54 +820,365 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_call_prints_the_answer_and_exits_zero() {
+    /// `rever api call` of the read of the fixture, which is answered with `reply`.
+    async fn called(pick: &Pick, reply: Reply) -> Output {
         let runner = Runner::new(
             fixture(),
             Credentials::None,
-            Arc::new(Fake::answering(ok(r#"{"id":7}"#))),
+            Arc::new(Fake::answering(reply)),
         );
-        let output = call(
-            runner,
-            "get-api-product-id0",
-            &[("id0".to_owned(), "7".to_owned())],
+        let id = [("id0".to_owned(), "7".to_owned())];
+        call(runner, pick, "get-api-product-id0", &id).await
+    }
+
+    fn printed(stdout: &str, stderr: &str, code: i32) -> Output {
+        Output {
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            code,
+        }
+    }
+
+    fn fields(names: &[&str]) -> Pick {
+        Pick {
+            fields: names.iter().map(|name| (*name).to_owned()).collect(),
+            limit: None,
+        }
+    }
+
+    #[rstest]
+    #[case::ok(200, 0)]
+    #[case::created(201, 0)]
+    #[case::a_redirect(302, 0)]
+    #[case::not_found(404, 1)]
+    #[case::broken(500, 1)]
+    #[tokio::test]
+    async fn stdout_has_the_body_alone_and_the_code_tells_an_answer_from_a_refusal(
+        #[case] status: u16,
+        #[case] code: i32,
+    ) {
+        let reply = Reply {
+            status,
+            ..ok(r#"{"id":7}"#)
+        };
+        assert_eq!(
+            called(&Pick::default(), reply).await,
+            printed("{\"id\":7}\n", &format!("HTTP {status}\n"), code)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_body_prints_nothing_on_stdout() {
+        let reply = Reply {
+            status: 204,
+            ..ok("")
+        };
+        // There are no names to look for either.
+        for pick in [Pick::default(), fields(&["id"])] {
+            assert_eq!(
+                called(&pick, reply.clone()).await,
+                printed("", "HTTP 204\n", 0)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::followed(200, "https://api.shop.test/v2/7", "https://api.shop.test/v2/7")]
+    #[case::not_followed(302, "https://b.test/", "https://b.test/")]
+    #[case::with_a_secret(
+        302,
+        "/start?access_token=abcdefghijklmnop&page=2",
+        "/start?access_token=****&page=2"
+    )]
+    #[case::with_a_session_in_its_path(
+        302,
+        "/main.do;jsessionid=0A1B2C3D4E5F60718293ABCD",
+        "/main.do;jsessionid=****"
+    )]
+    #[tokio::test]
+    async fn where_a_redirect_led_is_on_stderr(
+        #[case] status: u16,
+        #[case] led_to: &str,
+        #[case] shown: &str,
+    ) {
+        let reply = Reply {
+            status,
+            led_to: Some(led_to.to_owned()),
+            ..ok("[]")
+        };
+        assert_eq!(
+            called(&Pick::default(), reply).await,
+            printed(
+                "[]\n",
+                &format!("HTTP {status}\nThe site redirected the call to {shown}.\n"),
+                0
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn what_to_do_about_a_401_is_on_stderr() {
+        let reply = Reply {
+            status: 401,
+            ..ok(r#"{"error":"who are you"}"#)
+        };
+        let output = called(&fields(&["name"]), reply).await;
+        // The refusal is not searched for the names of a good answer.
+        assert_eq!(output.stdout, "{\"error\":\"who are you\"}\n");
+        assert!(
+            output
+                .stderr
+                .starts_with("HTTP 401\nThe sign-in is missing or has expired. "),
+            "{}",
+            output.stderr
+        );
+        assert_eq!(output.code, 1);
+    }
+
+    #[tokio::test]
+    async fn no_answer_exits_one_and_a_call_that_was_not_sent_exits_two() {
+        let nobody = Reply {
+            error: Some("the connection was refused".to_owned()),
+            unsent: true,
+            ..Reply::default()
+        };
+        assert_eq!(
+            called(&Pick::default(), nobody).await,
+            printed(
+                "",
+                "rever api: the request never reached https://api.shop.test: the connection was refused\n",
+                2
+            )
+        );
+        let gone = Reply {
+            error: Some("it took too long, Bearer abcdefghijklmnop".to_owned()),
+            ..Reply::default()
+        };
+        assert_eq!(
+            called(&Pick::default(), gone).await,
+            printed("", "rever api: it took too long, Bearer ****\n", 1)
+        );
+        for (command, flags, said) in [
+            (
+                "post-api-items",
+                &[][..],
+                "rever api: writes disabled for this CLI. Set \"writes\": true in the bundle to allow it.\n",
+            ),
+            (
+                "nope",
+                &[],
+                "rever api: unknown command \"nope\". The bundle has get-api-product-id0 post-api-items.\n",
+            ),
+            ("get-api-product-id0", &[], "rever api: missing id0\n"),
+            (
+                "get-api-product-id0",
+                &[
+                    ("id0".to_owned(), "7".to_owned()),
+                    ("limit".to_owned(), "3".to_owned()),
+                ],
+                "rever api: unknown flag \"limit\". This command takes id0 sig. The --limit of rever goes in front of the command name.\n",
+            ),
+        ] {
+            let fake = Arc::new(Fake::default());
+            let runner = Runner::new(fixture(), Credentials::None, fake.clone());
+            assert_eq!(
+                call(runner, &Pick::default(), command, flags).await,
+                printed("", said, 2)
+            );
+            assert!(fake.sent().is_empty(), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_variable_that_is_not_set_is_named_without_an_answer_too() {
+        let partly = || Credentials::Partly {
+            set: flags(&[("cookie", "sid=given")]),
+            missing: flags(&[("authorization", "REVER_API_AUTHORIZATION")]),
+        };
+        let unset = "REVER_API_AUTHORIZATION is not set, so the call goes without the header authorization.";
+        let gone = Reply {
+            error: Some("it took too long".to_owned()),
+            ..Reply::default()
+        };
+        let id = [("id0".to_owned(), "7".to_owned())];
+        for (reply, given, stderr, code) in [
+            (ok(""), &id[..], format!("HTTP 200\n{unset}\n"), 0),
+            (
+                gone.clone(),
+                &id,
+                format!("{unset}\nrever api: it took too long\n"),
+                1,
+            ),
+            (gone, &[], "rever api: missing id0\n".to_owned(), 2),
+        ] {
+            let runner = Runner::new(fixture(), partly(), Arc::new(Fake::answering(reply)));
+            assert_eq!(
+                call(runner, &Pick::default(), "get-api-product-id0", given).await,
+                printed("", &stderr, code)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_filtered_before_it_is_cut() {
+        let items: Vec<Value> = (0..4_000)
+            .map(|n| json!({ "id": n, "name": format!("Hat {n}"), "note": "x".repeat(40) }))
+            .collect();
+        let long = ok(&json!({ "items": items }).to_string());
+        let picked = Pick {
+            fields: vec!["name".to_owned()],
+            limit: Some(2),
+        };
+        assert_eq!(
+            called(&picked, long.clone()).await,
+            printed(
+                "{\"items\":[{\"name\":\"Hat 0\"},{\"name\":\"Hat 1\"}]}\n",
+                "HTTP 200\n",
+                0
+            )
+        );
+        // A part that is still too long is cut like the whole one.
+        for pick in [Pick::default(), fields(&["name", "note"])] {
+            let output = called(&pick, long.clone()).await;
+            assert_eq!((output.stdout.len(), output.code), (BODY_MAX + 1, 1));
+            assert!(
+                output
+                    .stderr
+                    .starts_with("HTTP 200\nThe body was cut at 64 KiB, so it is not whole."),
+                "{}",
+                output.stderr
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_is_cut_between_two_characters() {
+        let output = called(
+            &Pick::default(),
+            ok(&format!("x{}", "\u{e9}".repeat(50_000))),
         )
         .await;
+        assert_eq!((output.stdout.len(), output.code), (BODY_MAX, 1));
+    }
+
+    #[tokio::test]
+    async fn a_search_without_hits_is_printed_whole_and_exits_zero() {
         assert_eq!(
-            output,
-            Output {
-                stdout: "HTTP 200\n{\"id\":7}\n".to_owned(),
-                ..Output::default()
-            }
+            called(&fields(&["name"]), ok(r#"{"total":0,"items":[]}"#)).await,
+            printed(
+                "{\"total\":0,\"items\":[]}\n",
+                "HTTP 200\nNot in this answer: \"name\". The answer has total, items. Its list is empty, so all of it is printed.\n",
+                0
+            )
         );
     }
 
     #[tokio::test]
-    async fn a_refused_call_prints_why_and_exits_one() {
-        let runner = Runner::new(fixture(), Credentials::None, Arc::new(Fake::default()));
-        let output = call(runner, "post-api-items", &[]).await;
+    async fn an_unknown_field_prints_no_body_and_exits_one() {
         assert_eq!(
-            output,
-            Output {
-                stdout: String::new(),
-                stderr: "rever api: writes disabled for this CLI. Set \"writes\": true in the bundle to allow it.\n".to_owned(),
-                code: 1,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn a_command_the_bundle_does_not_have_exits_one() {
-        let runner = Runner::new(fixture(), Credentials::None, Arc::new(Fake::default()));
-        let output = call(runner, "nope", &[]).await;
-        assert_eq!(
-            (output.stdout.as_str(), output.stderr.as_str(), output.code),
-            (
+            called(&fields(&["title"]), ok(r#"{"id":7,"name":"Hat"}"#)).await,
+            printed(
                 "",
-                "rever api: unknown command \"nope\". The bundle has get-api-product-id0 post-api-items.\n",
+                "HTTP 200\nrever api: unknown field \"title\". The answer has id, name.\n",
                 1
             )
         );
+    }
+
+    #[rstest]
+    #[case::a_name(r#"{"id":9}"#, "The answer has id.")]
+    #[case::an_empty_list_too(r#"{"id":9,"warnings":[]}"#, "The answer has id, warnings.")]
+    fn a_wrong_field_never_loses_the_answer_of_a_write(#[case] body: &str, #[case] said: &str) {
+        let answer = Answer {
+            status: 201,
+            body: body.to_owned(),
+            ..Answer::default()
+        };
+        assert_eq!(
+            shown(answer, &fields(&["orderId"]), CliEffect::Write),
+            printed(
+                &format!("{body}\n"),
+                &format!("HTTP 201\nrever api: unknown field \"orderId\". {said}\n"),
+                1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_no_text_is_never_taken_for_a_whole_one() {
+        let image = Reply {
+            lossy: true,
+            ..ok("\u{fffd}PNG")
+        };
+        assert_eq!(
+            called(&Pick::default(), image).await,
+            printed(
+                "\u{fffd}PNG\n",
+                "HTTP 200\nThe body is not UTF-8 text, so some of its bytes were replaced.\n",
+                1
+            )
+        );
+        // The character alone says nothing: a site can send it.
+        assert_eq!(
+            called(&Pick::default(), ok("\"\u{fffd}\"")).await,
+            printed("\"\u{fffd}\"\n", "HTTP 200\n", 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_goes_on_is_never_taken_for_a_whole_one() {
+        let stream = Reply {
+            cut: true,
+            ..ok("data: 1\n\n")
+        };
+        assert_eq!(
+            called(&Pick::default(), stream).await,
+            printed(
+                "data: 1\n\n",
+                "HTTP 200\nThis is the start of the body. It goes on after that.\n",
+                1
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::a_page(false, "The answer is no JSON", "")]
+    #[case::the_start_of_a_long_answer(
+        true,
+        "The answer was not read to its end",
+        "This is the start of the body. It goes on after that.\n"
+    )]
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_filtered_is_printed_with_a_note_and_exits_one(
+        #[case] cut: bool,
+        #[case] why: &str,
+        #[case] more: &str,
+    ) {
+        let reply = Reply {
+            cut,
+            ..ok("<p>Hat</p>")
+        };
+        assert_eq!(
+            called(&fields(&["name"]), reply).await,
+            printed(
+                "<p>Hat</p>\n",
+                &format!("HTTP 200\n{why}, so --fields and --limit left it as it is.\n{more}"),
+                1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn secrets_are_masked_on_both_outputs() {
+        let reply = ok(r#"{"Bearer abcdefghijklmnop":1,"note":"Bearer abcdefghijklmnop"}"#);
+        let shown = called(&Pick::default(), reply.clone()).await;
+        let refused = called(&fields(&["nope"]), reply).await;
+        for text in [shown.stdout, refused.stderr] {
+            assert!(
+                text.contains("Bearer ****") && !text.contains("abcdefghijklmnop"),
+                "{text}"
+            );
+        }
     }
 
     /// The fixture with `post-api-items` as the call that signs in, as a file in `dir`.
@@ -601,6 +1235,14 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "authorization")
         );
+    }
+
+    #[test]
+    fn a_folder_is_read_by_the_api_json_in_it() {
+        let scratch = Scratch::new("open-folder");
+        fs::write(scratch.path().join("api.json"), crate::test_support::BUNDLE).expect("writes");
+        let opened = open(scratch.path()).expect("opens");
+        assert_eq!(opened.bundle, fixture());
     }
 
     #[test]
@@ -674,11 +1316,11 @@ mod tests {
         }
 
         #[test]
-        fn a_command_the_bundle_does_not_have_exits_one() {
+        fn a_command_the_bundle_does_not_have_exits_two() {
             let output = list(&fixture(), Some("nope"));
             assert_eq!(
                 (output.code, output.stdout.contains("Unknown action: nope"),),
-                (1, true)
+                (2, true)
             );
         }
     }
@@ -941,14 +1583,14 @@ mod tests {
         }
 
         #[test]
-        fn an_origin_the_capture_lacks_exits_one_and_names_the_file() {
+        fn an_origin_the_capture_lacks_exits_two_and_names_the_file() {
             let scratch = Scratch::new("cli-export-origin");
             let input = token_har(scratch.path());
             let output = exported(&input, &scratch.path().join("out"), Some("https://b.test"));
             assert_eq!(
                 (output.code, output.stdout.as_str(), output.stderr.as_str()),
                 (
-                    1,
+                    2,
                     "",
                     format!(
                         "rever api: {}: it holds no site of https://b.test. It holds https://a.test.\n",
@@ -960,7 +1602,7 @@ mod tests {
         }
 
         #[test]
-        fn a_file_that_is_not_a_capture_exits_one() {
+        fn a_file_that_is_not_a_capture_exits_two() {
             let scratch = Scratch::new("cli-export-neither");
             let input = scratch.path().join("notes.json");
             fs::write(&input, "{ not json").expect("writes the file");
@@ -973,7 +1615,7 @@ mod tests {
                         input.display()
                     )),
                 ),
-                (1, true)
+                (2, true)
             );
         }
     }

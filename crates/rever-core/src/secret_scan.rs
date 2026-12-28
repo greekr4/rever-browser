@@ -595,31 +595,9 @@ fn mask_url_parts(text: &str, inner: bool, hides: fn(&str) -> bool) -> Option<St
         }
         None => 0,
     };
-    // How many segments after a token word may still be its token: two, for
-    // `/reset/<uid>/<token>`.
-    let mut after_word: u8 = 0;
-    for segment in head[path_start..].split(is(b'/')) {
-        let text_of = decoded(segment);
-        let lower = text_of.to_ascii_lowercase();
-        if TOKEN_PATH_WORDS.iter().any(|word| lower.contains(word)) {
-            after_word = 2;
-            continue;
-        }
-        let token = after_word > 0 && looks_like_path_token(&text_of) && hides(&text_of);
-        if token || is_jwt(&text_of) {
-            masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
-        }
-        after_word = after_word.saturating_sub(1);
-    }
-
-    // `name=value` pairs of the query and the fragment.
-    let sections = [
-        &all[(query + 1).min(fragment)..fragment],
-        &all[(fragment + 1).min(all.len())..],
-    ];
-    for section in sections {
-        let pairs: Vec<&[Unit]> = section.split(is(b'&')).collect();
-        let split = |pair: &&[Unit]| pair.iter().position(is(b'='));
+    // The values in `name=value` pairs.
+    let mask_pairs = |pairs: &[&[Unit]], masks: &mut Vec<(usize, usize, String)>| {
+        let split = |pair: &[Unit]| pair.iter().position(is(b'='));
         let names: Vec<String> = pairs
             .iter()
             .map(|pair| decoded(&pair[..split(pair).unwrap_or(pair.len())]).to_ascii_lowercase())
@@ -641,6 +619,39 @@ fn mask_url_parts(text: &str, inner: bool, hides: fn(&str) -> bool) -> Option<St
                 }
             }
         }
+    };
+
+    // How many segments after a token word may still be its token: two, for
+    // `/reset/<uid>/<token>`.
+    let mut after_word: u8 = 0;
+    for segment in head[path_start..].split(is(b'/')) {
+        let text_of = decoded(segment);
+        let lower = text_of.to_ascii_lowercase();
+        let word = TOKEN_PATH_WORDS.iter().any(|word| lower.contains(word));
+        let token = after_word > 0 && looks_like_path_token(&text_of) && hides(&text_of);
+        if !word && (token || is_jwt(&text_of)) {
+            masks.extend(span(segment).map(|(start, end)| (start, end, "****".to_owned())));
+        } else {
+            // `/main.do;jsessionid=...`, as a Java server writes it for a client without a
+            // cookie.
+            let pairs: Vec<&[Unit]> = segment.split(is(b';')).skip(1).collect();
+            mask_pairs(&pairs, &mut masks);
+        }
+        after_word = if word {
+            2
+        } else {
+            after_word.saturating_sub(1)
+        };
+    }
+
+    // The query and the fragment.
+    let sections = [
+        &all[(query + 1).min(fragment)..fragment],
+        &all[(fragment + 1).min(all.len())..],
+    ];
+    for section in sections {
+        let pairs: Vec<&[Unit]> = section.split(is(b'&')).collect();
+        mask_pairs(&pairs, &mut masks);
     }
 
     if masks.is_empty() {
@@ -659,9 +670,9 @@ fn mask_url_parts(text: &str, inner: bool, hides: fn(&str) -> bool) -> Option<St
 
 /// The URL with credential values masked: user information, credential
 /// parameters and JWT values in its query and fragment (`?access_token=…`,
-/// `#id_token=…`), the same inside a URL that is a parameter value, and token
-/// path segments (a JWT, or 20 or more characters after `/reset/` and the
-/// like). A relative URL works too.
+/// `#id_token=…`) and behind a path segment (`;jsessionid=...`), the same inside a URL
+/// that is a parameter value, and token path segments (a JWT, or 20 or more characters
+/// after `/reset/` and the like). A relative URL works too.
 pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
     match mask_url_parts(url, false, |_| true) {
         Some(masked) => Cow::Owned(masked),
@@ -673,9 +684,9 @@ pub fn mask_url_secrets(url: &str) -> Cow<'_, str> {
 /// relative address, every candidate of a `srcset` and a meta refresh
 /// (`0; url=/p?token=…`) are covered as well as one absolute URL. A relative
 /// address needs no base: the names in its query decide, as in an absolute one.
-/// Text with no `?`, `#` or `@` comes back as it is.
+/// Text with no `?`, `#`, `@` or `;` comes back as it is.
 pub fn mask_url_pieces(text: &str) -> Cow<'_, str> {
-    if !text.contains(['?', '#', '@']) {
+    if !text.contains(['?', '#', '@', ';']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -2039,6 +2050,43 @@ mod tests {
             assert!(!map.to_string().contains("plainword"), "{map}");
             assert_eq!(map["X-Partition-Key"], "west");
         }
+    }
+
+    #[test]
+    fn a_session_behind_a_path_segment_is_masked() {
+        for (url, masked) in [
+            (
+                "https://a.test/app/main.do;jsessionid=0A1B2C3D4E5F",
+                "https://a.test/app/main.do;jsessionid=****",
+            ),
+            (
+                "/main.do;jsessionid=0A1B2C3D4E5F?page=2",
+                "/main.do;jsessionid=****?page=2",
+            ),
+            ("/a;v=1;sid=ab/b;pass=cd", "/a;v=1;sid=****/b;pass=****"),
+            // Also behind a word that comes before a one-time token.
+            ("/reset;jsessionid=0A1B/7", "/reset;jsessionid=****/7"),
+            (
+                "/login?next=%2Fmain.do%3Bjsessionid%3D0A1B",
+                "/login?next=%2Fmain.do%3Bjsessionid%3D****",
+            ),
+        ] {
+            assert_eq!(mask_url_secrets(url), masked, "{url}");
+        }
+        for plain in [
+            "https://a.test/map;lat=1;lon=2/pins",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "0;url=/p",
+        ] {
+            assert!(
+                matches!(mask_url_secrets(plain), Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+        assert_eq!(
+            mask_html_urls("<a style=\"color:red;top:0\" href=\"/x;jsessionid=0A1B\">x</a>"),
+            "<a style=\"color:red;top:0\" href=\"/x;jsessionid=****\">x</a>"
+        );
     }
 
     #[test]

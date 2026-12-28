@@ -2587,12 +2587,13 @@ mod tests {
         tab.parse().ok()
     }
 
-    /// The folder of a CLI that takes its prompt and says nothing.
+    /// The folder of a CLI that takes its prompt and says nothing. Its output stays open, since
+    /// the end of that is the end of the session.
     fn working_cli() -> super::super::Scratch {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = super::super::Scratch::new("calls-at-work");
         let cli = bin.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\nexec cat > /dev/null\n").unwrap();
+        std::fs::write(&cli, "#!/bin/sh\nexec cat 3>&1 > /dev/null\n").unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin
     }
