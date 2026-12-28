@@ -3,11 +3,13 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rever_analysis::endpoints::{
-    EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
+    EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site,
+    summarize_endpoints, summarize_operations,
 };
+use rever_analysis::operation::{Shown, label};
 use rever_analysis::value_origin::is_usual_header;
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
 use rever_tools_api::sent::SentLog;
@@ -86,6 +88,9 @@ pub(crate) struct Summary<'a> {
     request_id: &'a str,
     method: &'a str,
     url: Cow<'a, str>,
+    /// What the call does where its address takes many operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
     host: &'a str,
     resource_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,11 +112,12 @@ fn url_for_caller(url: &str) -> Cow<'_, str> {
     }
 }
 
-pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
+pub(crate) fn to_summary<'a>(e: &'a StoredRequest, shown: &Shown) -> Summary<'a> {
     Summary {
         request_id: &e.request_id,
         method: &e.method,
         url: url_for_caller(&e.url),
+        operation: label(shown.names(e)),
         host: &e.host,
         resource_type: &e.resource_type,
         status: e.status,
@@ -119,6 +125,23 @@ pub(crate) fn to_summary(e: &StoredRequest) -> Summary<'_> {
         encoded_data_length: e.encoded_data_length,
         started_at: e.started_at,
     }
+}
+
+/// What the calls of the store are called, by all of them and not only by those of a page. A
+/// call that is hidden from the caller has no say: its word would show in the names of others.
+/// Nor has another tab, when a session of a scan `asked` for the calls of one: it may see no
+/// more than that. The bodies are read after the store is unlocked, as in [`get_request`].
+pub(crate) fn operations(ctx: &ToolContext, source: Source, asked: Option<u64>) -> Shown {
+    use rever_tools_api::caller::{is_scans, sender};
+    let of_a_scan = is_scans() && sender().is_some();
+    let rows = store(ctx).snapshot(&ListFilter {
+        limit: Some(usize::MAX),
+        source,
+        tab_id: asked.filter(|_| of_a_scan),
+        ..ListFilter::default()
+    });
+    let rows = rows.iter().map(Arc::as_ref);
+    Shown::read(rows.filter(|row| !held::hidden(row)))
 }
 
 // The agent addresses tabs by the index or the `t<number>` it sees in browser_tabs;
@@ -135,13 +158,17 @@ tool!(
     ListRequests,
     ToolDef::new(
         "list_requests",
-        "List recent network requests captured by the browser, newest first. Filter by host / method / type / since. Response headers and body are NOT included — call get_request for details.",
+        "List recent network requests captured by the browser, newest first. Filter by host / method / type / operation / since. Response headers and body are NOT included — call get_request for details.",
         schema(
             json!({
                 "host": prop("string", "Substring host filter (e.g. \"danawa.com\")"),
                 "methodOrType": prop(
                     "string",
                     "Substring match against HTTP method (GET/POST...) or ResourceType (XHR/Fetch/Document...)"
+                ),
+                "operation": prop(
+                    "string",
+                    "Substring of the operation where one address takes many (GraphQL, batchexecute, JSON-RPC, action=). A row shows the first of a batch and how many more: `Chat +2`"
                 ),
                 "since": prop("number", "Only include requests started after this epoch ms"),
                 "tab": tab_prop("Only this tab, by its browser_tabs index or id like t3 (default: all tabs)"),
@@ -177,44 +204,62 @@ async fn list_requests(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult,
         },
         ..ListFilter::default()
     };
-    let store = store(ctx);
-    if rever_tools_api::caller::is_brief() {
-        let all = ListFilter {
-            limit: Some(store.len()),
-            ..filter.clone()
-        };
-        let mut shown: Vec<_> = store.list(&all).into_iter().map(held::for_caller).collect();
-        // A picture or a style is asked for by its type.
-        if filter.method_or_type.is_none() {
-            shown.retain(|entry| !rever_core::traffic::is_static_request(entry));
-        }
-        shown.truncate(filter.limit.unwrap_or(BRIEF_ROWS));
-        let lines: Vec<String> = shown.iter().map(|entry| line_of(entry)).collect();
+    let operation = args.str("operation")?.unwrap_or_default().to_lowercase();
+    let brief = rever_tools_api::caller::is_brief();
+    // The limit counts the rows that all filters leave.
+    let rows = store(ctx).snapshot(&ListFilter {
+        limit: Some(usize::MAX),
+        ..filter.clone()
+    });
+    let names = operations(ctx, filter.source, filter.tab_id);
+    let mut shown: Vec<&StoredRequest> = rows.iter().map(Arc::as_ref).collect();
+    if !operation.is_empty() {
+        let asked = |name: &String| name.to_lowercase().contains(&operation);
+        shown.retain(|entry| {
+            let own = names.names(entry);
+            // Also as a row shows it: `Chat +2`.
+            !held::hidden(entry)
+                && (own.iter().any(asked) || label(own).as_ref().is_some_and(asked))
+        });
+    }
+    // A picture or a style is asked for by its type.
+    if brief && filter.method_or_type.is_none() {
+        shown.retain(|entry| !rever_core::traffic::is_static_request(entry));
+    }
+    shown.truncate(
+        filter
+            .limit
+            .unwrap_or(if brief { BRIEF_ROWS } else { ROWS }),
+    );
+    let shown: Vec<_> = shown.into_iter().map(held::for_caller).collect();
+    if brief {
+        let lines: Vec<String> = shown.iter().map(|entry| line_of(entry, &names)).collect();
         return Ok(ok(format!(
-            "requestId method address, status, type, bytes; newest first, without files\n{}",
+            "requestId method address operation, status, type, bytes; newest first, without files\n{}",
             lines.join("\n")
         )));
     }
-    let shown: Vec<_> = store
-        .list(&filter)
-        .into_iter()
-        .map(held::for_caller)
+    let rows: Vec<Summary> = shown
+        .iter()
+        .map(|entry| to_summary(entry, &names))
         .collect();
-    let rows: Vec<Summary> = shown.iter().map(|entry| to_summary(entry)).collect();
     ok_pretty(&rows)
 }
 
-/// Requests that a session of a scan gets when it names no number.
+/// Requests that a caller gets when it names no number, and those that a session of a scan
+/// gets.
+const ROWS: usize = 50;
 const BRIEF_ROWS: usize = 40;
 
 /// A request in one line.
-fn line_of(entry: &StoredRequest) -> String {
+fn line_of(entry: &StoredRequest, names: &Shown) -> String {
     let status = entry
         .status
         .map_or("no answer".to_owned(), |it| it.to_string());
     let size = entry.response_body.as_ref().map_or(0, String::len);
+    let operation = label(names.names(entry)).map_or(String::new(), |it| format!(" {it}"));
     format!(
-        "{} {} {}, {status}, {}, {size}",
+        "{} {} {}{operation}, {status}, {}, {size}",
         entry.request_id, entry.method, entry.url, entry.resource_type
     )
 }
@@ -258,7 +303,7 @@ tool!(
     ListEndpoints,
     ToolDef::new(
         "list_endpoints",
-        "Map of the API endpoints seen so far: answered requests of scripts, form posts, downloads, event streams and WebSockets grouped by method + origin + path as the Client tab and an export group them (an id such as 7, a UUID or KIT-1 becomes :id), one line each with call count, status codes and the latest requestId. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests. Call this first to find the API, then get_request the last=# id.",
+        "Map of the API endpoints seen so far: answered requests of scripts, form posts, downloads, event streams and WebSockets grouped by method + origin + path as the Client tab and an export group them (an id such as 7, a UUID or KIT-1 becomes :id), one line each with call count, status codes and the latest requestId. An address that takes many operations (GraphQL, batchexecute, JSON-RPC, action=) has an indented line for each, and a batch counts in the line of each of its operations. Defaults to the current page's site (eTLD+1; other sites visited earlier are counted, not listed). Far smaller than list_requests. Call this first to find the API, then get_request the last=# id.",
         schema(
             json!({
                 "host": prop(
@@ -267,7 +312,7 @@ tool!(
                 ),
                 "all": prop("boolean", "Include every site in the store, not just the current page's"),
                 "tab": tab_prop("Only endpoints captured in this tab, by its browser_tabs index or id like t3"),
-                "limit": limit_prop("Max endpoints listed (default 50)", 200)
+                "limit": limit_prop("Max endpoints listed, and max operations of one (default 50)", 200)
             }),
             &[],
         ),
@@ -289,16 +334,19 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
         ctx.page_url().await
     };
 
-    let store = store(ctx);
-    let rows = store.list(&ListFilter {
+    let rows = store(ctx).snapshot(&ListFilter {
         host: host.map(str::to_owned),
-        limit: Some(store.len()),
+        limit: Some(usize::MAX),
         tab_id,
         ..ListFilter::default()
     });
+    let rows = rows.iter().map(Arc::as_ref);
+    // What the user did in a tab they held has no name for a caller outside the app.
+    let may_name = |row: &StoredRequest| !held::hidden(row);
+    let names = operations(ctx, Source::Live, tab_id);
     if every_site {
         return Ok(ok(format_endpoints(
-            &shown_endpoints(summarize_endpoints(rows)),
+            &shown_endpoints(summarize_operations(rows, &names, may_name)),
             limit,
             None,
         )));
@@ -309,7 +357,7 @@ async fn list_endpoints(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult
         other_sites: summarize_endpoints(other).len(),
     });
     Ok(ok(format_endpoints(
-        &shown_endpoints(summarize_endpoints(same)),
+        &shown_endpoints(summarize_operations(same, &names, may_name)),
         limit,
         scope.as_ref(),
     )))
@@ -740,6 +788,251 @@ mod tests {
         );
     }
 
+    fn sent(id: &str, url: &str, body: &str) -> RequestPatch {
+        RequestPatch {
+            request_post_data: Some(body.to_owned()),
+            ..answered(id, url, "POST", "Fetch")
+        }
+    }
+
+    const GQL: &str = "https://a.test/gql";
+
+    fn operations_ctx() -> ToolContext {
+        let ctx = ToolContext::for_tests();
+        let batch = r#"[{"operationName":"Chat"},{"operationName":"Game"}]"#;
+        for (at, patch) in [
+            sent("1", GQL, r#"{"operationName":"Game"}"#),
+            sent("2", GQL, batch),
+            sent("3", "https://a.test/v1/looks", r#"{"action":"red-hat"}"#),
+            sent("4", "https://a.test/v1/looks", r#"{"action":"old-hat"}"#),
+            RequestPatch {
+                user_held: Some(true),
+                ..sent("5", GQL, r#"{"operationName":"Transfer"}"#)
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&ctx, patch, at as u64 + 1);
+        }
+        ctx
+    }
+
+    #[tokio::test]
+    async fn a_row_names_its_operation_and_the_list_filters_by_it() {
+        let ctx = operations_ctx();
+        let rows = call_json(&ListRequests, &ctx, json!({})).await;
+        let named = |rows: &Value| -> Vec<(String, Value)> {
+            let rows = rows.as_array().unwrap().iter();
+            rows.map(|row| {
+                let id = row["requestId"].as_str().unwrap().to_owned();
+                (id, row["operation"].clone())
+            })
+            .collect()
+        };
+        let row = |id: &str, name: Value| (id.to_owned(), name);
+        assert_eq!(
+            named(&rows),
+            [
+                row("5", json!("Transfer")),
+                // A value that is new in every call is no operation.
+                row("4", Value::Null),
+                row("3", Value::Null),
+                row("2", json!("Chat +1")),
+                row("1", json!("Game")),
+            ]
+        );
+        // Any name of a batch, in any case, and the limit counts what is left.
+        let games = json!({ "operation": "game", "limit": 2 });
+        let games = call_json(&ListRequests, &ctx, games).await;
+        assert_eq!(
+            named(&games),
+            [row("2", json!("Chat +1")), row("1", json!("Game"))]
+        );
+        // And as the row shows it.
+        let batch = json!({ "operation": "Chat +1" });
+        let batch = call_json(&ListRequests, &ctx, batch).await;
+        assert_eq!(named(&batch), [row("2", json!("Chat +1"))]);
+        let waited = json!({ "path": "/gql", "since": 0 });
+        let waited = call_json(&crate::wait::WaitForRequest, &ctx, waited).await;
+        assert_eq!(waited["request"], rows[4]);
+    }
+
+    /// What the user did in a tab they held after a hand-off has no name outside.
+    #[tokio::test]
+    async fn an_outside_caller_gets_no_operation_of_a_held_request() {
+        use rever_tools_api::caller::as_external;
+        let ctx = operations_ctx();
+        let all = json!({ "all": true });
+        assert_eq!(
+            call(&ListEndpoints, &ctx, all.clone()).await.unwrap(),
+            "2 endpoint(s), most-called first. get_request the last=# id for details.\n\
+             POST https://a.test/gql ×3 [200] last=#5\n  \
+             Game ×2 [200] last=#2\n  \
+             Transfer ×1 [200] last=#5\n  \
+             Chat ×1 [200] last=#2\n\
+             POST https://a.test/v1/looks ×2 [200] last=#4"
+        );
+        for (tool, args) in [
+            (&ListEndpoints as &dyn rever_tools_api::tool::Tool, all),
+            (&ListRequests, json!({})),
+        ] {
+            let outside = as_external(call(tool, &ctx, args)).await.unwrap();
+            assert!(outside.contains("Chat"), "{outside}");
+            assert!(!outside.contains("Transfer"), "{outside}");
+        }
+        let asked = json!({ "operation": "Transfer" });
+        let outside = as_external(call(&ListRequests, &ctx, asked)).await;
+        assert_eq!(outside.unwrap(), "[]");
+    }
+
+    /// A word is an operation once it comes again. When it came first in a tab the user held,
+    /// an outside caller that sends it too must not learn that.
+    #[tokio::test]
+    async fn a_held_request_does_not_give_the_call_of_an_outside_caller_a_name() {
+        use rever_tools_api::caller::as_external;
+        let ctx = ToolContext::for_tests();
+        let pay = |id: &str, held: bool| RequestPatch {
+            user_held: Some(held),
+            ..sent(id, "https://a.test/v1/pay", r#"{"action":"transfer"}"#)
+        };
+        put(&ctx, pay("1", true), 1);
+        put(&ctx, pay("2", false), 2);
+        let named = "\"operation\": \"transfer\"";
+        let inside = call(&ListRequests, &ctx, json!({})).await.unwrap();
+        assert_eq!(inside.matches(named).count(), 2, "{inside}");
+        for (tool, args) in [
+            (&ListRequests as &dyn rever_tools_api::tool::Tool, json!({})),
+            (&ListEndpoints, json!({ "all": true })),
+            (
+                &crate::wait::WaitForRequest,
+                json!({ "path": "/v1/pay", "since": 0 }),
+            ),
+        ] {
+            let outside = as_external(call(tool, &ctx, args)).await.unwrap();
+            assert!(outside.contains("/v1/pay"), "{outside}");
+            assert!(!outside.contains("transfer"), "{outside}");
+        }
+    }
+
+    /// Both lists judge a word by all calls, also when they show those of one host.
+    #[tokio::test]
+    async fn both_lists_name_the_same_operations_when_they_are_narrowed() {
+        let ctx = ToolContext::for_tests();
+        for (id, tab) in [("1", 7), ("2", 8)] {
+            let review = RequestPatch {
+                tab_id: Some(tab),
+                ..sent(id, "https://a.test/v1/review", r#"{"action":"approve"}"#)
+            };
+            put(&ctx, review, tab);
+        }
+        let one = store(&ctx).snapshot(&ListFilter {
+            tab_id: Some(7),
+            ..ListFilter::default()
+        });
+        let names = operations(&ctx, Source::Live, Some(7));
+        assert_eq!(names.names(&one[0]), ["approve"]);
+        let endpoints = summarize_operations(one.iter().map(Arc::as_ref), &names, |_| true);
+        assert_eq!(endpoints[0].operations[0].name, "approve");
+    }
+
+    /// A session of a scan of a public site may know its own tab only. A name would tell it
+    /// that another tab sent the same word.
+    #[tokio::test]
+    async fn a_session_of_a_scan_learns_no_name_from_another_tab() {
+        use rever_tools_api::caller::{AgentId, add_scan_session, as_own_agent};
+        use rever_tools_api::tool::TabInfo;
+        let tab = |id: u64, number: u32| TabInfo {
+            id,
+            number,
+            ..TabInfo::default()
+        };
+        let ctx = crate::test_support::ctx_with(Arc::new(crate::test_support::FakeBrowser {
+            tabs: vec![tab(7, 3), tab(8, 4)],
+            ..Default::default()
+        }));
+        for (id, tab) in [("1", 7), ("2", 8)] {
+            let review = RequestPatch {
+                tab_id: Some(tab),
+                ..sent(id, "https://a.test/v1/review", r#"{"action":"approve"}"#)
+            };
+            put(&ctx, review, tab);
+        }
+        add_scan_session(92, None);
+        for (process, named) in [("pid:92:1", false), ("pid:93:1", true)] {
+            let own = json!({ "tab": "t3" });
+            let list = call(&ListEndpoints, &ctx, own);
+            let list = as_own_agent(AgentId::own(process), list).await.unwrap();
+            assert!(list.contains("/v1/review"), "{list}");
+            assert_eq!(list.contains("approve"), named, "{process}: {list}");
+        }
+        // A word that comes again in its own tab is a name for it too.
+        let again = RequestPatch {
+            tab_id: Some(7),
+            ..sent("3", "https://a.test/v1/review", r#"{"action":"approve"}"#)
+        };
+        put(&ctx, again, 9);
+        let list = call(&ListEndpoints, &ctx, json!({ "tab": "t3" }));
+        let list = as_own_agent(AgentId::own("pid:92:1"), list).await.unwrap();
+        assert!(list.contains("approve"), "{list}");
+    }
+
+    /// Calls `tool` with many large bodies in the store. Whether another thread got the store
+    /// while some of the names were read and some were not.
+    async fn is_free_while_names_are_read(
+        tool: &dyn rever_tools_api::tool::Tool,
+        args: Value,
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ROWS: usize = 30;
+        let ctx = ToolContext::for_tests();
+        let list = "0,".repeat(80_000);
+        let body = format!(r#"{{"operationName":"Game","list":[{list}0]}}"#);
+        for id in 0..ROWS {
+            put(&ctx, sent(&id.to_string(), GQL, &body), id as u64);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let (traffic, done) = (Arc::clone(&ctx.traffic), Arc::clone(&done));
+            move || {
+                while !done.load(Ordering::Relaxed) {
+                    let store = lock(&traffic);
+                    let rows = store.live_snapshot().into_iter();
+                    let read = rows.filter(|row| row.name.known().is_some()).count();
+                    drop(store);
+                    if (1..ROWS).contains(&read) {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                false
+            }
+        });
+        let answer = call(tool, &ctx, args).await.unwrap();
+        done.store(true, Ordering::Relaxed);
+        assert!(answer.contains("Game"), "{answer}");
+        watcher.join().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_store_is_free_while_the_names_are_read() {
+        for (tool, args) in [
+            (&ListRequests as &dyn rever_tools_api::tool::Tool, json!({})),
+            (&ListEndpoints, json!({ "all": true })),
+            (
+                &crate::wait::WaitForRequest,
+                json!({ "path": "/gql", "since": 0 }),
+            ),
+        ] {
+            // On a busy machine the other thread can miss one whole call.
+            let mut free = false;
+            for _ in 0..10 {
+                free = free || is_free_while_names_are_read(tool, args.clone()).await;
+            }
+            assert!(free, "{args}");
+        }
+    }
+
     /// A session of a scan reads all its earlier answers again at each turn. It gets a line for
     /// each request and none for a file, and of one request what tells it from others.
     #[tokio::test]
@@ -759,6 +1052,7 @@ mod tests {
             request("2", "https://a.test/a.png", "GET", "Image"),
             1,
         );
+        put(&ctx, sent("3", GQL, r#"{"operationName":"Game"}"#), 2);
         add_scan_session(88, None);
         set_brief(true);
         let session = || AgentId::own("pid:88:1");
@@ -769,6 +1063,10 @@ mod tests {
             "{list}"
         );
         assert!(!list.contains("a.png"), "{list}");
+        assert!(
+            list.contains("\n3 POST https://a.test/gql Game, 200, Fetch, 0"),
+            "{list}"
+        );
         let one = |full: bool| json!({ "requestId": "1", "full": full });
         let brief = as_own_agent(
             session(),

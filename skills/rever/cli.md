@@ -284,6 +284,12 @@ Pass `--tab` on every call that takes it. `browser_scroll` and
 `browser_press_key` and `browser_history` do. Then your actions run in your own
 tab and do not wait for other agents. Without it they act in the selected tab
 and take turns with every other agent.
+In your own tab with `--tab` an action answers with only what changed since your
+last answer from that tab, and says so. The refs of all other lines still work;
+a row whose text changed has new ones, and an old one is refused with the ref
+that is meant now, if only one can be. `--whole` or `browser_snapshot` gives all
+that is in view. Take it after you cut an answer off (`| head`) or a subagent of
+yours used the tab: Rever takes both as read by you.
 An agent with no process to check (`REVB_AGENT`, a terminal session) counts as
 gone after 30 minutes without a call. Dialog notes and `browser_handle_dialog`
 answers are per agent: they cover your tabs and the user's. When you call revb
@@ -393,6 +399,11 @@ the storage of the page and a redirect that a fetch followed are not searched.
 
 `list_requests` also filters by `--since <epoch ms>` and `--tab <index>`. Use the
 feature in the page first (or ask the user to) so the calls are captured.
+
+Where a site sends every call to one address (GraphQL, batchexecute, JSON-RPC, `action=`),
+the row has an `operation`, `--operation GetUser` filters by it, and `list_endpoints` has an
+indented line for each. `GetUser +2` is a batch with two more operations, and a batch counts
+in the line of each.
 
 To catch the call a click makes, note the time first and wait for it instead of
 polling:
@@ -518,7 +529,9 @@ seconds, `REVER_USER_DATA_DIR` a non-default data folder.
 
 <!-- outside -->
 Use `revb run --last` when only the end state matters, for example clicks
-followed by one snapshot. A failed step prints only its error on stderr.
+followed by one snapshot. A failed step prints only its error on stderr. End
+with a snapshot, or a click, hover, key, select, typed or inserted text, in the
+tab of the steps before it. After any other end you have not seen the page.
 <!-- /outside -->
 Once a
 day revb asks GitHub for the latest release and may print

@@ -149,6 +149,10 @@ pub async fn when(
     let other = random_nonce();
     let out = send(&spec(&other)?, timeout).await;
     let without = asked("control", &out);
+    if out.silent() && without.is_empty() {
+        // Nobody knows what the page says without the breaker.
+        return Ok(Comes::Never);
+    }
     found.retain(|sign| !without.contains(sign));
     if found.is_empty() {
         return Ok(Comes::WithAnyText(other, Box::new(out)));

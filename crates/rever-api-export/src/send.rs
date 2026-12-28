@@ -67,6 +67,7 @@ fn said(why: NoAnswer) -> &'static str {
         NoAnswer::Refused => "the connection was refused",
         NoAnswer::TimedOut => "it took too long",
         NoAnswer::Certificate => "the certificate of the site is not valid",
+        NoAnswer::Redirects => "it kept redirecting",
     }
 }
 

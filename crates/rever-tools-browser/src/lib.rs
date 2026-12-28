@@ -67,6 +67,7 @@ pub mod no_way_back;
 pub mod other_gestures;
 mod page_wait;
 pub mod script_runs;
+mod short_answer;
 pub mod test_files;
 pub mod ui_crawl;
 pub mod upload;
@@ -151,6 +152,8 @@ pub(crate) struct Tab {
     /// backend lists none. What is kept for a tab goes by it.
     pub number: usize,
     pub browser: Arc<dyn Browser>,
+    /// The call asks for the whole outline ([`short_answer`]).
+    pub whole: bool,
 }
 
 /// The tab the `tab` arg names (through `for_tab`). `None` when the arg is absent.
@@ -178,6 +181,7 @@ pub(crate) async fn tab_target(ctx: &ToolContext, args: &Args) -> Result<Option<
         key: number.map_or(TabKey::Index(index), TabKey::Number),
         number: number.map_or(index, |number| number as usize),
         browser,
+        whole: args.opt_bool("whole").unwrap_or(false),
     }))
 }
 
@@ -707,6 +711,8 @@ pub(crate) mod test_support {
         /// an engine that does not report loads.
         pub story: Mutex<Vec<(u64, LoadState, Value)>>,
         pub acted: Mutex<Option<tokio::time::Instant>>,
+        /// The number of the last snapshot, which the page reports with the next one.
+        pub taken: Mutex<Value>,
     }
 
     /// A page with one button, which a snapshot hands the ref `r1`.
@@ -852,18 +858,23 @@ pub(crate) mod test_support {
                         .map_or("", |at| &expression[at + 2..]);
                     self.record(format!("script:{}", unnumbered(call)));
                     if call.starts_with("(\"capture\"") {
-                        if let Some((_, page)) = self.chapter() {
-                            return Ok(page);
+                        let page = self.chapter().map(|(_, page)| page);
+                        let page = page.or_else(|| self.capture.lock().unwrap().clone());
+                        let mut page = page.ok_or("no page")?;
+                        if let Some(meta) = page.get_mut("meta") {
+                            meta["taken"] = self.taken.lock().unwrap().clone();
                         }
-                        return self
-                            .capture
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .ok_or("no page".to_owned());
+                        return Ok(page);
                     }
                     if call.starts_with("(\"setRefs\"") {
+                        let (_, number) = call.trim_end_matches(')').rsplit_once(", ").unwrap();
+                        *self.taken.lock().unwrap() = number.parse().unwrap();
                         return Ok(json!(0));
+                    }
+                    // The whole page stands for the row of the ref.
+                    if call.contains("\"action\":\"look\"") {
+                        let page = self.capture.lock().unwrap().clone();
+                        return Ok(json!({ "ok": page.ok_or("no page")?["nodes"] }));
                     }
                     if call.contains("\"action\":\"click\"")
                         && let Some(page) = self.click_leads_to.lock().unwrap().take()

@@ -16,7 +16,7 @@ const NAME_BYTES: usize = 256 * 1024;
 /// Whether a field or query name is a value: an id, a slug, a handle, an email, a
 /// domain, a `Type:id` key or a long token. It reads as `:id`. A long name of plain
 /// letters and underscores (`recommendedJobPostings`) is a field, not a token.
-fn names_a_value(name: &str) -> bool {
+pub(super) fn names_a_value(name: &str) -> bool {
     let plain = name.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
     is_id(name)
         || name.len() > 20 && !plain

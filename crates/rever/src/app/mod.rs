@@ -6278,6 +6278,7 @@ impl Browser {
                             agent: self.agents.tag(&tab.control, sender.slot()),
                             held: held == Some(index),
                             in_scan: self.scan_tab_ids.contains(&tab.id),
+                            user_did: tab.user_did,
                         }
                     });
                     let _ = answer.send(Ok(tabs.collect()));

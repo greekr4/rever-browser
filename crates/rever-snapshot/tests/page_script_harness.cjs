@@ -382,6 +382,16 @@ out.focus = act({ ref: 'r3' }, 'focus')
 out.focused = doc.activeElement && doc.activeElement.tagName
 out.setValue = act({ ref: 'r3' }, 'setValue', 'boots')
 out.valueAfter = search.value
+// What the next outline is told of the field an agent typed into, and once the page changed it.
+const fieldNow = () => {
+  const again = script('capture', { maxShadowDepth: 5, maxScannedElements: 10000, maxFrameDepth: 5, maxFrames: 24 })
+  const node = JSON.parse(again).nodes.find((node) => node.backendDOMNodeId === id(search))
+  return [node.value && node.value.value, node.before && node.before.value]
+}
+out.typedField = fieldNow()
+search.value = 'hats'
+out.changedField = fieldNow()
+search.value = 'boots'
 out.events = search.events
 out.text = act({ ref: 'r3' }, 'text')
 out.buttonText = act({ ref: 'r1' }, 'text')
@@ -1189,6 +1199,31 @@ globalThis.document = doc
   }
   const plain = read(hiding.map((_, i) => 'field' + i))
   out.hidingForm = { plain, hiding: read(hiding) }
+  globalThis.document = doc
+}
+
+// ---- the row of one ref, read alone ------------------------------------------------
+
+{
+  const ago = (ms) => new Date(Date.now() - ms).toISOString()
+  const time = (spec, text) => el('time', { attrs: spec, rect: [100, 0, 100, 20] }, text)
+  const cancel = el('button', { rect: [200, 0, 100, 20] }, 'Cancel')
+  const row = el('li', { rect: [0, 0, 400, 20] }, 'report.pdf',
+    time({ datetime: ago(7200000) }, '2 h ago'), time({ datetime: ago(3000) }, '3 s ago'), time({}, '10:30'), cancel)
+  const other = el('li', { rect: [0, 20, 400, 20] }, 'notes.pdf')
+  const list = el('ul', { rect: [0, 0, 400, 40] }, row, other)
+  const page = makeDocument('Files', 'https://shop.test/files', win,
+    el('html', { rect: [0, 0, 1000, 800] }, el('body', { rect: [0, 0, 1000, 800] }, list)))
+  globalThis.document = page
+  const said = (nodes) => nodes.map((node) => [node.role.value, node.name ? node.name.value : '', !!node.before, !!node.moves])
+  const { nodes } = JSON.parse(script('capture', limits))
+  script('setRefs', { r1: id(cancel) }, 1)
+  const look = (at) => JSON.parse(script('act', { ref: 'r1', action: 'look', value: { row: id(at), limits }, taken: 1 }))
+  out.look = {
+    row: said(look(row).ok), button: said(look(cancel).ok), other: look(other),
+    page: JSON.stringify(look(page).ok) === JSON.stringify(nodes),
+    kept: state.refs.get('r1') === cancel && state.last === null
+  }
   globalThis.document = doc
 }
 

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
 use rever_cli_spec::calls::is_listed_call;
 use rever_cli_spec::cli_spec::{answer_shape, fetched_asset, fold_values, looks_like_value};
 use rever_core::call_kind::{call_kind, http_address};
@@ -12,6 +13,8 @@ use rever_core::traffic::StoredRequest;
 use rever_scope::scope::registrable_domain;
 use serde::Serialize;
 use url::Url;
+
+use crate::operation::Shown;
 
 /// `new URL(url).origin`: "null" for schemes without one.
 fn origin_of(url: &Url) -> String {
@@ -41,6 +44,60 @@ pub struct EndpointSummary {
     pub statuses: Vec<u16>,
     pub last_request_id: String,
     pub last_seen: u64,
+    /// What the calls did here, where one address takes many operations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<OperationSummary>,
+}
+
+/// The calls that did one thing at an address. A batch counts for each of its operations.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationSummary {
+    pub name: String,
+    pub count: usize,
+    pub statuses: Vec<u16>,
+    pub last_request_id: String,
+    pub last_seen: u64,
+}
+
+impl OperationSummary {
+    fn of(name: &str, calls: &[&StoredRequest]) -> Self {
+        let mut all = Self {
+            name: name.to_owned(),
+            count: calls.len(),
+            statuses: Vec::new(),
+            last_request_id: String::new(),
+            last_seen: 0,
+        };
+        for r in calls {
+            if let Some(status) = r.status
+                && !all.statuses.contains(&status)
+            {
+                all.statuses.push(status);
+            }
+            if r.started_at >= all.last_seen {
+                all.last_seen = r.started_at;
+                all.last_request_id = r.request_id.clone();
+            }
+        }
+        all
+    }
+}
+
+/// The operations of the `calls` to one address, most-called first.
+fn operations_of(calls: &[&StoredRequest], shown: &Shown) -> Vec<OperationSummary> {
+    let mut found: IndexMap<&str, Vec<&StoredRequest>> = IndexMap::new();
+    for call in calls {
+        for name in shown.names(call) {
+            found.entry(name).or_default().push(call);
+        }
+    }
+    let found = found.iter();
+    let mut all: Vec<_> = found
+        .map(|(name, calls)| OperationSummary::of(name, calls))
+        .collect();
+    all.sort_by_key(|one| std::cmp::Reverse((one.count, one.last_seen)));
+    all
 }
 
 /// The rule the Client shelf folds value siblings by ([`fold_values`]) for rows whose path
@@ -101,10 +158,20 @@ fn only_fetched_a_file(r: &StoredRequest) -> bool {
         && Url::parse(&r.url).is_ok_and(|url| fetched_asset(&r.method, url.path(), &r.url))
 }
 
-/// Group the calls a list counts ([`is_listed_call`]) into the endpoints the Client shelf
-/// makes of them, most-called first.
+/// [`summarize_operations`] without what the calls did there.
 pub fn summarize_endpoints<'a>(
     reqs: impl IntoIterator<Item = &'a StoredRequest>,
+) -> Vec<EndpointSummary> {
+    summarize_operations(reqs, &Shown::default(), |_| false)
+}
+
+/// Group the calls a list counts ([`is_listed_call`]) into the endpoints the Client shelf
+/// makes of them, most-called first, each with the operations that `shown` has for those of
+/// its calls that `may_name` lets the caller see.
+pub fn summarize_operations<'a>(
+    reqs: impl IntoIterator<Item = &'a StoredRequest>,
+    shown: &Shown,
+    may_name: impl Fn(&StoredRequest) -> bool,
 ) -> Vec<EndpointSummary> {
     // Method, origin and path of each endpoint, with its calls.
     type Row<'r> = (String, String, String, Vec<&'r StoredRequest>);
@@ -146,28 +213,19 @@ pub fn summarize_endpoints<'a>(
     }
     let mut eps: Vec<EndpointSummary> = folded
         .into_iter()
-        .map(|(method, origin, path, calls)| {
-            let mut ep = EndpointSummary {
+        .map(|(method, origin, path, mut calls)| {
+            let all = OperationSummary::of("", &calls);
+            calls.retain(|r| may_name(r));
+            EndpointSummary {
                 method,
                 origin,
                 path,
-                count: calls.len(),
-                statuses: Vec::new(),
-                last_request_id: String::new(),
-                last_seen: 0,
-            };
-            for r in calls {
-                if let Some(status) = r.status
-                    && !ep.statuses.contains(&status)
-                {
-                    ep.statuses.push(status);
-                }
-                if r.started_at >= ep.last_seen {
-                    ep.last_seen = r.started_at;
-                    ep.last_request_id = r.request_id.clone();
-                }
+                count: all.count,
+                statuses: all.statuses,
+                last_request_id: all.last_request_id,
+                last_seen: all.last_seen,
+                operations: operations_of(&calls, shown),
             }
-            ep
         })
         .collect();
     // Stable, like Array.prototype.sort: ties keep first-seen order.
@@ -224,24 +282,32 @@ pub fn format_endpoints(
         let site = scope.map_or(String::new(), |s| format!(" for site {}", s.site));
         return format!("No API endpoints captured yet{site}.{hidden}");
     }
-    let lines: Vec<String> = eps
-        .iter()
-        .take(limit)
-        .map(|e| {
-            let mut sorted = e.statuses.clone();
-            sorted.sort_unstable();
-            let statuses = if sorted.is_empty() {
-                String::new()
-            } else {
-                let joined: Vec<String> = sorted.iter().map(u16::to_string).collect();
-                format!(" [{}]", joined.join(","))
-            };
-            format!(
-                "{} {}{} ×{}{statuses} last=#{}",
-                e.method, e.origin, e.path, e.count, e.last_request_id
-            )
-        })
-        .collect();
+    let line = |count: usize, statuses: &[u16], id: &str| {
+        let mut sorted = statuses.to_vec();
+        sorted.sort_unstable();
+        let statuses = if sorted.is_empty() {
+            String::new()
+        } else {
+            let joined: Vec<String> = sorted.iter().map(u16::to_string).collect();
+            format!(" [{}]", joined.join(","))
+        };
+        format!("×{count}{statuses} last=#{id}")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for e in eps.iter().take(limit) {
+        let tail = line(e.count, &e.statuses, &e.last_request_id);
+        lines.push(format!("{} {}{} {tail}", e.method, e.origin, e.path));
+        for one in e.operations.iter().take(limit) {
+            let tail = line(one.count, &one.statuses, &one.last_request_id);
+            lines.push(format!("  {} {tail}", one.name));
+        }
+        if e.operations.len() > limit {
+            lines.push(format!(
+                "  … +{} more operations",
+                e.operations.len() - limit
+            ));
+        }
+    }
     let more = if eps.len() > limit {
         format!("\n… +{} more", eps.len() - limit)
     } else {
@@ -473,6 +539,45 @@ mod tests {
         let out = format_endpoints(&summarize_endpoints(&reqs), 3, None);
         assert_eq!(out.lines().filter(|l| l.starts_with("GET ")).count(), 3);
         assert!(out.contains("… +2 more"));
+    }
+
+    #[test]
+    fn an_address_that_takes_many_has_a_line_for_each_operation() {
+        let sent = |id: &str, status: u16, started_at: u64, body: &str| StoredRequest {
+            method: "POST".into(),
+            status: Some(status),
+            started_at,
+            request_post_data: Some(body.into()),
+            ..at(id, "https://api.example.com/gql")
+        };
+        let mut held = sent("5", 200, 5, r#"{"operationName":"Transfer"}"#);
+        held.user_held = true;
+        let reqs = [
+            sent("1", 200, 1, r#"{"operationName":"Game"}"#),
+            sent("2", 200, 2, r#"{"operationName":"Chat"}"#),
+            // A batch is a call of each of its operations.
+            sent(
+                "3",
+                500,
+                3,
+                r#"[{"operationName":"Chat"},{"operationName":"Game"}]"#,
+            ),
+            sent("4", 200, 4, r#"{"operationName":"Chat"}"#),
+            held,
+            at("6", "https://api.example.com/feed?page=2"),
+        ];
+        let eps = summarize_operations(&reqs, &Shown::read(&reqs), |row| !row.user_held);
+        assert_eq!(
+            format_endpoints(&eps, 50, None),
+            "2 endpoint(s), most-called first. get_request the last=# id for details.\n\
+             POST https://api.example.com/gql ×5 [200,500] last=#5\n  \
+             Chat ×3 [200,500] last=#4\n  \
+             Game ×2 [200,500] last=#3\n\
+             GET https://api.example.com/feed ×1 [200] last=#6"
+        );
+        assert!(format_endpoints(&eps, 1, None).contains("last=#4\n  … +1 more operations\n… +1"));
+        let plain = summarize_endpoints(&reqs);
+        assert!(plain.iter().all(|ep| ep.operations.is_empty()));
     }
 
     // ── splitBySite ─────────────────────────────────────────────────────────

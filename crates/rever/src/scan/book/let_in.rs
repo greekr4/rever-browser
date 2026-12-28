@@ -19,7 +19,7 @@ use super::{
     CapturedRequest, Key, captures_of, is_attack, is_signed_in, key_of, path_of, query_pairs,
     words_of,
 };
-use crate::scan::ScanRun;
+use crate::scan::{ScanRun, is_silent};
 
 /// Words of a call that gives somebody a right to a thing.
 const LETS_IN: [&str; 11] = [
@@ -562,11 +562,19 @@ impl ScanRun {
     }
 
     /// The calls that a check beside the sessions asked for with the second user, before a
-    /// session could let them in.
+    /// session could let them in. One that the site did not answer is asked for again, and that
+    /// can be after they were.
     pub(in crate::scan) fn asked_early(&self) -> HashSet<(Key, Vec<String>)> {
-        let early = self.early.iter().flat_map(|early| &early.probes);
-        let early = early.filter(|probe| probe.check == "idor");
-        early.map(|probe| self.place_of(&probe.endpoint)).collect()
+        let Some(early) = &self.early else {
+            return HashSet::new();
+        };
+        let probes = early.probes.iter().enumerate();
+        let asked = probes.filter(|(at, probe)| {
+            probe.check == "idor" && !early.outcomes.get(*at).is_some_and(is_silent)
+        });
+        asked
+            .map(|(_, probe)| self.place_of(&probe.endpoint))
+            .collect()
     }
 
     /// One thing stands for all of its kind in `endpoints`. Where that is one the second user was

@@ -203,7 +203,7 @@ mod tests {
         reqs.iter().map(|r| r.request_id.clone()).collect()
     }
 
-    const NONE: [StoredRequest; 0] = [];
+    static NONE: [StoredRequest; 0] = [];
 
     // ── filterTriggered ─────────────────────────────────────────────────────
 

@@ -530,8 +530,8 @@ pub fn wrapped_calls(scripts: &[(&str, &str)], seen: &[SeenCall], pages: &Pages)
                 url: format!("{origin}{prefix}{}", call.path),
                 script: url.to_owned(),
                 line: body[..call.at].matches('\n').count() + 1,
-                commented: false,
-                seen: false,
+                at: Some(call.at),
+                ..SourceEndpoint::default()
             };
             let known = |other: &SourceEndpoint| {
                 (&other.method, &other.url) == (&endpoint.method, &endpoint.url)

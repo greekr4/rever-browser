@@ -1855,12 +1855,23 @@ impl Browser {
             });
             let files = files.ok().flatten().unwrap_or_default();
             // So are the pieces of the site's scripts that no page needed so far.
-            let pieces = this.update(cx, |this, _| {
+            let search = this.update(cx, |this, _| {
                 let rows = this.stores.traffic.lock().unwrap().live_snapshot();
-                let scan = this.scan.as_mut();
-                scan.map(|scan| scan.pieces_in(&rows))
+                this.scan.as_mut()?.scripts_for_pieces(&rows)
             });
-            let pieces = pieces.ok().flatten().unwrap_or_default();
+            let pieces = match search.ok().flatten() {
+                Some(search) => {
+                    let read = cx.background_executor();
+                    let read = read.spawn(async move { (search.run(), search) });
+                    let (found, search) = read.await;
+                    let pieces = this.update(cx, |this, _| {
+                        let scan = this.scan.as_mut();
+                        scan.map(|scan| scan.pieces_found(&search, found))
+                    });
+                    pieces.ok().flatten().unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
             for (script, urls) in [(ASK_FILES, &files), (READ_FILES, &pieces)] {
                 if urls.is_empty() {
                     continue;
@@ -2183,6 +2194,7 @@ impl Browser {
             .filter_map(|row| referer(row))
             .collect();
         crate::scan_analysts::drop_older_scripts(&mut snapshot);
+        let files = crate::scan_report::script_rows(scan.target(), &snapshot, &scan.site_calls);
         let scripts = crate::scan_analysts::Scripts {
             target: scan.target().to_owned(),
             rows: crate::scan_report::source_rows(scan.target(), &snapshot, &scan.site_calls),
@@ -2200,6 +2212,9 @@ impl Browser {
         self.scan_source.start(
             scan.since_ms,
             move |stop, answers| {
+                let originals = &scripts.calls.originals;
+                originals.read(&files, &scripts.calls, stop);
+                drop(files);
                 crate::scan_analysts::read_scripts(&scripts, agents, lang, &model, stop, answers);
             },
             move || {
@@ -2892,7 +2907,7 @@ mod slot_tests {
             scan.set_report(Ok("# Findings".to_owned()), lang);
             let html = rever_scan_report::render(&red_team_input(&scan, &[], &[], Vec::new()));
             let notes = scan.notes(lang);
-            assert_eq!(notes.len(), 2);
+            assert_eq!(notes.len(), 3);
             for note in notes {
                 assert_eq!(html.matches(&note).count(), 1, "{note}");
             }

@@ -28,7 +28,9 @@ use rever_analysis::source_scan::{
 use rever_analysis::unread::{Masked, Unread, unread, without_values};
 use rever_core::secret_scan::{json_values, mask_body_secrets};
 use rever_core::traffic::StoredRequest;
-use rever_scan_report::{Analysis, EndpointRow, Suspicion, check_name, location, place_in};
+use rever_scan_report::{
+    Analysis, EndpointRow, SOURCE_MAP, Suspicion, check_name, location, place_in,
+};
 use rever_ui_apimap::api_map_panel::ApiEndpoint;
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
@@ -36,6 +38,7 @@ use serde_json::Value;
 use crate::scan::{NamedCall, Role, Seats};
 use crate::scan_report::{
     SiteCalls, api_source, md_text, report_mask, same_site, scrub, seen_in, sent_calls,
+    shipped_script,
 };
 use crate::scan_summary::{BATCH, Item, Model, ended, mask_path, sentence};
 
@@ -332,18 +335,10 @@ pub(crate) fn read_scripts<M: Model>(
     } = scripts;
     let found = api_source(target, rows, seen, calls);
     // A constant that ends in a slash is the start of addresses and none of its own.
-    let whole = found
-        .constants
-        .iter()
-        .filter(|constant| !constant.value.ends_with('/'));
-    let known: Vec<&str> = found
-        .endpoints
-        .iter()
-        .map(|e| e.url.as_str())
-        .chain(whole.map(|constant| constant.value.as_str()))
-        .chain(seen.iter().map(|ep| ep.path.as_str()))
-        .chain(found.written.iter().map(String::as_str))
-        .collect();
+    let whole = found.constants.iter().filter(|constant| {
+        // A build writes the value of one in an original file wherever its name stands.
+        !constant.value.ends_with('/') && !constant.script.contains(SOURCE_MAP)
+    });
     let read: Vec<(&str, &str)> = rows
         .iter()
         .filter(|row| row.resource_type == "Script" && row.response_body_base64 != Some(true))
@@ -353,6 +348,24 @@ pub(crate) fn read_scripts<M: Model>(
             let body = body.trim_start();
             !body.starts_with('<') || body.starts_with("<!--")
         })
+        .collect();
+    // What only an original file names is known when its script has the address too. Any other one
+    // can be put together there, where the analyst has to read it, or can be in no script at all.
+    let of_original = |call: &SourceEndpoint| call.at.is_none() && call.script.contains(SOURCE_MAP);
+    let shipped = |call: &&SourceEndpoint| {
+        let script = shipped_script(&call.script);
+        let body = read.iter().find(|(url, _)| *url == script);
+        let has = |body: &str| call.url.split(ID).all(|part| body.contains(part));
+        !of_original(call) || !call.commented && body.is_some_and(|(_, body)| has(body))
+    };
+    let known: Vec<&str> = found
+        .endpoints
+        .iter()
+        .filter(shipped)
+        .map(|e| e.url.as_str())
+        .chain(whole.map(|constant| constant.value.as_str()))
+        .chain(seen.iter().map(|ep| ep.path.as_str()))
+        .chain(found.written.iter().map(String::as_str))
         .collect();
     let cut: Vec<&str> = rows
         .iter()
@@ -390,9 +403,10 @@ pub(crate) fn read_scripts<M: Model>(
     answers.calls.retain(is_new);
     let before = scripts.before.iter();
     let before = before.filter(|call| is_new(call));
-    let named = found
+    let mut named: Vec<&SourceEndpoint> = found
         .endpoints
         .iter()
+        .filter(shipped)
         // A route that the site declares in an answer is listed. No agent looks for it.
         .filter(|call| !call.seen && !call.commented && call.line > 0)
         .chain(&found.operations)
@@ -406,6 +420,11 @@ pub(crate) fn read_scripts<M: Model>(
         )
         .chain(before)
         .chain(&answers.calls)
+        .collect();
+    // Few calls get an agent when no control of a page has a word of them.
+    named.sort_by_key(|call| of_original(call));
+    let named = named
+        .into_iter()
         .map(|call| NamedCall {
             call: if call.method == UNKNOWN_METHOD {
                 call.url.clone()
@@ -414,7 +433,7 @@ pub(crate) fn read_scripts<M: Model>(
             },
             page: match call.script.split_once(INLINE) {
                 Some((page, _)) => Some(page.to_owned()),
-                None => page_of(&call.script, &scripts.loaded_by),
+                None => page_of(shipped_script(&call.script), &scripts.loaded_by),
             },
         })
         .collect();
@@ -972,8 +991,7 @@ fn call(item: &Shown, texts: &[&str], entry: &Value) -> Option<SourceEndpoint> {
         url: scrub(path),
         script: script.clone(),
         line: *line,
-        commented: false,
-        seen: false,
+        ..SourceEndpoint::default()
     })
 }
 
@@ -1910,6 +1928,66 @@ mod tests {
             (named, answers.dropped),
             (vec!["POST /depot/ajax/keep_item.php"], 0)
         );
+    }
+
+    #[test]
+    fn an_original_file_answers_for_the_analyst_and_gives_no_lead_that_no_script_has() {
+        // The static pass cannot read the second call of the script, nor the third.
+        let body = "let a=()=>fetch('/api/orders'),b=()=>ask('GET','/api/two'),c=()=>ask('GET','/api/three')";
+        let script = script("/js/shop.js", body);
+        let original = "// The team asked for this.\n\
+             fetch('/api/orders');\nfetch('/api/two');\nfetch('/api/unused');\n\
+             // fetch('/api/three')";
+        let map = serde_json::json!({
+            "sources": ["webpack://shop/./src/shop.js"],
+            "sourcesContent": [original],
+            "mappings": "AACA",
+        });
+        let map = rever_tools_scripts::sourcemap::ScriptMap::new(&map.to_string()).unwrap();
+        let scripts = Scripts {
+            loaded_by: HashMap::from([(script.url.clone(), format!("http://{HOST}/shop"))]),
+            ..scripts(vec![script])
+        };
+        let address = &scripts.rows[0].url;
+        scripts.calls.originals.take(address, body, map, &|| false);
+        let (answers, prompts) = (Mutex::new(Answers::default()), Mutex::default());
+        read_scripts(
+            &scripts,
+            1,
+            Lang::En,
+            &|| Records("no such text", &prompts),
+            &AtomicBool::new(false),
+            &answers,
+        );
+        // A comment about a call says nothing about the code that makes it.
+        let prompts = prompts.into_inner().unwrap();
+        assert!(
+            prompts.len() == 1 && prompts[0].contains("/api/three"),
+            "{prompts:?}"
+        );
+        assert!(!prompts[0].contains("The team"));
+        let named = answers.into_inner().unwrap().named;
+        let page = format!("http://{HOST}/shop");
+        assert!(named.iter().all(|call| call.page.as_ref() == Some(&page)));
+        let calls: Vec<&str> = named.iter().map(|named| &*named.call).collect();
+        assert_eq!(calls, ["GET /api/orders", "GET /api/two"]);
+        // The report has them all, each with its line in the original file.
+        let found = api_source(&scripts.target, &scripts.rows, &[], &scripts.calls);
+        let places: Vec<String> = found
+            .endpoints
+            .iter()
+            .map(|e| format!("{} {}", e.url, rever_scan_report::place_of(e)))
+            .collect();
+        let of = |call: &str, line: usize| {
+            format!("{call} src/shop.js line {line} (source map of /js/shop.js)")
+        };
+        let all = [
+            ("/api/orders", 2),
+            ("/api/two", 3),
+            ("/api/unused", 4),
+            ("/api/three", 5),
+        ];
+        assert_eq!(places, all.map(|(call, line)| of(call, line)));
     }
 
     /// The page whose address starts with the base of its script.

@@ -636,12 +636,17 @@ async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -
             "note": note,
         }),
     };
+    let silent = |out: SendOutcome| {
+        // One that a gate held did not go out.
+        let status = if out.answered() { out.status } else { 0 };
+        let note = out
+            .error
+            .unwrap_or_else(|| format!("the server had no time for it (HTTP {status})"));
+        result(false, None, status, note)
+    };
     let mut out = send_fenced(&forged(base, secrets, false), SEND_TIMEOUT).await;
-    if !out.answered() {
-        let note = out.error.unwrap_or_else(|| {
-            "request not sent (fence blocked a state-changing request off a loopback / lab target, or the transport failed); offline analysis only".to_owned()
-        });
-        return result(false, None, 0, note);
+    if out.silent() {
+        return silent(out);
     }
     if out.redirect().is_some() {
         // It can be the way to a login, and it is that for everybody.
@@ -650,6 +655,9 @@ async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -
     }
     if !taken(&out) && !secrets.is_empty() {
         out = send_fenced(&forged(base, secrets, true), SEND_TIMEOUT).await;
+        if out.silent() {
+            return silent(out);
+        }
     }
     let status = out.status;
     if !taken(&out) {
@@ -657,6 +665,10 @@ async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -
         return result(false, Some(held.clone()), status, held);
     }
     let whole = send_fenced(base, SEND_TIMEOUT).await;
+    if whole.silent() {
+        let note = "the server took it, and the whole request to compare it with got no answer";
+        return result(false, None, status, note.to_owned());
+    }
     if taken(&whole) && same_outcome(&whole, &out) {
         let note = "the server took it like the whole request".to_owned();
         return result(true, None, status, note);

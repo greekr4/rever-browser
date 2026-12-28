@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -20,7 +20,7 @@ use rever_scope::scope::scope_block_for_url;
 use rever_snapshot::snapshot::{
     PageError, RefEntry, SnapshotOptions, SnapshotResult, SnapshotStats, selector_secret,
 };
-use rever_tools_api::caller::is_external;
+use rever_tools_api::caller::{AgentId, is_external};
 use rever_tools_api::handoff::ControlState;
 use rever_tools_api::tool::{
     BoxFuture, Browser, LoadState, OUTSIDE_URL_REFUSAL, TabInfo, TabOwner, TabRef, Tool,
@@ -35,14 +35,15 @@ use crate::explore_ledger::{ActionClaim, Called, Outcome, refusal};
 use crate::explore_share::{ExploreShare, Held};
 use crate::gestures::{
     Settle, click_ref, click_ref_in, click_ref_with, click_selector, described, drag_ref,
-    draw_on_ref, hover_ref, hover_selector, navigate_history_in, press_ref_in, ref_element,
-    refuse_secret_focus, scroll_in, snapshotter, snapshotter_for, type_ref, type_ref_in,
-    type_selector, upload_to_ref, wait_for_settle_in,
+    draw_on_ref, hold_ref, hover_ref, hover_selector, navigate_history_in, press_ref_in,
+    ref_element, refuse_secret_focus, scroll_in, snapshotter, snapshotter_for, type_ref,
+    type_ref_in, type_selector, upload_to_ref, wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Mouse, Point, TabKey, is_named_key, named_keys};
 use crate::markdown;
 use crate::no_way_back::LEFT_ALONE;
 use crate::page_wait::{Before, Expect, Missing, Watch, page_state};
+use crate::short_answer::{self, Look};
 use crate::ui_crawl::was_blocked;
 use crate::{
     Args, Tab, drive_target, js_number, js_round, js_space, lock, now_ms, pretty, schema,
@@ -238,7 +239,9 @@ async fn snapshot_reporting(
     // navigation that started late. Read again then.
     // shortcut: three pages in a row at most, a page that never stays is read as it is.
     let mut looks = 0;
-    let snap = loop {
+    let mut running = (0, 0);
+    let reader = short_answer::reader(tab).filter(|_| !worker);
+    let (at, snap) = loop {
         looks += 1;
         if let Some(watch) = &mut watch {
             let mut arrived = watch.arrived().await;
@@ -255,11 +258,17 @@ async fn snapshot_reporting(
             unrolled: worker
                 && tab.is_some_and(|tab| ctx.state::<ExploreShare>().looks_below(tab.number)),
             steady: worker,
+            kept: reader.is_some(),
             ..SnapshotOptions::default()
         };
+        // Before the page is read: what ends in between may be missing in the snapshot.
+        if let (Some(_), Some(watch)) = (&reader, &watch) {
+            running = watch.running();
+        }
+        let at = Instant::now();
         let snap = snapshotter.take_snapshot(browser.as_ref(), options).await;
         if looks == 3 || !watch.as_ref().is_some_and(Watch::went_on) {
-            break snap;
+            break (at, snap);
         }
     };
     let note = if watch.as_ref().is_some_and(Watch::led_nowhere) {
@@ -271,6 +280,19 @@ async fn snapshot_reporting(
         Ok(snap) => marked_tree(ctx, tab, snap).await,
         Err(_) => None,
     };
+    let part = match (&snap, tab, &reader) {
+        (Ok(snap), Some(tab), Some(agent)) => {
+            let tree = marked.as_ref().unwrap_or(&snap.tree);
+            let look = look(agent, at, snap, tree);
+            short_answer::part(ctx, tab, look, tab.whole).await
+        }
+        _ => None,
+    };
+    let (calls, parts) = running;
+    // A new page has scripts from the cache, which look as if they still ran. They count
+    // where the action seems to have done nothing.
+    let nothing = part.as_deref() == Some(short_answer::NOTHING);
+    let running = running_note(if nothing { calls + parts } else { calls });
     let outcome = snap.map(|snap| {
         let (triggered, called) = {
             let traffic = lock(&ctx.traffic);
@@ -299,11 +321,15 @@ async fn snapshot_reporting(
             let share = ctx.state::<ExploreShare>();
             share.what_changed(tab.number, &snap.url, &tree)
         });
-        let stale = match changed {
-            Some(_) => "",
-            None => " (refs from previous snapshot are now stale)",
+        let head = match (&changed, &part) {
+            (_, Some(_)) => short_answer::PART,
+            (Some(_), _) => "--- snapshot ---",
+            _ => "--- snapshot (refs from previous snapshot are now stale) ---",
         };
-        let tree = changed.unwrap_or(tree);
+        let shown = part.unwrap_or_else(|| {
+            let tree = changed.unwrap_or(tree);
+            format!("{tree}{}", filter_note(&snap.stats))
+        });
         let url = url_for_caller(&snap.url);
         let landed = match after {
             Some((_, Expect::Move)) => format!(" to {url}"),
@@ -314,9 +340,8 @@ async fn snapshot_reporting(
             threw_note(&snap.errors, before.at_ms)
         });
         let text = format!(
-            "{action_result}{landed}{note}{threw}\n\n--- snapshot{stale} ---\nurl: {url}\ntitle: {}\n\n{tree}{}{}",
+            "{action_result}{landed}{note}{threw}\n\n{head}\nurl: {url}\ntitle: {}\n\n{shown}{}{running}",
             snap.title,
-            filter_note(&snap.stats),
             triggered_for_caller(triggered)
         );
         (text, called)
@@ -492,6 +517,34 @@ pub(crate) async fn webview_id(ctx: &ToolContext, tab: TabKey) -> Option<u64> {
     Some(tabs[index].id).filter(|&id| id != 0)
 }
 
+/// What `agent` is shown of a page, to compare with the next time. How many refs are new
+/// since the last snapshot is not of the page.
+fn look(agent: &AgentId, at: Instant, snap: &SnapshotResult, tree: &str) -> Look {
+    let stats = SnapshotStats {
+        new_refs: 0,
+        ..snap.stats.clone()
+    };
+    Look {
+        agent: agent.clone(),
+        at,
+        document: snap.document,
+        url: url_for_caller(&snap.url).into_owned(),
+        outline: format!("{tree}{}", filter_note(&stats)),
+        parts: 0,
+    }
+}
+
+/// The line that keeps an agent from taking a page that did not change yet for one that did
+/// not react: the list of requests has only those with an answer.
+fn running_note(requests: usize) -> String {
+    match requests {
+        0 => String::new(),
+        _ => format!(
+            "\n[{requests} request(s) of this action had not finished when the page was read, so it can still change. Do not repeat the action: call browser_wait_for in the same tab with the text or the selector you expect, then browser_snapshot.]"
+        ),
+    }
+}
+
 /// Trailing note telling the agent what the viewport filter left out.
 fn filter_note(stats: &SnapshotStats) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -592,6 +645,14 @@ fn human_arg() -> Value {
     )
 }
 
+/// The `whole` argument of the tools that may answer with a part of the outline.
+pub(crate) fn whole_arg() -> Value {
+    opt(
+        "boolean",
+        "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+    )
+}
+
 const REF_TAB: &str =
     "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)";
 
@@ -670,22 +731,36 @@ tool!(
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let tab_key = tab.as_ref().map(|tab| tab.key);
         let state = page_state(ctx.browser.as_ref(), tab_key).await;
+        let worker = tab
+            .as_ref()
+            .is_some_and(|tab| ctx.state::<ExploreShare>().is_worker(tab.number));
+        let reader = short_answer::reader(tab.as_ref()).filter(|_| !worker);
+        let at = Instant::now();
         let opts = SnapshotOptions {
             full: args.opt_bool("full").unwrap_or(false),
             unrolled: args.opt_bool("belowFold").unwrap_or(false),
             settled: state.as_ref().is_some_and(settled),
-            steady: tab
-                .as_ref()
-                .is_some_and(|tab| ctx.state::<ExploreShare>().is_worker(tab.number)),
+            steady: worker,
+            kept: reader.is_some(),
         };
         let snap = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number))
             .take_snapshot(browser.as_ref(), opts)
             .await?;
         let marked = marked_tree(ctx, tab.as_ref(), &snap).await;
-        let tree = marked.unwrap_or(snap.tree);
+        let tree = marked.unwrap_or_else(|| snap.tree.clone());
         if let Some(tab) = &tab {
             let share = ctx.state::<ExploreShare>();
             share.gave_outline(tab.number, &snap.url, &tree, opts.unrolled);
+        }
+        match (&tab, reader) {
+            // An action shows only what is in view, so more than that is nothing to compare.
+            (Some(tab), Some(_)) if opts.full || opts.unrolled => {
+                short_answer::forget(ctx, tab.number);
+            }
+            (Some(tab), Some(agent)) => {
+                short_answer::part(ctx, tab, look(&agent, at, &snap, &tree), true).await;
+            }
+            _ => {}
         }
         let leaving = if state.is_some_and(|state| state.pending) {
             "[another page is loading in this tab: this is the page before it. Call browser_wait_for with loadState \"load\" and take a snapshot again.]\n"
@@ -1025,6 +1100,7 @@ gesture_tool!(
                     "type": "string",
                     "enum": ["right", "hold"],
                 },
+                "whole": whole_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
@@ -1110,6 +1186,7 @@ gesture_tool!(
             json!({
                 "ref": req("string", "Element ref from browser_snapshot, e.g. \"r12\""),
                 "human": human_arg(),
+                "whole": whole_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref"]
@@ -1146,6 +1223,7 @@ gesture_tool!(
                     "If true, dispatches an Enter keydown after typing (default false)"
                 ),
                 "human": human_arg(),
+                "whole": whole_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref", "text"]
@@ -1159,16 +1237,23 @@ gesture_tool!(
         if let Some(refusal) = scan_refusal(ctx, tab.as_ref(), Some(r)) {
             return Ok(refusal);
         }
+        let held = match &tab {
+            Some(tab) => Some(hold_ref(ctx, tab, r).await?),
+            None => None,
+        };
         if is_external() {
             let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
             let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number));
+            if held.is_none() {
+                snapshotter.ref_to_use(browser.as_ref(), r).await?;
+            }
             // The named element here; the active tab path checks the focused one
             // again right before the keys go out.
             if let Some(field) = snapshotter.ref_secret(browser.as_ref(), r).await? {
                 return Err(field.refusal().into());
             }
         }
-        let Some(tab) = tab else {
+        let Some((tab, held)) = tab.zip(held) else {
             let before = type_ref(ctx, r, args.str("text"), submit, pointer).await?;
             let action = format!("typed into {r}{suffix}");
             return snapshot_after(ctx, &before, Expect::DELAYED, &action).await;
@@ -1181,8 +1266,7 @@ gesture_tool!(
         };
         if submit || by == By::OwnSiteScan {
             let snapshotter = snapshotter_for(ctx, Some(tab.number));
-            let role = snapshotter.ref_entry(r).map(|entry| entry.role);
-            let role = role.as_deref().unwrap_or_default();
+            let role = held.1.role.as_str();
             let field = snapshotter.enter_field(tab.browser.as_ref(), r).await?;
             // A field can save what is in it when it loses the focus to the next press.
             if by == By::OwnSiteScan && field.theirs && role != "searchbox" {
@@ -1201,7 +1285,7 @@ gesture_tool!(
         if let Gate::Skip(text) = &gate {
             return Ok(text.clone());
         }
-        let typed = type_ref_in(ctx, &tab, r, args.str("text"), submit.then_some(by))
+        let typed = type_ref_in(ctx, &tab, held, r, args.str("text"), submit.then_some(by))
             .await
             .inspect_err(|_| gate.failed(ctx))?;
         gate.typed(ctx, args.str("text"));
@@ -1747,6 +1831,7 @@ gesture_tool!(
                     "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
                 },
                 "repeat": opt("number", "Press this many times (default 1)"),
+                "whole": whole_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["key"]
@@ -1766,9 +1851,9 @@ gesture_tool!(
         let browser = tab.as_ref().map_or(&ctx.browser, |tab| &tab.browser);
         let tab_key = tab.as_ref().map(|tab| tab.key);
         if let Some(r) = args.opt_str("ref").filter(|r| !r.is_empty()) {
-            snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number))
-                .focus_ref(browser.as_ref(), r)
-                .await?;
+            let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number));
+            snapshotter.ref_to_use(browser.as_ref(), r).await?;
+            snapshotter.focus_ref(browser.as_ref(), r).await?;
         }
         // Keys one at a time, Space or a paste chord would get round the
         // browser_type refusal, so no key reaches a secret field.
@@ -1808,6 +1893,7 @@ gesture_tool!(
                 "values": strings(
                     "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
                 ),
+                "whole": whole_arg(),
                 "tab": tab_ref_schema(REF_TAB),
             }),
             &["ref", "values"]
@@ -1840,14 +1926,16 @@ gesture_tool!(
             return Ok(text.clone());
         }
         let snapshotter = snapshotter_for(ctx, Some(tab.number));
-        let what = snapshotter.ref_entry(r).as_ref().map(described);
-        let picked = snapshotter
-            .select_ref(tab.browser.as_ref(), r, &values)
-            .await
-            .inspect_err(|_| gate.failed(ctx))?;
+        let picked = async {
+            let browser = tab.browser.as_ref();
+            let entry = snapshotter.ref_to_use(browser, r).await?;
+            let picked = snapshotter.select_ref(browser, r, &values).await?;
+            Ok::<_, String>((picked, entry))
+        };
+        let (picked, entry) = picked.await.inspect_err(|_| gate.failed(ctx))?;
         gate.typed(ctx, &values.join(" "));
-        let what = what.map_or_else(String::new, |what| format!(" ({what})"));
-        let action = format!("selected {} in {r}{what}", picked.join(", "));
+        let what = described(&entry);
+        let action = format!("selected {} in {r} ({what})", picked.join(", "));
         let before = held.done();
         let after = Some((&before, Expect::STEP));
         let (text, called) = snapshot_reporting(ctx, Some(&tab), &action, after).await?;
@@ -2744,6 +2832,12 @@ mod tests {
         })
     }
 
+    async fn type_in(ctx: &ToolContext, tab: &Tab, text: &str, submit: Option<By>) {
+        let held = hold_ref(ctx, tab, "r1").await.unwrap();
+        let typed = type_ref_in(ctx, tab, held, "r1", text, submit).await;
+        typed.unwrap();
+    }
+
     /// The active tab 0 (webview 7) and two background tabs: tab 1 (webview 8)
     /// shows "Save" and tab 2 (webview 9) shows "Delete".
     fn background_tabs() -> (Arc<FakeBrowser>, [Arc<FakeBrowser>; 2], ToolContext) {
@@ -3071,11 +3165,10 @@ mod tests {
                 key: TabKey::Index(1),
                 number: 1,
                 browser: one.clone(),
+                whole: false,
             };
             let started = tokio::time::Instant::now();
-            type_ref_in(&ctx, &tab, "r1", "hello", submit.then_some(By::Agent))
-                .await
-                .unwrap();
+            type_in(&ctx, &tab, "hello", submit.then_some(By::Agent)).await;
             let waited = started.elapsed().as_millis();
             if explore && submit && role == "searchbox" {
                 assert!((300..=500).contains(&waited), "{waited}");
@@ -3102,6 +3195,7 @@ mod tests {
             key: TabKey::Index(1),
             number: 1,
             browser: one.clone(),
+            whole: false,
         };
         click_ref_in(
             &ctx,
@@ -3109,6 +3203,7 @@ mod tests {
                 key: TabKey::Index(2),
                 number: 2,
                 browser: two,
+                whole: false,
             },
             "r1",
         )
@@ -3116,9 +3211,7 @@ mod tests {
         .unwrap();
         assert!(marks.take().is_empty());
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "private input", None)
-            .await
-            .unwrap();
+        type_in(&ctx, &tab, "private input", None).await;
         let actions = marks.take();
         assert_eq!(actions[0].kind, MarkKind::Click);
         assert_eq!(actions[1].caption(), "Type ••••••••");
@@ -3154,6 +3247,7 @@ mod tests {
             key: TabKey::Index(1),
             number: 1,
             browser: one.clone(),
+            whole: false,
         };
         call(&BrowserSnapshot, &ctx, json!({ "tab": 1 }))
             .await
@@ -3163,7 +3257,7 @@ mod tests {
         assert!(ctx.state::<ActionMarks>().take().is_empty());
         start_share(&ctx);
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "hello", None).await.unwrap();
+        type_in(&ctx, &tab, "hello", None).await;
         let marks = ctx.state::<ActionMarks>().take();
         let seen: Vec<_> = marks
             .iter()
@@ -3237,9 +3331,10 @@ mod tests {
             key: TabKey::Index(1),
             number: 1,
             browser: one.clone(),
+            whole: false,
         };
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
-        type_ref_in(&ctx, &tab, "r1", "hello", None).await.unwrap();
+        type_in(&ctx, &tab, "hello", None).await;
         assert!(ctx.state::<ActionMarks>().take().is_empty());
     }
 
@@ -3259,10 +3354,9 @@ mod tests {
                 key: TabKey::Index(1),
                 number: 1,
                 browser: one.clone(),
+                whole: false,
             };
-            type_ref_in(&ctx, &tab, "r1", "blue plum", None)
-                .await
-                .unwrap();
+            type_in(&ctx, &tab, "blue plum", None).await;
             let marks = ctx.state::<ActionMarks>().take();
             assert!(!format!("{marks:?}").contains("blue plum"));
             assert!(marks[0].at_ms > 0);
@@ -3283,6 +3377,7 @@ mod tests {
             key: TabKey::Index(1),
             number: 1,
             browser: one.clone(),
+            whole: false,
         };
         click_ref_in(&ctx, &tab, "r1").await.unwrap();
         stop_share(&ctx);
@@ -4055,6 +4150,7 @@ mod tests {
             key: TabKey::Number(13),
             number: 13,
             browser: ctx.browser.clone(),
+            whole: false,
         };
         share.tab_closed(0);
         assert_eq!(scan_tab_refusal(&ctx, Some(&tab)), None);

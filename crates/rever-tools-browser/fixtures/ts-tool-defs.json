@@ -89,6 +89,10 @@
             "hold"
           ]
         },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+          "type": "boolean"
+        },
         "tab": {
           "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
           "anyOf": [
@@ -122,6 +126,10 @@
         },
         "human": {
           "description": "Move and press like a person. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
+        },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
           "type": "boolean"
         },
         "tab": {
@@ -165,6 +173,10 @@
         },
         "human": {
           "description": "Move and press like a person. It takes one to two seconds more. Only for a site that blocks robots; not with a tab (default false)",
+          "type": "boolean"
+        },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
           "type": "boolean"
         },
         "tab": {
@@ -283,6 +295,10 @@
         "text": {
           "type": "string",
           "description": "Text to paste"
+        },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+          "type": "boolean"
         },
         "tab": {
           "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",
@@ -531,6 +547,10 @@
           "description": "Press this many times (default 1)",
           "type": "number"
         },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+          "type": "boolean"
+        },
         "tab": {
           "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
           "anyOf": [
@@ -568,6 +588,10 @@
             "type": "string"
           },
           "description": "Option values or visible labels to select. Pass one for a normal select, several for a multiple one."
+        },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+          "type": "boolean"
         },
         "tab": {
           "description": "Tab the ref belongs to, as a browser_tabs index or an id like t3 (default: the selected tab)",
@@ -912,6 +936,10 @@
         "text": {
           "type": "string",
           "description": "Text to put in, new lines included"
+        },
+        "whole": {
+          "description": "In a tab of your own: answer with the whole outline, not only with what changed (default false)",
+          "type": "boolean"
         },
         "tab": {
           "description": "Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)",

@@ -72,11 +72,98 @@ pub(crate) fn count_send() {
     SENT.with(|sent| sent.set(sent.get() + 1));
 }
 
-/// Counts what came back for one request: its status, 0 for none, and whether it is whole.
-pub(crate) fn count_answer(status: u16, whole: bool) {
-    if !whole || matches!(status, 0 | 429 | 502..=504) {
+/// Counts what came back for one request: its status, 0 for none, whether it is whole, and
+/// the usual case when there is one.
+pub(crate) fn count_answer(status: u16, whole: bool, case: Option<NoAnswer>) {
+    let silent = !whole || is_silent(status);
+    if silent {
         UNANSWERED.with(|unanswered| unanswered.set(unanswered.get() + 1));
     }
+    let why = match case {
+        _ if is_busy(status) => 4,
+        Some(NoAnswer::NoHost) => 0,
+        Some(NoAnswer::Refused) => 1,
+        Some(NoAnswer::TimedOut) => 2,
+        Some(NoAnswer::Certificate) | None => 3,
+        Some(NoAnswer::Redirects) => 5,
+    };
+    note_answer(silent.then_some(SILENCE[why]));
+}
+
+/// Counts for [`with_answers`] a request that a page sent for the work, with the status the
+/// page got: none when its `fetch` failed, and 0 for a redirect that it did not follow.
+pub fn count_answer_of_page(status: Option<u16>) {
+    note_answer(match status {
+        None => Some(SILENCE[3]),
+        Some(status) => is_busy(status).then_some(SILENCE[4]),
+    });
+}
+
+/// Whether the server had no time for the request.
+fn is_busy(status: u16) -> bool {
+    matches!(status, 429 | 502..=504)
+}
+
+/// Whether `status` is no answer to what was asked: none came, or the server had no time.
+fn is_silent(status: u16) -> bool {
+    status == 0 || is_busy(status)
+}
+
+/// Outside of [`with_answers`] nobody asks.
+fn note_answer(silence: Option<&'static str>) {
+    let _ = ANSWERS.try_with(|answers| {
+        let (answers, stayed) = &mut *answers.borrow_mut();
+        if std::mem::take(stayed) {
+            return;
+        }
+        answers.asked += 1;
+        let Some(why) = silence else { return };
+        answers.silent += 1;
+        if !answers.reasons.contains(&why) {
+            answers.reasons.push(why);
+        }
+    });
+}
+
+/// Why a request had no answer, as [`Answers::reasons`] says it.
+pub const SILENCE: [&str; 6] = [
+    "host not found",
+    "connection refused",
+    "no answer in time",
+    "connection failed",
+    "HTTP 429 or 502 to 504",
+    "too many redirects",
+];
+
+tokio::task_local! {
+    /// And whether the request that is counted next did not leave.
+    static ANSWERS: RefCell<(Answers, bool)>;
+}
+
+/// What came back for the requests of one piece of work. One that did not leave, since a gate
+/// held it or nobody could write it down, is in neither count.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answers {
+    pub asked: usize,
+    /// See [`unanswered_on_this_thread`].
+    pub silent: usize,
+    /// Of [`SILENCE`], each once.
+    pub reasons: Vec<&'static str>,
+}
+
+/// Runs `work` and tells what came back for its requests. The server for agents moves a task
+/// from thread to thread, so the counters of a thread cannot tell there.
+pub async fn with_answers<T>(work: impl Future<Output = T>) -> (T, Answers) {
+    let counted = async {
+        let done = work.await;
+        (done, ANSWERS.with(RefCell::take).0)
+    };
+    ANSWERS.scope(RefCell::default(), counted).await
+}
+
+/// The request that is counted next did not leave.
+fn note_stayed() {
+    let _ = ANSWERS.try_with(|answers| answers.borrow_mut().1 = true);
 }
 
 /// Returned body is capped so a huge response can't blow up probe memory; the
@@ -92,6 +179,7 @@ pub fn take_held() -> Option<String> {
 
 /// Keeps `reason` for [`take_held`]. The two transports call this for what they hold.
 pub(crate) fn note_held(reason: &str) {
+    note_stayed();
     HELD.set(Some(reason.to_owned()));
 }
 
@@ -125,6 +213,8 @@ pub enum NoAnswer {
     Refused,
     TimedOut,
     Certificate,
+    /// Each redirect led to the next one.
+    Redirects,
 }
 
 impl NoAnswer {
@@ -132,6 +222,9 @@ impl NoAnswer {
         use std::error::Error;
         if error.is_timeout() {
             return Some(Self::TimedOut);
+        }
+        if error.is_redirect() {
+            return Some(Self::Redirects);
         }
         // The types of the name lookup and of TLS are private to the client: their texts tell.
         std::iter::successors(error.source(), |&cause| cause.source()).find_map(|cause| {
@@ -163,6 +256,12 @@ impl SendOutcome {
                 .is_none_or(|error| error.starts_with(BODY_BROKE_OFF))
     }
 
+    /// Whether this is no answer that a check can compare another one with: none came, its body
+    /// broke off, or the server had no time.
+    pub fn silent(&self) -> bool {
+        self.error.is_some() || is_silent(self.status)
+    }
+
     /// A request that a gate held. The thread keeps the reason ([`take_held`]).
     fn held(status: u16, reason: String) -> Self {
         note_held(&reason);
@@ -173,6 +272,7 @@ impl SendOutcome {
     }
 
     fn refused(error: String) -> Self {
+        note_stayed();
         SendOutcome {
             error: Some(error),
             unsent: true,
@@ -212,7 +312,7 @@ pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
 /// such a request also while nothing else has it up, for an agent that asks outside of a scan.
 pub async fn send_fenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
     let outcome = send_if_allowed(spec, timeout, false, Redirects::SameSite, true).await;
-    count_answer(outcome.status, outcome.error.is_none());
+    count_answer(outcome.status, outcome.error.is_none(), outcome.no_answer);
     outcome
 }
 
@@ -342,7 +442,7 @@ async fn send_gated(
     redirects: Redirects,
 ) -> SendOutcome {
     let outcome = send_if_allowed(spec, timeout, verify_tls, redirects, is_fence_active()).await;
-    count_answer(outcome.status, outcome.error.is_none());
+    count_answer(outcome.status, outcome.error.is_none(), outcome.no_answer);
     outcome
 }
 
@@ -496,19 +596,17 @@ async fn send_unfenced(
         };
     }
     // The request left: a body that breaks off keeps its status but says why.
-    let (body, lossy, cut, error) = match response.bytes().await {
+    let (body, lossy, cut, error, no_answer) = match response.bytes().await {
         Ok(bytes) => {
             let slice = &bytes[..bytes.len().min(MAX_BODY_BYTES)];
             let cut = slice.len() < bytes.len();
             let (body, lossy) = text_of(slice, cut);
-            (body, lossy, cut, None)
+            (body, lossy, cut, None, None)
         }
-        Err(error) => (
-            String::new(),
-            false,
-            false,
-            Some(format!("{BODY_BROKE_OFF}: {error}")),
-        ),
+        Err(error) => {
+            let why = format!("{BODY_BROKE_OFF}: {error}");
+            (String::new(), false, false, Some(why), NoAnswer::of(&error))
+        }
     };
 
     SendOutcome {
@@ -520,6 +618,7 @@ async fn send_unfenced(
         lossy,
         elapsed_ms: elapsed_ms(started),
         error,
+        no_answer,
         ..SendOutcome::default()
     }
 }
@@ -1155,6 +1254,133 @@ pub(crate) mod tests {
             let both = before + 2 * unanswered;
             assert_eq!(unanswered_on_this_thread(), both, "raw {path}");
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn work_hears_how_many_of_its_requests_had_no_answer_and_why() {
+        let _serial = serial();
+        let (site, _) = site(|_, path| match path {
+            "/busy" => "503 Service Unavailable".to_owned(),
+            _ => "200 OK".to_owned(),
+        });
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closes = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || closing.incoming().for_each(drop));
+        // Nobody takes its connections, so nobody answers them.
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let says_nothing = mute.local_addr().unwrap().port();
+        for (port, path, wait, why) in [
+            (site, "/", 5_000, None),
+            (site, "/busy", 5_000, Some(SILENCE[4])),
+            (closes, "/", 5_000, Some(SILENCE[3])),
+            (says_nothing, "/", 300, Some(SILENCE[2])),
+            // Nobody listens on port 1.
+            (1, "/", 5_000, Some(SILENCE[1])),
+        ] {
+            let wait = Duration::from_millis(wait);
+            let ((), answers) = with_answers(async {
+                let url = format!("http://127.0.0.1:{port}{path}");
+                send(&spec(&url, "GET"), wait).await;
+                let raw = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+                let _ = crate::send_raw_over_socket("127.0.0.1", port, raw.as_bytes(), false, wait);
+            })
+            .await;
+            let expected = Answers {
+                asked: 2,
+                silent: 2 * usize::from(why.is_some()),
+                reasons: why.into_iter().collect(),
+            };
+            assert_eq!(answers, expected, "{port}{path}");
+        }
+    }
+
+    /// The status alone is no answer, and the report has a sentence for each reason.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn an_answer_that_did_not_come_whole_says_why() {
+        use std::io::{Read as _, Write as _};
+        let _serial = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut socket in listener.incoming().flatten() {
+                let mut request = [0u8; 2048];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let (reply, closes) = match request.split(' ').nth(1).unwrap_or_default() {
+                    "/cut" => ("200 OK\r\nContent-Length: 9\r\n\r\nhalf", true),
+                    "/stalls" => ("200 OK\r\nContent-Length: 9\r\n\r\nhalf", false),
+                    "/chunks" => (
+                        "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                        false,
+                    ),
+                    _ => (
+                        "302 Found\r\nLocation: /circle\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        true,
+                    ),
+                };
+                let _ = write!(socket, "HTTP/1.1 {reply}");
+                if !closes {
+                    open.push(socket);
+                }
+            }
+        });
+        for (path, wait, silent, why) in [
+            ("/cut", 5_000, 2, Some(SILENCE[3])),
+            ("/stalls", 300, 2, Some(SILENCE[2])),
+            ("/chunks", 300, 0, None),
+            // The raw request follows no redirect, so it has its answer.
+            ("/circle", 5_000, 1, Some(SILENCE[5])),
+        ] {
+            let wait = Duration::from_millis(wait);
+            let (out, answers) = with_answers(async {
+                let raw = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+                let _ = crate::send_raw_over_socket("127.0.0.1", port, raw.as_bytes(), false, wait);
+                send(
+                    &spec(&format!("http://127.0.0.1:{port}{path}"), "GET"),
+                    wait,
+                )
+                .await
+            })
+            .await;
+            assert_eq!(out.silent(), silent > 0, "{path}: {out:?}");
+            let expected = Answers {
+                asked: 2,
+                silent,
+                reasons: why.into_iter().collect(),
+            };
+            assert_eq!(answers, expected, "{path}");
+        }
+    }
+
+    /// The words of a gate say why, and silence is something else.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_request_that_a_gate_held_is_not_one_without_an_answer() {
+        let _serial = serial();
+        rever_scope::fence::acquire_fence();
+        let wait = Duration::from_secs(5);
+        let (held, answers) = with_answers(async {
+            let write = send(&spec("https://shop.invalid/orders", "POST"), wait).await;
+            send(&spec("http://127.0.0.1:1/", "GET"), wait).await;
+            write
+        })
+        .await;
+        rever_scope::fence::release_fence();
+        assert_eq!(held.status, 204, "{held:?}");
+        assert_eq!((answers.asked, answers.silent), (1, 1));
+        assert_eq!(answers.reasons, [SILENCE[1]]);
     }
 
     #[tokio::test]

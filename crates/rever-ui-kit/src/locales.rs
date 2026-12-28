@@ -6,6 +6,11 @@
 pub static STRINGS: &[(&str, &str, &str)] = &[
     ("agent.chat", "Chat", "채팅"),
     ("agent.terminal", "Terminal (CLI)", "터미널 (CLI)"),
+    (
+        "apiScan.map.leftOutScripts",
+        "{n} script(s) that no page of the scan loaded were not read. A scan reads {max} of them at most.",
+        "스캔이 연 페이지에서 불러오지 않은 스크립트 {n}개는 읽지 않았습니다. 스캔은 이런 스크립트를 최대 {max}개까지 읽습니다.",
+    ),
     ("apiScan.sent.address", "Address", "주소"),
     (
         "apiScan.sent.beacons",
@@ -73,6 +78,11 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
         "{n} form(s) were not sent. A call nobody saw can stand behind each: {names}.",
         "보내지 않은 폼 {n}개. 뒤에 아직 보지 못한 호출이 있을 수 있습니다: {names}.",
     ),
+    (
+        "apimap.batch",
+        "A batch counts once for each of its operations.",
+        "묶음 요청은 작업마다 한 번씩 셉니다.",
+    ),
     ("apimap.call", "{n} call", "호출 {n}회"),
     ("apimap.calls", "{n} calls", "호출 {n}회"),
     ("apimap.col.calls", "Calls", "호출"),
@@ -90,6 +100,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("apimap.hosts", "{n} hosts", "호스트 {n}개"),
     ("apimap.more", "{n}+", "{n}+"),
     ("apimap.moreHosts", "{n}+ hosts", "호스트 {n}+"),
+    ("apimap.operation", "{n} operation", "작업 {n}개"),
+    ("apimap.operations", "{n} operations", "작업 {n}개"),
     ("apimap.view.flow", "Flow", "흐름"),
     ("apimap.view.tree", "Tree", "트리"),
     (
@@ -1201,6 +1213,16 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("repeater.text", "Text", "텍스트"),
     ("repeater.tree", "Tree", "트리"),
     (
+        "report.place.map",
+        "{path} line {n} (source map of {script})",
+        "{path} {n}번째 줄 ({script}의 소스맵)",
+    ),
+    (
+        "report.place.unloaded",
+        "{place} (no page of the scan loaded this script)",
+        "{place} (스캔이 연 페이지에서 불러오지 않은 스크립트)",
+    ),
+    (
         "scan.again.ask",
         "Run this check now? It sends many requests and can change data. Use a test server when you can.",
         "이 점검을 지금 할까요? 요청을 많이 보내고 데이터를 바꿀 수 있습니다. 가능하면 테스트 서버에서 하세요.",
@@ -1597,6 +1619,41 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ("scan.risk.danger", "Danger", "위험"),
     ("scan.risk.safe", "Safe", "안전"),
     (
+        "scan.silent",
+        "Not checked, since the site did not answer all requests: {n} ({calls}). {why} No finding there does not mean that the place is safe.",
+        "사이트가 요청에 다 응답하지 않아 결과를 알 수 없는 점검이 {n}개 있습니다({calls}). {why} 그곳에 발견이 없어도 안전하다는 뜻은 아닙니다.",
+    ),
+    (
+        "scan.silent.busy",
+        "It answered with HTTP 429 or 502 to 504.",
+        "HTTP 429나 502나 503이나 504로 응답했습니다.",
+    ),
+    (
+        "scan.silent.failed",
+        "The connection broke.",
+        "연결이 끊겼습니다.",
+    ),
+    (
+        "scan.silent.noHost",
+        "Its host name was not found.",
+        "호스트 이름을 찾지 못했습니다.",
+    ),
+    (
+        "scan.silent.redirects",
+        "It kept redirecting.",
+        "리디렉션이 끝나지 않았습니다.",
+    ),
+    (
+        "scan.silent.refused",
+        "It refused the connection.",
+        "사이트가 연결을 거부했습니다.",
+    ),
+    (
+        "scan.silent.timedOut",
+        "No answer came in time.",
+        "제한 시간 안에 응답이 오지 않았습니다.",
+    ),
+    (
         "scan.status.collecting",
         "redteam: collecting endpoints",
         "redteam: 엔드포인트 수집",
@@ -1975,8 +2032,8 @@ pub static STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "traffic.filter",
-        "Filter URL or method…",
-        "URL 또는 메서드 필터…",
+        "Filter URL or method or operation…",
+        "URL이나 메서드나 작업 이름 필터…",
     ),
     ("traffic.hideStatic", "hide static", "정적 파일 숨기기"),
     ("traffic.method", "Method", "메서드"),

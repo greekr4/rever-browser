@@ -2,7 +2,7 @@
 //! from the page's scripts, next to what the scan saw in traffic. Secrets arrive
 //! masked; this module never sees a full value.
 
-use rever_analysis::source_scan::{SourceFindings, UNKNOWN_METHOD};
+use rever_analysis::source_scan::{SourceEndpoint, SourceFindings, UNKNOWN_METHOD};
 use rever_ui_kit::i18n::Lang;
 
 use crate::{esc, say};
@@ -17,14 +17,21 @@ pub(crate) const CSS: &str = r#"
 #source, #suspected { overflow-x:auto; }
 "#;
 
+/// Between the address of a script and the name of the original file that its source map gives.
+pub const SOURCE_MAP: &str = "#source-map:";
+
 /// `http://h:1/static/api.js` as `/static/api.js`. An inline script, whose URL ends
-/// in `#inline-script-<n>-L<start>`, as the page line of `line`. The query is left
-/// out: it can carry a token.
+/// in `#inline-script-<n>-L<start>`, as the page line of `line`. An original file behind
+/// [`SOURCE_MAP`] with its own `line`. The query is left out: it can carry a token.
 pub fn location(script: &str, line: usize) -> String {
     // An answer of the site, not a script.
     if line == 0 {
         let path = location(script, 1);
         return path.trim_end_matches(" line 1").to_owned();
+    }
+    if let Some((script, file)) = script.split_once(SOURCE_MAP) {
+        let script = location(script, 0);
+        return format!("{file} line {line} (source map of {script})");
     }
     let path = script
         .split_once("://")
@@ -45,15 +52,39 @@ pub fn location(script: &str, line: usize) -> String {
     inline.unwrap_or_else(|| format!("{path} line {line}"))
 }
 
-/// A place that [`location`] wrote, in `lang`.
+/// Behind the place of a call that stands only in a script no page loaded.
+const UNLOADED: &str = " (no page of the scan loaded this script)";
+
+/// The [`location`] of `call`, and whether only the scan fetched the script.
+pub fn place_of(call: &SourceEndpoint) -> String {
+    let place = location(&call.script, call.line);
+    match call.unloaded {
+        true => place + UNLOADED,
+        false => place,
+    }
+}
+
+/// A place that [`location`] or [`place_of`] wrote, in `lang`.
 pub fn place_in(place: &str, lang: Lang) -> String {
+    if let Some(place) = place.strip_suffix(UNLOADED) {
+        let place = place_in(place, lang);
+        return say(lang, "report.place.unloaded", &[("place", &place)]);
+    }
     let Some((path, line)) = place.rsplit_once(" line ") else {
         return place.to_owned();
     };
-    let inline = line
-        .strip_suffix(')')
-        .and_then(|line| line.split_once(" (inline script "));
+    let behind = |what: &str| line.strip_suffix(')')?.split_once(what);
+    let inline = behind(" (inline script ");
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if let Some((n, script)) = behind(" (source map of ")
+        && number(n)
+    {
+        return say(
+            lang,
+            "report.place.map",
+            &[("n", n), ("script", script), ("path", path)],
+        );
+    }
     match inline {
         Some((n, script)) if number(n) => say(
             lang,
@@ -141,7 +172,7 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings, lang: Lang) {
                 "<td><span class=\"src {class}\">{}</span></td>",
                 lang.t(label)
             ),
-            mono(&place_in(&location(&e.script, e.line), lang)),
+            mono(&place_in(&place_of(e), lang)),
         ]
     });
     table(
@@ -235,7 +266,7 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings, lang: Lang) {
 
 #[cfg(test)]
 mod tests {
-    use rever_analysis::source_scan::{SourceEndpoint, SourceSecret};
+    use rever_analysis::source_scan::SourceSecret;
 
     use super::*;
 
@@ -259,12 +290,36 @@ mod tests {
                 "/ 60번째 줄 (인라인 스크립트 2)",
             ),
             ("/a.js line 25", "/a.js 25번째 줄"),
+            (
+                "/a.js line 25 (no page of the scan loaded this script)",
+                "/a.js 25번째 줄 (스캔이 연 페이지에서 불러오지 않은 스크립트)",
+            ),
             ("GET a.test/api/line one", "GET a.test/api/line one"),
             ("/on line sale", "/on line sale"),
         ] {
             assert_eq!(place_in(place, Lang::En), place);
             assert_eq!(place_in(place, Lang::Ko), korean);
         }
+    }
+
+    #[test]
+    fn a_place_names_the_original_file_that_a_source_map_gave() {
+        let call = SourceEndpoint {
+            script: format!("http://h.test/js/a.5c1c.js?v=1{SOURCE_MAP}src/api/admin.js"),
+            line: 4,
+            unloaded: true,
+            ..SourceEndpoint::default()
+        };
+        let place = "src/api/admin.js line 4 (source map of /js/a.5c1c.js)";
+        assert_eq!(location(&call.script, call.line), place);
+        assert_eq!(place_in(place, Lang::En), place);
+        let place = place_of(&call);
+        assert_eq!(place_in(&place, Lang::En), place);
+        assert_eq!(
+            place_in(&place, Lang::Ko),
+            "src/api/admin.js 4번째 줄 (/js/a.5c1c.js의 소스맵) \
+             (스캔이 연 페이지에서 불러오지 않은 스크립트)"
+        );
     }
 
     #[test]
@@ -320,7 +375,10 @@ mod tests {
                 SourceEndpoint {
                     method: UNKNOWN_METHOD.to_owned(),
                     url: "/api/cart".to_owned(),
+                    script: "/static/cart.js".to_owned(),
+                    line: 2,
                     seen: true,
+                    unloaded: true,
                     ..SourceEndpoint::default()
                 },
             ],
@@ -338,6 +396,8 @@ mod tests {
         assert!(!out.contains(">in traffic</span>"));
         assert!(!out.contains(">static<"));
         assert!(out.contains("/api/&lt;profile&gt;"));
+        assert!(out.contains(">/static/api.js line 46<"));
+        assert!(out.contains(">/static/cart.js line 2 (no page of the scan loaded this script)<"));
         assert!(out.contains("Bear…1a2b (35 chars)"));
         assert!(!out.contains("WebSocket URLs"));
     }

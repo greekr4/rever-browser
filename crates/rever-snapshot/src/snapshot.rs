@@ -35,6 +35,7 @@ use crate::layout::{
     CaptureResult, ClickScanPayload, MAX_SCANNED_ELEMENTS, MAX_SHADOW_DEPTH, NodeLayout,
     PageLayout, Viewport, capture_page_layout, scan_clickable,
 };
+use crate::meaning::{Laid, Meant, Numbers, Part, Stood, meanings};
 use crate::selector;
 
 /// The page-side half: a function expression called as `(script)(command, argument)`.
@@ -64,6 +65,11 @@ pub struct AxNode {
     pub role: Option<AxValue>,
     pub name: Option<AxValue>,
     pub value: Option<AxValue>,
+    /// What a field held before an agent typed into it, while the text of the agent is in it,
+    /// or the point in time that a `<time>` words in its own way.
+    pub before: Option<AxValue>,
+    /// That time is now, so it may be a clock.
+    pub moves: bool,
     pub properties: Vec<AxProperty>,
     #[serde(rename = "backendDOMNodeId")]
     pub backend_dom_node_id: Option<u64>,
@@ -81,7 +87,7 @@ impl AxNode {
     }
 }
 
-fn text_of(value: Option<&AxValue>) -> String {
+pub(crate) fn text_of(value: Option<&AxValue>) -> String {
     value
         .and_then(|v| v.value.as_ref())
         .map(js_string)
@@ -141,9 +147,10 @@ const SKIP_ROLES: [&str; 9] = [
 /// Roles whose subtree is label, not structure. A button or link already prints
 /// its accessible name, so everything under it repeats information the agent
 /// has - except a control nested inside, which keeps its own ref and survives.
-const LABEL_ONLY_SUBTREE: [&str; 6] = ["button", "link", "menuitem", "tab", "option", "switch"];
+pub(crate) const LABEL_ONLY_SUBTREE: [&str; 6] =
+    ["button", "link", "menuitem", "tab", "option", "switch"];
 
-const ACTIONABLE_ROLES: [&str; 17] = [
+pub(crate) const ACTIONABLE_ROLES: [&str; 17] = [
     "button",
     "link",
     "textbox",
@@ -190,9 +197,11 @@ pub fn first_text(node: &AxNode, scope: &HashMap<String, AxNode>, depth: usize) 
     String::new()
 }
 
-/// `JSON.stringify` of the text cut to 80 UTF-16 units, as the outline prints names.
+/// Of a text, the UTF-16 units that the outline prints.
+const MAX_UNITS: usize = 80;
+
+/// `JSON.stringify` of the text cut to [`MAX_UNITS`], as the outline prints names.
 fn quote(text: &str) -> String {
-    const MAX_UNITS: usize = 80;
     let json = |text: &str| Value::from(text).to_string();
     if text.encode_utf16().count() <= MAX_UNITS {
         return json(text);
@@ -262,6 +271,11 @@ pub struct SnapshotResult {
     /// What the scripts of the page threw and nobody caught, the oldest first.
     #[serde(skip)]
     pub errors: Vec<PageError>,
+    /// Two results of a [`Snapshotter`] with the same number show the same document to the
+    /// same caller, and nobody else took a snapshot of it in between
+    /// ([`SnapshotOptions::kept`]).
+    #[serde(skip)]
+    pub document: u64,
 }
 
 /// An error that a script of the page threw and nobody caught. The text is the page's: data and no
@@ -284,6 +298,8 @@ struct PageMeta {
     scroll_y: f64,
     inner_width: f64,
     inner_height: f64,
+    /// The number of the last snapshot of this document, whoever took it.
+    taken: Option<u64>,
 }
 
 /// Everything one run of the page script's `capture` reports.
@@ -433,7 +449,7 @@ struct MissedFrame {
 
 /// The walk recurses once per tree level. Documents nest far shallower than this,
 /// and a payload that does not must not be able to exhaust the stack.
-const MAX_WALK_DEPTH: usize = 512;
+pub(crate) const MAX_WALK_DEPTH: usize = 512;
 
 /// One pass over the trees that writes the outline and hands out refs.
 struct Outline<'a> {
@@ -445,7 +461,7 @@ struct Outline<'a> {
     same_document: bool,
     previous_ref_targets: &'a HashSet<u64>,
     /// The refs that the nodes have had before ([`SnapshotOptions::steady`]).
-    numbers: Option<&'a mut HashMap<u64, usize>>,
+    numbers: Option<&'a mut Numbers>,
     refs: HashMap<String, RefEntry>,
     counter: usize,
     click_only_refs: usize,
@@ -478,10 +494,7 @@ impl<'a> Outline<'a> {
     fn next_ref(&mut self, node: u64) -> String {
         self.counter += 1;
         let number = match self.numbers.as_deref_mut() {
-            Some(numbers) => {
-                let next = numbers.len() + 1;
-                *numbers.entry(node).or_insert(next)
-            }
+            Some(numbers) => numbers.number(node),
             None => self.counter,
         };
         format!("r{number}")
@@ -733,7 +746,7 @@ fn build<'a>(
     prune: bool,
     same_document: bool,
     previous_ref_targets: &'a HashSet<u64>,
-    numbers: Option<&'a mut HashMap<u64, usize>>,
+    numbers: Option<&'a mut Numbers>,
 ) -> Built {
     let mut outline = Outline {
         trees,
@@ -949,16 +962,20 @@ fn read_capture(capture: CapturePayload, unrolled: bool) -> Captured {
     }
 }
 
-fn capture_call() -> String {
-    let limits = json!({
+/// What the page script reads at most.
+fn limits() -> Value {
+    json!({
         // An outside agent sees one-time codes and card numbers masked like passwords.
         "maskSecrets": rever_tools_api::caller::is_external(),
         "maxShadowDepth": MAX_SHADOW_DEPTH,
         "maxScannedElements": MAX_SCANNED_ELEMENTS,
         "maxFrameDepth": frames::MAX_DEPTH,
         "maxFrames": frames::MAX_FRAMES,
-    });
-    script_call("capture", &limits)
+    })
+}
+
+fn capture_call() -> String {
+    script_call("capture", &limits())
 }
 
 fn ref_ids(refs: &HashMap<String, RefEntry>) -> Value {
@@ -1145,6 +1162,10 @@ pub struct SnapshotOptions {
     /// An element keeps its ref as long as its page lives, so that two outlines differ only in
     /// what changed on the page.
     pub steady: bool,
+    /// The same for a caller that keeps what it was shown and reads only what changed: an
+    /// element also gets a new ref when it stands for something else now, no ref is ever
+    /// given to a second element, and [`SnapshotResult::document`] is set.
+    pub kept: bool,
 }
 
 /// Page-space centre and box of an element, in CSS pixels of the viewport.
@@ -1510,7 +1531,9 @@ struct State {
     /// request" is how a response field gets traced to the UI that renders it.
     previous_ref_targets: HashSet<u64>,
     /// The number in the ref of each node ([`SnapshotOptions::steady`]).
-    numbers: HashMap<u64, usize>,
+    numbers: Numbers,
+    /// [`SnapshotResult::document`] of the last snapshot.
+    document: u64,
     previous_url: String,
     previous_scroll_y: Option<f64>,
     /// Which filtering mode produced the baseline. A viewport-filtered snapshot and
@@ -1521,6 +1544,54 @@ struct State {
     /// The refs that live in an other-origin frame: the chain of `<iframe>` ids to its
     /// document, and the ref that document knows the element by.
     frame_refs: HashMap<String, (Vec<u64>, String)>,
+}
+
+impl State {
+    /// Whether this caller read the page once, and the refs are of a later snapshot.
+    fn is_of_another(&self) -> bool {
+        let read = self.read.get(&sender());
+        read.is_some_and(|read| *read != self.taken)
+    }
+
+    /// The ref that the holder of the old one `r` most likely means now, and why.
+    fn meant(&self, r: &str) -> Option<(&String, &RefEntry, Meant)> {
+        // A frame's document numbers its nodes on its own.
+        let own = |(r, _): &(&String, &RefEntry)| !self.frame_refs.contains_key(*r);
+        let shown = self.refs.iter().filter(own);
+        let nodes: Vec<u64> = shown.clone().map(|(_, now)| now.backend_node_id).collect();
+        let (node, how) = self.numbers.meant(r, &nodes)?;
+        let (now, entry) = shown.clone().find(|(_, now)| now.backend_node_id == node)?;
+        Some((now, entry, how))
+    }
+
+    /// What is told about the old ref `r`, with what its `row` says now.
+    fn gone(&self, r: &str, row: Option<&str>) -> String {
+        let hint = self.meant(r).and_then(|(now, entry, how)| {
+            let role = match entry.role.as_str() {
+                role if SKIP_ROLES.contains(&role) => "clickable",
+                role => role,
+            };
+            let name = quote(&entry.name);
+            Some(match how {
+                Meant::Same => format!("The {role} is {now} now: {name}."),
+                Meant::Counted => {
+                    format!("The {role} is {now} now: {name}. A number in its name changed.")
+                }
+                Meant::Element(moved) if moved.is_empty() => {
+                    format!("Its element is {now} now: {role} {name}.")
+                }
+                // It can be the row of another record now, and the name does not tell.
+                Meant::Element(_) => {
+                    let row = quote(row?);
+                    format!("Its element is {now} now: {role} {name}. Its row says now: {row}.")
+                }
+            })
+        });
+        format!(
+            "ref \"{r}\" is gone: its element left the view, says something else now, or its row changed. Nothing was done. {}",
+            hint.as_deref().unwrap_or("Call browser_snapshot.")
+        )
+    }
 }
 
 /// Takes snapshots of one tab and remembers what its refs point at.
@@ -1652,7 +1723,32 @@ impl Snapshotter {
                 && state.previous_mode == (opts.full, opts.unrolled);
             let previous = &state.previous_ref_targets;
 
-            let mut numbers = opts.steady.then_some(&mut state.numbers);
+            if opts.kept {
+                // Refs count only as long as the page has the elements of the last snapshot,
+                // and this caller was the one who took it.
+                let follows = meta.taken == Some(state.taken)
+                    && state.read.get(&sender()) == Some(&state.taken);
+                if !follows {
+                    state.numbers.start_over();
+                    state.document += 1;
+                }
+                let frames = trees.frames.iter();
+                let documents = frames
+                    .map(|frame| (&frame.by_id, frame.root_node_id.as_str()))
+                    .chain(trees.root_id.as_deref().map(|root| (&trees.main, root)));
+                let laid = |node| {
+                    let at = layout.as_ref().and_then(|layout| layout.get(node));
+                    at.map_or(Laid::default(), |at| Laid {
+                        clickable: at.clickable,
+                        hidden: !at.rendered,
+                    })
+                };
+                state.numbers.read(meanings(documents, &laid));
+            } else if !opts.steady {
+                // These refs are numbered from r1 again and none is judged when it is used.
+                state.numbers.start_over();
+            }
+            let mut numbers = (opts.steady || opts.kept).then_some(&mut state.numbers);
             let mut built = build(
                 &trees,
                 layout.as_ref(),
@@ -1688,6 +1784,7 @@ impl Snapshotter {
                 }
             }
 
+            state.numbers.done();
             let ref_ids = ref_ids(&built.refs);
             state.refs = built.refs;
             state.taken = taken;
@@ -1710,6 +1807,7 @@ impl Snapshotter {
                 title: meta.title,
                 tree: built.tree,
                 stats: built.stats,
+                document: state.document,
             };
             (result, ref_ids, built.missed_frames)
         };
@@ -1759,17 +1857,106 @@ impl Snapshotter {
     fn target(&self, r: &str) -> Result<(Vec<u64>, Value), String> {
         let state = self.state();
         let taken = state.taken;
-        if state.read.get(&sender()).is_some_and(|read| *read != taken) {
-            return Err(format!(
-                "ref \"{r}\" is from another tab or an older snapshot: another agent read this page last. Nothing was done. Give the tab of the ref, or call browser_snapshot and use a ref from it."
-            ));
-        }
-        if let Some((chain, inner)) = state.frame_refs.get(r) {
+        if state.is_of_another() {
+            drop(state);
+            Err(self.no_ref(r))
+        } else if let Some((chain, inner)) = state.frame_refs.get(r) {
             Ok((chain.clone(), json!({ "ref": inner, "taken": taken })))
         } else if state.refs.contains_key(r) {
             Ok((Vec::new(), json!({ "ref": r, "taken": taken })))
         } else {
-            Err(format!("unknown ref \"{r}\" — call browser_snapshot first"))
+            drop(state);
+            Err(self.no_ref(r))
+        }
+    }
+
+    /// What `r` points at, for an action that is about to use it. A ref that keeps its number
+    /// ([`SnapshotOptions::kept`]) is judged once more, since the page may have put another row
+    /// into its element, or drawn its row anew, since the last snapshot. The element and what
+    /// is around it are read alone for that, and the page only when they are not what they were.
+    /// shortcut: what a page does between this and the action is not noticed. Judge it in the
+    /// call of the action if that moment ever matters.
+    /// shortcut: where that place is most of the page this costs a second reading of it. Read
+    /// only the words near the element then, if that ever shows.
+    pub async fn ref_to_use(&self, browser: &dyn Browser, r: &str) -> Result<RefEntry, String> {
+        let (stood, known, (full, unrolled)) = {
+            let state = self.state();
+            if state.is_of_another() {
+                drop(state);
+                return Err(self.no_ref(r));
+            }
+            let stood = state.numbers.stood(r);
+            (stood, state.refs.contains_key(r), state.previous_mode)
+        };
+        if let Some(stood) = stood
+            // One that is gone may say again what it did.
+            && !(known && self.stands(browser, r, &stood).await)
+        {
+            let opts = SnapshotOptions {
+                full,
+                unrolled,
+                kept: true,
+                ..SnapshotOptions::default()
+            };
+            self.capture_snapshot(browser, opts).await?;
+            if let Some(refusal) = self.moved(browser, r).await {
+                return Err(refusal);
+            }
+        }
+        self.ref_entry(r).ok_or_else(|| self.no_ref(r))
+    }
+
+    /// Whether the page still has the element of the ref `r` with the same name in the same
+    /// row.
+    async fn stands(&self, browser: &dyn Browser, r: &str, stood: &Stood) -> bool {
+        let around = self.look(browser, r, stood.meaning.look).await;
+        around.is_some_and(|around| around.still(stood))
+    }
+
+    /// The refusal of a ref that is gone because numbers in the row of its element moved. The
+    /// holder is told what the row says now, and the ref that is named goes without them.
+    async fn moved(&self, browser: &dyn Browser, r: &str) -> Option<String> {
+        let (now, node, row, moved) = {
+            let state = self.state();
+            if state.refs.contains_key(r) {
+                return None;
+            }
+            let (now, entry, how) = state.meant(r)?;
+            let node = entry.backend_node_id;
+            let Meant::Element(moved) = how else {
+                return None;
+            };
+            if moved.is_empty() {
+                return None;
+            }
+            (now.clone(), node, state.numbers.now(node)?.row, moved)
+        };
+        let row = self.look(browser, &now, row).await?;
+        let mut state = self.state();
+        let refusal = state.gone(r, Some(&row.says(node, &moved, MAX_UNITS)));
+        state.numbers.moves(node, &moved);
+        Some(refusal)
+    }
+
+    /// The place with the script's number `place` around the element of `r`, read alone.
+    async fn look(&self, browser: &dyn Browser, r: &str, place: u64) -> Option<Part> {
+        let (chain, target) = self.target(r).ok()?;
+        let place = json!({ "row": place, "limits": limits() });
+        let nodes = run_action(browser, &chain, target, "look", place).await;
+        Part::new(nodes.and_then(script_result).ok()?)
+    }
+
+    /// What a caller is told about a ref the last snapshot does not have.
+    pub fn no_ref(&self, r: &str) -> String {
+        let state = self.state();
+        if state.is_of_another() {
+            format!(
+                "ref \"{r}\" is from another tab or an older snapshot: another agent read this page last. Nothing was done. Give the tab of the ref, or call browser_snapshot and use a ref from it."
+            )
+        } else if state.document > 0 && state.numbers.gave(r) {
+            state.gone(r, None)
+        } else {
+            format!("unknown ref \"{r}\" — call browser_snapshot first")
         }
     }
 
@@ -2026,6 +2213,12 @@ mod tests {
         frame_actions: Mutex<VecDeque<Value>>,
         /// Every script call made inside a frame: the frame chain and the call.
         frame_calls: Mutex<Vec<(Vec<String>, String)>>,
+        /// The number of the last snapshot, which the page reports with the next one.
+        taken: Mutex<Value>,
+        /// The elements of its refs.
+        refs: Mutex<Value>,
+        /// The page as it is once `captures` are read, also for a look at one row.
+        now: Mutex<Option<Value>>,
     }
 
     impl FakeBrowser {
@@ -2053,6 +2246,31 @@ mod tests {
             };
             calls.iter().map(unnumbered).collect()
         }
+
+        /// What the page script finds in the row of a ref: its nodes, with a root around them.
+        fn look(&self, call: &str) -> Option<Value> {
+            let page = self.now.lock().unwrap().clone()?;
+            let argument = call.strip_prefix("(\"act\", ")?.strip_suffix(')')?;
+            let argument: Value = serde_json::from_str(argument).unwrap();
+            let node = self.refs.lock().unwrap()[argument["ref"].as_str()?].to_string();
+            let row = argument["value"]["row"].to_string();
+            let mut nodes = vec![json!({
+                "nodeId": "root", "role": { "value": "RootWebArea" }, "childIds": [row]
+            })];
+            let mut at = 0;
+            while at < nodes.len() {
+                let inside = nodes[at]["childIds"].as_array().cloned();
+                for id in inside.unwrap_or_default() {
+                    let all = page["nodes"].as_array()?;
+                    nodes.extend(all.iter().find(|node| node["nodeId"] == id).cloned());
+                }
+                at += 1;
+            }
+            Some(match nodes.iter().any(|at| at["nodeId"] == *node) {
+                true => json!({ "ok": nodes }),
+                false => json!({ "error": "the element is in another row" }),
+            })
+        }
     }
 
     impl Browser for FakeBrowser {
@@ -2062,9 +2280,20 @@ mod tests {
                     .strip_prefix(&format!("({PAGE_SCRIPT})"))
                     .ok_or("the expression is not a page script call")?;
                 self.calls.lock().unwrap().push(call.to_owned());
-                let recorded = if call.starts_with("(\"capture\"") {
-                    self.captures.lock().unwrap().pop_front()
+                let recorded = if call.contains("\"action\":\"look\"") {
+                    self.look(call)
+                } else if call.starts_with("(\"capture\"") {
+                    let mut page = self.captures.lock().unwrap().pop_front();
+                    page = page.or_else(|| self.now.lock().unwrap().clone());
+                    if let Some(meta) = page.as_mut().and_then(|page| page.get_mut("meta")) {
+                        meta["taken"] = self.taken.lock().unwrap().clone();
+                    }
+                    page
                 } else if call.starts_with("(\"setRefs\"") {
+                    let call = call.strip_prefix("(\"setRefs\", ").unwrap();
+                    let (refs, number) = call.trim_end_matches(')').rsplit_once(", ").unwrap();
+                    *self.refs.lock().unwrap() = refs.parse().unwrap();
+                    *self.taken.lock().unwrap() = number.parse().unwrap();
                     Some(json!(0))
                 } else {
                     self.actions.lock().unwrap().pop_front()
@@ -3050,6 +3279,785 @@ mod tests {
         assert!(trees[0].contains("\"Remove\" [ref=r2]"));
     }
 
+    /// The next outline for the agent `who`, which keeps the ones it got.
+    fn kept_by(who: &str, snapshotter: &Snapshotter, browser: &FakeBrowser) -> SnapshotResult {
+        let opts = SnapshotOptions {
+            kept: true,
+            ..SnapshotOptions::default()
+        };
+        let agent = AgentId::from_wire(Some(who));
+        let taken = as_external_agent(agent, snapshotter.take_snapshot(browser, opts));
+        block_on(taken).unwrap()
+    }
+
+    /// The refs of the lines with `text`, in their order.
+    fn refs_with(tree: &str, text: &str) -> Vec<String> {
+        let lines = tree.lines().filter(|line| line.contains(text));
+        lines
+            .map(|line| {
+                let (_, r) = line.rsplit_once("[ref=").unwrap();
+                r.split(']').next().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// The refs with `text` in two pages that one agent sees one after the other, and what
+    /// it is told when it uses each old one after that.
+    fn refs_then(before: &Page, after: &Page, text: &str) -> (Vec<String>, Vec<String>, Vec<bool>) {
+        let browser = FakeBrowser::with_captures([before.payload(), after.payload()]);
+        let snapshotter = snapshotter();
+        let trees = [(), ()].map(|()| kept_by("one", &snapshotter, &browser).tree);
+        let [old, new] = trees.map(|tree| refs_with(&tree, text));
+        let refused = old
+            .iter()
+            .map(|r| {
+                browser
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .push_back(json!({ "ok": true }));
+                match block_on(snapshotter.act_on_ref(&browser, r, RefAction::Click)) {
+                    Ok(_) => false,
+                    Err(error) => {
+                        assert!(error.contains("Nothing was done"), "{error}");
+                        true
+                    }
+                }
+            })
+            .collect();
+        (old, new, refused)
+    }
+
+    /// Rows of a list that are boxes without a role, each with a name and a "Delete": the
+    /// element of the row, its name. The button of the row 20 is the element 21.
+    fn orders(rows: &[(u64, &str)]) -> Page {
+        let mut page = Page::new();
+        page.el(2, 9, "heading", "Orders", [0.0, 0.0, 900.0, 40.0]);
+        page.el(2, 10, "generic", "", [0.0, 50.0, 900.0, 700.0]);
+        for (at, &(id, name)) in rows.iter().enumerate() {
+            let y = 50.0 + 50.0 * at as f64;
+            page.el(10, id, "generic", "", [0.0, y, 900.0, 50.0]);
+            page.text(id, name);
+            page.el(id, id + 1, "button", "Delete", [700.0, y, 100.0, 40.0]);
+        }
+        page
+    }
+
+    #[test]
+    fn a_sorted_list_never_leaves_a_ref_in_another_row() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        // The elements move with their rows.
+        let moved = orders(&[(30, "Bob"), (20, "Ann")]);
+        let (old, new, refused) = refs_then(&list, &moved, "Delete");
+        assert_eq!(
+            (new, refused),
+            (vec![old[1].clone(), old[0].clone()], vec![false; 2])
+        );
+        // The elements stay and get the texts of the other rows.
+        let filled = orders(&[(20, "Bob"), (30, "Ann")]);
+        let (old, new, refused) = refs_then(&list, &filled, "Delete");
+        assert!(new.iter().all(|r| !old.contains(r)), "{old:?} {new:?}");
+        assert_eq!(refused, [true; 2]);
+    }
+
+    #[test]
+    fn a_deleted_row_takes_its_ref_along_and_leaves_none_in_the_row_that_moved_up() {
+        let list = orders(&[(20, "Ann"), (30, "Bob"), (40, "Cid")]);
+        let (old, new, refused) = refs_then(&list, &orders(&[(30, "Bob"), (40, "Cid")]), "Delete");
+        assert_eq!((&new[..], refused), (&old[1..], vec![true, false, false]));
+        let (old, new, refused) = refs_then(&list, &orders(&[(20, "Bob"), (30, "Cid")]), "Delete");
+        assert!(new.iter().all(|r| !old.contains(r)), "{old:?} {new:?}");
+        assert_eq!(refused, [true; 3]);
+        // The last row has no other one to be told from.
+        let (_, _, refused) = refs_then(&list, &orders(&[(20, "Cid")]), "Delete");
+        assert_eq!(refused, [true; 3]);
+    }
+
+    #[test]
+    fn a_single_row_that_shows_another_order_gives_its_button_a_new_ref() {
+        let row = |name: &str| {
+            let mut page = Page::new();
+            page.el(2, 20, "listitem", "", [0.0, 0.0, 900.0, 50.0]);
+            page.text(20, name);
+            page.el(20, 21, "button", "Delete", [700.0, 0.0, 100.0, 40.0]);
+            page
+        };
+        let (_, _, refused) = refs_then(&row("Ann"), &row("Bob"), "Delete");
+        assert_eq!(refused, [true]);
+        let (old, new, refused) = refs_then(&row("Ann"), &row("Ann"), "Delete");
+        assert_eq!((old, refused), (new, vec![false]));
+    }
+
+    #[test]
+    fn a_button_with_another_text_gets_another_ref() {
+        let before = buttons(&[(10, "Add"), (11, "Follow")]);
+        let after = buttons(&[(10, "Add"), (11, "Unfollow")]);
+        let (old, new, refused) = refs_then(&before, &after, "button");
+        assert_eq!(refused, [false, true]);
+        assert_eq!(old[0], new[0]);
+        assert_ne!(old[1], new[1]);
+    }
+
+    #[test]
+    fn a_new_element_takes_the_ref_of_the_one_whose_place_and_row_it_has() {
+        let before = orders(&[(20, "Ann"), (30, "Bob")]);
+        let (old, new, refused) =
+            refs_then(&before, &orders(&[(60, "Ann"), (70, "Bob")]), "Delete");
+        assert_eq!((old, refused), (new, vec![false; 2]));
+        // Another row in the place of the first one, and the rows in another order.
+        let (_, _, refused) = refs_then(&before, &orders(&[(60, "Cid"), (70, "Bob")]), "Delete");
+        assert_eq!(refused, [true, false]);
+        let (old, new, _) = refs_then(&before, &orders(&[(60, "Bob"), (70, "Ann")]), "Delete");
+        assert!(new.iter().all(|r| !old.contains(r)), "{old:?} {new:?}");
+        // The only button of its name goes by the words before it.
+        let one = |id: u64, name: &str| orders(&[(id, name)]);
+        let (_, _, refused) =
+            refs_then(&one(20, "Ann, 3 items"), &one(60, "Ann, 4 items"), "Delete");
+        assert_eq!(refused, [false]);
+        let (_, _, refused) = refs_then(&one(20, "Ann"), &one(60, "Bob"), "Delete");
+        assert_eq!(refused, [true]);
+    }
+
+    /// What the agent of [`kept_by`] is told when it uses `r`, once the page is as `now` and
+    /// nobody took a snapshot of that.
+    fn used(
+        snapshotter: &Snapshotter,
+        browser: &FakeBrowser,
+        now: &Page,
+        r: &str,
+    ) -> Result<RefEntry, String> {
+        *browser.now.lock().unwrap() = Some(now.payload());
+        let agent = AgentId::from_wire(Some("one"));
+        block_on(as_external_agent(agent, snapshotter.ref_to_use(browser, r)))
+    }
+
+    #[test]
+    fn a_ref_is_judged_when_it_is_used() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let start = || {
+            let (browser, snapshotter) =
+                (FakeBrowser::with_captures([list.payload()]), snapshotter());
+            kept_by("one", &snapshotter, &browser);
+            (browser, snapshotter)
+        };
+        let (browser, snapshotter) = start();
+        assert_eq!(
+            used(&snapshotter, &browser, &list, "r1")
+                .unwrap()
+                .backend_node_id,
+            21
+        );
+        // The row was looked at, and the page was not read once more.
+        let captures = |browser: &FakeBrowser| {
+            let calls = browser.calls();
+            calls
+                .iter()
+                .filter(|call| call.starts_with("(\"capture\""))
+                .count()
+        };
+        assert_eq!(captures(&browser), 1);
+
+        // A list that is scrolled puts other rows into its elements.
+        let filled = orders(&[(20, "Bob"), (30, "Ann")]);
+        let error = used(&snapshotter, &browser, &filled, "r1").unwrap_err();
+        assert!(error.contains("Nothing was done"), "{error}");
+        assert!(
+            error.ends_with("The button is r4 now: \"Delete\"."),
+            "{error}"
+        );
+        assert_eq!(
+            used(&snapshotter, &browser, &filled, "r4")
+                .unwrap()
+                .backend_node_id,
+            31
+        );
+        // It says again what it did.
+        assert_eq!(
+            used(&snapshotter, &browser, &list, "r1")
+                .unwrap()
+                .backend_node_id,
+            21
+        );
+
+        // The page drew the list anew.
+        let (browser, snapshotter) = start();
+        let anew = orders(&[(60, "Ann"), (70, "Bob")]);
+        assert_eq!(
+            used(&snapshotter, &browser, &anew, "r2")
+                .unwrap()
+                .backend_node_id,
+            71
+        );
+        assert_eq!(captures(&browser), 2);
+        let error = used(&snapshotter, &browser, &orders(&[(60, "Cid")]), "r2").unwrap_err();
+        assert!(error.ends_with("Call browser_snapshot."), "{error}");
+        assert!(
+            used(&snapshotter, &browser, &list, "r99")
+                .unwrap_err()
+                .starts_with("unknown ref")
+        );
+    }
+
+    #[test]
+    fn a_ref_of_another_reader_is_not_judged() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let browser = FakeBrowser::with_captures([(); 3].map(|()| list.payload()));
+        let snapshotter = snapshotter();
+        kept_by("one", &snapshotter, &browser);
+        kept_by("two", &snapshotter, &browser);
+        let error = used(&snapshotter, &browser, &list, "r1").unwrap_err();
+        assert!(
+            error.contains("another agent read this page last"),
+            "{error}"
+        );
+        // A caller whose refs start from r1 each time.
+        snap(&snapshotter, &browser, false);
+        let filled = orders(&[(20, "Bob"), (30, "Ann")]);
+        *browser.now.lock().unwrap() = Some(filled.payload());
+        let calls = browser.calls().len();
+        assert!(block_on(snapshotter.ref_to_use(&browser, "r1")).is_ok());
+        assert_eq!(browser.calls().len(), calls);
+    }
+
+    /// What is told about the old ref of each control when the page goes from `before` to
+    /// `after`, from the end of the refusal.
+    fn hints(before: &Page, after: &Page) -> Vec<String> {
+        let browser = FakeBrowser::with_captures([before.payload(), after.payload()]);
+        let snapshotter = snapshotter();
+        let old = refs_with(&kept_by("one", &snapshotter, &browser).tree, "[ref=");
+        kept_by("one", &snapshotter, &browser);
+        let told = |r: &String| match used(&snapshotter, &browser, after, r) {
+            Ok(_) => String::new(),
+            Err(error) => error.split_once("Nothing was done. ").unwrap().1.to_owned(),
+        };
+        old.iter().map(told).collect()
+    }
+
+    #[test]
+    fn a_refusal_names_the_ref_that_is_meant_now() {
+        // The first box was ticked, and the page drew the filter anew with other counts.
+        let before = buttons(&[(10, "Acme (12)"), (11, "Bolt (7)"), (12, "Core (3)")]);
+        let after = buttons(&[(20, "Acme (12)"), (21, "Bolt (5)"), (22, "Core (2)")]);
+        let counted = "A number in its name changed.";
+        assert_eq!(
+            hints(&before, &after),
+            [
+                String::new(),
+                format!("The button is r4 now: \"Bolt (5)\". {counted}"),
+                format!("The button is r5 now: \"Core (2)\". {counted}"),
+            ]
+        );
+        let toggled = hints(&buttons(&[(10, "Follow")]), &buttons(&[(10, "Unfollow")]));
+        assert_eq!(toggled, ["Its element is r2 now: button \"Unfollow\"."]);
+        // An amount in the row.
+        let cart = |amount: &str| {
+            let mut page = orders(&[(20, "Shoe"), (30, "Hat")]);
+            page.text(20, amount);
+            page
+        };
+        assert_eq!(
+            hints(&cart("1"), &cart("2")),
+            [
+                "Its element is r3 now: button \"Delete\". Its row says now: \"Shoe Delete 2\".",
+                ""
+            ]
+        );
+    }
+
+    /// A queue that shows one ticket at a time.
+    #[test]
+    fn a_refusal_tells_the_row_of_another_record_or_names_no_ref() {
+        let queue = |id: u64, about: &str, ticket: &str| {
+            let mut page = Page::new();
+            page.el(2, id, "listitem", "", [0.0, 0.0, 900.0, 50.0]);
+            page.text(id, about);
+            page.text(id, ticket);
+            page.el(id, id + 1, "button", "Close", [700.0, 0.0, 100.0, 40.0]);
+            page
+        };
+        let told = |about: &str, to: u64| {
+            let next = queue(to, about, "Ticket #4813");
+            hints(&queue(20, about, "Ticket #4812"), &next).remove(0)
+        };
+        let named = "Its element is r2 now: button \"Close\". Its row says now:";
+        assert_eq!(
+            told("Open", 20),
+            format!("{named} \"Open Ticket #4813 Close\".")
+        );
+        // A long row is cut where the number that changed can still be read.
+        let long = told(&"word ".repeat(40), 20);
+        assert!(long.contains("Ticket #4813"), "{long}");
+        assert!(long.len() < named.len() + 100, "{long}");
+        assert_eq!(told("Open", 60), "Call browser_snapshot.");
+    }
+
+    #[test]
+    fn a_refusal_names_no_ref_for_a_row_whose_place_the_next_one_took() {
+        let numbered = |numbers: &[u64]| {
+            let names: Vec<_> = numbers.iter().map(|n| format!("Order {n}")).collect();
+            let rows = [20, 30, 40]
+                .into_iter()
+                .zip(names.iter().map(String::as_str));
+            orders(&rows.collect::<Vec<_>>())
+        };
+        assert_eq!(
+            hints(&numbered(&[1, 2, 3]), &numbered(&[2, 3])),
+            [
+                "Call browser_snapshot.",
+                "The button is r4 now: \"Delete\".",
+                "The button is r5 now: \"Delete\"."
+            ]
+        );
+    }
+
+    /// Two offers that end at a time, with a clock in plain text.
+    #[test]
+    fn a_clock_in_a_row_refuses_one_press_at_most() {
+        // With its digits in the same element, and in a new one each second.
+        for anew in [false, true] {
+            let offers = |names: [&str; 2], second: u64| {
+                let mut page = Page::new();
+                for (at, name) in names.into_iter().enumerate() {
+                    let (id, y) = (20 + 10 * at as u64, 50.0 * at as f64);
+                    page.el(2, id, "listitem", "", [0.0, y, 900.0, 50.0]);
+                    page.text(id, name);
+                    page.el(id, id + 1, "generic", "", [300.0, y, 200.0, 40.0]);
+                    page.text(id + 1, "Ends in");
+                    let digits = if anew {
+                        10 * second + at as u64
+                    } else {
+                        id + 2
+                    };
+                    page.el(id + 1, digits, "generic", "", [400.0, y, 100.0, 40.0]);
+                    page.text(digits, &format!("0{}:13:{second}", 2 - at));
+                    page.el(id, id + 3, "button", "Buy", [700.0, y, 100.0, 40.0]);
+                }
+                page
+            };
+            for names in [["Shoe", "Hat"], ["Shoe", "Shoe"]] {
+                let browser = FakeBrowser::with_captures([offers(names, 45).payload()]);
+                let snapshotter = snapshotter();
+                kept_by("one", &snapshotter, &browser);
+                let error = used(&snapshotter, &browser, &offers(names, 44), "r1").unwrap_err();
+                assert!(
+                    error.ends_with(
+                        "Its element is r3 now: button \"Buy\". Its row says now: \"Shoe Ends in 02:13:44 Buy\"."
+                    ),
+                    "{error}"
+                );
+                let entry = used(&snapshotter, &browser, &offers(names, 43), "r3");
+                assert_eq!(entry.unwrap().backend_node_id, 23, "{names:?} {anew}");
+                *browser.now.lock().unwrap() = Some(offers(names, 42).payload());
+                let tree = kept_by("one", &snapshotter, &browser).tree;
+                assert_eq!(refs_with(&tree, "Buy")[0], "r3");
+                // The other words of the row still count.
+                let other = offers(["Cap", names[1]], 41);
+                assert!(used(&snapshotter, &browser, &other, "r3").is_err());
+            }
+        }
+    }
+
+    /// A list is filtered to one card. With the filter gone its element holds another one.
+    #[test]
+    fn a_ref_is_refused_when_a_second_control_of_its_name_came() {
+        // The button stands in the card, or in a part of it that is alike in each of them.
+        for part in ["", "generic", "listitem"] {
+            let cards = |names: &[&str]| {
+                let mut page = Page::new();
+                for (at, name) in names.iter().enumerate() {
+                    let (id, y) = (20 + 10 * at as u64, 100.0 * at as f64);
+                    page.el(2, id, "generic", "", [0.0, y, 900.0, 40.0]);
+                    page.text(id, name);
+                    let mut holder = id;
+                    if !part.is_empty() {
+                        holder = id + 1;
+                        page.el(id, holder, part, "", [0.0, y, 90.0, 40.0]);
+                        page.text(holder, "Status: open");
+                    }
+                    page.el(holder, id + 2, "button", "Delete", [0.0, y, 90.0, 40.0]);
+                }
+                page
+            };
+            let browser = FakeBrowser::with_captures([cards(&["Dora"]).payload()]);
+            let snapshotter = snapshotter();
+            kept_by("one", &snapshotter, &browser);
+            let all = cards(&["Anna", "Bert", "Dora"]);
+            let error = used(&snapshotter, &browser, &all, "r1").unwrap_err();
+            assert!(
+                error.ends_with("The button is r4 now: \"Delete\"."),
+                "{part}: {error}"
+            );
+            let entry = used(&snapshotter, &browser, &all, "r4").unwrap();
+            assert_eq!(entry.backend_node_id, 42, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_no_ref_when_none_or_several_can_be_meant() {
+        let none = "Call browser_snapshot.";
+        // The next pages, the row that moved up, and another item in the element of the last.
+        let pages = |names: [&str; 3]| {
+            let mut page = Page::new();
+            for (at, name) in names.into_iter().enumerate() {
+                page.el(
+                    2,
+                    10 + at as u64,
+                    "link",
+                    name,
+                    [0.0, 50.0 * at as f64, 90.0, 40.0],
+                );
+            }
+            page
+        };
+        let (first, next) = (
+            ["Page 1", "Page 2", "Page 3"],
+            ["Page 4", "Page 5", "Page 6"],
+        );
+        assert_eq!(hints(&pages(first), &pages(next)), [none; 3]);
+        assert_eq!(
+            hints(&pages(["Ann", "Bob", "Cid"]), &pages(next)),
+            [none; 3]
+        );
+        let (two, one) = (orders(&[(20, "Ann"), (30, "Bob")]), orders(&[(20, "Bob")]));
+        assert_eq!(
+            hints(&two, &one),
+            [none, "The button is r3 now: \"Delete\"."]
+        );
+    }
+
+    #[test]
+    fn what_moves_by_itself_in_a_row_leaves_the_refs_of_its_buttons() {
+        let uploads = |done: &str, age: &str| {
+            let mut page = Page::new();
+            for (at, file) in ["a.pdf", "b.pdf"].into_iter().enumerate() {
+                let (id, y) = (20 + 20 * at as u64, 100.0 * at as f64);
+                let place = [0.0, y, 90.0, 40.0];
+                page.el(2, id, "listitem", "", place);
+                page.text(id, file);
+                page.el(id, id + 1, "progressbar", "", place)["value"] = json!({ "value": done });
+                page.el(id, id + 2, "timer", "", place);
+                page.text(id + 2, &format!("00:0{done}"));
+                page.el(id, id + 3, "status", "", place);
+                page.text(id + 3, &format!("{done} of 9 parts"));
+                page.text(id, &format!("{done} {age}"));
+                // The name of a cell is all that is in it.
+                page.el(id, id + 4, "cell", &format!("Started {done} s ago"), place);
+                page.text(id + 4, "Started");
+                page.el(id + 4, id + 5, "time", "", place);
+                page.text(id + 5, &format!("{done} s ago"));
+                // A clock that names its time, and a text that a style hides.
+                let clock = page.el(id, id + 6, "time", "", place);
+                (clock["before"], clock["moves"]) = (json!({ "value": done }), json!(true));
+                page.el(id, id + 7, "generic", "", place);
+                page.text(id + 7, &format!("Copied {done} times"));
+                page.style(id + 7, 0, S_HIDDEN);
+                page.el(id, id + 9, "button", "Cancel", place);
+            }
+            page
+        };
+        let (old, new, refused) = refs_then(
+            &uploads("4", "s ago"),
+            &uploads("5", "minutes ago"),
+            "Cancel",
+        );
+        assert_eq!((old, refused), (new, vec![false; 2]));
+    }
+
+    #[test]
+    fn a_time_tells_rows_apart_when_nothing_else_does() {
+        let hours = |times: &[&str], named: bool| {
+            let mut page = Page::new();
+            for (at, time) in times.iter().enumerate() {
+                let (id, y) = (20 + 10 * at as u64, 100.0 * at as f64);
+                page.el(2, id, "listitem", "", [0.0, y, 900.0, 40.0]);
+                let node = page.el(id, id + 1, "time", "", [0.0, y, 90.0, 40.0]);
+                if named {
+                    node["before"] = json!({ "value": format!("2026-12-28T{time}") });
+                    page.text(id + 1, "today");
+                } else {
+                    page.text(id + 1, time);
+                }
+                page.el(id, id + 2, "button", "Book", [100.0, y, 90.0, 40.0]);
+            }
+            page
+        };
+        for named in [false, true] {
+            let (_, _, refused) = refs_then(
+                &hours(&["10:30", "11:00"], named),
+                &hours(&["11:00", "10:30"], named),
+                "Book",
+            );
+            assert_eq!(refused, [true; 2], "{named}");
+            let (_, _, refused) =
+                refs_then(&hours(&["10:30"], named), &hours(&["11:00"], named), "Book");
+            assert_eq!(refused, [true], "{named}");
+        }
+    }
+
+    #[test]
+    fn a_time_of_day_is_a_word_of_a_row_with_a_name() {
+        let visits = |time: &str| {
+            let mut page = orders(&[(20, "Dr. Ann"), (30, "Dr. Bob")]);
+            for (id, time) in [(20, time), (30, "11:00")] {
+                page.el(id, id + 5, "time", "", [300.0, 50.0, 90.0, 40.0]);
+                page.text(id + 5, time);
+            }
+            page
+        };
+        let (_, _, refused) = refs_then(&visits("10:30"), &visits("14:00"), "Delete");
+        assert_eq!(refused, [true, false]);
+    }
+
+    #[test]
+    fn what_is_out_of_view_still_tells_a_row() {
+        let table = |names: [&str; 2]| {
+            let mut page = orders(&[(20, "Row"), (30, "Row")]);
+            for (id, name) in [(20, names[0]), (30, names[1])] {
+                page.el(id, id + 5, "cell", name, [-500.0, 60.0, 90.0, 40.0]);
+            }
+            page
+        };
+        let (_, _, refused) = refs_then(&table(["Ann", "Bob"]), &table(["Bob", "Ann"]), "Delete");
+        assert_eq!(refused, [true; 2]);
+    }
+
+    #[test]
+    fn a_control_that_is_alone_in_its_part_of_the_page_does_not_go_by_the_text_there() {
+        let site = |found: &str| {
+            let mut page = Page::new();
+            let place = [0.0, 0.0, 90.0, 40.0];
+            page.el(2, 10, "banner", "", place);
+            page.el(10, 11, "link", "Sign in", place);
+            page.el(2, 20, "main", "", place);
+            page.el(20, 21, "searchbox", "Find", place);
+            page.text(20, found);
+            page.el(20, 22, "link", "Sign in", place);
+            page.el(2, 30, "dialog", "", place);
+            page.text(30, found);
+            page.el(30, 31, "link", "Sign in", place);
+            page
+        };
+        let (old, new, refused) = refs_then(&site("Nothing yet"), &site("Three shoes"), "Sign in");
+        assert_eq!((old, refused), (new, vec![false; 3]));
+        // Two menus, one of them in a box with the main part.
+        let menus = |found: &str| {
+            let mut page = Page::new();
+            let place = [0.0, 0.0, 90.0, 40.0];
+            page.el(2, 9, "generic", "", place);
+            page.el(9, 10, "navigation", "", place);
+            page.el(10, 11, "link", "About", place);
+            page.el(9, 20, "main", "", place);
+            page.text(20, found);
+            page.el(2, 30, "navigation", "", place);
+            page.text(30, "More");
+            page.el(30, 31, "link", "About", place);
+            page
+        };
+        let (old, new, refused) = refs_then(&menus("One"), &menus("Two"), "About");
+        assert_eq!((old, refused), (new, vec![false; 2]));
+    }
+
+    #[test]
+    fn only_the_words_near_a_control_count_in_a_large_place() {
+        let page = |last: &str| {
+            let mut page = Page::new();
+            let place = [0.0, 0.0, 90.0, 40.0];
+            for (id, title) in [(20, "Letters"), (30, "Bills")] {
+                page.el(2, id, "generic", "", place);
+                page.text(id, title);
+                page.el(id, id + 1, "button", "Save", place);
+            }
+            for line in 0..50 {
+                page.text(30, &format!("Line {line}"));
+            }
+            page.text(30, last);
+            page
+        };
+        let (old, new, refused) = refs_then(&page("One"), &page("Two"), "Save");
+        assert_eq!((old, refused), (new, vec![false; 2]));
+    }
+
+    /// A form or a list inside a card holds its buttons, and its title stands outside of that.
+    #[test]
+    fn a_part_of_a_card_does_not_stand_for_the_card() {
+        for role in ["form", "listitem"] {
+            let cards = |titles: [&str; 2]| {
+                let mut page = Page::new();
+                for (at, title) in titles.into_iter().enumerate() {
+                    let (id, y) = (20 + 10 * at as u64, 100.0 * at as f64);
+                    page.el(2, id, "generic", "", [0.0, y, 900.0, 40.0]);
+                    page.text(id, title);
+                    page.el(id, id + 1, role, "", [0.0, y, 90.0, 40.0]);
+                    page.text(id + 1, ["One left", "Two left"][at]);
+                    page.el(id + 1, id + 2, "button", "Buy", [0.0, y, 90.0, 40.0]);
+                }
+                page
+            };
+            let (_, _, refused) = refs_then(&cards(["Shoe", "Hat"]), &cards(["Cap", "Hat"]), "Buy");
+            assert_eq!(refused, [true, false], "{role}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_means_the_same_again_gets_its_ref_back() {
+        let page = |name: &str| buttons(&[(10, name)]).payload();
+        let captures = ["Save", "Saving...", "Save", "Saving..."].map(page);
+        let browser = FakeBrowser::with_captures(captures);
+        let snapshotter = snapshotter();
+        let refs = [(); 4].map(|()| {
+            let tree = kept_by("one", &snapshotter, &browser).tree;
+            refs_with(&tree, "button").remove(0)
+        });
+        assert_eq!(refs, ["r1", "r2", "r1", "r2"]);
+    }
+
+    #[test]
+    fn a_control_keeps_its_ref_when_a_second_one_of_its_name_comes_and_goes() {
+        let page = |help: bool| {
+            let mut page = orders(&[(20, "Ann")]);
+            if help {
+                page.el(2, 30, "generic", "", [0.0, 600.0, 900.0, 50.0]);
+                page.text(30, "Help");
+                page.el(30, 31, "button", "Delete", [700.0, 600.0, 100.0, 40.0]);
+            }
+            page.payload()
+        };
+        let browser = FakeBrowser::with_captures([false, true, false, true].map(page));
+        let snapshotter = snapshotter();
+        let refs =
+            [(); 4].map(|()| refs_with(&kept_by("one", &snapshotter, &browser).tree, "Delete"));
+        assert_eq!(refs[..3], [vec!["r1"], vec!["r1", "r2"], vec!["r1"]]);
+        assert_eq!(refs[3], ["r1", "r2"]);
+    }
+
+    /// The buttons of a table stand in a column of their own, so a row says nothing of them.
+    #[test]
+    fn a_button_that_nothing_tells_from_the_next_goes_by_all_around_it() {
+        let table = |names: [&str; 2]| {
+            let mut page = Page::new();
+            page.el(2, 10, "generic", "", [0.0, 0.0, 400.0, 200.0]);
+            page.el(2, 11, "generic", "", [400.0, 0.0, 400.0, 200.0]);
+            for (at, name) in names.into_iter().enumerate() {
+                let (id, y) = (20 + at as u64, 50.0 * at as f64);
+                page.text(10, name);
+                page.el(11, id, "button", "Delete", [400.0, y, 100.0, 40.0]);
+            }
+            page
+        };
+        let (_, _, refused) = refs_then(&table(["Ann", "Bob"]), &table(["Bob", "Ann"]), "Delete");
+        assert_eq!(refused, [true; 2]);
+        let (_, _, refused) = refs_then(&table(["Ann", "Bob"]), &table(["Ann", "Bob"]), "Delete");
+        assert_eq!(refused, [false; 2]);
+    }
+
+    /// The same link stands in the head and in the foot of a page.
+    #[test]
+    fn a_link_in_a_menu_keeps_its_ref_when_the_page_below_changes() {
+        let site = |article: &str| {
+            let mut page = Page::new();
+            page.el(2, 9, "generic", "", [0.0, 0.0, 900.0, 400.0]);
+            page.el(9, 10, "banner", "", [0.0, 0.0, 900.0, 50.0]);
+            page.el(10, 11, "link", "About", [0.0, 0.0, 100.0, 40.0]);
+            page.el(10, 12, "link", "Shop", [200.0, 0.0, 100.0, 40.0]);
+            page.text(9, article);
+            page.el(2, 20, "contentinfo", "", [0.0, 500.0, 900.0, 50.0]);
+            page.el(20, 21, "link", "About", [0.0, 500.0, 100.0, 40.0]);
+            page
+        };
+        let (old, new, refused) = refs_then(&site("One"), &site("Two"), "About");
+        assert_eq!((old, refused), (new, vec![false; 2]));
+    }
+
+    /// Each row has its buttons in a menu of its own, and only the first one has "Publish".
+    #[test]
+    fn a_menu_inside_a_row_does_not_stand_for_the_row() {
+        let list = |names: [&str; 2]| {
+            let mut page = Page::new();
+            for (at, name) in names.into_iter().enumerate() {
+                let (id, y) = (20 + 10 * at as u64, 50.0 * at as f64);
+                page.el(2, id, "generic", "", [0.0, y, 900.0, 50.0]);
+                page.text(id, name);
+                page.el(id, id + 1, "navigation", "", [500.0, y, 400.0, 50.0]);
+                page.el(id + 1, id + 2, "button", "Delete", [700.0, y, 100.0, 40.0]);
+                if at == 0 {
+                    page.el(id + 1, id + 3, "button", "Publish", [500.0, y, 100.0, 40.0]);
+                }
+            }
+            page
+        };
+        let (_, _, refused) = refs_then(&list(["Ann", "Bob"]), &list(["Carl", "Bob"]), "Delete");
+        assert_eq!(refused, [true, false]);
+    }
+
+    /// Two people in a form, each with a field for the name, a choice and a "Remove".
+    fn people(fields: [Value; 2]) -> Page {
+        let mut page = Page::new();
+        for (at, field) in fields.into_iter().enumerate() {
+            let (id, y) = (20 + 10 * at as u64, 100.0 * at as f64);
+            page.el(2, id, "generic", "", [0.0, y, 900.0, 50.0]);
+            page.text(id, ["First", "Second"][at]);
+            let node = page.el(id, id + 1, "textbox", "Name", [100.0, y, 100.0, 40.0]);
+            for (key, value) in field.as_object().unwrap() {
+                node[key] = json!({ "value": value });
+            }
+            page.el(id, id + 2, "button", "Remove", [700.0, y, 100.0, 40.0]);
+        }
+        page
+    }
+
+    #[test]
+    fn what_an_agent_typed_leaves_the_refs_of_the_row_and_another_text_does_not() {
+        let empty = || people([json!({}), json!({})]);
+        let typed = people([json!({ "value": "Ann", "before": "" }), json!({})]);
+        for text in ["Name", "Remove"] {
+            let (old, new, refused) = refs_then(&empty(), &typed, text);
+            assert_eq!((old, refused), (new, vec![false; 2]), "{text}");
+        }
+        // The page put another person into the row.
+        let other = people([json!({ "value": "Bob" }), json!({})]);
+        for text in ["Name", "Remove"] {
+            let (_, _, refused) = refs_then(&typed, &other, text);
+            assert_eq!(refused, [true, false], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_masked_value_or_a_choice_leaves_the_refs_of_its_row() {
+        let secret = |value: &str| people([json!({ "value": value }), json!({})]);
+        let (_, _, refused) = refs_then(&secret("•••"), &secret("•••••"), "Remove");
+        assert_eq!(refused, [false; 2]);
+        let choice = |value: &str| {
+            let mut page = people([json!({}), json!({})]);
+            let node = page.el(20, 25, "combobox", "Role", [300.0, 0.0, 100.0, 40.0]);
+            node["value"] = json!({ "value": value });
+            page
+        };
+        let (_, _, refused) = refs_then(&choice("Guest"), &choice("Host"), "[ref=");
+        assert_eq!(refused, [false; 5]);
+    }
+
+    #[test]
+    fn a_ref_number_is_never_given_out_again() {
+        let list = orders(&[(20, "Ann"), (30, "Bob")]);
+        let browser = FakeBrowser::with_captures([(); 4].map(|()| list.payload()));
+        let snapshotter = snapshotter();
+        let first = kept_by("one", &snapshotter, &browser);
+        let same = kept_by("one", &snapshotter, &browser);
+        assert_eq!(first.document, same.document);
+        assert_eq!(first.tree, same.tree);
+        // A new document starts its elements from the same numbers.
+        *browser.taken.lock().unwrap() = Value::Null;
+        let next = kept_by("one", &snapshotter, &browser);
+        // Another agent read the page in between.
+        let theirs = kept_by("two", &snapshotter, &browser);
+        let documents = [same.document, next.document, theirs.document];
+        assert_eq!(documents, [1, 2, 3]);
+        let refs = [same, next, theirs].map(|snap| refs_with(&snap.tree, "Delete"));
+        assert_eq!(refs, [["r1", "r2"], ["r3", "r4"], ["r5", "r6"]]);
+        let unknown = block_on(snapshotter.act_on_ref(&browser, "r99", RefAction::Click));
+        assert!(unknown.unwrap_err().starts_with("unknown ref"));
+    }
+
     #[test]
     fn no_new_mark_when_url_changes() {
         let before = buttons(&[(10, "Add")]);
@@ -3271,6 +4279,9 @@ mod tests {
         };
         read("one");
         read("two");
+        let told = async { snapshotter.no_ref("r9") };
+        let told = block_on(as_external_agent(by("one"), told));
+        assert!(told.contains("another agent read this page last"), "{told}");
         let asked = browser.calls().len();
         let refused = focus("one").unwrap_err();
         assert!(
@@ -4340,6 +5351,8 @@ mod tests {
         assert_eq!(reply("focus"), json!({ "ok": true }));
         assert_eq!(run["focused"], json!("INPUT"));
         assert_eq!(reply("setValue"), json!({ "ok": true }));
+        assert_eq!(run["typedField"], json!(["boots", "shoes"]));
+        assert_eq!(run["changedField"], json!(["hats", null]));
         assert_eq!(run["valueAfter"], json!("boots"));
         assert_eq!(run["events"], json!(["input", "change"]));
         assert_eq!(reply("text"), json!({ "ok": "boots" }));
@@ -4845,6 +5858,34 @@ mod tests {
             assert_eq!(&hiding[part], said, "{part}");
         }
         assert_eq!(plain.as_object().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn page_script_reads_the_row_of_a_ref_alone() {
+        let Some(run) = run_harness() else { return };
+        let look = &run["look"];
+        // Each node: its role and name, whether it has a time of its own, and that it is now.
+        let said = |role: &str, name: &str| json!([role, name, false, false]);
+        assert_eq!(
+            look["row"],
+            json!([
+                said("RootWebArea", "Files"),
+                said("listitem", ""),
+                said("StaticText", "report.pdf"),
+                ["time", "", true, false],
+                said("StaticText", "2 h ago"),
+                ["time", "", true, true],
+                said("StaticText", "3 s ago"),
+                said("time", ""),
+                said("StaticText", "10:30"),
+                said("button", "Cancel"),
+                said("StaticText", "Cancel"),
+            ])
+        );
+        assert_eq!(look["button"].as_array().unwrap().len(), 3);
+        assert_eq!(look["other"]["error"], "the element is in another row");
+        // From the document it is what the outline reads, and the refs stay.
+        assert_eq!((&look["page"], &look["kept"]), (&json!(true), &json!(true)));
     }
 
     #[test]

@@ -131,6 +131,10 @@ fn first_sentence(description: &str) -> String {
     }
 }
 
+/// What `revb run --last` says when the app takes answers as read that it did not print.
+const UNREAD: &str =
+    "The answers of the steps before it were not printed: call browser_snapshot before you go on.";
+
 /// One tool of the catalog. The app answers for a tool that is unknown or closed to this
 /// caller as it would for a call of it.
 fn find(client: &mut ControlClient, name: &str) -> Result<Value, String> {
@@ -239,16 +243,48 @@ fn execute(cmd: &str, args: &[String], ep: &Endpoint) -> Result<String, String> 
             }
             let mut results = Vec::new();
             let count = steps.len();
-            for (index, step) in steps.into_iter().enumerate() {
+            // The tab each step before was in, null for the selected one.
+            let mut tabs: Vec<Value> = Vec::new();
+            for (index, mut step) in steps.into_iter().enumerate() {
+                // In a tab of its own an agent is told what changed since the answer before,
+                // and nobody prints that one.
+                if last && index > 0 && index + 1 == count && step.args.get("whole").is_none() {
+                    let tool = find(&mut client, &step.tool).unwrap_or_default();
+                    if tool["inputSchema"]["properties"]["whole"].is_object() {
+                        step.args["whole"] = true.into();
+                    }
+                }
+                let tab = step.args["tab"].clone();
+                let whole = (step.tool == "browser_snapshot" || step.args["whole"] == true)
+                    && tabs.iter().all(|before| *before == tab);
                 match result::said(&mut client, &step.tool, step.args, &ep.token) {
-                    Ok(said) if last && index + 1 == count => return Ok(said),
-                    Ok(said) => results.push(said),
+                    Ok(said) if last && index + 1 == count => {
+                        if !tabs.is_empty() && !whole {
+                            eprintln!("[revb] {UNREAD}");
+                        }
+                        return Ok(said);
+                    }
+                    Ok(said) => {
+                        if step.tool.starts_with("browser_") {
+                            tabs.push(tab);
+                        }
+                        results.push(said);
+                    }
                     Err(error) => {
+                        let unread = if last && !tabs.is_empty() {
+                            format!("\n{UNREAD}")
+                        } else {
+                            String::new()
+                        };
                         if !last {
                             let partial = result::list(&results);
                             println!("{}", partial.replace(&ep.token, "[redacted]"));
                         }
-                        return Err(format!("step {} ({}): {error}", index + 1, step.tool));
+                        return Err(format!(
+                            "step {} ({}): {error}{unread}",
+                            index + 1,
+                            step.tool
+                        ));
                     }
                 }
             }

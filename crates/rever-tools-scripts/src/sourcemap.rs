@@ -6,15 +6,18 @@
 //! here does what the tools use of it (decoding the mappings, the lookup on a
 //! generated line, and the normalised source names) the way that library does.
 
+use std::fmt::Formatter;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use regex::Regex;
 use rever_scope::scope::limit_block;
+use rever_scope::{fence, ip_guard};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
+use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use rever_analysis::script_analysis::is_cut;
@@ -125,51 +128,72 @@ fn decode_integer(units: &[u8], pos: &mut usize, relative: i64) -> i64 {
     relative.saturating_add(i64::from(value))
 }
 
-fn decode_mappings(mappings: &str) -> Vec<Vec<Segment>> {
+/// The mappings of a map, read line by line.
+struct Lines {
+    units: Vec<u8>,
+    pos: usize,
+    /// The numbers that go on from line to line: source, line, column and name.
+    last: [i64; 4],
+}
+
+impl Lines {
     // The library reads UTF-16 units from one cursor over the whole string: a
     // unit outside ASCII is digit 0, and a segment cut short keeps reading
     // past the `;` into the next line. Malformed maps decode the same way.
-    let units: Vec<u8> = mappings
-        .encode_utf16()
-        .map(|unit| u8::try_from(unit).unwrap_or(u8::MAX))
-        .collect();
-    let (mut sources_index, mut source_line, mut source_column, mut names_index) = (0, 0, 0, 0);
-    let mut decoded = Vec::new();
-    let mut pos = 0;
-    loop {
-        let rest = units.get(pos..).unwrap_or_default();
-        let semi = pos + rest.iter().position(|b| *b == b';').unwrap_or(rest.len());
+    fn of(mappings: &str) -> Self {
+        let units = mappings
+            .encode_utf16()
+            .map(|unit| u8::try_from(unit).unwrap_or(u8::MAX))
+            .collect();
+        Self {
+            units,
+            pos: 0,
+            last: [0; 4],
+        }
+    }
+
+    /// The segments of the next line, `most` at most.
+    fn next(&mut self, most: usize) -> Option<Vec<Segment>> {
+        let Self { units, pos, last } = self;
+        if *pos > units.len() {
+            return None;
+        }
+        let [sources_index, source_line, source_column, names_index] = last;
+        let rest = units.get(*pos..).unwrap_or_default();
+        let semi = *pos + rest.iter().position(|b| *b == b';').unwrap_or(rest.len());
         let more = |pos: usize| pos < semi && units.get(pos) != Some(&b',');
         let mut segments = Vec::new();
         let mut column = 0;
-        while pos < semi {
-            column = decode_integer(&units, &mut pos, column);
+        while *pos < semi && segments.len() < most {
+            column = decode_integer(units, pos, column);
             let mut segment = Segment {
                 column,
                 source: None,
                 name: None,
             };
-            if more(pos) {
-                sources_index = decode_integer(&units, &mut pos, sources_index);
-                source_line = decode_integer(&units, &mut pos, source_line);
-                source_column = decode_integer(&units, &mut pos, source_column);
-                segment.source = Some((sources_index, source_line, source_column));
-                if more(pos) {
-                    names_index = decode_integer(&units, &mut pos, names_index);
-                    segment.name = Some(names_index);
+            if more(*pos) {
+                *sources_index = decode_integer(units, pos, *sources_index);
+                *source_line = decode_integer(units, pos, *source_line);
+                *source_column = decode_integer(units, pos, *source_column);
+                segment.source = Some((*sources_index, *source_line, *source_column));
+                if more(*pos) {
+                    *names_index = decode_integer(units, pos, *names_index);
+                    segment.name = Some(*names_index);
                 }
             }
             segments.push(segment);
-            pos += 1;
+            *pos += 1;
         }
         // Stable, like Array.prototype.sort: segments at one column keep their order.
         segments.sort_by_key(|segment| segment.column);
-        decoded.push(segments);
-        pos = semi + 1;
-        if pos > units.len() {
-            return decoded;
-        }
+        *pos = semi + 1;
+        Some(segments)
     }
+}
+
+fn decode_mappings(mappings: &str) -> Vec<Vec<Segment>> {
+    let mut lines = Lines::of(mappings);
+    std::iter::from_fn(|| lines.next(usize::MAX)).collect()
 }
 
 /// Mappings already decoded in the JSON: arrays of 1, 4 or 5 numbers per segment.
@@ -559,8 +583,182 @@ fn data_url_json(mapping_url: &str) -> Result<String, String> {
 /// longer in all.
 const MAP_SILENCE: Duration = Duration::from_secs(15);
 
-async fn fetch_map(fetch_url: &str, silence: Duration) -> Result<String, String> {
-    if let Some(block) = limit_block(fetch_url) {
+/// How much of the mappings of a map a scan keeps. They take one or two letters for each byte of
+/// a minified script, and no caller reads more than 2 MiB of one.
+const MAPPINGS: usize = 8 * 1024 * 1024;
+/// How many of them it decodes: three times as many as 2 MiB of a real script have.
+const SEGMENTS: usize = 1_000_000;
+/// How many original files it takes from one map.
+const FILES: usize = 50_000;
+/// A longer name of a file, or of the folder that all of them are in, is none.
+const NAME: usize = 4096;
+
+/// A source map as a scan reads it. The site that wrote it is not trusted, so an entry of it
+/// costs no more memory than the text of the map, and what is not needed is not kept.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptMap {
+    #[serde(default)]
+    source_root: Option<String>,
+    #[serde(deserialize_with = "texts")]
+    sources: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "texts")]
+    sources_content: Vec<Option<String>>,
+    mappings: String,
+    /// Whether some of the mappings were left out.
+    #[serde(skip)]
+    cut: bool,
+    /// The bytes that the map came in.
+    #[serde(skip)]
+    pub size: usize,
+}
+
+/// A list of texts with [`FILES`] entries at most: an empty one takes three bytes in the map and
+/// eight times as much in memory.
+fn texts<'de, D: Deserializer<'de>>(map: D) -> Result<Vec<Option<String>>, D::Error> {
+    struct Texts;
+    impl<'de> Visitor<'de> for Texts {
+        type Value = Vec<Option<String>>;
+
+        fn expecting(&self, text: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(text, "a list of at most {FILES} texts")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(text) = list.next_element()? {
+                if out.len() == FILES {
+                    return Err(serde::de::Error::invalid_length(FILES + 1, &self));
+                }
+                out.push(text);
+            }
+            Ok(out)
+        }
+    }
+    map.deserialize_any(Texts)
+}
+
+impl ScriptMap {
+    /// Reads the JSON `text` of a map.
+    pub fn new(text: &str) -> Result<Self, String> {
+        let mut map: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        map.size = text.len();
+        map.cut = map.mappings.len() > MAPPINGS;
+        map.mappings
+            .truncate(map.mappings.floor_char_boundary(MAPPINGS));
+        Ok(map)
+    }
+
+    /// The name of the original file with the number `file`, as a resolved position reports it.
+    pub fn file(&self, file: usize) -> Option<String> {
+        let name = self.sources.get(file)?.as_deref().unwrap_or_default();
+        let root = self.source_root.as_deref().unwrap_or_default();
+        if name.len().max(root.len()) > NAME {
+            return None;
+        }
+        Some(match root {
+            "" => resolve_uri(name),
+            root => resolve_uri(&format!("{root}/{name}")),
+        })
+    }
+
+    /// Hands out the text of each original file with its number, and keeps none of them.
+    pub fn take_texts(&mut self) -> impl Iterator<Item = (usize, String)> + use<> {
+        let texts = std::mem::take(&mut self.sources_content);
+        let texts = texts.into_iter().enumerate();
+        texts.filter_map(|(file, text)| Some((file, text?)))
+    }
+
+    /// Where the code of `script`, the text this map is for, was written, as far as its byte
+    /// `end`: from which byte on it comes from which file, by its number, and which 0-based line
+    /// there. The last one is from where on nothing is known. None at all when `script` has code
+    /// below the last line of the map, which is then of one part of it.
+    pub fn stretches(&self, script: &str, end: usize) -> Vec<(usize, Option<(usize, usize)>)> {
+        let mut out: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        let code = |line: &str| !line.trim().is_empty() && !line.trim_start().starts_with("//");
+        let known = self.mappings.matches(';').count() + 1;
+        if !self.cut && script.lines().skip(known).any(code) {
+            return out;
+        }
+        let mut note = |at, from| {
+            out.pop_if(|(last, _)| *last == at);
+            if out.last().is_none_or(|(_, last)| *last != from) {
+                out.push((at, from));
+            }
+        };
+        let (mut start, mut room) = (0, SEGMENTS);
+        let mut lines = Lines::of(&self.mappings);
+        for (number, line) in script.split_inclusive('\n').enumerate() {
+            if start >= end {
+                break;
+            }
+            let Some(segments) = lines.next(room) else {
+                break;
+            };
+            room -= segments.len();
+            let mut letters = line.chars();
+            // The columns of a map are UTF-16 units.
+            let (mut column, mut at) = (0, start);
+            // Nothing says where the code before the first one is from.
+            note(at, None);
+            for segment in segments {
+                while column < segment.column
+                    && let Some(letter) = letters.next()
+                {
+                    column += if letter > '\u{ffff}' { 2 } else { 1 };
+                    at += letter.len_utf8();
+                }
+                if column < segment.column || at >= end {
+                    break;
+                }
+                let from = segment.source.and_then(|(file, line, _)| {
+                    Some((usize::try_from(file).ok()?, usize::try_from(line).ok()?))
+                });
+                note(at, from);
+            }
+            // The rest of this line was left out.
+            if room == 0 || self.cut && number + 1 == known {
+                start = at;
+                break;
+            }
+            start += line.len();
+        }
+        note(start.min(end), None);
+        out
+    }
+}
+
+/// The source map at `url`, an address or a `data:` URL, of at most `most` bytes. A page that a
+/// server sends in its place is an error, and so is a map that another site sends.
+pub async fn read_map(url: &str, most: usize) -> Result<ScriptMap, String> {
+    let text = match url.starts_with("data:") {
+        true => data_url_json(url)?,
+        false => fetch_map(url, MAP_SILENCE, Some(most)).await?,
+    };
+    ScriptMap::new(&text)
+}
+
+/// The address of its source map that a script names at its end. One before it is part of a text,
+/// as in a build that keeps each module in an `eval`.
+pub fn named_map(script: &str) -> Option<&str> {
+    let line = script.trim_end().rsplit('\n').next()?;
+    let named = MAPPING_URL.captures_iter(line).last()?.get(1)?;
+    (named.end() == line.len()).then(|| named.as_str())
+}
+
+/// With `most`, the fetch of a scan, an answer of more bytes, of another origin or of an address
+/// that reads like it deletes something is an error.
+async fn fetch_map(
+    fetch_url: &str,
+    silence: Duration,
+    most: Option<usize>,
+) -> Result<String, String> {
+    // The name can have another address by now than when the page loaded the script.
+    if let Some(block) = limit_block(fetch_url).or_else(|| ip_guard::refusal("GET", fetch_url)) {
         return Err(block);
     }
     let failed = |e: reqwest::Error| {
@@ -573,8 +771,14 @@ async fn fetch_map(fetch_url: &str, silence: Duration) -> Result<String, String>
     // Node's fetch does not read proxy settings from the environment.
     let client = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if limit_block(attempt.url().as_str()).is_some() {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let first = attempt.previous().first().map(reqwest::Url::origin);
+            let next = attempt.url().as_str();
+            let away = first.is_some_and(|own| own != attempt.url().origin());
+            if most.is_some() && (away || fence::deletes("GET", next))
+                || limit_block(next).is_some()
+                || ip_guard::refusal("REDIRECT", next).is_some()
+            {
                 attempt.stop()
             } else {
                 reqwest::redirect::Policy::default().redirect(attempt)
@@ -583,14 +787,22 @@ async fn fetch_map(fetch_url: &str, silence: Duration) -> Result<String, String>
         .read_timeout(silence)
         .build()
         .map_err(failed)?;
-    let resp = client.get(fetch_url).send().await.map_err(failed)?;
+    let mut resp = client.get(fetch_url).send().await.map_err(failed)?;
     if !resp.status().is_success() {
         return Err(format!(
             "failed to fetch source map {fetch_url}: {}",
             resp.status().as_u16()
         ));
     }
-    let text = resp.text().await.map_err(failed)?;
+    let mut bytes = Vec::new();
+    while let Some(piece) = resp.chunk().await.map_err(failed)? {
+        if let Some(most) = most.filter(|most| bytes.len() + piece.len() > *most) {
+            return Err(format!("the source map is larger than {most} bytes"));
+        }
+        bytes.extend_from_slice(&piece);
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|bytes| String::from_utf8_lossy(bytes.as_bytes()).into_owned());
     // fetch's text() drops a leading BOM.
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_owned(),
@@ -642,7 +854,7 @@ async fn load_source_map(
                 .map_err(|_| format!("cannot resolve source map URL: {mapping_url}"))?
                 .to_string()
         };
-        fetch_map(&fetch_url, MAP_SILENCE).await?
+        fetch_map(&fetch_url, MAP_SILENCE, None).await?
     };
 
     let parsed = serde_json::from_str::<Value>(&map_json)
@@ -1379,6 +1591,22 @@ mod tests {
         (format!("http://{address}/app.js.map"), open)
     }
 
+    /// Gives one of `answers` to each connection.
+    fn serve_each(answers: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.read(&mut [0; 2048]);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        format!("http://{address}/app.js.map")
+    }
+
     #[tokio::test]
     async fn the_fetch_of_a_map_ends_when_the_server_goes_silent_and_not_while_it_sends() {
         let silence = Duration::from_secs(1);
@@ -1386,7 +1614,7 @@ mod tests {
         // Nothing at all, and an answer that stops in its body.
         for parts in [&[][..], &[head, "a"]] {
             let (url, open) = serve_parts(parts, Duration::ZERO);
-            let answer = fetch_map(&url, silence).await;
+            let answer = fetch_map(&url, silence, None).await;
             drop(open);
             let silent = "fetch source map failed: the server sent nothing for 1s";
             assert_eq!(answer, Err(silent.to_owned()), "{parts:?}");
@@ -1394,7 +1622,10 @@ mod tests {
         // A large map on a slow line: longer than that in all, never a pause for so long.
         let parts = [head, "a", "b", "c", "d", "e"];
         let (url, _open) = serve_parts(&parts, Duration::from_millis(300));
-        assert_eq!(fetch_map(&url, silence).await, Ok("abcde".to_owned()));
+        assert_eq!(fetch_map(&url, silence, None).await, Ok("abcde".to_owned()));
+        let (url, _open) = serve_parts(&parts, Duration::ZERO);
+        let larger = fetch_map(&url, silence, Some(4)).await;
+        assert!(larger.is_err_and(|error| error.contains("larger than 4 bytes")));
     }
 
     #[tokio::test]
@@ -1413,12 +1644,127 @@ mod tests {
             include: Vec::new(),
             exclude: vec![format!("localhost:{port}/app*")],
         });
-        let kept = fetch_map(&url, Duration::from_secs(1)).await;
+        let kept = fetch_map(&url, Duration::from_secs(1), None).await;
         clear_rules();
-        let fetched = fetch_map(&url, Duration::from_secs(1)).await;
+        let fetched = fetch_map(&url, Duration::from_secs(1), None).await;
         drop(open);
         assert!(kept.is_err_and(|error| error.contains("Out of scope")));
         assert_eq!(fetched, Ok("{}".to_owned()));
+    }
+
+    #[test]
+    fn a_map_says_for_each_byte_where_the_code_was_written() {
+        // Two files. The second line begins with two letters of more than one byte.
+        let script = "a();b();\n\u{e9}\u{1f600}c();";
+        let map = json!({
+            "version": 3,
+            "sources": ["webpack://app/./src/a.js", "src/b.js"],
+            "sourcesContent": ["a()", null],
+            // [0,0,0,0], [4,1,4,0], then [0], [3,-1,-3,0].
+            "mappings": "AAAA,ICIA;A,GDHA",
+        });
+        let mut map = ScriptMap::new(&map.to_string()).unwrap();
+        let files: Vec<String> = (0..3).filter_map(|file| map.file(file)).collect();
+        assert_eq!(files, ["webpack://app/src/a.js", "src/b.js"]);
+        let all = [
+            (0, Some((0, 0))),
+            (4, Some((1, 4))),
+            (9, None),
+            (15, Some((0, 1))),
+            (19, None),
+        ];
+        assert_eq!(map.stretches(script, script.len()), all);
+        // The caller reads no more of it.
+        let first = [(0, Some((0, 0))), (4, Some((1, 4))), (6, None)];
+        assert_eq!(map.stretches(script, 6), first);
+        assert_eq!(
+            map.take_texts().collect::<Vec<_>>(),
+            [(0, "a()".to_owned())]
+        );
+        assert_eq!(map.take_texts().count(), 0);
+        // What the server wrote below it, and a map of the last of two scripts in one file.
+        let beacon = format!("{script}\n\n//# sourceMappingURL=a.js.map");
+        assert_eq!(map.stretches(&beacon, 19), all);
+        assert!(map.stretches(&format!("{script}\nd();"), 19).is_empty());
+        // A line that no mapping is for belongs to no file.
+        let gap = json!({ "sources": ["a.js"], "mappings": "AAAA;;AACA" });
+        assert_eq!(
+            ScriptMap::new(&gap.to_string())
+                .unwrap()
+                .stretches("a();\nb();\nc();", 14),
+            [(0, Some((0, 0))), (5, None), (10, Some((0, 1))), (14, None)]
+        );
+        let named = "x('//# sourceMappingURL=lib.map ');\n//# sourceMappingURL=app.js.map\n";
+        assert_eq!(named_map(named), Some("app.js.map"));
+        let eval = "eval(\"a()//# sourceMappingURL=data:,{}\\n//# sourceURL=a.js\")";
+        assert_eq!(named_map(eval), None);
+    }
+
+    /// 32 MiB of these would be 2 GB in memory.
+    #[test]
+    fn a_map_that_grows_in_memory_is_refused_or_cut() {
+        let read = |sources: usize, root: usize, mappings: Value| {
+            let map = json!({
+                "sources": vec![""; sources],
+                "sourceRoot": "a".repeat(root),
+                "sourcesContent": null,
+                "mappings": mappings,
+            });
+            ScriptMap::new(&map.to_string())
+        };
+        assert!(read(FILES, 1, json!("")).is_ok());
+        let many = read(FILES + 1, 1, json!("")).unwrap_err();
+        assert!(many.contains("a list of at most 50000 texts"), "{many}");
+        assert!(read(1, 1, json!([[[0, 0, 0, 0]]])).is_err());
+        // The folder stands before the name of each file.
+        assert!(read(1, NAME, json!("")).unwrap().file(0).is_some());
+        assert_eq!(read(1, NAME + 1, json!("")).unwrap().file(0), None);
+        // One letter and one line further each, and no more than are read.
+        let map = read(1, 1, json!("CACA,".repeat(SEGMENTS + 9))).unwrap();
+        let script = "a".repeat(SEGMENTS + 9);
+        let stretches = map.stretches(&script, script.len());
+        assert_eq!(stretches.len(), SEGMENTS + 1);
+        assert_eq!(stretches.last(), Some(&(SEGMENTS, None)));
+        // The same in longer numbers. What is behind the cut is of no file.
+        let map = read(1, 1, json!("iggggggggggAACA,".repeat(MAPPINGS / 16 + 1))).unwrap();
+        let stretches = map.stretches(&script, script.len());
+        assert_eq!(stretches.last(), Some(&(MAPPINGS / 16, None)));
+    }
+
+    /// A name can have a public address when a page loads its script and one inside of the
+    /// network of the user when the map is asked for.
+    #[tokio::test]
+    async fn a_map_inside_of_the_network_of_the_user_is_not_fetched() {
+        let second = Duration::from_secs(1);
+        let (moved, _open) = serve_parts(
+            &["HTTP/1.1 302 Found\r\nlocation: http://10.0.0.1/a.map\r\ncontent-length: 0\r\n\r\n"],
+            Duration::ZERO,
+        );
+        fence::acquire_fence();
+        let first = fetch_map("http://10.0.0.1/reboot", second, None).await;
+        let next = fetch_map(&moved, second, None).await;
+        fence::release_fence();
+        assert!(first.is_err_and(|error| error.starts_with("fence active")));
+        assert!(next.is_err_and(|error| error.ends_with(": 302")));
+    }
+
+    #[tokio::test]
+    async fn a_scan_follows_a_redirect_of_a_map_and_none_to_an_address_that_deletes() {
+        let answer = |to: &str| {
+            let head = "HTTP/1.1 302 Found\r\nconnection: close\r\ncontent-length: 0\r\nlocation:";
+            format!("{head} {to}\r\n\r\n")
+        };
+        for (to, body) in [
+            ("/maps/a.map", Ok("{}".to_owned())),
+            ("/users/7/delete", Err(true)),
+        ] {
+            let url = serve_each(vec![
+                answer(to),
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_owned(),
+            ]);
+            let map = fetch_map(&url, Duration::from_secs(1), Some(9)).await;
+            assert_eq!(map.map_err(|error| error.ends_with(": 302")), body, "{to}");
+        }
     }
 
     #[tokio::test]

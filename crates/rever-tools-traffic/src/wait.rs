@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rever_core::traffic::{ListFilter, MAX_ENTRIES, StoredRequest};
+use rever_core::traffic::{ListFilter, MAX_ENTRIES, Source, StoredRequest};
 use rever_tools_api::tool::{TabInfo, TabOwner, ToolContext, ToolDef};
 use rever_tools_api::utils::ToolResult;
 use serde_json::json;
@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::args::{Args, prop, schema, tab_prop};
 use crate::held;
-use crate::traffic::{resolve_tab, to_summary};
+use crate::traffic::{operations, resolve_tab, to_summary};
 use crate::{ok_pretty, store};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -160,12 +160,10 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
             renewed = Some(Instant::now());
             keep_running(ctx, named, selected).await;
         }
-        // The guard is dropped before the sleep: it cannot be held across an await.
         // Agent tabs are read on every poll: a popup a click opened counts too.
         let tabs = own_tabs(ctx, named, selected).await;
         let left = {
-            let store = store(ctx);
-            let arrived = store.list(&ListFilter {
+            let arrived = store(ctx).snapshot(&ListFilter {
                 since: Some(since),
                 // The whole live ring.
                 limit: Some(MAX_ENTRIES),
@@ -180,7 +178,7 @@ async fn wait_for_request(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResu
                 return ok_pretty(&json!({
                     "matched": true,
                     "waitedMs": waited_ms(),
-                    "request": to_summary(&held::for_caller(entry)),
+                    "request": to_summary(&held::for_caller(entry), &operations(ctx, Source::Live, named)),
                 }));
             }
             let left = timeout.saturating_sub(start.elapsed());

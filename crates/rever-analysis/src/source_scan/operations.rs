@@ -174,6 +174,7 @@ pub fn named_operations(
                 url: format!("{url} {name}"),
                 script: script.to_owned(),
                 line: body[..start].matches('\n').count() + 1,
+                at: Some(start),
                 ..SourceEndpoint::default()
             });
         }

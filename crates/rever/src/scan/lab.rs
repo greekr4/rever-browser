@@ -31,8 +31,8 @@ use rever_tools_http::{
 use serde_json::{Value, json};
 
 use super::{
-    CapturedRequest, Probe, ScanAction, ScanRun, api_endpoints, probe_candidate, probe_fired,
-    probe_plan, probes::run_probes,
+    CapturedRequest, Probe, ScanAction, ScanRun, api_endpoints, probe_fired, probe_plan,
+    probes::{probe_candidate, run_probes},
 };
 
 /// Where the lab listens. `REVER_LAB_PORT` names an instance server.py runs on

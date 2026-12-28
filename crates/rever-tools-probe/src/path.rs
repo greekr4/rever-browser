@@ -11,7 +11,7 @@ use rever_core::sweep::{ABSENT_MARKER, WORDLIST as DEFAULT_WORDLIST};
 use rever_scope::scope::scope_block_for_url;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{build_request_spec, restore_marker, send};
+use rever_tools_http::{build_request_spec, count_answer_of_page, restore_marker, send};
 use serde_json::{Value, json};
 
 use crate::args::{strings, text, validate};
@@ -176,25 +176,34 @@ async fn sweep(
 /// answer.
 async fn fetch_status(ctx: &ToolContext, url: &str) -> Result<u64, String> {
     let expr = format!(
-        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});await r.arrayBuffer();return r.status}}catch(e){{return 0}}}})()",
+        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});await r.arrayBuffer();return r.status}}catch(e){{return null}}}})()",
         json_str(url)
     );
     let value = ctx.browser.evaluate(&expr).await?;
-    Ok(value.as_u64().unwrap_or(0))
+    Ok(status_of(&value))
 }
 
 /// `fetch` in the page returning `{status, length, ct}`. `Err` when the page gave no answer.
 async fn fetch_probe(ctx: &ToolContext, url: &str) -> Result<(u64, u64, String), String> {
     let expr = format!(
-        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});const buf=await r.arrayBuffer();return {{status:r.status,length:buf.byteLength,ct:r.headers.get('content-type')||''}}}}catch(e){{return {{status:0,length:0,ct:''}}}}}})()",
+        "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});const buf=await r.arrayBuffer();return {{status:r.status,length:buf.byteLength,ct:r.headers.get('content-type')||''}}}}catch(e){{return null}}}})()",
         json_str(url)
     );
     let value = ctx.browser.evaluate(&expr).await?;
     Ok((
-        value["status"].as_u64().unwrap_or(0),
+        status_of(&value["status"]),
         value["length"].as_u64().unwrap_or(0),
         value["ct"].as_str().unwrap_or_default().to_owned(),
     ))
+}
+
+/// The status that a `fetch` of the page got, 0 when it failed. Counts the answer.
+fn status_of(status: &Value) -> u64 {
+    let status = status
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    count_answer_of_page(status);
+    status.unwrap_or(0).into()
 }
 
 /// `JSON.stringify(s)` for embedding a string literal in an evaluated expression.

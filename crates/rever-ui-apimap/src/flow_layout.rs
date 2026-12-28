@@ -7,6 +7,8 @@ pub struct Leaf {
     pub host: String,
     pub method: String,
     pub path: String,
+    /// what its calls do, where the address takes many operations
+    pub operation: String,
     pub count: usize,
     /// calls per status code
     pub status_counts: Vec<(u16, usize)>,
@@ -308,7 +310,12 @@ pub fn layout(leaves: &[Leaf], width: f32, height: f32) -> FlowLayout {
         for (chunk, more) in chunks {
             let key = match (more, chunk[0].1) {
                 (true, _) => format!("m:{}", hosts[g].key),
-                (false, l) => format!("r:{} {}{}", l.method, l.host, l.path),
+                (false, l) if l.operation.is_empty() => {
+                    format!("r:{} {}{}", l.method, l.host, l.path)
+                }
+                (false, l) => {
+                    format!("r:{} {}{} {}", l.method, l.host, l.path, l.operation)
+                }
             };
             let mut flow = Vec::new();
             for (_, l) in chunk {
@@ -555,6 +562,7 @@ mod tests {
             host: host.to_string(),
             method: "GET".to_string(),
             path: path.to_string(),
+            operation: String::new(),
             count,
             status_counts: status_counts.to_vec(),
         }
@@ -604,6 +612,16 @@ mod tests {
                 "{what} overlap: {pair:?}"
             );
         }
+    }
+
+    #[test]
+    fn each_operation_of_an_address_has_a_row_key_of_its_own() {
+        let ok = [(200, 1)];
+        let mut leaves = vec![leaf(0, "h", "/gql", 1, &ok), leaf(1, "h", "/gql", 1, &ok)];
+        leaves[1].operation = "Live".into();
+        let keys = layout(&leaves, 1020.0, 288.0).rows.into_iter();
+        let keys: Vec<String> = keys.map(|row| row.key).collect();
+        assert_eq!(keys, ["r:GET h/gql", "r:GET h/gql Live"]);
     }
 
     #[test]

@@ -531,7 +531,7 @@ fn json_of(text: &str) -> Option<Value> {
 }
 
 /// The name and the text of each part of a multipart form that is no file.
-fn upload_values(body: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn upload_values(body: &str) -> impl Iterator<Item = (&str, &str)> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?im)^content-disposition:[^\r\n]*;\s*name="([^"\r\n]+)"\s*$"#)
             .expect("constant pattern")

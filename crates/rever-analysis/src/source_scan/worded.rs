@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Rows, SeenCall, SourceEndpoint, UNKNOWN_METHOD, refill};
+use super::{Rows, SeenCall, SourceEndpoint, UNKNOWN_METHOD, refill, spend};
 use crate::endpoint_template::is_file_address;
 
 /// Texts that are read, and addresses that are found.
@@ -89,6 +89,9 @@ impl<'a> Words<'a> {
         for (word, rests) in rests {
             let mut folders: BTreeMap<(&str, &str), Vec<(&'a str, &'a str)>> = BTreeMap::new();
             for one in seen {
+                if !spend(rests.len()) {
+                    break;
+                }
                 for rest in &rests {
                     let folder = one.path.strip_suffix(rest);
                     if let Some(folder) = folder.filter(|folder| folder.ends_with('/')) {
@@ -263,7 +266,7 @@ pub(super) fn worded_files(scripts: &[(&str, &str)], loaded: &HashSet<String>) -
         Some((url.origin().ascii_serialization(), url.path().to_owned()))
     };
     let files: Vec<(String, String)> = loaded.iter().filter_map(|url| of(url)).collect();
-    let mut out: Vec<String> = Vec::new();
+    let (mut out, mut met) = (Vec::new(), HashSet::new());
     for more in ["", ".js"] {
         let seen: Vec<SeenCall> = files
             .iter()
@@ -279,7 +282,7 @@ pub(super) fn worded_files(scripts: &[(&str, &str)], loaded: &HashSet<String>) -
         let words = Words::of(&texts, &seen);
         for text in &texts {
             let url = words.address(text).map(|url| format!("{url}{more}"));
-            if let Some(url) = url.filter(|url| !loaded.contains(url) && !out.contains(url)) {
+            if let Some(url) = url.filter(|url| !loaded.contains(url) && met.insert(url.clone())) {
                 out.push(url);
             }
         }

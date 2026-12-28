@@ -226,6 +226,14 @@ impl<'a> Watch<'a> {
         })
     }
 
+    /// How many requests the page sent since the action that have no whole answer now: its
+    /// calls, and scripts, stylesheets and frames. One of the latter may be from the cache
+    /// ([`PART_LIMIT`]).
+    pub(crate) fn running(&self) -> (usize, usize) {
+        let state = self.ctx.browser.load_state(self.page);
+        state.map_or((0, 0), |state| self.unanswered(&state))
+    }
+
     /// Follow the tab the action opened, if the app selected one since `before`.
     pub(crate) async fn popup(&mut self, before: &Before) -> bool {
         let tabs = self.ctx.browser.tabs().await.unwrap_or_default();
@@ -609,6 +617,63 @@ mod tests {
             completed_at: Some(started_at),
             tab_id: Some(7),
             ..RequestPatch::default()
+        }
+    }
+
+    /// A click whose call still waits for its answer: the page shows nothing new, and the
+    /// agent has to hear that it may still come.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_did_not_change_yet_is_told_from_one_that_did_not_react() {
+        use rever_tools_api::caller::{AgentId, as_external_agent};
+        use rever_tools_api::tool::{TabAgent, TabOwner};
+        let shop = || {
+            let mut page = page("shop");
+            for i in 0..40 {
+                let id = format!("t{i}");
+                let inside = page["nodes"][0]["childIds"].as_array_mut().unwrap();
+                inside.push(json!(id));
+                let name = format!("Product number {i}");
+                let nodes = page["nodes"].as_array_mut().unwrap();
+                nodes.push(json!({ "nodeId": id, "role": { "value": "StaticText" }, "name": { "value": name } }));
+            }
+            page
+        };
+        let sent = vec![(0, idle(), shop()), (20, calls_sent(1), shop())];
+        for (story, running) in [(sent, true), (vec![(0, idle(), shop())], false)] {
+            let (browser, ctx) = told(story).await;
+            {
+                let mut tabs = browser.tabs.lock().unwrap();
+                tabs[0].opened_by = TabOwner::Agent;
+                tabs[0].agent = Some(TabAgent {
+                    label: "claude".to_owned(),
+                    gone: false,
+                    mine: true,
+                });
+            }
+            let tab = Tab {
+                key: TabKey::Number(1),
+                number: 1,
+                browser: ctx.browser.clone(),
+                whole: false,
+            };
+            let before = Before::now(ctx.browser.as_ref(), Some(tab.key)).await;
+            let answer = || async {
+                let answer = crate::browser::snapshot_after_in(
+                    &ctx,
+                    Some(&tab),
+                    &before,
+                    Expect::STEP,
+                    "clicked r1",
+                );
+                let agent = AgentId::from_wire(Some("pid:1:1"));
+                as_external_agent(agent, answer).await.unwrap()
+            };
+            answer().await;
+            *browser.acted.lock().unwrap() = Some(Instant::now());
+            let text = answer().await;
+            assert!(text.contains(crate::short_answer::NOTHING), "{text}");
+            let note = "[1 request(s) of this action had not finished when the page was read";
+            assert_eq!(text.contains(note), running, "{text}");
         }
     }
 

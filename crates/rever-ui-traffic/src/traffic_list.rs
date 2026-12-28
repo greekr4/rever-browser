@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Rgba,
-    Window, div, point, prelude::*, px, rgba, uniform_list,
+    Stateful, Window, div, point, prelude::*, px, rgba, uniform_list,
 };
 use rever_core::traffic::{ListFilter, StoredRequest, TrafficStore, is_static_request};
 use rever_ui_kit::i18n::Lang;
@@ -28,6 +28,8 @@ use crate::ui::{
 pub const QUICK_TYPES: [&str; 4] = ["XHR", "Fetch", "Document", "Script"];
 /// The row height the React list virtualizes with.
 const ROW_HEIGHT: f32 = 27.0;
+/// Operations of a batch that its tooltip names.
+const HINT: usize = 12;
 
 /// `, status: 200` for the prompts; nothing while the status is missing or zero.
 pub(crate) fn status_suffix(status: Option<u16>) -> String {
@@ -75,6 +77,10 @@ pub fn filter_entries<'a>(
             query.is_empty()
                 || entry.url.to_lowercase().contains(&query)
                 || entry.method.to_lowercase().contains(&query)
+                || {
+                    let mut names = entry.operations.iter();
+                    names.any(|name| name.to_lowercase().contains(&query))
+                }
         })
         .collect()
 }
@@ -169,17 +175,24 @@ pub fn sync(state: &mut TrafficState, store: &TrafficStore) {
     // The store decides what stays: a socket that is open outlives newer rows there.
     state.order.retain(|id| store.get(id).is_some());
     state.entries.retain(|id, _| store.get(id).is_some());
+    // By all rows: a word of `action` is a name once another call has it too.
+    state.shown.learn(live.iter().copied());
     for stored in live.into_iter().rev() {
         let events = pending_events(stored, state.entries.get(&stored.request_id));
-        if events.is_empty() {
-            continue;
-        }
+        let changed = !events.is_empty();
         for event in events {
             state.apply_event(event);
         }
+        let Some(entry) = state.entries.get_mut(&stored.request_id) else {
+            continue;
+        };
         // Again with the answer: only that tells a download from a page.
-        if let Some(entry) = state.entries.get_mut(&stored.request_id) {
+        if changed {
             entry.is_static = is_static_request(stored);
+        }
+        let names = state.shown.names(stored);
+        if entry.operations != names {
+            entry.operations = names.to_vec();
         }
     }
 }
@@ -513,16 +526,7 @@ impl TrafficList {
                     .child(status),
             )
             .child(cell(90.0).child(div().opacity(0.7).child(entry.resource_type.clone())))
-            .child(
-                div()
-                    .id(("traffic-url", index))
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(8.0))
-                    .truncate()
-                    .tooltip(tooltip(entry.url.clone(), t))
-                    .child(entry.url.clone()),
-            )
+            .child(url_cell(index, entry, t))
             .child(cell(82.0).flex().justify_end().child(size))
             .child(
                 div()
@@ -610,6 +614,63 @@ impl TrafficList {
                 ),
             )
     }
+}
+
+/// The address, behind the operation of the call where it takes many: the operation
+/// stays when the address is cut.
+fn url_cell(index: usize, entry: &TrafficEntry, t: &Tokens) -> Stateful<Div> {
+    let cell = div()
+        .id(("traffic-url", index))
+        .flex_1()
+        .min_w_0()
+        .px(px(8.0));
+    let Some((name, more)) = entry.operations.split_first() else {
+        return cell
+            .truncate()
+            .tooltip(tooltip(entry.url.clone(), t))
+            .child(entry.url.clone());
+    };
+    cell.flex()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .tooltip(tooltip(operations_hint(entry), t))
+        .child(
+            div()
+                .debug_selector(|| format!("traffic-operation-{index}"))
+                .min_w_0()
+                .truncate()
+                .child(name.clone()),
+        )
+        .when(!more.is_empty(), |cell| {
+            cell.child(
+                div()
+                    .flex_none()
+                    .ml(px(6.0))
+                    .text_color(t.theme.text_dim)
+                    .child(format!("+{}", more.len())),
+            )
+        })
+        .child(
+            div()
+                .debug_selector(|| format!("traffic-address-{index}"))
+                .flex_1()
+                .min_w_0()
+                .ml(px(10.0))
+                .truncate()
+                .text_color(t.theme.text_dim)
+                .child(entry.url.clone()),
+        )
+}
+
+/// Every operation of a batch in a line of its own, up to twelve, and the whole address.
+fn operations_hint(entry: &TrafficEntry) -> String {
+    let mut lines: Vec<&str> = entry.operations.iter().map(String::as_str).collect();
+    if lines.len() > HINT {
+        lines.truncate(HINT);
+        lines.push("…");
+    }
+    lines.push(&entry.url);
+    lines.join("\n")
 }
 
 impl Render for TrafficList {
@@ -1327,6 +1388,90 @@ mod tests {
         assert_eq!(t.visible(), ["js"]);
         t.cx.simulate_keystrokes("cmd-a backspace");
         assert_eq!(t.visible(), ["doc", "api", "js"]);
+    }
+
+    #[gpui::test]
+    fn a_row_shows_what_its_call_does_and_the_search_finds_it(cx: &mut TestAppContext) {
+        let mut t = open(&FOUR[..1], cx);
+        let posted = |id: &str, body: &str| RequestPatch {
+            method: Some("POST".into()),
+            request_post_data: Some(body.into()),
+            ..capture(id, "https://gql.test/gql", "Fetch")
+        };
+        let batch = r#"[{"operationName":"ChannelShell"},{"operationName":"StreamMeta"}]"#;
+        {
+            let mut store = t.store.lock().unwrap();
+            store.upsert(posted("batch", batch), 10);
+            store.upsert(posted("one", r#"{"operationName":"UseLive"}"#), 11);
+        }
+        t.list.update(t.cx, |list, cx| list.refresh(cx));
+        t.cx.run_until_parked();
+        assert_eq!(t.visible(), ["doc", "batch", "one"]);
+        assert!(t.cx.debug_bounds("traffic-operation-0").is_none());
+        let name = t.cx.debug_bounds("traffic-operation-1").unwrap();
+        let address = t.cx.debug_bounds("traffic-address-1").unwrap();
+        assert!(name.size.width > px(0.0) && name.right() < address.left());
+        // Any operation of a batch, not only the one its row shows.
+        t.click("traffic-search");
+        t.cx.simulate_input("streammeta");
+        assert_eq!(t.visible(), ["batch"]);
+    }
+
+    #[test]
+    fn a_word_of_an_action_is_shown_on_every_row_once_it_comes_again() {
+        let mut store = TrafficStore::default();
+        let mut state = TrafficState::default();
+        let mut send = |id: &str, word: &str| {
+            let patch = RequestPatch {
+                method: Some("POST".into()),
+                request_post_data: Some(format!("action={word}")),
+                ..capture(id, "https://a.test/v1/looks", "Fetch")
+            };
+            store.upsert(patch, 1);
+            sync(&mut state, &store);
+            let rows = state.order.iter().map(|id| &state.entries[id]);
+            rows.map(|row| row.operations.join("+")).collect::<Vec<_>>()
+        };
+        assert_eq!(send("1", "approve"), [""]);
+        assert_eq!(send("2", "approve"), ["approve", "approve"]);
+        assert_eq!(send("3", "reject"), ["approve", "approve", "reject"]);
+    }
+
+    #[test]
+    fn a_word_that_is_shown_stays_until_the_traffic_is_cleared() {
+        fn send(state: &mut TrafficState, store: &mut TrafficStore, words: &[&str]) -> String {
+            for (at, word) in words.iter().enumerate() {
+                let id = format!("{at} of {}", words.len());
+                let patch = RequestPatch {
+                    method: Some("POST".into()),
+                    request_post_data: Some(format!("action={word}")),
+                    ..capture(&id, "https://a.test/v1/looks", "Fetch")
+                };
+                store.upsert(patch, 1);
+                sync(state, store);
+            }
+            let rows = state.order.iter().map(|id| &state.entries[id]);
+            let names: Vec<String> = rows.map(|row| row.operations.join("+")).collect();
+            names.join(" ")
+        }
+        let (mut state, mut store) = (TrafficState::default(), TrafficStore::default());
+        let words = ["red-hat", "red-hat", "old-hat", "big-hat", "wool-hat"];
+        assert_eq!(send(&mut state, &mut store, &words), words.join(" "));
+        state.clear();
+        store.clear();
+        assert_eq!(send(&mut state, &mut store, &words[1..3]), " ");
+    }
+
+    #[test]
+    fn a_hint_names_every_operation_and_then_the_address() {
+        let named = |n: usize| TrafficEntry {
+            url: "https://a.test/gql".into(),
+            operations: (0..n).map(|at| format!("Op{at}")).collect(),
+            ..TrafficEntry::default()
+        };
+        assert_eq!(operations_hint(&named(2)), "Op0\nOp1\nhttps://a.test/gql");
+        let long = operations_hint(&named(100));
+        assert!(long.ends_with("Op11\n…\nhttps://a.test/gql"), "{long}");
     }
 
     #[gpui::test]
