@@ -275,8 +275,7 @@ fn a_call_the_traffic_has_is_not_one_that_only_a_script_names() {
         url: url.to_owned(),
         script: page("app.js?key=AKIAIOSFODNN7EXAMPLE"),
         line: 1,
-        commented: false,
-        seen: false,
+        ..Default::default()
     };
     // Twice, as from a script that was read again.
     for _ in 0..2 {
@@ -1054,8 +1053,7 @@ fn every_kind_of_call_the_report_counts_is_known_to_the_analysts() {
             url: format!("/{path}"),
             script: page("app.js"),
             line: 1,
-            commented: false,
-            seen: false,
+            ..Default::default()
         },
     );
     let answers = Answers {

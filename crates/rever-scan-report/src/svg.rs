@@ -36,6 +36,8 @@ pub(crate) fn map(
             host: e.host.clone(),
             method: e.method.clone(),
             path: e.path.clone(),
+            operation: String::new(),
+            endpoint: id,
             count: e.calls,
             statuses: e.statuses.clone(),
         })

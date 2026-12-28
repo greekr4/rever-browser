@@ -35,6 +35,7 @@ pub(crate) fn def(name: &str, description: &str, text: &str) -> ToolDef {
                     "type": "string",
                 },
                 "text": { "type": "string", "description": text },
+                "whole": crate::browser::whole_arg(),
                 "tab": tab_ref_schema("Tab the ref belongs to, by its browser_tabs index or id like t3 (default: the selected tab)"),
             }),
             &["text"],
@@ -76,6 +77,7 @@ pub(crate) async fn commit(
     let (refused, into) = match target {
         (Some(r), None) => {
             let snapshotter = snapshotter_for(ctx, tab.as_ref().map(|tab| tab.number));
+            snapshotter.ref_to_use(browser.as_ref(), r).await?;
             let refused = snapshotter
                 .insert_text_ref(browser.as_ref(), r, insert)
                 .await?;

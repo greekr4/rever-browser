@@ -479,7 +479,7 @@ impl Tool for SsrfProbe {
                 json!({ "sent": false, "note": "no parameter slot to inject." })
             } else {
                 json!({
-                    "sent": true,
+                    "sent": sent > 0,
                     "requests": sent,
                     "confirmedTarget": confirmed.map(|(t, _)| t),
                     "signal": confirmed.map(|(_, s)| describe(s)),

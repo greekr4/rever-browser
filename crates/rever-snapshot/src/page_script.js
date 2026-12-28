@@ -21,9 +21,9 @@ function (command, arg, taken) {
     // crossFrames: the <iframe> elements of another origin the last capture met, by
     // id. The script cannot read their documents; the engine goes into them by element.
     // edited: fields whose text was changed since the page got their last `change`, with
-    // the text of that time. typed: by field, the text an agent put there last and whether
-    // the field had one before the first. pressed, keyed: the press and the Enter key that
-    // wait for their second half. before: what had the focus before the last press.
+    // the text of that time. typed: by field, the text an agent put there last and the one
+    // before its first. pressed, keyed: the press and the Enter key that wait for their
+    // second half. before: what had the focus before the last press.
     // errors: what the scripts of the page threw and nobody caught, the newest 20.
     state = {
       ids: new WeakMap(), next: 1, last: null, refs: new Map(), crossFrames: new Map(),
@@ -228,9 +228,9 @@ function (command, arg, taken) {
   }
 
   // Whether `node` is `el` or in it, also in a component or a frame of `el`.
+  const outward = (p) => p.assignedSlot || its(p).parentNode || p.host || (p !== document && p.defaultView && p.defaultView.frameElement)
   const isInside = (node, el) => {
-    const up = (p) => p.assignedSlot || its(p).parentNode || p.host || (p !== document && p.defaultView && p.defaultView.frameElement)
-    for (let p = node; p; p = up(p)) if (p === el) return true
+    for (let p = node; p; p = outward(p)) if (p === el) return true
     return false
   }
 
@@ -545,7 +545,9 @@ function (command, arg, taken) {
   const SCROLLING_OVERFLOW = new Set(['auto', 'scroll', 'overlay'])
   const PRESERVES_SPACE = /^(pre|pre-wrap|break-spaces)$/
 
-  function capture(opts) {
+  // With `only`, an element or a document, it reads the nodes of that alone and leaves the
+  // refs as they are.
+  function capture(opts, only) {
     maskSecrets = !!opts.maskSecrets
     const strings = []
     const stringIndex = new Map()
@@ -696,6 +698,18 @@ function (command, arg, taken) {
         if (control) describe(control, 'INPUT', role, node)
         else if (shown && !quiet) describe(el, tag, role, node)
         else node.ignored = true
+        // What an agent typed makes no other row of the one the field is in: rows are
+        // compared by the text before it.
+        const put = state.typed.get(control || el)
+        const now = node.value ? node.value.value : ''
+        if (put && !secretKind(control || el) && sameText(put.text, now)) node.before = { value: put.first }
+        // A point in time stays the same however the page words it ("3 s ago"), but one of
+        // this minute may be a clock.
+        const when = tag === 'TIME' ? Date.parse(attr(el, 'datetime')) : NaN
+        if (when) {
+          node.before = { value: attr(el, 'datetime') }
+          node.moves = Math.abs(when - Date.now()) < 60000
+        }
         // Chrome leaves out a canvas that has neither a name nor fallback content.
         if (tag === 'CANVAS' && !node.name && !its(el).children.length && !/\S/.test(its(el).textContent || '')) {
           node.ignored = true
@@ -762,16 +776,18 @@ function (command, arg, taken) {
     }
 
     const nodes = [rootNode(document)]
-    if (document.documentElement) {
+    const top = !only ? document.documentElement : its(only).nodeType === 9 ? only.documentElement : only
+    if (top) {
       visit(
-        document.documentElement,
+        top,
         {
           ax: nodes, parentIdx: 0, path: null, count: { n: 0 }, offX: window.scrollX, offY: window.scrollY,
-          shadowDepth: 0, frameDepth: 0, cursor: '', layer: 0, main: true
+          shadowDepth: 0, frameDepth: 0, cursor: '', layer: 0, main: !only
         },
         nodes[0].childIds
       )
     }
+    if (only) return nodes
 
     const rows = layers.length + 1
     for (let i = 0; i < layers.length; i++) lay.paintOrders.push(layers[i] * rows + i)
@@ -809,7 +825,8 @@ function (command, arg, taken) {
       meta: {
         url: String(location.href), title: String(document.title || ''),
         scrollX: window.scrollX, scrollY: window.scrollY,
-        innerWidth: window.innerWidth, innerHeight: window.innerHeight, errors: state.errors
+        innerWidth: window.innerWidth, innerHeight: window.innerHeight, errors: state.errors,
+        taken: state.taken
       },
       nodes: nodes,
       frames: frames,
@@ -1846,7 +1863,7 @@ function (command, arg, taken) {
   const textIn = (el) => String((el.value == null ? el.isContentEditable && its(el).textContent : el.value) || '')
   const noteTyped = (el, before) => {
     const was = state.typed.get(el)
-    state.typed.set(el, { text: textIn(el), had: was ? was.had : before !== '' })
+    state.typed.set(el, { text: textIn(el), first: was ? was.first : before })
   }
 
   // The page may write a text in another form, also when the field is left: 010-1234 for
@@ -1891,7 +1908,7 @@ function (command, arg, taken) {
         bare: form
           ? !inForm.buttons.length && !controls.some((control) => isButton(control, control.tagName.toUpperCase(), ''))
           : !outer && !beside.buttons.length,
-        filled: typed ? typed.had : text !== '',
+        filled: typed ? typed.first !== '' : text !== '',
         theirs: text !== '' && !(typed && sameText(typed.text, text)),
         named: normalize([nameOf(el, tag, roleOf(el, tag)), attr(el, 'placeholder'), attr(el, 'title')].join(' ')),
         around: cut(normalize(around.concat(heading ? contentName(heading) : '').join(' ')), 1500),
@@ -2160,6 +2177,12 @@ function (command, arg, taken) {
         return { ok: true }
       case 'secret':
         return { ok: secretKind(el) }
+      // What the row of the element says now, to be compared with what it said.
+      case 'look': {
+        let row = el
+        while (row && state.ids.get(row) !== a.value.row) row = outward(row)
+        return row ? { ok: capture(a.value.limits, row) } : { error: 'the element is in another row' }
+      }
       case 'scrollState':
         return { ok: { canScroll: el.scrollHeight > el.clientHeight, scrollTop: el.scrollTop } }
     }

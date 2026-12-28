@@ -80,11 +80,16 @@ pub(super) fn body_params(body: &str) -> Vec<String> {
     if body.starts_with("--") && body.contains("Content-Disposition: form-data") {
         return Vec::new();
     }
-    body.split('&')
-        .filter_map(|pair| pair.split('=').next())
-        .filter(|name| is_field_name(name))
-        .map(str::to_owned)
-        .collect()
+    let names = body.split('&').filter_map(|pair| pair.split('=').next());
+    let names = names.filter(|name| is_field_name(name));
+    each_once(names.map(str::to_owned).collect())
+}
+
+/// `?tag=a&tag=b` is one parameter, and a check of it goes by its name.
+fn each_once(mut names: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
 }
 
 /// Whether `name` can be the name of a form field: a token written with the
@@ -232,11 +237,12 @@ pub fn probes_for(
         let value = sent.iter().find(|(own, _)| own == name);
         leads_on(name, value.map_or("", |(_, value)| value))
     };
-    let query: Vec<String> = query_pairs(url)
+    let query = query_pairs(url)
         .into_iter()
         .filter(|(name, value)| !busts_cache(name, value))
         .map(|(name, _)| name)
         .collect();
+    let query = each_once(query);
     let form = body
         .filter(|_| probes_body(method))
         .map(body_params)
@@ -345,11 +351,8 @@ pub(super) struct Early {
     pub(super) running: bool,
 }
 
-/// The tool of each check, and the captured request that it starts from.
-pub(super) type Sources = Vec<(
-    &'static str,
-    Option<Arc<rever_core::traffic::StoredRequest>>,
-)>;
+/// Each check, and the captured request that it starts from.
+pub(super) type Sources = Vec<(Probe, Option<Arc<rever_core::traffic::StoredRequest>>)>;
 
 /// The probes of one scan while the app runs them: a thread sends them, and the scan takes
 /// what it found. Every scan has its own, so the outcomes of one never reach another.
@@ -402,9 +405,10 @@ impl ProbeRun {
 /// Runs the probes as tool calls, four at a time: a probe mostly waits on its
 /// socket. `done` hears of each probe as it ends, with its index in `probes`, how
 /// long it took and how many requests it sent. The outcomes come back in the
-/// order given. A check that found nothing while a request of it was held did not look
-/// at all of what it is for, so its outcome is the reason and not a clean result. Once
-/// `stop` is set no request goes out: the checks left and those cut short did not run.
+/// order given. A check that found nothing while a request of it was held or got no answer
+/// did not look at all of what it is for, so its outcome is the reason and not a clean
+/// result. Once `stop` is set no request goes out: the checks left and those cut short did
+/// not run.
 pub fn run_probes(
     probes: &[Probe],
     context: &Arc<rever_tools_api::tool::ToolContext>,
@@ -445,10 +449,9 @@ pub fn run_probes(
                     let outcome = match (outcome, rever_tools_http::take_held()) {
                         // Also a hit: a check compares answers, and one of them is missing.
                         (_, Some(held)) if held == rever_tools_http::STOPPED => Err(held),
-                        (Ok(result), Some(held))
-                            if probe_fired(&result) != Some(true) && !probe_candidate(&result) =>
-                        {
-                            Err(held)
+                        (Ok(result), held) if !says(probe.check, &result) => {
+                            let why = held.or_else(|| rever_tools_probe::unanswered_in(&result));
+                            why.map_or(Ok(result), Err)
                         }
                         (outcome, _) => outcome,
                     };
@@ -501,17 +504,13 @@ pub(super) fn answer_of(
     if result.is_error { Err(text) } else { Ok(text) }
 }
 
-/// Whether a probe's result says it fired: its JSON holds a `true`. `None` for a
-/// result that is not such a JSON (the tool refused, or failed). `ok` and `sent`
-/// say the tool ran. race_probe's `fired` says its burst was sent and not that a
-/// race was found: its verdict is `vulnerable`.
+/// Whether a probe's result says it fired ([`rever_tools_probe::fired`]). `None` for a
+/// result that is not such a JSON (the tool refused, or failed).
 pub fn probe_fired(result: &str) -> Option<bool> {
     let Value::Object(fields) = serde_json::from_str::<Value>(result).ok()? else {
         return None;
     };
-    Some(fields.iter().any(|(key, value)| {
-        *value == Value::Bool(true) && !matches!(key.as_str(), "ok" | "sent" | "fired")
-    }))
+    Some(rever_tools_probe::fired(&fields))
 }
 
 /// The address that a check of the whole site names in its `result`.
@@ -547,6 +546,20 @@ pub fn probe_candidate(result: &str) -> bool {
                     .any(|row| row.get("status").and_then(Value::as_str) == Some("candidate"))
             })
         })
+}
+
+/// Whether the `result` of a `check` is one to record: a hit or a candidate. A call that may
+/// be repeated succeeds each time: without a limit that a burst got past there is no race to
+/// report.
+pub(super) fn says(check: &str, result: &str) -> bool {
+    probe_fired(result) == Some(true) || check != "race" && probe_candidate(result)
+}
+
+/// Whether the site did not answer all requests of a check that found nothing.
+pub(super) fn is_silent(outcome: &Result<String, String>) -> bool {
+    outcome
+        .as_ref()
+        .is_err_and(|why| rever_tools_probe::is_unanswered(why))
 }
 
 /// A jwt_probe result as one result for each kind of token in it, with that kind and the
@@ -715,6 +728,162 @@ mod tests {
                 missed.starts_with(rever_scope::own_send::NOT_SENT),
                 "{tool}: {missed}"
             );
+        }
+    }
+
+    /// The site was away while the checks ran. None of them is clean, and one line says so.
+    #[test]
+    fn checks_that_the_site_did_not_answer_are_one_line_of_the_report() {
+        use rever_core::traffic::{RequestPatch, TrafficStore};
+        use rever_ui_kit::i18n::Lang;
+
+        let _serial = crate::intercept::fence_serial();
+        let mut store = TrafficStore::default();
+        let request = RequestPatch {
+            request_id: "r".to_owned(),
+            // Nobody listens on port 1.
+            url: Some("http://127.0.0.1:1/search?q=a&t=k3yOfTheUser".to_owned()),
+            method: Some("GET".to_owned()),
+            ..Default::default()
+        };
+        store.upsert(request, 1);
+        let context = Arc::new(ToolContext::new(
+            Arc::new(Mutex::new(store)),
+            Arc::new(rever_tools_api::tool::NoBrowser),
+            std::env::temp_dir(),
+        ));
+        let checks = [
+            ("cmdi", "cmd_probe"),
+            ("crlf", "crlf_test"),
+            ("nosqli", "nosqli_probe"),
+            ("sqli", "sqli_probe"),
+            ("xss", "payload_probe"),
+        ];
+        let endpoint = "GET http://127.0.0.1:1/search?q=a&t=k3yOfTheUser";
+        let probes = checks.map(|(check, tool)| Probe {
+            endpoint: endpoint.to_owned(),
+            tool,
+            args: json!({ "requestId": "r", "param": "q" }),
+            check,
+            severity: "high",
+        });
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            rever_tools_probe::register(&mut registry);
+            registry
+        };
+        let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        assert!(outcomes.iter().all(is_silent), "{outcomes:?}");
+
+        let mut scan = ScanRun::new("http://127.0.0.1:1/", 1, "full");
+        scan.probe_checks = checks.map(|(check, _)| check).to_vec();
+        scan.probe_params = vec![Some("q".to_owned()); checks.len()];
+        scan.probe_plan = vec![ProbePlan {
+            endpoint: endpoint.to_owned(),
+            indices: (0..checks.len()).collect(),
+            judged: false,
+        }];
+        scan.phase = Phase::Probing;
+        scan.set_probe_outcomes(outcomes);
+        let line = "Not checked, since the site did not answer all requests: 5 (cmdi GET /search q, crlf GET /search q, nosqli GET /search q, sqli GET /search q, xss GET /search q). It refused the connection. No finding there does not mean that the place is safe.";
+        assert_eq!(scan.notes(Lang::En), [line]);
+        let korean = scan.notes(Lang::Ko);
+        assert!(
+            korean.len() == 1
+                && korean[0].contains("점검이 5개")
+                && korean[0].contains("연결을 거부했습니다"),
+            "{korean:?}"
+        );
+        scan.set_report(Ok("# Findings".to_owned()), Lang::En);
+        assert!(
+            scan.report.starts_with(&format!("> {line}\n")),
+            "{}",
+            scan.report
+        );
+    }
+
+    #[test]
+    fn each_reason_for_no_answer_has_a_sentence_of_its_own() {
+        let sentences = [
+            "호스트 이름을 찾지 못했습니다.",
+            "사이트가 연결을 거부했습니다.",
+            "제한 시간 안에 응답이 오지 않았습니다.",
+            "연결이 끊겼습니다.",
+            "HTTP 429나 502나 503이나 504로 응답했습니다.",
+            "리디렉션이 끝나지 않았습니다.",
+        ];
+        let mut scan = ScanRun::new("http://127.0.0.1:1/", 1, "full");
+        for (why, sentence) in rever_tools_http::SILENCE.into_iter().zip(sentences) {
+            let why = format!("Could not tell: 1 of 1 requests had no answer ({why}).");
+            scan.silent = vec![("xss GET /s q".to_owned(), why)];
+            let notes = scan.notes(rever_ui_kit::i18n::Lang::Ko);
+            let said = format!("점검이 1개 있습니다(xss GET /s q). {sentence} 그곳에");
+            assert!(notes[0].contains(&said), "{notes:?}");
+        }
+    }
+
+    /// A check that says what it is told.
+    struct Says;
+
+    impl Tool for Says {
+        fn def(&self) -> ToolDef {
+            ToolDef::new("sqli_probe", "Says it.", json!({ "type": "object" }))
+        }
+
+        fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move { ok(args.to_string()) })
+        }
+    }
+
+    #[test]
+    fn a_check_with_part_of_its_answers_is_not_clean_and_what_it_found_stays() {
+        let part = "1 of 2 requests had no answer (connection failed).";
+        let sign = json!([{ "status": "candidate" }]);
+        let rows = [
+            ("sqli", json!({ "vulnerable": false }), true),
+            (
+                "sqli",
+                json!({ "unanswered": part, "vulnerable": false }),
+                false,
+            ),
+            (
+                "sqli",
+                json!({ "unanswered": part, "vulnerable": true }),
+                true,
+            ),
+            (
+                "sqli",
+                json!({ "unanswered": part, "vulnerable": false, "findings": sign }),
+                true,
+            ),
+            // Nothing records what a race check only suspects.
+            (
+                "race",
+                json!({ "unanswered": part, "vulnerable": false, "findings": sign }),
+                false,
+            ),
+        ];
+        let probes = rows.clone().map(|(check, args, _)| Probe {
+            endpoint: "GET http://a.test/".to_owned(),
+            tool: "sqli_probe",
+            args,
+            check,
+            severity: "high",
+        });
+        let registry = || {
+            let mut registry = rever_tools_api::tool::ToolRegistry::default();
+            registry.register(Says);
+            registry
+        };
+        let context = Arc::new(ToolContext::for_tests());
+        let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        for ((check, says, stands), outcome) in rows.iter().zip(outcomes) {
+            let expected = if *stands {
+                Ok(says.to_string())
+            } else {
+                Err(part.to_owned())
+            };
+            assert_eq!(outcome, expected, "{check}");
         }
     }
 

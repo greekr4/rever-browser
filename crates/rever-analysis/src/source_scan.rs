@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+mod chunks;
 mod clients;
 mod declared;
 mod files;
@@ -33,7 +34,7 @@ mod wrapped;
 
 pub use clients::client_calls;
 pub use declared::{Templates, declared_routes};
-pub use files::{opened_files, pieces_not_loaded};
+pub use files::{Pieces, opened_files, pieces_not_loaded};
 pub use joined::joined_calls;
 pub use markup::markup_calls;
 pub use operations::named_operations;
@@ -61,6 +62,10 @@ pub struct SourceEndpoint {
     /// The scan saw this call in traffic, or with [`UNKNOWN_METHOD`] a call of its path.
     /// Set by the caller, which holds the traffic.
     pub seen: bool,
+    /// No page loaded that script: the scan fetched it itself. Set by the caller.
+    pub unloaded: bool,
+    /// The byte of that script where it stands, for a call that was read in a script.
+    pub at: Option<usize>,
 }
 
 /// A `const`, `let` or `var` that holds a URL or a path, e.g. `API_BASE`.
@@ -164,6 +169,12 @@ thread_local! {
 pub(crate) fn refill() {
     LEFT.set(STEPS);
     END.set(None);
+}
+
+/// Gives this thread's walk `steps` and `time`.
+fn budget(steps: usize, time: Duration) {
+    LEFT.set(steps);
+    END.set(Some(Instant::now() + time));
 }
 
 /// Takes `steps` from the pass. False when it has none left.
@@ -500,6 +511,7 @@ impl<'a> Rows<'a> {
             url,
             script: address.to_owned(),
             line: body[..at].matches('\n').count() + 1,
+            at: Some(at),
             ..SourceEndpoint::default()
         });
     }
@@ -1187,8 +1199,9 @@ fn endpoints(sources: &[Source], mut calls: Vec<Call>) -> Vec<SourceEndpoint> {
                 url: call.url.clone(),
                 script: src.url.to_owned(),
                 line: src.line(call.at),
+                at: Some(call.at),
                 commented,
-                seen: false,
+                ..SourceEndpoint::default()
             });
         }
     }
@@ -1373,8 +1386,7 @@ pub fn scan_sources(scripts: &[(&str, &str)]) -> SourceFindings {
 
 fn scan_within(scripts: &[(&str, &str)], steps: usize, time: Duration) -> SourceFindings {
     let p = &*PATTERNS;
-    LEFT.set(steps);
-    END.set(Some(Instant::now() + time));
+    budget(steps, time);
     // A script that the pass did not read to its end is left out.
     let sources: Vec<Source> = scripts
         .iter()

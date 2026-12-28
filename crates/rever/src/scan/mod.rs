@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{AgentEvent, AgentSession};
 use crate::scan_analysts::{Answers, add_calls, add_suspicions};
-use crate::scan_report::{scrub, seen_in, sent_calls};
+use crate::scan_report::{md_text, scrub, seen_in, sent_calls};
 
 mod activity;
 mod again;
@@ -52,6 +52,7 @@ mod leads;
 mod log;
 pub(crate) mod named;
 mod novelty;
+pub(crate) mod originals;
 mod own_site;
 mod press;
 mod probes;
@@ -76,7 +77,7 @@ pub use own_site::{asks_for_checks, explore_confirmed, is_own_site, is_real_site
 #[cfg(test)]
 pub(crate) use run_log::Scratch;
 
-use book::{Foreign, Held, LOADS, LetIn};
+use book::{Foreign, Held, LOADS, LetIn, names_note};
 use checks::{MACHINE_CHECKS, checklist_for, checklist_keeping};
 use endpoints::{
     KINDS_OF_ROWS, api_endpoints, calls_of, capture_note, captures_of, connected_hosts,
@@ -85,13 +86,13 @@ use endpoints::{
 };
 use leads::{Lead, SecondRound, Walked};
 use log::{
-    failed_checks, finding_saved, finding_title, machine_finding, shell_summary, short_tag,
-    tool_action,
+    check_name, failed_checks, finding_saved, finding_title, machine_finding, shell_summary,
+    short_tag, tool_action,
 };
 pub(crate) use press::{PressJob, Presser};
 use probes::{
     BODY_FIELD_CAP, Checks, Early, Probe, ProbePlan, ProbeRun, body_fields, by_token_kind,
-    found_at, probe_candidate, probe_confirmed, probe_fired, probe_plan, refused_paths,
+    found_at, is_silent, probe_confirmed, probe_fired, probe_plan, refused_paths, says,
 };
 use prompts::{
     PRESSED_LATER, PROBE_PROMPT, PROOF_RULE, SAVE_PROMPT, alt_tenant_prompt, auth_prompt,
@@ -109,6 +110,18 @@ const HELD_NEAR: &str = "A session tried something like this at the same call an
 /// What stands beside the sign of a check for foreign things when nobody can tell whether the
 /// thing is one ([`LetIn`]).
 const UNJUDGED: &str = "Not judged: before this check a session gave somebody a right to something of the first user, and the calls of the site do not say whether the second user has one to this. It is a weakness only when they have none.";
+
+/// Why the site did not answer, a sentence for each of [`rever_tools_http::SILENCE`].
+const SILENT: [&str; rever_tools_http::SILENCE.len()] = [
+    "scan.silent.noHost",
+    "scan.silent.refused",
+    "scan.silent.timedOut",
+    "scan.silent.failed",
+    "scan.silent.busy",
+    "scan.silent.redirects",
+];
+/// How many of the checks that it did not answer the report names.
+const SILENT_NAMED: usize = 10;
 
 /// Endpoints with the same unproven sign of one check that get a session.
 const SAME_SIGN: usize = 3;
@@ -1404,6 +1417,8 @@ pub struct ScanRun {
     /// The pieces of scripts that the scan fetched, and the scripts it looked for them in.
     pieces: std::collections::HashSet<String>,
     read_for_pieces: std::collections::HashSet<String>,
+    /// Those past the limit, which nobody read.
+    pieces_left: std::collections::HashSet<String>,
     /// The pages whose links a page showed at some time, not queued yet.
     seen_pages: Vec<String>,
     /// What this scan sent to the user's own site.
@@ -1425,6 +1440,8 @@ pub struct ScanRun {
     /// Probes that failed or were refused, and sessions that did not start or were stopped
     /// at their time cap.
     pub missed: usize,
+    /// The checks that the site did not answer, and what they said. Not in `missed`.
+    silent: Vec<(String, String)>,
     /// A worker's `revb` call could not start (exit 127): every model session is
     /// blind, so the report says the scan is incomplete instead of reading clean.
     tools_unavailable: bool,
@@ -1700,6 +1717,7 @@ impl ScanRun {
             files: Vec::new(),
             pieces: Default::default(),
             read_for_pieces: Default::default(),
+            pieces_left: Default::default(),
             seen_pages: Vec::new(),
             not_pressed: Vec::new(),
             kinds: Default::default(),
@@ -1716,6 +1734,7 @@ impl ScanRun {
             findings: 0,
             warnings: 0,
             missed: 0,
+            silent: Vec::new(),
             tools_unavailable: false,
             parallel: PARALLEL_SET.unwrap_or(MAX_PARALLEL),
             agents: *PARALLEL_SET,
@@ -3403,7 +3422,13 @@ impl ScanRun {
             .retain(|call| !seen_in(&seen, &call.method, &call.url));
         // The report shows where each call stands.
         for call in &mut answers.calls {
+            call.unloaded = self.site_calls.unloaded(&call.script);
             call.script = scrub(&call.script);
+        }
+        // The first place of a call is the one that stays.
+        answers.calls.sort_by_key(|call| call.unloaded);
+        if let Some(line) = self.site_calls.originals.news() {
+            self.note(line);
         }
         if answers.asked > 0 {
             self.note(answers.log_line(who));
@@ -3681,7 +3706,7 @@ impl ScanRun {
         let row_of = |probe: &Probe| rows.get(probe.args["requestId"].as_str()?).cloned();
         let sources = probes
             .iter()
-            .map(|probe| (probe.tool, row_of(probe)))
+            .map(|probe| (probe.clone(), row_of(probe)))
             .collect();
         match self.early.as_mut().filter(|early| early.running) {
             Some(early) => early.sources.extend(sources),
@@ -3744,9 +3769,17 @@ impl ScanRun {
         } in std::mem::take(&mut self.probe_plan)
         {
             for &at in &indices {
-                if let Some(Err(reason)) = outcomes.get(at) {
+                if let Some(outcome @ Err(reason)) = outcomes.get(at) {
                     let check = self.probe_checks.get(at).copied().unwrap_or("check");
                     failed.push((check, reason.chars().take(160).collect()));
+                    if is_silent(outcome) {
+                        let param = self.probe_params.get(at).and_then(Option::as_deref);
+                        let row = row_at(&self.probe_sources, at);
+                        let name = check_name(check, &endpoint, param, row);
+                        self.silent.push((name, reason.clone()));
+                    } else {
+                        self.missed += 1;
+                    }
                 }
             }
             let mut notes: Vec<String> = Vec::new();
@@ -3760,20 +3793,22 @@ impl ScanRun {
                 // record: a machine check has no model left to record it.
                 let hit = probe_fired(result) == Some(true);
                 let check = self.probe_checks.get(at).copied();
-                if !hit && (check == Some("race") || !probe_candidate(result)) {
-                    // A call that may be repeated succeeds each time: without a limit that a
-                    // burst got past there is no race to report.
+                if !says(check.unwrap_or_default(), result) {
                     continue;
                 }
-                if check == Some("jwt") && !self.token_is_new(&endpoint, result) {
+                // A check beside the sessions that stands for this one can have asked for
+                // another thing of its kind.
+                let asked = self.probe_sources.get(at);
+                let asked = asked.map_or_else(|| endpoint.clone(), |(of, _)| of.endpoint.clone());
+                if check == Some("jwt") && !self.token_is_new(&asked, result) {
                     continue;
                 }
-                let unjudged = check == Some("idor") && self.unjudged.contains(&endpoint);
+                let unjudged = check == Some("idor") && self.unjudged.contains(&asked);
                 let confirmed = hit && probe_confirmed(result) && !unjudged;
                 // A sign, and a session saw the site refuse it. It is told and no session looks
                 // again.
                 let param = self.probe_params.get(at).and_then(Option::as_deref);
-                let held = |check| self.held(&endpoint, check, param) == Held::Here;
+                let held = |check| self.held(&asked, check, param) == Held::Here;
                 let held = !confirmed && check.is_some_and(held);
                 notes.push(match unjudged {
                     true => format!("{result}\n{UNJUDGED}"),
@@ -3806,7 +3841,7 @@ impl ScanRun {
                         self.pending_machine_findings.len()
                     };
                     hits += usize::from(hit);
-                    let mut finding = self.finding_of(check, &endpoint, param, result);
+                    let mut finding = self.finding_of(check, &asked, param, result);
                     finding.request = request;
                     self.pending_machine_findings.insert(at, finding);
                 }
@@ -3839,7 +3874,6 @@ impl ScanRun {
         self.queue
             .extend(sessions.into_iter().map(|(_, endpoint)| Job::new(endpoint)));
         let (refused, why) = (failed.len(), failed_checks(&failed));
-        self.missed += refused;
         self.trace(format!(
             "probes: {fired} fired and {candidates} candidate on {told} endpoint(s); {refused} refused or failed. {why}"
         ));
@@ -5813,14 +5847,24 @@ impl ScanRun {
         for (at, probe) in early.probes.iter().enumerate() {
             known.entry(what(probe)).or_default().push(at);
         }
+        let first = |probe| known.get(&what(probe))?.first().copied();
+        let first: Vec<Option<usize>> = probes.iter().map(first).collect();
         let mut said = Vec::new();
-        for probe in probes {
-            let same = known.get(&what(probe)).map_or(&[][..], Vec::as_slice);
-            let first = same.first().and_then(|at| early.outcomes.get(*at)).cloned();
-            if first.is_some() {
-                early.asked_again.extend(same.first());
+        for (at, first) in first.into_iter().enumerate() {
+            let outcome = first.and_then(|first| early.outcomes.get(first)).cloned();
+            if outcome.is_some() {
+                early.asked_again.extend(first);
             }
-            said.push(first);
+            // The site may answer by now. These only read, so it is asked once more.
+            let outcome = outcome.filter(|outcome| !is_silent(outcome));
+            // A finding names what the check asked for, with the request it started from.
+            if outcome.is_some()
+                && let Some(source) = first.and_then(|first| early.sources.get(first))
+                && let Some(own) = self.probe_sources.get_mut(at)
+            {
+                own.clone_from(source);
+            }
+            said.push(outcome);
         }
         self.early = Some(early);
         said
@@ -5836,17 +5880,31 @@ impl ScanRun {
         let sources = std::mem::take(&mut early.sources);
         let (probes, again) = (early.probes.clone(), early.asked_again.clone());
         for (at, (probe, outcome)) in probes.iter().zip(outcomes).enumerate() {
-            let Ok(result) = outcome else { continue };
-            let hit = probe_fired(&result) == Some(true);
-            let says = hit || probe.check != "race" && probe_candidate(&result);
-            if !says || again.contains(&at) {
+            if again.contains(&at) {
                 continue;
             }
+            let param = probe.args["param"].as_str();
+            let silent = is_silent(&outcome);
+            let result = match outcome {
+                Err(why) if silent => {
+                    let row = row_at(&sources, at);
+                    let name = check_name(probe.check, &probe.endpoint, param, row);
+                    self.silent.push((name, why));
+                    continue;
+                }
+                // The user stopped the scan before it was done, or something held it.
+                Err(_) => {
+                    self.missed += 1;
+                    continue;
+                }
+                Ok(result) if says(probe.check, &result) => result,
+                Ok(_) => continue,
+            };
+            let hit = probe_fired(&result) == Some(true);
             if probe.check == "jwt" {
                 self.token_is_new(&probe.endpoint, &result);
                 continue;
             }
-            let param = probe.args["param"].as_str();
             let mut finding = self.finding_of(probe.check, &probe.endpoint, param, &result);
             let source = sources.get(at);
             finding.request = source.map(|source| request_of(source, param, hit, &result));
@@ -5935,8 +5993,24 @@ impl ScanRun {
             .chain(cuts)
             .chain(one_user)
             .chain(self.calls_notes(lang))
+            .chain(self.silent_note(lang))
             .chain(missed)
             .collect()
+    }
+
+    /// One line for all checks that the site did not answer: it was away then, for all of
+    /// them alike.
+    fn silent_note(&self, lang: Lang) -> Option<String> {
+        let names: Vec<String> = self.silent.iter().map(|(name, _)| name.clone()).collect();
+        let said = |words: &str| self.silent.iter().any(|(_, why)| why.contains(words));
+        let why: Vec<&str> = rever_tools_http::SILENCE
+            .into_iter()
+            .zip(SILENT)
+            .filter(|(words, _)| said(words))
+            .map(|(_, key)| lang.t(key))
+            .collect();
+        let line = names_note(lang, "scan.silent", &names, SILENT_NAMED)?;
+        Some(line.replace("{why}", &why.join(" ")))
     }
 
     /// Start the endpoint probes that are queued, and the hidden-path sweep.
@@ -6029,6 +6103,13 @@ impl ScanRun {
         let made = |call: &SourceEndpoint| seen_in(&seen, &call.method, &call.url);
         crate::scan_analysts::place(&mut self.analysis.calls, &sent_calls(&seen));
         self.analysis.calls.retain(|call| !made(call));
+        // And a page loaded the script of some of them. A call holds the masked address of it.
+        let pieces = self.pieces.iter();
+        let unloaded = pieces.filter(|url| self.site_calls.unloaded(url));
+        let unloaded: std::collections::HashSet<String> = unloaded.map(|url| scrub(url)).collect();
+        for call in &mut self.analysis.calls {
+            call.unloaded &= unloaded.contains(&call.script);
+        }
         self.log(LineKind::Phase, "Writing report", None);
         self.trace("phase report");
         self.phase = Phase::Report;
@@ -6047,7 +6128,7 @@ impl ScanRun {
                 self.report = blind
                     .into_iter()
                     .chain(self.notes(lang))
-                    .map(|note| format!("> {note}\n\n"))
+                    .map(|note| format!("> {}\n\n", md_text(&note)))
                     .chain([report])
                     .collect();
                 let warnings = if self.warnings > 0 {
@@ -6297,7 +6378,8 @@ impl ScanRun {
         scan
     }
 
-    /// `--ui-shot`: a refusal and a cut for the log and the report of a finished scan.
+    /// `--ui-shot`: a refusal, a cut and a check without an answer for the log and the report
+    /// of a finished scan.
     pub(crate) fn ui_shot_notes(&mut self) {
         self.missions = vec!["escalate"];
         let refusal = Refusal {
@@ -6310,6 +6392,9 @@ impl ScanRun {
             MACHINE_PROBE_CAP + 12,
             MACHINE_PROBE_CAP,
         );
+        let away = "Could not tell: 4 of 4 requests had no answer (connection refused).";
+        let name = "sqli GET /search q".to_owned();
+        self.silent.push((name, away.to_owned()));
     }
 
     /// Keep the first card live across pumps without running a scan or starting a session.
@@ -6341,6 +6426,7 @@ impl ScanRun {
             shapes: pairs(&self.repeat_shapes),
             hosts: pairs(&self.repeat_hosts),
             unfinished: (self.unfinished, EXPLORE_ACTION_BACKSTOP),
+            scripts: (self.pieces_left.len(), seen_links::PIECES),
             unstarted: self.unstarted(),
             tokens: self.token_budget(),
             controls: self.not_pressed.clone(),
@@ -6494,9 +6580,14 @@ impl ScanRun {
     }
 }
 
+/// The captured request that the check `at` was asked with, while it is kept.
+fn row_at(sources: &probes::Sources, at: usize) -> Option<&StoredRequest> {
+    sources.get(at)?.1.as_deref()
+}
+
 /// What a finding keeps of the request that a check started from.
 fn request_of(
-    (tool, row): &(&'static str, Option<Arc<StoredRequest>>),
+    (Probe { tool, .. }, row): &(Probe, Option<Arc<StoredRequest>>),
     param: Option<&str>,
     hit: bool,
     result: &str,
@@ -6567,7 +6658,7 @@ fn refusal_line(lang: Lang, step: &str, refusal: &Refusal, times: usize) -> Stri
 #[cfg(test)]
 mod tests {
     use super::checks::{checks_for, is_auth_endpoint, needs_model_probe};
-    use super::probes::{body_params, probes_for};
+    use super::probes::{body_params, probe_candidate, probes_for};
     use super::*;
     use serde_json::json;
 
@@ -7077,6 +7168,15 @@ mod tests {
             body_params("token=&filter[name]=x&user%20name=y"),
             ["token", "filter[name]", "user%20name"]
         );
+        // A list of 25 is one field, and the report says of none that it was left out.
+        let items = CapturedRequest::from(&StoredRequest {
+            method: "POST".to_owned(),
+            url: "http://a.test/cart".to_owned(),
+            request_post_data: Some(["item[]=1"; 25].join("&")),
+            status: Some(200),
+            ..StoredRequest::default()
+        });
+        assert_eq!(body_fields("POST http://a.test/cart", &[items]), 1);
         // A multipart part is no slot a probe can mark: six probes of a file
         // part either refused or appended their payload past the last boundary.
         assert!(body_params(
@@ -9823,6 +9923,32 @@ done
         assert!(api.notes(Lang::En).is_empty());
     }
 
+    /// The site picks the names of its parameters.
+    #[test]
+    fn the_name_of_a_parameter_is_no_link_in_the_report() {
+        let mut scan = ScanRun::new("http://localhost:8099/", 1, "full");
+        let name = "[x](http://a.test) ~~b~~";
+        let name = check_name("xss", "GET http://a.test/s", Some(name), None);
+        let away = "Could not tell: 1 of 1 requests had no answer (connection refused).";
+        scan.silent.push((name, away.to_owned()));
+        scan.set_report(Ok("# Findings".to_owned()), Lang::En);
+        let text = r"(xss GET /s \[x\]\(http\://a.test) \~\~b\~\~)";
+        assert!(scan.report.contains(text), "{}", scan.report);
+        let html = rever_scan_report::render(&crate::scan_report::report_input(
+            Default::default(),
+            scan.target(),
+            &[],
+            &[],
+            &[],
+            Vec::new(),
+            scan.report.clone(),
+        ));
+        assert!(
+            html.contains("(xss GET /s [x](http://a.test) ~~b~~)"),
+            "{html}"
+        );
+    }
+
     #[test]
     fn the_clock_of_a_scan_stands_once_the_scan_ended() {
         for report in [
@@ -10514,6 +10640,50 @@ mod api_scan_tests {
         /// The app's answer to [`ScanAction::ReadSource`] when the scripts name no call.
         fn nothing_in_the_scripts(scan: &mut ScanRun) {
             scan.analysts_ended("Source analyst", Default::default());
+        }
+
+        #[test]
+        fn a_script_that_a_page_loaded_after_the_analyst_read_it_has_no_mark() {
+            let mut scan = exploring(2);
+            // The report masks the second name: it looks like an address of e-mail.
+            let urls = ["admin.js", "admin@2.1.min.js"].map(|name| format!("{LAB}js/{name}"));
+            scan.pieces.extend(urls.clone());
+            scan.site_calls.fetched(&urls);
+            let load = |id: &str, url: &str, kind: &str| StoredRequest {
+                request_id: id.to_owned(),
+                url: url.to_owned(),
+                method: "GET".to_owned(),
+                resource_type: kind.to_owned(),
+                mime_type: Some("text/javascript".to_owned()),
+                status: Some(200),
+                completed_at: Some(9),
+                response_body: Some("a()".to_owned()),
+                ..StoredRequest::default()
+            };
+            let none = std::collections::HashSet::new();
+            let fetched = [load("1", &urls[0], "Fetch"), load("2", &urls[1], "Fetch")];
+            scan.site_calls.read(&fetched, LAB, 0, &none);
+            let call = |path: &str, script: &str| SourceEndpoint {
+                method: "GET".to_owned(),
+                url: format!("{LAB}{path}"),
+                script: script.to_owned(),
+                ..SourceEndpoint::default()
+            };
+            let answers = Answers {
+                calls: vec![call("api/admin", &urls[0]), call("api/roles", &urls[1])],
+                ..Answers::default()
+            };
+            let marks = |scan: &ScanRun| -> Vec<bool> {
+                let calls = scan.analysis.calls.iter();
+                calls.map(|call| call.unloaded).collect()
+            };
+            scan.analysts_ended("Source analyst", answers);
+            assert_eq!(marks(&scan), [true, true]);
+            assert!(!scan.analysis.calls[1].script.contains("admin@2.1"));
+            let loaded = load("3", &urls[0], "Script");
+            scan.site_calls.read(&[loaded], LAB, 0, &none);
+            scan.start_report();
+            assert_eq!(marks(&scan), [false, true]);
         }
 
         /// What one model call reports before its tool call: `input` tokens in.

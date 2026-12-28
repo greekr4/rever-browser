@@ -54,9 +54,10 @@ pub(crate) fn snapshotter_for(ctx: &ToolContext, tab: Option<usize>) -> Arc<Snap
 /// The refs of each tab, by its number.
 type TabRefs = Mutex<HashMap<usize, Arc<Snapshotter>>>;
 
-/// The tab `number` closed: its refs go.
+/// The tab `number` closed: its refs go, and what an agent saw in it.
 pub fn tab_closed(ctx: &ToolContext, number: usize) {
     lock(&ctx.state::<TabRefs>()).remove(&number);
+    crate::short_answer::forget(ctx, number);
 }
 
 fn human(ctx: &ToolContext) -> Arc<HumanInput> {
@@ -162,13 +163,10 @@ pub(crate) fn ref_element(r: &str) -> String {
 const SELECTOR_ELEMENT: &str = "(() => { const s = window.__reverSnapshot; const el = s && s.picked; if (s) s.picked = null; return el })()";
 
 pub(crate) fn entry(ctx: &ToolContext, r: &str) -> Result<RefEntry, String> {
-    entry_of(&snapshotter(ctx), r)
-}
-
-fn entry_of(snapshotter: &Snapshotter, r: &str) -> Result<RefEntry, String> {
+    let snapshotter = snapshotter(ctx);
     snapshotter
         .ref_entry(r)
-        .ok_or_else(|| format!("unknown ref \"{r}\" — call browser_snapshot first"))
+        .ok_or_else(|| snapshotter.no_ref(r))
 }
 
 /// `button "Save"`: what a ref is, for the result line of a background tab action.
@@ -189,7 +187,7 @@ pub(crate) async fn click_ref_in(
 ) -> Result<(String, Before), String> {
     let held = hold_tab(ctx, Some(tab.key)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
-    let entry = entry_of(&snapshotter, r)?;
+    let entry = snapshotter.ref_to_use(tab.browser.as_ref(), r).await?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
     both_halves(tab, &snapshotter, r, [RefAction::Press, RefAction::Click]).await?;
     Ok((described(&entry), held.done()))
@@ -206,7 +204,7 @@ pub(crate) async fn press_ref_in(
     const PRESS: &str = include_str!("press_ref.js");
     let held = hold_tab(ctx, Some(tab.key)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
-    let entry = entry_of(&snapshotter, r)?;
+    let entry = snapshotter.ref_to_use(tab.browser.as_ref(), r).await?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
     let (r, how) = (Value::from(r), Value::from(how));
     let pressed = eval_in_page(tab.browser.as_ref(), &format!("({PRESS})({r}, {how})")).await?;
@@ -242,7 +240,7 @@ pub(crate) async fn hover_ref_in(
 ) -> Result<(String, Before), String> {
     let held = hold_tab(ctx, Some(tab.key)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
-    let entry = entry_of(&snapshotter, r)?;
+    let entry = snapshotter.ref_to_use(tab.browser.as_ref(), r).await?;
     snapshotter
         .act_on_ref(tab.browser.as_ref(), r, RefAction::Hover)
         .await?;
@@ -258,18 +256,29 @@ pub(crate) struct Typed {
     pub refused: Option<&'static str>,
 }
 
-/// Put text into a ref of a background tab from script. `submit` names who sends it: with
-/// an Enter key, or with its form where Enter is a new line.
+/// Take the locks of a tab and judge a ref in it.
+pub(crate) async fn hold_ref(
+    ctx: &ToolContext,
+    tab: &Tab,
+    r: &str,
+) -> Result<(TabHold, RefEntry), String> {
+    let held = hold_tab(ctx, Some(tab.key)).await?;
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
+    let entry = snapshotter.ref_to_use(tab.browser.as_ref(), r).await?;
+    Ok((held, entry))
+}
+
+/// Put text into a ref of a background tab from script, which [`hold_ref`] judged. `submit`
+/// names who sends it: with an Enter key, or with its form where Enter is a new line.
 pub(crate) async fn type_ref_in(
     ctx: &ToolContext,
     tab: &Tab,
+    (held, entry): (TabHold, RefEntry),
     r: &str,
     text: &str,
     submit: Option<By>,
 ) -> Result<Typed, String> {
-    let held = hold_tab(ctx, Some(tab.key)).await?;
     let snapshotter = snapshotter_for(ctx, Some(tab.number));
-    let entry = entry_of(&snapshotter, r)?;
     mark(ctx, tab, &snapshotter, r, MarkKind::Type, &entry).await;
     let browser = tab.browser.as_ref();
     snapshotter

@@ -979,12 +979,15 @@ fn native_response(outcome: rever_tools_http::SendOutcome) -> RepeaterResponse {
         body_truncated: false,
         time_ms: outcome.elapsed_ms,
         error: outcome.error,
-        error_key: outcome.no_answer.map(|case| match case {
-            NoAnswer::NoHost => "client.failed.noHost",
-            NoAnswer::Refused => "client.failed.refused",
-            NoAnswer::TimedOut => "client.failed.timedOut",
-            NoAnswer::Certificate => "client.failed.certificate",
-        }),
+        error_key: match outcome.no_answer {
+            // Its body broke off after the status came, and the error says so.
+            _ if outcome.status != 0 => None,
+            Some(NoAnswer::NoHost) => Some("client.failed.noHost"),
+            Some(NoAnswer::Refused) => Some("client.failed.refused"),
+            Some(NoAnswer::TimedOut) => Some("client.failed.timedOut"),
+            Some(NoAnswer::Certificate) => Some("client.failed.certificate"),
+            Some(NoAnswer::Redirects) | None => None,
+        },
         sent_from: None,
     }
 }

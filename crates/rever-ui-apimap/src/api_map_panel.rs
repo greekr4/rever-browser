@@ -5,7 +5,7 @@
 //! endpoint emits [`ApiMapEvent::OpenRequest`], and switching the view emits
 //! [`ApiMapEvent::ViewChanged`] so the host can remember it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use gpui::{
     rgba, size,
 };
 use rever_analysis::endpoints::{endpoint_parts, fold_endpoints, site_of};
+use rever_analysis::operation::{name_operations, named};
 use rever_cli_spec::calls::is_listed_call;
 use rever_cli_spec::cli_spec::answer_shape;
 use rever_core::call_kind::{CallKind, call_kind};
@@ -141,6 +142,72 @@ const AUTH_HINTS: [&str; 7] = [
 /// Endpoints the map keeps (`MAX_ENDPOINTS` of the renderer's traffic store).
 pub const MAX_ENDPOINTS: usize = 300;
 
+/// Operations the map keeps of one endpoint. The calls of any further one count as calls
+/// without a name.
+const MAX_OPERATIONS: usize = 200;
+
+/// The calls to one address that did one thing there. A batch counts once for each of its
+/// operations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OperationCalls {
+    /// Empty for the calls that no protocol names: those with a word of a usual field
+    /// (`by_field`), and those with nothing.
+    pub name: String,
+    /// Only a usual field says it ([`name_operations`] judges it).
+    pub by_field: bool,
+    pub count: usize,
+    pub last_request_id: String,
+    pub last_seen: u64,
+    pub status_counts: Vec<(u16, usize)>,
+}
+
+impl OperationCalls {
+    fn is(&self, name: &str, by_field: bool) -> bool {
+        self.name == name && self.by_field == by_field
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.count += other.count;
+        if other.last_seen >= self.last_seen {
+            self.last_seen = other.last_seen;
+            self.last_request_id = other.last_request_id;
+        }
+        for (status, calls) in other.status_counts {
+            add_calls(&mut self.status_counts, status, calls);
+        }
+    }
+}
+
+fn add_calls(counts: &mut Vec<(u16, usize)>, status: u16, calls: usize) {
+    match counts.iter_mut().find(|entry| entry.0 == status) {
+        Some(entry) => entry.1 += calls,
+        None => counts.push((status, calls)),
+    }
+}
+
+/// A request that reports another status moves its one call there.
+fn move_call(counts: &mut Vec<(u16, usize)>, from: Option<u16>, to: Option<u16>) {
+    if let Some(from) = from {
+        for entry in counts.iter_mut().filter(|entry| entry.0 == from) {
+            entry.1 = entry.1.saturating_sub(1);
+        }
+        counts.retain(|entry| entry.1 > 0);
+    }
+    if let Some(to) = to {
+        add_calls(counts, to, 1);
+    }
+}
+
+/// What `request` counts for at its address, each with [`OperationCalls::by_field`].
+fn operations_of(request: &StoredRequest) -> Vec<(String, bool)> {
+    let Some(name) = named(request) else {
+        return vec![(String::new(), false)];
+    };
+    let nameless = name.by_field.then(String::new);
+    let names = name.names.iter().cloned().chain(nameless);
+    names.map(|one| (one, name.by_field)).collect()
+}
+
 /// One method + origin + templated path, with how often it was called.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ApiEndpoint {
@@ -161,14 +228,96 @@ pub struct ApiEndpoint {
     pub status_counts: Vec<(u16, usize)>,
     /// The path looks like part of a sign-in flow.
     pub auth: bool,
+    /// What its calls did, in first-seen order. Only the panel's map keeps it
+    /// ([`EndpointMap::folding`]).
+    pub operations: Vec<OperationCalls>,
+    /// The words of a usual field are names here ([`name_operations`]). Once they are,
+    /// they stay names: else the lines would go with a new word and come back with the next.
+    pub words_are_names: bool,
 }
 
 impl ApiEndpoint {
+    /// Count `request` for what it does here, and say what it was counted for.
+    fn count_operations(&mut self, request: &StoredRequest) -> Vec<(String, bool)> {
+        let mut names = operations_of(request);
+        if self.operations.len() >= MAX_OPERATIONS {
+            let known = |name: &str, by_field| self.operations.iter().any(|o| o.is(name, by_field));
+            names.retain(|(name, by_field)| known(name, *by_field));
+            if names.iter().all(|(name, _)| name.is_empty()) {
+                names = vec![(String::new(), false)];
+            }
+        }
+        for (name, by_field) in &names {
+            self.absorb_operation(OperationCalls {
+                name: name.clone(),
+                by_field: *by_field,
+                count: 1,
+                last_request_id: request.request_id.clone(),
+                last_seen: request.started_at,
+                status_counts: Vec::new(),
+            });
+        }
+        names
+    }
+
+    fn absorb_operation(&mut self, one: OperationCalls) {
+        let mut known = self.operations.iter_mut();
+        match known.find(|known| known.is(&one.name, one.by_field)) {
+            Some(known) => known.absorb(one),
+            None => self.operations.push(one),
+        }
+    }
+
+    /// The lines the map draws for it, each with its operation: one for each operation of
+    /// an address that takes many, and one for the calls that name none. Any other
+    /// endpoint is one line.
+    pub fn lines(&self) -> Vec<(Option<String>, Self)> {
+        let judged = self.words_are_names;
+        let line = |one: &OperationCalls| Self {
+            key: self.key.clone(),
+            origin: self.origin.clone(),
+            host: self.host.clone(),
+            path: self.path.clone(),
+            method: self.method.clone(),
+            kind: self.kind,
+            count: one.count,
+            last_request_id: one.last_request_id.clone(),
+            last_seen: one.last_seen,
+            statuses: one.status_counts.iter().map(|entry| entry.0).collect(),
+            status_counts: one.status_counts.clone(),
+            auth: self.auth,
+            operations: Vec::new(),
+            words_are_names: false,
+        };
+        let shown = self.operations.iter().filter(|one| !one.name.is_empty());
+        let mut lines: Vec<(Option<String>, Self)> = Vec::new();
+        for one in shown.filter(|one| judged || !one.by_field) {
+            // A protocol and a usual field can say the same name.
+            let mut same = lines.iter_mut();
+            match same.find(|(name, _)| name.as_ref() == Some(&one.name)) {
+                Some((_, known)) => known.absorb(line(one)),
+                None => lines.push((Some(one.name.clone()), line(one))),
+            }
+        }
+        if lines.is_empty() {
+            return vec![(None, self.clone())];
+        }
+        let rest = self.operations.iter().filter(|one| one.name.is_empty());
+        let rest = rest.filter(|one| !(judged && one.by_field)).map(line);
+        let rest = rest.reduce(|mut all, one| {
+            all.absorb(one);
+            all
+        });
+        lines.extend(rest.map(|rest| (None, rest)));
+        lines
+    }
+
     /// Count the calls of `other` too, an endpoint that turned out to be this one.
     pub fn absorb(&mut self, other: Self) {
         self.count += other.count;
         self.kind = self.kind.max(other.kind);
         self.auth |= other.auth;
+        self.words_are_names |= other.words_are_names;
         if other.last_seen >= self.last_seen {
             self.last_seen = other.last_seen;
             self.last_request_id = other.last_request_id;
@@ -179,14 +328,10 @@ impl ApiEndpoint {
             }
         }
         for (status, calls) in other.status_counts {
-            match self
-                .status_counts
-                .iter_mut()
-                .find(|entry| entry.0 == status)
-            {
-                Some(entry) => entry.1 += calls,
-                None => self.status_counts.push((status, calls)),
-            }
+            add_calls(&mut self.status_counts, status, calls);
+        }
+        for one in other.operations {
+            self.absorb_operation(one);
         }
     }
 }
@@ -209,6 +354,8 @@ pub struct Arrival {
 struct Counted {
     key: String,
     status: Option<u16>,
+    /// What it was counted for ([`ApiEndpoint::operations`]).
+    operations: Vec<(String, bool)>,
 }
 
 /// The most answers one [`EndpointMap::read_shapes`] parses, and the most bytes of
@@ -354,7 +501,15 @@ impl EndpointMap {
             if self.folding && request.method.eq_ignore_ascii_case("GET") {
                 self.pending.push(request.request_id.clone());
             }
-            let counted = Counted { key, status: None };
+            let bucket = self.buckets.iter_mut().find(|ep| ep.key == key);
+            let bucket = bucket.filter(|_| self.folding);
+            let counted = Counted {
+                operations: bucket
+                    .map(|bucket| bucket.count_operations(request))
+                    .unwrap_or_default(),
+                key,
+                status: None,
+            };
             self.counted.insert(request.request_id.clone(), counted);
         }
         let Some(counted) = self.counted.get_mut(&request.request_id) else {
@@ -372,23 +527,24 @@ impl EndpointMap {
         };
         // Only its answer tells a stream a script posted for.
         bucket.kind = bucket.kind.max(kind);
-        // a request that reports another status moves its one call there
-        if let Some(old) = before {
-            for entry in bucket.status_counts.iter_mut().filter(|e| e.0 == old) {
-                entry.1 = entry.1.saturating_sub(1);
+        move_call(&mut bucket.status_counts, before, request.status);
+        for (name, by_field) in &counted.operations {
+            let mut operations = bucket.operations.iter_mut();
+            if let Some(one) = operations.find(|one| one.is(name, *by_field)) {
+                move_call(&mut one.status_counts, before, request.status);
             }
-            bucket.status_counts.retain(|entry| entry.1 > 0);
         }
-        let Some(status) = request.status else {
-            return;
-        };
-        if !bucket.statuses.contains(&status) {
+        if let Some(status) = request.status
+            && !bucket.statuses.contains(&status)
+        {
             bucket.statuses.push(status);
         }
-        match bucket.status_counts.iter_mut().find(|e| e.0 == status) {
-            Some(entry) => entry.1 += 1,
-            None => bucket.status_counts.push((status, 1)),
-        }
+    }
+
+    /// The first operation of a request that is still in the capture.
+    fn operation(&self, id: &str) -> Option<&str> {
+        let (name, _) = self.counted.get(id)?.operations.first()?;
+        (!name.is_empty()).then_some(name)
     }
 
     pub fn forget_request(&mut self, id: &str) {
@@ -408,6 +564,7 @@ impl EndpointMap {
             let skipped = Counted {
                 key: String::new(),
                 status: request.status,
+                operations: Vec::new(),
             };
             self.counted.insert(request.request_id.clone(), skipped);
         }
@@ -444,6 +601,8 @@ impl EndpointMap {
                     last_seen: request.started_at,
                     statuses: Vec::new(),
                     status_counts: Vec::new(),
+                    operations: Vec::new(),
+                    words_are_names: false,
                 });
             }
         }
@@ -575,6 +734,15 @@ impl EndpointMap {
                 continue;
             };
             folded.endpoints[index].absorb(ep.clone());
+        }
+        for row in &mut folded.endpoints {
+            let words = row.operations.iter();
+            let words = words.filter(|one| one.by_field && !one.name.is_empty());
+            row.words_are_names |= name_operations(&row.key, words.map(|one| one.count));
+        }
+        for ep in &mut self.buckets {
+            let row = folded.keys.get(&ep.key).unwrap_or(&ep.key);
+            ep.words_are_names = folded.endpoints[at[row]].words_are_names;
         }
         // A row with a folded endpoint is noise when all of its endpoints are: a folded
         // path need not end as its files do.
@@ -1041,8 +1209,10 @@ fn on_hover_key(el: Stateful<Div>, key: &str, panel: &Entity<ApiMapPanel>) -> St
 struct Scene {
     view: MapView,
     domain: String,
-    /// The site's endpoints; a layout leaf's id is its index here.
+    /// The site's endpoints.
     eps: Vec<ApiEndpoint>,
+    /// What is drawn of them; a layout leaf's id is its index here.
+    lines: Vec<Line>,
     overrides: HashMap<String, bool>,
     /// The one host Flow shows in full, opened from its "N+" row.
     flow_host: Option<String>,
@@ -1054,9 +1224,82 @@ struct Scene {
     lang: Lang,
 }
 
+/// One line of the map ([`ApiEndpoint::lines`]).
+struct Line {
+    /// Index in [`Scene::eps`] of the endpoint it belongs to.
+    of: usize,
+    operation: Option<String>,
+    /// A batch was sent there: the lines of the address add up to more than its requests.
+    batch: bool,
+    /// The endpoint with the calls of this line alone.
+    ep: ApiEndpoint,
+}
+
+impl Line {
+    /// The address with the operation behind it, and how many of the letters are dim: the
+    /// address says nothing new where the operation has a name.
+    fn text(&self) -> (String, usize) {
+        match &self.operation {
+            Some(name) => (
+                format!("{} {name}", self.ep.path),
+                self.ep.path.chars().count() + 1,
+            ),
+            None => (self.ep.path.clone(), 0),
+        }
+    }
+}
+
+fn lines_of(eps: &[ApiEndpoint]) -> Vec<Line> {
+    let lines = eps.iter().enumerate().flat_map(|(of, ep)| {
+        let lines = ep.lines();
+        let batch = lines.iter().map(|(_, line)| line.count).sum::<usize>() > ep.count;
+        lines.into_iter().map(move |(operation, ep)| Line {
+            of,
+            operation,
+            batch,
+            ep,
+        })
+    });
+    lines.collect()
+}
+
 impl Scene {
-    fn leaf_of(&self, key: &str) -> Option<usize> {
-        self.eps.iter().position(|ep| ep.key == key)
+    fn ep(&self, leaf: usize) -> &ApiEndpoint {
+        &self.lines[leaf].ep
+    }
+
+    fn leaf_of(&self, pulse: &Pulse) -> Option<usize> {
+        let find = |operation: Option<&str>| {
+            self.lines
+                .iter()
+                .position(|line| line.ep.key == pulse.key && line.operation.as_deref() == operation)
+        };
+        find(pulse.operation.as_deref()).or_else(|| find(None))
+    }
+
+    /// The endpoints of `leaves`, each once.
+    fn endpoints(&self, leaves: impl IntoIterator<Item = usize>) -> Vec<&ApiEndpoint> {
+        let of: BTreeSet<usize> = leaves.into_iter().map(|leaf| self.lines[leaf].of).collect();
+        of.into_iter().map(|at| &self.eps[at]).collect()
+    }
+
+    /// How many of `leaves` are operations: the calls that name none have a line too.
+    fn operations(&self, leaves: &[usize]) -> usize {
+        let named = |&&leaf: &&usize| self.lines[leaf].operation.is_some();
+        leaves.iter().filter(named).count()
+    }
+
+    /// The tooltip of a line: its whole address, and how a batch is counted.
+    fn title(&self, leaf: usize) -> String {
+        let (line, ep) = (&self.lines[leaf], self.ep(leaf));
+        let mut title = format!("{} {}{}", ep.method, ep.origin, ep.path);
+        if let Some(name) = &line.operation {
+            title += &format!(" {name}");
+            if line.batch {
+                title += &format!("\n{}", self.lang.t("apimap.batch"));
+            }
+        }
+        title
     }
 
     fn elapsed(&self, pulse: &Pulse) -> Duration {
@@ -1090,19 +1333,27 @@ fn map(scene: Scene, panel: Entity<ApiMapPanel>) -> impl IntoElement {
     .size_full()
 }
 
+/// `10 operations`, for the lines of addresses that take many.
+fn operations_text(n: usize, lang: Lang) -> String {
+    lang.t(plural(n, "apimap.operation", "apimap.operations"))
+        .replace("{n}", &grouped(n))
+}
+
 fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyElement {
     let t = &s.tokens;
     let leaves: Vec<tree_layout::Leaf> = s
-        .eps
+        .lines
         .iter()
         .enumerate()
-        .map(|(id, ep)| tree_layout::Leaf {
+        .map(|(id, line)| tree_layout::Leaf {
             id,
-            host: host_of(ep),
-            method: ep.method.clone(),
-            path: ep.path.clone(),
-            count: ep.count,
-            statuses: ep.statuses.clone(),
+            host: host_of(&line.ep),
+            method: line.ep.method.clone(),
+            path: line.ep.path.clone(),
+            operation: line.operation.clone().unwrap_or_default(),
+            endpoint: line.of,
+            count: line.ep.count,
+            statuses: line.ep.statuses.clone(),
         })
         .collect();
     let lay = tree_layout::layout(&leaves, &s.domain, &s.overrides, w, h);
@@ -1117,7 +1368,7 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             });
             let color = match leaf {
                 // opaque: links that share a trunk must not darken where they overlap
-                Some(leaf) => mix(t.surface, method_color(&s.eps[leaf].method, t), 0.5),
+                Some(leaf) => mix(t.surface, method_color(&s.ep(leaf).method, t), 0.5),
                 None => mix(t.surface, t.theme.text_dim, 0.55),
             };
             (link.clone(), color)
@@ -1127,7 +1378,7 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
     let mut heads = Vec::new();
     let mut flashes: HashMap<usize, (Rgba, f32)> = HashMap::new();
     for pulse in &s.pulses {
-        let Some(leaf) = s.leaf_of(&pulse.key) else {
+        let Some(leaf) = s.leaf_of(pulse) else {
             continue;
         };
         let Some(row) = tree_layout::row_of_leaf(&lay, leaf) else {
@@ -1141,7 +1392,7 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                 .iter()
                 .filter_map(|back| along(&chain, k - back))
                 .collect();
-            heads.push((trail, method_color(&s.eps[leaf].method, t)));
+            heads.push((trail, method_color(&s.ep(leaf).method, t)));
         } else if let Some(left) = (PULSE_RUN + PULSE_FLASH).checked_sub(elapsed) {
             let k = left.as_secs_f32() / PULSE_FLASH.as_secs_f32();
             flashes.insert(row, (t.theme.http_status(pulse.status), k));
@@ -1171,7 +1422,7 @@ fn tree_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         ops
     });
 
-    let max = s.eps.iter().map(|ep| ep.count).max().unwrap_or(1);
+    let max = s.lines.iter().map(|line| line.ep.count).max().unwrap_or(1);
     let pills = lay.nodes.iter().map(|node| tree_pill(node, t, panel));
     let rows = lay.rows.iter().enumerate().map(|(index, row)| {
         tree_row(
@@ -1264,7 +1515,10 @@ fn tree_row(
     let fixed = METHOD_W + BAR_W + CALLS_W + CODES_W + 4.0 * SLOT_GAP;
     let budget = ((lay.leaf_w - fixed).max(0.0) / CHAR_W).floor() as usize;
     let key = match &row.kind {
-        RowKind::Leaf { leaf, .. } => s.eps[*leaf].key.clone(),
+        RowKind::Leaf { leaf, .. } => {
+            let operation = s.lines[*leaf].operation.as_deref().unwrap_or_default();
+            format!("{} {operation}", s.ep(*leaf).key)
+        }
         RowKind::Summary { node, .. } => node.clone(),
     };
     let hover_bg = t.theme.chrome_hover;
@@ -1291,15 +1545,16 @@ fn tree_row(
                 linear_color_stop(fade(color, 0.), 0.75),
             ))
         });
+    let mut calls = row.calls;
     let el = match &row.kind {
         RowKind::Leaf { leaf, prefix_chars } => {
-            let ep = &s.eps[*leaf];
+            let ep = s.ep(*leaf);
             let color = method_color(&ep.method, t);
-            let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
+            let (text, dim) = s.lines[*leaf].text();
             on_open(el, &ep.last_request_id, panel)
-                .tooltip(tooltip(&title, t))
+                .tooltip(tooltip(&s.title(*leaf), t))
                 .child(method_pill(ep, METHOD_W, t))
-                .child(path_text(&ep.path, *prefix_chars, budget, t))
+                .child(path_text(&text, dim.max(*prefix_chars), budget, t))
                 .child(call_bar(vec![(ep.count, color)], max, t))
         }
         RowKind::Summary {
@@ -1309,7 +1564,7 @@ fn tree_row(
         } => {
             let host = leaves
                 .first()
-                .map(|&leaf| host_of(&s.eps[leaf]))
+                .map(|&leaf| host_of(s.ep(leaf)))
                 .unwrap_or_default();
             // a branch key is "b:" + host + its path; a folded host has no path of its own
             let path = node
@@ -1320,15 +1575,21 @@ fn tree_row(
                 .chars()
                 .count()
                 .saturating_sub(lay.nodes[row.owner].label.chars().count());
-            let count = s
-                .lang
-                .t(plural(leaves.len(), "apimap.endpoint", "apimap.endpoints"))
-                .replace("{n}", &grouped(leaves.len()));
+            let endpoints = s.endpoints(leaves.iter().copied());
+            calls = endpoints.iter().map(|ep| ep.count).sum();
+            let count = match endpoints.len() {
+                // The branch of one address that takes many operations.
+                1 if leaves.len() > 1 => operations_text(s.operations(leaves), s.lang),
+                n => s
+                    .lang
+                    .t(plural(n, "apimap.endpoint", "apimap.endpoints"))
+                    .replace("{n}", &grouped(n)),
+            };
             let room = budget.saturating_sub(count.chars().count() + 1);
             let squares = methods.iter().map(|m| method_color(m, t)).collect();
             let parts = leaves
                 .iter()
-                .map(|&leaf| (s.eps[leaf].count, method_color(&s.eps[leaf].method, t)))
+                .map(|&leaf| (s.ep(leaf).count, method_color(&s.ep(leaf).method, t)))
                 .collect();
             on_toggle(el, node, true, panel)
                 .child(method_squares(squares, METHOD_W, t))
@@ -1347,7 +1608,7 @@ fn tree_row(
                 .child(call_bar(parts, max, t))
         }
     };
-    el.child(calls_text(row.calls, CALLS_W, t.theme.text_2))
+    el.child(calls_text(calls, CALLS_W, t.theme.text_2))
         .child(status_codes(&row.statuses, t))
 }
 
@@ -1384,16 +1645,17 @@ fn ribbon(r: &flow_layout::Ribbon, at: impl Fn((f32, f32)) -> Point<Pixels>) -> 
 fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyElement {
     let t = &s.tokens;
     let leaves: Vec<flow_layout::Leaf> = s
-        .eps
+        .lines
         .iter()
         .enumerate()
-        .map(|(id, ep)| flow_layout::Leaf {
+        .map(|(id, line)| flow_layout::Leaf {
             id,
-            host: host_of(ep),
-            method: ep.method.clone(),
-            path: ep.path.clone(),
-            count: ep.count,
-            status_counts: ep.status_counts.clone(),
+            host: host_of(&line.ep),
+            method: line.ep.method.clone(),
+            path: line.ep.path.clone(),
+            operation: line.operation.clone().unwrap_or_default(),
+            count: line.ep.count,
+            status_counts: line.ep.status_counts.clone(),
         })
         .collect();
     // A host opened from its "N+" row gets a row per endpoint: the body grows and scrolls.
@@ -1421,7 +1683,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         if row.more {
             t.theme.text_dim
         } else {
-            method_color(&s.eps[row.leaves[0]].method, t)
+            method_color(&s.ep(row.leaves[0]).method, t)
         }
     };
 
@@ -1449,7 +1711,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
     let mut dots = Vec::new();
     let mut bumps: HashMap<usize, f32> = HashMap::new();
     for pulse in &s.pulses {
-        let Some(leaf) = s.leaf_of(&pulse.key) else {
+        let Some(leaf) = s.leaf_of(pulse) else {
             continue;
         };
         let path = flow_layout::particle_path(&lay, leaf, pulse.status);
@@ -1478,7 +1740,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             [0.0, 0.03, 0.06, 0.09].map(|back| ride(elapsed - back * PARTICLE_RUN.as_secs_f32()));
         let color = match ((elapsed / leg) as usize, pulse.status) {
             (1, status @ Some(_)) => t.theme.http_status(status),
-            _ => method_color(&s.eps[leaf].method, t),
+            _ => method_color(&s.ep(leaf).method, t),
         };
         dots.push((trail.to_vec(), color));
     }
@@ -1532,14 +1794,13 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
             0 => host.label.clone(),
             n => s.lang.t("apimap.moreHosts").replace("{n}", &n.to_string()),
         };
+        let rows = lay.rows.iter().filter(|row| row.host == index);
+        let sent = s.endpoints(rows.flat_map(|row| row.leaves.iter().copied()));
+        let calls: usize = sent.iter().map(|ep| ep.count).sum();
         let endpoints = s
             .lang
-            .t(plural(
-                host.endpoints,
-                "apimap.endpoint",
-                "apimap.endpoints",
-            ))
-            .replace("{n}", &grouped(host.endpoints));
+            .t(plural(sent.len(), "apimap.endpoint", "apimap.endpoints"))
+            .replace("{n}", &grouped(sent.len()));
         let slab = div()
             .id(SharedString::from(format!("apimap-host:{}", host.key)))
             .debug_selector(|| format!("apimap-host-{index}"))
@@ -1575,7 +1836,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                             .flex_none()
                             .font_family(MONO)
                             .text_color(t.theme.text_2)
-                            .child(grouped(host.calls)),
+                            .child(grouped(calls)),
                     ),
             )
             .when(host.h >= 36.0, |slab| {
@@ -1616,7 +1877,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         let el = if row.more {
             let squares = METHODS
                 .iter()
-                .filter(|m| row.leaves.iter().any(|&leaf| s.eps[leaf].method == **m))
+                .filter(|m| row.leaves.iter().any(|&leaf| s.ep(leaf).method == **m))
                 .map(|m| method_color(m, t))
                 .collect();
             let more = s
@@ -1627,10 +1888,13 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                 .leaves
                 .iter()
                 .take(12)
-                .map(|&leaf| format!("{} {}", s.eps[leaf].method, s.eps[leaf].path))
+                .map(|&leaf| format!("{} {}", s.ep(leaf).method, s.lines[leaf].text().0))
                 .collect();
             if row.leaves.len() > 12 {
                 list.push("…".into());
+            }
+            if row.leaves.iter().any(|&leaf| s.lines[leaf].batch) {
+                list.push(s.lang.t("apimap.batch").into());
             }
             let hover_bg = t.theme.chrome_hover;
             let el = el
@@ -1661,14 +1925,15 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                     .child(more),
             )
         } else {
-            let ep = &s.eps[row.leaves[0]];
-            let title = format!("{} {}{}", ep.method, ep.origin, ep.path);
+            let leaf = row.leaves[0];
+            let ep = s.ep(leaf);
+            let (text, dim) = s.lines[leaf].text();
             let hover_bg = t.theme.chrome_hover;
             on_open(el, &ep.last_request_id, panel)
                 .hover(move |style| style.bg(hover_bg))
-                .tooltip(tooltip(&title, t))
+                .tooltip(tooltip(&s.title(leaf), t))
                 .child(method_pill(ep, 50.0, t))
-                .child(path_text(&ep.path, 0, budget, t))
+                .child(path_text(&text, dim, budget, t))
         };
         boxes.push(
             el.child(calls_text(row.calls, 40.0, count))
@@ -1676,7 +1941,15 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
         );
     }
 
+    let sent = s.endpoints(lay.rows.iter().flat_map(|row| row.leaves.iter().copied()));
     for (index, status) in lay.statuses.iter().enumerate() {
+        let same = |code: u16| match status.class_only {
+            true => code / 100 == status.code / 100,
+            false => code == status.code,
+        };
+        let answers = sent.iter().flat_map(|ep| ep.status_counts.iter());
+        let answers = answers.filter(|entry| same(entry.0));
+        let calls: usize = answers.map(|entry| entry.1).sum();
         let color = t.theme.http_status(Some(status.code));
         let label = if status.class_only {
             format!("{}xx", status.code / 100)
@@ -1708,11 +1981,7 @@ fn flow_view(s: &Scene, w: f32, h: f32, panel: &Entity<ApiMapPanel>) -> AnyEleme
                     .text_color(color)
                     .child(label),
             )
-            .child(
-                div()
-                    .text_color(t.theme.text_2)
-                    .child(grouped(status.calls)),
-            );
+            .child(div().text_color(t.theme.text_2).child(grouped(calls)));
         boxes.push(on_hover_key(slab, &status.key, panel).into_any_element());
     }
 
@@ -1777,6 +2046,8 @@ pub enum ApiMapEvent {
 #[derive(Clone, Debug)]
 struct Pulse {
     key: String,
+    /// What the call does, where that has a line of its own.
+    operation: Option<String>,
     status: Option<u16>,
     start: Instant,
 }
@@ -1943,15 +2214,15 @@ impl ApiMapPanel {
             let shown = self.endpoints.iter().any(|ep| {
                 ep.key == arrival.key && domain.as_deref() == Some(domain_of(ep).as_str())
             });
+            let operation = self.map.operation(&arrival.request_id);
             let age = |pulse: &Pulse| now.saturating_duration_since(pulse.start);
             let flying = self.pulses.iter().filter(|p| age(p) < run).count();
             // a call made while the last one is still in its first half rides with it
-            let merged = self
-                .pulses
-                .iter()
-                .any(|p| p.key == arrival.key && age(p) < run / 2);
+            let same = |p: &Pulse| p.key == arrival.key && p.operation.as_deref() == operation;
+            let merged = self.pulses.iter().any(|p| same(p) && age(p) < run / 2);
             if shown && !merged && flying < cap {
                 self.pulses.push(Pulse {
+                    operation: operation.map(str::to_owned),
                     key: arrival.key,
                     status: arrival.status,
                     start: now,
@@ -2257,6 +2528,11 @@ impl Render for ApiMapPanel {
         let hidden = hidden_count(all, domain, noise);
         let groups = hosts(&self.endpoints, domain);
         let calls: usize = groups.iter().map(|group| group.hits).sum();
+        let eps = groups.iter().flat_map(|group| group.eps.iter());
+        let eps: Vec<ApiEndpoint> = eps.map(|ep| (*ep).clone()).collect();
+        let lines = lines_of(&eps);
+        let operations = lines.iter().filter(|line| line.operation.is_some());
+        let operations = operations.count();
         let chip = |text: String| {
             div()
                 .flex_none()
@@ -2302,6 +2578,10 @@ impl Render for ApiMapPanel {
                 .line_height(px(13.0))
                 .child(self.domain_select(&domains, domain, &t, cx))
                 .child(chip(hosts_text))
+                .when(operations > 0, |bar| {
+                    let text = operations_text(operations, self.lang);
+                    bar.child(chip(text).debug_selector(|| "apimap-operations".into()))
+                })
                 .child(chip(calls_text))
                 .when(hidden > 0, |bar| {
                     bar.child(chip(hidden_text(hidden)).debug_selector(|| "apimap-hidden".into()))
@@ -2352,10 +2632,8 @@ impl Render for ApiMapPanel {
         let scene = Scene {
             view: self.view,
             domain: domain.to_owned(),
-            eps: groups
-                .iter()
-                .flat_map(|group| group.eps.iter().map(|ep| (*ep).clone()))
-                .collect(),
+            eps,
+            lines,
             overrides: self.overrides.clone(),
             flow_host: self.flow_host.clone(),
             hover: self.hover.clone(),
@@ -2579,6 +2857,8 @@ mod tests {
                     statuses: vec![200, 404],
                     status_counts: vec![(200, 1), (404, 1)],
                     auth: false,
+                    operations: Vec::new(),
+                    words_are_names: false,
                 },
                 ApiEndpoint {
                     key: "POST https://api.example.com/users/:id".into(),
@@ -2593,6 +2873,8 @@ mod tests {
                     statuses: vec![201],
                     status_counts: vec![(201, 1)],
                     auth: false,
+                    operations: Vec::new(),
+                    words_are_names: false,
                 },
             ]
         );
@@ -2818,6 +3100,222 @@ mod tests {
             status: Some(status),
             ..RequestPatch::default()
         }
+    }
+
+    fn posted(id: &str, url: &str, body: &str) -> RequestPatch {
+        RequestPatch {
+            method: Some("POST".into()),
+            request_post_data: Some(body.into()),
+            ..fetch(id, url)
+        }
+    }
+
+    const GQL: &str = "https://gql.a.test/gql";
+
+    /// A call, a batch of two, a call that failed and one without a name.
+    fn four_calls() -> TrafficStore {
+        let mut store = TrafficStore::default();
+        let batch = r#"[{"operationName":"Shell"},{"operationName":"Live"}]"#;
+        store.upsert(posted("1", GQL, r#"{"operationName":"Shell"}"#), 1);
+        store.upsert(posted("2", GQL, batch), 2);
+        let failed = RequestPatch {
+            status: Some(500),
+            ..posted("3", GQL, r#"{"operationName":"Live"}"#)
+        };
+        store.upsert(failed, 3);
+        store.upsert(posted("4", GQL, r#"{"id":"41f0"}"#), 4);
+        store
+    }
+
+    type Shown<'a> = (Option<&'a str>, usize, &'a str, &'a [(u16, usize)]);
+
+    fn shown(lines: &[(Option<String>, ApiEndpoint)]) -> Vec<Shown<'_>> {
+        let line = lines.iter().map(|(name, ep)| {
+            let counts = ep.status_counts.as_slice();
+            (
+                name.as_deref(),
+                ep.count,
+                ep.last_request_id.as_str(),
+                counts,
+            )
+        });
+        line.collect()
+    }
+
+    #[test]
+    fn an_address_that_takes_many_has_a_line_for_each_operation() {
+        let mut store = four_calls();
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        let eps = map.folded().endpoints;
+        assert_eq!(keys(&eps), ["POST https://gql.a.test/gql"]);
+        assert_eq!(eps[0].count, 4);
+        let lines = eps[0].lines();
+        assert_eq!(
+            shown(&lines),
+            [
+                (Some("Shell"), 2, "2", &[(200, 2)][..]),
+                (Some("Live"), 2, "3", &[(200, 1), (500, 1)]),
+                (None, 1, "4", &[(200, 1)]),
+            ]
+        );
+        // Another status moves the call on its line too.
+        store.upsert(status("2", 404), 5);
+        map.apply(&store);
+        let mut ep = map.folded().endpoints.remove(0);
+        let lines = ep.lines();
+        assert_eq!(shown(&lines)[0].3, [(200, 1), (404, 1)]);
+        assert_eq!(shown(&lines)[1].3, [(500, 1), (404, 1)]);
+        // Two endpoints that turn out to be one add up line by line.
+        ep.absorb(ep.clone());
+        let lines = ep.lines();
+        let counts: Vec<usize> = shown(&lines).iter().map(|line| line.1).collect();
+        assert_eq!(counts, [4, 4, 2]);
+        // The map of a scan keeps none.
+        let mut scan = EndpointMap::uncapped();
+        scan.apply(&store);
+        assert!(scan.sorted()[0].operations.is_empty());
+    }
+
+    #[test]
+    fn a_word_of_an_action_gets_a_line_once_it_comes_again() {
+        let mut store = TrafficStore::default();
+        let mut map = EndpointMap::folding();
+        let mut send = |id: &str, word: &str| {
+            let body = format!(r#"{{"action":"{word}"}}"#);
+            store.upsert(posted(id, "https://a.test/v1/looks", &body), 1);
+            map.apply(&store);
+            let lines = map.folded().endpoints[0].lines();
+            let shown = shown(&lines).into_iter();
+            shown
+                .map(|(name, count, ..)| (name.map(str::to_owned), count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(send("1", "red-hat"), [(None, 1)]);
+        assert_eq!(send("2", "old-hat"), [(None, 2)]);
+        assert_eq!(send("3", "big-hat"), [(None, 3)]);
+        assert_eq!(
+            send("4", "red-hat"),
+            [
+                (Some("red-hat".into()), 2),
+                (Some("old-hat".into()), 1),
+                (Some("big-hat".into()), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_lines_of_a_word_stay_until_the_traffic_is_cleared() {
+        fn send(map: &mut EndpointMap, store: &mut TrafficStore, words: &[&str]) -> usize {
+            for (at, word) in words.iter().enumerate() {
+                let body = format!(r#"{{"action":"{word}"}}"#);
+                let id = format!("{at} of {}", words.len());
+                store.upsert(posted(&id, "https://a.test/v1/looks", &body), 1);
+                map.apply(store);
+                map.folded();
+            }
+            map.folded().endpoints[0].lines().len()
+        }
+        let (mut map, mut store) = (EndpointMap::folding(), TrafficStore::default());
+        let words = ["red-hat", "red-hat", "old-hat", "big-hat", "wool-hat"];
+        assert_eq!(send(&mut map, &mut store, &words), 4);
+        store.clear();
+        assert_eq!(send(&mut map, &mut store, &words[1..3]), 1);
+    }
+
+    #[test]
+    fn operations_past_the_limit_count_as_calls_without_a_name() {
+        let mut store = TrafficStore::default();
+        for n in 0..MAX_OPERATIONS + 5 {
+            let body = format!(r#"{{"operationName":"Op{n}"}}"#);
+            store.upsert(posted(&n.to_string(), GQL, &body), n as u64);
+        }
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        let lines = map.folded().endpoints[0].lines();
+        assert_eq!(lines.len(), MAX_OPERATIONS + 1);
+        let rest = lines.last().unwrap();
+        assert_eq!((&rest.0, rest.1.count), (&None, 5));
+        // The same for the words of a usual field: no call is missing in the lines.
+        let mut store = TrafficStore::default();
+        for n in 0..MAX_OPERATIONS + 5 {
+            let word = format!("w{}", "x".repeat(n % 26)) + &"y".repeat(n / 26);
+            let sent = posted(
+                &n.to_string(),
+                "https://a.test/ajax",
+                &format!("action={word}z"),
+            );
+            store.upsert(sent, n as u64);
+        }
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        let lines = map.folded().endpoints[0].lines();
+        let drawn: usize = lines.iter().map(|line| line.1.count).sum();
+        assert_eq!(drawn, MAX_OPERATIONS + 5);
+    }
+
+    #[test]
+    fn a_name_that_a_protocol_and_a_field_say_is_one_line() {
+        let mut store = TrafficStore::default();
+        let by_field = "https://a.test/graphql?op=HomeFeed";
+        store.upsert(posted("1", by_field, r#"{"id":"41f0"}"#), 1);
+        let named = r#"{"operationName":"HomeFeed"}"#;
+        store.upsert(posted("2", "https://a.test/graphql", named), 2);
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        let lines = map.folded().endpoints[0].lines();
+        assert_eq!(shown(&lines), [(Some("HomeFeed"), 2, "2", &[(200, 2)][..])]);
+    }
+
+    /// A batch has two lines, and is one of the requests that were sent.
+    #[test]
+    fn a_batch_counts_once_beside_the_lines_of_its_operations() {
+        let mut map = EndpointMap::folding();
+        map.apply(&four_calls());
+        let eps = map.folded().endpoints;
+        let lines = lines_of(&eps);
+        let scene = Scene {
+            view: MapView::Flow,
+            domain: "a.test".into(),
+            eps,
+            lines,
+            overrides: HashMap::new(),
+            flow_host: None,
+            hover: None,
+            pulses: Vec::new(),
+            now: Instant::now(),
+            scroll: ScrollHandle::new(),
+            tokens: Tokens::light(),
+            lang: Lang::En,
+        };
+        let drawn: usize = scene.lines.iter().map(|line| line.ep.count).sum();
+        assert_eq!(drawn, 5);
+        let sent = scene.endpoints(0..scene.lines.len());
+        assert_eq!((sent.len(), sent[0].count), (1, 4));
+        assert_eq!((scene.lines.len(), scene.operations(&[0, 1, 2])), (3, 2));
+        assert_eq!(scene.lines[0].text(), ("/gql Shell".into(), 5));
+        assert_eq!(
+            scene.title(0),
+            "POST https://gql.a.test/gql Shell\nA batch counts once for each of its operations."
+        );
+        assert_eq!(scene.title(2), "POST https://gql.a.test/gql");
+        let pulse = |operation: Option<&str>| Pulse {
+            key: "POST https://gql.a.test/gql".into(),
+            operation: operation.map(str::to_owned),
+            status: None,
+            start: Instant::now(),
+        };
+        assert_eq!(scene.leaf_of(&pulse(Some("Live"))), Some(1));
+        // A word that has no line of its own yet.
+        assert_eq!(scene.leaf_of(&pulse(Some("red-hat"))), Some(2));
+        // Without a batch there is nothing to say about one.
+        let mut store = TrafficStore::default();
+        store.upsert(posted("1", GQL, r#"{"operationName":"Shell"}"#), 1);
+        let mut map = EndpointMap::folding();
+        map.apply(&store);
+        let lines = lines_of(&map.folded().endpoints);
+        let alone = Scene { lines, ..scene };
+        assert_eq!(alone.title(0), "POST https://gql.a.test/gql Shell");
     }
 
     #[test]
@@ -3640,6 +4138,49 @@ mod view_tests {
         assert!(cx.debug_bounds("apimap-flow-row-19").is_some());
         click("apimap-focus", cx);
         panel.read_with(cx, |panel, _| assert_eq!(panel.flow_host, None));
+    }
+
+    #[gpui::test]
+    fn an_operation_has_a_row_of_its_own_in_both_views(cx: &mut TestAppContext) {
+        let store = store_of(&[]);
+        let posted = |id: &str, name: &str| RequestPatch {
+            method: Some("POST".into()),
+            request_post_data: Some(format!(r#"{{"operationName":"{name}"}}"#)),
+            ..request(id, "https://gql.solo.test/gql")
+        };
+        for (at, (id, name)) in [("a", "Shell"), ("b", "Live"), ("c", "Shell")]
+            .into_iter()
+            .enumerate()
+        {
+            store.lock().unwrap().upsert(posted(id, name), at as u64);
+        }
+        let (panel, cx) = open_in(MapView::Flow, &store, cx);
+        let mut events = cx.events::<ApiMapEvent, _>(&panel);
+        assert!(cx.debug_bounds("apimap-operations").is_some());
+        // The one with the most calls stands first and opens its own latest request.
+        for (row, id) in [("apimap-flow-row-0", "c"), ("apimap-flow-row-1", "b")] {
+            click(row, cx);
+            let opened = ApiMapEvent::OpenRequest(id.into());
+            assert_eq!(events.try_recv().ok(), Some(opened));
+        }
+        // The address is a branch of the tree, and its operations go by name.
+        click("apimap-view-tree", cx);
+        events.try_recv().unwrap();
+        for (row, id) in [("apimap-row-0", "b"), ("apimap-row-1", "c")] {
+            click(row, cx);
+            let opened = ApiMapEvent::OpenRequest(id.into());
+            assert_eq!(events.try_recv().ok(), Some(opened));
+        }
+        click("apimap-node-b:gql.solo.test/gql", cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.overrides["b:gql.solo.test/gql"])
+        });
+        // A new call runs to the line of its operation.
+        store.lock().unwrap().upsert(posted("d", "Live"), 9_000);
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.pulses[0].operation.as_deref(), Some("Live"))
+        });
     }
 
     #[gpui::test]

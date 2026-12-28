@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rever_analysis::operation::Shown;
 use rever_core::endpoint_path::endpoint_path;
 use url::Url;
 
@@ -80,6 +81,8 @@ pub struct TrafficState {
     pub selected: Vec<String>,
     pub detail_id: Option<String>,
     pub last_selected_id: Option<String>,
+    /// The addresses whose calls have names.
+    pub(crate) shown: Shown,
 }
 
 impl TrafficState {

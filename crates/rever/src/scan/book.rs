@@ -417,9 +417,14 @@ fn key_of(method: &str, url: &str, site: &Site) -> Key {
     (method.to_ascii_uppercase(), place)
 }
 
-/// One line that counts `calls` and names them.
-fn names_note(lang: Lang, key: &'static str, calls: &[String]) -> Option<String> {
-    let mut names: Vec<&str> = calls.iter().take(OTHERS).map(String::as_str).collect();
+/// One line that counts `calls` and names `most` of them.
+pub(super) fn names_note(
+    lang: Lang,
+    key: &'static str,
+    calls: &[String],
+    most: usize,
+) -> Option<String> {
+    let mut names: Vec<&str> = calls.iter().take(most).map(String::as_str).collect();
     names.sort_unstable();
     let more = if names.len() < calls.len() {
         ", …"
@@ -1958,7 +1963,7 @@ impl ScanRun {
         let (unfinished, untried) = (&self.book.unfinished, &self.book.untried);
         let all = [("scan.unfinished", unfinished), ("scan.untried", untried)];
         all.into_iter()
-            .filter_map(|(key, calls)| names_note(lang, key, calls))
+            .filter_map(|(key, calls)| names_note(lang, key, calls, OTHERS))
             .collect()
     }
 
@@ -3431,6 +3436,21 @@ mod tests {
         scan.check_rights(&captured[..1]);
         assert!(scan.rights_asked && scan.early.is_some());
         assert_eq!(checks(&scan), (all.clone(), 0, vec![1, 2, 3]));
+        // The site did not answer that, so it is asked for after they were let in, and an
+        // invitation into the group takes it out. It is told that nobody checked it.
+        let early = scan.early.as_mut().unwrap();
+        let away = "Could not tell: 3 of 3 requests had no answer (connection refused).";
+        early.outcomes = vec![Err(away.to_owned()); early.probes.len()];
+        early.probes.retain(|probe| probe.check == "idor");
+        assert_eq!(early.probes.len(), 1);
+        assert_eq!(checks(&scan), (all.clone(), 0, all.clone()));
+        let into = "api/groups/7/invitations";
+        let row = Arc::new(sent_for(&scan.second_user, "POST", into, 201));
+        scan.read_sent_with(move || vec![row.clone()]);
+        assert_eq!(checks(&scan), (vec![2, 3], 2, vec![2]));
+        scan.keep_left_early();
+        let named: Vec<&str> = scan.silent.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(named, ["idor GET /api/groups/7"]);
 
         // Without a login nobody gives a right: the second user signs up.
         let row = Arc::new(StoredRequest {
@@ -3477,6 +3497,72 @@ mod tests {
             scan.take_foreign(&mut endpoints, &captured, &scan.let_in(&captured));
             assert_eq!(endpoints, [format!("GET {LAB}{stands}")]);
         }
+    }
+
+    /// A group was found open beside the sessions, and the site did not say whether the second
+    /// user is kept out of it. They were let into it since, so another group is asked for at the
+    /// end. The finding is about the first one.
+    #[test]
+    fn a_finding_names_what_its_check_asked_for() {
+        use rever_core::traffic::{RequestPatch, TrafficStore};
+
+        let mut store = TrafficStore::default();
+        let captured = ["7", "8"].map(|id| {
+            let request = RequestPatch {
+                request_id: id.to_owned(),
+                url: Some(format!("{LAB}api/groups/{id}")),
+                method: Some("GET".to_owned()),
+                status: Some(200),
+                ..RequestPatch::default()
+            };
+            store.upsert(request, 1);
+            CapturedRequest {
+                authorization: Some("Bearer x".to_owned()),
+                ..call(id, "GET", &format!("api/groups/{id}"))
+            }
+        });
+        let mut scan = ScanRun::new(LAB, 4, "full");
+        scan.with_second_user = true;
+        scan.read_answers_with(|id| Some(format!(r#"{{"id":{id}}}"#)));
+        scan.phase = Phase::Workers;
+        scan.check_early(&captured[..1]);
+        let probes = scan.early.as_ref().unwrap().probes.clone();
+        scan.keep_requests(&probes, &store);
+        let early = scan.early.as_mut().unwrap();
+        let away = "Could not tell: 3 of 3 requests had no answer (connection refused).";
+        let said = |probe: &Probe| match probe.check {
+            "broken_auth" => Ok(r#"{"brokenAuth":true}"#.to_owned()),
+            "idor" => Err(away.to_owned()),
+            _ => Ok("{}".to_owned()),
+        };
+        early.outcomes = probes.iter().map(said).collect();
+        early.running = false;
+        let into = "api/groups/7/invitations";
+        let row = Arc::new(sent_for(&scan.second_user, "POST", into, 201));
+        scan.read_sent_with(move || vec![row.clone()]);
+
+        let mut actions = Vec::new();
+        scan.enter_probes(
+            &mut |_| Err("no session".to_owned()),
+            &captured,
+            &mut actions,
+        );
+        let Some(ScanAction::RunProbes(probes)) = actions.pop() else {
+            panic!("no checks at the end");
+        };
+        let auth = probes.iter().find(|probe| probe.check == "broken_auth");
+        assert!(auth.unwrap().endpoint.ends_with("groups/8"), "{probes:?}");
+        scan.keep_requests(&probes, &store);
+        let known = scan.said_early(&probes).into_iter();
+        let outcomes = known.map(|known| known.unwrap_or_else(|| Ok("{}".to_owned())));
+        let outcomes = outcomes.collect();
+        scan.set_probe_outcomes(outcomes);
+        let [finding] = scan.pending_machine_findings.as_slice() else {
+            panic!("{:?}", scan.pending_machine_findings);
+        };
+        assert!(finding.url.ends_with("groups/7"), "{finding:?}");
+        let request = finding.request.as_ref().unwrap();
+        assert!(request.url.ends_with("groups/7"), "{request:?}");
     }
 
     /// The whole scan waits for its last session. When that has what others left and finds
@@ -3691,6 +3777,11 @@ mod tests {
         early.outcomes = (0..probes.len()).map(said).collect();
         let outcomes: Vec<_> = early.outcomes.iter().cloned().map(Some).collect();
         assert_eq!(scan.said_early(&probes), outcomes);
+        // The site did not answer the first one, so that is asked once more at the end.
+        let away = "Could not tell: 4 of 4 requests had no answer (connection refused).";
+        scan.early.as_mut().unwrap().outcomes[0] = Err(away.to_owned());
+        let said = scan.said_early(&probes);
+        assert_eq!((&said[0], &said[1..]), (&None, &outcomes[1..]));
         let early = scan.early.as_mut().unwrap();
         early.asked_again.clear();
         let hit = probes.iter().rposition(|it| it.check != "jwt").unwrap();
@@ -3708,6 +3799,50 @@ mod tests {
         assert!(matches!(report[..], [ScanAction::ExportReport]));
         assert_eq!(items.len(), 1);
         assert!(items[0].title.contains("Machine probe"), "{:?}", items[0]);
+        let notes = scan.notes(rever_ui_kit::i18n::Lang::En);
+        let silent = "Not checked, since the site did not answer all requests: 1 (";
+        assert!(
+            notes.iter().any(|note| note.starts_with(silent)),
+            "{notes:?}"
+        );
+    }
+
+    /// The user stopped the scan before the site had answered one check. The report has to say
+    /// that nobody looked.
+    #[test]
+    fn checks_that_a_stop_cut_off_are_told() {
+        let captured = [call("a", "GET", "api/notes?q=1")];
+        let mut scan = ScanRun::new(LAB, 4, "full");
+        scan.phase = Phase::Workers;
+        scan.check_early(&captured);
+        let early = scan.early.as_mut().unwrap();
+        let cut = early.probes.len();
+        early.outcomes = vec![Err(rever_tools_http::STOPPED.to_owned()); cut];
+        scan.stop();
+        scan.keep_left_early();
+        let notes = scan.notes(rever_ui_kit::i18n::Lang::En);
+        let told = format!("{cut} checks or steps did not run.");
+        let is_told = notes.iter().any(|note| note.starts_with(&told));
+        assert!(cut > 1 && is_told, "{notes:?}");
+    }
+
+    /// A name that is twice in the query is one parameter: no check of it stays behind when the
+    /// site answers at the end.
+    #[test]
+    fn a_parameter_that_is_there_twice_is_checked_once() {
+        let captured = [call("a", "GET", "search?tag=a&tag=b")];
+        let mut scan = ScanRun::new(LAB, 4, "full");
+        scan.phase = Phase::Workers;
+        scan.check_early(&captured);
+        let early = scan.early.as_mut().unwrap();
+        let probes = early.probes.clone();
+        let xss = probes.iter().filter(|probe| probe.check == "xss");
+        assert_eq!(xss.count(), 1, "{probes:?}");
+        let away = "Could not tell: 4 of 4 requests had no answer (connection refused).";
+        early.outcomes = vec![Err(away.to_owned()); probes.len()];
+        assert!(scan.said_early(&probes).iter().all(Option::is_none));
+        scan.keep_left_early();
+        assert!(scan.silent.is_empty(), "{:?}", scan.silent);
     }
 
     /// A few calls that are left over start no session while others work on theirs, and the

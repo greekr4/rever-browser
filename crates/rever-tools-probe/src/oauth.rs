@@ -489,6 +489,7 @@ impl Tool for OauthProbe {
                 "skipped (no redirect_uri to vary)".to_owned()
             } else {
                 match send_attacker_redirect(&base, &u) {
+                    Some((0, _)) => "sent but no answer came".to_owned(),
                     Some((status, location)) => {
                         if redirect_accepted(status, location.as_deref(), ATTACKER_HOST) {
                             findings.push(Finding {

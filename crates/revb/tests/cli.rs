@@ -96,10 +96,13 @@ fn fixture_trusting(trusted_root: Option<u32>) -> (TempDir, socket::ControlServe
             name @ ("local_storage_get" | "session_storage_get" | "replay_request"
             | "repeater_send" | "auth_dump" | "console_eval" | "sqli_probe"
             | "cookie_delete" | "local_storage_clear") => format!("{name} ran"),
+            "__catalog" if args["tool"] == "browser_type" => return Reply::result(json!({"tools":[
+                {"name":"browser_type", "inputSchema":{"properties":{"whole":{"type":"boolean"}}}}
+            ]})),
             "__catalog" => return Reply::result(json!({"version": env!("CARGO_PKG_VERSION"), "tools":[
                 {"name":"echo", "description":"Echo arguments. More.", "inputSchema":{"properties":{"tab":{"type":"integer"}}}}
             ]})),
-            "echo" | "browser_evaluate" => args.to_string(),
+            "echo" | "browser_evaluate" | "browser_type" => args.to_string(),
             "browser_navigate" => "ok".into(),
             "plain" => "{ not json".into(),
             "number" => "3".into(),
@@ -898,6 +901,48 @@ fn run_last_prints_only_the_final_result_or_the_failed_step() {
     assert_eq!((code, out.as_str()), (3, ""), "{err}");
     assert!(
         err.contains("step 2 (console_eval): console_eval is not open"),
+        "{err}"
+    );
+}
+
+/// An action in the agent's own tab is answered with what changed since the answer before,
+/// so an answer that nobody prints must not be the one the next is compared with.
+#[test]
+fn run_last_does_not_build_on_answers_it_did_not_print() {
+    let (dir, _server) = fixture();
+    let ran = |steps: Value| run_code(&dir, &["run", "--last"], &steps.to_string(), &[]);
+    let step = json!({"tool":"browser_type"});
+    let whole = json!({"tool":"browser_type", "args":{"whole":false}});
+    assert_eq!(ran(json!([step, step])).1, "{\"whole\":true}\n");
+    assert_eq!(ran(json!([step, whole])).1, "{\"whole\":false}\n");
+    assert_eq!(ran(json!([step])).1, "{}\n");
+    // A last step that cannot give the whole page says so, and stays what a program reads.
+    let unread = "[revb] The answers of the steps before it were not printed: call browser_snapshot before you go on.\n";
+    let snapshot = json!({"tool":"browser_snapshot", "args":{"markdown":true}});
+    let tab = |tool: &str, tab: &str| json!({"tool":tool, "args":{"tab":tab, "markdown":true}});
+    let typed = tab("browser_type", "t1");
+    for (steps, said) in [
+        (json!([step, {"tool":"echo"}]), unread),
+        (json!([step, {"tool":"browser_evaluate"}]), unread),
+        (json!([snapshot, step, {"tool":"echo"}]), unread),
+        (json!([step, step]), ""),
+        (json!([step, snapshot]), ""),
+        // A whole answer about another tab tells nothing of the first one.
+        (json!([typed, tab("browser_snapshot", "t2")]), unread),
+        (json!([typed, tab("browser_type", "t2")]), unread),
+        (json!([typed, snapshot]), unread),
+        (json!([snapshot, typed]), unread),
+        (json!([typed, typed, tab("browser_snapshot", "t1")]), ""),
+        (json!([{"tool":"echo"}, {"tool":"echo"}]), ""),
+    ] {
+        let (code, out, err) = ran(steps.clone());
+        assert_eq!((code, err.as_str()), (0, said), "{steps}");
+        assert!(!out.contains("not printed"), "{out}");
+    }
+    let err = ran(json!([step, {"tool":"fail"}])).2;
+    assert!(err.starts_with("revb: step 2 (fail): refused\n"), "{err}");
+    assert!(
+        err.contains("call browser_snapshot before you go on"),
         "{err}"
     );
 }

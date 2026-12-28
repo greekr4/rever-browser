@@ -6,6 +6,7 @@
 //! cannot be aimed at the wider internet without the host being marked an owned
 //! lab target.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -22,7 +23,7 @@ use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 
 use crate::request_spec::RequestSpec;
-use crate::send::{count_answer, not_stopped, note_held};
+use crate::send::{NoAnswer, count_answer, not_stopped, note_held};
 use crate::{pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -179,29 +180,91 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
 }
 
 /// Read `socket` until the reply is complete, the socket closes or its time is over,
-/// returning whatever arrived. A reply ends where its `Content-Length`
-/// says; one with no length (or chunked) is read to the close, and a short
+/// returning whatever arrived and whether the socket closed. A reply ends where its
+/// `Content-Length` says; one with no length (or chunked) is read to the close, and a short
 /// response that never sends FIN comes back at the timeout. With `head_only` the
 /// read ends at the blank line after the headers: a server on keep-alive holds
 /// the socket for a next request and a 101 upgrade carries frames after it, so
 /// there a wait for the close only runs to the timeout.
-fn read_reply(socket: &mut impl Read, head_only: bool) -> Vec<u8> {
+fn read_reply(socket: &mut impl Read, head_only: bool) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
-    loop {
+    let closed = loop {
         match socket.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => break true,
             Ok(n) => {
                 out.extend_from_slice(&buffer[..n]);
                 if reply_complete(&out, head_only) {
-                    break;
+                    break false;
                 }
             }
-            // The end of the time just ends the collection.
-            Err(_) => break,
+            // The end of the time just ends the collection. Many servers close TLS without
+            // saying so first.
+            Err(error) => break error.kind() == io::ErrorKind::UnexpectedEof,
         }
+    };
+    (out, closed)
+}
+
+/// Whether `reply` came to the end that its head says: its length, its last chunk, or with
+/// neither of them that the server `closed` the socket. One that broke off before that is no
+/// answer, whatever its status.
+fn is_whole(reply: &[u8], closed: bool, head_only: bool) -> bool {
+    if reply_complete(reply, head_only) {
+        return true;
     }
-    out
+    let Some((head, body)) = split_head(reply) else {
+        return false;
+    };
+    match header_in(&head, "transfer-encoding") {
+        Some(kind) if kind.to_ascii_lowercase().contains("chunked") => has_last_chunk(body),
+        // It did not come to its length.
+        _ => closed && length_in(&head).is_none(),
+    }
+}
+
+/// Whether the chunks of `body` go on to the last one, which is empty.
+fn has_last_chunk(mut body: &[u8]) -> bool {
+    loop {
+        let Some(line) = body.windows(2).position(|at| at == b"\r\n") else {
+            return false;
+        };
+        let size = String::from_utf8_lossy(&body[..line]);
+        let size = size.split(';').next().unwrap_or_default().trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        // Behind the size and behind the chunk is a line end.
+        let next = size.checked_add(line + 4);
+        let Some(rest) = next.and_then(|next| body.get(next..)) else {
+            return false;
+        };
+        body = rest;
+    }
+}
+
+/// The head of `reply` and what came behind it, once the head is there.
+fn split_head(reply: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
+    let end = reply.windows(4).position(|window| window == b"\r\n\r\n")?;
+    Some((String::from_utf8_lossy(&reply[..end]), &reply[end + 4..]))
+}
+
+/// The value of the header `wanted` in `head`.
+fn header_in<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut named = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'));
+    let found = named.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    found.map(|(_, value)| value.trim())
+}
+
+/// The length of the body that `head` names.
+fn length_in(head: &str) -> Option<usize> {
+    header_in(head, "content-length")?.parse().ok()
 }
 
 /// Whether `reply` holds a whole reply: its head, then the body to the length the
@@ -209,32 +272,25 @@ fn read_reply(socket: &mut impl Read, head_only: bool) -> Vec<u8> {
 /// close, so this says false for it (and for a 204 or 304, which has no body
 /// whatever its head says).
 fn reply_complete(reply: &[u8], head_only: bool) -> bool {
-    let Some(head_end) = reply.windows(4).position(|window| window == b"\r\n\r\n") else {
+    let Some((head, body)) = split_head(reply) else {
         return false;
     };
     if head_only {
         return true;
     }
-    let head = String::from_utf8_lossy(&reply[..head_end]);
-    let mut lines = head.split("\r\n");
-    let status = lines
+    let status = head
+        .split("\r\n")
         .next()
         .and_then(|line| line.split(' ').nth(1))
         .and_then(|code| code.parse::<u16>().ok());
     if status.is_none_or(|status| matches!(status, 204 | 304 | 100..=199)) {
         return true;
     }
-    let header = |wanted: &str| {
-        let mut named = lines.clone().filter_map(|line| line.split_once(':'));
-        let found = named.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
-        found.map(|(_, value)| value.trim())
-    };
     // It never ends: its first events are enough.
-    if header("content-type").is_some_and(|kind| kind.starts_with(crate::send::EVENTS)) {
-        return reply.len() > head_end + 4;
+    if header_in(&head, "content-type").is_some_and(|kind| kind.starts_with(crate::send::EVENTS)) {
+        return !body.is_empty();
     }
-    let length = header("content-length").and_then(|value| value.parse::<usize>().ok());
-    length.is_some_and(|length| reply.len() >= head_end + 4 + length)
+    length_in(&head).is_some_and(|length| body.len() >= length)
 }
 
 /// A socket with one end for all that goes over it, the TLS handshake too: a server that
@@ -318,13 +374,27 @@ fn send_raw(
     timeout: Duration,
     head_only: bool,
 ) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
     let reply = admit_and_exchange(host, port, payload, tls, timeout, head_only);
     // The status line is at the start.
-    let start = reply.iter().flatten().take(64).copied().collect::<Vec<_>>();
-    count_answer(parse_raw_response(&start).status, true);
-    reply
+    let (bytes, whole) = reply
+        .as_ref()
+        .map_or((&[][..], false), |(reply, whole)| (&reply[..], *whole));
+    let start = &bytes[..bytes.len().min(64)];
+    // Only its text is left of the error.
+    let says = |word: &str| reply.as_ref().is_err_and(|error| error.contains(word));
+    let case = if started.elapsed() >= timeout {
+        Some(NoAnswer::TimedOut)
+    } else if says("refused") {
+        Some(NoAnswer::Refused)
+    } else {
+        (says("lookup") || says("resolve")).then_some(NoAnswer::NoHost)
+    };
+    count_answer(parse_raw_response(start).status, whole, case);
+    reply.map(|(reply, _)| reply)
 }
 
+/// The reply, and whether it is whole ([`is_whole`]).
 fn admit_and_exchange(
     host: &str,
     port: u16,
@@ -332,7 +402,7 @@ fn admit_and_exchange(
     tls: bool,
     timeout: Duration,
     head_only: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     // A raw socket asks for no scope otherwise: its callers ask for a host of the user.
     let allowed =
         not_stopped().and_then(|()| raw_block(host, port, tls, payload).map_or(Ok(()), Err));
@@ -344,9 +414,11 @@ fn admit_and_exchange(
         }
     });
     let admitted = admitted.inspect_err(|reason| note_held(reason))?;
-    let reply = exchange(host, port, payload, tls, timeout, head_only)?;
+    let (reply, closed) = exchange(host, port, payload, tls, timeout, head_only)?;
     admitted.answered(parse_raw_response(&reply).status);
-    Ok(reply)
+    // The answer to a HEAD names the length of a body that does not come.
+    let whole = is_whole(&reply, closed, head_only || payload.starts_with(b"HEAD "));
+    Ok((reply, whole))
 }
 
 fn exchange(
@@ -356,7 +428,7 @@ fn exchange(
     tls: bool,
     timeout: Duration,
     head_only: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
@@ -673,6 +745,31 @@ mod tests {
         let no_content = b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n";
         assert!(reply_complete(no_content, false));
         assert!(!reply_complete(b"HTTP/1.1 200 OK\r\n", true));
+    }
+
+    #[test]
+    fn a_reply_is_whole_when_it_came_to_the_end_its_head_says() {
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n";
+        const SIZED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+        const NEITHER: &str = "HTTP/1.1 200 OK\r\n\r\n";
+        for (head, body, open, closed) in [
+            (CHUNKED, "2;x=y\r\nok\r\n0\r\n\r\n", true, true),
+            // A zero inside of a chunk is not the last one.
+            (CHUNKED, "5\r\n\r\n0\r\n", false, false),
+            (CHUNKED, "2\r\nok\r\n", false, false),
+            (CHUNKED, "", false, false),
+            (CHUNKED, "ffffffffffffffff\r\nok\r\n0\r\n", false, false),
+            (SIZED, "ok", true, true),
+            (SIZED, "o", false, false),
+            (NEITHER, "ok", false, true),
+            ("HTTP/1.1 200 OK\r\n", "", false, false),
+        ] {
+            let reply = format!("{head}{body}");
+            let whole = |closed| is_whole(reply.as_bytes(), closed, false);
+            assert_eq!((whole(false), whole(true)), (open, closed), "{reply}");
+        }
+        // The head is all that was asked for.
+        assert!(is_whole(SIZED.as_bytes(), false, true));
     }
 
     /// The length counts bytes: a body outside of ASCII goes out whole, and `raw`

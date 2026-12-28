@@ -250,6 +250,8 @@ pub struct TabInfo {
     pub held: bool,
     /// A tab of a scan, which closes with it. The app opened it, so `opened_by` says user.
     pub in_scan: bool,
+    /// When the user last clicked, typed or went to another page in it.
+    pub user_did: Option<std::time::Instant>,
 }
 
 /// The outside agent that owns an agent tab, as the app saw it for the caller.

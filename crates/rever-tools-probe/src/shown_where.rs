@@ -269,7 +269,7 @@ impl Tool for ShownWhere {
                 })
                 .collect();
             let answers = send_all(specs.clone(), AT_ONCE, TIMEOUT).await;
-            let silent = answers.iter().filter(|answer| !answer.answered()).count();
+            let silent = answers.iter().filter(|answer| answer.silent()).count();
             let mut found = Vec::new();
             for (spec, answer) in specs.iter().zip(&answers) {
                 let hits: Vec<(&String, (bool, String))> = values

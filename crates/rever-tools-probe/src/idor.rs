@@ -19,7 +19,7 @@ use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
     RequestSpec, build_request_spec, parse_raw_response, raw_request_of, restore_marker,
-    send_raw_over_socket,
+    send_raw_over_socket, unanswered_on_this_thread,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -35,6 +35,9 @@ struct RawReply {
     status: u16,
     body: String,
     bytes: usize,
+    /// Whether it is no answer to the question: none came, it broke off, or the server answers
+    /// nobody right now. That is no denial.
+    silent: bool,
 }
 
 /// Copy request headers, drop the ones `build_raw_request` manages and the two
@@ -153,12 +156,6 @@ fn ok_2xx(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-/// Whether a control got no answer to its question: the connection failed, or the server
-/// answers nobody right now. That is no denial.
-fn unanswered(reply: &RawReply) -> bool {
-    matches!(reply.status, 0 | 429 | 502..=504)
-}
-
 /// BOLA decision: confirmed when the cross-tenant session reads the same
 /// resource anonymous could not.
 fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (bool, String) {
@@ -181,7 +178,7 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
         );
     }
     if ok_2xx(cross.status) && same_resource(&baseline.body, &cross.body) {
-        if unanswered(noauth) {
+        if noauth.silent {
             return (false, unanswered_note(noauth));
         }
         return (
@@ -191,6 +188,13 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
                 cross.status, noauth.status
             ),
         );
+    }
+    if cross.silent {
+        return (false, unanswered_note(cross));
+    }
+    // The start of the owner's answer is enough for a match, and a denial needs none of it.
+    if baseline.silent && ok_2xx(cross.status) {
+        return (false, unanswered_note(baseline));
     }
     let suffix = if ok_2xx(cross.status) {
         " with a different body"
@@ -206,10 +210,10 @@ fn idor_decision(baseline: &RawReply, noauth: &RawReply, cross: &RawReply) -> (b
     )
 }
 
-fn unanswered_note(control: &RawReply) -> String {
+fn unanswered_note(reply: &RawReply) -> String {
     format!(
-        "the {} request that has to be denied got no answer (HTTP {}), so nothing is proven: inconclusive, try again later.",
-        control.label, control.status
+        "the {} request got no whole answer (HTTP {}), so nothing is proven: inconclusive, try again later.",
+        reply.label, reply.status
     )
 }
 
@@ -313,8 +317,12 @@ fn noauth_decision(baseline: &RawReply, noauth: &RawReply, bogus: &RawReply) -> 
     let none_ok = ok_2xx(noauth.status) && same_resource(&baseline.body, &noauth.body);
     let garbage_ok = ok_2xx(bogus.status) && same_resource(&baseline.body, &bogus.body);
     match (none_ok, garbage_ok) {
-        (true, false) if unanswered(bogus) => (false, unanswered_note(bogus)),
-        (false, true) if unanswered(noauth) => (false, unanswered_note(noauth)),
+        (true, false) if bogus.silent => (false, unanswered_note(bogus)),
+        (false, _) if noauth.silent => (false, unanswered_note(noauth)),
+        // The start of the owner's answer is enough for a match, and a denial needs none of it.
+        (false, false) if baseline.silent && [noauth, bogus].iter().any(|r| ok_2xx(r.status)) => {
+            (false, unanswered_note(baseline))
+        }
         (true, true) => (
             false,
             format!(
@@ -376,22 +384,15 @@ fn raw_replay(
     );
     let host_line = format!("{host}:{port}");
     let payload = raw_request_of(base, &path_and_search, &headers, &host_line);
-    match send_raw_over_socket(host, port, &payload, tls, RAW_TIMEOUT) {
-        Ok(raw) => {
-            let parsed = parse_raw_response(&raw);
-            RawReply {
-                label,
-                status: parsed.status,
-                bytes: parsed.body.chars().count(),
-                body: parsed.body,
-            }
-        }
-        Err(_) => RawReply {
-            label,
-            status: 0,
-            body: String::new(),
-            bytes: 0,
-        },
+    let before = unanswered_on_this_thread();
+    let raw = send_raw_over_socket(host, port, &payload, tls, RAW_TIMEOUT).unwrap_or_default();
+    let parsed = parse_raw_response(&raw);
+    RawReply {
+        label,
+        status: parsed.status,
+        bytes: parsed.body.chars().count(),
+        body: parsed.body,
+        silent: unanswered_on_this_thread() > before,
     }
 }
 
@@ -630,6 +631,7 @@ mod tests {
             status,
             body: body.to_owned(),
             bytes: body.len(),
+            silent: matches!(status, 0 | 429 | 502..=504),
         }
     }
 
@@ -889,9 +891,50 @@ mod tests {
             assert!(!broken, "{status}");
             let (bola, _) = idor_decision(&owner, &reply("noauth", status, ""), &served("cross"));
             assert!(!bola, "{status}");
+            // Nor is it a sign that the site keeps strangers out.
+            let silent = |label| reply(label, status, "");
+            let (_, note) = noauth_decision(&owner, &silent("noauth"), &silent("bogus"));
+            assert!(note.contains("inconclusive"), "{status}: {note}");
+            let (_, note) = idor_decision(&owner, &reply("noauth", 401, ""), &silent("cross"));
+            assert!(note.contains("inconclusive"), "{status}: {note}");
+        }
+        // Of the owner's own answer only the head came, so there is nothing to compare with.
+        let cut = RawReply {
+            silent: true,
+            ..reply("baseline", 200, "")
+        };
+        let other = || reply("other", 200, "{}");
+        for (_, note) in [
+            noauth_decision(&cut, &other(), &other()),
+            idor_decision(&cut, &other(), &other()),
+        ] {
+            assert!(note.contains("inconclusive"), "{note}");
         }
         // A server that trips over a garbage credential did not serve the resource.
         assert!(noauth_decision(&owner, &served("noauth"), &reply("bogus", 500, "")).0);
+    }
+
+    /// The answer of the owner goes on for longer than a check waits. Its start came.
+    #[test]
+    fn the_start_of_a_long_answer_is_enough_to_compare_with() {
+        let cut = RawReply {
+            silent: true,
+            ..reply("baseline", 200, &RESOURCE[..30])
+        };
+        let served = |label| reply(label, 200, RESOURCE);
+        let denied = |label| reply(label, 401, "");
+        assert!(noauth_decision(&cut, &served("noauth"), &denied("bogus")).0);
+        assert!(noauth_decision(&cut, &denied("noauth"), &served("bogus")).0);
+        assert!(idor_decision(&cut, &denied("noauth"), &served("cross")).0);
+
+        let (_, note) = noauth_decision(&cut, &denied("noauth"), &denied("bogus"));
+        assert!(note.contains("authentication is enforced"), "{note}");
+        let (_, note) = idor_decision(&cut, &denied("noauth"), &denied("cross"));
+        assert!(note.contains("scoped to its owner"), "{note}");
+        // The rest of the answer could be what a garbage credential got.
+        let other = reply("bogus", 200, "{}");
+        let (broken, note) = noauth_decision(&cut, &denied("noauth"), &other);
+        assert!(!broken && note.contains("inconclusive"), "{note}");
     }
 
     /// Decides over a page that answers the call number `call` with `body(call)`.

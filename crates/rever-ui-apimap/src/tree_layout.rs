@@ -18,6 +18,10 @@ pub struct Leaf {
     pub host: String,
     pub method: String,
     pub path: String,
+    /// What its calls do, where the address takes many operations.
+    pub operation: String,
+    /// The endpoint it belongs to: its operations are leaves of their own.
+    pub endpoint: usize,
     pub count: usize,
     pub statuses: Vec<u16>,
 }
@@ -39,6 +43,7 @@ pub struct Node {
     /// Centre of the pill.
     pub y: f32,
     pub w: f32,
+    /// The endpoints under it, or the operations when the branch is the address of one.
     pub endpoints: usize,
     pub calls: usize,
     pub folded: bool,
@@ -243,10 +248,15 @@ impl<'a> Tree<'a> {
             children.push(Child::Node(child));
         }
         children.sort_by_cached_key(|c| match *c {
-            Child::Node(n) => (self.nodes[n].path.clone(), 0, String::new()),
+            Child::Node(n) => (self.nodes[n].path.clone(), 0, String::new(), String::new()),
             Child::Leaf(i) => {
                 let l = &self.leaves[i];
-                (l.path.clone(), 1 + method_rank(&l.method), l.method.clone())
+                (
+                    l.path.clone(),
+                    1 + method_rank(&l.method),
+                    l.method.clone(),
+                    l.operation.clone(),
+                )
             }
         });
         self.nodes[at].children = children;
@@ -343,10 +353,21 @@ impl<'a> Tree<'a> {
     ) -> Option<(usize, usize)> {
         let t = &self.nodes[at];
         let folded = at != 0 && !open[at];
+        let mut of: Vec<usize> = t.leaves.iter().map(|&i| self.leaves[i].endpoint).collect();
+        of.sort_unstable();
+        of.dedup();
+        let endpoints = match (t.kind, of.len()) {
+            // One address: its operations, without the row of the calls that name none.
+            (NodeKind::Branch, 1) => {
+                let named = |&&i: &&usize| !self.leaves[i].operation.is_empty();
+                t.leaves.iter().filter(named).count()
+            }
+            (_, endpoints) => endpoints,
+        };
         let digits = if at == 0 {
             0
         } else {
-            1 + t.leaves.len().to_string().len()
+            1 + endpoints.to_string().len()
         };
         let chars = t.label.chars().count() + digits;
         let me = out.nodes.len();
@@ -359,7 +380,7 @@ impl<'a> Tree<'a> {
             w: (chars as f32 * CHAR_W + PILL_PAD)
                 .ceil()
                 .min(COL_CAP[t.column]),
-            endpoints: t.leaves.len(),
+            endpoints,
             calls: t.calls,
             folded,
             column: t.column,
@@ -591,6 +612,8 @@ mod tests {
                 host: host.into(),
                 method: method.into(),
                 path: path.into(),
+                operation: String::new(),
+                endpoint: i,
                 count,
                 statuses: vec![200],
             })
@@ -680,6 +703,8 @@ mod tests {
                     host: host.into(),
                     method: method.into(),
                     path,
+                    operation: String::new(),
+                    endpoint: out.len(),
                     count,
                     statuses,
                 });
@@ -707,6 +732,33 @@ mod tests {
                 prefix_chars: 0
             }
         );
+    }
+
+    #[test]
+    fn an_address_with_several_operations_is_a_branch() {
+        let mut data = leaves(&[
+            ("h", "POST", "/api/gql", 1),
+            ("h", "POST", "/api/gql", 9),
+            ("h", "POST", "/rpc", 1),
+            ("h", "POST", "/api/gql", 2),
+        ]);
+        for (leaf, name) in data.iter_mut().zip(["Shell", "Live", "pay", ""]) {
+            leaf.operation = name.into();
+        }
+        data[1].endpoint = data[0].endpoint;
+        data[3].endpoint = data[0].endpoint;
+        let l = layout(&data, "site", &none(), 1020.0, 320.0);
+        let branch = node(&l, "b:h/api/gql").expect("a branch");
+        // Its calls without a name have a row and are no operation.
+        assert_eq!((branch.label.as_str(), branch.endpoints), ("/api/gql", 2));
+        // The host counts addresses.
+        assert_eq!(node(&l, "h:h").unwrap().endpoints, 2);
+        // By name, and an address with one operation is one row of its parent.
+        let order: Vec<usize> = [103, 101, 100, 102]
+            .map(|id| row_of_leaf(&l, id).expect("a row"))
+            .to_vec();
+        assert_eq!(order, [0, 1, 2, 3]);
+        assert_eq!(l.nodes[row_for(&l, 102).owner].key, "h:h");
     }
 
     #[test]

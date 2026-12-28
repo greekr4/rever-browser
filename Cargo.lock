@@ -7397,6 +7397,7 @@ name = "rever-ui-traffic"
 version = "0.0.0"
 dependencies = [
  "gpui",
+ "rever-analysis",
  "rever-core",
  "rever-scope",
  "rever-ui-kit",

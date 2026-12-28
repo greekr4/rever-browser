@@ -5,8 +5,12 @@
 //! capture-not-send fence and the session scope are enforced in one place — a
 //! probe never opens its own socket.
 
-use rever_tools_api::tool::ToolRegistry;
+use rever_tools_api::tool::{Tool, ToolRegistry};
 use serde_json::{Value, json};
+use unanswered::Honest;
+
+/// How the scan reads that a check fired, and that the site did not answer it.
+pub use unanswered::{fired, is_unanswered, unanswered_in};
 
 /// The fields of a JSON body the parameter probes can fill, by the name they take.
 pub use common::{field_name, json_fields, json_pointer};
@@ -76,11 +80,22 @@ mod shown_where;
 mod sqli;
 mod ssrf;
 mod ssti;
+mod unanswered;
 mod websocket;
 mod xxe;
 
+/// Where the tools go that [`register`] names: each one is [`Honest`].
+struct Checks<'a>(&'a mut ToolRegistry);
+
+impl Checks<'_> {
+    fn register(&mut self, check: impl Tool + 'static) {
+        self.0.register(Honest(check));
+    }
+}
+
 /// Registers the tools in catalog order.
 pub fn register(registry: &mut ToolRegistry) {
+    let mut registry = Checks(registry);
     registry.register(crlf::CrlfTest);
     registry.register(sqli::SqliProbe);
     registry.register(nosqli::NosqliProbe);

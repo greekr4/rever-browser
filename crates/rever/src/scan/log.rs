@@ -2,12 +2,16 @@ use std::sync::LazyLock;
 
 use percent_encoding::percent_decode_str;
 use regex::Regex;
+use rever_core::traffic::StoredRequest;
 use rever_tool_profile::risky_tools::{called_tool, is_own_cli};
 use rever_tools_redteam::findings::MachineFinding;
 use serde_json::Value;
+use url::form_urlencoded;
 
 use super::checks::severity_of_check;
 use super::endpoints::{folded_path, path_of};
+use super::novelty::names_a_value;
+use crate::scan_report::{page_path, report_mask, scrub};
 
 /// The title of a finding a `revb call finding_add` was given, when it has one.
 pub(super) fn finding_title(args: Option<&Value>) -> Option<String> {
@@ -93,6 +97,41 @@ fn one_line(text: &str) -> String {
     } else {
         one
     }
+}
+
+/// A `check` of `endpoint` as the report names it, and `row` is the captured request it was
+/// asked with. A query can carry a token, so it stays out. So does what was sent without a
+/// name, as the whole query of `/verify?eyJ...` or a body that is only a token.
+pub(super) fn check_name(
+    check: &str,
+    endpoint: &str,
+    param: Option<&str>,
+    row: Option<&StoredRequest>,
+) -> String {
+    let (method, url) = endpoint.split_once(' ').unwrap_or(("GET", endpoint));
+    let at = page_path(url);
+    let Some(param) = param else {
+        return format!("{check} {method} {at}");
+    };
+    let is_value = |sent: &str| {
+        sent.split('&').any(|part| {
+            let bare = part.trim_end_matches('=');
+            let mut names = form_urlencoded::parse(bare.as_bytes()).map(|(name, _)| name);
+            let name = names.next().unwrap_or_default();
+            // An empty field ends with one `=`, and so does many a token.
+            let is_field = part.strip_suffix('=') == Some(bare) && !names_a_value(&name);
+            !bare.contains('=') && !is_field && (bare == param || name == param)
+        })
+    };
+    let query = url.split_once('?').map(|(_, query)| query);
+    let query = query.map(|query| query.split('#').next().unwrap_or(query));
+    let body = row.and_then(StoredRequest::request_text);
+    let shown = match query.is_some_and(is_value) || body.as_deref().is_some_and(is_value) {
+        true => report_mask(param),
+        // A form writes `kim@example.com` as `kim%40example.com`.
+        false => scrub(&percent_decode_str(param).decode_utf8_lossy()),
+    };
+    format!("{check} {method} {at} {}", one_line(&shown))
 }
 
 /// Reasons [`failed_checks`] writes out for one check. A site that went down fails each
@@ -329,6 +368,80 @@ mod tests {
         // Two names with the same start are two parameters.
         let whole = machine_finding("sqli", "GET", "/", Some(&long), "{}", true, false);
         assert_eq!(whole.param, Some(long));
+    }
+
+    /// The report goes to others, and the site picks the names.
+    #[test]
+    fn a_check_is_named_without_what_was_sent() {
+        const TOKEN: &str = "k3yOfTheUser9x8c7v6b5n4m";
+        let sent = |body: &str| StoredRequest {
+            request_post_data: Some(body.to_owned()),
+            ..StoredRequest::default()
+        };
+        let named = |call: &str, param: &str, body: Option<&str>| {
+            let row = body.map(sent);
+            check_name("xss", call, Some(param), row.as_ref())
+        };
+        for (call, param, body, name) in [
+            ("GET http://a.test/s?q=1&t=2", "q", None, "xss GET /s q"),
+            (
+                "POST http://a.test/s",
+                "user[name]",
+                Some("user[name]=k&v=1"),
+                "xss POST /s user[name]",
+            ),
+            (
+                "POST http://a.test/s",
+                "/user/name",
+                Some(r#"{"user":{"name":"k"}}"#),
+                "xss POST /s /user/name",
+            ),
+            (
+                "GET http://a.test/s?a%0A%23%20b=1",
+                "a\n# b",
+                None,
+                "xss GET /s a # b",
+            ),
+            // Both have no value yet.
+            ("GET http://a.test/s?q=", "q", None, "xss GET /s q"),
+            (
+                "POST http://a.test/s",
+                "user%5Bname%5D",
+                Some("user%5Bname%5D=&v="),
+                "xss POST /s user[name]",
+            ),
+        ] {
+            assert_eq!(named(call, param, body), name);
+        }
+        let verify = format!("GET http://a.test/verify?{TOKEN}#top");
+        let padded = "k3yOfTheUser%2B9x8c7v6b5n4m";
+        let decoded = format!("GET http://a.test/verify?{padded}");
+        for said in [
+            named(&verify, TOKEN, None),
+            named(&decoded, "k3yOfTheUser+9x8c7v6b5n4m", None),
+            named("POST http://a.test/verify", TOKEN, Some(TOKEN)),
+            named("POST http://a.test/verify", padded, Some(padded)),
+            named(
+                "POST http://a.test/s",
+                "/items/kim@example.com/qty",
+                Some("{}"),
+            ),
+            named(
+                "POST http://a.test/s",
+                "perm%5Bkim%40example.com%5D",
+                Some("perm%5Bkim%40example.com%5D=read"),
+            ),
+            named(&format!("GET http://a.test/verify?{TOKEN}="), TOKEN, None),
+            named(&format!("GET http://a.test/verify?{TOKEN}=="), TOKEN, None),
+            named(
+                "POST http://a.test/verify",
+                TOKEN,
+                Some(&format!("{TOKEN}==")),
+            ),
+        ] {
+            let shown = ["OfTheUser", "kim@example", "kim%40example"];
+            assert!(!shown.iter().any(|sent| said.contains(sent)), "{said}");
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
 use crate::scan_items::Names;
-use crate::scan_report::{ApiHosts, command_for, hidden_endpoint, kind_of, scrub, slot};
+use crate::scan_report::{ApiHosts, command_for, hidden_endpoint, kind_of, md_text, scrub, slot};
 
 /// The newest calls of one endpoint a table reads.
 pub(crate) const CALLS_READ: usize = 20;
@@ -1591,23 +1591,6 @@ fn md_code(text: &str) -> String {
         ""
     };
     format!("{fence}{pad}{}{pad}{fence}", text.replace('|', "\\|"))
-}
-
-/// Text for a Markdown table cell or line: on one line, with the characters Markdown
-/// reads escaped.
-fn md_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' | '\r' => out.push(' '),
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 use rever_ui_kit::i18n::Lang;
 
-use crate::source::{location, mono, place_in, table};
+use crate::source::{mono, place_in, place_of, table};
 use crate::{Analysis, esc};
 
 /// What an analyst can suspect, as locale keys: it writes the English of one of them.
@@ -78,7 +78,7 @@ pub(crate) fn section(out: &mut String, found: &Analysis, lang: Lang) {
         vec![
             mono(&call.method),
             mono(&call.url),
-            mono(&place_in(&location(&call.script, call.line), lang)),
+            mono(&place_in(&place_of(call), lang)),
         ]
     });
     table(

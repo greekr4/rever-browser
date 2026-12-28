@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
 use rever_core::traffic::{RequestPatch, TrafficStore};
-use rever_tools_api::tool::{NoBrowser, ToolContext, ToolRegistry};
+use rever_tools_api::tool::{BoxFuture, Browser, NoBrowser, ToolContext, ToolRegistry};
 use rever_tools_api::utils::Content;
 use serde_json::{Value, json};
 
@@ -81,7 +81,8 @@ struct Site {
 
 impl Site {
     /// Every call is answered in a thread of its own, as the calls of a burst need it. An
-    /// answer may start with header lines of its own and an empty one.
+    /// answer may start with header lines of its own and an empty one. With status 0 the site
+    /// sends the text as it is and hangs up.
     fn new(answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> Self {
         let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
         let (log, answer) = (seen.clone(), Arc::new(answer));
@@ -93,6 +94,10 @@ impl Site {
                 };
                 log.lock().unwrap().push(asked.clone());
                 let (status, text) = answer(&asked);
+                if status == 0 {
+                    let _ = socket.write_all(text.as_bytes());
+                    return;
+                }
                 let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("X: y", &text));
                 let _ = write!(
                     socket,
@@ -335,36 +340,39 @@ async fn an_error_of_a_database_that_comes_only_with_the_quote_is_an_injection()
     assert_eq!(result["contexts"], json!(["error"]));
     assert_eq!(site.sent(), 3);
 
-    // The value stands in the query as a number, and the page only names the driver.
-    let site = Site::new(|asked| {
-        static QUERY: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^\d+(?: AND (\d+)\*(\d+)=(\d+))?$").unwrap());
-        let id = field(asked, "id");
-        let Some(query) = QUERY.captures(id.as_str().unwrap()) else {
-            return (200, "<b>Warning</b>: mysqli_result expected".to_owned());
-        };
-        let number = |at: usize| {
-            query
-                .get(at)
-                .map_or(0, |n| n.as_str().parse::<u64>().unwrap())
-        };
-        let holds = number(1) * number(2) == number(3);
-        (
-            200,
-            if holds {
-                "<h1>Mug</h1>"
-            } else {
-                "<h1>Not found</h1>"
-            }
-            .to_owned(),
-        )
-    });
-    site.captured("n", "POST /product", Some(r#"{"id":"5"}"#), "<h1>Mug</h1>");
-    let number = json!({ "requestId": "n", "param": "id" });
-    let result = site.check("sqli_probe", number).await;
-    assert_eq!(result["sqli"], true, "{result}");
-    assert_eq!(result["contexts"], json!(["boolean"]));
-    assert_eq!(site.sent(), 8);
+    // The value stands in the query as a number, and the page only names the driver. Another
+    // site says it with a status that a busy server has too.
+    for failed in [200, 503] {
+        let site = Site::new(move |asked| {
+            static QUERY: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"^\d+(?: AND (\d+)\*(\d+)=(\d+))?$").unwrap());
+            let id = field(asked, "id");
+            let Some(query) = QUERY.captures(id.as_str().unwrap()) else {
+                return (failed, "<b>Warning</b>: mysqli_result expected".to_owned());
+            };
+            let number = |at: usize| {
+                query
+                    .get(at)
+                    .map_or(0, |n| n.as_str().parse::<u64>().unwrap())
+            };
+            let holds = number(1) * number(2) == number(3);
+            (
+                200,
+                if holds {
+                    "<h1>Mug</h1>"
+                } else {
+                    "<h1>Not found</h1>"
+                }
+                .to_owned(),
+            )
+        });
+        site.captured("n", "POST /product", Some(r#"{"id":"5"}"#), "<h1>Mug</h1>");
+        let number = json!({ "requestId": "n", "param": "id" });
+        let result = site.check("sqli_probe", number).await;
+        assert_eq!(result["sqli"], true, "{result}");
+        assert_eq!(result["contexts"], json!(["boolean"]));
+        assert_eq!(site.sent(), 8);
+    }
 
     let site = searching_site(|text, _| {
         let error = "MongoServerError: SyntaxError: unterminated string literal";
@@ -718,6 +726,10 @@ async fn an_outside_address_that_failed_once_does_not_make_the_inside_one_a_fetc
     let out = fetching.check("ssrf_probe", args.clone()).await;
     assert_eq!(out["vulnerable"], true, "{out}");
     assert_eq!(fetching.sent(), 4);
+    // The 502 of the outside address is a part of the proof.
+    let count = "2 of 4 requests had no answer (HTTP 429 or 502 to 504).";
+    let (field, said) = out.as_object().unwrap().iter().next_back().unwrap();
+    assert_eq!((field.as_str(), said), ("unanswered", &json!(count)));
 
     let quiet: [fn(usize, &str) -> u16; 2] = [
         // Down for the first call, or for every other one.
@@ -881,6 +893,11 @@ fn leaving_site(status: u16, to: String) -> Site {
             format!("Location: {to}\r\n{grant}\r\nCache-Control: public, max-age=60\r\n\r\n{echo}"),
         )
     });
+    with_calls(site)
+}
+
+/// `site` once the app captured the calls that the checks take.
+fn with_calls(site: Site) -> Site {
     let form = "application/x-www-form-urlencoded";
     let upload = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nx\r\n--B--\r\n";
     for (id, call, kind, body) in [
@@ -1548,4 +1565,280 @@ async fn a_header_that_the_site_believes_opens_an_address() {
         .await;
     assert_eq!(out["verdict"], "confirmed", "{out}");
     assert_eq!(out["opened"][0]["header"], "X-Real-IP: 127.0.0.1", "{out}");
+}
+
+// ── a site that is away ──────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Away {
+    /// Nobody takes the connection.
+    Refuses,
+    /// It takes each request and hangs up.
+    Breaks,
+    /// It answers the first one, and hangs up after that.
+    AfterOne,
+    /// It has no time for anybody.
+    Busy,
+}
+
+/// A page whose `fetch` gets what such a site gives it.
+struct FetchingPage(Away, AtomicUsize);
+
+impl Browser for FetchingPage {
+    fn evaluate<'a>(&'a self, script: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+        let first = self.1.fetch_add(1, Ordering::SeqCst) == 0;
+        let status = match self.0 {
+            Away::AfterOne if first => json!(404),
+            Away::Busy if script.contains("length:") => json!({ "status": 503, "length": 4 }),
+            Away::Busy => json!(503),
+            _ => Value::Null,
+        };
+        Box::pin(async move { Ok(status) })
+    }
+}
+
+fn away_site(away: Away) -> Site {
+    let calls = AtomicUsize::new(0);
+    let open = Listening::new(move |mut socket| {
+        let first =
+            read_request(&mut socket).is_some() && calls.fetch_add(1, Ordering::SeqCst) == 0;
+        if first && away == Away::AfterOne {
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+        }
+        if away == Away::Busy {
+            let _ = write!(
+                socket,
+                "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+            );
+        }
+    });
+    let page = FetchingPage(away, AtomicUsize::new(0));
+    let site = with_calls(Site {
+        // Nobody listens on port 1.
+        port: if away == Away::Refuses { 1 } else { open.port },
+        _open: open,
+        seen: Arc::default(),
+        ctx: ToolContext::new(Arc::default(), Arc::new(page), std::env::temp_dir()),
+    });
+    let ask = "/oauth/authorize?response_type=code&client_id=a&state=f3a9c1d2e4b5a6978812&code_challenge=abc&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fapp.example%2Fcb";
+    site.captured("oauth", &format!("GET {ask}"), None, "ok");
+    site.captured(
+        "note",
+        "POST /notes",
+        Some(r#"{"note":"zebra-mark"}"#),
+        "ok",
+    );
+    site.captured("proxied", "GET /p", None, "ok");
+    site.captured("socket", "GET /socket", None, "");
+    site.captured("staff", "GET /desk", None, "");
+    let headers = |name: &str, value: &str| Some([(name.to_owned(), value.to_owned())].into());
+    for patch in [
+        RequestPatch {
+            request_id: "proxied".to_owned(),
+            response_headers: headers("Via", "1.1 varnish"),
+            ..RequestPatch::default()
+        },
+        RequestPatch {
+            request_id: "socket".to_owned(),
+            url: Some(format!("ws://127.0.0.1:{}/socket", site.port)),
+            request_headers: headers("Cookie", "sid=1"),
+            status: Some(101),
+            ..RequestPatch::default()
+        },
+        RequestPatch {
+            request_id: "staff".to_owned(),
+            status: Some(403),
+            ..RequestPatch::default()
+        },
+    ] {
+        site.ctx.traffic.lock().unwrap().upsert(patch, 99);
+    }
+    site
+}
+
+/// A check that compares two answers and got one of them has nothing to compare.
+#[tokio::test]
+async fn an_answer_without_the_one_to_compare_it_with_proves_nothing() {
+    let site = Site::new(|asked| {
+        let text = field(asked, "q");
+        match text.as_str().unwrap().contains('\'') {
+            true => (500, "near \"zq\": syntax error".to_owned()),
+            false => (0, String::new()),
+        }
+    });
+    site.captured("r", "POST /search", Some(r#"{"q":"a"}"#), "{}");
+    let args = json!({ "requestId": "r", "param": "q" });
+    let result = site.check("sqli_probe", args).await;
+    assert_eq!(result["sqli"], false, "{result}");
+    assert!(result["unanswered"].is_string(), "{result}");
+
+    // The site takes the request of a stranger and is gone for the whole one.
+    let site = away_site(Away::AfterOne);
+    let args = json!({ "requestId": "form" });
+    let result = site.check("csrf_probe", args).await;
+    let note = result["active"]["note"].as_str().unwrap();
+    assert!(note.ends_with("compare it with got no answer"), "{result}");
+    assert_eq!(result["verdict"], "candidate", "{result}");
+}
+
+/// A page that answers the control with a 429 or the whole request with a 503 did not say what
+/// it does with them.
+#[tokio::test]
+async fn a_server_without_time_is_not_the_answer_to_compare_with() {
+    let calls = AtomicUsize::new(0);
+    let site = Site::new(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+        1 => (429, "slow down".to_owned()),
+        _ => (500, "near \"zq\": syntax error".to_owned()),
+    });
+    site.captured("r", "POST /search", Some(r#"{"q":"a"}"#), "{}");
+    let args = json!({ "requestId": "r", "param": "q" });
+    let result = site.check("sqli_probe", args).await;
+    assert_eq!(result["sqli"], false, "{result}");
+
+    // The request of a stranger is taken, and nobody knows whether the whole one is.
+    let calls = AtomicUsize::new(0);
+    let site = with_calls(Site::new(move |_| {
+        match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => (200, "saved".to_owned()),
+            _ => (503, "busy".to_owned()),
+        }
+    }));
+    let result = site
+        .check("csrf_probe", json!({ "requestId": "form" }))
+        .await;
+    assert_eq!(result["verdict"], "candidate", "{result}");
+    let note = result["active"]["note"].as_str().unwrap();
+    assert!(note.ends_with("compare it with got no answer"), "{result}");
+}
+
+/// Only the head of a 200 came, so nobody knows what the page has for a stranger.
+#[tokio::test]
+async fn a_page_whose_body_never_came_keeps_nobody_out() {
+    let page = r#"{"id":7,"owner":"ann","email":"ann@example.test"}"#;
+    for (tool, hit) in [("noauth_probe", "brokenAuth"), ("idor_probe", "bola")] {
+        let site = Site::new(move |asked| match asked.cookie.as_str() {
+            "sid=ann" => (200, page.to_owned()),
+            _ => (
+                0,
+                "HTTP/1.1 200 OK\r\nContent-Length: 49\r\n\r\n".to_owned(),
+            ),
+        });
+        site.captured("r", "GET /orders/7", None, page);
+        let mut args = json!({ "requestId": "r", "ownerCookie": "sid=ann" });
+        if tool == "idor_probe" {
+            args["altCookie"] = json!("sid=bob");
+        }
+        let result = site.check(tool, args).await;
+        assert_eq!(result[hit], false, "{result}");
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("inconclusive"), "{result}");
+        let count = "2 of 3 requests had no answer (connection failed).";
+        assert!(
+            result["unanswered"].as_str().unwrap().starts_with(count),
+            "{result}"
+        );
+    }
+}
+
+/// The server says with a 503 that a command failed, and shows what it printed.
+#[tokio::test]
+async fn what_a_page_shows_counts_whatever_its_status_is() {
+    static SUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$\(\( (\d+) \* (\d+) \)\)").unwrap());
+    let site = Site::new(|asked| {
+        let text = field(asked, "q");
+        let printed = SUM.replace(text.as_str().unwrap(), |sum: &regex::Captures| {
+            let number = |at: usize| sum[at].parse::<u64>().unwrap();
+            (number(1) * number(2)).to_string()
+        });
+        (503, format!("failed: {printed}"))
+    });
+    site.captured("r", "POST /convert", Some(r#"{"q":"a"}"#), "{}");
+    let args = json!({ "requestId": "r", "param": "q" });
+    let result = site.check("cmd_probe", args).await;
+    assert_eq!(result["cmdi"], true, "{result}");
+    // Its proof is what it starts with.
+    let mut fields = result.as_object().unwrap().keys();
+    assert_eq!(fields.next().unwrap(), "cmdi");
+    assert_eq!(fields.next_back().unwrap(), "unanswered");
+
+    // Those leave it to their reader what the rows mean.
+    let args = json!({ "requestId": "r", "param": "q", "payloads": ["<b>zq</b>", "zq2"] });
+    let result = site.check("payload_probe", args.clone()).await;
+    assert_eq!(result["reflections"][0]["reflectedRaw"], true, "{result}");
+    let result = site.check("lfi_probe", args).await;
+    assert_eq!(result[1]["preview"], "failed: <b>zq</b>", "{result}");
+    let site = with_calls(Site::new(|_| (503, "<p>zebra-mark</p>".to_owned())));
+    let note = Some(r#"{"note":"zebra-mark"}"#);
+    site.captured("note", "POST /notes", note, "ok");
+    let result = site
+        .check("shown_where", json!({ "values": ["zebra-mark"] }))
+        .await;
+    assert_eq!(result["found"][0]["value"], "zebra-mark", "{result}");
+}
+
+/// Nobody can say that something is not there without an answer of the site. A new check needs
+/// a line here.
+#[tokio::test]
+async fn no_check_says_that_a_site_is_safe_that_did_not_answer() {
+    let mut registry = ToolRegistry::default();
+    super::register(&mut registry);
+    let mut wrong = Vec::new();
+    for tool in registry.defs().into_iter().map(|def| def.name) {
+        let args = match tool.as_str() {
+            "sqli_probe" | "nosqli_probe" | "ssti_probe" | "cmd_probe" | "payload_probe"
+            | "crlf_test" | "lfi_probe" => json!({ "requestId": "json", "param": "q" }),
+            "path_write_probe" => json!({ "requestId": "form", "param": "name" }),
+            "race_probe" | "csrf_probe" => json!({ "requestId": "form" }),
+            "file_upload_probe" => json!({ "requestId": "upload" }),
+            "xxe_probe" => json!({ "requestId": "xml" }),
+            "graphql_probe" => json!({ "requestId": "graphql" }),
+            "cors_probe" | "cache_poison_probe" | "host_header_probe" | "noauth_probe" => {
+                json!({ "requestId": "page" })
+            }
+            "idor_probe" => json!({ "requestId": "page", "altCookie": "sid=2" }),
+            "open_redirect_probe" => json!({ "requestId": "page", "param": "next" }),
+            "ssrf_probe" => json!({ "requestId": "page", "param": "url" }),
+            "oauth_probe" => json!({ "requestId": "oauth" }),
+            "http_smuggling_probe" => json!({ "requestId": "proxied" }),
+            "websocket_probe" => json!({ "requestId": "socket" }),
+            "refused_path_probe" => json!({ "baseUrl": "" }),
+            "path_probe" => json!({ "baseUrl": "", "wordlist": ["a", "b"], "useDefault": false }),
+            "shown_where" => json!({ "values": ["zebra-mark"] }),
+            // They ask no site.
+            "jwt_probe" | "pickle_gadget" | "redteam_alt_session_set" => continue,
+            _ => panic!("how is {tool} asked? What does it say when the site is away?"),
+        };
+        for away in [Away::Refuses, Away::Breaks, Away::AfterOne, Away::Busy] {
+            let site = away_site(away);
+            let mut args = args.clone();
+            if args["baseUrl"].is_string() {
+                args["baseUrl"] = json!(format!("http://127.0.0.1:{}/", site.port));
+            }
+            let result = registry.find(&tool).unwrap().call(&site.ctx, args).await;
+            let [Content::Text { text }] = result.content.as_slice() else {
+                panic!("{tool}: {:?}", result.content);
+            };
+            let said = serde_json::from_str::<Value>(text).unwrap_or_default();
+            let honest = if away == Away::AfterOne {
+                // Those have their answer with the first request.
+                let one = ["open_redirect_probe", "oauth_probe", "refused_path_probe"];
+                one.contains(&tool.as_str())
+                    || super::is_unanswered(text) && said["verdict"] != "not_vulnerable"
+            } else if result.is_error {
+                text.starts_with("Could not tell: ") && super::is_unanswered(text)
+            } else {
+                // What the captured answer shows is there all the same.
+                let shown = said["findings"][0]["status"] == "candidate";
+                shown && said["vulnerable"] == false && super::unanswered_in(text).is_some()
+            };
+            if !honest {
+                wrong.push(format!("{tool} {away:?}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

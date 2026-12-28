@@ -15,7 +15,7 @@ mod source;
 mod svg;
 
 pub use analysis::check_name;
-pub use source::{location, place_in};
+pub use source::{SOURCE_MAP, location, place_in, place_of};
 
 use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
 use rever_cli_spec::cli_spec::CliCommand;

@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -141,6 +141,45 @@ pub struct StoredRequest {
     /// Whether an intercept rule held it and let it go.
     #[serde(skip)]
     pub let_go: LetGo,
+    #[serde(skip)]
+    pub name: NameOnce,
+}
+
+/// What a call says it does (`rever_analysis::operation::named`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallName {
+    /// Each operation once: a batch has several, and most calls have none.
+    pub names: Vec<String>,
+    /// Only a usual field (`action=list`) says it, which can as well be a value.
+    pub by_field: bool,
+}
+
+/// The [`CallName`] of a row, which is read out of its body once. A copy starts without
+/// one: who copies a row changes what it says, or hides it.
+#[derive(Debug, Default)]
+pub struct NameOnce(OnceLock<CallName>);
+
+impl NameOnce {
+    pub fn get_or(&self, read: impl FnOnce() -> CallName) -> &CallName {
+        self.0.get_or_init(read)
+    }
+
+    /// The name when it was read before.
+    pub fn known(&self) -> Option<&CallName> {
+        self.0.get()
+    }
+}
+
+impl Clone for NameOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for NameOnce {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What became of a request that an intercept rule held. The hook gave it an id of its own
@@ -452,7 +491,7 @@ pub struct TrafficStore {
     // large HAR can't push out what the user is capturing right now. Ids are
     // `har:<importId>:<index>`.
     import_order: VecDeque<String>,
-    imported: HashMap<String, StoredRequest>,
+    imported: HashMap<String, Arc<StoredRequest>>,
     // Oldest first. shortcut: lookups scan at most 1000 entries; switch to an
     // ordered map if the cap grows.
     pending_extra_response_headers: VecDeque<PendingExtraHeaders>,
@@ -498,8 +537,8 @@ impl TrafficStore {
     pub fn get(&self, request_id: &str) -> Option<&StoredRequest> {
         self.entries
             .get(request_id)
-            .map(Arc::as_ref)
             .or_else(|| self.imported.get(request_id))
+            .map(Arc::as_ref)
     }
 
     /// The row of what the engine calls `engine_id`: that id, but for a request an
@@ -541,7 +580,7 @@ impl TrafficStore {
         };
         let id = self.on_their_way.remove(at);
         if let Some(row) = self.entries.get_mut(&id) {
-            Arc::make_mut(row).let_go = LetGo::Sent;
+            row_mut(row).let_go = LetGo::Sent;
         }
         self.rows_of_let_go.insert(engine_id.to_owned(), id);
     }
@@ -591,7 +630,14 @@ impl TrafficStore {
                     ..StoredRequest::default()
                 })
             });
-        let entry = Arc::make_mut(entry);
+        let entry = row_mut(entry);
+        // An answer brings the address again.
+        if patch.url.as_ref().is_some_and(|url| *url != entry.url)
+            || patch.request_headers.is_some()
+            || patch.request_post_data.is_some()
+        {
+            entry.name = NameOnce::default();
+        }
         if let Some(url) = patch.url {
             entry.host = host_of(&url);
             entry.url = url;
@@ -753,7 +799,7 @@ impl TrafficStore {
                 if let Some(observe) = &self.before_eviction {
                     observe(Arc::clone(entry), false);
                 }
-                let entry = Arc::make_mut(entry);
+                let entry = row_mut(entry);
                 let (body, truncated) = if requests {
                     (
                         &mut entry.request_post_data,
@@ -780,6 +826,16 @@ impl TrafficStore {
 
     /// Newest first.
     pub fn list(&self, filter: &ListFilter) -> Vec<&StoredRequest> {
+        self.rows(filter).into_iter().map(Arc::as_ref).collect()
+    }
+
+    /// [`Self::list`] to read after the traffic lock is released, as
+    /// [`Self::live_snapshot`].
+    pub fn snapshot(&self, filter: &ListFilter) -> Vec<Arc<StoredRequest>> {
+        self.rows(filter).into_iter().cloned().collect()
+    }
+
+    fn rows(&self, filter: &ListFilter) -> Vec<&Arc<StoredRequest>> {
         let limit = filter.limit.unwrap_or(50);
         let live = || scan(&self.order, &self.entries, filter, limit);
         let import = || scan(&self.import_order, &self.imported, filter, limit);
@@ -955,7 +1011,8 @@ impl TrafficStore {
             if !self.imported.contains_key(&request.request_id) {
                 self.import_order.push_back(request.request_id.clone());
             }
-            self.imported.insert(request.request_id.clone(), request);
+            let id = request.request_id.clone();
+            self.imported.insert(id, Arc::new(request));
         }
         while self.import_order.len() > MAX_IMPORTED {
             let Some(oldest) = self.import_order.pop_front() else {
@@ -979,25 +1036,26 @@ impl TrafficStore {
                 let Some(entry) = self.imported.get_mut(id) else {
                     continue;
                 };
-                let (body, truncated) = if requests {
-                    (
-                        &mut entry.request_post_data,
-                        &mut entry.request_post_data_truncated,
-                    )
+                let body = if requests {
+                    &entry.request_post_data
                 } else {
-                    (&mut entry.response_body, &mut entry.response_body_truncated)
+                    &entry.response_body
                 };
                 let bytes = body.as_ref().map_or(0, String::len);
                 if held + bytes <= MAX_IMPORTED_BODY_BYTES {
                     held += bytes;
-                } else {
-                    *body = None;
-                    *truncated = Some(true);
-                    if requests {
-                        entry.request_post_data_base64 = None;
-                    }
-                    left_out += 1;
+                    continue;
                 }
+                let entry = row_mut(entry);
+                if requests {
+                    entry.request_post_data = None;
+                    entry.request_post_data_truncated = Some(true);
+                    entry.request_post_data_base64 = None;
+                } else {
+                    entry.response_body = None;
+                    entry.response_body_truncated = Some(true);
+                }
+                left_out += 1;
             }
         }
         left_out
@@ -1039,7 +1097,7 @@ impl TrafficStore {
         // stale block just expires via the cap.
         if let Some(existing) = self.entries.get_mut(request_id)
             && existing.status.is_none_or(|status| status == status_code)
-            && let Some(headers) = &mut Arc::make_mut(existing).response_headers
+            && let Some(headers) = &mut row_mut(existing).response_headers
         {
             headers.extend(extra_headers);
             return;
@@ -1155,12 +1213,22 @@ fn cap_body(body: &mut String) -> bool {
     over
 }
 
-fn scan<'a, T: std::borrow::Borrow<StoredRequest>>(
+/// The row to change. Somebody who still reads it keeps it as it was, and the store gets a
+/// copy. A copy has no name, but the row of the store keeps the one it had: its body may be
+/// gone by now.
+fn row_mut(row: &mut Arc<StoredRequest>) -> &mut StoredRequest {
+    let name = row.name.known().cloned();
+    let row = Arc::make_mut(row);
+    row.name = NameOnce(name.map(OnceLock::from).unwrap_or_default());
+    row
+}
+
+fn scan<'a>(
     ids: &VecDeque<String>,
-    store: &'a HashMap<String, T>,
+    store: &'a HashMap<String, Arc<StoredRequest>>,
     filter: &ListFilter,
     limit: usize,
-) -> Vec<&'a StoredRequest> {
+) -> Vec<&'a Arc<StoredRequest>> {
     let needle = filter
         .method_or_type
         .as_ref()
@@ -1175,7 +1243,7 @@ fn scan<'a, T: std::borrow::Borrow<StoredRequest>>(
         if result.len() >= limit {
             break;
         }
-        let Some(entry) = store.get(id).map(|r| r.borrow()) else {
+        let Some(entry) = store.get(id) else {
             continue;
         };
         if filter
@@ -1962,6 +2030,63 @@ mod tests {
             ("POST", Some(200), 100)
         );
         assert_eq!(a.response_body.as_deref(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn a_row_keeps_its_name_until_its_request_changes_and_a_copy_has_none() {
+        let named = |row: &StoredRequest, name: &str| {
+            let said = || CallName {
+                names: vec![name.to_owned()],
+                by_field: false,
+            };
+            row.name.get_or(said).names[0].clone()
+        };
+        let mut store = TrafficStore::default();
+        store.upsert(request("a", "https://a.test/gql", "POST"), 1);
+        assert_eq!(named(store.get("a").unwrap(), "first"), "first");
+        // The answer says nothing about the request, and names its address again.
+        let mut answer = response("a", 200, headers([("x", "1")]));
+        answer.response_body = Some("{}".into());
+        answer.url = Some("https://a.test/gql".into());
+        store.upsert(answer, 2);
+        let row = store.get("a").unwrap();
+        assert_eq!(named(row, "second"), "first");
+        assert_eq!(named(&row.clone(), "of the copy"), "of the copy");
+        assert_eq!(*row, row.clone());
+        store.upsert(
+            RequestPatch {
+                request_id: "a".into(),
+                request_post_data: Some("{}".into()),
+                ..RequestPatch::default()
+            },
+            3,
+        );
+        assert_eq!(named(store.get("a").unwrap(), "third"), "third");
+    }
+
+    #[test]
+    fn a_row_keeps_its_name_without_its_body_also_while_somebody_reads_it() {
+        let mut store = TrafficStore::default();
+        let sent = RequestPatch {
+            request_post_data: Some("{}".into()),
+            ..request("a", "https://a.test/gql", "POST")
+        };
+        store.upsert(sent, 1);
+        let name = CallName {
+            names: vec!["Shell".into()],
+            by_field: false,
+        };
+        let reads = store.live_snapshot();
+        reads[0].name.get_or(|| name.clone());
+        store.empty_bodies(0, false);
+        let row = store.get("a").unwrap();
+        assert_eq!(row.request_post_data, None);
+        assert_eq!(row.name.known(), Some(&name));
+        // The answer comes while the row without its body is read.
+        let reads_again = store.live_snapshot();
+        store.upsert(response("a", 200, headers([("x", "1")])), 2);
+        assert_eq!(store.get("a").unwrap().name.known(), Some(&name));
+        assert_eq!((reads[0].status, reads_again[0].status), (None, None));
     }
 
     #[test]

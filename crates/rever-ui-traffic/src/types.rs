@@ -28,6 +28,9 @@ pub struct TrafficEntry {
     /// What "hide static" hides ([`rever_core::traffic::is_static_request`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_static: bool,
+    /// What the call does where its address takes many operations: a batch has several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
