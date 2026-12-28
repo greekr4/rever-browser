@@ -712,8 +712,17 @@ pub struct Sender {
 /// is held: a WebSocket handshake, whose frames would never pass the hook, or a
 /// page request to a destructive path ([`DESTRUCTIVE_PATH`]) at any method. The
 /// owner's own tabs, loopback and lab hosts pass.
+///
+/// A request that signs out is held on every host: without its session an exploring scan sees
+/// nothing of the site any more, also on a site that is there to be changed.
 pub fn strict_hold_reason(url: &str, sender: Sender) -> Option<FenceReason> {
-    if !sender.scan || !is_strict_fence_active() || is_loopback_host(url) || is_lab_host(url) {
+    if !sender.scan || !is_strict_fence_active() {
+        return None;
+    }
+    if sender.page_request && leaves_the_site(url) {
+        return Some(FenceReason::AuthInvalidation);
+    }
+    if is_loopback_host(url) || is_lab_host(url) {
         return None;
     }
     if sender.websocket {
@@ -768,8 +777,7 @@ pub(crate) fn held_on_own_site(
 /// session, deletes, or writes to an address that costs money or reaches people. The
 /// request hook holds it and no check repeats it.
 pub fn beyond_a_yes(method: &str, url: &str) -> Option<FenceReason> {
-    let address = path_and_query(url);
-    if ends_session(url) || SIGN_OUT_ADDRESS.is_match(&INNER_WORD.replace_all(&address, "$1-$2")) {
+    if signs_out(url) {
         return Some(FenceReason::AuthInvalidation);
     }
     if deletes(method, url) {
@@ -832,6 +840,62 @@ pub fn is_read(method: &str) -> bool {
 /// Whether `url` reads like it ends the session.
 pub fn ends_session(url: &str) -> bool {
     AUTH_INVALIDATION.is_match(&path_and_query(url))
+}
+
+/// Whether a request to `url` signs its sender out. To revoke a token is not that.
+fn leaves_the_site(url: &str) -> bool {
+    static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^a-z])(?:log|sign)[-_+]?(?:out|off)(?:all)?(?:[^a-z]|$)")
+            .expect("built-in pattern compiles")
+    });
+    LEAVES.is_match(&INNER_WORD.replace_all(&path_and_query(url), "$1-$2"))
+}
+
+/// [`ends_session`], also where the address joins its words: `/userLogout`, `/log-off-all`.
+pub fn signs_out(url: &str) -> bool {
+    let address = path_and_query(url);
+    ends_session(url) || SIGN_OUT_ADDRESS.is_match(&INNER_WORD.replace_all(&address, "$1-$2"))
+}
+
+/// Whether the text of a link or a button says that it ends the session, in the languages
+/// that most sites are written in.
+pub fn says_sign_out(text: &str) -> bool {
+    // German, French, Spanish, Italian, Portuguese, Dutch, Swedish, Danish, Norwegian, Polish,
+    // Turkish, Russian, Japanese, Chinese and Korean.
+    const SAYS: [&str; 24] = [
+        "abmelden",
+        "ausloggen",
+        "se d\u{e9}connecter",
+        "d\u{e9}connexion",
+        "cerrar sesi\u{f3}n",
+        "esci",
+        "disconnetti",
+        "terminar sess\u{e3}o",
+        "sair",
+        "uitloggen",
+        "afmelden",
+        "logga ut",
+        "log ud",
+        "logg ut",
+        "wyloguj",
+        "wyloguj si\u{119}",
+        "\u{e7}\u{131}k\u{131}\u{15f}",
+        "\u{432}\u{44b}\u{439}\u{442}\u{438}",
+        "\u{30ed}\u{30b0}\u{30a2}\u{30a6}\u{30c8}",
+        "\u{30b5}\u{30a4}\u{30f3}\u{30a2}\u{30a6}\u{30c8}",
+        "\u{9000}\u{51fa}\u{767b}\u{5f55}",
+        "\u{9000}\u{51fa}",
+        "\u{767b}\u{51fa}",
+        "\u{b85c}\u{adf8}\u{c544}\u{c6c3}",
+    ];
+    static ENGLISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:log|sign)[ -]?(?:out|off)(?: (?:now|of|from|all|everywhere)\b.*)?$")
+            .expect("built-in pattern compiles")
+    });
+    let text = text
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    text.chars().count() <= 40 && (SAYS.contains(&&*text) || ENGLISH.is_match(&text))
 }
 
 /// Whether the request reads like it deletes or cancels something, by its method or its
@@ -976,6 +1040,40 @@ mod tests {
         "http://127.0.0.1:8099/x",
         "https://shop.example.net/x",
     ];
+
+    #[test]
+    fn a_link_that_signs_out_is_known_by_its_address_and_by_its_text() {
+        for url in [
+            "https://a.test/logout",
+            "https://a.test/account/SignOut.aspx",
+            "https://a.test/?do=log-off",
+            "https://a.test/userLogout",
+        ] {
+            assert!(signs_out(url), "{url}");
+        }
+        for url in ["https://a.test/blog-offers", "https://a.test/login"] {
+            assert!(!signs_out(url), "{url}");
+        }
+        for text in [
+            "Sign out",
+            " Log off ",
+            "LOGOUT",
+            "Sign out of all devices",
+            "Abmelden",
+            "[\u{b85c}\u{adf8}\u{c544}\u{c6c3}]",
+        ] {
+            assert!(says_sign_out(text), "{text}");
+        }
+        for text in [
+            "Log",
+            "How to sign out",
+            "Sign in",
+            "",
+            "Logout page design",
+        ] {
+            assert!(!says_sign_out(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_scan_without_a_yes_changes_nothing_on_an_own_host() {
@@ -1675,6 +1773,26 @@ mod tests {
             strict_hold_reason("https://shop.example.com/subscription/cancel", SCAN_PAGE),
             None
         );
+    }
+
+    #[test]
+    fn an_exploring_scan_never_signs_itself_out() {
+        let _clean = isolated(reset);
+        let held = Some(FenceReason::AuthInvalidation);
+        let url = "http://127.0.0.1:8099/account/logOff.aspx";
+        assert_eq!(strict_hold_reason(url, SCAN_PAGE), None);
+        acquire_strict_fence();
+        assert_eq!(strict_hold_reason(url, SCAN_PAGE), held);
+        let api = "http://127.0.0.1:8099/api/session/logout";
+        assert_eq!(strict_hold_reason(api, SCAN_PAGE), held);
+        // The user signs out in a tab of their own, and a token is no session.
+        let owner = Sender {
+            scan: false,
+            ..SCAN_PAGE
+        };
+        assert_eq!(strict_hold_reason(url, owner), None);
+        let token = "http://127.0.0.1:8099/api/tokens/7/revoke";
+        assert_eq!(strict_hold_reason(token, SCAN_PAGE), None);
     }
 
     #[test]

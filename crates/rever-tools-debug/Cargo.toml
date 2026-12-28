@@ -21,6 +21,8 @@ base64 = "0.22"
 # replay_request's outbound request, standing in for Node's fetch(), which decodes
 # gzip, deflate, br and zstd responses whatever accept-encoding the request carried.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "zstd"] }
+# The end of the time for an answer that never ends.
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 # tool_result_more, which reads the rest of a body replay_request cut.

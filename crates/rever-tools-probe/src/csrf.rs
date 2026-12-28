@@ -10,11 +10,14 @@
 //!      attribute leaves the request exploitable (raises severity).
 //!   3. A simple form POST (`application/x-www-form-urlencoded` or
 //!      `multipart/form-data`) with cookies and no token is the classic CSRF case.
-//!   4. Active confirm (optional, ONE request): replay with a cross-site `Origin`
-//!      and no `Referer`; if the server still answers 2xx it does not validate
-//!      the origin, so CSRF is confirmed (`vulnerable: true`). The single send
-//!      goes through [`rever_tools_http::send`], so the capture-not-send fence
-//!      gates it exactly like `cors_probe`; off a loopback / lab target the
+//!   4. Active confirm (optional, up to three requests): replay as the page of a
+//!      stranger would send it, with a cross-site `Origin`, no `Referer` and without what
+//!      the stranger cannot know ([`Secret`]): a value of random letters that the site gave,
+//!      whatever its name is, and any header a form cannot send. Only when the server takes
+//!      that like the whole request is CSRF confirmed (`vulnerable: true`), and when it
+//!      refuses it, the token works and there is no finding. The sends
+//!      go through [`rever_tools_http::send_fenced`], so the capture-not-send fence
+//!      gates them exactly like `cors_probe`; off a loopback / lab target the
 //!      state-changing request is recorded, not sent, and the verdict stays a
 //!      candidate.
 //!
@@ -25,13 +28,17 @@
 //! state-changing request, session cookie, missing token, and no Origin/Referer
 //! validation, with `SameSite` read as a first-class defense.
 
-use std::sync::PoisonError;
+use std::collections::BTreeSet;
+use std::sync::{LazyLock, PoisonError};
 use std::time::Duration;
 
+use regex::Regex;
+use rever_analysis::endpoint_template::is_id;
+use rever_analysis::unread::is_key;
 use rever_core::traffic::Headers;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, send};
+use rever_tools_http::{RequestSpec, SendOutcome, build_request_spec, send_fenced};
 use serde_json::{Value, json};
 
 use crate::args::{text, validate};
@@ -111,6 +118,201 @@ pub fn has_anti_csrf_token(url: &str, body: Option<&str>, headers: &Headers) -> 
         return true;
     }
     headers.iter().any(|(name, _)| is_token_header(name))
+}
+
+/// Letters a value has at least that nobody guesses.
+const UNGUESSABLE: usize = 16;
+
+/// Whether nobody can guess `value`: a token of random letters, whatever the site calls it.
+/// A word, a number and a date can be guessed.
+fn is_unguessable(value: &str) -> bool {
+    let parts = value.split(['.', '+', '/', '=', ':']);
+    let mut parts = parts.filter(|part| part.len() >= UNGUESSABLE.min(value.len()));
+    let mixed =
+        value.bytes().any(|b| b.is_ascii_digit()) && value.bytes().any(|b| b.is_ascii_alphabetic());
+    value.len() >= UNGUESSABLE
+        && mixed
+        && !value.contains("://")
+        && !value.contains([' ', '@'])
+        && parts.any(|part| is_key(part) || is_id(part))
+}
+
+/// What a request has that the page of a stranger cannot send along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Secret {
+    /// A field of the query.
+    Query(String),
+    /// A field of the body.
+    Field(String),
+    /// A header that no form sends.
+    Header(String),
+}
+
+impl Secret {
+    fn name(&self) -> &str {
+        match self {
+            Self::Query(name) | Self::Field(name) | Self::Header(name) => name,
+        }
+    }
+}
+
+/// The headers a browser sends with the form of any page.
+const OF_ANY_FORM: [&str; 9] = [
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "user-agent",
+];
+
+/// `name=value` as a browser reads it.
+fn decoded(pair: &str) -> (String, String) {
+    let mut pairs = url::form_urlencoded::parse(pair.as_bytes());
+    pairs.next().map_or_else(Default::default, |(name, value)| {
+        (name.into_owned(), value.into_owned())
+    })
+}
+
+/// The fields of a multipart body that hold no file, each with the place of its value.
+fn parts(body: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)Content-Disposition: form-data; name="([^"]*)"\r?\n\r?\n(.*?)\r?\n--"#)
+            .expect("built-in pattern compiles")
+    });
+    let fields = PART.captures_iter(body);
+    fields
+        .filter_map(|found| Some((found[1].to_owned(), found.get(2)?.range())))
+        .collect()
+}
+
+/// What the page of a stranger does not have of this request.
+fn secrets_of(spec: &RequestSpec) -> Vec<Secret> {
+    let secret = |(name, value): &(String, String)| is_token_param(name) || is_unguessable(value);
+    let query = spec.url.split_once('?').map_or("", |(_, query)| query);
+    let query = query.split(['&', '#']).map(decoded).filter(secret);
+    let mut found: Vec<Secret> = query.map(|(name, _)| Secret::Query(name)).collect();
+    let body = spec.body.as_deref().unwrap_or_default();
+    if body.starts_with("--") {
+        let fields = parts(body).into_iter();
+        let fields = fields.map(|(name, value)| (name, body[value].to_owned()));
+        found.extend(fields.filter(secret).map(|(name, _)| Secret::Field(name)));
+    } else {
+        let fields = body.split('&').map(decoded).filter(secret);
+        found.extend(fields.map(|(name, _)| Secret::Field(name)));
+    }
+    let own = |name: &&String| {
+        let name = name.to_ascii_lowercase();
+        let by_the_browser = ["host", "origin", "referer"].contains(&name.as_str());
+        !OF_ANY_FORM.contains(&name.as_str())
+            && !by_the_browser
+            && !name.starts_with("sec-")
+            && !name.starts_with("upgrade")
+    };
+    found.extend(spec.headers.keys().filter(own).cloned().map(Secret::Header));
+    found
+}
+
+/// `value` with other letters, so that only who checks it notices.
+fn scrambled(value: &str) -> String {
+    let turned = value.chars().rev().map(|c| match c {
+        '0'..='8' | 'a'..='y' | 'A'..='Y' => char::from(c as u8 + 1),
+        '9' => '0',
+        'z' => 'a',
+        'Z' => 'A',
+        c => c,
+    });
+    turned.collect()
+}
+
+/// The request as the page of a stranger sends it: without the `secrets`, or with other
+/// letters in their place when `scramble`.
+fn forged(base: &RequestSpec, secrets: &[Secret], scramble: bool) -> RequestSpec {
+    let mut spec = base.clone();
+    let rewrite = |pairs: &str, is_secret: &dyn Fn(&str) -> bool| {
+        let pairs = pairs.split('&').filter_map(|pair| {
+            let (name, value) = decoded(pair);
+            if !is_secret(&name) {
+                return Some(pair.to_owned());
+            }
+            let raw = pair.split('=').next().unwrap_or(pair);
+            scramble.then(|| format!("{raw}={}", scrambled(&value).replace(['+', '&', '%'], "")))
+        });
+        pairs.collect::<Vec<_>>().join("&")
+    };
+    let has = |secret: Secret| secrets.contains(&secret);
+    if let Some((path, query)) = base.url.split_once('?') {
+        let query = rewrite(query, &|name| has(Secret::Query(name.to_owned())));
+        spec.url = if query.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{query}")
+        };
+    }
+    if let Some(body) = &base.body {
+        if body.starts_with("--") {
+            // The part stays: its value is empty, or has other letters.
+            let mut text = body.clone();
+            for (name, value) in parts(body).into_iter().rev() {
+                if has(Secret::Field(name)) {
+                    let other = if scramble {
+                        scrambled(&body[value.clone()])
+                    } else {
+                        String::new()
+                    };
+                    text.replace_range(value, &other);
+                }
+            }
+            spec.body = Some(text);
+        } else {
+            spec.body = Some(rewrite(body, &|name| has(Secret::Field(name.to_owned()))));
+        }
+    }
+    for secret in secrets {
+        if let Secret::Header(name) = secret {
+            drop_header(&mut spec, name);
+        }
+    }
+    set_header(&mut spec, "Origin", ATTACKER_ORIGIN);
+    drop_header(&mut spec, "Referer");
+    spec
+}
+
+/// The words an answer shows, without its scripts, its tags and what changes at each call.
+pub(crate) fn words(body: &str) -> BTreeSet<String> {
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<(?:script|style)\b.*?</(?:script|style)>|<[^>]*>")
+            .expect("built-in pattern compiles")
+    });
+    let text = HIDDEN.replace_all(body, " ").to_lowercase();
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let plain = |word: &&str| !word.is_empty() && !word.contains(|c: char| c.is_ascii_digit());
+    words
+        .filter(plain)
+        .filter(|word| !is_key(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether the server did with the `forged` request what it does with the `whole` one. A page
+/// with a word more or less says that something was wrong.
+fn same_outcome(whole: &SendOutcome, forged: &SendOutcome) -> bool {
+    let to = |out: &SendOutcome| {
+        out.header("location")
+            .map(|to| to.split('?').next().unwrap_or(to).to_owned())
+    };
+    whole.status == forged.status
+        && to(whole) == to(forged)
+        && words(&whole.body) == words(&forged.body)
+}
+
+/// Whether the server took a request. A redirect on its site was followed to the page after
+/// the form.
+fn taken(out: &SendOutcome) -> bool {
+    out.answered() && (200..300).contains(&out.status)
 }
 
 /// A cookie's `SameSite` posture, weakest (most CSRF-exposed) last.
@@ -284,7 +486,7 @@ pub fn assess(
 
     let severity = if confirmed {
         reasons.push(
-            "an active replay with a cross-site Origin and no Referer still returned 2xx: the server does not validate the origin, CSRF confirmed".to_owned(),
+            "a replay as the page of a stranger sends it (a cross-site Origin, no Referer and nothing the stranger cannot know) was taken like the whole request: CSRF confirmed".to_owned(),
         );
         // Promote: Lax becomes medium, an already-undefended cookie becomes high.
         if severity_rank(base) <= severity_rank("low") {
@@ -317,7 +519,8 @@ fn set_cookies(headers: &Headers) -> Vec<String> {
     headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, value)| value.clone())
+        // The capture keeps one line for each.
+        .flat_map(|(_, value)| value.lines().map(str::to_owned))
         .collect()
 }
 
@@ -337,6 +540,8 @@ fn drop_header(spec: &mut RequestSpec, name: &str) {
 /// What the active send found, for the report.
 struct ActiveResult {
     confirmed: bool,
+    /// Why there is nothing to report: the server refused the request of a stranger.
+    held: Option<String>,
     summary: Value,
 }
 
@@ -348,14 +553,18 @@ fn build_report(
     samesite: Option<SameSite>,
     active: ActiveResult,
 ) -> Value {
-    let verdict = assess(
+    let mut verdict = assess(
         is_state_changing(method),
         has_cookie,
-        has_token,
+        // A token that is not checked is none.
+        has_token && !active.confirmed,
         form_style,
         samesite,
         active.confirmed,
     );
+    if let Some(held) = &active.held {
+        verdict = Verdict::not_vulnerable(held);
+    }
 
     let findings: Vec<Value> = if verdict.candidate {
         vec![json!({
@@ -402,13 +611,58 @@ fn build_report(
         "findings": findings,
         "findingsCount": findings.len(),
         "note": if findings.is_empty() {
-            "No CSRF weakness found: the request is read-only, cookie-less, token-protected, or SameSite=Strict."
+            verdict.reasons.first().map_or("No CSRF weakness found.", String::as_str)
         } else if verdict.confirmed {
-            "The active replay confirmed the server does not validate the request origin."
+            "The server took the request of a stranger's page like the one of its own page."
         } else {
             "Candidate: confirm on a loopback / lab target where the active replay can send a cross-site-origin request."
         },
     })
+}
+
+/// Sends `base` as the page of a stranger does: without its `secrets` (their `names`), and
+/// when that is refused, with other letters in their place. What the server takes is compared
+/// with what it does with the whole request.
+async fn as_a_stranger(base: &RequestSpec, secrets: &[Secret], names: &[&str]) -> ActiveResult {
+    let result = |confirmed, held: Option<String>, status: u16, note: String| ActiveResult {
+        confirmed,
+        held,
+        summary: json!({
+            "attempted": true,
+            "sent": status != 0,
+            "attackerOrigin": ATTACKER_ORIGIN,
+            "without": names,
+            "status": status,
+            "note": note,
+        }),
+    };
+    let mut out = send_fenced(&forged(base, secrets, false), SEND_TIMEOUT).await;
+    if !out.answered() {
+        let note = out.error.unwrap_or_else(|| {
+            "request not sent (fence blocked a state-changing request off a loopback / lab target, or the transport failed); offline analysis only".to_owned()
+        });
+        return result(false, None, 0, note);
+    }
+    if out.redirect().is_some() {
+        // It can be the way to a login, and it is that for everybody.
+        let note = "the answer leads to another site and does not show what the server did";
+        return result(false, None, out.status, note.to_owned());
+    }
+    if !taken(&out) && !secrets.is_empty() {
+        out = send_fenced(&forged(base, secrets, true), SEND_TIMEOUT).await;
+    }
+    let status = out.status;
+    if !taken(&out) {
+        let held = format!("the server refused the request of a stranger's page (HTTP {status})");
+        return result(false, Some(held.clone()), status, held);
+    }
+    let whole = send_fenced(base, SEND_TIMEOUT).await;
+    if taken(&whole) && same_outcome(&whole, &out) {
+        let note = "the server took it like the whole request".to_owned();
+        return result(true, None, status, note);
+    }
+    let held = "the server answered the request of a stranger's page otherwise than the whole one, or takes neither".to_owned();
+    result(false, Some(held.clone()), status, held)
 }
 
 pub struct CsrfProbe;
@@ -417,11 +671,11 @@ impl Tool for CsrfProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "csrf_probe",
-            "Decide whether a state-changing request (POST/PUT/PATCH/DELETE) is protected against CSRF. OFFLINE it reads the captured request and its Set-Cookie responses and flags: no anti-CSRF token (no csrf/xsrf/_token/authenticity_token field in body or query and no X-CSRF-Token/X-XSRF-Token header) on a request that carries session cookies (candidate medium); the session cookie's SameSite (Strict defeats CSRF so no finding, Lax mitigates a cross-site POST so low, None or a missing attribute raises severity); and the classic form-POST case (urlencoded/multipart body with cookies and no token). It then optionally sends ONE replay with a cross-site Origin and no Referer; if the server still answers 2xx it does not validate the origin, so CSRF is confirmed and `vulnerable` is true. That single send goes through the capture-not-send fence like cors_probe, so off a loopback / lab target it is recorded, not sent, and the verdict stays a candidate. Dedupe by (endpoint) and return a top-level `vulnerable` boolean. CSRF methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Decide whether a state-changing request (POST/PUT/PATCH/DELETE) is protected against CSRF. OFFLINE it reads the captured request and its Set-Cookie responses and flags: no anti-CSRF token (no csrf/xsrf/_token/authenticity_token field in body or query and no X-CSRF-Token/X-XSRF-Token header) on a request that carries session cookies (candidate medium); the session cookie's SameSite (Strict defeats CSRF so no finding, Lax mitigates a cross-site POST so low, None or a missing attribute raises severity); and the classic form-POST case (urlencoded/multipart body with cookies and no token). It then optionally replays the request as the page of a stranger sends it: a cross-site Origin, no Referer, and without every value the stranger cannot know (a token by its name or by its random letters, a header no form sends). Only when the server takes that like the whole request is CSRF confirmed and `vulnerable` true; when it refuses, the token works and there is no finding. At most 3 sends, through the capture-not-send fence like cors_probe, so off a loopback / lab target nothing is sent and the verdict stays a candidate. Dedupe by (endpoint) and return a top-level `vulnerable` boolean. CSRF methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured state-changing request (a form POST/PUT/PATCH/DELETE) that carries session cookies" },
-                    "activeConfirm": { "type": "boolean", "description": "Send the one cross-site-origin confirm request (default true); false to analyze the capture only" }
+                    "activeConfirm": { "type": "boolean", "description": "Send the requests of a stranger's page (default true); false to analyze the capture only" }
                 }),
                 &["requestId"],
             ),
@@ -459,47 +713,42 @@ impl Tool for CsrfProbe {
             let response_headers = response_headers.unwrap_or_default();
             let samesite = session_samesite(&set_cookies(&response_headers));
 
-            // The active confirm only makes sense for a candidate (state-changing,
-            // cookies, no token, not Strict). Mirror cors: call send() and let the
+            // The active confirm makes sense for every form that a stranger could send
+            // (state-changing, cookies, not Strict), also for one with a token: whether it is
+            // checked shows only without it. Mirror cors: call send_fenced() and let the
             // fence record-not-send off a loopback / lab target.
+            let secrets = secrets_of(&base);
             let offline = assess(
                 is_state_changing(&base.method),
                 has_cookie,
-                has_token,
+                false,
                 form_style,
                 samesite,
                 false,
             );
-            let active = if active_confirm && offline.candidate {
-                let mut variant = base.clone();
-                set_header(&mut variant, "Origin", ATTACKER_ORIGIN);
-                drop_header(&mut variant, "Referer");
-                let out = send(&variant, SEND_TIMEOUT).await;
-                let sent = out.answered();
-                let confirmed = sent && (200..300).contains(&out.status);
+            let has_token = has_token || !secrets.is_empty();
+            let names: Vec<&str> = secrets.iter().map(Secret::name).collect();
+            let path = base.url.split(['?', '#']).next().unwrap_or(&base.url);
+            let hidden = path.split('/').skip(3).find(|part| is_unguessable(part));
+            let active = if let Some(part) = hidden {
+                let held = format!("the address has a value that no stranger knows ({part})");
                 ActiveResult {
-                    confirmed,
-                    summary: json!({
-                        "attempted": true,
-                        "sent": sent,
-                        "attackerOrigin": ATTACKER_ORIGIN,
-                        "status": out.status,
-                        "note": out.error.unwrap_or_else(|| if sent {
-                            "sent one cross-site-Origin replay".to_owned()
-                        } else {
-                            "request not sent (fence blocked a state-changing request off a loopback / lab target, or the transport failed); offline analysis only".to_owned()
-                        }),
-                    }),
+                    confirmed: false,
+                    held: Some(held),
+                    summary: json!({ "attempted": false }),
                 }
+            } else if active_confirm && offline.candidate {
+                as_a_stranger(&base, &secrets, &names).await
             } else {
                 ActiveResult {
                     confirmed: false,
+                    held: None,
                     summary: json!({
                         "attempted": false,
                         "note": if !active_confirm {
                             "active confirm disabled (activeConfirm=false)"
                         } else {
-                            "no candidate to confirm (read-only, cookie-less, token-protected, or SameSite=Strict)"
+                            "no candidate to confirm (read-only, cookie-less, or SameSite=Strict)"
                         },
                     }),
                 }
@@ -657,6 +906,13 @@ mod tests {
             None
         );
         assert_eq!(session_samesite(&[]), None);
+        // As a capture keeps them: every line of a header that came more than once.
+        let folded = "theme=dark; SameSite=Strict\nsession=abc; SameSite=Lax".to_owned();
+        let captured = Headers::from([("Set-Cookie".to_owned(), folded)]);
+        assert_eq!(
+            session_samesite(&set_cookies(&captured)),
+            Some(SameSite::Lax)
+        );
     }
 
     #[test]
@@ -713,6 +969,7 @@ mod tests {
             Some(SameSite::None),
             ActiveResult {
                 confirmed: true,
+                held: None,
                 summary: json!({ "attempted": true, "sent": true }),
             },
         );
@@ -734,6 +991,7 @@ mod tests {
             Some(SameSite::Missing),
             ActiveResult {
                 confirmed: false,
+                held: None,
                 summary: json!({ "attempted": true, "sent": false }),
             },
         );
@@ -753,11 +1011,98 @@ mod tests {
             Some(SameSite::None),
             ActiveResult {
                 confirmed: false,
+                held: None,
                 summary: json!({ "attempted": false }),
             },
         );
         assert_eq!(clean["vulnerable"], json!(false));
         assert_eq!(clean["verdict"], "not_vulnerable");
         assert_eq!(clean["findingsCount"], json!(0));
+    }
+
+    #[test]
+    fn a_value_that_nobody_guesses_is_known_by_its_letters() {
+        for value in [
+            "k3Jq9ZtB7xVw2LmN",
+            "9f86d081884c7d659a2feaa0c55ad015",
+            "9f8a1b2c-3d4e-5f60-7182-93a4b5c6d7e8",
+            "QmFzZTY0IHRva2Vu.c2lnbmF0dXJlMTIz",
+        ] {
+            assert!(is_unguessable(value), "{value}");
+        }
+        for value in [
+            "k3Jq9ZtB",
+            "winter-sale-for-members",
+            "autumn-collection-2026",
+            "2026-12-25T10:30:00",
+            "1798132657123456",
+            "https://a.test/K3Jq9ZtB7xVw2LmN",
+            "somebody.long7@mail.test",
+            "the quick brown fox 9",
+        ] {
+            assert!(!is_unguessable(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_request_of_a_stranger_has_nothing_the_stranger_cannot_know() {
+        let multipart = "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nk3Jq9ZtB7xVw2LmN\r\n--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--b--";
+        let spec = |url: &str, body: &str| RequestSpec {
+            url: url.to_owned(),
+            method: "POST".to_owned(),
+            headers: headers(&[
+                ("Cookie", "sid=1"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("X-Requested-With", "page"),
+                ("Referer", "http://a.test/form"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ]),
+            binary_body: None,
+            body: Some(body.to_owned()),
+        };
+        let base = spec(
+            "http://a.test/save?s=1&v=k3Jq9ZtB7xVw2LmN",
+            "k=k3Jq9ZtB7xVw2LmN&note=a+b&_token=x",
+        );
+        let secrets = secrets_of(&base);
+        assert_eq!(
+            secrets,
+            [
+                Secret::Query("v".to_owned()),
+                Secret::Field("k".to_owned()),
+                Secret::Field("_token".to_owned()),
+                Secret::Header("X-Requested-With".to_owned()),
+            ]
+        );
+        let sent = forged(&base, &secrets, false);
+        assert_eq!(
+            (&*sent.url, sent.body.as_deref()),
+            ("http://a.test/save?s=1", Some("note=a+b"))
+        );
+        assert_eq!(
+            sent.headers.get("Origin").map(String::as_str),
+            Some(ATTACKER_ORIGIN)
+        );
+        assert!(
+            !sent.headers.contains_key("Referer") && !sent.headers.contains_key("X-Requested-With")
+        );
+        assert!(sent.headers.contains_key("Cookie"));
+        let sent = forged(&base, &secrets, true);
+        let body = sent.body.unwrap();
+        assert!(
+            body.starts_with("k=")
+                && !body.contains("k3Jq9ZtB7xVw2LmN")
+                && body.contains("&_token="),
+            "{body}"
+        );
+
+        let base = spec("http://a.test/save", multipart);
+        let secrets = secrets_of(&base);
+        assert_eq!(secrets[0], Secret::Field("k".to_owned()));
+        let body = forged(&base, &secrets, false).body.unwrap();
+        assert!(
+            !body.contains("k3Jq9") && body.contains("name=\"k\"") && body.contains("\r\nhi\r\n"),
+            "{body}"
+        );
     }
 }

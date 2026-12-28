@@ -166,7 +166,7 @@ pub fn status_text(health: Option<&AgentHealth>, new_tab: bool, lang: Lang) -> S
         .filter(|plan| !plan.is_empty() && *plan != "api-key")
     {
         Some(plan) => format!(
-            "{label} · {}",
+            "{label} ({})",
             fill(lang.t("onboard.plan"), &[("plan", plan)])
         ),
         None => label.to_owned(),
@@ -1229,7 +1229,7 @@ mod tests {
         };
         assert_eq!(
             status_text(Some(&auto), false, en),
-            "Connected automatically · max plan"
+            "Connected automatically (max plan)"
         );
         // An API key is not a plan worth naming.
         let keyed = AgentHealth {
@@ -1267,7 +1267,7 @@ mod tests {
         };
         assert_eq!(
             status_text(Some(&missing), true, Lang::En),
-            "Not installed · pro plan"
+            "Not installed (pro plan)"
         );
     }
 

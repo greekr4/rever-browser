@@ -6,19 +6,36 @@
 //! owner's resource request with the attacker's cookie and see whether the
 //! server lets a different tenant read it.
 //!
-//! A plain string (the raw `Cookie:` header value for the alternate tenant).
+//! Plain strings: the raw `Cookie:` header value for the alternate tenant, and the
+//! `Authorization:` one of a site that signs in with a header.
 
 use std::sync::Mutex;
 
 use crate::{js_trim, lock};
 
 static ALT_SESSION: Mutex<Option<String>> = Mutex::new(None);
+static ALT_AUTHORIZATION: Mutex<Option<String>> = Mutex::new(None);
+
+fn given(value: Option<&str>) -> Option<String> {
+    let value = value.map(js_trim).filter(|value| !value.is_empty());
+    value.map(str::to_string)
+}
 
 pub fn set_alt_session(cookie: Option<&str>) {
-    *lock(&ALT_SESSION) = cookie
-        .map(js_trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_string);
+    *lock(&ALT_SESSION) = given(cookie);
+}
+
+pub fn set_alt_authorization(header: Option<&str>) {
+    *lock(&ALT_AUTHORIZATION) = given(header);
+}
+
+pub fn get_alt_authorization() -> Option<String> {
+    lock(&ALT_AUTHORIZATION).clone()
+}
+
+/// Whether the scan has a second user.
+pub fn has_alt_user() -> bool {
+    get_alt_session().is_some() || get_alt_authorization().is_some()
 }
 
 pub fn get_alt_session() -> Option<String> {
@@ -27,6 +44,7 @@ pub fn get_alt_session() -> Option<String> {
 
 pub fn clear_alt_session() {
     *lock(&ALT_SESSION) = None;
+    *lock(&ALT_AUTHORIZATION) = None;
 }
 
 #[cfg(test)]

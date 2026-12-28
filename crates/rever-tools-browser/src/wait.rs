@@ -125,7 +125,7 @@ tool!(
     BrowserWaitFor,
     ToolDef::new(
         "browser_wait_for",
-        "Wait until the page settles before you read it. Polls until a selector names exactly one shown element, a piece of text appears, the tab URL matches, or the document reaches a load state. Use it after a click that navigates or on JS-rendered pages whose first snapshot shows a spinner, instead of snapshotting again and again. Give at least one condition. When you give several, all of them must hold. `loadState` never holds for a page that is being left: while a navigation goes on it waits for the next page. For a navigation that may start later, give the `url` of the new page too. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. A new tab a click opened shows in the [popup] note, not here. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
+        "Wait until the page is ready to read: after a click that navigates, or on a page whose first snapshot shows a spinner, instead of snapshotting again and again. Conditions: a selector names exactly one shown element, a piece of text appears, the tab URL matches, the document reaches a load state. Give at least one; several must all hold. While a navigation goes on `loadState` waits for the next page. For one that may start later, give the `url` of the new page too. The wait stays on one tab (`tab`, or the tab selected when it starts) and ends when that tab closes. For a new tab that a click opened, pass its id as `tab`. A timeout is not an error: read `ready`, and `unmet` names the conditions that did not hold.",
         schema(
             json!({
                 "selector": {

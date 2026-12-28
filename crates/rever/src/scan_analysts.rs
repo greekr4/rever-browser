@@ -21,19 +21,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use regex::Regex;
-use rever_analysis::endpoint_template::template_path;
-use rever_analysis::source_scan::{SourceEndpoint, UNKNOWN_METHOD};
+use rever_analysis::endpoint_template::{is_counted, is_file_address, template_path};
+use rever_analysis::source_scan::{
+    ID, SeenCall, SourceEndpoint, UNKNOWN_METHOD, completed, hole_of, method_of, placed,
+};
 use rever_analysis::unread::{Masked, Unread, unread, without_values};
 use rever_core::secret_scan::{json_values, mask_body_secrets};
 use rever_core::traffic::StoredRequest;
-use rever_scan_report::{Analysis, EndpointRow, Suspicion, location};
+use rever_scan_report::{Analysis, EndpointRow, Suspicion, check_name, location, place_in};
 use rever_ui_apimap::api_map_panel::ApiEndpoint;
 use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::scan::{NamedCall, Role, Seats};
-use crate::scan_report::{SiteCalls, api_source, md_text, report_mask, same_site, scrub, seen_in};
-use crate::scan_summary::{BATCH, Item, Model, mask_path, sentence};
+use crate::scan_report::{
+    SiteCalls, api_source, md_text, report_mask, same_site, scrub, seen_in, sent_calls,
+};
+use crate::scan_summary::{BATCH, Item, Model, ended, mask_path, sentence};
 
 /// Answers of the server in one session.
 const ANSWERS: usize = 20;
@@ -102,6 +106,8 @@ pub(crate) struct Answers {
     pub(crate) calls: Vec<SourceEndpoint>,
     /// What the scripts name and no page called, for the scan's second round.
     pub(crate) named: Vec<NamedCall>,
+    /// The paths of the pages that the scripts name, for those that no link leads to.
+    pub(crate) pages: Vec<String>,
     /// The code of each piece of a script that a session answered.
     pub(crate) pieces: Vec<String>,
     pub(crate) asked: usize,
@@ -156,7 +162,7 @@ nothing special gets no entry.";
         .map(|item| Shown {
             place: format!("{} {}{}", item.key.1, item.key.0, item.key.2),
             source: None,
-            text: item.line.clone(),
+            text: item.told(),
         })
         .collect();
     shown
@@ -336,6 +342,7 @@ pub(crate) fn read_scripts<M: Model>(
         .map(|e| e.url.as_str())
         .chain(whole.map(|constant| constant.value.as_str()))
         .chain(seen.iter().map(|ep| ep.path.as_str()))
+        .chain(found.written.iter().map(String::as_str))
         .collect();
     let read: Vec<(&str, &str)> = rows
         .iter()
@@ -359,15 +366,44 @@ pub(crate) fn read_scripts<M: Model>(
     let questions = source_questions(pieces, lang);
     ask(questions, agents, (&scripts.seats, 0), model, stop, answers);
     let mut answers = lock(answers);
-    answers
-        .calls
-        .retain(|call| !seen_in(seen, &call.method, &call.url));
+    // One that another file completes is known with its whole address.
+    let is_new = |call: &SourceEndpoint| {
+        // The address of a page of the site, which the analyst gave no method.
+        let page = call.method == UNKNOWN_METHOD && found.pages.has(&call.url);
+        !seen_in(seen, &call.method, &call.url) && !found.written.contains(&call.url) && !page
+    };
+    answers.calls.retain(is_new);
+    let sent = sent_calls(seen);
+    fill_holes(&mut answers.calls, &sent);
+    fill_versions(&mut answers.calls, &sent);
+    place(&mut answers.calls, &sent);
+    for call in &mut answers.calls {
+        let body = read.iter().find(|(url, _)| *url == call.script);
+        if call.method == UNKNOWN_METHOD
+            && let Some(method) = body.and_then(|(_, body)| method_of(body, &call.url, &sent))
+        {
+            call.method = method;
+        }
+        let whole = body.and_then(|(_, body)| completed(body, &call.url, &sent));
+        call.url = whole.unwrap_or_else(|| std::mem::take(&mut call.url));
+    }
+    answers.calls.retain(is_new);
     let before = scripts.before.iter();
-    let before = before.filter(|call| !seen_in(seen, &call.method, &call.url));
+    let before = before.filter(|call| is_new(call));
     let named = found
         .endpoints
         .iter()
-        .filter(|call| !call.seen && !call.commented)
+        // A route that the site declares in an answer is listed. No agent looks for it.
+        .filter(|call| !call.seen && !call.commented && call.line > 0)
+        .chain(&found.operations)
+        // Put together from names: the address is no text of the script. No agent looks for a
+        // file, nor for what only the markup names.
+        .chain(
+            found
+                .markup
+                .iter()
+                .filter(|call| !call.seen && call.line > 0 && !is_file_address(&call.url)),
+        )
         .chain(before)
         .chain(&answers.calls)
         .map(|call| NamedCall {
@@ -383,6 +419,88 @@ pub(crate) fn read_scripts<M: Model>(
         })
         .collect();
     answers.named = named;
+    // One that was called too is an address of the server.
+    let called = |path: &str| seen.iter().any(|ep| ep.path == path);
+    let pages = found.pages.fixed();
+    let pages = pages.filter(|path| !called(path) && !is_file_address(path));
+    answers.pages = pages.map(str::to_owned).collect();
+}
+
+/// Write the origin and the beginning before the paths of `calls` where those of the same script
+/// that were `sent` say them ([`placed`]).
+pub(crate) fn place(calls: &mut [SourceEndpoint], sent: &[SeenCall]) {
+    let scripts: HashSet<String> = calls.iter().map(|call| call.script.clone()).collect();
+    for script in scripts {
+        let mut own: Vec<&mut SourceEndpoint> = calls
+            .iter_mut()
+            .filter(|call| call.script == script)
+            .collect();
+        let written: Vec<&str> = own.iter().map(|call| call.url.as_str()).collect();
+        let places = placed(&written, sent);
+        for (call, whole) in own.iter_mut().zip(places) {
+            call.url = whole.unwrap_or_else(|| std::mem::take(&mut call.url));
+        }
+    }
+}
+
+/// Write the version in the addresses of `calls` where the analyst saw an id: `/svc/{id}/things`
+/// was called as `/svc/v3/things`. One of them says it for all of its script.
+fn fill_versions(calls: &mut [SourceEndpoint], sent: &[SeenCall]) {
+    let mut versions: HashMap<(String, String), String> = HashMap::new();
+    for call in calls.iter() {
+        let own: Vec<&str> = call.url.split('/').collect();
+        for one in sent {
+            let parts: Vec<&str> = one.path.split('/').collect();
+            let pairs = own.iter().zip(&parts).enumerate();
+            let mut others = pairs
+                .filter(|(_, (own, sent))| own != sent && !(**own == ID && sent.starts_with(':')));
+            if let (Some((at, (own_part, version))), None) = (others.next(), others.next())
+                && own.len() == parts.len()
+                && *own_part == ID
+                && is_counted(version)
+            {
+                let before = own[..at].join("/");
+                versions.insert((call.script.clone(), before), (*version).to_owned());
+            }
+        }
+    }
+    for call in calls {
+        for ((script, before), version) in &versions {
+            let rest = call.url.strip_prefix(&format!("{before}/{ID}/"));
+            if let Some(rest) = rest.filter(|_| call.script == *script) {
+                call.url = format!("{before}/{version}/{rest}");
+            }
+        }
+    }
+}
+
+/// Fill the holes in the addresses of `calls`, `/shop//batch`, that a script takes from an
+/// object of its page. One of them that a page called says what stands there in all of its
+/// script. A name that keeps its hole is no address.
+fn fill_holes(calls: &mut Vec<SourceEndpoint>, sent: &[SeenCall]) {
+    let mut fillings: HashMap<String, (String, String)> = HashMap::new();
+    for call in calls.iter() {
+        if let Some((origin, prefix, filling)) = hole_of(&call.url, sent) {
+            let found = (format!("{origin}{prefix}"), filling.to_owned());
+            fillings.insert(call.script.clone(), found);
+        }
+    }
+    calls.retain_mut(|call| {
+        let Some((head, tail)) = call
+            .url
+            .split_once("//")
+            .filter(|_| call.url.starts_with('/'))
+        else {
+            return true;
+        };
+        let Some((start, filling)) = fillings.get(&call.script) else {
+            return false;
+        };
+        let whole = !tail.contains("//");
+        let url = format!("{start}{head}/{filling}/{tail}");
+        call.url = url;
+        whole
+    });
 }
 
 /// The page that loaded `script`. A module can be loaded by another script, which
@@ -400,27 +518,28 @@ fn page_of(script: &str, loaded_by: &HashMap<String, String>) -> Option<String> 
 }
 
 /// The analysts' part of an API scan's Markdown report. Empty without one.
-pub(crate) fn markdown(found: &Analysis) -> String {
+pub(crate) fn markdown(found: &Analysis, lang: Lang) -> String {
     let mut out = String::new();
     if !found.suspicions.is_empty() {
-        out.push_str(
-            "\n## Suspected, not tested\n\nWritten by a model that only read. Nothing was sent to \
-             test it.\n\n",
-        );
+        out.push_str(&format!(
+            "\n## {}\n\n{}\n\n",
+            lang.t("report.analysis.title"),
+            lang.t("report.analysis.short"),
+        ));
     }
     for s in &found.suspicions {
         let parameter = s
             .parameter
             .as_deref()
             .map(|name| format!(" ({})", md_text(name)));
-        let quote = s
-            .quote
-            .as_deref()
-            .map(|text| format!(" Shown by: {}", md_text(text)));
+        let quote = s.quote.as_deref().map(|text| {
+            let shown = lang.t("report.analysis.shownBy");
+            format!(" {}", shown.replace("{quote}", &md_text(text)))
+        });
         out.push_str(&format!(
             "- {}: {}{}. {}{}\n",
-            md_text(&s.place),
-            s.check,
+            md_text(&place_in(&s.place, lang)),
+            check_name(&s.check, lang),
             parameter.unwrap_or_default(),
             md_text(&s.why),
             quote.unwrap_or_default()
@@ -692,7 +811,7 @@ fn read(question: &Question, text: &str) -> Result<Read, String> {
         .zip(text.rfind(']'))
         .filter(|(start, end)| start < end)
         .and_then(|(start, end)| serde_json::from_str::<Vec<Value>>(&text[start..=end]).ok())
-        .ok_or("the answer was not the JSON list asked for")?;
+        .ok_or_else(|| ended("report.ended.badAnswer", ""))?;
     let (mut suspicions, mut calls, mut dropped) = (Vec::new(), Vec::new(), 0);
     for entry in &list {
         let item = entry["id"]
@@ -703,7 +822,13 @@ fn read(question: &Question, text: &str) -> Result<Read, String> {
             if entry.get("check").is_some() {
                 suspicion(question.role, item, entry).map(|found| suspicions.push(found))
             } else {
-                call(item, entry).map(|found| calls.push(found))
+                // A part of the address can stand in another piece of the same script: a table
+                // of folders far from the function that joins them.
+                let script = |item: &Shown| item.source.as_ref().map(|(script, _)| script.clone());
+                let same = question.items.iter();
+                let same = same.filter(|other| script(other) == script(item));
+                let texts: Vec<&str> = same.map(|other| other.text.as_str()).collect();
+                call(item, &texts, entry).map(|found| calls.push(found))
             }
             .is_some()
         });
@@ -809,7 +934,7 @@ fn without_keys(quote: &str, why: &str, shows_one: bool) -> (String, String) {
 
 /// A call the source analyst read: every fixed part of its path stands in the script, and
 /// next to the one before it.
-fn call(item: &Shown, entry: &Value) -> Option<SourceEndpoint> {
+fn call(item: &Shown, texts: &[&str], entry: &Value) -> Option<SourceEndpoint> {
     const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
     static HOLE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\{[A-Za-z0-9_]{1,30}\}").expect("constant pattern"));
@@ -829,10 +954,10 @@ fn call(item: &Shown, entry: &Value) -> Option<SourceEndpoint> {
         || named.is_empty()
         || !named
             .iter()
-            .all(|part| !part.contains("...") && stands_alone(&item.text, part))
+            .all(|part| !part.contains("...") && stands_alone(texts, part))
         || !path
             .split('/')
-            .is_sorted_by(|one, two| follows(&item.text, one, two))
+            .is_sorted_by(|one, two| follows(texts, one, two))
         || rever_cli_spec::cli_spec::static_asset(path)
     {
         return None;
@@ -857,37 +982,44 @@ fn borders(c: char) -> bool {
     "/'\"`$?#&{}".contains(c)
 }
 
-/// Whether `part` stands in the script `text` as a part of an address, and not only inside
-/// a longer word.
-fn stands_alone(text: &str, part: &str) -> bool {
-    text.match_indices(part).any(|(at, _)| {
-        text[..at].ends_with(borders) && text[at + part.len()..].starts_with(borders)
-    })
+/// Whether `part` stands in one of the `texts` of a script as a part of an address, and not only
+/// inside a longer word.
+fn stands_alone(texts: &[&str], part: &str) -> bool {
+    let alone = |text: &&str| {
+        text.match_indices(part).any(|(at, _)| {
+            text[..at].ends_with(borders) && text[at + part.len()..].starts_with(borders)
+        })
+    };
+    texts.iter().any(alone)
 }
 
-/// Whether the part `two` of a path can come after `one`: `one/two` stands in the script
-/// `text`, or a string ends with `one` and another one begins with `two`, which code can
+/// Whether the part `two` of a path can come after `one`: `one/two` stands in one of the
+/// `texts` of a script, or a string ends with `one` and another one begins with `two`, which code can
 /// join: `BASE + 'two'`. What stands around a hole follows it: a path is checked part by
 /// part, and an id fits anywhere.
-fn follows(text: &str, one: &str, two: &str) -> bool {
+fn follows(texts: &[&str], one: &str, two: &str) -> bool {
     let one = one.rsplit('}').next().unwrap_or_default();
     let two = two.split('{').next().unwrap_or_default();
-    if one.is_empty() || two.is_empty() || stands_alone(text, &format!("{one}/{two}")) {
+    if one.is_empty() || two.is_empty() || stands_alone(texts, &format!("{one}/{two}")) {
         return true;
     }
     let quoted = |c: char| "'\"`".contains(c);
-    let ends = text.match_indices(one).any(|(at, _)| {
-        let rest = &text[at + one.len()..];
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        text[..at].ends_with(borders) && (rest.starts_with(quoted) || rest.starts_with("${"))
-    });
-    let begins = text.match_indices(two).any(|(at, _)| {
-        let before = &text[..at];
-        let before = before.strip_suffix('/').unwrap_or(before);
-        text[at + two.len()..].starts_with(borders)
-            && (before.ends_with(quoted) || before.ends_with('}'))
-    });
-    ends && begins
+    let ends = |text: &&str| {
+        text.match_indices(one).any(|(at, _)| {
+            let rest = &text[at + one.len()..];
+            let rest = rest.strip_prefix('/').unwrap_or(rest);
+            text[..at].ends_with(borders) && (rest.starts_with(quoted) || rest.starts_with("${"))
+        })
+    };
+    let begins = |text: &&str| {
+        text.match_indices(two).any(|(at, _)| {
+            let before = &text[..at];
+            let before = before.strip_suffix('/').unwrap_or(before);
+            text[at + two.len()..].starts_with(borders)
+                && (before.ends_with(quoted) || before.ends_with('}'))
+        })
+    };
+    texts.iter().any(ends) && texts.iter().any(begins)
 }
 
 /// Add what `known` does not have yet. A script can be read twice.
@@ -1007,7 +1139,7 @@ impl Step {
         std::thread::spawn(move || {
             let ran = std::panic::catch_unwind(AssertUnwindSafe(|| work(&stop, &answers)));
             if ran.is_err() {
-                lock(&answers).failed = Some("the step stopped on an internal error".to_owned());
+                lock(&answers).failed = Some(crate::scan_summary::ended("report.ended.broke", ""));
             }
             ended.store(true, Ordering::Release);
             wake();
@@ -1057,6 +1189,7 @@ mod tests {
             ),
             line: "GET 127.0.0.1:8780/api/orders/{id}; query: expand; statuses: 200".to_owned(),
             earlier: false,
+            names: Default::default(),
         }];
         api_questions(&items, Lang::En).remove(0)
     }
@@ -1095,6 +1228,37 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_hole_is_filled_like_the_others_of_its_script_or_dropped() {
+        let call = |script: &str, url: &str| SourceEndpoint {
+            method: "POST".to_owned(),
+            url: url.to_owned(),
+            script: script.to_owned(),
+            ..SourceEndpoint::default()
+        };
+        let mut calls = vec![
+            call("/a.js", "/shop//batch"),
+            call("/a.js", "/shop//cart/add"),
+            call("/a.js", "/teams"),
+            call("/b.js", "/other//thing"),
+        ];
+        let sent = [SeenCall {
+            method: "POST",
+            origin: "https://a.test",
+            path: "/pre/shop/v1/batch",
+        }];
+        fill_holes(&mut calls, &sent);
+        let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://a.test/pre/shop/v1/batch",
+                "https://a.test/pre/shop/v1/cart/add",
+                "/teams"
+            ]
+        );
+    }
+
+    #[test]
     fn a_suspicion_names_its_endpoint_and_the_reports_words_for_the_check() {
         let answer =
             json!([{ "id": 1, "check": "access", "parameter": "expand", "why": "Only the id." }]);
@@ -1113,6 +1277,19 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[test]
+    fn the_markdown_names_the_place_in_the_language_of_the_report() {
+        let found = Analysis {
+            suspicions: vec![Suspicion {
+                place: "/app.js line 25".to_owned(),
+                ..Suspicion::default()
+            }],
+            ..Analysis::default()
+        };
+        assert!(markdown(&found, Lang::En).contains("- /app.js line 25: "));
+        assert!(markdown(&found, Lang::Ko).contains("- /app.js 25번째 줄: "));
     }
 
     #[rstest]
@@ -1176,6 +1353,91 @@ mod tests {
                 dropped
             ),
             (1, "DELETE", "/api/orders/{id}", 2)
+        );
+    }
+
+    #[test]
+    fn a_call_can_have_its_parts_in_two_pieces_of_one_script() {
+        let pieces = vec![
+            piece(
+                "a.js",
+                r#"class C{close(e){return this.send("POST","orders/close",e)}}"#,
+            ),
+            piece(
+                "a.js",
+                r#"const where={root:"/svc",ver:"v3"};join=()=>[where.root,where.ver].join("/")+"/""#,
+            ),
+        ];
+        let question = source_questions(pieces, Lang::En).remove(0);
+        let answer = json!([
+            { "id": 1, "method": "POST", "url": "/svc/v3/orders/close" },
+            { "id": 1, "method": "POST", "url": "/other/v3/orders/close" },
+        ]);
+        let (_, calls, dropped) = read(&question, &answer.to_string()).unwrap();
+        let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!((urls, dropped), (vec!["/svc/v3/orders/close"], 1));
+    }
+
+    #[test]
+    fn a_call_that_the_analyst_read_begins_where_its_neighbours_were_called() {
+        let call = |script: &str, url: &str| SourceEndpoint {
+            url: url.to_owned(),
+            script: script.to_owned(),
+            ..SourceEndpoint::default()
+        };
+        let mut calls = [
+            call("/a.js", "/things/{id}/group"),
+            call("/b.js", "/things/{id}/group"),
+            call("/a.js", "/things/{id}/slots"),
+        ];
+        let seen = SeenCall {
+            method: "GET",
+            origin: "https://b.test",
+            path: "/v1/things/:id/slots",
+        };
+        place(&mut calls, &[seen]);
+        assert_eq!(
+            calls.map(|call| call.url),
+            [
+                "https://b.test/v1/things/{id}/group",
+                "/things/{id}/group",
+                "https://b.test/v1/things/{id}/slots"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_version_that_was_called_stands_in_place_of_an_id() {
+        let call = |script: &str, url: &str| SourceEndpoint {
+            url: url.to_owned(),
+            script: script.to_owned(),
+            ..SourceEndpoint::default()
+        };
+        let mut calls = [
+            call("/a.js", "/svc/{id}/orders/list"),
+            call("/a.js", "/svc/{id}/orders/{id}/close"),
+            call("/a.js", "/teams/{id}/close"),
+            call("/b.js", "/svc/{id}/orders/x"),
+        ];
+        let seen = |path| SeenCall {
+            method: "GET",
+            origin: "https://a.test",
+            path,
+        };
+        // Another item of a list is no version.
+        fill_versions(
+            &mut calls,
+            &[seen("/svc/v3/orders/list"), seen("/teams/blue/close")],
+        );
+        let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "/svc/v3/orders/list",
+                "/svc/v3/orders/{id}/close",
+                "/teams/{id}/close",
+                "/svc/{id}/orders/x"
+            ]
         );
     }
 
@@ -1311,6 +1573,7 @@ mod tests {
             ),
             line: "GET".to_owned(),
             earlier: false,
+            names: Default::default(),
         }];
         let question = api_questions(&items, Lang::En).remove(0);
         assert!(

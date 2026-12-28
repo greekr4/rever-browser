@@ -12,8 +12,8 @@ use super::grouped;
 
 /// Lines the view keeps. The oldest go first.
 pub const ACTIVITY_CAP: usize = 2_000;
-/// Characters one line keeps at most.
-const LINE_CHARS: usize = 220;
+/// Characters one line keeps at most: its tooltip, which has all of them, still fits a window.
+const LINE_CHARS: usize = 1_000;
 /// New endpoints one call of [`ActivityLog::new_endpoints`] names; the rest are counted.
 pub(super) const API_PER_PUMP: usize = 5;
 
@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn a_long_line_is_cut_to_one_line() {
         let mut log = ActivityLog::default();
-        let long = format!("first\nsecond {}", "x".repeat(400));
+        let long = format!("first\nsecond {}", "x".repeat(LINE_CHARS));
         log.note("text", &json!({ "worker": "w1", "text": long }), &scene(1));
         let text = last(&log).2;
         assert_eq!(

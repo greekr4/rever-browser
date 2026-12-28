@@ -12,6 +12,7 @@ pub mod repeater;
 pub mod request_spec;
 pub mod send;
 
+pub use fuzz::send_all;
 pub use raw_http::{
     RawResponse, build_raw_request, parse_raw_response, raw_request_of, send_raw_over_socket,
     send_raw_until_headers,
@@ -22,8 +23,9 @@ pub use request_spec::{
     restore_marker,
 };
 pub use send::{
-    STOPPED, SendOutcome, send, send_once, send_verified, send_verified_same_origin,
-    send_verified_sign_in, sent_on_this_thread, stop_on, take_held, unanswered_on_this_thread,
+    NoAnswer, STOPPED, SendOutcome, send, send_fenced, send_once, send_verified,
+    send_verified_same_origin, send_verified_sign_in, sent_on_this_thread, stop_on, take_held,
+    unanswered_on_this_thread,
 };
 
 /// Registers the tools in catalog order.

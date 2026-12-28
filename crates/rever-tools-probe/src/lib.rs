@@ -55,6 +55,7 @@ mod db_error;
 #[cfg(test)]
 mod evidence;
 mod file_upload;
+mod foreign;
 mod graphql;
 mod host_header;
 mod http_smuggling;
@@ -68,6 +69,8 @@ mod path_write;
 mod payload;
 mod pickle;
 mod race;
+mod refused_path;
+mod shown_where;
 mod sqli;
 mod ssrf;
 mod ssti;
@@ -103,6 +106,8 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(xxe::XxeProbe);
     registry.register(websocket::WebsocketProbe);
     registry.register(ssrf::SsrfProbe);
+    registry.register(refused_path::RefusedPathProbe);
+    registry.register(shown_where::ShownWhere);
 }
 
 /// The narrow attach matcher for `cache_poison_probe`: the scan wires it only to

@@ -525,6 +525,23 @@ impl ShelfSite {
         self.tidy();
     }
 
+    /// Folds the endpoints whose path `fold` gives another one for, with `:id` for each item:
+    /// the site itself says where its paths have one.
+    pub fn fold_by(&mut self, fold: impl Fn(&str, &str) -> Option<String>) {
+        let mut folded = false;
+        for endpoint in &mut self.endpoints {
+            let command = &mut endpoint.command;
+            if let Some(path) = fold(&command.method, &command.path) {
+                // `tidy` templates `{}` and renames the command.
+                command.path = path.replace(":id", "{}");
+                folded = true;
+            }
+        }
+        if folded {
+            self.tidy();
+        }
+    }
+
     /// A site as this compiler would have made it: a record an older one wrote can
     /// hold a static file, or an id as a literal path (`/posts/<uuid>.json`). Such a
     /// route joins the one it belongs to, and a saved request follows it. The older one
@@ -759,6 +776,40 @@ impl Shelf {
         Ok((origin, id))
     }
 
+    /// [`ShelfSite::fold_by`] for each site that has something to fold, by its base URL too. Answers
+    /// the base URLs of these.
+    pub fn fold_by(&mut self, fold: impl Fn(&str, &str, &str) -> Option<String>) -> Vec<String> {
+        let mut changed = Vec::new();
+        for site in &mut self.sites {
+            let base_url = site.base_url.clone();
+            let folds = |method: &str, path: &str| fold(&base_url, method, path);
+            let any = |e: &ShelfEndpoint| folds(&e.command.method, &e.command.path).is_some();
+            if site.endpoints.iter().any(any) {
+                site.fold_by(folds);
+                changed.push(base_url.clone());
+            }
+        }
+        changed
+    }
+
+    /// Take out the endpoints that are `gone`, by their site and themselves. Answers the base URLs
+    /// of the sites that changed.
+    pub fn forget(&mut self, gone: impl Fn(&str, &ShelfEndpoint) -> bool) -> Vec<String> {
+        let mut changed = Vec::new();
+        for site in &mut self.sites {
+            let before = site.endpoints.len();
+            let base_url = site.base_url.clone();
+            site.endpoints.retain(|endpoint| !gone(&base_url, endpoint));
+            if site.endpoints.len() < before {
+                changed.push(base_url);
+            }
+        }
+        let empty = |site: &ShelfSite| site.saved.is_empty() && site.endpoints.is_empty();
+        self.sites
+            .retain(|site| !changed.contains(&site.base_url) || !empty(site));
+        changed
+    }
+
     /// Drops one saved request. A site left with no endpoint and no saved request goes
     /// with it. False when there was no such request.
     pub fn remove_saved(&mut self, base_url: &str, id: &str) -> bool {
@@ -938,6 +989,24 @@ mod tests {
             paths(shelf.site("https://t.test").unwrap()),
             ["GET /v1/tools/{id0}/run"]
         );
+    }
+
+    #[test]
+    fn what_a_scan_put_there_for_nothing_leaves_and_empty_sites_with_it() {
+        let mut shelf = Shelf::default();
+        shelf.ingest(&[answered("1", "https://t.test/v1/tools")], 1);
+        shelf.ingest(&[answered("2", "https://t.test/static/a.json")], 2);
+        shelf.ingest(&[answered("3", "https://u.test/static/a.json")], 3);
+        let gone = |_: &str, one: &ShelfEndpoint| one.command.path.starts_with("/static/");
+        let mut changed = shelf.forget(gone);
+        changed.sort();
+        assert_eq!(changed, ["https://t.test", "https://u.test"]);
+        assert_eq!(
+            paths(shelf.site("https://t.test").unwrap()),
+            ["GET /v1/tools"]
+        );
+        assert!(shelf.site("https://u.test").is_none());
+        assert!(shelf.forget(gone).is_empty());
     }
 
     #[test]

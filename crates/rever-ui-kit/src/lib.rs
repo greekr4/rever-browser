@@ -1,8 +1,10 @@
 //! Shared GPUI building blocks for rever's interface. Panels and the app shell
 //! depend on this crate, not on each other.
 
+pub mod halo;
 pub mod i18n;
 pub mod icons;
+pub mod in_sight;
 pub mod locales;
 pub mod preview;
 pub mod scrollbar;

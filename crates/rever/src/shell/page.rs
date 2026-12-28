@@ -553,14 +553,9 @@ impl Browser {
     }
 
     fn on_key(&mut self, state: KeyState, keystroke: &Keystroke) {
-        let shortcut = keystroke.modifiers.platform || keystroke.modifiers.control;
-        let key = match (w3c_key_name(&keystroke.key), keystroke.key_char.as_deref()) {
-            (Some(name), _) => Key::from_str(name).ok(),
-            (None, Some(text)) if !shortcut => Some(Key::Character(text.to_owned())),
-            (None, _) if keystroke.key == "space" => Some(Key::Character(" ".into())),
-            (None, _) => Some(Key::Character(keystroke.key.clone())),
+        let Some(key) = page_key(keystroke) else {
+            return;
         };
-        let Some(key) = key else { return };
         let mut modifiers = Modifiers::empty();
         modifiers.set(Modifiers::SHIFT, keystroke.modifiers.shift);
         modifiers.set(Modifiers::CONTROL, keystroke.modifiers.control);
@@ -703,7 +698,7 @@ pub(crate) fn run_ime(engine: &Engine, tab: TabId, steps: Vec<ImeStep>) {
                     for state in [KeyState::Down, KeyState::Up] {
                         let key = Key::Character(ch.to_string());
                         let event = KeyboardEvent::from_state_and_key(state, key);
-                        engine.input(tab, InputEvent::Keyboard(event));
+                        engine.input_composed(tab, InputEvent::Keyboard(event));
                     }
                 }
             }
@@ -838,6 +833,21 @@ fn discard_marked_text() {
 #[cfg(not(target_os = "macos"))]
 fn discard_marked_text() {}
 
+/// The `KeyboardEvent.key` a page gets. `None` for a key that types nothing and has no W3C
+/// name here: as a character the page would type the name that GPUI has for it.
+fn page_key(keystroke: &Keystroke) -> Option<Key> {
+    let shortcut = keystroke.modifiers.platform || keystroke.modifiers.control;
+    let key = &keystroke.key;
+    match (w3c_key_name(key), keystroke.key_char.as_deref()) {
+        (Some(name), _) => Key::from_str(name).ok(),
+        (None, Some(text)) if !shortcut => Some(Key::Character(text.to_owned())),
+        (None, _) if key == "space" => Some(Key::Character(" ".into())),
+        // GPUI's names are ASCII. A key of an Arabic layout can have two letters.
+        (None, _) if key.len() > 1 && key.is_ascii() => None,
+        (None, _) => Some(Key::Character(key.clone())),
+    }
+}
+
 /// Whether `keystroke` types a character, as opposed to a shortcut or a key such as
 /// Enter that the page handles itself.
 fn types_text(keystroke: &Keystroke) -> bool {
@@ -915,6 +925,8 @@ fn device_offset(position: Point<Pixels>, origin: Point<Pixels>, scale: f32) -> 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use servo::NamedKey;
+
     use super::*;
     use crate::engine::tests::{Headless, answers, first_read};
     use crate::shell::preedit::{Caret, Preedit};
@@ -979,6 +991,50 @@ pub(crate) mod tests {
         answers(page, TEXT, "글자|").unwrap();
         page.engine.close(front);
         page.engine.close(back);
+    }
+
+    /// Called by the one test that starts Servo.
+    pub(crate) fn a_function_key_has_its_name_and_types_nothing(page: &mut Headless) {
+        page.open(
+            "<!doctype html><input id=field autofocus><script>const keys = [];\
+            addEventListener('keydown', (event) => keys.push(event.key));\
+            window.first = 'loaded'</script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        page.evaluate("document.getElementById('field').focus()");
+        let tab = page.tab;
+        assert!(page.spin(|page| page.engine.ime_is_form_control(tab)));
+        for keystroke in [keystroke("f2"), keystroke("f12"), typed("a", "a")] {
+            for state in [KeyState::Down, KeyState::Up] {
+                let key = page_key(&keystroke).unwrap();
+                let event = KeyboardEvent::from_state_and_key(state, key);
+                page.engine.input(tab, InputEvent::Keyboard(event));
+            }
+        }
+        const SAID: &str = "keys + '|' + document.getElementById('field').value";
+        answers(page, SAID, "F2,F12,a|a").unwrap();
+    }
+
+    #[test]
+    fn a_key_that_types_nothing_has_a_name_or_is_not_sent() {
+        let character = |text: &str| Some(Key::Character(text.to_owned()));
+        assert_eq!(page_key(&keystroke("f2")), Some(Key::Named(NamedKey::F2)));
+        assert_eq!(
+            page_key(&keystroke("shift-f10")),
+            Some(Key::Named(NamedKey::F10))
+        );
+        assert_eq!(
+            page_key(&keystroke("insert")),
+            Some(Key::Named(NamedKey::Insert))
+        );
+        // A name of another platform that nobody mapped.
+        assert_eq!(page_key(&keystroke("printscreen")), None);
+        // Shortcuts, letters and what a layout has more than one letter for stay as they were.
+        assert_eq!(page_key(&keystroke("cmd-c")), character("c"));
+        assert_eq!(page_key(&typed("ㄱ", "ㄱ")), character("ㄱ"));
+        assert_eq!(page_key(&typed("cmd-r", "r")), character("r"));
+        assert_eq!(page_key(&keystroke("ctrl-لا")), character("لا"));
+        assert_eq!(page_key(&keystroke("ctrl-space")), character(" "));
     }
 
     #[test]

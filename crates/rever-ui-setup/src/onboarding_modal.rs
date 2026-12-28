@@ -95,11 +95,11 @@ impl AgentRow {
             .as_deref()
             .filter(|plan| !plan.is_empty() && *plan != "api-key")
         {
-            line.push_str(" · ");
-            line.push_str(&fill(lang.t("onboard.plan"), &[("plan", plan)]));
+            let plan = fill(lang.t("onboard.plan"), &[("plan", plan)]);
+            line.push_str(&format!(" ({plan})"));
         }
         if let Some(detail) = self.detail.as_deref().filter(|detail| !detail.is_empty()) {
-            line.push_str(" · ");
+            line.push_str(": ");
             line.push_str(detail);
         }
         line
@@ -815,9 +815,9 @@ mod tests {
         assert_eq!(row.label_key, "onboard.status.auto");
         assert_eq!(
             row.status_line(Lang::En),
-            "Connected automatically · max plan"
+            "Connected automatically (max plan)"
         );
-        assert_eq!(row.status_line(Lang::Ko), "자동으로 연결됨 · max 플랜");
+        assert_eq!(row.status_line(Lang::Ko), "자동으로 연결됨 (max 플랜)");
     }
 
     #[test]
@@ -848,9 +848,9 @@ mod tests {
         };
         assert_eq!(
             with("handshake timed out"),
-            "Failed to start · chatgpt plan · handshake timed out"
+            "Failed to start (chatgpt plan): handshake timed out"
         );
-        assert_eq!(with(""), "Failed to start · chatgpt plan");
+        assert_eq!(with(""), "Failed to start (chatgpt plan)");
     }
 
     #[test]

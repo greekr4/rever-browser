@@ -231,6 +231,35 @@
             }
           },
           "additionalProperties": false
+        },
+        "tries": {
+          "description": "For a session of a scan: the request once for each of these, one after the other, each with its own overrides on top of `overrides`. The answer has a short line for each",
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "method": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "body": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "required": [

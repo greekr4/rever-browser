@@ -1,5 +1,6 @@
 //! Scripts injected into pages (stealth, visualizer) and frame helpers, ported from src/main
 
+pub mod closed_roots;
 pub mod oopif;
 pub mod stealth_init;
 pub mod visualizer;

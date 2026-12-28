@@ -77,6 +77,7 @@ fn response(status: u32, status_text: &str, body: &str, time_ms: u64) -> Repeate
         body_byte_length: body.len() as u64,
         time_ms,
         error: None,
+        error_key: None,
         sent_from: Some("t3 api.exchange.test".into()),
     }
 }

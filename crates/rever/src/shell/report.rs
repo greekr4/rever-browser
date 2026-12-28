@@ -315,9 +315,9 @@ mod tests {
             (lang.t(title), prefix)
         };
         assert_eq!(identity(ApiScan, Lang::En), ("API Scan Report", "api-scan"));
-        assert_eq!(identity(ApiScan, Lang::Ko), ("API 스캔 보고서", "api-scan"));
+        assert_eq!(identity(ApiScan, Lang::Ko), ("API Scan 보고서", "api-scan"));
         assert_eq!(identity(RedTeam, Lang::En), ("Red Team Report", "redteam"));
-        assert_eq!(identity(RedTeam, Lang::Ko), ("레드팀 보고서", "redteam"));
+        assert_eq!(identity(RedTeam, Lang::Ko), ("Red Team 보고서", "redteam"));
     }
 
     #[test]

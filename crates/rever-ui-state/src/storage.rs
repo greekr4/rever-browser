@@ -21,6 +21,20 @@ pub trait Storage {
     /// previous value is then still in place.
     fn set(&self, key: &str, value: &str) -> io::Result<()>;
     fn remove(&self, key: &str) -> io::Result<()>;
+    /// [`set`](Self::set) for a value that changes all the time. [`get`](Self::get) has it
+    /// at once. It is stored with the next value that is set or removed, or by
+    /// [`write_waiting`](Self::write_waiting), whichever comes first.
+    fn set_later(&self, key: &str, value: &str) {
+        let _ = self.set(key, value);
+    }
+    /// Whether a value is not stored yet. Whoever calls [`set_later`](Self::set_later) sees to
+    /// it that `write_waiting` is called soon, and when the app ends.
+    fn waits(&self) -> bool {
+        false
+    }
+    fn write_waiting(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// The name that a save gave to the old file because it could not be read. Told once.
     fn take_set_aside(&self) -> Option<String> {
         None
@@ -79,6 +93,8 @@ pub struct FileStorage {
 #[derive(Debug)]
 struct Content {
     entries: BTreeMap<String, String>,
+    /// The entries have a value the file does not have ([`Storage::set_later`]).
+    waits: bool,
     /// The file is there and could not be read: the first save gives it another name.
     unreadable: bool,
     /// That name, until somebody asked for it.
@@ -96,6 +112,7 @@ impl FileStorage {
         let content = Mutex::new(Content {
             unreadable: opened_unreadable,
             entries: read.ok().flatten().unwrap_or_default(),
+            waits: false,
             set_aside: None,
         });
         Self {
@@ -111,6 +128,7 @@ impl FileStorage {
             content.set_aside = Some(aside);
         }
         content.unreadable = false;
+        content.waits = false;
         Ok(())
     }
 }
@@ -144,6 +162,28 @@ impl Storage for FileStorage {
             content.entries.insert(key.to_owned(), previous);
         }
         written
+    }
+
+    fn set_later(&self, key: &str, value: &str) {
+        let mut content = lock(&self.content);
+        if content.entries.get(key).is_none_or(|old| old != value) {
+            content.entries.insert(key.to_owned(), value.to_owned());
+            content.waits = true;
+        }
+    }
+
+    fn waits(&self) -> bool {
+        lock(&self.content).waits
+    }
+
+    // What could not be written still waits.
+    fn write_waiting(&self) -> io::Result<()> {
+        let mut content = lock(&self.content);
+        if content.waits {
+            self.write(&mut content)
+        } else {
+            Ok(())
+        }
     }
 
     fn take_set_aside(&self) -> Option<String> {
@@ -340,6 +380,57 @@ mod tests {
         assert_eq!(storage.get("a").as_deref(), Some("1"));
         assert_eq!(storage.get("b"), None);
         fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_value_that_waits_goes_to_the_disk_with_the_next_write() {
+        let dir = temp_dir("waits");
+        let path = dir.join("storage.json");
+        let storage = FileStorage::open(&path);
+        let on_disk = |key: &str| FileStorage::open(&path).get(key);
+        storage.write_waiting().unwrap();
+        assert!(!path.exists());
+
+        for title in ["0:01", "0:02", "0:03"] {
+            storage.set_later("rev:tabs", title);
+        }
+        assert_eq!(storage.get("rev:tabs").as_deref(), Some("0:03"));
+        assert!(storage.waits() && !path.exists());
+        storage.write_waiting().unwrap();
+        assert_eq!(on_disk("rev:tabs").as_deref(), Some("0:03"));
+        assert!(!storage.waits());
+        // The same value again waits for nothing.
+        storage.set_later("rev:tabs", "0:03");
+        assert!(!storage.waits());
+
+        // A setting is written at once, and what waited goes along, as with a removal.
+        storage.set_later("rev:tabs", "0:04");
+        storage.set("rev:size", "2").unwrap();
+        assert_eq!(on_disk("rev:tabs").as_deref(), Some("0:04"));
+        storage.set_later("rev:tabs", "0:05");
+        storage.remove("rev:size").unwrap();
+        assert_eq!(on_disk("rev:tabs").as_deref(), Some("0:05"));
+        assert!(!storage.waits());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_could_not_be_written_still_waits() {
+        let dir = temp_dir("waits-on");
+        let path = dir.join("storage.json");
+        fs::write(&dir, "").unwrap();
+        let storage = FileStorage::open(&path);
+        storage.set_later("rev:tabs", "[1]");
+        assert!(storage.write_waiting().is_err());
+        assert!(storage.set("rev:size", "2").is_err());
+        assert!(storage.waits());
+        assert_eq!(storage.get("rev:tabs").as_deref(), Some("[1]"));
+        fs::remove_file(&dir).unwrap();
+        storage.write_waiting().unwrap();
+        let on_disk = FileStorage::open(&path);
+        assert_eq!(on_disk.get("rev:tabs").as_deref(), Some("[1]"));
+        assert_eq!(on_disk.get("rev:size"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

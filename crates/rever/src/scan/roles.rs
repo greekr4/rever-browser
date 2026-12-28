@@ -15,6 +15,8 @@ pub(crate) enum Role {
     FormFiller,
     /// Does one thing the explorers left open.
     SecondLook,
+    /// Presses what the explorers left, without a model ([`super::press`]).
+    Presser,
     /// Says which calls a script makes that the static pass could not read.
     SourceAnalyst,
     /// Says what could be wrong with an endpoint, from its names.
@@ -31,6 +33,7 @@ impl Role {
             Self::Explorer => "explore",
             Self::FormFiller => "form",
             Self::SecondLook => "second_look",
+            Self::Presser => "press",
             Self::SourceAnalyst => "Source analyst",
             Self::ApiAnalyst => "API analyst",
             Self::ServerAnalyst => "Server analyst",
@@ -41,7 +44,7 @@ impl Role {
     /// each page action, an analyst's counts from its start.
     pub(crate) fn limit(self) -> Duration {
         match self {
-            Self::Explorer | Self::FormFiller | Self::SecondLook => EXPLORE_IDLE,
+            Self::Explorer | Self::FormFiller | Self::SecondLook | Self::Presser => EXPLORE_IDLE,
             Self::SourceAnalyst | Self::ApiAnalyst | Self::ServerAnalyst => {
                 crate::scan_summary::CALL_TIME
             }

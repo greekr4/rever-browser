@@ -8,6 +8,8 @@ pub mod endpoint_template;
 pub mod endpoints;
 pub mod grep_worker;
 pub mod har_build;
+pub mod item_places;
+pub mod operation;
 pub mod request_diff;
 pub mod script_analysis;
 pub mod source_scan;

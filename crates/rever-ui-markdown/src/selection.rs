@@ -20,6 +20,8 @@ use gpui::{
     SharedString, TextLayout, Window, px,
 };
 
+use crate::markdown::code_shown_at;
+
 /// Drags shorter than this stay clicks: links keep working when the pointer
 /// only wiggles.
 const DRAG_THRESHOLD: f32 = 3.0;
@@ -29,6 +31,30 @@ const DRAG_THRESHOLD: f32 = 3.0;
 pub(crate) struct Hit {
     ordinal: usize,
     index: usize,
+}
+
+/// What stands between two blocks in a copy.
+pub(crate) const BLOCK_GAP: &str = "\n\n";
+
+/// What the copy of a block has beside the text that is on the screen.
+#[derive(Clone, Debug)]
+pub(crate) struct Copied {
+    /// Between the block before and this one.
+    pub gap: &'static str,
+    /// The marker of a list item. A copy of a part of one block has none.
+    pub marker: String,
+    /// The code of which the screen shows the tabs as spaces.
+    pub code: Option<SharedString>,
+}
+
+impl Default for Copied {
+    fn default() -> Self {
+        Self {
+            gap: BLOCK_GAP,
+            marker: String::new(),
+            code: None,
+        }
+    }
 }
 
 /// One laid-out text block, as recorded during its paint.
@@ -42,6 +68,19 @@ struct HitEntry {
     /// What is visible of the block: the scroll boxes it paints inside. A code
     /// line lays out past its box and only its start shows.
     clip: Bounds<Pixels>,
+    copied: Copied,
+}
+
+impl HitEntry {
+    /// What a copy has of the bytes `start..end` of the text on the screen.
+    fn copy_of(&self, start: usize, end: usize) -> Option<String> {
+        // An end from before a change can be inside a character now.
+        let shown = self.text.get(start..end)?;
+        Some(match &self.copied.code {
+            Some(code) => code_shown_at(code, start..end),
+            None => shown.to_owned(),
+        })
+    }
 }
 
 /// The selection of one markdown element instance.
@@ -146,6 +185,7 @@ pub(crate) fn record(
     layout: TextLayout,
     text: SharedString,
     clip: Bounds<Pixels>,
+    copied: Copied,
 ) {
     state(|s| {
         s.hits
@@ -159,6 +199,7 @@ pub(crate) fn record(
                 layout,
                 text,
                 clip,
+                copied,
             })
     });
 }
@@ -392,27 +433,35 @@ pub(crate) fn selected_text(owner: u64) -> Option<String> {
     text_between(&active, owner).filter(|text| active.text.as_ref() == Some(text))
 }
 
-/// The text that lies between the two ends of the selection now.
+/// The text that lies between the two ends of the selection now, as a copy has it.
 fn text_between(active: &Active, owner: u64) -> Option<String> {
     let entries = state(|s| s.hits.borrow().get(&owner).cloned())?;
+    let several = anchor(active).ordinal != active.head.ordinal;
     let mut out = String::new();
-    let mut any = false;
+    let mut gap = String::new();
+    let mut begun = false;
     for entry in entries {
         let Some((start, end)) = block_range(active, owner, entry.ordinal) else {
             continue;
         };
+        if begun {
+            gap.push_str(entry.copied.gap);
+        }
         let end = end.min(entry.text.len());
         if start >= end {
+            // An empty cell of a table has its place in the row. A text of which nothing is
+            // selected has none.
+            begun |= entry.text.is_empty();
             continue;
         }
-        if any {
-            out.push_str("\n\n");
+        begun = true;
+        out.push_str(&std::mem::take(&mut gap));
+        if several && start == 0 {
+            out.push_str(&entry.copied.marker);
         }
-        // An end from before a change can be inside a character now.
-        out.push_str(entry.text.get(start..end)?);
-        any = true;
+        out.push_str(&entry.copy_of(start, end)?);
     }
-    any.then_some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Copy the selection to the clipboard and clear it.
@@ -434,6 +483,23 @@ pub(crate) fn clear(owner: u64) {
     });
 }
 
+/// Forget the selection and where the text of each message was: other messages have the
+/// ids of those now.
+pub fn forget_selection() {
+    state(|s| {
+        s.active.take();
+        s.hits.take();
+    });
+}
+
+/// Whether the message with this `id` has the keyboard, as after a drag over its text. Cmd-C
+/// and every other key go through it then, so it has to be drawn.
+pub fn has_keyboard(id: impl Into<ElementId>, window: &Window) -> bool {
+    let owner = key(&id.into());
+    let focus = state(|s| s.focus.borrow().get(&owner).cloned());
+    focus.is_some_and(|focus| focus.is_focused(window))
+}
+
 /// The highlight color.
 pub(crate) fn highlight_color() -> gpui::Hsla {
     gpui::hsla(220.0 / 360.0, 0.65, 0.55, 0.25)
@@ -447,6 +513,7 @@ pub(crate) struct SelectableText {
     ordinal: usize,
     layout: TextLayout,
     text: SharedString,
+    copied: Copied,
     inner: AnyElement,
 }
 
@@ -459,6 +526,7 @@ impl SelectableText {
         ordinal: usize,
         layout: TextLayout,
         text: SharedString,
+        copied: Copied,
         inner: AnyElement,
     ) -> Self {
         Self {
@@ -466,6 +534,7 @@ impl SelectableText {
             ordinal,
             layout,
             text,
+            copied,
             inner,
         }
     }
@@ -510,6 +579,7 @@ impl Element for SelectableText {
             self.layout.clone(),
             self.text.clone(),
             window.content_mask().bounds,
+            self.copied.clone(),
         );
     }
 

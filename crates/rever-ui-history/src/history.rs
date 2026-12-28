@@ -40,6 +40,10 @@ pub struct HistoryStore {
     /// The saved ones that cannot be read. They go when the history is cleared.
     kept: KeptList,
     storage: Box<dyn Storage>,
+    /// Counts the changes, for a view that keeps what it made of the entries.
+    revision: u64,
+    /// The entries changed since they were written.
+    waits: bool,
 }
 
 impl HistoryStore {
@@ -51,6 +55,26 @@ impl HistoryStore {
             entries,
             kept,
             storage,
+            revision: 0,
+            waits: false,
+        }
+    }
+
+    /// Another number after each change of [`entries`](Self::entries).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether a visit or a title is not written yet. The owner of the store calls
+    /// [`write_waiting`](Self::write_waiting) then: soon, and when the app ends.
+    pub fn waits(&self) -> bool {
+        self.waits
+    }
+
+    /// Writes what waits.
+    pub fn write_waiting(&mut self) {
+        if self.waits {
+            self.persist();
         }
     }
 
@@ -59,6 +83,7 @@ impl HistoryStore {
         &self.entries
     }
 
+    /// Lists a visit. It is written with [`write_waiting`](Self::write_waiting).
     pub fn push(&mut self, entry: NewHistoryEntry) {
         self.push_at(entry, now_ms());
     }
@@ -94,11 +119,12 @@ impl HistoryStore {
             });
             let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
             self.entries.drain(..excess);
-            self.persist();
+            self.changed();
         }
     }
 
-    /// Sets the title of the most recent visit of `url` in `tab_id`.
+    /// Sets the title of the most recent visit of `url` in `tab_id`. It is written with
+    /// [`write_waiting`](Self::write_waiting): a page can set its title every second.
     pub fn update_title(&mut self, tab_id: &str, url: &str, title: &str) {
         if let Some(entry) = self
             .entries
@@ -108,19 +134,25 @@ impl HistoryStore {
             && entry.title != title
         {
             entry.title = title.to_string();
-            self.persist();
+            self.changed();
         }
     }
 
+    /// Forgets everything, on the disk too and at once.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.kept = KeptList::default();
+        self.changed();
         self.persist();
     }
 
-    // Unlike zustand's persist, only a change is written: a page that sets its title
-    // over and over rewrote the whole storage file each time.
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.waits = true;
+    }
+
     fn persist(&mut self) {
+        self.waits = false;
         let (storage, entries) = (self.storage.as_mut(), &self.entries);
         save_list(storage, STORAGE_KEY, "entries", entries, &self.kept);
     }
@@ -306,10 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn saves_with_zustand_key_and_shape_on_every_change() {
+    fn saves_what_waits_with_zustand_key_and_shape() {
         let shared = SharedStorage::default();
         let mut store = HistoryStore::new(Box::new(shared.clone()));
         store.push_at(visit("t1", "https://a.test/", "A"), 1_700_000_000_000);
+        assert!(store.waits() && shared.get("rev:history").is_none());
+        store.write_waiting();
+        assert!(!store.waits());
         let stored: serde_json::Value =
             serde_json::from_str(&shared.get("rev:history").unwrap()).unwrap();
         let id = store.entries()[0].id.clone();
@@ -328,6 +363,7 @@ mod tests {
         );
 
         store.update_title("t1", "https://a.test/", "제목");
+        store.write_waiting();
         assert!(
             shared
                 .get(STORAGE_KEY)
@@ -335,11 +371,39 @@ mod tests {
                 .contains(r#""title":"제목""#)
         );
 
+        // What the user clears is gone at once, and nothing that waited brings it back.
+        store.push_at(visit("t1", "https://b.test/", "B"), 1_700_000_000_001);
         store.clear();
+        store.write_waiting();
         assert_eq!(
             shared.get(STORAGE_KEY).as_deref(),
             Some(r#"{"state":{"entries":[]},"version":0}"#)
         );
+    }
+
+    /// A page that counts in its title.
+    #[test]
+    fn a_title_that_changes_all_the_time_is_written_when_its_turn_comes() {
+        struct Counted(std::rc::Rc<std::cell::Cell<usize>>);
+        impl Storage for Counted {
+            fn get(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn set(&mut self, _: &str, _: &str) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let writes = std::rc::Rc::default();
+        let mut store = HistoryStore::new(Box::new(Counted(std::rc::Rc::clone(&writes))));
+        store.push_at(visit("t1", "https://a.test/", ""), 1);
+        for second in 0..100 {
+            store.update_title("t1", "https://a.test/", &format!("0:{second:02}"));
+        }
+        assert_eq!(writes.get(), 0);
+        store.write_waiting();
+        store.write_waiting();
+        assert_eq!(writes.get(), 1);
+        assert_eq!(store.revision(), 101);
     }
 
     #[test]
@@ -347,14 +411,17 @@ mod tests {
         let mut shared = SharedStorage::default();
         let mut store = HistoryStore::new(Box::new(shared.clone()));
         store.update_title("t1", "https://a.test/", "A");
+        store.write_waiting();
         assert_eq!(shared.get(STORAGE_KEY), None);
         store.push_at(visit("t1", "https://a.test/", "A"), 10);
+        store.write_waiting();
         let saved = shared.get(STORAGE_KEY);
         assert!(saved.is_some());
         // The same visit again and the same title again change nothing.
         shared.set(STORAGE_KEY, "untouched");
         store.push_at(visit("t1", "https://a.test/", "A"), 20);
         store.update_title("t1", "https://a.test/", "A");
+        store.write_waiting();
         assert_eq!(shared.get(STORAGE_KEY).as_deref(), Some("untouched"));
     }
 
@@ -364,6 +431,7 @@ mod tests {
         let mut first = HistoryStore::new(Box::new(shared.clone()));
         first.push_at(visit("t1", "https://a.test/", "A"), 10);
         first.push_at(visit("t2", "https://b.test/", "B"), 20);
+        first.write_waiting();
         let second = HistoryStore::new(Box::new(shared));
         assert_eq!(second.entries(), first.entries());
     }
@@ -428,6 +496,7 @@ mod tests {
         shared.clone().set(STORAGE_KEY, &list.to_string());
         let mut store = HistoryStore::new(Box::new(shared.clone()));
         store.push_at(visit("t", "https://b.test/", "B"), 5);
+        store.write_waiting();
         assert!(
             shared
                 .get(STORAGE_KEY)

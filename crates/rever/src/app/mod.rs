@@ -51,7 +51,7 @@ use rever_ui_kit::text_input::{Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use rever_ui_menus::app_menu::{AppMenu, AppMenuItem, AppMenuProps};
 use rever_ui_menus::page_event_toast::{Download, PageEvent, PageEventToast};
-use rever_ui_menus::ui::{Look, LookFn, fill};
+use rever_ui_menus::ui::{Look, LookFn};
 use rever_ui_setup::browser_import_modal::BrowserImportModal;
 use rever_ui_setup::host::SetupHost;
 use rever_ui_setup::onboarding_modal::OnboardingModal;
@@ -106,9 +106,6 @@ mod space;
 pub(crate) mod tab_control;
 mod tools;
 mod upload_arm;
-
-/// The terminal uses English even when other panels and reports are localized.
-pub(crate) const SCAN_TAB_LANG: Lang = Lang::En;
 
 /// The bottom panels, in display order, split into the groups the chip bar draws
 /// a thin rule between. All of them show as tabs; the rest fold into the "»"
@@ -380,15 +377,6 @@ fn theme_to_stored(mode: ThemeMode) -> app_theme::ThemeMode {
     }
 }
 
-/// The `{mode}` of the theme item's tooltip and the suffix of its hint key.
-fn theme_name(mode: ThemeMode) -> &'static str {
-    match mode {
-        ThemeMode::System => "system",
-        ThemeMode::Light => "light",
-        ThemeMode::Dark => "dark",
-    }
-}
-
 /// Whether `method` asks for something and changes nothing.
 fn only_reads(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
@@ -461,15 +449,8 @@ pub(crate) fn record(
     event: NetworkTapEvent,
 ) {
     fn headers<'a>(pairs: impl Iterator<Item = (&'a str, &'a [u8])>) -> Headers {
-        let mut map = Headers::new();
-        for (name, value) in pairs {
-            let value = String::from_utf8_lossy(value).into_owned();
-            // Repeated headers are joined with a newline, as CDP does.
-            map.entry(name.to_owned())
-                .and_modify(|all| *all = format!("{all}\n{value}"))
-                .or_insert(value);
-        }
-        map
+        let text = |value| String::from_utf8_lossy(value).into_owned();
+        traffic::joined_headers(pairs.map(|(name, value)| (name.to_owned(), text(value))))
     }
     // The inline scripts of a page, as Script entries of their own.
     let mut inline = Vec::new();
@@ -1628,7 +1609,8 @@ fn due_tab(due: &mut Option<TabId>, tabs: &[Tab]) -> Option<usize> {
     tabs.iter().position(|tab| tab.id == id)
 }
 
-/// [`stop_scan`] when `tab`, closing now, is the scan view tab (closed alone or with its
+/// Tells the scan that `tab` closes now, whoever closed it: no session of the scan is told that
+/// tab any more. And [`stop_scan`] when it is the scan view tab (closed alone or with its
 /// space): a scan does not go on with no view. Whether it was that tab.
 fn stop_scan_with<const N: usize>(
     tab: &Tab,
@@ -1637,8 +1619,11 @@ fn stop_scan_with<const N: usize>(
     sessions: [&mut crate::scan_analysts::Step; N],
 ) -> bool {
     let view = tab.kind == TabKind::Scan;
-    if view && let Some(scan) = scan {
-        stop_scan(scan, summary, sessions);
+    if let Some(scan) = scan {
+        scan.tab_closed(redteam::slot_of(tab.id));
+        if view {
+            stop_scan(scan, summary, sessions);
+        }
     }
     view
 }
@@ -2248,6 +2233,9 @@ pub(crate) struct Browser {
     pub scan_sign_in: bool,
     /// What the last export of the API scan did, shown under its buttons.
     pub scan_export_notice: Option<String>,
+    /// The language the report of the finished scan was written in. A switch of the window's
+    /// language leaves it.
+    report_lang: Lang,
     /// The Scan tab's model chip.
     pub scan_model_picker: Entity<ModelPicker>,
     /// The running (or just-finished) scan orchestrator, when there is one.
@@ -2300,14 +2288,11 @@ pub(crate) struct Browser {
     agent_popups_closed: std::collections::HashMap<tab_control::Slot, usize>,
     /// The outside agents seen since start; agent tabs name theirs by its slot.
     agents: tab_control::Agents,
-    /// The open tabs as last written for the next start.
-    saved_session: String,
     /// The spaces the tabs are grouped in; never empty.
     pub spaces: Vec<Space>,
     /// The space whose tabs the tab strip shows.
     pub space: SpaceId,
     next_space: u32,
-    saved_spaces: String,
     /// The Client tab was asked for where no window was at hand: the pump opens it.
     client_tab_due: bool,
     /// The grid view is open: every space as a tile, in place of the page.
@@ -2388,7 +2373,7 @@ pub(crate) struct Browser {
     chat_history: ChatHistory,
     pub history_menu: Entity<ChatHistoryMenu>,
     /// The id the conversation on screen is saved under.
-    conversation_id: String,
+    pub conversation_id: String,
     chat_collapsed_store: ChatCollapsedStore,
     /// The chat panel is folded away; the toolbar button brings it back.
     pub chat_collapsed: bool,
@@ -2651,6 +2636,10 @@ impl Browser {
             }
         })
         .detach();
+
+        // The window closed. Servo ends after this, and that can take its time.
+        cx.on_release(|this, cx| this.stores.write_waiting(cx))
+            .detach();
 
         if let Some(dir) = self_check.clone() {
             cx.spawn(async move |this, cx| {
@@ -3490,10 +3479,13 @@ impl Browser {
         // The Scan tab is a fixed dark CRT skin, so its model chip is drawn
         // dark whatever the app theme is; on a light theme it had read as faint
         // grey on the black panel.
-        let scan_look: LookFn = Rc::new(|_| Look {
-            theme_mode: ThemeMode::Dark,
-            lang: SCAN_TAB_LANG,
-        });
+        let scan_look: LookFn = {
+            let look = look.clone();
+            Rc::new(move |cx| Look {
+                theme_mode: ThemeMode::Dark,
+                ..look(cx)
+            })
+        };
         let permissions = crate::permissions::open_queue(stores.storage.as_ref());
         tool_context
             .state::<rever_tools_automation::workflow_executor::AskEveryTime>()
@@ -3739,11 +3731,9 @@ impl Browser {
             engine,
             tabs,
             active,
-            saved_session: String::new(),
             spaces,
             space,
             next_space,
-            saved_spaces: String::new(),
             client_tab_due: false,
             spaces_open: false,
             spaces_focus: cx.focus_handle(),
@@ -3900,6 +3890,7 @@ impl Browser {
             scan_ask_focus: cx.focus_handle(),
             scan_sign_in: false,
             scan_export_notice: None,
+            report_lang: lang,
             model_store,
             chat_agent,
             chat_model,
@@ -4578,10 +4569,10 @@ impl Browser {
                     };
                     let tab = &mut self.tabs[index];
                     // Kept on disk too: the bookmark bar and the history show it from there.
-                    let file = rever_ui_history::history_panel::favicon_host(&tab.url)
-                        .and_then(|host| rever_ui_history::history_panel::favicon_file(&host));
-                    if let Some(file) = file {
-                        let _ = icon.save(file);
+                    if let Some(host) = rever_ui_history::history_panel::favicon_host(&tab.url) {
+                        rever_ui_history::history_panel::save_favicon(&host, |file| {
+                            icon.save(file)
+                        });
                         self.views.bookmark_bar.update(cx, |_, cx| cx.notify());
                     }
                     // GPUI paints BGRA.
@@ -4729,7 +4720,7 @@ impl Browser {
             self.capture_spaces(window);
         }
         if tabs_changed {
-            self.save_session();
+            self.note_session();
         }
         // The debugger tools connect to Servo's debugging server once it is up.
         if self.debug_endpoint.lock().unwrap().is_none() {
@@ -4847,6 +4838,9 @@ impl Browser {
         }
         let commanded = self.run_tool_commands(window, cx);
         self.update_painting();
+        // A scan that ended stays in `scan`, for its report.
+        let working = self.agent_busy || self.redteam_running;
+        self.stores.write_soon(working, cx);
         // Redrawing every view costs a frame of main-thread time: only when something
         // could have changed what they show.
         if any_event
@@ -5113,24 +5107,24 @@ impl Browser {
         cx.notify();
     }
 
-    /// Remember the open tabs for the next start. Written only when they changed.
+    /// Remember the open tabs for the next start. The user opened, closed or chose one, so
+    /// they are written now.
     fn save_session(&mut self) {
-        let saved = session_json(&self.tabs, self.active);
-        if saved != self.saved_session {
-            // One that failed is written again at the next call.
-            match self.stores.storage.set(TABS_KEY, &saved) {
-                Ok(()) => self.saved_session = saved,
-                Err(error) => eprintln!("rever: the open tabs were not saved: {error}"),
-            }
+        self.note_session();
+        // What failed is written at the next call.
+        if let Err(error) = self.stores.storage.write_waiting() {
+            eprintln!("rever: the open tabs were not saved: {error}");
         }
+    }
+
+    /// [`save_session`](Self::save_session) for a page that changed its title or its address,
+    /// as one can do every second: [`Stores::write_soon`] writes them.
+    fn note_session(&mut self) {
+        let storage = self.stores.storage.as_ref();
+        storage.set_later(TABS_KEY, &session_json(&self.tabs, self.active));
         // The spaces, for the same tabs: the ones the line above saved have an address.
         let spaces = spaces_json(&self.tabs, &self.spaces, self.space);
-        if spaces != self.saved_spaces {
-            match self.stores.storage.set(space_rules::STORE_KEY, &spaces) {
-                Ok(()) => self.saved_spaces = spaces,
-                Err(error) => eprintln!("rever: the spaces were not saved: {error}"),
-            }
-        }
+        storage.set_later(space_rules::STORE_KEY, &spaces);
     }
 
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5693,6 +5687,8 @@ impl Browser {
         if let Err(error) = self.stores.storage.set(key, name) {
             eprintln!("rever: {key} was not saved: {error}");
         }
+        // It was written in the other language.
+        self.scan_export_notice = None;
         self.rebuild_views(cx);
     }
 
@@ -5764,7 +5760,12 @@ impl Browser {
         let held = self.user_holds(tab);
         let now = Instant::now();
         let call = tab_control::call_in(&self.tabs, tab, now).filter(|_| !held);
-        let agent_acting = call.is_some();
+        // What a page of a scan opens late is not the user's either.
+        let of_scan = self.redteam_running
+            && !held
+            && (self.scan_slot_ids.values().any(|id| *id == tab)
+                || self.scan_tab_ids.contains(&tab));
+        let agent_acting = call.is_some() || of_scan;
         match control {
             EmbedderControl::SimpleDialog(dialog) => {
                 let kind = match dialog {
@@ -5801,6 +5802,23 @@ impl Browser {
                     .map(|armed| armed.by)
                     .or(call.map(|call| call.by));
                 let armed = armed.map(|armed| (armed.accept, armed.text));
+                // Nobody in a scan confirms what cannot be undone, whatever was armed for it.
+                let for_good = of_scan
+                    && self.scan.as_ref().is_some_and(|scan| scan.explores())
+                    && rever_tools_browser::no_way_back::says_no_way_back(dialog.message());
+                let armed = match for_good {
+                    true => {
+                        let slot = self.scan_slot_ids.iter().find(|(_, id)| **id == tab);
+                        if let Some((slot, _)) = slot {
+                            let share =
+                                self.tool_context
+                                    .state::<rever_tools_browser::explore_share::ExploreShare>();
+                            share.declined(*slot);
+                        }
+                        Some((kind == "alert", None))
+                    }
+                    false => armed,
+                };
                 let external = call.is_some_and(|call| call.by.outside.is_some());
                 if let Some((accept, text)) = agent_dialog_answer(armed, auto, external, kind) {
                     let logged = &mut self.dialog_log[opened];
@@ -5859,7 +5877,25 @@ impl Browser {
                     return picker.submit();
                 }
                 if agent_acting {
-                    return picker.dismiss();
+                    let slot = self.scan_slot_ids.iter().find(|(_, id)| **id == tab);
+                    let slot = slot.map(|(slot, _)| *slot);
+                    let scan = self
+                        .scan
+                        .as_ref()
+                        .filter(|scan| of_scan && scan.explores() && scan.gives_files(slot));
+                    let kinds: Vec<&str> = picker
+                        .filter_patterns()
+                        .iter()
+                        .map(|pattern| pattern.0.as_str())
+                        .collect();
+                    let file = scan
+                        .filter(|_| !picker.select_directory())
+                        .and_then(|scan| scan.file_for(&kinds, &data_dir()));
+                    let Some(file) = file else {
+                        return picker.dismiss();
+                    };
+                    picker.select(&[file]);
+                    return picker.submit();
                 }
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -6303,6 +6339,8 @@ impl Browser {
                             // Enrolled before Servo runs again: a window it opens and
                             // its first request already count as the scan's.
                             if scan_tab {
+                                let roots = rever_inject::closed_roots::CLOSED_ROOTS;
+                                self.engine.add_init_script(id, roots.to_owned());
                                 self.scan_tab_ids.push(id);
                                 if let Some(scan) = &self.scan
                                     && let Some(key) = self.engine.webview_u64(id)
@@ -6553,7 +6591,6 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
         }
     };
     let t = |key| lang.t(key);
-    let mode = theme_name(theme_mode);
     let act = |action: fn(&mut Browser, &mut Context<Browser>)| {
         let browser = browser.clone();
         move |_: &mut Window, cx: &mut App| {
@@ -6564,13 +6601,13 @@ fn menu_props(browser: &WeakEntity<Browser>, cx: &App) -> AppMenuProps {
         title: t("menu.title").into(),
         footer: Some(format!("Rever Browser v{}", env!("CARGO_PKG_VERSION")).into()),
         items: vec![
-            AppMenuItem::new(t("menu.theme"), act(Browser::cycle_theme))
-                .hint(t(match theme_mode {
+            AppMenuItem::new(t("menu.theme"), act(Browser::cycle_theme)).hint(t(
+                match theme_mode {
                     ThemeMode::System => "menu.theme.system",
                     ThemeMode::Light => "menu.theme.light",
                     ThemeMode::Dark => "menu.theme.dark",
-                }))
-                .title(fill(t("toolbar.theme"), &[("mode", mode)])),
+                },
+            )),
             AppMenuItem::new(t("menu.layout"), act(Browser::cycle_layout)).hint(t(match layout {
                 Layout::TabsOnTop => "menu.layout.top",
                 Layout::TabsOnSide => "menu.layout.side",
@@ -6680,8 +6717,9 @@ pub(crate) mod tests {
 
     use chat::{
         EARLIER_LIMIT, QueueEdit, apply_agent_event, draft_text, keep_newest_line,
-        lines_to_messages, note_refusal, queue_cancel_edit, queue_end_edit, queue_next, queue_push,
-        queue_reorder, queue_start_edit, queue_take, reveal_step, with_earlier,
+        leave_conversation, lines_to_messages, note_refusal, queue_cancel_edit, queue_end_edit,
+        queue_next, queue_push, queue_reorder, queue_start_edit, queue_take, reveal_step,
+        with_earlier,
     };
 
     const LONG: Duration = Duration::from_secs(3600);
@@ -6757,7 +6795,7 @@ pub(crate) mod tests {
             [
                 "쿠키: 3개 (accounts.example.co.kr 모든 포트)",
                 "공유 쿠키: 2개 (example.co.kr 전체)",
-                "저장소: https://accounts.example.co.kr:8443 (로컬과 세션)"
+                "스토리지: https://accounts.example.co.kr:8443 (로컬과 세션)"
             ]
         );
         let storage_only = rever_tools_page::site_data::approval_detail(
@@ -6772,7 +6810,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             detail_lines(Lang::Ko, &storage_only),
-            ["저장소: http://127.0.0.1:8099 (로컬과 세션)"]
+            ["스토리지: http://127.0.0.1:8099 (로컬과 세션)"]
         );
         // A long origin is cut in the middle: its scheme stays on screen.
         let long = rever_tools_page::site_data::approval_detail(
@@ -7556,6 +7594,29 @@ pub(crate) mod tests {
         for def in defs {
             assert!(!def.description.contains("Electron"), "{}", def.name);
             assert!(!def.description.contains("webContents"), "{}", def.name);
+        }
+    }
+
+    /// What a profile offers leads an agent to nothing no profile offers: such a call is
+    /// refused or answers that this build cannot do it.
+    #[test]
+    fn an_offered_tool_names_none_that_is_hidden() {
+        use rever_tool_profile::tool_profile::{TOOL_BUCKETS, tool_bucket};
+        let hidden: Vec<&str> = TOOL_BUCKETS
+            .iter()
+            .filter(|(_, bucket)| bucket.is_hidden())
+            .map(|(name, _)| *name)
+            // Every breakpoint tool is hidden.
+            .chain(["breakpoint"])
+            .collect();
+        for def in tool_registry().defs() {
+            if tool_bucket(&def.name).is_none_or(|bucket| bucket.is_hidden()) {
+                continue;
+            }
+            let text = format!("{} {}", def.description, def.input_schema);
+            for name in &hidden {
+                assert!(!text.contains(name), "{} names {name}", def.name);
+            }
         }
     }
 
@@ -8608,7 +8669,6 @@ pub(crate) mod tests {
         for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
             assert_eq!(theme_from_stored(theme_to_stored(mode)), mode);
         }
-        assert_eq!(theme_name(ThemeMode::System), "system");
     }
 
     #[test]
@@ -8812,6 +8872,53 @@ pub(crate) mod tests {
         );
         // 스크롤할 것이 없는 짧은 대화는 늘 끝이다.
         assert!(shows_end(0.0, 0.0));
+    }
+
+    /// The replies of a conversation, with the ids that the chat panel gives them.
+    struct Replies(Vec<&'static str>);
+
+    impl gpui::Render for Replies {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{div, prelude::*, px};
+            let replies = self.0.iter().enumerate();
+            div().w(px(600.0)).children(replies.map(|(index, text)| {
+                let theme = rever_ui_kit::theme::Theme::light();
+                let reply = rever_ui_markdown::markdown(text, &theme);
+                reply.id(("chat-message", index)).selectable(true)
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn the_selection_does_not_go_along_into_another_conversation(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        cx.update(crate::shell::shortcuts::bind_keys);
+        let (replies, cx) = cx.add_window_view(|_, _| Replies(vec!["Done. Three findings."]));
+        let copy = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("cmd-c");
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        let drag = |cx: &mut gpui::VisualTestContext| {
+            let (from, to) = (point(px(1.0), px(10.0)), point(px(30.0), px(10.0)));
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        };
+        drag(cx);
+        let mut queue = Vec::new();
+        queue_push(&mut queue, &mut 0, "later".to_owned());
+        leave_conversation(&mut queue, &mut None);
+        assert!(queue.is_empty());
+        // The other one begins with the same words.
+        replies.update(cx, |replies, cx| {
+            replies.0 = vec!["Done. Nothing else."];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(copy(cx), None);
+        drag(cx);
+        let copied = copy(cx).unwrap();
+        assert!("Done. Nothing else.".starts_with(&copied), "{copied}");
     }
 
     /// A log 300 high with the queue and the lines of a draft below it, as in the chat panel.
@@ -9410,6 +9517,21 @@ pub(crate) mod tests {
         });
         assert_eq!((views, scan.stop_asked()), ([false; 3], false));
         assert!(!summary.stopped(scan.since_ms));
+    }
+
+    #[test]
+    fn the_scan_learns_of_each_tab_that_closes() {
+        let tabs = tabs_with_a_scan();
+        let mut scan = crate::scan::ScanRun::api_scan("https://shop.test/", 8);
+        let page = "https://shop.test/cart";
+        let slot = redteam::slot_of(tabs[2].id);
+        scan.tab_opened(page, Some(slot));
+        for (closed, open) in [(3, Some(slot)), (2, None)] {
+            let (mut summary, mut source, mut analysts) = Default::default();
+            let sessions = [&mut source, &mut analysts];
+            stop_scan_with(&tabs[closed], Some(&mut scan), &mut summary, sessions);
+            assert_eq!(scan.open_tab(page), open, "{closed}");
+        }
     }
 
     #[test]

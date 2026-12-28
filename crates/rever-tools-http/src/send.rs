@@ -105,6 +105,39 @@ pub struct SendOutcome {
     pub body: String,
     pub elapsed_ms: u64,
     pub error: Option<String>,
+    /// The usual case behind `error`, whose text does not name it.
+    pub no_answer: Option<NoAnswer>,
+}
+
+/// The usual cases in which a request that was sent gets no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAnswer {
+    NoHost,
+    Refused,
+    TimedOut,
+    Certificate,
+}
+
+impl NoAnswer {
+    fn of(error: &reqwest::Error) -> Option<Self> {
+        use std::error::Error;
+        if error.is_timeout() {
+            return Some(Self::TimedOut);
+        }
+        // The types of the name lookup and of TLS are private to the client: their texts tell.
+        std::iter::successors(error.source(), |&cause| cause.source()).find_map(|cause| {
+            let refused = |io: &std::io::Error| io.kind() == std::io::ErrorKind::ConnectionRefused;
+            let text = cause.to_string();
+            if cause.downcast_ref().is_some_and(refused) {
+                Some(Self::Refused)
+            } else if text.starts_with("dns error") {
+                Some(Self::NoHost)
+            } else {
+                text.starts_with("invalid peer certificate")
+                    .then_some(Self::Certificate)
+            }
+        })
+    }
 }
 
 /// The start of the error of a reply whose body broke off after its status came.
@@ -163,6 +196,14 @@ impl SendOutcome {
 /// host it names is not the one under test, and a 307 would repeat the payload there.
 pub async fn send(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
     send_gated(spec, timeout, false, Redirects::SameSite).await
+}
+
+/// [`send`] for a check that says it never writes to a host of somebody else: the fence holds
+/// such a request also while nothing else has it up, for an agent that asks outside of a scan.
+pub async fn send_fenced(spec: &RequestSpec, timeout: Duration) -> SendOutcome {
+    let outcome = send_if_allowed(spec, timeout, false, Redirects::SameSite, true).await;
+    count_answer(outcome.status, outcome.error.is_none());
+    outcome
 }
 
 /// [`send`] that follows no redirect: the answer to a form is the 3xx itself.
@@ -267,7 +308,7 @@ async fn send_gated(
     verify_tls: bool,
     redirects: Redirects,
 ) -> SendOutcome {
-    let outcome = send_if_allowed(spec, timeout, verify_tls, redirects).await;
+    let outcome = send_if_allowed(spec, timeout, verify_tls, redirects, is_fence_active()).await;
     count_answer(outcome.status, outcome.error.is_none());
     outcome
 }
@@ -277,6 +318,7 @@ async fn send_if_allowed(
     timeout: Duration,
     verify_tls: bool,
     redirects: Redirects,
+    fenced: bool,
 ) -> SendOutcome {
     if let Err(stopped) = not_stopped() {
         return SendOutcome::held(0, stopped);
@@ -289,9 +331,7 @@ async fn send_if_allowed(
     if let Some(block) = blocked {
         return SendOutcome::held(0, block);
     }
-    if is_fence_active()
-        && let Some(reason) = fence_reason(&spec.method, &spec.url)
-    {
+    if fenced && let Some(reason) = fence_reason(&spec.method, &spec.url) {
         record_fence_block(&spec.method, &spec.url, reason);
         return SendOutcome::held(
             204,
@@ -380,6 +420,7 @@ async fn send_unfenced(
             return SendOutcome {
                 elapsed_ms: elapsed_ms(started),
                 error: Some(error.to_string()),
+                no_answer: NoAnswer::of(&error),
                 ..SendOutcome::default()
             };
         }
@@ -395,6 +436,17 @@ async fn send_unfenced(
             (name.as_str().to_ascii_lowercase(), value)
         })
         .collect();
+    let endless = response.headers().get(reqwest::header::CONTENT_TYPE);
+    let endless = endless.is_some_and(|kind| kind.as_bytes().starts_with(EVENTS.as_bytes()));
+    if endless {
+        return SendOutcome {
+            status,
+            headers,
+            body: String::from_utf8_lossy(&start_of(response).await).into_owned(),
+            elapsed_ms: elapsed_ms(started),
+            ..SendOutcome::default()
+        };
+    }
     // The request left: a body that breaks off keeps its status but says why.
     let (body, error) = match response.bytes().await {
         Ok(bytes) => {
@@ -410,7 +462,26 @@ async fn send_unfenced(
         body,
         elapsed_ms: elapsed_ms(started),
         error,
+        no_answer: None,
     }
+}
+
+/// The kind of an answer that goes on for as long as somebody listens.
+pub const EVENTS: &str = "text/event-stream";
+/// How long it is listened to.
+const LISTEN: Duration = Duration::from_secs(2);
+
+/// What an answer that never ends sent in the first two seconds.
+async fn start_of(mut response: reqwest::Response) -> Vec<u8> {
+    let mut start = Vec::new();
+    let end = tokio::time::Instant::now() + LISTEN;
+    while let Ok(Ok(Some(piece))) = tokio::time::timeout_at(end, response.chunk()).await {
+        start.extend_from_slice(&piece);
+        if start.len() >= MAX_BODY_BYTES {
+            break;
+        }
+    }
+    start
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -443,6 +514,33 @@ pub(crate) mod tests {
         rever_scope::fence::set_own_site_scan(None);
         rever_scope::fence::clear_owned_hosts();
         guard
+    }
+
+    /// An event stream goes on until somebody closes it. A check reads its start.
+    #[test]
+    fn an_answer_that_never_ends_is_read_for_a_moment() {
+        use std::io::{Read, Write};
+        let _serial = serial();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 2048]);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes());
+            while socket.write_all(b"data: tick\n\n").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = spec(&format!("http://127.0.0.1:{port}/news"), "GET");
+        let out = runtime.block_on(send(&page, Duration::from_secs(20)));
+        assert_eq!((out.status, &out.error), (200, &None));
+        assert!(out.body.starts_with("data: tick"), "{out:?}");
+        assert!(out.elapsed_ms < 10_000, "{}", out.elapsed_ms);
     }
 
     #[test]
@@ -1065,6 +1163,7 @@ pub(crate) mod tests {
         let verified = send_verified(&request, Duration::from_secs(5)).await;
         assert_eq!(verified.status, 0);
         assert!(verified.error.is_some());
+        assert_eq!(verified.no_answer, Some(NoAnswer::Certificate));
 
         let probe = send(&request, Duration::from_secs(5)).await;
         assert_eq!((probe.status, probe.body.as_str()), (200, "ok"));
@@ -1152,6 +1251,39 @@ pub(crate) mod tests {
             assert!(received.contains(line), "{line} is missing in:\n{received}");
         }
         assert!(!received.contains("captured.example"), "{received}");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_send_without_an_answer_names_the_usual_case() {
+        let _serial = serial();
+        // Taken and never answered, and the port of nobody.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+        let nobody = port(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut cases = Vec::new();
+        for port in [port(&silent), nobody] {
+            let request = spec(&format!("http://127.0.0.1:{port}/"), "GET");
+            let out = send_verified(&request, Duration::from_millis(200)).await;
+            cases.push(out.no_answer);
+        }
+        // A lookup that finds nothing, without asking a name server.
+        struct Nothing;
+        impl reqwest::dns::Resolve for Nothing {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err("no such name".into()) })
+            }
+        }
+        let client = reqwest::Client::builder().dns_resolver(Arc::new(Nothing));
+        let sent = client.build().unwrap().get("http://shop.test/").send();
+        cases.push(NoAnswer::of(&sent.await.unwrap_err()));
+        assert_eq!(
+            cases,
+            [NoAnswer::TimedOut, NoAnswer::Refused, NoAnswer::NoHost].map(Some)
+        );
     }
 
     #[test]

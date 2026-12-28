@@ -39,6 +39,10 @@ fn ended_well(events: &[AgentEvent]) -> bool {
     })
 }
 
+/// Why the app itself starts no turn, as locale keys.
+const SCAN_RUNS: &str = "chat.failed.scanRuns";
+const CHECK_RUNS: &str = "chat.failed.checkRuns";
+
 /// Why a turn of `agent` brought no whole answer and what the user can do, in one sentence.
 /// A cause nobody knows is told in the agent's own words.
 fn trouble_line(lang: Lang, agent: AcpAgentId, error: &str) -> String {
@@ -58,6 +62,8 @@ fn trouble_line(lang: Lang, agent: AcpAgentId, error: &str) -> String {
         TurnTrouble::Refused => "chat.failed.refused",
         TurnTrouble::Busy => "chat.failed.busy",
         TurnTrouble::Connection => "chat.failed.connection",
+        TurnTrouble::Other if error == SCAN_RUNS => SCAN_RUNS,
+        TurnTrouble::Other if error == CHECK_RUNS => CHECK_RUNS,
         TurnTrouble::Other => return format!("⚠ {}: {error}", lang.t("chat.turnFailed")),
     };
     let text = lang
@@ -184,10 +190,10 @@ impl Browser {
     /// chat log — the Red Team dialog uses this so the scan streams into itself.
     fn start_agent_turn(&mut self, text: &str) -> Result<(), String> {
         if self.redteam_running {
-            return Err("a red-team scan is running — stop it first".to_owned());
+            return Err(SCAN_RUNS.to_owned());
         }
         if self.checks_again() {
-            return Err("a finding is being checked again. Try again in a minute".to_owned());
+            return Err(CHECK_RUNS.to_owned());
         }
         if self.agent.is_none() {
             // The same sandbox folder the Electron app gives its agents.
@@ -485,8 +491,20 @@ mod tests {
             (
                 Codex,
                 "the agent opened no session",
-                "⚠ Turn failed: the agent opened no session",
-                "⚠ 턴 실패: the agent opened no session",
+                "⚠ The agent had an error: the agent opened no session",
+                "⚠ 에이전트에 오류가 났습니다: the agent opened no session",
+            ),
+            (
+                Codex,
+                SCAN_RUNS,
+                "⚠ A scan is running. Stop it in the Scan tab or wait until it is done, then send the message again.",
+                "⚠ 스캔이 실행 중입니다. Scan 탭에서 중지하거나 끝날 때까지 기다린 뒤 메시지를 다시 보내세요.",
+            ),
+            (
+                Codex,
+                CHECK_RUNS,
+                "⚠ A finding is being checked. Send the message again in a minute.",
+                "⚠ 발견 항목을 확인하는 중입니다. 잠시 뒤에 메시지를 다시 보내세요.",
             ),
         ] {
             assert_eq!(trouble_line(Lang::En, agent, error), en);

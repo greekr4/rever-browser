@@ -160,7 +160,7 @@ fn icon_button(
         .child(icon(name, diameter * 0.56, theme.text_2))
 }
 
-/// A one-line text tooltip; GPUI has no native one, so this is a small box of its own.
+/// A text tooltip; GPUI has no native one, so this is a small box of its own.
 struct TextTip {
     text: SharedString,
     theme: Theme,
@@ -169,6 +169,7 @@ struct TextTip {
 impl Render for TextTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .max_w(px(360.0))
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(4.0))
@@ -181,7 +182,7 @@ impl Render for TextTip {
     }
 }
 
-/// The HTML `title` attribute for a toolbar button: a tooltip view built on demand.
+/// The HTML `title` attribute: a tooltip view built on demand.
 fn text_tip(
     text: impl Into<SharedString>,
     theme: Theme,

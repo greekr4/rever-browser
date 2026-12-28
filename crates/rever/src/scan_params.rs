@@ -11,10 +11,11 @@
 //! shows its type only. A key of a JSON map that looks like data is written `{key}`.
 
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, Arrival, EndpointMap};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
+use rever_analysis::operation::{Operations, operation_of};
 use rever_api_export::capture::is_api_call;
 use rever_cli_spec::cli_spec::CliCommand;
 pub(crate) use rever_cli_spec::field_name::key_segment;
@@ -28,6 +29,7 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::scan_credentials::{Credentials, cookies, credential_name, real_value, shown};
+use crate::scan_items::Names;
 use crate::scan_report::{ApiHosts, command_for, hidden_endpoint, kind_of, scrub, slot};
 
 /// The newest calls of one endpoint a table reads.
@@ -38,6 +40,8 @@ const DEPTH: usize = 4;
 const ELEMENTS: usize = 5;
 /// The rows of one table. The caption counts the rest.
 const ROWS: usize = 60;
+/// The letters of the name of an operation a table shows.
+const OPERATION: usize = 48;
 /// The bytes of a body or an answer a table reads: a larger one is not read.
 const BODY_MAX: usize = 1024 * 1024;
 /// Calls under which "yes" says how many calls it is from.
@@ -274,7 +278,9 @@ impl KeptCalls {
         // Group ids before a shelf command exists. Final assignment uses the
         // latest shelf and can fold more siblings into one command.
         let mut hash = std::hash::DefaultHasher::new();
-        (origin, row.method.to_ascii_uppercase(), path).hash(&mut hash);
+        // Where one address does many things, each of them keeps its own calls.
+        let does = operation_of(&row);
+        (origin, row.method.to_ascii_uppercase(), path, does).hash(&mut hash);
         let group = hash.finish();
         let size = metadata_size(&row);
         if size > KEEP_BYTES || (size > KEEP_BODY && Arc::strong_count(&row) > 1) {
@@ -1193,6 +1199,93 @@ pub(crate) fn tables(params: &Params, lang: Lang) -> Vec<Table> {
     out
 }
 
+/// What `call` does at its address, as a report prints it: a batch does several things.
+fn names_of(call: &StoredRequest, operations: &Operations) -> Vec<String> {
+    let does = scrub(&operations.of(call));
+    let names = does.split('+').filter(|name| !name.is_empty());
+    names
+        .map(|name| {
+            let mut short: String = name.chars().take(OPERATION).collect();
+            if short.len() < name.len() {
+                short.push('…');
+            }
+            short
+        })
+        .collect()
+}
+
+/// A row of its own for each thing that an address does, with the tables of its calls.
+pub(crate) fn operation_rows(
+    hosts: &ApiHosts,
+    captured: &[StoredRequest],
+    lang: Lang,
+) -> Vec<EndpointRow> {
+    let index = Index::new(hosts, captured);
+    let operations = Operations::read(captured);
+    let mut rows = Vec::new();
+    for host in &hosts.full {
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            let mut found: BTreeMap<String, Vec<&StoredRequest>> = BTreeMap::new();
+            for call in index.all_calls(&command.method, &host.site.base_url, &command.path) {
+                for does in names_of(call, &operations) {
+                    found.entry(does).or_default().push(call);
+                }
+            }
+            for (does, calls) in found {
+                let statuses = calls.iter().filter_map(|call| call.status);
+                let statuses: BTreeSet<u16> = statuses.filter(|status| *status > 0).collect();
+                let read = &calls[..calls.len().min(CALLS_READ)];
+                rows.push(EndpointRow {
+                    host: host.site.title.clone(),
+                    method: command.method.clone(),
+                    path: format!("{} {does}", command.path),
+                    kind: command.kind,
+                    calls: calls.len(),
+                    statuses: statuses.into_iter().collect(),
+                    params: tables(&params(endpoint, read), lang),
+                    ..EndpointRow::default()
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// What one address does by the word its calls carry ([`operation_of`]), with the calls and
+/// the status codes of each: the operations of a GraphQL endpoint, of a JSON-RPC one and of
+/// one that reads an `action`. `None` when its calls name nothing.
+fn operation_table<'a>(
+    calls: impl Iterator<Item = &'a StoredRequest>,
+    operations: &Operations,
+    lang: Lang,
+) -> Option<Table> {
+    let mut found: BTreeMap<String, (usize, BTreeSet<u16>)> = BTreeMap::new();
+    for call in calls {
+        for does in names_of(call, operations) {
+            let (count, statuses) = found.entry(does).or_default();
+            *count += 1;
+            statuses.extend(call.status.filter(|status| *status > 0));
+        }
+    }
+    let t = |key: &'static str| lang.t(key).to_owned();
+    let row = |(does, (count, statuses)): (&String, &(usize, BTreeSet<u16>))| {
+        let statuses: Vec<String> = statuses.iter().map(u16::to_string).collect();
+        vec![does.clone(), count.to_string(), statuses.join(", ")]
+    };
+    (!found.is_empty()).then(|| Table {
+        caption: t("apiScan.params.operations").replace("{n}", &found.len().to_string()),
+        head: [
+            "apiScan.params.operation",
+            "apiScan.params.calls",
+            "apiScan.params.answers",
+        ]
+        .map(t)
+        .into(),
+        rows: found.iter().take(ROWS).map(row).collect(),
+    })
+}
+
 /// What the capture knows of the messages of a stream or a socket: their count and the
 /// fields of the JSON ones. The messages of an open stream are not known (`None`).
 fn message_table(command: &CliCommand, lang: Lang) -> Table {
@@ -1262,6 +1355,7 @@ pub(crate) type Tables = HashMap<(String, String, String), Vec<Table>>;
 pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang: Lang) -> Tables {
     let mut out = Tables::new();
     let index = Index::new(hosts, captured);
+    let operations = Operations::read(captured);
     for host in &hosts.full {
         for endpoint in &host.site.endpoints {
             let command = &endpoint.command;
@@ -1294,6 +1388,11 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
                 }
                 found.push(message_table(command, lang));
             }
+            let base = &host.site.base_url;
+            let calls = index.all_calls(&command.method, base, &command.path);
+            if let Some(does) = operation_table(calls, &operations, lang) {
+                found.insert(0, does);
+            }
             if preflight && !endpoint.command.method.eq_ignore_ascii_case("OPTIONS") {
                 found.insert(
                     0,
@@ -1307,6 +1406,42 @@ pub(crate) fn endpoint_tables(hosts: &ApiHosts, captured: &[StoredRequest], lang
         }
     }
     out
+}
+
+/// Puts a note first on each endpoint of `hosts` with `names` behind it that says which these are.
+pub(crate) fn note_names(tables: &mut Tables, hosts: &ApiHosts, names: &Names, lang: Lang) {
+    for host in &hosts.full {
+        let label = rever_ui_apimap::api_map_panel::host_of(&ApiEndpoint {
+            origin: host.site.base_url.clone(),
+            ..ApiEndpoint::default()
+        });
+        for endpoint in &host.site.endpoints {
+            let command = &endpoint.command;
+            let row = crate::scan_summary::key(&label, &command.method, &command.path);
+            let Some(names) = names.get(&row) else {
+                continue;
+            };
+            let (names, left) = names;
+            let text = match (names.is_empty(), left) {
+                (true, _) => lang.t("apiScan.params.standsForCount"),
+                (_, 0) => lang.t("apiScan.params.standsFor"),
+                _ => lang.t("apiScan.params.standsForMore"),
+            };
+            let note = Table {
+                // The names last: one of them can have a brace.
+                caption: text
+                    .replace("{n}", &left.to_string())
+                    .replace("{names}", names),
+                ..Table::default()
+            };
+            let key = (
+                host.site.title.clone(),
+                command.method.clone(),
+                command.path.clone(),
+            );
+            tables.entry(key).or_default().insert(0, note);
+        }
+    }
 }
 
 /// Puts the tables on the report's rows of a section's endpoints. A framework row and
@@ -1907,7 +2042,6 @@ mod tests {
                 "GET /_next/data/build/home.json",
                 "GET /locales/ko.json",
                 "GET /static/lottie/loader.json",
-                "OPTIONS /products.json",
             ],
             "the files behind the switch"
         );
@@ -3152,6 +3286,48 @@ mod tests {
                 .values()
                 .flatten()
                 .all(|table| !table.caption.contains("OPTIONS"))
+        );
+    }
+
+    #[test]
+    fn an_address_that_does_many_things_lists_them() {
+        let hosts = hosts(vec![structure("POST", "/q"), structure("POST", "/save")]);
+        let ask = |name: &str, status: u16| {
+            let body = format!(r#"{{"operationName":"{name}","query":"query {name} {{ x }}"}}"#);
+            call("POST", &format!("{BASE}/q"), Some(&body), status, "{}")
+        };
+        let plain = call("POST", &format!("{BASE}/save"), Some("{}"), 200, "{}");
+        let rows = [
+            ask("Orders", 200),
+            ask("Close", 403),
+            ask("Orders", 400),
+            plain,
+        ];
+        let tables = endpoint_tables(&hosts, &rows, Lang::En);
+        let of = |path: &str| {
+            let host = "api.made-up.test".to_owned();
+            &tables[&(host, "POST".to_owned(), path.to_owned())]
+        };
+        assert_eq!(of("/q")[0].caption, "What this address does (2)");
+        assert_eq!(
+            of("/q")[0].rows,
+            [["Close", "1", "403"], ["Orders", "2", "200, 400"]]
+        );
+        assert!(of("/save")[0].caption.starts_with("Request"));
+        // Each of them has a row with what its own calls sent.
+        let of_its_own = operation_rows(&hosts, &rows, Lang::En);
+        let shown: Vec<_> = of_its_own
+            .iter()
+            .map(|row| (&*row.path, row.calls, &*row.statuses))
+            .collect();
+        assert_eq!(
+            shown,
+            [("/q Close", 1, &[403][..]), ("/q Orders", 2, &[200, 400])]
+        );
+        assert!(
+            of_its_own[0].params[0]
+                .caption
+                .contains("captured calls: 1")
         );
     }
 

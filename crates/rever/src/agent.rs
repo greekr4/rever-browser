@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rever_agent::agent_env::agent_env;
 use rever_agent::claude_cli::{ClaudeCliFinder, find_claude_cli};
 use rever_agent::claude_cli_protocol::{
-    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_scan_args,
-    claude_cli_text_args, control_request, error_response, permission_denied, permission_response,
-    to_permission_request, translate, turn_outcome, usage_of, user_message,
+    TranslateState, TurnOutcome, Usage, claude_cli_args, claude_cli_page_args,
+    claude_cli_scan_args, claude_cli_text_args, control_request, error_response, permission_denied,
+    permission_response, to_permission_request, translate, turn_outcome, usage_of, user_message,
 };
 use rever_chat_core::acp_permission::RequestPermissionResponse;
 use rever_chat_core::format_error::unfinished;
@@ -478,8 +478,26 @@ impl AgentSession {
         env: &[(&str, String)],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let args = claude_cli_scan_args(model);
-        let mut session = Self::start(cwd, &args, &scan_env(env), wake, false)?;
+        Self::spawn_worker(cwd, &claude_cli_scan_args(model), env, wake)
+    }
+
+    /// The same for a worker that drives a page of an API scan ([`claude_cli_page_args`]).
+    pub fn spawn_page_worker(
+        cwd: &Path,
+        model: Option<&str>,
+        env: &[(&str, String)],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::spawn_worker(cwd, &claude_cli_page_args(model), env, wake)
+    }
+
+    fn spawn_worker(
+        cwd: &Path,
+        args: &[String],
+        env: &[(&str, String)],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let mut session = Self::start(cwd, args, &scan_env(env), wake, false)?;
         session.scan_worker = true;
         // Before its first prompt, so before its first call.
         let started = rever_control::agent::process(session.pid()).map(|cli| cli.started);

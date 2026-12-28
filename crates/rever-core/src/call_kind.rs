@@ -32,6 +32,17 @@ impl CallKind {
         *self == Self::Call
     }
 
+    /// The locale key of its name.
+    pub fn text_key(self) -> &'static str {
+        match self {
+            Self::Call => "callKind.call",
+            Self::Form => "callKind.form",
+            Self::Download => "callKind.download",
+            Self::EventStream => "callKind.eventStream",
+            Self::WebSocket => "panel.websocket",
+        }
+    }
+
     /// The short word a list shows before the address: the method, or what the call is
     /// when its method says nothing.
     pub fn verb(self, method: &str) -> &str {

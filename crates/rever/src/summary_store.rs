@@ -339,6 +339,7 @@ mod tests {
             key: key(host, "GET", path),
             line: line.to_owned(),
             earlier: false,
+            names: Default::default(),
         }
     }
 

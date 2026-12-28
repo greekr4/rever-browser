@@ -319,10 +319,11 @@ fn left_standing(f: &DedupableFinding) -> u8 {
 }
 
 /// Merge findings that share a key (endpoint inventory: host+path; vuln claims:
-/// class+endpoint+param): the longest body becomes the primary, evidence/tags
-/// union, the severity is the one of the proven side and else the highest, earliest
-/// createdAt keeps. Everything else passes through untouched. Order is preserved
-/// (first occurrence position).
+/// class+endpoint+param): the longest body becomes the primary, evidence/tags union, the
+/// severity is the one of the proven side and else the highest, earliest createdAt keeps.
+/// What the other one of a weakness says stands under it: two that were taken for one stay
+/// two texts. Everything else passes through untouched. Order is preserved (first
+/// occurrence position).
 fn absorb_finding(prev: DedupableFinding, f: DedupableFinding) -> DedupableFinding {
     let (mut primary, absorbed) = if js_length(&f.body) > js_length(&prev.body) {
         (f, prev)
@@ -339,6 +340,18 @@ fn absorb_finding(prev: DedupableFinding, f: DedupableFinding) -> DedupableFindi
             (Some(p), Some(a)) if p >= a
         ),
     };
+    // One check says the same of each endpoint. What a session wrote is read in full.
+    let check = |f: &DedupableFinding| f.extra.get("machineCheck").cloned();
+    let text = match check(&absorbed).is_some() && check(&absorbed) == check(&primary) {
+        true => "",
+        false => absorbed.body.trim(),
+    };
+    let told = |text: &str| primary.title == text || primary.body.contains(text);
+    if primary.category != "endpoint" && !(told(&absorbed.title) && told(text)) {
+        let (severity, status, title) = (&absorbed.severity, &absorbed.status, &absorbed.title);
+        let also = format!("Also on this weakness ({severity}, {status}): {title}\n{text}");
+        primary.body = format!("{}\n\n{}", primary.body, also.trim_end());
+    }
     let tags = union(primary.tags.iter().chain(&absorbed.tags));
     let mut evidence_ids = union(
         primary
@@ -396,25 +409,30 @@ fn claims_more(a: &DedupableFinding, b: &DedupableFinding) -> bool {
 }
 
 pub fn merge_duplicate_endpoints(list: Vec<DedupableFinding>) -> MergeResult {
-    merge_duplicates(list, |_, _, _| false)
+    merge_duplicates(list, |_, _, _| false, |_, _| false)
 }
 
 /// [`merge_duplicate_endpoints`] that keeps two apart when `differ` knows that they are
-/// about two weaknesses. It is told whether a request is all that they share.
+/// about two weaknesses, and makes one of two when `same` knows that they are about one,
+/// whatever their keys are. `differ` is told whether a request is all that they share.
+/// `same` gets the places of the two in `list`.
 pub fn merge_duplicates(
     list: Vec<DedupableFinding>,
     differ: impl Fn(&DedupableFinding, &DedupableFinding, bool) -> bool,
+    same: impl Fn(usize, usize) -> bool,
 ) -> MergeResult {
     let total = list.len();
     let mut reps: Vec<DedupableFinding> = Vec::new();
     // The findings behind each rep. It shows the fields of one of them, and a new one must
     // not differ from any.
     let mut behind: Vec<Vec<DedupableFinding>> = Vec::new();
+    // Their places in `list`.
+    let mut places: Vec<Vec<usize>> = Vec::new();
     // Findings that `differ` keeps apart can share a key or a request.
     let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_evidence: HashMap<String, Vec<usize>> = HashMap::new(); // requestId/evidenceId → rep indices
 
-    for f in list {
+    for (place, f) in list.into_iter().enumerate() {
         // What is wrong with the whole host has no endpoint of its own.
         let host_wide = vuln_class_of(&f).is_some_and(|class| HOST_WIDE_CLASSES.contains(&class));
         let apart = |at: usize, by_request: bool| {
@@ -444,14 +462,25 @@ pub fn merge_duplicates(
                 })
             });
         }
+        if found.is_none() && f.category != "endpoint" {
+            let accepted = |f: &DedupableFinding| f.status == "accepted_risk";
+            let mut fitting = (0..reps.len()).filter(|&at| {
+                accepted(&reps[at]) == accepted(&f)
+                    && places[at].iter().all(|&one| same(one, place))
+            });
+            // One that fits two of them is about nobody knows which.
+            found = fitting.next().filter(|_| fitting.next().is_none());
+        }
         let idx = found.unwrap_or(reps.len());
         match reps.get_mut(idx).zip(behind.get_mut(idx)) {
             Some((slot, all)) => {
                 all.push(f.clone());
+                places[idx].push(place);
                 *slot = absorb_finding(std::mem::take(slot), f);
             }
             None => {
                 behind.push(vec![f.clone()]);
+                places.push(vec![place]);
                 reps.push(f);
             }
         }
@@ -587,7 +616,7 @@ mod tests {
                 of("2", "b.test"),
                 of("3", "127.0.0.1:8099"),
             ];
-            let whole = merge_duplicates(list, |_, _, _| false);
+            let whole = merge_duplicates(list, |_, _, _| false, |_, _| false);
             let ids: Vec<&str> = whole.merged.iter().map(|f| f.id.as_str()).collect();
             assert_eq!(ids, ["1", "2"], "{title}");
         }
@@ -673,6 +702,45 @@ mod tests {
         assert_eq!(merged_away, 1);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged.first().map(|m| m.severity.as_str()), Some("medium"));
+    }
+
+    /// The rule that made one of two can be wrong, so the user reads both.
+    #[test]
+    fn what_is_joined_keeps_the_text_of_both() {
+        let of = |id: &str, title: &str, body: &str, check: Option<&str>| {
+            let mut f = f(id, body);
+            f.title = title.to_owned();
+            f.category = "vuln".to_owned();
+            f.extra
+                .extend(check.map(|check| ("machineCheck".to_owned(), check.into())));
+            f
+        };
+        let merged = |list: Vec<DedupableFinding>| {
+            let mut merged = merge_duplicates(list, |_, _, _| false, |_, _| true).merged;
+            assert_eq!(merged.len(), 1);
+            merged.remove(0).body
+        };
+        let coupon = of(
+            "A",
+            "the coupon stays",
+            "It is still there after the refund.",
+            None,
+        );
+        let fee = of("B", "the fee is skipped", "No fee.", None);
+        let body = merged(vec![coupon.clone(), fee, coupon.clone()]);
+        assert!(
+            body.starts_with("It is still there after the refund.\n\nAlso on"),
+            "{body}"
+        );
+        assert!(body.ends_with("): the fee is skipped\nNo fee."), "{body}");
+        // The same title with another text, and one check that says the same of two endpoints.
+        let again = of("C", "the coupon stays", "Also twice.", None);
+        assert!(merged(vec![coupon, again]).ends_with("the coupon stays\nAlso twice."));
+        let hits =
+            ["/a", "/b"].map(|at| of(at, &format!("cors at {at}"), "The long text.", Some("cors")));
+        let body = merged(hits.into());
+        assert_eq!(body.matches("The long text.").count(), 1, "{body}");
+        assert!(body.ends_with("cors at /b"), "{body}");
     }
 
     // ── mergeDuplicateEndpoints ─────────────────────────────────────────────
@@ -864,7 +932,8 @@ mod tests {
                     evidence_ids: vec!["r-1".into()],
                     ..vuln("Reflected XSS", shared)
                 };
-                let merged = merge_duplicates(ids.iter().map(of).collect(), apart).merged;
+                let list = ids.iter().map(of).collect();
+                let merged = merge_duplicates(list, apart, |_, _| false).merged;
                 assert_eq!(merged.len(), rows, "{ids:?} {shared}");
             }
         }

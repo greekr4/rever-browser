@@ -13,7 +13,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, PromptButton, PromptLevel, Stateful, Subscription,
     Task, Window, anchored, deferred, div, point, prelude::*, px, relative, rgba,
 };
-use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::i18n::{Lang, import_error};
 use rever_ui_kit::text_input::{Submitted, TextInput};
 use rever_ui_kit::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
@@ -511,16 +511,10 @@ pub fn parse_hosts(text: &str) -> Vec<String> {
 pub fn import_result_text(outcome: Result<BrowserImportResult, String>, lang: Lang) -> String {
     let result = match outcome {
         Ok(result) => result,
-        Err(message) => return format!("⚠ {message}"),
+        Err(message) => return format!("⚠ {}", import_error(Some(&message), lang)),
     };
     if !result.ok {
-        return format!(
-            "⚠ {}",
-            result
-                .error
-                .as_deref()
-                .unwrap_or_else(|| lang.t("import.failed"))
-        );
+        return format!("⚠ {}", import_error(result.error.as_deref(), lang));
     }
     let mut text = lang
         .t("cookies.imported")
@@ -2499,19 +2493,19 @@ mod tests {
     fn import_result_shows_count_and_skipped() {
         assert_eq!(
             import_result_text(Ok(imported(12, 15, 0, 0))),
-            "✓ imported 12/15"
+            "✓ Imported 12 of 15."
         );
         assert_eq!(
             import_result_text(Ok(imported(12, 15, 2, 0))),
-            "✓ imported 12/15 · 2 app-bound skipped"
+            "✓ Imported 12 of 15. 2 could not be decrypted."
         );
         assert_eq!(
             import_result_text(Ok(imported(12, 15, 0, 1))),
-            "✓ imported 12/15 · 1 skipped"
+            "✓ Imported 12 of 15. 1 skipped."
         );
         assert_eq!(
             import_result_text(Ok(imported(12, 15, 2, 1))),
-            "✓ imported 12/15 · 2 app-bound skipped · 1 skipped"
+            "✓ Imported 12 of 15. 2 could not be decrypted. 1 skipped."
         );
         assert_eq!(
             super::import_result_text(Ok(imported(12, 15, 0, 1)), Lang::Ko),
@@ -2519,7 +2513,7 @@ mod tests {
         );
         assert_eq!(
             import_result_text(Ok(imported(0, 0, 0, 0))),
-            "✓ imported 0/0"
+            "✓ Imported 0 of 0."
         );
     }
 
@@ -2538,15 +2532,23 @@ mod tests {
             import_result_text(Ok(failed(None))),
             "⚠ Cookie import failed."
         );
-        // `??`: 빈 오류는 빈 채로 쓴다.
-        assert_eq!(import_result_text(Ok(failed(Some("")))), "⚠ ");
+        assert_eq!(
+            import_result_text(Ok(failed(Some("")))),
+            "⚠ Cookie import failed."
+        );
         assert_eq!(import_result_text(Err("boom".into())), "⚠ boom");
+        // The host gives a key and, in a second line, a detail for the log.
+        let refused = "import.keychainDenied\nthe keychain did not give a key";
+        assert_eq!(
+            super::import_result_text(Err(refused.into()), Lang::Ko),
+            "⚠ Keychain 접근이 허용되지 않았습니다. 허용한 뒤 다시 시도해 주세요."
+        );
     }
 
     #[test]
     fn result_starting_with_warning_uses_error_color() {
         assert!(import_failed("⚠ boom"));
-        assert!(!import_failed("✓ imported 1/1"));
+        assert!(!import_failed("✓ Imported 1 of 1."));
         assert!(!import_failed(""));
     }
 
@@ -3639,7 +3641,7 @@ mod view_tests {
         panel.read_with(cx, |panel, _| {
             let bar = panel.import.as_ref().unwrap();
             assert!(!bar.busy);
-            assert_eq!(bar.result.as_deref(), Some("✓ imported 1/2 · 1 skipped"));
+            assert_eq!(bar.result.as_deref(), Some("✓ Imported 1 of 2. 1 skipped."));
         });
         assert!(cx.debug_bounds("import-result").is_some());
         assert!(names(&host.state.borrow().cookies).contains(&"from_chrome".to_string()));

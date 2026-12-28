@@ -109,7 +109,7 @@ impl Tool for RedteamStart {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "redteam_start",
-            "Launch a site-wide Red Team scan of one target URL: opens up to N same-site pages as background tabs, runs one inspecting agent per tab in parallel (read + dynamic exploration), then (at probe/redteam intensity) single-shot probes against the deduped endpoint set, and finishes with a merged Markdown report. By default the user confirms the run in the Scan tab — active intensities are never started silently. Pass start:true to run the whole pipeline without a click; this is honoured ONLY for loopback targets (localhost/127.x/::1 — your own machine), matching the network fence, so the agent can self-drive local benchmarks. Non-loopback targets ignore start:true and still wait for the human click. Use this instead of spawning sub-agents per tab. Poll progress with finding_list / list_requests; the final report is exported by finding_export.",
+            "Scan one whole site with Red Team: opens up to `pages` same-site pages in background tabs with one inspecting agent each, then probes the endpoints found as far as `intensity` allows, and ends with a merged Markdown report. Use it instead of spawning sub-agents per tab. The user confirms the run in the Scan tab; `start` skips that only on a loopback target and not while a chat turn runs. Follow it with finding_list / list_requests and get the report with finding_export.",
             schema(
                 json!({
                     "url": {
@@ -128,7 +128,7 @@ impl Tool for RedteamStart {
                         "enum": ["readonly", "probe", "redteam"]
                     },
                     "start": {
-                        "description": "Run the full pipeline immediately without the user click. Honoured only for loopback targets (localhost/127.x/::1); ignored otherwise.",
+                        "description": "Run without the user's click. Loopback targets only (localhost/127.x/::1), ignored for others, and refused while a chat turn runs.",
                         "type": "boolean"
                     },
                     "purpose": {

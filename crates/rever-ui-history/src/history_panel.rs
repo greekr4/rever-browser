@@ -4,6 +4,8 @@
 //! functions; [`HistoryPanel`] lays their result out as the component does. Clicking an
 //! entry emits [`OpenUrl`] where the component called the navigation-request store.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -58,16 +60,44 @@ fn js_trim(text: &str) -> &str {
     })
 }
 
+/// `text` with each Korean syllable as one character, as the input method types it. In the
+/// name of a file from a Mac, and so in the title of a page that shows it, the letters of a
+/// syllable can stand one by one.
+fn whole_syllables(text: &str) -> String {
+    let join = |last: char, next: char| {
+        let (last, next) = (u32::from(last), u32::from(next));
+        char::from_u32(match (last, next) {
+            (0x1100..=0x1112, 0x1161..=0x1175) => {
+                0xac00 + ((last - 0x1100) * 21 + next - 0x1161) * 28
+            }
+            // Only a syllable without a last consonant takes one.
+            (0xac00..=0xd7a3, 0x11a8..=0x11c2) if (last - 0xac00) % 28 == 0 => last + next - 0x11a7,
+            _ => return None,
+        })
+    };
+    let mut whole = String::with_capacity(text.len());
+    for next in text.chars() {
+        let joined = whole.chars().next_back().and_then(|last| join(last, next));
+        if joined.is_some() {
+            whole.pop();
+        }
+        whole.push(joined.unwrap_or(next));
+    }
+    whole
+}
+
 /// Newest first; with a search text, only the entries whose URL or title contains it,
-/// ignoring case.
-pub fn filter_entries<'a>(entries: &'a [HistoryEntry], filter: &str) -> Vec<&'a HistoryEntry> {
-    let query = js_trim(filter).to_lowercase();
-    let mut sorted: Vec<&HistoryEntry> = entries.iter().collect();
+/// ignoring case. Each as its place in `entries`.
+fn listed(entries: &[HistoryEntry], filter: &str) -> Vec<usize> {
+    let query = whole_syllables(&js_trim(filter).to_lowercase());
+    let mut sorted: Vec<usize> = (0..entries.len()).collect();
     // Stable, as Array#sort is: visits in the same millisecond keep their order.
-    sorted.sort_by_key(|entry| std::cmp::Reverse(entry.visited_at));
+    sorted.sort_by_key(|&at| std::cmp::Reverse(entries[at].visited_at));
     if !query.is_empty() {
-        sorted.retain(|entry| {
-            entry.url.to_lowercase().contains(&query) || entry.title.to_lowercase().contains(&query)
+        sorted.retain(|&at| {
+            let entry = &entries[at];
+            entry.url.to_lowercase().contains(&query)
+                || whole_syllables(&entry.title.to_lowercase()).contains(&query)
         });
     }
     sorted
@@ -205,15 +235,44 @@ pub fn favicon_letter(host: &str) -> Option<char> {
 /// Where the host keeps the icons of the pages it has shown, one `<host>.png` each.
 static FAVICON_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The host saves a page's icon under [`favicon_file`]; a host without one gets a
+thread_local! {
+    /// Whether there is an icon of each host that was drawn. The disk is asked once: the
+    /// bookmark bar draws its icons in every frame of the window.
+    static ICONS: RefCell<HashMap<String, bool>> = RefCell::default();
+}
+
+/// The host saves a page's icon with [`save_favicon`]; a host without one gets a
 /// letter tile, never a network request.
 pub fn set_favicon_dir(dir: PathBuf) {
     let _ = FAVICON_DIR.set(dir);
 }
 
 /// The file the icon of `host` is saved in; `None` until [`set_favicon_dir`].
-pub fn favicon_file(host: &str) -> Option<PathBuf> {
+fn favicon_file(host: &str) -> Option<PathBuf> {
     favicon_file_in(FAVICON_DIR.get()?, host)
+}
+
+/// The page of `host` gave an icon: `save` writes it into the file it gets.
+pub fn save_favicon<E>(host: &str, save: impl FnOnce(&Path) -> Result<(), E>) {
+    if let Some(file) = favicon_file(host)
+        && save(&file).is_ok()
+    {
+        ICONS.with_borrow_mut(|icons| icons.insert(host.to_owned(), true));
+    }
+}
+
+/// The file with the icon of `host`, if there is one.
+fn saved_favicon(host: &str) -> Option<PathBuf> {
+    let file = favicon_file(host)?;
+    let known = ICONS.with_borrow(|icons| icons.get(host).copied());
+    let saved = known.unwrap_or_else(|| {
+        #[cfg(test)]
+        view_tests::STATS.set(view_tests::STATS.get() + 1);
+        let saved = file.is_file();
+        ICONS.with_borrow_mut(|icons| icons.insert(host.to_owned(), saved));
+        saved
+    });
+    saved.then_some(file)
 }
 
 fn favicon_file_in(dir: &Path, host: &str) -> Option<PathBuf> {
@@ -241,7 +300,7 @@ pub(crate) fn favicon(url: &str, theme: &Theme) -> AnyElement {
     let Some(host) = favicon_host(url) else {
         return square().into_any_element();
     };
-    match favicon_file(&host).filter(|file| file.is_file()) {
+    match saved_favicon(&host) {
         Some(file) => img(file)
             .size(px(16.0))
             .flex_none()
@@ -286,14 +345,47 @@ fn entry_height(entry: &HistoryEntry) -> f32 {
     }
 }
 
-pub fn flatten<'a>(groups: &'a [DayGroup<'a>]) -> Vec<Row<'a>> {
-    groups
-        .iter()
-        .flat_map(|group| {
-            std::iter::once(Row::Header(&group.label))
-                .chain(group.items.iter().map(|entry| Row::Entry(entry)))
-        })
-        .collect()
+/// The entries that are listed, sorted and in their groups. Made once for each change of
+/// what it is made of, and not in every frame: each entry takes three conversions between
+/// time zones.
+#[derive(Default)]
+struct Listed {
+    /// The store's revision, the search text and the day.
+    of: (u64, String, Option<NaiveDate>),
+    /// Places in the store.
+    order: Vec<usize>,
+    /// The label of each day and how many entries of `order` it has.
+    days: Vec<(String, usize)>,
+}
+
+impl Listed {
+    fn new<Tz: TimeZone>(
+        of: (u64, String, Option<NaiveDate>),
+        entries: &[HistoryEntry],
+        now_ms: u64,
+        zone: &Tz,
+        lang: Lang,
+    ) -> Self {
+        #[cfg(test)]
+        view_tests::LISTS.set(view_tests::LISTS.get() + 1);
+        let order = listed(entries, &of.1);
+        let filtered: Vec<&HistoryEntry> = order.iter().map(|&at| &entries[at]).collect();
+        let groups = group_by_day(&filtered, now_ms, zone, lang);
+        let days = groups.into_iter();
+        let days = days.map(|group| (group.label, group.items.len())).collect();
+        Self { of, order, days }
+    }
+
+    /// `entries` are the ones it was made of.
+    fn rows<'a>(&'a self, entries: &'a [HistoryEntry]) -> Vec<Row<'a>> {
+        let mut rows = Vec::with_capacity(self.order.len() + self.days.len());
+        let mut order = self.order.iter().filter_map(|&at| entries.get(at));
+        for (label, count) in &self.days {
+            rows.push(Row::Header(label));
+            rows.extend(order.by_ref().take(*count).map(Row::Entry));
+        }
+        rows
+    }
 }
 
 fn total_height(rows: &[Row]) -> f32 {
@@ -385,6 +477,7 @@ pub struct HistoryPanel {
     scroll: ScrollHandle,
     lang: Lang,
     theme_mode: ThemeMode,
+    listed: Option<Listed>,
 }
 
 impl EventEmitter<OpenUrl> for HistoryPanel {}
@@ -407,6 +500,7 @@ impl HistoryPanel {
             scroll: ScrollHandle::new(),
             lang,
             theme_mode,
+            listed: None,
         }
     }
 
@@ -504,10 +598,20 @@ impl Render for HistoryPanel {
         let local = LocalTokens::resolve(self.theme_mode, window.appearance());
         let lang = self.lang;
 
-        let entries = self.store.read(cx).entries();
-        let filtered = filter_entries(entries, self.filter.read(cx).text());
-        let groups = group_by_day(&filtered, now_ms(), &Local, lang);
-        let rows = flatten(&groups);
+        let store = self.store.read(cx);
+        let entries = store.entries();
+        let now = now_ms();
+        let of = (
+            store.revision(),
+            self.filter.read(cx).text(),
+            local_date(now, &Local),
+        );
+        let listed = match self.listed.take() {
+            Some(old) if (old.of.0, old.of.1.as_str(), old.of.2) == of => old,
+            _ => Listed::new((of.0, of.1.to_owned(), of.2), entries, now, &Local, lang),
+        };
+        let listed = &*self.listed.insert(listed);
+        let rows = listed.rows(entries);
         let has_history = !entries.is_empty();
 
         let scroll_top = clamp_scroll(
@@ -525,7 +629,7 @@ impl Render for HistoryPanel {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
-        if let Some(message) = empty_message(entries.len(), filtered.len()) {
+        if let Some(message) = empty_message(entries.len(), listed.order.len()) {
             // `.panel-empty`
             list = list.child(
                 div()
@@ -672,7 +776,7 @@ impl Render for HistoryPanel {
                             .flex_none()
                             .opacity(0.55)
                             .text_size(px(11.0))
-                            .child(count_label(filtered.len(), lang)),
+                            .child(count_label(listed.order.len(), lang)),
                     )
                     .child(clear),
             )
@@ -727,6 +831,11 @@ mod tests {
         entries.iter().map(|entry| entry.id.clone()).collect()
     }
 
+    fn filter_entries<'a>(entries: &'a [HistoryEntry], filter: &str) -> Vec<&'a HistoryEntry> {
+        let order = listed(entries, filter).into_iter();
+        order.map(|at| &entries[at]).collect()
+    }
+
     // ── filter_entries ──────────────────────────────────────────────────────
 
     #[test]
@@ -770,6 +879,25 @@ mod tests {
         assert_eq!(ids(&filter_entries(&entries, "  한글  ")), ["a"]);
         // 가운데 공백은 검색어의 일부다.
         assert!(filter_entries(&entries, "한글  제목").is_empty());
+    }
+
+    /// "한글.hwp" as a Mac has it in a file name: the letters of each syllable one by one.
+    #[test]
+    fn finds_a_korean_title_that_is_written_letter_by_letter() {
+        let letters = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.hwp";
+        assert_eq!(whole_syllables(letters), "한글.hwp");
+        assert_eq!(
+            whole_syllables("가\u{11ab}각\u{11ab}a\u{1161}"),
+            "간각\u{11ab}a\u{1161}"
+        );
+        let entries = [
+            entry("whole", "https://a.test/1", "한글.hwp", 2),
+            entry("letters", "https://a.test/2", letters, 1),
+        ];
+        for query in ["한글", "글.HWP", "\u{1112}\u{1161}\u{11ab}"] {
+            assert_eq!(ids(&filter_entries(&entries, query)), ["whole", "letters"]);
+        }
+        assert!(filter_entries(&entries, "하").is_empty());
     }
 
     #[test]
@@ -1010,33 +1138,28 @@ mod tests {
     // ── rows on screen ──────────────────────────────────────────────────────
 
     #[test]
-    fn flattens_groups_into_one_list_of_headers_and_entries() {
-        let (a, b, c) = (
-            entry("a", "u", "", 3),
-            entry("b", "u", "", 2),
-            entry("c", "u", "", 1),
-        );
-        let groups = [
-            DayGroup {
-                label: "Today".into(),
-                items: vec![&a, &b],
-            },
-            DayGroup {
-                label: "Yesterday".into(),
-                items: vec![&c],
-            },
+    fn the_list_has_the_header_of_each_day_and_then_its_entries() {
+        let now = at(2024, 3, 6, 12, 0);
+        let entries = [
+            entry("c", "https://x.test/", "", at(2024, 3, 5, 9, 0)),
+            entry("a", "https://x.test/", "", at(2024, 3, 6, 11, 0)),
+            entry("other", "https://y.test/", "", at(2024, 3, 6, 10, 0)),
+            entry("b", "https://x.test/", "", at(2024, 3, 6, 9, 0)),
         ];
+        let made_of = |filter: &str| (1, filter.to_owned(), None);
+        let list = Listed::new(made_of("x.test"), &entries, now, &kst(), Lang::En);
         assert_eq!(
-            flatten(&groups),
+            list.rows(&entries),
             [
                 Row::Header("Today"),
-                Row::Entry(&a),
-                Row::Entry(&b),
+                Row::Entry(&entries[1]),
+                Row::Entry(&entries[3]),
                 Row::Header("Yesterday"),
-                Row::Entry(&c),
+                Row::Entry(&entries[0]),
             ]
         );
-        assert!(flatten(&[]).is_empty());
+        let list = Listed::new(made_of("z"), &entries, now, &kst(), Lang::En);
+        assert!(list.rows(&entries).is_empty());
     }
 
     /// One header and `count` entries.
@@ -1234,10 +1357,19 @@ mod tests {
 /// The view in a window: clicks, typing and the Clear prompt.
 #[cfg(test)]
 mod view_tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::history::NewHistoryEntry;
     use crate::storage::MemoryStorage;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    thread_local! {
+        /// How often the entries were sorted and grouped.
+        pub(super) static LISTS: Cell<usize> = const { Cell::new(0) };
+        /// How often the disk was asked for an icon.
+        pub(super) static STATS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn open<'a>(
         urls: &[&str],
@@ -1334,6 +1466,47 @@ mod view_tests {
         assert!(cx.debug_bounds("history-row-1").is_some());
         // 1000 rows are 46,000px; no window is that tall.
         assert!(cx.debug_bounds("history-row-1000").is_none());
+    }
+
+    #[gpui::test]
+    fn a_frame_lists_nothing_anew_and_asks_the_disk_for_no_icon(cx: &mut TestAppContext) {
+        let icons = std::env::temp_dir().join(format!("rever-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&icons).unwrap();
+        set_favicon_dir(icons.clone());
+        let urls: Vec<String> = (0..1000).map(|n| format!("https://h{n}.test/")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let (store, panel, cx) = open(&urls, cx);
+        let mut frames = |count: usize, change: &dyn Fn(&mut HistoryStore)| {
+            LISTS.set(0);
+            STATS.set(0);
+            for _ in 0..count {
+                store.update(cx, |store, _| change(store));
+                panel.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+            (LISTS.get(), STATS.get())
+        };
+        assert_eq!(frames(100, &|_| {}), (0, 0));
+        // A change is seen, also one that nobody was notified of.
+        let titled = |store: &mut HistoryStore| {
+            store.update_title("t1", "https://h999.test/", "Another title");
+        };
+        assert_eq!(frames(100, &titled), (1, 0));
+
+        // An icon that comes later is drawn without asking for it.
+        assert_eq!(saved_favicon("h999.test"), None);
+        let write = |file: &Path| std::fs::write(file, "png");
+        save_favicon("h999.test", write);
+        STATS.set(0);
+        let file = icons.join("h999.test.png");
+        assert_eq!(saved_favicon("h999.test"), Some(file.clone()));
+        // One of the run before is found, once.
+        write(&icons.join("old.test.png")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(saved_favicon("old.test"), Some(icons.join("old.test.png")));
+        }
+        assert_eq!(STATS.get(), 1);
+        std::fs::remove_dir_all(icons).unwrap();
     }
 
     #[gpui::test]

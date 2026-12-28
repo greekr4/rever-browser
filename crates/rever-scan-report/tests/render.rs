@@ -1,8 +1,12 @@
 use rever_cli_spec::cli_spec::{CliCommand, CliEffect, CliParam, CliParamKind, Record};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::CallKind;
-use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, Table, render};
+use rever_scan_report::{
+    Analysis, EndpointRow, ReportInput, ReportKind, ReportMeta, Summary, Suspicion, Table, render,
+    render_in,
+};
 use rever_tools_redteam::findings::Finding;
+use rever_ui_kit::i18n::Lang;
 use serde_json::json;
 
 fn shelf(method: &str, path: &str, desc: &str) -> ShelfEndpoint {
@@ -61,6 +65,7 @@ fn row(method: &str, path: &str) -> EndpointRow {
             &format!("Observed {method} 3 time(s)."),
         )),
         summary: None,
+        named_in: None,
         earlier_session: false,
         framework: false,
         params: Vec::new(),
@@ -621,6 +626,14 @@ fn api_report_escapes_names_flags_and_headers() {
 }
 
 #[test]
+fn a_row_no_page_called_says_which_script_names_it() {
+    let mut report = api_input(shop_rows());
+    report.endpoints[0].named_in = Some("/static/<app>.js line 12".to_owned());
+    let html = render(&report);
+    assert!(html.contains("Named by the site, never called: /static/&lt;app&gt;.js line 12."));
+}
+
+#[test]
 fn api_report_lists_the_static_pass_only_when_given() {
     use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
     let without = render(&api_input(shop_rows()));
@@ -679,4 +692,88 @@ fn api_report_shows_what_the_scan_left_out() {
         html.contains("<p class=\"note\">13 page(s) under /article/&lt;b&gt; were left out.</p>"),
         "{html}"
     );
+}
+
+/// The texts of a page with two English words side by side and no Korean. What stands in a
+/// style, a script or a command is left out.
+fn english_texts(html: &str) -> Vec<String> {
+    let mut left = html.to_owned();
+    for tag in ["style", "pre", "code"] {
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
+        while let Some((before, rest)) = left.split_once(&open) {
+            let after = rest.split_once(&close).expect("the tag ends").1;
+            left = format!("{before}{after}");
+        }
+    }
+    let is_word = |word: &str| word.len() > 1 && word.chars().all(|c| c.is_ascii_alphabetic());
+    let english = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let korean = text.contains(|c| ('가'..='힣').contains(&c));
+        !korean
+            && words
+                .windows(2)
+                .any(|two| is_word(two[0]) && is_word(two[1]))
+    };
+    left.split('<')
+        .filter_map(|part| Some(part.split_once('>')?.1.trim()))
+        .filter(|text| english(text))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_frame_of_a_korean_report_is_korean() {
+    use rever_analysis::source_scan::{
+        CommentParam, SourceConstant, SourceEndpoint, SourceFindings, SourceSecret, SourceSocket,
+    };
+    let mut api = api_input(shop_rows());
+    api.endpoints[0].summary = Some(Summary {
+        purpose: "장바구니를 읽습니다.".to_owned(),
+        detail: String::new(),
+    });
+    api.endpoints[1].kind = CallKind::Form;
+    api.endpoints[2].earlier_session = true;
+    api.endpoints[3].framework = true;
+    api.endpoints[4].shelf = None;
+    api.endpoints[4].named_in = Some("/static/app.js line 12".to_owned());
+    api.meta.fenced = true;
+    api.source = Some(SourceFindings {
+        endpoints: vec![SourceEndpoint::default()],
+        constants: vec![SourceConstant::default()],
+        sockets: vec![SourceSocket::default()],
+        comment_params: vec![CommentParam::default()],
+        secrets: vec![SourceSecret::default()],
+        ..SourceFindings::default()
+    });
+    api.analysis = Analysis {
+        suspicions: vec![Suspicion {
+            place: "/static/app.js line 120".to_owned(),
+            check: "Works without signing in".to_owned(),
+            ..Suspicion::default()
+        }],
+        calls: vec![SourceEndpoint::default()],
+    };
+    for report in [
+        api,
+        api_input(Vec::new()),
+        input(shop_rows(), ""),
+        input(Vec::new(), ""),
+    ] {
+        let html = render_in(&report, Lang::Ko);
+        assert!(html.contains("<html lang=\"ko\">") && html.contains("<h2>개요</h2>"));
+        let left = english_texts(&html);
+        // The name of a command.
+        let own = |text: &&String| *text != "rever api call";
+        assert_eq!(left.iter().filter(own).collect::<Vec<_>>(), [""; 0]);
+        assert!(!html.contains(">other<"));
+        for suspicion in &report.analysis.suspicions {
+            assert_eq!(suspicion.place, "/static/app.js line 120");
+            assert!(html.contains("/static/app.js 120번째 줄"));
+            assert!(html.contains("로그인하지 않아도 동작함"));
+        }
+        // A key without a text shows itself.
+        assert!(!html.contains(">report.") && !html.contains(">apiScan."));
+        // The same walk finds the frame of the English one.
+        assert!(english_texts(&render(&report)).len() > 5);
+    }
 }

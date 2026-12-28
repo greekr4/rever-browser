@@ -160,7 +160,13 @@ pub(super) fn machine_finding(
     confirmed: bool,
 ) -> MachineFinding {
     let path = path_of(url);
-    let summary: String = evidence.chars().take(400).collect();
+    // One finding names all the addresses that a rule of the site does not guard.
+    let most = if check == "access_control" {
+        4_000
+    } else {
+        400
+    };
+    let summary: String = evidence.chars().take(most).collect();
     // A form writes `user[name]` as `user%5Bname%5D`.
     let param = param.map(|name| percent_decode_str(name).decode_utf8_lossy().into_owned());
     let place = match param.as_deref().map(one_line) {
@@ -212,6 +218,7 @@ pub(super) fn machine_finding(
         confirmed,
         token_kind: None,
         request: None,
+        disputed: None,
     }
 }
 

@@ -704,7 +704,7 @@ mod tests {
                 .map(|o| option_label(&o.name, lang))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(said(Lang::Ko), ["항상 허용", "허용", "거부"]);
+        assert_eq!(said(Lang::Ko), ["항상 허용", "허용", "거절"]);
         assert_eq!(said(Lang::En), ["Always allow", "Allow", "Reject"]);
         assert_eq!(
             option_label("Yes, for this folder", Lang::Ko),

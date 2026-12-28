@@ -13,7 +13,7 @@ use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
-use crate::request_spec::{RequestSpec, build_request_spec, parse_mods};
+use crate::request_spec::{RequestSpec, build_request_spec, parse_mods, restore_marker};
 use crate::send::{SendOutcome, send};
 use crate::{pretty, schema};
 
@@ -21,6 +21,8 @@ const DEFAULT_MARKER: &str = "§§";
 /// Overall wall-clock budget for one fuzz run, so a huge payload list can't turn
 /// into an unstoppable multi-minute flood at the target.
 const FUZZ_BUDGET: Duration = Duration::from_secs(120);
+/// The most payloads one run sends.
+const MAX_PAYLOADS: usize = 500;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// First 12 hex chars of the SHA-1 of `s` (`createHash('sha1')…slice(0,12)`).
@@ -94,19 +96,27 @@ pub async fn burst_parallel(
         .collect()
 }
 
+/// Sends each of `specs` once, at most `par` at a time. The answers come in their order.
+pub async fn send_all(specs: Vec<RequestSpec>, par: usize, timeout: Duration) -> Vec<SendOutcome> {
+    stream::iter(specs)
+        .map(|spec| async move { send(&spec, timeout).await })
+        .buffered(par)
+        .collect()
+        .await
+}
+
 pub struct IntruderRun;
 
 impl Tool for IntruderRun {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "intruder_run",
-            "Burp-Intruder-style fuzzer. Insert a marker (default \"§§\") in the URL/headers/body of a base request, supply a list of payloads, and this tool fires one request per payload. Returns a table of {payload, status, length, durationMs, bodyHash} ideal for boolean/timing-oracle blind SQLi or auth-bypass enumeration.",
+            "Burp-Intruder-style fuzzer: fires one request per payload, with the payload in place of a marker (default \"§§\") in the URL, headers or body. The base request has to carry the marker: send it once that way with repeater_send and pass its requestId. In a header use an ASCII marker of your own, like FUZZ. Returns a table of {payload, status, length, durationMs, bodyHash} ideal for boolean/timing-oracle blind SQLi or auth-bypass enumeration. Requests go out one at a time, in order, for at most 120 s; `skipped` counts the payloads at the end of the list that were not sent.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "Base requestId (from list_requests)" },
                     "payloads": { "type": "array", "items": { "type": "string" }, "description": "Payloads to substitute at the marker (max 500)" },
                     "marker": { "type": "string", "description": "Marker token (default \"§§\")" },
-                    "concurrency": { "type": "integer", "description": "Parallel workers (default 4)" },
                     "diffBaseline": { "type": "boolean", "description": "Also send the original request once for diffing (default true)" }
                 }),
                 &["requestId", "payloads"],
@@ -124,8 +134,7 @@ impl Tool for IntruderRun {
             };
             let payloads: Vec<String> = payloads
                 .iter()
-                .filter_map(|p| p.as_str().map(str::to_owned))
-                .take(500)
+                .map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_owned))
                 .collect();
             let marker = args["marker"].as_str().unwrap_or(DEFAULT_MARKER);
             let diff_baseline = args["diffBaseline"].as_bool().unwrap_or(true);
@@ -136,13 +145,15 @@ impl Tool for IntruderRun {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match build_request_spec(&store, Some(request_id), None) {
+                    // In a captured address the default marker is percent encoded.
+                    Ok(spec) if !contains_marker(&spec, marker) => restore_marker(spec),
                     Ok(spec) => spec,
                     Err(error) => return err(error),
                 }
             };
             if !contains_marker(&base, marker) {
                 return err(format!(
-                    "marker \"{marker}\" not present in URL/body/headers of base request — add the marker first via repeater or supply a different marker."
+                    "marker \"{marker}\" not present in URL/body/headers of base request — send it once with the marker (repeater_send) and pass that requestId, or name the marker it has."
                 ));
             }
 
@@ -160,11 +171,9 @@ impl Tool for IntruderRun {
                 None
             };
 
-            // shortcut: probes sequentially (the `concurrency` arg is accepted
-            // for API parity); switch to buffered futures if lists grow large.
             let deadline = Instant::now() + FUZZ_BUDGET;
             let mut results = Vec::with_capacity(payloads.len());
-            for payload in &payloads {
+            for payload in payloads.iter().take(MAX_PAYLOADS) {
                 if Instant::now() > deadline {
                     break;
                 }
@@ -202,7 +211,7 @@ impl Tool for BurstSend {
                 json!({
                     "requestId": { "type": "string", "description": "Base requestId" },
                     "n": { "type": "integer", "description": "Total requests to fire (max 200)" },
-                    "parallelism": { "type": "integer", "description": "Concurrent in-flight (default = n, full burst)" },
+                    "parallelism": { "type": "integer", "description": "Requests in flight at once (default n: all together)" },
                     "modifications": {
                         "type": "object",
                         "properties": {
@@ -233,8 +242,7 @@ impl Tool for BurstSend {
             };
             let par = args["parallelism"]
                 .as_u64()
-                .map(|p| (p as usize).clamp(1, 50))
-                .unwrap_or(n);
+                .map_or(n, |p| (p as usize).clamp(1, n));
             let mods = parse_mods(&args["modifications"]);
 
             // repeaterSend rebuilds the same spec each call; build it once.
@@ -295,6 +303,13 @@ impl Tool for BurstSend {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rever_core::traffic::RequestPatch;
+    use rever_tools_api::utils::Content;
+
     use super::*;
 
     fn spec(url: &str, headers: &[(&str, &str)], body: Option<&str>) -> RequestSpec {
@@ -307,6 +322,109 @@ mod tests {
                 .collect(),
             body: body.map(str::to_owned),
             binary_body: None,
+        }
+    }
+
+    /// A server on this computer that keeps each request open until `together` of them are,
+    /// or for a second. Its address, and how many were open at once at most.
+    fn server(together: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seen = most.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (open, seen) = (open.clone(), seen.clone());
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request);
+                    seen.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let came = Instant::now();
+                    while seen.load(Ordering::SeqCst) < together && came.elapsed().as_secs() < 1 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                });
+            }
+        });
+        (address, most)
+    }
+
+    /// `tool` on a captured GET of `url`.
+    async fn run(tool: &dyn Tool, url: String, mut args: Value) -> Value {
+        let ctx = ToolContext::for_tests();
+        let captured = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some(url),
+            method: Some("GET".to_owned()),
+            ..RequestPatch::default()
+        };
+        ctx.traffic.lock().unwrap().upsert(captured, 1);
+        args["requestId"] = "r".into();
+        let answer = tool.call(&ctx, args).await;
+        let Content::Text { text } = &answer.content[0];
+        assert!(!answer.is_error, "{text}");
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn payloads_beyond_the_limit_count_as_skipped() {
+        let _serial = crate::send::tests::serial();
+        let (address, _) = server(1);
+        let payloads: Vec<String> = (0..MAX_PAYLOADS + 3).map(|n| n.to_string()).collect();
+        let args = json!({ "payloads": payloads, "diffBaseline": false });
+        let answer = run(&IntruderRun, format!("{address}?q=§§"), args).await;
+        assert_eq!(
+            (&answer["count"], &answer["skipped"]),
+            (&500.into(), &3.into())
+        );
+    }
+
+    /// The marker comes from a request that was sent with it: in an address it is percent
+    /// encoded there. A list of numbers is a list of payloads too.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_marker_in_a_captured_address_is_found_and_numbers_are_sent() {
+        let _serial = crate::send::tests::serial();
+        let (address, _) = server(1);
+        for marker in [DEFAULT_MARKER, "%C2%A7%C2%A7"] {
+            let args =
+                json!({ "payloads": [1, "two", 3], "marker": marker, "diffBaseline": false });
+            let answer = run(&IntruderRun, format!("{address}?q=%C2%A7%C2%A7"), args).await;
+            let sent = answer["results"].as_array().unwrap().iter();
+            let sent: Vec<&Value> = sent.map(|row| &row["payload"]).collect();
+            assert_eq!(sent, ["1", "two", "3"], "{marker}");
+        }
+    }
+
+    /// Told a number or left alone, the whole burst is in flight together: a race test that
+    /// is weaker than its caller asked for finds nothing.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps tests off the process-wide scope; a test runtime has one thread, so nothing else waits on it"
+    )]
+    async fn a_burst_keeps_as_many_in_flight_as_it_was_told() {
+        let _serial = crate::send::tests::serial();
+        for (args, wanted) in [
+            (json!({ "n": 60 }), 60),
+            (json!({ "n": 60, "parallelism": 60 }), 60),
+            (json!({ "n": 6, "parallelism": 2 }), 2),
+        ] {
+            let (address, most) = server(wanted);
+            let answer = run(&BurstSend, address, args.clone()).await;
+            assert_eq!(answer["count"], args["n"], "{answer}");
+            assert_eq!(most.load(Ordering::SeqCst), wanted, "{args}");
         }
     }
 

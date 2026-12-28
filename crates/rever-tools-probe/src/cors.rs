@@ -6,11 +6,11 @@
 //!      `Access-Control-Allow-Origin` / `-Allow-Credentials` headers and the
 //!      request's own `Origin`, and classify the grant (reflects a non-self
 //!      origin, `null`, or `*` with credentials). Sends nothing.
-//!   2. Active confirm (one request): re-send the request once with a crafted
-//!      attacker `Origin` and see whether the response reflects it in ACAO and
-//!      sets ACAC `true`. It goes through [`rever_tools_http::send`], so the
-//!      capture-not-send fence (loopback / lab) gates it exactly like the other
-//!      active probes — this file adds no fence logic of its own.
+//!   2. Active confirm: re-send the request with a crafted attacker `Origin`, and a read
+//!      that refuses it with those that look like the own name ([`crate::foreign`]), and
+//!      see whether the response reflects it in ACAO and sets ACAC `true`. It goes through
+//!      [`rever_tools_http::send_fenced`], so the capture-not-send fence (loopback / lab)
+//!      gates a call that writes, in a scan or not: this file adds no fence logic of its own.
 //!
 //! CORS methodology adapted from Claude-BugHunter (CC-BY-4.0),
 //! github.com/elementalsouls/Claude-BugHunter — our own Rust, their checklist:
@@ -23,11 +23,14 @@ use std::time::Duration;
 use rever_core::traffic::Headers;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
-use rever_tools_http::{RequestSpec, build_request_spec, build_spec_ignoring_body, send};
+use rever_tools_http::{
+    RequestSpec, SendOutcome, build_request_spec, build_spec_ignoring_body, send_fenced,
+};
 use serde_json::{Value, json};
 
 use crate::args::{text, validate};
 use crate::common::random_nonce;
+use crate::foreign::lookalikes;
 use crate::{pretty, schema};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -234,6 +237,13 @@ fn set_header(spec: &mut RequestSpec, name: &str, value: &str) {
     spec.headers.insert(name.to_owned(), value.to_owned());
 }
 
+/// Sends `base` as a page of `origin`.
+async fn ask_as(base: &RequestSpec, origin: &str) -> SendOutcome {
+    let mut variant = base.clone();
+    set_header(&mut variant, "Origin", origin);
+    send_fenced(&variant, SEND_TIMEOUT).await
+}
+
 /// What the active send found, for the report.
 struct ActiveResult {
     issue: Option<Issue>,
@@ -302,7 +312,7 @@ impl Tool for CorsProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "cors_probe",
-            "Check a captured endpoint for a CORS misconfiguration. OFFLINE it reads the captured response's Access-Control-Allow-Origin / -Allow-Credentials and the request Origin and flags: ACAO reflecting a specific non-self origin (medium, or high with credentials), ACAO null (medium, high with credentials), and ACAO * combined with Allow-Credentials true (invalid but seen, medium). It then sends ONE crafted request with an attacker Origin to confirm whether an arbitrary origin is reflected (a validated high when credentials are allowed). When that gets no grant although the capture did, the captured request goes out once more, to tell a refusal from an ended session. Each send goes through the capture-not-send fence like every active probe, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean, true only for a proven grant: `*` with credentials and an unchecked foreign origin are candidates. CORS methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Check a captured endpoint for a CORS misconfiguration. OFFLINE it reads the captured response's Access-Control-Allow-Origin / -Allow-Credentials and the request Origin and flags: ACAO reflecting a specific non-self origin (medium, or high with credentials), ACAO null (medium, high with credentials), and ACAO * combined with Allow-Credentials true (invalid but seen, medium). It then sends one crafted request with an attacker Origin to confirm whether an arbitrary origin is reflected (a validated high when credentials are allowed), and when a read refuses it, one with each origin that looks like the own name: with letters in front of it, with another domain behind it, over http, and `null`. When that gets no grant although the capture did, the captured request goes out once more, to tell a refusal from an ended session. Each send goes through the capture-not-send fence like every active probe, so off a loopback/lab target a state-changing request is recorded, not sent. Dedupes by (endpoint, issue) and returns a top-level `vulnerable` boolean, true only for a proven grant: `*` with credentials and an unchecked foreign origin are candidates. CORS methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request whose response carried Access-Control-* headers (an XHR/fetch API endpoint)" },
@@ -327,7 +337,7 @@ impl Tool for CorsProbe {
             // One lock: read the captured response headers (offline analysis)
             // and build the base spec for the active send. Drop it before any
             // send so the store is not held across awaits.
-            let (response_headers, base) = {
+            let (response_headers, base, rows) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
                 let response_headers = store
                     .get(&request_id)
@@ -338,7 +348,7 @@ impl Tool for CorsProbe {
                     build_spec_ignoring_body(&store, &request_id)
                 };
                 match base {
-                    Ok(spec) => (response_headers, spec),
+                    Ok(spec) => (response_headers, spec, store.live_snapshot()),
                     Err(error) => return err(error),
                 }
             };
@@ -353,17 +363,29 @@ impl Tool for CorsProbe {
             ));
 
             let active = if active_confirm {
-                let origin = attacker_origin();
-                let mut variant = base.clone();
-                set_header(&mut variant, "Origin", &origin);
-                let out = send(&variant, SEND_TIMEOUT).await;
+                let grants = |out: &SendOutcome, origin: &str| {
+                    let grant = out.header("access-control-allow-origin");
+                    grant.is_some_and(|grant| grant.trim().eq_ignore_ascii_case(origin))
+                };
+                let mut origin = attacker_origin();
+                let mut out = ask_as(&base, &origin).await;
+                // One that looks like the own name gets in where a wholly foreign one does not. A
+                // call that writes goes out once.
+                let reads = ["GET", "HEAD"].contains(&base.method.to_ascii_uppercase().as_str());
+                if reads && out.answered() && !grants(&out, &origin) {
+                    for other in lookalikes(&base.url, &rows) {
+                        let answer = ask_as(&base, &other).await;
+                        if grants(&answer, &other) {
+                            (origin, out) = (other, answer);
+                            break;
+                        }
+                    }
+                }
                 let sent = out.status != 204 && out.answered();
                 let got_acao = out.header("access-control-allow-origin").map(str::to_owned);
                 let got_acac = credentials_allowed(out.header("access-control-allow-credentials"));
                 // A fixed grant to the site's own front end is no reflection.
-                let granted = got_acao
-                    .as_deref()
-                    .is_some_and(|acao| acao.trim().eq_ignore_ascii_case(&origin));
+                let granted = grants(&out, &origin);
                 // A page cannot read a redirect: it gets what the other host answers.
                 let issue = if sent && out.redirect().is_none() {
                     evaluate(
@@ -379,7 +401,7 @@ impl Tool for CorsProbe {
                     .is_some_and(|issue| family(issue.id) == "reflect");
                 // An ended session gets no grant either, so the captured call has to.
                 let refused = sent && !granted && foreign && {
-                    let captured = send(&base, SEND_TIMEOUT).await;
+                    let captured = send_fenced(&base, SEND_TIMEOUT).await;
                     captured
                         .header("access-control-allow-origin")
                         .map(str::trim)

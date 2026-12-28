@@ -27,8 +27,9 @@ pub enum VerifyOutcome {
     Verified,
     /// The fetch worked but the token was not found (not published yet, or wrong).
     TokenNotFound,
-    /// The fetch itself failed (host unreachable, DNS error, TLS error).
-    Failed(String),
+    /// The fetch itself failed (host unreachable, DNS error, TLS error): the locale key of
+    /// the reason, and what goes into its `{error}`.
+    Failed(&'static str, String),
 }
 
 /// Fetch the proof `method` expects for `host` and check it carries `token`.
@@ -38,17 +39,24 @@ pub fn verify(host: &str, token: &str, method: VerifyMethod) -> VerifyOutcome {
         VerifyMethod::WellKnown => match well_known_get(host) {
             Ok(body) if body_proves_token(&body, token) => VerifyOutcome::Verified,
             Ok(_) => VerifyOutcome::TokenNotFound,
-            Err(error) => VerifyOutcome::Failed(error),
+            Err((key, error)) => VerifyOutcome::Failed(key, error),
         },
         VerifyMethod::DnsTxt => match doh_txt(host) {
             Ok(records) if txt_proves_token(&records, token) => VerifyOutcome::Verified,
             Ok(_) => VerifyOutcome::TokenNotFound,
-            Err(error) => VerifyOutcome::Failed(error),
+            Err((key, error)) => VerifyOutcome::Failed(key, error),
         },
     }
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
+/// [`VerifyOutcome::Failed`] before it is one.
+type Failure = (&'static str, String);
+
+fn unread(error: reqwest::Error) -> Failure {
+    ("scan.trust.failed", error.to_string())
+}
+
+fn client() -> Result<reqwest::blocking::Client, Failure> {
     reqwest::blocking::Client::builder()
         .timeout(FETCH_TIMEOUT)
         .user_agent(USER_AGENT)
@@ -56,37 +64,40 @@ fn client() -> Result<reqwest::blocking::Client, String> {
         // would not prove ownership, so cap redirects tightly.
         .redirect(reqwest::redirect::Policy::limited(2))
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(unread)
 }
 
 /// GET `https://{host}/.well-known/rever-verify.txt` and return its body.
-fn well_known_get(host: &str) -> Result<String, String> {
-    let url = well_known_url(host).ok_or_else(|| "no host to verify".to_owned())?;
-    let response = client()?.get(&url).send().map_err(|e| e.to_string())?;
+fn well_known_get(host: &str) -> Result<String, Failure> {
+    let url = well_known_url(host).ok_or(("scan.trust.noHost", String::new()))?;
+    let response = client()?.get(&url).send().map_err(unread)?;
     if !response.status().is_success() {
-        return Err(format!("the file returned {}", response.status().as_u16()));
+        return Err((
+            "scan.trust.fileStatus",
+            response.status().as_u16().to_string(),
+        ));
     }
-    let bytes = response.bytes().map_err(|e| e.to_string())?;
+    let bytes = response.bytes().map_err(unread)?;
     let end = bytes.len().min(MAX_BODY);
     Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 /// Resolve the TXT records of `host` over DoH and return their values.
-fn doh_txt(host: &str) -> Result<Vec<String>, String> {
-    let name = dns_name(host).ok_or_else(|| "no host to verify".to_owned())?;
+fn doh_txt(host: &str) -> Result<Vec<String>, Failure> {
+    let name = dns_name(host).ok_or(("scan.trust.noHost", String::new()))?;
     let response = client()?
         .get(DOH_ENDPOINT)
         .query(&[("name", name.as_str()), ("type", "TXT")])
         .header("Accept", "application/dns-json")
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(unread)?;
     if !response.status().is_success() {
-        return Err(format!(
-            "the DNS lookup returned {}",
-            response.status().as_u16()
+        return Err((
+            "scan.trust.dnsStatus",
+            response.status().as_u16().to_string(),
         ));
     }
-    Ok(parse_doh_txt(&response.text().map_err(|e| e.to_string())?))
+    Ok(parse_doh_txt(&response.text().map_err(unread)?))
 }
 
 /// The hostname to resolve, without a port (DNS has no port).

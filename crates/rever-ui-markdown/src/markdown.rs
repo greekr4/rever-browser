@@ -22,7 +22,7 @@ use regex::Regex;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::Theme;
 
-use crate::selection;
+use crate::selection::{self, BLOCK_GAP, Copied};
 
 actions!(markdown, [CopySelection]);
 
@@ -83,6 +83,8 @@ pub const MAX_DEPTH: usize = 16;
 /// Parse a message. Never fails: incomplete Markdown (a message still streaming)
 /// parses as far as it goes — an unclosed fence is a code block up to the end.
 pub fn parse(text: &str) -> Vec<Block> {
+    #[cfg(test)]
+    tests::PARSED.set(tests::PARSED.get() + 1);
     // Footnotes are part of remark-gfm. Without the option `[^1]` plus its definition
     // would parse as a reference link named "^1" pointing at the note's text.
     let options = Options::ENABLE_TABLES
@@ -304,6 +306,54 @@ fn email_end(chars: &[char], at: usize) -> Option<usize> {
     (data && dot && last.is_ascii_alphabetic()).then_some(end)
 }
 
+/// What Korean writes right behind a noun, and so behind an address too.
+#[rustfmt::skip]
+const PARTICLES: &[&str] = &[
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만", "나", "랑", "엔", "인",
+    "으로", "에서", "에는", "에도", "에만", "에선", "에게", "로는", "로도", "로만", "로의", "와는", "과는",
+    "와의", "과의", "까지", "부터", "보다", "처럼", "마다", "대로", "하고", "이나", "이랑", "이란", "이며",
+    "이고", "이면", "이다", "인데", "인지", "라고", "라는", "라면", "라서", "예요", "로서", "로써",
+    "에서는", "에서도", "에서만", "에서의", "으로는", "으로도", "으로만", "까지는", "까지의", "부터는",
+    "로부터", "이라고", "이라는", "이라면", "이라서", "이므로", "이지만", "이에요", "입니다", "였습니다",
+    "으로부터", "입니다만", "이었습니다",
+];
+
+/// Where the Korean starts that follows an address with no space, as in `example.com에서` and
+/// `(…/docs)를`. remark-gfm links it all, and the click then opens an address that does not
+/// exist. A host name has no Korean behind Latin letters. A path can (`/wiki/C언어`), so there
+/// only a particle is cut. `from` is where the host starts and `end` where the link does.
+fn korean_behind(chars: &[char], from: usize, end: usize) -> Option<usize> {
+    let url = chars.get(from..end)?;
+    let korean = |c: &&char| ('가'..='힣').contains(*c);
+    let cut = end - url.iter().rev().take_while(korean).count();
+    let before: String = chars.get(from..cut)?.iter().collect();
+    let word: String = chars.get(cut..end)?.iter().collect();
+    let last = before.chars().next_back()?;
+    let cuts = if before.contains(['/', '?', '#']) {
+        // The name of a page can be such a word too.
+        let page = ["/wiki/", "/w/", "="]
+            .iter()
+            .any(|end| before.ends_with(end));
+        last.is_ascii() && !page && PARTICLES.contains(&word.as_str())
+    } else {
+        last.is_ascii_alphanumeric() || ")]}>\"'*".contains(last)
+    };
+    (cuts && cut < end).then_some(cut)
+}
+
+/// The end of a URL that `end_of` reads, as if the Korean right behind it was not there.
+fn url_end(
+    chars: &[char],
+    from: usize,
+    end_of: impl Fn(&[char]) -> Option<usize>,
+) -> Option<usize> {
+    let end = end_of(chars)?;
+    match korean_behind(chars, from, end) {
+        Some(cut) => end_of(chars.get(..cut)?),
+        None => Some(end),
+    }
+}
+
 /// The mdast pass: `/(https?:\/\/|www(?=\.))([-.\w]+)([^ \t\r\n]*)/gi` with
 /// `isCorrectDomain` and `splitUrl`. Returns the end of the link.
 fn loose_url_end(chars: &[char], at: usize) -> Option<usize> {
@@ -371,6 +421,11 @@ fn autolink_at(chars: &[char], at: usize, previous: Option<char>) -> Option<(usi
             .get(at..end)
             .map(|link| link.iter().collect::<String>())
     };
+    let tokenized = |from: usize| {
+        url_end(chars, from, |chars| {
+            Some(path_end(chars, domain_end(chars, from)?))
+        })
+    };
     // micromark tries the e-mail address first, then the URL.
     if is_atext(first)
         && !previous.is_some_and(|p| p == '/' || is_atext(p))
@@ -386,23 +441,21 @@ fn autolink_at(chars: &[char], at: usize, previous: Option<char>) -> Option<(usi
         && chars.get(at + prefix.len()).is_some_and(|next| {
             !next.is_ascii_control() && !is_js_space(*next) && !is_punctuation(*next)
         })
-        && let Some(domain) = domain_end(chars, at + prefix.len())
+        && let Some(end) = tokenized(at + prefix.len())
     {
-        let end = path_end(chars, domain);
         return Some((end, text(end)?));
     }
     if previous.is_none_or(|p| "(*_[]~ \t\r\n".contains(p))
         && starts_with_ignore_case(chars, at, "www.")
         && chars.get(at + 4).is_some()
-        && let Some(domain) = domain_end(chars, at)
+        && let Some(end) = tokenized(at)
     {
-        let end = path_end(chars, domain);
         return Some((end, format!("http://{}", text(end)?)));
     }
     // shortcut: the mdast pass for e-mail addresses is left out. It differs from the
     // tokenizer above only for a domain segment that starts with `-` or `_`.
     if previous.is_none_or(|p| is_js_space(p) || is_punctuation(p))
-        && let Some(end) = loose_url_end(chars, at)
+        && let Some(end) = url_end(chars, at, |chars| loose_url_end(chars, at))
     {
         let link = text(end)?;
         return Some(if starts_with_ignore_case(chars, at, "www.") {
@@ -999,31 +1052,41 @@ fn list_marker(start: Option<u64>, index: usize, depth: usize) -> String {
     }
 }
 
-/// Code as a `<pre>` shows it: the newline that ends the last line is not drawn, and
-/// a tab runs to the next multiple of eight columns (the CSS default `tab-size`),
-/// which GPUI's text layout does not do.
+/// The characters of code, each with how many bytes of [`pre_text`] show it: a tab runs to
+/// the next multiple of eight columns (the CSS default `tab-size`), which GPUI's text
+/// layout does not do, so it is shown as spaces.
+fn shown_chars(code: &str) -> impl Iterator<Item = (char, usize)> {
+    let mut column = 0;
+    code.chars().map(move |c| {
+        let width = if c == '\t' { 8 - column % 8 } else { 1 };
+        column = if c == '\n' { 0 } else { column + width };
+        (c, if c == '\t' { width } else { c.len_utf8() })
+    })
+}
+
+/// Code as a `<pre>` shows it: the newline that ends the last line is not drawn.
 fn pre_text(code: &str) -> String {
     let code = code.strip_suffix('\n').unwrap_or(code);
     let mut out = String::with_capacity(code.len());
-    let mut column = 0usize;
-    for c in code.chars() {
+    for (c, shown) in shown_chars(code) {
         match c {
-            '\t' => {
-                let width = 8 - column % 8;
-                out.extend(std::iter::repeat_n(' ', width));
-                column += width;
-            }
-            '\n' => {
-                out.push(c);
-                column = 0;
-            }
-            _ => {
-                out.push(c);
-                column += 1;
-            }
+            '\t' => out.extend(std::iter::repeat_n(' ', shown)),
+            _ => out.push(c),
         }
     }
     out
+}
+
+/// The part of `code` that [`pre_text`] shows at `shown`: a tab of which one space is in it
+/// is in it.
+pub(crate) fn code_shown_at(code: &str, shown: Range<usize>) -> String {
+    let mut at = 0;
+    let within = |&(_, width): &(char, usize)| {
+        let (start, end) = (at, at + width);
+        at = end;
+        start < shown.end && shown.start < end
+    };
+    shown_chars(code).filter(within).map(|(c, _)| c).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,15 +1127,16 @@ impl Tokens {
     }
 }
 
-/// A chat message rendered as Markdown. Parsing happens here, on every call; it is
-/// linear in the text and cheap enough to repeat while a message streams.
+/// A chat message rendered as Markdown. It is parsed when it is drawn, and again only when
+/// its text is another one than in the frame before.
 ///
 /// Several of these under one parent need an [`Markdown::id`] each (or an id on a
-/// wrapper), so that code-block scroll positions are not shared between messages.
+/// wrapper), so that code-block scroll positions and what was parsed are not shared between
+/// messages.
 pub fn markdown(text: &str, theme: &Theme) -> Markdown {
     Markdown {
         id: "md".into(),
-        blocks: parse(text),
+        content: Content::Markdown(text.to_owned()),
         theme: *theme,
         dim: false,
         lang: Lang::En,
@@ -1087,10 +1151,10 @@ pub fn markdown(text: &str, theme: &Theme) -> Markdown {
 pub fn plain(text: &str, theme: &Theme) -> Markdown {
     Markdown {
         id: "md".into(),
-        blocks: vec![Block::Text(vec![Span {
+        content: Content::Plain(vec![Block::Text(vec![Span {
             text: text.to_owned(),
             ..Span::default()
-        }])],
+        }])]),
         theme: *theme,
         dim: false,
         lang: Lang::En,
@@ -1099,10 +1163,42 @@ pub fn plain(text: &str, theme: &Theme) -> Markdown {
     }
 }
 
+enum Content {
+    Markdown(String),
+    Plain(Vec<Block>),
+}
+
+/// What a message was parsed to, kept from frame to frame.
+struct Parsed {
+    text: String,
+    blocks: Rc<[Block]>,
+}
+
+impl Content {
+    /// The blocks of the message that `id` names.
+    fn blocks(self, id: &ElementId, window: &mut Window) -> Rc<[Block]> {
+        let text = match self {
+            Self::Markdown(text) => text,
+            Self::Plain(blocks) => return blocks.into(),
+        };
+        window.with_global_id(id.clone(), |id, window| {
+            window.with_element_state(id, |old: Option<Parsed>, _| {
+                let parsed = old
+                    .filter(|old| old.text == text)
+                    .unwrap_or_else(|| Parsed {
+                        blocks: parse(&text).into(),
+                        text,
+                    });
+                (parsed.blocks.clone(), parsed)
+            })
+        })
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Markdown {
     id: ElementId,
-    blocks: Vec<Block>,
+    content: Content,
     theme: Theme,
     dim: bool,
     lang: Lang,
@@ -1147,6 +1243,7 @@ impl RenderOnce for Markdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Text blocks record their layouts under this key when selection is on.
         let owner = self.selectable.then(|| selection::key(&self.id));
+        let blocks = self.content.blocks(&self.id, window);
         let mut painter = Painter {
             theme: self.theme,
             tokens: Tokens::of(&self.theme),
@@ -1157,12 +1254,13 @@ impl RenderOnce for Markdown {
             on_link: self.on_link,
             owner,
             next_id: 0,
+            copied: Copied::default(),
         };
         let context = Context {
             color: self.theme.text,
             list_depth: 0,
         };
-        let gaps = spacing(&self.blocks);
+        let gaps = spacing(&blocks);
         let trailing = gaps.last().copied().unwrap_or(0.0);
         let root = div()
             .id(self.id)
@@ -1192,7 +1290,7 @@ impl RenderOnce for Markdown {
                 let focus_for_down = focus.clone();
                 root.child(marker)
                     // `.chat-log .md > :first-child { margin-top: 0 }`
-                    .children(painter.stack(&self.blocks, &gaps, false, &context))
+                    .children(painter.stack(&blocks, &gaps, false, &context))
                     .pb(px(trailing))
                     .child(overlay)
                     .track_focus(&focus)
@@ -1223,7 +1321,7 @@ impl RenderOnce for Markdown {
             }
             None => root
                 // `.chat-log .md > :first-child { margin-top: 0 }`
-                .children(painter.stack(&self.blocks, &gaps, false, &context))
+                .children(painter.stack(&blocks, &gaps, false, &context))
                 .pb(px(trailing)),
         }
     }
@@ -1260,6 +1358,8 @@ struct Painter {
     /// layouts under this key.
     owner: Option<u64>,
     next_id: usize,
+    /// What the copy of the next text block has beside its text.
+    copied: Copied,
 }
 
 impl Painter {
@@ -1402,22 +1502,29 @@ impl Painter {
 
     /// Wraps a text element for selection when the root has it on.
     fn selectable(
-        &self,
+        &mut self,
         ordinal: usize,
         layout: TextLayout,
         text: SharedString,
         inner: AnyElement,
     ) -> AnyElement {
+        let copied = std::mem::take(&mut self.copied);
         match self.owner {
-            Some(owner) => selection::SelectableText::new(owner, ordinal, layout, text, inner)
-                .into_any_element(),
+            Some(owner) => {
+                selection::SelectableText::new(owner, ordinal, layout, text, copied, inner)
+                    .into_any_element()
+            }
             None => inner,
         }
     }
 
     /// A code block's `<pre>`: one run of text in its parent's text style, with
     /// the same selection bookkeeping as [`Self::text`].
-    fn raw_text(&mut self, text: String) -> AnyElement {
+    fn raw_text(&mut self, code: &str) -> AnyElement {
+        let text = pre_text(code);
+        if code.contains('\t') {
+            self.copied.code = Some(code.to_owned().into());
+        }
         let styled = StyledText::new(text.clone());
         let layout = styled.layout().clone();
         self.next_id += 1;
@@ -1429,7 +1536,6 @@ impl Painter {
     /// `<div class="code-block">`: the `<pre>` scrolls sideways, and the copy button
     /// appears on hover so it never sits on top of the code.
     fn code_block(&mut self, code: &str, context: &Context) -> AnyElement {
-        let shown = pre_text(code);
         div()
             .id(self.id("md-code"))
             .group(CODE_GROUP)
@@ -1452,7 +1558,7 @@ impl Painter {
                     // The code keeps its own width so a long line scrolls instead of
                     // running past the clipped edge.
                     .flex()
-                    .child(div().flex_none().child(self.raw_text(shown))),
+                    .child(div().flex_none().child(self.raw_text(code))),
             )
             .child(CopyButton {
                 // `innerText` of the <pre>: the code with its final newline.
@@ -1477,6 +1583,26 @@ impl Painter {
             .enumerate()
             .map(|(index, (item, gap))| {
                 let marker = list_marker(start, index, context.list_depth);
+                let task = match item.task {
+                    Some(true) => "[x] ",
+                    Some(false) => "[ ] ",
+                    None => "",
+                };
+                let depth = context.list_depth;
+                let mut own = format!("{marker} {task}");
+                let mut between = if index + depth == 0 { BLOCK_GAP } else { "\n" };
+                // The marker of an item that begins with this list stands on the same line.
+                if index == 0 && !self.copied.marker.is_empty() {
+                    own.insert_str(0, &self.copied.marker);
+                    between = self.copied.gap;
+                } else {
+                    own.insert_str(0, &"  ".repeat(depth));
+                }
+                self.copied = Copied {
+                    marker: own,
+                    gap: between,
+                    code: None,
+                };
                 div()
                     .flex()
                     .items_start()
@@ -1507,11 +1633,10 @@ impl Painter {
                             )),
                     )
             });
-        div()
-            .flex()
-            .flex_col()
-            .children(rows.collect::<Vec<_>>())
-            .into_any_element()
+        let rows: Vec<_> = rows.collect();
+        // An item without text leaves its marker to nobody.
+        self.copied = Copied::default();
+        div().flex().flex_col().children(rows).into_any_element()
     }
 
     /// The disabled `<input type="checkbox">` remark-gfm puts in a task item.
@@ -1567,6 +1692,11 @@ impl Painter {
                     (i16::try_from(column + 1), i16::try_from(row + 1))
                 else {
                     continue;
+                };
+                self.copied.gap = match (row, column) {
+                    (0, 0) => BLOCK_GAP,
+                    (_, 0) => "\n",
+                    _ => "\t",
                 };
                 let content = if is_head {
                     self.text(spans, self.theme.text_2, FontWeight::SEMIBOLD)
@@ -1671,7 +1801,14 @@ impl RenderOnce for CopyButton {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// How many messages were parsed.
+        pub(super) static PARSED: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn plain(text: &str) -> Span {
         Span {
@@ -2330,6 +2467,79 @@ mod tests {
     }
 
     #[test]
+    fn korean_right_behind_an_address_is_not_part_of_it() {
+        for (url, word) in [
+            ("https://example.com/docs", "를"),
+            ("https://example.com/docs", "입니다"),
+            ("https://example.com/", "에서"),
+            ("https://example.com/a?b=c", "으로"),
+            ("https://example.com/a_(b)", "는"),
+            ("https://example.com", "에서"),
+            ("https://한국.kr", "의"),
+            ("https://example.com/docs", "에서의"),
+            ("https://example.com/docs", "이지만"),
+            // No particle, but no host or port ends in Korean either.
+            ("http://localhost:3000", "번"),
+            ("http://localhost", "서버"),
+        ] {
+            let text = format!("{url}{word} 확인");
+            let rest = format!("{word} 확인");
+            assert_eq!(inline(&text), vec![link(url, &href(url)), plain(&rest)]);
+            let text = format!("\"{url}{word}, 확인");
+            let rest = format!("{word}, 확인");
+            let quoted = vec![plain("\""), link(url, &href(url)), plain(&rest)];
+            assert_eq!(inline(&text), quoted);
+        }
+        assert_eq!(
+            inline("www.example.com에서"),
+            vec![
+                link("www.example.com", "http://www.example.com"),
+                plain("에서")
+            ]
+        );
+        // The mark that closes the address before the particle is not part of it either.
+        for (open, url, close) in [
+            ("(", "https://example.com/docs", ")를 확인"),
+            ("(", "https://example.com", ")에서 확인"),
+            ("\"", "https://example.com/docs", "\"를 확인"),
+            ("**", "https://example.com/docs/", "**를 확인"),
+            ("(", "www.example.com/a", ")로 확인"),
+        ] {
+            let found = inline(&format!("{open}{url}{close}"));
+            let linked = found.iter().find(|span| span.link.is_some()).unwrap();
+            assert_eq!(linked.text, url, "{found:?}");
+        }
+        // A page with a Korean name keeps it, and so does a Korean host.
+        for url in [
+            "https://ko.wiktionary.org/wiki/보다",
+            "https://namu.wiki/w/나",
+            "https://ko.wikipedia.org/wiki/대한민국",
+            "https://namu.wiki/w/C언어",
+            "https://example.com/한글-문서",
+            "https://example.com/?q=나",
+            "https://example.com/자료를",
+            "https://한글.한국",
+        ] {
+            assert_eq!(inline(url), vec![link(url, &normalize_uri(url))], "{url}");
+        }
+    }
+
+    #[test]
+    fn a_copy_of_code_has_the_tabs_the_screen_shows_as_spaces() {
+        let code = "all:\n\tgo build\n\t\t한\tx\n";
+        let shown = pre_text(code);
+        assert_eq!(shown, "all:\n        go build\n                한       x");
+        let at = |text: &str| shown.find(text).unwrap();
+        let copy = |from: usize, to: usize| code_shown_at(code, from..to);
+        assert_eq!(copy(0, shown.len()), code.trim_end());
+        assert_eq!(copy(at("go"), at("go") + 2), "go");
+        // From the middle of a tab on, and up to the middle of one.
+        assert_eq!(copy(at("go") - 3, at("go") + 2), "\tgo");
+        assert_eq!(copy(at("한"), at("한") + 5), "한\t");
+        assert_eq!(copy(at("한"), shown.len()), "한\tx");
+    }
+
+    #[test]
     fn bare_email_address_becomes_mailto_link() {
         assert_eq!(
             inline("mail a.b+c@example.co.kr."),
@@ -2589,12 +2799,13 @@ mod tests {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{CopySelection, ElementId, FONT_PX, LINE_HEIGHT, markdown};
+    use super::{CopySelection, ElementId, FONT_PX, LINE_HEIGHT, markdown, tests::PARSED};
     use gpui::prelude::*;
     use gpui::{
-        Context, Modifiers, MouseButton, Point, Render, TestAppContext, VisualTestContext, Window,
-        div, px,
+        Context, Entity, Modifiers, MouseButton, Point, Render, TestAppContext, VisualTestContext,
+        Window, div, px,
     };
+    use rever_ui_kit::in_sight::in_sight;
     use rever_ui_kit::theme::{Theme, ThemeMode};
 
     /// A window holding one selectable message `width` pixels wide: narrow
@@ -2820,6 +3031,158 @@ mod selection_tests {
                 "dragging across {source:?}"
             );
         }
+    }
+
+    /// What Cmd-C copies after a drag over the whole message.
+    fn copy_all(id: &'static str, source: &'static str, cx: &mut TestAppContext) -> String {
+        let (owner, cx) = open_as(cx, id, source, 600.0);
+        let carets = crate::selection::carets(owner);
+        let corner = cx.debug_bounds("md-host").unwrap().bottom_right();
+        // The right end of the last line, wherever that is.
+        let last = (0..2_000)
+            .flat_map(|up| (0..320).map(move |left| (up, left)))
+            .map(|(up, left)| corner - gpui::point(px(2.0 * left as f32), px(up as f32)))
+            .find(|at| crate::selection::hit_test(owner, *at).is_some())
+            .unwrap();
+        drag(cx, on(&carets, 0), last);
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        copied.unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn a_copy_has_the_tabs_the_list_marks_and_the_rows_of_a_table(cx: &mut TestAppContext) {
+        for (id, source, copied) in [
+            (
+                "makefile",
+                "Run:\n\n```\nall:\n\tgo build\n```",
+                "Run:\n\nall:\n\tgo build",
+            ),
+            (
+                "steps",
+                "Steps:\n\n3. one\n4. two\n   - deep\n   - deeper\n5. three\n\nDone",
+                "Steps:\n\n3. one\n4. two\n  ◦ deep\n  ◦ deeper\n5. three\n\nDone",
+            ),
+            (
+                "tasks",
+                "- [x] done\n- [ ] open\n- plain",
+                "• [x] done\n• [ ] open\n• plain",
+            ),
+            (
+                "table",
+                "| a | b | c |\n| --- | --- | --- |\n| 1 | | 3 |\n| 4 | 5 | 6 |",
+                "a\tb\tc\n1\t\t3\n4\t5\t6",
+            ),
+            (
+                "corner",
+                "| | A | B |\n| --- | --- | --- |\n| x | 1 | 2 |",
+                "\tA\tB\nx\t1\t2",
+            ),
+            (
+                "list-in-item",
+                "Steps:\n\n1.\n   - deep\n   - deeper\n2.\n   - last",
+                "Steps:\n\n1. ◦ deep\n  ◦ deeper\n2. ◦ last",
+            ),
+            ("texts", "one\n\ntwo", "one\n\ntwo"),
+        ] {
+            assert_eq!(copy_all(id, source, cx), copied, "{id}");
+        }
+    }
+
+    #[gpui::test]
+    fn another_conversation_has_no_selection(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, "reply", "Done. All tests pass.", 600.0);
+        let owner = crate::selection::key(&ElementId::from("reply"));
+        let carets = crate::selection::carets(owner);
+        drag(cx, on(&carets, 0), on(&carets, 4));
+        assert!(!crate::selection::highlight(owner).is_empty());
+        crate::forget_selection();
+        view.update(cx, |host, cx| {
+            host.text = "Done. Nothing else to do.";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(crate::selection::highlight(owner).is_empty());
+    }
+
+    /// A hundred replies in a scrolled column, as in the chat panel.
+    struct Log {
+        replies: Vec<String>,
+        scroll: gpui::ScrollHandle,
+        /// Whether only those in sight are built.
+        in_sight: bool,
+    }
+
+    impl Log {
+        fn open(in_sight: bool, cx: &mut TestAppContext) -> (Entity<Self>, &mut VisualTestContext) {
+            cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-c", CopySelection, None)]));
+            let replies = (0..100).map(|index| format!("# Reply {index}\n\n- a\n- **b**"));
+            let log = Self {
+                replies: replies.collect(),
+                scroll: gpui::ScrollHandle::new(),
+                in_sight,
+            };
+            let (log, cx) = cx.add_window_view(|_, _| log);
+            cx.run_until_parked();
+            (log, cx)
+        }
+    }
+
+    impl Render for Log {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::resolve(ThemeMode::Light, window.appearance());
+            let rows = self.replies.iter().enumerate().map(|(index, text)| {
+                let id = ("reply", index);
+                let reply = markdown(text, &theme).id(id).selectable(true);
+                if !self.in_sight {
+                    return reply.into_any_element();
+                }
+                in_sight(("row", index), text.len(), |_, _| reply.into_any_element())
+                    .always(crate::has_keyboard(id, window))
+                    .into_any_element()
+            });
+            let rows: Vec<_> = rows.collect();
+            let log = div().id("log").track_scroll(&self.scroll).h(px(400.0));
+            log.overflow_y_scroll().flex().flex_col().children(rows)
+        }
+    }
+
+    /// The text that is selected goes out of sight, and Cmd-C still copies it.
+    #[gpui::test]
+    fn a_selection_out_of_sight_is_copied(cx: &mut TestAppContext) {
+        let (log, cx) = Log::open(true, cx);
+        let owner = crate::selection::key(&ElementId::from(("reply", 0usize)));
+        let carets = crate::selection::carets(owner);
+        drag(cx, on(&carets, 0), on(&carets, 5));
+        log.update(cx, |log, cx| {
+            log.scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("Reply"));
+    }
+
+    #[gpui::test]
+    fn a_message_is_parsed_once_however_often_it_is_drawn(cx: &mut TestAppContext) {
+        let (log, cx) = Log::open(false, cx);
+        let mut frames = |count: usize, grows: bool| {
+            PARSED.set(0);
+            for _ in 0..count {
+                log.update(cx, |log, cx| {
+                    if grows {
+                        log.replies[99].push_str(" word");
+                    }
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            PARSED.get()
+        };
+        assert_eq!(frames(100, false), 0);
+        // The one that is written is parsed as it grows.
+        assert_eq!(frames(100, true), 100);
     }
 
     /// The stars of a bold text go once its end is written, and what follows them moves.

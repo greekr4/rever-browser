@@ -223,12 +223,14 @@ struct Typing {
     /// What was sent to the page, until Servo says what became of it.
     waiting: RefCell<Vec<Waiting>>,
     /// Text came, and the document has yet to note where it went. `lost`: the focus has moved
-    /// since. `inserted`: some of it by Servo, and not by the page alone, which may have done
-    /// something else with the key. `noted`: it did, and the focus is where it was.
+    /// since. `certain`: some of it is no shortcut of the page, since Servo put it in, or it
+    /// was pasted or composed. `noted`: it did, and the focus is where it was. `sure`: with
+    /// certain text. Without it the document may have taken all of it for shortcuts.
     to_note: Cell<bool>,
     lost: Cell<bool>,
-    inserted: Cell<bool>,
+    certain: Cell<bool>,
     noted: Cell<bool>,
+    sure: Cell<bool>,
     /// Notes the document has not confirmed. Until then nobody knows where the text is.
     open_notes: Cell<u32>,
     asked: Cell<Asked>,
@@ -318,20 +320,26 @@ impl Typing {
             Text::None => return,
             // Servo does not tell when the page puts it in by itself.
             Text::Pasted => true,
-            Text::Typed => key.in_field || prevented || consumed,
+            Text::Typed | Text::Composed => key.in_field || prevented || consumed,
             // It scrolls.
             Text::Space => key.in_field || prevented,
         };
         if !is_text {
             return;
         }
-        if key.noted {
+        // With no field in use a plain key that only the page took can be a shortcut of it.
+        let certain = match key.text {
+            Text::Typed => consumed,
+            Text::Space => false,
+            _ => true,
+        };
+        if key.noted && (self.sure.get() || !certain) {
             self.typed.set(true);
         } else if self.waits(|sent| sent.text == Text::None) {
             // Done as well by now, and told after this one.
             self.lost_text();
         } else {
-            self.took_text(consumed && key.text != Text::Space);
+            self.took_text(certain);
         }
     }
 
@@ -341,11 +349,11 @@ impl Typing {
         self.typed.set(true);
     }
 
-    fn took_text(&self, inserted: bool) {
+    fn took_text(&self, certain: bool) {
         self.typed.set(true);
-        if !self.noted.get() {
+        if !self.noted.get() || certain && !self.sure.get() {
             self.to_note.set(true);
-            self.inserted.set(self.inserted.get() || inserted);
+            self.certain.set(self.certain.get() || certain);
         }
     }
 
@@ -365,7 +373,7 @@ impl Typing {
         self.moved();
         self.to_note.set(false);
         self.lost.set(false);
-        self.inserted.set(false);
+        self.certain.set(false);
         self.open_notes.set(0);
         // Those sent last may have been for this one already.
         let before = self.documents.get();
@@ -383,6 +391,7 @@ impl Typing {
     /// The document began a note. Gives what [`Self::noted`] needs.
     fn notes(&self) -> u32 {
         self.noted.set(!self.waits(|sent| sent.text == Text::None));
+        self.sure.set(self.certain.get());
         self.open_notes.set(self.open_notes.get() + 1);
         self.documents.get()
     }
@@ -418,8 +427,8 @@ impl Typing {
 }
 
 /// typed_text.js, with what it asks: `{ note: true }`, with `lost` when the focus has moved
-/// since and `taken` when only the page did something with the key, or `{ echoed }` for the
-/// answer to a form or not.
+/// since and `taken` when only the page did something with a plain key, or `{ echoed }` for
+/// the answer to a form or not.
 fn typed_text(asks: &str) -> String {
     include_str!("typed_text.js").replace("ASKS", asks)
 }
@@ -427,8 +436,10 @@ fn typed_text(asks: &str) -> String {
 /// What an input event may bring into a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Text {
-    /// A character key that is no shortcut, or what an input method composes.
+    /// A character key that is no shortcut.
     Typed,
+    /// What an input method composes, or made of it.
+    Composed,
     Space,
     /// Cmd+V or Ctrl+V.
     Pasted,
@@ -455,7 +466,7 @@ fn text_of(event: &InputEvent) -> Text {
             }
         }
         InputEvent::Ime(ImeEvent::Composition(composed)) if !composed.data.is_empty() => {
-            Text::Typed
+            Text::Composed
         }
         _ => Text::None,
     }
@@ -1171,10 +1182,14 @@ struct Page {
 impl Page {
     /// Hand `event` to the page.
     fn send(&self, event: InputEvent) -> InputEventId {
+        let text = text_of(&event);
+        self.send_text(event, text)
+    }
+
+    fn send_text(&self, event: InputEvent, text: Text) -> InputEventId {
         if is_press(&event) {
             self.steps.pressed();
         }
-        let text = text_of(&event);
         let moves = moves_focus(&event);
         let id = self.webview.notify_input_event(event);
         if text != Text::None || moves {
@@ -1730,7 +1745,7 @@ impl Engine {
         }
         let typing = page.typing.clone();
         let document = typing.notes();
-        let (lost, taken) = (typing.lost.take(), !typing.inserted.take());
+        let (lost, taken) = (typing.lost.take(), !typing.certain.take());
         let note = typed_text(&format!("{{ note: true, lost: {lost}, taken: {taken} }}"));
         self.evaluate(page.id, note, move |answer| {
             if matches!(answer, Ok(JSValue::Boolean(true))) {
@@ -2417,10 +2432,24 @@ impl Engine {
     }
 
     pub fn input(&self, id: TabId, event: InputEvent) {
+        let text = text_of(&event);
+        self.input_text(id, event, text);
+    }
+
+    /// [`Engine::input`] for the key of a character that an input method composed.
+    pub fn input_composed(&self, id: TabId, event: InputEvent) {
+        let text = match text_of(&event) {
+            Text::Typed => Text::Composed,
+            text => text,
+        };
+        self.input_text(id, event, text);
+    }
+
+    fn input_text(&self, id: TabId, event: InputEvent, text: Text) {
         if let Some(page) = self.page(id) {
             page.input_at.set(Some(std::time::Instant::now()));
             page.frames.set_slow(false);
-            page.send(event);
+            page.send_text(event, text);
             self.note_typing(page);
         }
     }
@@ -2653,7 +2682,7 @@ pub(crate) mod tests {
             (
                 "an input method",
                 composes(servo::CompositionState::Update, "\u{d558}"),
-                Text::Typed,
+                Text::Composed,
             ),
             (
                 "an input method that starts",
@@ -2696,25 +2725,41 @@ pub(crate) mod tests {
             typing.sent(key, text);
             typing.handled(key, prevented, consumed);
         };
-        // Without a field in use only what the page takes is text.
-        for (text, prevented, consumed, is_text) in [
-            (Text::Typed, false, false, false),
-            (Text::Typed, false, true, true),
-            (Text::Typed, true, false, true),
+        // Without a field in use only what the page takes is text. A plain key that it takes
+        // for itself can be a shortcut.
+        for (text, prevented, consumed, is_text, certain) in [
+            (Text::Typed, false, false, false, false),
+            (Text::Typed, false, true, true, true),
+            (Text::Typed, true, false, true, false),
+            (Text::Composed, false, false, false, false),
+            (Text::Composed, true, false, true, true),
             // Pasted by the page itself, which Servo does not tell.
-            (Text::Pasted, false, false, true),
-            (Text::Pasted, false, true, true),
+            (Text::Pasted, false, false, true, true),
+            (Text::Pasted, false, true, true, true),
             // It scrolls, unless the page draws it.
-            (Text::Space, false, true, false),
-            (Text::Space, true, false, true),
-            (Text::None, true, true, false),
+            (Text::Space, false, true, false, false),
+            (Text::Space, true, false, true, false),
+            (Text::None, true, true, false, false),
         ] {
             let typing = Typing::default();
             types(&typing, text, prevented, consumed);
             let holds = (typing.holds_text(), typing.to_note.get());
             assert_eq!(holds, (is_text, is_text), "{text:?} {prevented} {consumed}");
-            // Servo has put it in, or only the page did something with it.
-            assert_eq!(typing.inserted.get(), is_text && consumed, "{text:?}");
+            assert_eq!(typing.certain.get(), certain, "{text:?} {prevented}");
+        }
+
+        // A paste where the document has taken a letter for a shortcut is noted anew, once.
+        let typing = Typing::default();
+        types(&typing, Text::Typed, true, false);
+        for (text, notes) in [
+            (Text::Typed, false),
+            (Text::Pasted, true),
+            (Text::Pasted, false),
+        ] {
+            typing.to_note.take();
+            typing.noted(typing.notes());
+            types(&typing, text, true, false);
+            assert_eq!(typing.to_note.get(), notes, "{text:?}");
         }
 
         // The document notes where the text goes: once, until the focus may be elsewhere.
@@ -3505,14 +3550,15 @@ pub(crate) mod tests {
         };
         // The page takes a key with its next frame. Without a field in use it is a shortcut,
         // and has to be over before a field gets the focus, or it goes there.
-        let press = |page: &mut Headless| {
-            page.engine.tool_input(page.tab, letter().into());
+        let send = |page: &mut Headless, keys: Vec<InputEvent>| {
+            page.engine.tool_input(page.tab, keys);
             let handled = |page: &Headless| {
                 let key = page.engine.webview_u64(page.tab)?;
                 Some(!page.engine.page_loads.get(key)?.input_waits)
             };
             assert!(page.spin(|page| handled(page) == Some(true)), "key lost");
         };
+        let press = |page: &mut Headless| send(page, letter().into());
         let field_focused = |page: &Headless| {
             let shown = page.engine.page(page.tab);
             shown.is_some_and(|shown| shown.typing.field.get().is_some())
@@ -3668,6 +3714,44 @@ pub(crate) mod tests {
         page.evaluate("document.getElementById('one').remove()");
         touched(page);
         assert!(still_typed(page), "the form has the text still");
+        page.engine.close(page.tab);
+
+        // A board draws what is pasted, and takes the letters as its shortcuts.
+        const BOARD: &str = "<!doctype html><title>Board</title><input id=q><script>\
+            addEventListener('keydown', (key) => key.metaKey || key.preventDefault());\
+            addEventListener('paste', (paste) => paste.preventDefault());\
+            window.first = 'loaded'</script>";
+        let board = |page: &mut Headless| {
+            page.open(BOARD);
+            assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        };
+        let paste = |page: &mut Headless| {
+            let key = |state| key_event(state, Key::Character("v".into()), Modifiers::META);
+            send(page, vec![key(KeyState::Down), key(KeyState::Up)]);
+        };
+        board(page);
+        focus(page);
+        paste(page);
+        page.evaluate("document.getElementById('q').value = 'pasted'");
+        assert!(still_typed(page));
+        page.evaluate("document.getElementById('q').value = ''");
+        touched(page);
+        assert!(!still_typed(page), "a paste into a field is somewhere else");
+        page.evaluate("document.activeElement.blur()");
+        assert!(page.spin(|page| !field_focused(page)));
+        press(page);
+        assert!(!still_typed(page), "a shortcut of the board counted");
+        paste(page);
+        assert!(still_typed(page), "what the board draws is not known");
+        page.engine.close(page.tab);
+        // The same with what an input method made.
+        board(page);
+        press(page);
+        assert!(!still_typed(page));
+        let steps = crate::shell::page::plan_commit(false, &mut None, "\u{d55c}");
+        crate::shell::page::run_ime(&page.engine, page.tab, steps);
+        assert!(page.spin(|page| !page.engine.page(page.tab).unwrap().typing.waits(|_| true)));
+        assert!(still_typed(page), "a word on the board is not known");
         page.engine.close(page.tab);
     }
 
@@ -4990,6 +5074,7 @@ pub(crate) mod tests {
         a_certificate_nobody_vouches_for_is_taken_on_this_computer_only(&mut page);
         a_texture_upload_reads_only_its_bytes_from_the_offset(&mut page);
         crate::shell::find::tests::finds_text_on_a_page(&mut page);
+        crate::shell::page::tests::a_function_key_has_its_name_and_types_nothing(&mut page);
         crate::shell::page::tests::hangul_goes_to_the_tab_it_was_typed_in(&mut page);
         crate::app::tests::a_tab_that_wakes_has_its_zoom_and_is_no_new_visit(&mut page);
         crate::page_press_tests::presses_and_keys_of_an_agent(&mut page);

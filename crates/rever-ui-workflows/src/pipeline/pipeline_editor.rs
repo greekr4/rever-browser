@@ -455,7 +455,7 @@ impl PipelineEditor {
     }
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
-        let nodes = match resolve_pipeline(&self.data.nodes, &self.data.vars) {
+        let nodes = match resolve_pipeline(&self.data.nodes, &self.data.vars, self.lang) {
             _ if !self.kept.unread().is_empty() => Err(unread_run(&self.kept, self.lang)),
             Ok(nodes) if nodes.is_empty() => Err(self.lang.t("pipeline.empty").to_owned()),
             other => other,

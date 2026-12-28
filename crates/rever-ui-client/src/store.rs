@@ -1,7 +1,7 @@
 //! The shelf as the panel holds it: the sites, which one is picked, and which captured
 //! calls were already taken in. The host keeps it in an entity that outlives the views.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rever_api_export::capture::{captured_call, is_listed_call, stream_messages};
@@ -21,6 +21,10 @@ pub struct ClientStore {
     shelf: Shelf,
     /// Where the shelf is kept. `None` keeps it in memory only.
     files: Option<ShelfFiles>,
+    /// The base URLs of the sites that changed since their file was written.
+    waiting: BTreeSet<String>,
+    /// One of them changed since the last try to write them.
+    waits: bool,
     /// The API calls of the capture that were taken in, by request id.
     seen: HashSet<String>,
     /// What was read of the messages of each socket and stream of the capture that has a
@@ -138,8 +142,24 @@ impl ClientStore {
         self.endpoint = None;
     }
 
+    /// Whether the calls of a site are not written yet. The owner of the store calls
+    /// [`write_waiting`](Self::write_waiting) then: soon, and when the app ends.
+    pub fn waits(&self) -> bool {
+        self.waits
+    }
+
+    /// Writes the sites that wait. One that cannot be written is tried again with the next.
+    pub fn write_waiting(&mut self) {
+        self.waits = false;
+        for base_url in self.waiting.clone() {
+            if let Err(error) = self.write(&base_url) {
+                eprintln!("rever: the shelf of {base_url} was not saved: {error}");
+            }
+        }
+    }
+
     /// Writes the site's file, or deletes it when the shelf no longer has the site.
-    fn write(&self, base_url: &str) -> Result<(), String> {
+    fn write(&mut self, base_url: &str) -> Result<(), String> {
         let Some(files) = &self.files else {
             return Ok(());
         };
@@ -147,7 +167,22 @@ impl ClientStore {
             Some(site) => files.save(site),
             None => files.remove(base_url),
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        self.waiting.remove(base_url);
+        Ok(())
+    }
+
+    /// Writes the sites `changed`, also behind one that cannot be written: that one waits for
+    /// the next [`write_waiting`](Self::write_waiting). Answers the first error.
+    fn write_changed(&mut self, changed: Vec<String>) -> Result<(), String> {
+        let mut written = Ok(());
+        for base_url in changed {
+            if let Err(error) = self.write(&base_url) {
+                self.waiting.insert(base_url);
+                written = written.and(Err(error));
+            }
+        }
+        written
     }
 
     /// Keeps `request` with its header and body values in the site of its URL and
@@ -171,12 +206,31 @@ impl ClientStore {
         Ok(id)
     }
 
+    /// Write the ids of the endpoints that `fold` knows as such, by the site, the method and the
+    /// path: two calls with another code each are one endpoint.
+    pub fn fold_by(
+        &mut self,
+        fold: impl Fn(&str, &str, &str) -> Option<String>,
+    ) -> Result<(), String> {
+        let changed = self.shelf.fold_by(fold);
+        self.write_changed(changed)
+    }
+
+    /// Take out the endpoints that are `gone`: a scan put them there, and they are files of the site.
+    pub fn forget(
+        &mut self,
+        gone: impl Fn(&str, &rever_cli_spec::shelf::ShelfEndpoint) -> bool,
+    ) -> Result<(), String> {
+        let changed = self.shelf.forget(gone);
+        self.write_changed(changed)
+    }
+
     /// Deletes a saved request, from the file too.
     pub fn remove_saved(&mut self, base_url: &str, id: &str) -> Result<(), String> {
         if !self.shelf.remove_saved(base_url, id) {
             return Ok(());
         }
-        self.write(base_url)
+        self.write_changed(vec![base_url.to_owned()])
     }
 
     /// The API calls of the capture this store has not handed out before.
@@ -236,9 +290,10 @@ impl ClientStore {
         news
     }
 
-    /// Takes the capture's new API calls and messages in and writes the sites that
-    /// changed. A call counts once it has an answer, a socket and a stream once it was
-    /// sent. True when the shelf changed.
+    /// Takes the capture's new API calls and messages in. The sites that changed wait for
+    /// [`write_waiting`](Self::write_waiting): a page can call its API many times a second,
+    /// and each write is the whole file of its site. A call counts once it has an answer, a
+    /// socket and a stream once it was sent. True when the shelf changed.
     pub fn ingest(&mut self, traffic: &Mutex<TrafficStore>, now: u64) -> bool {
         let (snapshot, frames) = {
             let Ok(traffic) = traffic.lock() else {
@@ -277,20 +332,13 @@ impl ClientStore {
                 change.changed.push(site.to_owned());
             }
         }
-        if let Some(files) = &self.files {
-            for base_url in &change.removed {
-                if let Err(error) = files.remove(base_url) {
-                    eprintln!("rever: the shelf file of {base_url} was not removed: {error}");
-                }
-            }
-            // One small file per changed site and refresh, not per call.
-            for site in change.changed.iter().filter_map(|url| self.shelf.site(url)) {
-                if let Err(error) = files.save(site) {
-                    eprintln!("rever: the shelf of {} was not saved: {error}", site.title);
-                }
-            }
+        let changed = !change.changed.is_empty() || !change.removed.is_empty();
+        if self.files.is_some() {
+            self.waits |= changed;
+            self.waiting.extend(change.changed);
+            self.waiting.extend(change.removed);
         }
-        !change.changed.is_empty() || !change.removed.is_empty()
+        changed
     }
 }
 
@@ -655,6 +703,7 @@ pub(crate) mod tests {
         )]);
         let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
         store.ingest(&traffic, 5_000);
+        store.write_waiting();
         // Before a save the file holds the structure only.
         let file = dir.join("https_api.test.json");
         assert!(!std::fs::read_to_string(&file).unwrap().contains("t0ken"));
@@ -736,6 +785,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_removed_request_that_is_still_on_the_disk_goes_with_the_next_write() {
+        let dir = temp_dir("removed-later");
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        let ids = ["https://a.test/gone", "https://a.test/stay"]
+            .map(|url| store.save_request(request(url), 6_000).unwrap());
+        // Nothing can be written for a while.
+        std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        assert!(store.remove_saved("https://a.test", &ids[0]).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(dir.with_extension("away"), &dir).unwrap();
+
+        store.write_waiting();
+        let sites = ShelfFiles::new(&dir).load();
+        let left: Vec<&str> = sites[0]
+            .saved
+            .iter()
+            .map(|saved| saved.id.as_str())
+            .collect();
+        assert_eq!(left, [ids[1].as_str()]);
+    }
+
+    #[test]
     fn picking_a_saved_request_drops_the_picked_endpoint_and_the_other_way_round() {
         let traffic = capture(vec![answered(
             "1",
@@ -755,6 +827,92 @@ pub(crate) mod tests {
         assert!(store.selected_saved().is_none());
     }
 
+    /// A page that asks its API every second.
+    #[test]
+    fn the_calls_of_a_page_that_polls_wait_for_one_write() {
+        let dir = temp_dir("polls");
+        let file = dir.join("https_api.test.json");
+        let traffic = capture(Vec::new());
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        let poll = |store: &mut ClientStore, id: usize| {
+            let id = id.to_string();
+            let call = answered(&id, "GET", "https://api.test/news", "XHR");
+            traffic.lock().unwrap().upsert(call, 1_000);
+            assert!(store.ingest(&traffic, 5_000));
+        };
+        let calls_on_disk = || {
+            let sites = ShelfFiles::new(&dir).load();
+            sites.first().map(|site| site.endpoints[0].calls)
+        };
+        assert!(!store.waits());
+        for id in 0..100 {
+            poll(&mut store, id);
+        }
+        assert!(store.waits() && !file.exists());
+        store.write_waiting();
+        assert!(!store.waits());
+        assert_eq!(calls_on_disk(), Some(100));
+
+        // What the user saves is written at once, with the calls that wait.
+        poll(&mut store, 100);
+        store
+            .save_request(request("https://api.test/x"), 6_000)
+            .unwrap();
+        assert_eq!(calls_on_disk(), Some(101));
+        assert!(store.waiting.is_empty());
+
+        // What cannot be written now is written the next time.
+        poll(&mut store, 101);
+        std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        store.write_waiting();
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(dir.with_extension("away"), &dir).unwrap();
+        assert_eq!(calls_on_disk(), Some(101));
+        store.write_waiting();
+        assert_eq!(calls_on_disk(), Some(102));
+
+        // A site that is gone when its turn comes loses its file.
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        store.waiting.insert("https://api.test".to_owned());
+        store.shelf = Shelf::default();
+        store.write_waiting();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn what_was_forgotten_or_folded_and_not_written_waits_for_the_next_write() {
+        let dir = temp_dir("folds");
+        let urls = [
+            "https://a.test/gone",
+            "https://a.test/stay",
+            "https://b.test/gone",
+            "https://b.test/shop/blue",
+            "https://c.test/shop/blue",
+        ];
+        let calls = urls.iter().enumerate();
+        let calls = calls.map(|(at, url)| answered(&at.to_string(), "GET", url, "XHR"));
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        store.ingest(&capture(calls.collect()), 5_000);
+        store.write_waiting();
+        // Nothing can be written for a while. Each of both has a site of its own.
+        std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let forgotten = store.forget(|_, endpoint| endpoint.command.path == "/gone");
+        let item = |path: &str| (path == "/shop/blue").then(|| "/shop/:id".to_owned());
+        let folded = store.fold_by(|_, _, path| item(path));
+        assert!(forgotten.is_err() && folded.is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(dir.with_extension("away"), &dir).unwrap();
+
+        store.write_waiting();
+        let sites = ShelfFiles::new(&dir).load();
+        let endpoints = sites.iter().flat_map(|site| &site.endpoints);
+        let mut paths: Vec<&str> = endpoints.map(|e| e.command.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/shop/{id0}", "/shop/{id0}", "/stay"]);
+    }
+
     #[test]
     fn shelf_comes_back_from_disk_and_new_calls_add_to_it() {
         let dir =
@@ -766,7 +924,9 @@ pub(crate) mod tests {
             "https://api.test/users/1",
             "XHR",
         )]);
-        ClientStore::new(Some(ShelfFiles::new(&dir))).ingest(&traffic, 5_000);
+        let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));
+        store.ingest(&traffic, 5_000);
+        store.write_waiting();
 
         // The next run: the capture is empty and its request ids start over.
         let mut store = ClientStore::new(Some(ShelfFiles::new(&dir)));

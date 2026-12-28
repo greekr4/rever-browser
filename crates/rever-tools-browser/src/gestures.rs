@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::action_marks::{ActionMark, ActionMarks, MarkKind};
-use crate::cdp_eval::fire;
+use crate::cdp_eval::{eval_in_page, fire};
 use crate::enter_key::{By, enter_refusal};
 use crate::human_input::{
     HumanInput, Mouse, Point, Pointer, TabHold, TabKey, outside_typing_limit, selected_tab,
@@ -195,6 +195,29 @@ pub(crate) async fn click_ref_in(
     Ok((described(&entry), held.done()))
 }
 
+/// Press a ref of a background tab from script with the right button (`right`), or stay on it for a
+/// moment (`hold`).
+pub(crate) async fn press_ref_in(
+    ctx: &ToolContext,
+    tab: &Tab,
+    r: &str,
+    how: &str,
+) -> Result<(String, Before), String> {
+    const PRESS: &str = include_str!("press_ref.js");
+    let held = hold_tab(ctx, Some(tab.key)).await?;
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
+    let entry = entry_of(&snapshotter, r)?;
+    mark(ctx, tab, &snapshotter, r, MarkKind::Click, &entry).await;
+    let (r, how) = (Value::from(r), Value::from(how));
+    let pressed = eval_in_page(tab.browser.as_ref(), &format!("({PRESS})({r}, {how})")).await?;
+    if pressed != Value::Bool(true) {
+        return Err(format!(
+            "{r} is not on the page any more. Call browser_snapshot."
+        ));
+    }
+    Ok((described(&entry), held.done()))
+}
+
 /// A press or a key from script: down in one call and up in the next one.
 async fn both_halves(
     tab: &Tab,
@@ -209,6 +232,21 @@ async fn both_halves(
         Err(error) if ENGINE_BUSY.contains(&error.as_str()) => Ok(()),
         done => done.map(drop),
     }
+}
+
+/// Move the pointer onto a ref of a background tab from script. Returns what it is on.
+pub(crate) async fn hover_ref_in(
+    ctx: &ToolContext,
+    tab: &Tab,
+    r: &str,
+) -> Result<(String, Before), String> {
+    let held = hold_tab(ctx, Some(tab.key)).await?;
+    let snapshotter = snapshotter_for(ctx, Some(tab.number));
+    let entry = entry_of(&snapshotter, r)?;
+    snapshotter
+        .act_on_ref(tab.browser.as_ref(), r, RefAction::Hover)
+        .await?;
+    Ok((described(&entry), held.done()))
 }
 
 /// What [`type_ref_in`] did.
@@ -978,11 +1016,6 @@ async fn pick_files(
 }
 
 /// The page's address, or nothing when it cannot be read.
-pub(crate) async fn page_url(ctx: &ToolContext) -> String {
-    page_url_in(ctx.browser.as_ref()).await
-}
-
-/// [`page_url`] through a tab's own handle.
 pub(crate) async fn page_url_in(browser: &dyn Browser) -> String {
     match browser.evaluate("location.href").await {
         Ok(Value::String(url)) => url,
@@ -1000,12 +1033,8 @@ pub(crate) async fn page_url_in(browser: &dyn Browser) -> String {
 /// move past either end and to name the destination. A page only knows how long
 /// its history is, not where in it it stands, so the one case refused here is a
 /// history of a single entry; the caller reads the address once the move settled.
-pub(crate) async fn navigate_history(ctx: &ToolContext, direction: &str) -> Result<(), String> {
-    navigate_history_in(ctx.browser.as_ref(), direction).await
-}
-
-/// [`navigate_history`] through a tab's own handle: a background tab moves without
-/// being selected.
+///
+/// Through a tab's own handle a background tab moves without being selected.
 pub(crate) async fn navigate_history_in(
     browser: &dyn Browser,
     direction: &str,
@@ -1048,6 +1077,8 @@ pub(crate) struct Settle {
     pub idle_ms: u64,
     pub timeout_ms: u64,
     pub min_wait_ms: u64,
+    /// How old a request may be that is waited for.
+    pub lookback_ms: u64,
 }
 
 impl Default for Settle {
@@ -1056,6 +1087,7 @@ impl Default for Settle {
             idle_ms: 500,
             timeout_ms: 1500,
             min_wait_ms: 250,
+            lookback_ms: IN_FLIGHT_LOOKBACK_MS,
         }
     }
 }
@@ -1069,20 +1101,16 @@ const IN_FLIGHT_LOOKBACK_MS: u64 = 10_000;
 ///
 /// The TypeScript counted in-flight requests from debugger events. Here the
 /// count is read off the traffic store: a recent request without a completion
-/// time is still in flight.
-pub(crate) async fn wait_for_settle(ctx: &ToolContext, opts: Settle) {
-    wait_for_settle_in(ctx, opts, None).await;
-}
-
-/// [`wait_for_settle`] counting only the requests of the tab with this webview id.
+/// time is still in flight. With `tab_id` only the requests of the tab with this
+/// webview id count.
 pub(crate) async fn wait_for_settle_in(ctx: &ToolContext, opts: Settle, tab_id: Option<u64>) {
-    sleep_ms(opts.min_wait_ms as f64).await;
     let filter = ListFilter {
         tab_id,
-        since: Some(now_ms().saturating_sub(IN_FLIGHT_LOOKBACK_MS)),
+        since: Some(now_ms().saturating_sub(opts.lookback_ms)),
         limit: Some(500),
         ..ListFilter::default()
     };
+    sleep_ms(opts.min_wait_ms as f64).await;
     let in_flight = || {
         let traffic = lock(&ctx.traffic);
         let recent = traffic.list(&filter);
@@ -2044,7 +2072,7 @@ mod tests {
     async fn history_nav_refuses_with_single_entry_else_moves_in_direction() {
         let (browser, ctx) = context(FakeBrowser::answering([Ok(json!(1))]));
         assert_eq!(
-            navigate_history(&ctx, "back").await,
+            navigate_history_in(ctx.browser.as_ref(), "back").await,
             Err("nothing to go back to — at entry 1 of 1".to_owned())
         );
         assert_eq!(browser.calls(), ["evaluate:history.length"]);
@@ -2054,8 +2082,12 @@ mod tests {
             // An unreadable length does not stop the move.
             Err("blocked".to_owned()),
         ]));
-        navigate_history(&ctx, "back").await.unwrap();
-        navigate_history(&ctx, "forward").await.unwrap();
+        navigate_history_in(ctx.browser.as_ref(), "back")
+            .await
+            .unwrap();
+        navigate_history_in(ctx.browser.as_ref(), "forward")
+            .await
+            .unwrap();
         assert_eq!(
             browser.calls(),
             [
@@ -2074,9 +2106,9 @@ mod tests {
             Ok(json!(null)),
             Err("gone".to_owned()),
         ]));
-        assert_eq!(page_url(&ctx).await, "https://a.test/x");
-        assert_eq!(page_url(&ctx).await, "");
-        assert_eq!(page_url(&ctx).await, "");
+        assert_eq!(page_url_in(ctx.browser.as_ref()).await, "https://a.test/x");
+        assert_eq!(page_url_in(ctx.browser.as_ref()).await, "");
+        assert_eq!(page_url_in(ctx.browser.as_ref()).await, "");
     }
 
     fn request(ctx: &ToolContext, id: &str, started_at: u64, completed_at: Option<u64>) {
@@ -2098,7 +2130,7 @@ mod tests {
         request(&ctx, "stream", now_ms() - 60_000, None);
 
         let started = Instant::now();
-        wait_for_settle(&ctx, Settle::default()).await;
+        wait_for_settle_in(&ctx, Settle::default(), None).await;
         // 250ms, then quiet for 500ms seen at a 60ms poll.
         assert_eq!(started.elapsed().as_millis(), 250 + 540);
 
@@ -2106,9 +2138,9 @@ mod tests {
         let opts = Settle {
             idle_ms: 300,
             timeout_ms: 3000,
-            min_wait_ms: 250,
+            ..Settle::default()
         };
-        wait_for_settle(&ctx, opts).await;
+        wait_for_settle_in(&ctx, opts, None).await;
         assert_eq!(started.elapsed().as_millis(), 250 + 300);
     }
 
@@ -2117,8 +2149,21 @@ mod tests {
         let (_, ctx) = context(FakeBrowser::new());
         request(&ctx, "pending", now_ms(), None);
         let started = Instant::now();
-        wait_for_settle(&ctx, Settle::default()).await;
+        wait_for_settle_in(&ctx, Settle::default(), None).await;
         // 250ms, then 25 polls of 60ms reach the 1500ms limit.
         assert_eq!(started.elapsed().as_millis(), 250 + 1500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_does_not_wait_for_what_an_earlier_press_left_open() {
+        let (_, ctx) = context(FakeBrowser::new());
+        request(&ctx, "open", now_ms() - 2_000, None);
+        let started = Instant::now();
+        let opts = Settle {
+            lookback_ms: 500,
+            ..Settle::default()
+        };
+        wait_for_settle_in(&ctx, opts, None).await;
+        assert_eq!(started.elapsed().as_millis(), 250 + 540);
     }
 }

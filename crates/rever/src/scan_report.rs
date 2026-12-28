@@ -8,13 +8,19 @@
 //! servers serve.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{UnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
+use rever_analysis::endpoint_template::{fold_item_codes, fold_placeholders, template_path};
 use rever_analysis::endpoints::site_of;
-use rever_analysis::source_scan::{ID, SourceFindings, SourceSecret, UNKNOWN_METHOD, scan_sources};
+use rever_analysis::operation::Operations;
+use rever_analysis::source_scan::{
+    ID, Pages, SeenCall, SourceEndpoint, SourceFindings, SourceSecret, UNKNOWN_METHOD,
+    client_calls, declared_routes, joined_calls, markup_calls, named_operations, opened_files,
+    pair_calls, scan_sources, sister_calls, table_calls, worded_calls, wrapped_calls,
+};
 use rever_api_export::bundle::{ApiBundle, Auth, SentWith, credentials_sent, swept};
 use rever_cli_spec::cli_spec::{CliData, Record, describe_cli, looks_like_value};
 use rever_cli_spec::shelf::{MAX_ENDPOINTS, ShelfEndpoint, ShelfSite};
@@ -29,6 +35,7 @@ pub(crate) use rever_core::traffic::hidden_report_endpoint as hidden_endpoint;
 use rever_core::traffic::{ListFilter, TrafficStore};
 use rever_core::traffic::{StoredRequest, only_missing};
 use rever_scan_report::{EndpointRow, ReportInput, ReportKind, ReportMeta};
+use rever_tools_browser::explore_ledger::Unpressed;
 use rever_tools_redteam::findings::Finding;
 use rever_ui_apimap::api_map_panel::{ApiEndpoint, host_of};
 
@@ -124,6 +131,7 @@ pub(crate) fn report_input(
                 statuses: ep.statuses.clone(),
                 shelf,
                 summary: None,
+                named_in: None,
                 earlier_session: false,
                 framework: false,
                 params: Vec::new(),
@@ -229,6 +237,7 @@ fn shelf_rows(shelf: &[ShelfSite], target: &str) -> Vec<EndpointRow> {
         statuses: Some(e.last_status).filter(|s| *s > 0).into_iter().collect(),
         shelf: Some(e.clone()),
         summary: None,
+        named_in: None,
         earlier_session: false,
         framework: false,
         params: Vec::new(),
@@ -442,9 +451,218 @@ pub(crate) struct SiteCalls {
     site_keys: HashSet<u64>,
     /// Per origin of another domain, hashes of the credential values its calls carried.
     other_keys: std::collections::HashMap<String, HashSet<u64>>,
+    /// What the answered calls did at an address that takes many operations.
+    pub(crate) operations: Operations,
+    /// The answered requests that [`Self::note_file`] had.
+    files_read: HashSet<String>,
+    /// The folders that scripts came from, each with its origin.
+    script_folders: HashSet<(String, String)>,
+    /// The queries that scripts were asked for with, each with its origin: the version of a build.
+    script_queries: HashSet<(String, String)>,
+    /// The files with data that were asked for as a file is and served as one ([`served_as_file`]),
+    /// by origin and path, with the hash of what they hold and the query that a script has to have
+    /// too. `None` for one that had parameters, changed or came like the answer of a program.
+    data_files: std::collections::HashMap<(String, String), Option<(u64, String)>>,
+    /// What the scan fetched itself, by origin and path, and how often ([`Self::fetched`]).
+    fetched: std::collections::HashMap<(String, String), usize>,
+    /// How often scripts asked for each address, those of the scan among them.
+    asked: std::collections::HashMap<(String, String), usize>,
+    /// The calls of the site that an earlier session saw: method, origin and path. A sign in is
+    /// often one.
+    pub(crate) earlier: Vec<(String, String, String)>,
+}
+
+/// The endings of files that a page offers to take home.
+const OFFERED: [&str; 5] = [".csv", ".pdf", ".tsv", ".xlsx", ".zip"];
+
+/// The folder of a path: `/ui/screens/` of `/ui/screens/a.js`.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map_or("", |(folder, _)| &path[..=folder.len()])
+}
+
+/// Whether the server sent the answer of `row` the way it sends a file: with the time the file was
+/// changed, or for a cache to keep. A program that writes an answer for somebody says neither, or
+/// it says that nobody else may have it.
+///
+/// Markup that a cache may keep for a while can be either. It is a file of the build when a script
+/// was asked for with the same version, so `Some` has the query that a script needs too, and
+/// nothing where the answer says enough. Data with a version stays an answer.
+fn served_as_file(row: &StoredRequest) -> Option<&str> {
+    let header = |wanted: &str| {
+        let mut headers = row.response_headers.iter().flatten();
+        let found = headers.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+        found.map(|(_, value)| value.to_ascii_lowercase())
+    };
+    let cache = header("cache-control").unwrap_or_default();
+    let own = ["private", "no-store", "no-cache"];
+    if header("set-cookie").is_some() || own.iter().any(|word| cache.contains(word)) {
+        return None;
+    }
+    if header("last-modified").is_some() || cache.contains("immutable") {
+        return Some("");
+    }
+    let kept = cache.contains("max-age=") && !cache.contains("max-age=0");
+    let markup = row.response_body.as_deref()?.trim_start().starts_with('<');
+    let (_, query) = row.url.split_once('?')?;
+    (kept && markup && !query.is_empty()).then_some(query)
 }
 
 impl SiteCalls {
+    /// Keep what the answered `row` says about the files of the site ([`Self::is_file`]).
+    fn note_file(&mut self, row: &StoredRequest) {
+        if is_script_file(row) {
+            if let Ok(url) = url::Url::parse(&row.url) {
+                let origin = url.origin().ascii_serialization();
+                let query = url.query().unwrap_or_default().to_owned();
+                self.script_queries.insert((origin.clone(), query));
+                self.script_folders
+                    .insert((origin, folder_of(url.path()).to_owned()));
+            }
+            return;
+        }
+        let Some((origin, path)) = rever_analysis::endpoints::endpoint_parts(row) else {
+            return;
+        };
+        let name = path.to_ascii_lowercase();
+        let data = [".json", ".txt", ".xml", ".html", ".htm"];
+        let mut data = data.iter().chain(&OFFERED);
+        // The browser has what a 304 stands for.
+        if !data.any(|ending| name.ends_with(ending)) || row.status == Some(304) {
+            return;
+        }
+        // A number or a time behind it only keeps the browser from taking an old one.
+        let fresh = |value: &str| value.len() > 3 && value.bytes().all(|b| b.is_ascii_digit());
+        let query = url::Url::parse(&row.url).ok();
+        let query = query.is_some_and(|url| url.query_pairs().any(|(_, value)| !fresh(&value)));
+        let plain = row.method.eq_ignore_ascii_case("GET")
+            && !query
+            && row.status.is_none_or(|status| status == 200);
+        let body = Some(row.response_body.as_deref().unwrap_or_default());
+        let holds = body.map(|body| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            body.hash(&mut hasher);
+            hasher.finish()
+        });
+        let file = (origin, path);
+        let proof = served_as_file(row).filter(|_| plain).map(str::to_owned);
+        let now = holds.zip(proof);
+        let known = self.data_files.get(&file);
+        let same = known.is_none_or(|known| known.is_some() && *known == now);
+        self.data_files.insert(file, now.filter(|_| same));
+    }
+
+    /// Whether `file` (its origin and its path) held the same each time and came as a file.
+    fn is_data_file(&self, file: &(String, String)) -> bool {
+        let known = self.data_files.get(file).and_then(Option::as_ref);
+        known.is_some_and(|(_, query)| {
+            let of_script = (file.0.clone(), query.clone());
+            query.is_empty() || self.script_queries.contains(&of_script)
+        })
+    }
+
+    /// The scan fetched `urls` itself, to read them: no page of the site asked for them.
+    pub(crate) fn fetched(&mut self, urls: &[String]) {
+        let places = urls.iter().filter_map(|url| {
+            let url = url::Url::parse(url).ok()?;
+            Some((url.origin().ascii_serialization(), url.path().to_owned()))
+        });
+        for place in places {
+            *self.fetched.entry(place).or_default() += 1;
+        }
+    }
+
+    /// Whether the scan alone fetched `file` (its origin and its path). A page that asked for it as
+    /// well made a call.
+    fn only_fetched(&self, file: &(String, String)) -> bool {
+        let own = self.fetched.get(file).copied().unwrap_or_default();
+        own > 0 && self.asked.get(file).copied().unwrap_or_default() <= own
+    }
+
+    /// Whether the call is no call and only fetched a file of the site: one with data beside
+    /// its scripts, or above them, that holds the same each time and takes no parameters: the
+    /// `default_typedef.xml` of Nexacro, `/locales/en/translation.json` of i18next. Where the
+    /// scripts have a top folder with no call in it, all of it is theirs. A name and a folder prove
+    /// nothing, `/admin/users.json` above `/admin/js/app.js` is a call: the server has to send it as
+    /// it sends files ([`served_as_file`]).
+    pub(crate) fn is_file(&self, method: &str, origin: &str, path: &str) -> bool {
+        let file = (origin.to_owned(), path.to_owned());
+        if method.eq_ignore_ascii_case("GET") && self.only_fetched(&file) {
+            return true;
+        }
+        let folder = folder_of(path);
+        let top = |path: &str| path.split('/').nth(1).unwrap_or_default().to_owned();
+        let calls = || {
+            let called = self.called.get(origin).into_iter().flatten();
+            let mut called = called.filter_map(|call| call.split_once(' '));
+            called.any(|(_, other)| {
+                let file = (origin.to_owned(), other.to_owned());
+                top(other) == top(path) && !self.is_data_file(&file)
+            })
+        };
+        // One to take home is made by a call elsewhere.
+        let name = path.to_ascii_lowercase();
+        let offered = OFFERED.iter().any(|ending| name.ends_with(ending));
+        let beside = |scripts: &str| {
+            scripts.starts_with(folder) || !offered && top(scripts) == top(folder) && !calls()
+        };
+        // `row.4f9a01c2.html`: the build of the scripts made it.
+        let of_build = |part: &str| {
+            let has = |is: fn(&char) -> bool| part.chars().any(|c| is(&c));
+            part.len() > 5 && has(char::is_ascii_digit) && has(char::is_ascii_alphabetic)
+        };
+        let last = name.rsplit('/').next().unwrap_or(&name);
+        let parts: Vec<&str> = last.split('.').collect();
+        let built = parts.len() > 2 && parts[1..parts.len() - 1].iter().any(|part| of_build(part));
+        // `prices-295c4f7b.csv`.
+        let stem = parts.first().copied().unwrap_or_default();
+        let hash = stem.rsplit(['-', '_']).next();
+        let hashed = hash.is_some_and(|hash| {
+            let long = hash.len() > 7 && hash.len() < stem.len();
+            long && of_build(hash) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        method.eq_ignore_ascii_case("GET")
+            && folder.len() > 1
+            && self.is_data_file(&file)
+            && (built && !offered
+                || hashed
+                || self
+                    .script_folders
+                    .iter()
+                    .any(|(of, scripts)| of == origin && beside(scripts)))
+    }
+
+    /// [`Self::is_file`] for a path of the shelf, which has `{id0}` for the names of several files:
+    /// `/static/parts/{id0}.html`.
+    pub(crate) fn is_file_on_shelf(&self, method: &str, base_url: &str, path: &str) -> bool {
+        self.is_file(method, base_url, path)
+            || self.has_only_files(method, &format!("{base_url}{}", fold_placeholders(path)))
+    }
+
+    /// Whether all that was fetched at `url`, where `{id}` stands for any part, are files of the
+    /// site: `/static/parts/{id}`.
+    fn has_only_files(&self, method: &str, url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(&url.replace(ID, "%7Bid%7D")) else {
+            return false;
+        };
+        let origin = parsed.origin().ascii_serialization();
+        let path = parsed.path().replace("%7Bid%7D", ID);
+        let fits = |other: &str| {
+            let (a, b) = (path.split('/'), other.split('/'));
+            let ends = |a: &str, b: &str| a.strip_prefix(ID).is_some_and(|end| b.ends_with(end));
+            a.clone().count() == b.clone().count() && a.zip(b).all(|(a, b)| a == b || ends(a, b))
+        };
+        let of_it = self
+            .data_files
+            .keys()
+            .filter(|(of, other)| *of == origin && fits(other));
+        let mut of_it = of_it.peekable();
+        path.contains(ID)
+            && of_it.peek().is_some()
+            && of_it.all(|(_, other)| self.is_file(method, &origin, other))
+    }
+
     /// Reads the rows of the capture not read before: what the pages of `target`'s
     /// site called, for a scan that started at `since` in the tabs `tabs`.
     /// Returns whether another path or origin entered the scope.
@@ -461,7 +679,19 @@ impl SiteCalls {
         // never comes again.
         let present: HashSet<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
         self.read.retain(|id| present.contains(id.as_str()));
+        self.files_read.retain(|id| present.contains(id.as_str()));
         for row in rows {
+            // Also one that the site asked for before the scan began.
+            if row.completed_at.is_some() && self.files_read.insert(row.request_id.clone()) {
+                self.note_file(row);
+                if row.method.eq_ignore_ascii_case("GET")
+                    && row.resource_type != "Document"
+                    && let Ok(url) = url::Url::parse(&row.url)
+                {
+                    let place = (url.origin().ascii_serialization(), url.path().to_owned());
+                    *self.asked.entry(place).or_default() += 1;
+                }
+            }
             if !self.read.insert(row.request_id.clone()) || !site_call(row, target, since, tabs) {
                 continue;
             }
@@ -608,9 +838,10 @@ pub(crate) fn scope_seen(
 }
 
 pub(crate) fn in_scope(ep: &ApiEndpoint, calls: &SiteCalls, target: &str) -> bool {
-    own_origin(target, &ep.origin)
-        || (same_site(target, &ep.origin) && calls.origin_called(&ep.origin))
-        || calls.called(&ep.method, &ep.origin, &ep.path)
+    !calls.is_file(&ep.method, &ep.origin, &ep.path)
+        && (own_origin(target, &ep.origin)
+            || (same_site(target, &ep.origin) && calls.origin_called(&ep.origin))
+            || calls.called(&ep.method, &ep.origin, &ep.path))
 }
 
 /// Hashes of the credential values `row` sent: an Authorization header, or an API key
@@ -893,6 +1124,7 @@ pub(crate) fn api_report_input(
                     statuses,
                     shelf: Some(e.clone()),
                     summary: None,
+                    named_in: None,
                     earlier_session: host.earlier(e, since),
                     framework: false,
                     params: Vec::new(),
@@ -919,6 +1151,7 @@ pub(crate) fn api_report_input(
         statuses: ep.statuses.clone(),
         shelf: None,
         summary: None,
+        named_in: None,
         earlier_session: false,
         framework: false,
         params: Vec::new(),
@@ -973,7 +1206,10 @@ pub(crate) fn source_rows(
             let whole = size(&response_body) == size(&row.response_body);
             StoredRequest {
                 url: row.url.clone(),
-                resource_type: row.resource_type.clone(),
+                resource_type: match is_script_file(row) {
+                    true => "Script".to_owned(),
+                    false => row.resource_type.clone(),
+                },
                 started_at: row.started_at,
                 request_headers: row.request_headers.clone(),
                 request_post_data,
@@ -989,6 +1225,16 @@ pub(crate) fn source_rows(
             }
         })
         .collect()
+}
+
+/// Whether `row` is a script of the site, also one that the scan fetched itself: a piece of
+/// another one that no page needed.
+pub(crate) fn is_script_file(row: &StoredRequest) -> bool {
+    let path = row.url.split(['?', '#']).next().unwrap_or_default();
+    let code = row.mime_type.as_deref();
+    row.resource_type == "Script"
+        || (path.ends_with(".js") || path.ends_with(".mjs"))
+            && code.is_some_and(|mime| mime.contains("javascript"))
 }
 
 /// The static pass of an API scan over [`source_rows`]: what the target site's
@@ -1019,6 +1265,58 @@ pub(crate) fn api_source(
         .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
         .collect();
     let mut found = guarded(|| scan_sources(&bodies));
+    // What another file completes stands here with its whole address.
+    let mut sent = sent_calls(seen);
+    sent.extend(calls.earlier.iter().map(|(method, origin, path)| SeenCall {
+        method,
+        origin,
+        path,
+    }));
+    let opened = rows.iter().filter(|row| row.resource_type == "Document");
+    let opened = opened.map(|row| row.url.as_str());
+    let mut pages = guarded(|| Pages::of(&bodies, opened));
+    let wrapped = guarded(|| wrapped_calls(&bodies, &sent, &pages));
+    wrapped.moves.iter().for_each(|page| pages.add(page));
+    found
+        .endpoints
+        .retain(|e| !wrapped.written.contains(&e.url));
+    found.endpoints.extend(wrapped.unseen);
+    found.written = wrapped.written;
+    let clients = guarded(|| client_calls(&bodies, &sent));
+    found
+        .endpoints
+        .retain(|e| !clients.written.contains(&e.url));
+    found.written.extend(clients.written);
+    // The routes that the site tells its pages in an answer.
+    let texts: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|row| row.response_body_base64 != Some(true))
+        .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
+        .filter(|(_, body)| !body.trim_start().starts_with('<'))
+        .collect();
+    // What the markup of the pages names, also in parts that nobody ever sees.
+    let markup: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|row| row.resource_type != "Script" && row.response_body_base64 != Some(true))
+        .filter_map(|row| Some((row.url.as_str(), row.response_body.as_deref()?)))
+        .filter(|(_, body)| body.trim_start().starts_with('<'))
+        .collect();
+    found.markup = guarded(|| markup_calls(&markup));
+    found.markup.retain(|e| on_site(&e.url));
+    for route in guarded(|| declared_routes(&texts, &sent)) {
+        let known = |e: &SourceEndpoint| (&e.method, &e.url) == (&route.method, &route.url);
+        // Such a table has the addresses of the pages too.
+        let page = route.method == "GET" && pages.has(url_path(&route.url));
+        if !page && !found.endpoints.iter().any(known) {
+            found.endpoints.push(route);
+        }
+    }
+    found.pages = pages;
+    found.operations = guarded(|| named_operations(&bodies, &calls.operations.called()));
+    found.operations.retain(|e| on_site(&e.url));
+    for e in &mut found.operations {
+        e.url = scrub(&e.url);
+    }
     // The API map's static rule (#217) holds here too: a font, a bundle or a Next.js
     // build path named in a script is no API call.
     found.endpoints.retain(|e| {
@@ -1039,8 +1337,54 @@ pub(crate) fn api_source(
         .filter(|ep| !spelled.contains(bare_path(&ep.path)))
         .cloned()
         .collect();
+    // What a script puts together from names, by what was called: the methods of a generated
+    // client, the lines of a table, the parts that a helper joins.
+    let named = [sister_calls, table_calls, pair_calls, joined_calls];
+    let named = named
+        .iter()
+        .flat_map(|read| guarded(|| read(&bodies, &sent)));
+    let named = named.chain(clients.unseen);
+    // What a word in front of an address stands for can be in any file of the site.
+    let files: Vec<(&str, &str)> = texts.iter().chain(&markup).copied().collect();
+    for call in named.chain(guarded(|| worded_calls(&bodies, &files, &sent))) {
+        let known = |e: &SourceEndpoint| (&e.method, &e.url) == (&call.method, &call.url);
+        if on_site(&call.url) && !found.markup.iter().any(known) {
+            found.markup.push(call);
+        }
+    }
+    let files = guarded(|| opened_files(&bodies)).into_iter();
+    found.markup.extend(files.filter(|file| on_site(&file.url)));
+    // `fetch("/x/list.json?" + query)`: data that is asked for with a query is a call and no file.
+    let asked = |e: &SourceEndpoint| e.url.contains('?') && bare_path(&e.url).ends_with(".json");
+    let asked: Vec<SourceEndpoint> = found.endpoints.extract_if(.., |e| asked(e)).collect();
+    let base = url::Url::parse(&normalize_address(target)).ok();
+    for mut e in asked {
+        let whole = base
+            .as_ref()
+            .and_then(|base| base.join(bare_path(&e.url)).ok());
+        if let Some(whole) = whole {
+            e.url = whole.to_string().replace("%7Bid%7D", ID);
+            found.markup.push(e);
+        }
+    }
+    let base = url::Url::parse(&normalize_address(target)).ok();
+    let base = base.map(|base| base.origin().ascii_serialization());
+    found.endpoints.retain(|e| {
+        let whole = match e.url.starts_with('/') {
+            true => format!("{}{}", base.as_deref().unwrap_or_default(), e.url),
+            false => e.url.clone(),
+        };
+        let whole = whole.split(['?', '#']).next().unwrap_or(&whole);
+        !calls.has_only_files(&e.method, whole)
+    });
     for e in &mut found.endpoints {
+        e.url = without_bare_query(&fold_placeholders(&e.url)).to_owned();
         let seen = if e.url.contains(ID) { &rest } else { seen };
+        e.seen = seen_in(seen, &e.method, &e.url);
+        e.url = scrub(&e.url);
+    }
+    for e in &mut found.markup {
+        e.url = without_bare_query(&e.url).to_owned();
         e.seen = seen_in(seen, &e.method, &e.url);
         e.url = scrub(&e.url);
     }
@@ -1073,9 +1417,247 @@ pub(crate) fn api_source(
     found
 }
 
+/// `url` without a query that says nothing: the whole of it is computed, `/list?${query}`, or its
+/// last name has no value, `/list?size=` for `"/list?size=" + n`.
+fn without_bare_query(url: &str) -> &str {
+    let mut url = url;
+    while let Some((before, last)) = url.rsplit_once(['?', '&']) {
+        let bare = last.is_empty() || last == ID || last.ends_with('=');
+        if !bare || !url.contains('?') {
+            break;
+        }
+        url = before;
+    }
+    url
+}
+
+/// What the traffic has, for the rules that read a script by it.
+pub(crate) fn sent_calls(seen: &[ApiEndpoint]) -> Vec<SeenCall<'_>> {
+    seen.iter()
+        .map(|ep| SeenCall {
+            method: &ep.method,
+            origin: &ep.origin,
+            path: &ep.path,
+        })
+        .collect()
+}
+
+/// The calls that only the scripts of `target` name, for the list of endpoints beside the
+/// rows `listed`: with their method, and below a path the pages `seen` called too, so that
+/// the start of an address is not missing. In the markup of a page an address is whole. `read`
+/// are the calls that the source analyst found in them.
+#[cfg(test)]
+fn named_rows(
+    found: &SourceFindings,
+    target: &str,
+    seen: &[ApiEndpoint],
+    read: &[SourceEndpoint],
+    listed: &[EndpointRow],
+) -> Vec<EndpointRow> {
+    named_and_left_out(found, target, seen, read, listed).0
+}
+
+/// [`named_rows`], and how many names are not in it for each reason.
+pub(crate) fn named_and_left_out(
+    found: &SourceFindings,
+    target: &str,
+    seen: &[ApiEndpoint],
+    read: &[SourceEndpoint],
+    listed: &[EndpointRow],
+) -> (Vec<EndpointRow>, BTreeMap<&'static str, usize>) {
+    let mut left_out: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut leave = |why: &'static str| *left_out.entry(why).or_default() += 1;
+    let plain = |path: &str| -> String {
+        let slot = |part: &str| part.starts_with([':', '{']);
+        let parts = path
+            .split('/')
+            .map(|part| if slot(part) { ":id" } else { part });
+        parts.collect::<Vec<_>>().join("/")
+    };
+    let first = |path: &str| path.split('/').nth(1).unwrap_or_default().to_owned();
+    let site = url::Url::parse(&normalize_address(target)).ok();
+    let mut rows: Vec<EndpointRow> = Vec::new();
+    let scripts = found.endpoints.iter().chain(read).map(|e| (e, false));
+    let whole = found.markup.iter().chain(&found.operations);
+    for (e, whole) in whole.map(|e| (e, true)).chain(scripts) {
+        if e.seen || e.commented {
+            continue;
+        }
+        let unknown = e.method == UNKNOWN_METHOD;
+        if unknown && found.pages.has(url_path(&e.url)) {
+            leave("are addresses of pages");
+            continue;
+        }
+        let Some(url) = site.as_ref().and_then(|site| site.join(&e.url).ok()) else {
+            continue;
+        };
+        let origin = url.origin().ascii_serialization();
+        let path = plain(bare_path(&e.url));
+        // `/gql/${a}/${b}`: nothing of it says what is called.
+        let (holes, words): (Vec<&str>, Vec<&str>) = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .partition(|part| *part == ":id");
+        if holes.len() > 1 && words.len() < 2 {
+            leave("say too little of their address");
+            continue;
+        }
+        // `/api/trpc/` of a client that puts the name of a procedure behind it, as tRPC does.
+        let bare = path.len() > 1 && path.ends_with('/');
+        if bare
+            && seen
+                .iter()
+                .any(|ep| ep.origin == origin && ep.path.starts_with(&path))
+        {
+            leave("are the beginning of other calls");
+            continue;
+        }
+        let mut there = seen.iter().filter(|ep| ep.origin == origin);
+        // `POST /old/list.do` with its method is no part of another address.
+        let program = |part: &&str| rever_core::endpoint_path::names_a_program(part);
+        let whole = whole || !unknown && words.last().is_some_and(program);
+        if !whole && !there.any(|ep| first(&ep.path) == first(&path)) {
+            leave("begin where no page called anything");
+            continue;
+        }
+        let host = host_of(&ApiEndpoint {
+            origin,
+            ..ApiEndpoint::default()
+        });
+        // One whose method the script does not say is listed when nothing has its path.
+        let same = |row: &EndpointRow| {
+            (unknown || row.method.eq_ignore_ascii_case(&e.method))
+                && row.host == host
+                && plain(&row.path) == path
+        };
+        if listed.iter().chain(&rows).any(same) {
+            continue;
+        }
+        rows.push(EndpointRow {
+            host,
+            method: e.method.clone(),
+            path,
+            named_in: Some(rever_scan_report::location(&e.script, e.line)),
+            ..EndpointRow::default()
+        });
+    }
+    (rows, left_out)
+}
+
+/// Take out of `found` the actions of forms that a script took over (`taken`, their method and
+/// their action): it calls something else in their place.
+pub(crate) fn leave_out_taken_forms(found: &mut SourceFindings, taken: &HashSet<(String, String)>) {
+    let place = |url: &str| {
+        let url = url::Url::parse(url).ok()?;
+        let path = template_path(&url.path().replace("%7Bid%7D", ":id"));
+        Some((url.origin().ascii_serialization(), path))
+    };
+    let taken: Vec<_> = taken
+        .iter()
+        .map(|(method, url)| (method, place(url)))
+        .collect();
+    // The line of what only the markup names is 0.
+    found.markup.retain(|e| {
+        let own = (&e.method, place(&e.url));
+        e.line > 0 || e.method == "GET" || !taken.contains(&own)
+    });
+}
+
+/// The addresses that elements of the pages loaded and that are calls of the site: they begin
+/// like the calls `seen` of its scripts, and end like no file. For the list of endpoints beside
+/// the rows `listed`.
+pub(crate) fn load_rows(
+    loads: &std::collections::BTreeMap<(String, String), crate::scan::Loads>,
+    seen: &[ApiEndpoint],
+    listed: &[EndpointRow],
+) -> Vec<EndpointRow> {
+    let first = |path: &str| path.split('/').nth(1).unwrap_or_default().to_owned();
+    let mut rows = Vec::new();
+    for ((origin, path), load) in loads {
+        let host = host_of(&ApiEndpoint {
+            origin: origin.clone(),
+            ..ApiEndpoint::default()
+        });
+        let of_calls = seen
+            .iter()
+            .any(|ep| ep.origin == *origin && first(&ep.path) == first(path));
+        let known = listed
+            .iter()
+            .any(|row| row.host == host && row.method == "GET" && row.path == *path);
+        if of_calls && !known {
+            rows.push(EndpointRow {
+                host,
+                method: "GET".to_owned(),
+                path: path.clone(),
+                calls: load.requests.len(),
+                statuses: load.statuses.iter().copied().collect(),
+                ..EndpointRow::default()
+            });
+        }
+    }
+    rows
+}
+
+/// The `links` (each with its page) that no tab of the scan opened, for the list of endpoints
+/// beside the rows `listed`. `place` says what a link is, with `{page}` for its page. One that
+/// `captured` has was asked for.
+pub(crate) fn link_rows(
+    links: &[(&str, &str)],
+    place: &str,
+    captured: &[StoredRequest],
+    listed: &[EndpointRow],
+) -> Vec<EndpointRow> {
+    // The rows have `:id` or `{id0}` where the address has the name of an item.
+    let slotted = |path: &str| -> String {
+        let slot = |part: &str| part.starts_with([':', '{']);
+        let parts = path
+            .split('/')
+            .map(|part| if slot(part) { ":id" } else { part });
+        parts.collect::<Vec<_>>().join("/")
+    };
+    let mut rows: Vec<EndpointRow> = Vec::new();
+    for (link, page) in links {
+        let Ok(url) = url::Url::parse(link) else {
+            continue;
+        };
+        let host = host_of(&ApiEndpoint {
+            origin: url.origin().ascii_serialization(),
+            ..ApiEndpoint::default()
+        });
+        let fold = |url: &url::Url| {
+            let folded = template_path(url.path());
+            fold_item_codes(&folded).unwrap_or(folded)
+        };
+        let path = fold(&url);
+        let same = |row: &EndpointRow| {
+            row.host == host && row.method == "GET" && slotted(&row.path) == path
+        };
+        if listed.iter().chain(&rows).any(same) {
+            continue;
+        }
+        let asked = captured.iter().filter(|row| {
+            let row_url = url::Url::parse(&row.url);
+            row.method == "GET"
+                && row_url.is_ok_and(|row| row.origin() == url.origin() && fold(&row) == path)
+        });
+        let statuses: Vec<u16> = asked.filter_map(|row| row.status).collect();
+        let named_in = place.replace("{page}", &page_path(page));
+        rows.push(EndpointRow {
+            host,
+            method: "GET".to_owned(),
+            path,
+            calls: statuses.len(),
+            named_in: statuses.is_empty().then_some(named_in),
+            statuses: BTreeSet::from_iter(statuses).into_iter().collect(),
+            ..EndpointRow::default()
+        });
+    }
+    rows
+}
+
 /// What `pass` finds, or nothing when it panics: it reads scripts nobody trusts, and it
 /// runs on the UI thread. That can cost the table of the report, not the app.
-fn guarded(pass: impl FnOnce() -> SourceFindings + UnwindSafe) -> SourceFindings {
+fn guarded<T: Default>(pass: impl FnOnce() -> T + UnwindSafe) -> T {
     catch_unwind(pass).unwrap_or_default()
 }
 
@@ -1179,13 +1761,17 @@ fn bare_path(url: &str) -> &str {
 }
 
 /// Whether the scan saw `method url` in traffic. The query is ignored. An `:id` segment
-/// of the map matches any segment (`:id.json` any with that ending), and so does what the
-/// script computes ([`ID`]) next to the text it spells out. [`UNKNOWN_METHOD`] matches
-/// any method.
+/// of the map matches an id and what the script computes (`:id.json` those with that ending). It
+/// matches no word that the script spells out: one that was called has its own row in the map. An
+/// empty part matches: `/orders/` is the beginning of that call. What the script computes ([`ID`])
+/// matches any text next to what it spells out. [`UNKNOWN_METHOD`] matches any method.
 pub(crate) fn seen_in(seen: &[ApiEndpoint], method: &str, url: &str) -> bool {
     let fits = |theirs: &str, ours: &str| {
         if let Some(ending) = theirs.strip_prefix(":id") {
-            return ours.ends_with(ending);
+            return match ours.is_empty() || ours.starts_with(':') || ours.contains('{') {
+                true => ours.ends_with(ending),
+                false => rever_core::endpoint_path::id_ending(ours) == Some(ending),
+            };
         }
         theirs == ours
             || match (ours.split_once(ID), ours.rsplit_once(ID)) {
@@ -1226,12 +1812,23 @@ pub(crate) fn framework_rows(
         .into_iter()
         .filter(|site| shown(&site.base_url))
         .collect();
+    // The preflight of a call that is listed says nothing: its row has a note of it.
+    let has_call = |origin: &str, method: &str, path: &str| {
+        let asks = |method: &str| method.eq_ignore_ascii_case("OPTIONS");
+        let of_shelf = sites.iter().filter(|site| site.base_url == origin);
+        let mut of_shelf = of_shelf.flat_map(|site| &site.endpoints);
+        let mut of_map = seen.iter().filter(|ep| ep.origin == origin);
+        asks(method)
+            && (of_shelf.any(|e| !asks(&e.command.method) && e.command.path == path)
+                || of_map.any(|ep| !asks(&ep.method) && ep.path == path))
+    };
     let mut rows: Vec<EndpointRow> = sites
         .iter()
         .flat_map(|site| {
             site.endpoints
                 .iter()
                 .filter(|e| hidden_endpoint(e.command.kind, &e.command.method, &e.command.path))
+                .filter(|e| !has_call(&site.base_url, &e.command.method, &e.command.path))
                 .map(|e| EndpointRow {
                     host: site.title.clone(),
                     method: e.command.method.clone(),
@@ -1250,6 +1847,7 @@ pub(crate) fn framework_rows(
             .iter()
             .filter(|ep| {
                 hidden_endpoint(ep.kind, &ep.method, &ep.path)
+                    && !has_call(&ep.origin, &ep.method, &ep.path)
                     && shown(&ep.origin)
                     && joined(&sites, ep).is_none()
             })
@@ -1272,6 +1870,8 @@ pub(crate) fn framework_rows(
 pub(crate) struct LeftOut {
     /// Framework files the scan kept out ([`framework_rows`]).
     pub(crate) hidden: usize,
+    /// Pages that the page limit left out, and that limit.
+    pub(crate) limit: (Vec<String>, Option<u32>),
     /// Pages the scan did not queue, per parent path.
     pub(crate) parents: Vec<(String, usize)>,
     /// Pages the scan did not queue because its page ledger was full.
@@ -1282,6 +1882,48 @@ pub(crate) struct LeftOut {
     pub(crate) hosts: Vec<(String, usize)>,
     /// Pages whose worker stopped at its action backstop, and that backstop.
     pub(crate) unfinished: (usize, u8),
+    /// The jobs for agents that did not begin and the forms, controls and calls they were about:
+    /// since the scan had used its `tokens`, and after agents that found nothing new.
+    pub(crate) unstarted: [(usize, [usize; 3]); 2],
+    pub(crate) tokens: u64,
+    /// Controls nobody pressed: the page, the name and the reason.
+    pub(crate) controls: Vec<(String, String, Unpressed)>,
+}
+
+/// The controls named for one reason at most.
+const CONTROLS_NAMED: usize = 12;
+
+/// One sentence for each reason a control was not pressed for, with the names of some.
+fn unpressed_notes(controls: &[(String, String, Unpressed)], lang: Lang) -> Vec<String> {
+    let reasons = [
+        (Unpressed::ForGood, "apiScan.unpressed.forGood"),
+        (Unpressed::Never, "apiScan.unpressed.never"),
+        (Unpressed::Question, "apiScan.unpressed.question"),
+        (Unpressed::Repeats, "apiScan.unpressed.repeats"),
+        (Unpressed::Left, "apiScan.unpressed.left"),
+        (Unpressed::Judged, "apiScan.unpressed.judged"),
+        (Unpressed::Unsent, "apiScan.unpressed.unsent"),
+    ];
+    let of_reason = |(why, key): (Unpressed, &'static str)| {
+        let these = controls.iter().filter(|control| control.2 == why);
+        let count = these.clone().count();
+        let mut names: Vec<String> = these
+            .take(CONTROLS_NAMED)
+            .map(|(page, name, _)| {
+                let path = url::Url::parse(page).map(|url| url.path().to_owned());
+                let path = path.unwrap_or_else(|_| "/".to_owned());
+                let name = rever_tools_browser::explore_ledger::numbered(name);
+                scrub(&format!("{name} ({path})")).replace('`', "'")
+            })
+            .collect();
+        if count > names.len() {
+            let more = lang.t("apiScan.unpressed.more");
+            names.push(more.replace("{n}", &(count - names.len()).to_string()));
+        }
+        let note = lang.t(key).replace("{n}", &count.to_string());
+        (count > 0).then(|| note.replace("{names}", &names.join(", ")))
+    };
+    reasons.into_iter().filter_map(of_reason).collect()
 }
 
 /// One sentence per thing an API scan's report leaves out, in `lang`: pages per parent,
@@ -1309,6 +1951,16 @@ pub(crate) fn report_notes(
     if left_out.ledger_full > 0 {
         notes.push(t("apiScan.map.leftOutLedger", left_out.ledger_full));
     }
+    // How many they are and what the limit is stands above the report (`ScanRun::notes`).
+    if let (pages @ [_, ..], Some(_)) = (&left_out.limit.0[..], left_out.limit.1) {
+        let named: Vec<String> = pages
+            .iter()
+            .take(CONTROLS_NAMED)
+            .map(|page| path(page))
+            .collect();
+        let note = lang.t("apiScan.map.leftOutLimit");
+        notes.push(note.replace("{pages}", &named.join(", ")));
+    }
     notes.extend(left_out.shapes.iter().map(|(shape, count)| {
         t("apiScan.map.leftOutShape", *count).replace("{shape}", &path(shape))
     }));
@@ -1321,6 +1973,17 @@ pub(crate) fn report_notes(
     if let (unfinished @ 1.., max) = left_out.unfinished {
         notes.push(t("apiScan.map.leftUnfinished", unfinished).replace("{max}", &max.to_string()));
     }
+    let reasons = ["apiScan.map.leftOutTokens", "apiScan.map.leftOutInVain"];
+    for (key, (jobs, [forms, controls, calls])) in reasons.into_iter().zip(left_out.unstarted) {
+        if jobs == 0 {
+            continue;
+        }
+        let note = t(key, jobs).replace("{max}", &left_out.tokens.to_string());
+        let note = note.replace("{forms}", &forms.to_string());
+        let note = note.replace("{controls}", &controls.to_string());
+        notes.push(note.replace("{calls}", &calls.to_string()));
+    }
+    notes.extend(unpressed_notes(&left_out.controls, lang));
     if left_out.hidden > 0 {
         notes.push(t("apiScan.map.hidden", left_out.hidden));
     }
@@ -1403,7 +2066,15 @@ pub(crate) fn api_map_markdown(
             CallKind::Call => String::new(),
             kind => format!(" {kind}"),
         };
-        out.push_str(&format!("\n- `{path}`{kind}\n"));
+        let named = row.named_in.as_ref().map(|place| {
+            let place = rever_scan_report::place_in(&scrub(place), lang).replace('`', "'");
+            format!(
+                ". {}",
+                lang.t("apiScan.map.namedIn").replace("{place}", &place)
+            )
+        });
+        let named = named.unwrap_or_default();
+        out.push_str(&format!("\n- `{path}`{kind}{named}\n"));
     }
     if !hosts.others.is_empty() {
         out.push_str(&format!("\n{}\n\n", lang.t("apiScan.map.others")));
@@ -1716,7 +2387,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_panic_in_the_source_pass_costs_only_its_table() {
-        let found = guarded(|| panic!("a script the pass cannot read"));
+        let found: SourceFindings = guarded(|| panic!("a script the pass cannot read"));
         assert!(found.is_empty());
     }
 
@@ -1958,6 +2629,222 @@ api(`/api/carts/${id}`);"
             started_at: 200,
             response_body: Some(body.to_owned()),
             ..StoredRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_query_that_is_computed_as_a_whole_is_left_out() {
+        for (url, left) in [
+            ("/x/list.json?{id}", "/x/list.json"),
+            ("/x/list.json?", "/x/list.json"),
+            ("/x/{id}", "/x/{id}"),
+            ("/x?page={id}", "/x?page={id}"),
+        ] {
+            assert_eq!(without_bare_query(url), left);
+        }
+    }
+
+    #[test]
+    fn a_query_without_a_value_is_no_part_of_an_address() {
+        for (url, plain) in [
+            ("/sheet/{id}?size=", "/sheet/{id}"),
+            ("/list?{id}", "/list"),
+            ("/list?a={id}&b=", "/list?a={id}"),
+            ("/list?type=1&b=", "/list?type=1"),
+            ("/a&b=", "/a&b="),
+        ] {
+            assert_eq!(without_bare_query(url), plain);
+        }
+    }
+
+    #[test]
+    fn a_json_that_a_script_asks_for_with_a_query_stands_beside_the_calls() {
+        let target = "https://shop.test/";
+        for script in [
+            "const load=q=>fetch(`/data/list.json?${q}`).then(r=>r.json())",
+            "const load=q=>fetch('/data/list.json?'+q).then(r=>r.json())",
+        ] {
+            let rows = [script_in("1", "https://shop.test/app.js", script, 1)];
+            let found = api_source(target, &rows, &[], &SiteCalls::default());
+            let named = named_rows(&found, target, &[], &[], &[]);
+            let paths: Vec<&str> = named.iter().map(|row| row.path.as_str()).collect();
+            assert_eq!(paths, ["/data/list.json"], "{script} {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_an_earlier_session_saw_gets_no_second_beginning() {
+        let target = "https://shop.test/";
+        let script = r#"const r=axios.create({baseURL:"/v3"});
+            const a=()=>r.post("/session",{}),b=()=>r.get("/orders")"#;
+        let rows = [script_in("1", "https://shop.test/app.js", script, 1)];
+        let named = |calls: &SiteCalls| -> Vec<String> {
+            let found = api_source(target, &rows, &[], calls);
+            found.markup.into_iter().map(|e| e.url).collect()
+        };
+        let orders = "https://shop.test/v3/orders".to_owned();
+        let session = "https://shop.test/v3/session".to_owned();
+        let mut calls = SiteCalls::default();
+        assert_eq!(named(&calls), [session, orders.clone()]);
+        let own = ["POST", "https://auth.shop.test", "/v1/session"].map(str::to_owned);
+        let [method, origin, path] = own;
+        calls.earlier.push((method, origin, path));
+        assert_eq!(named(&calls), [orders]);
+    }
+
+    #[test]
+    fn a_file_with_data_beside_the_scripts_is_no_call() {
+        let sent = |url: &str, body: &str, headers: &[(&str, &str)]| StoredRequest {
+            resource_type: "Fetch".to_owned(),
+            status: Some(200),
+            response_headers: Some(
+                headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            ),
+            ..script_in(url, url, body, 1)
+        };
+        const CHANGED: (&str, &str) = ("Last-Modified", "Mon, 10 Feb 2031 08:00:00 GMT");
+        let row = |url: &str, body: &str| sent(url, body, &[CHANGED]);
+        let answer = |headers: &[(&str, &str)]| {
+            let rows = ["defs.xml", "parts/row.4f9a01c2.html", "prices-295c4f7b.csv"];
+            rows.map(|name| {
+                (
+                    vec![sent(&format!("https://b.test/ui/{name}"), "x", headers)],
+                    false,
+                )
+            })
+        };
+        let script = script_in("1", "https://b.test/ui/screens/a.js?v=20310210", "x", 1);
+        // With the version of a build behind it, and a cache that may keep it for a while.
+        let versioned = |name: &str, body: &str, cache: &str| {
+            let url = format!("https://b.test/ui/{name}");
+            vec![sent(&url, body, &[("cache-control", cache)])]
+        };
+        const DAY: &str = "max-age=86400";
+        for (rows, file) in [
+            (vec![row("https://b.test/ui/defs.xml", "<a/>")], true),
+            (
+                vec![
+                    row("https://b.test/ui/defs.xml", "<a/>"),
+                    row("https://b.test/ui/defs.xml", "<b/>"),
+                ],
+                false,
+            ),
+            (vec![row("https://b.test/ui/defs.xml?day=1", "<a/>")], false),
+            (vec![row("https://b.test/data/defs.xml", "<a/>")], false),
+            (vec![row("https://b.test/ui/cfg/x.tdf.xml", "<a/>")], true),
+            (vec![row("https://b.test/ui/cfg/x.csv", "a,b")], false),
+            (vec![row("https://b.test/ui/x.csv", "a,b")], true),
+            (vec![row("https://b.test/ui/parts/row.html", "<li>")], true),
+            (
+                vec![row("https://b.test/parts/row.4f9a01c2.html", "<li>")],
+                true,
+            ),
+            (vec![row("https://b.test/parts/row.html", "<li>")], false),
+            (
+                vec![row("https://b.test/parts/prices-295c4f7b.csv", "a")],
+                true,
+            ),
+            (
+                vec![row("https://b.test/parts/prices-20310115.csv", "a")],
+                false,
+            ),
+            (
+                vec![row("https://b.test/ui/x.tdf.xml?_=1735100000", "<a/>")],
+                true,
+            ),
+            (vec![row("https://b.test/defs.xml", "<a/>")], false),
+            (vec![row("https://b.test/ui/defs", "<a/>")], false),
+            (
+                vec![sent(
+                    "https://b.test/ui/defs.xml",
+                    "<a/>",
+                    &[("cache-control", "public, max-age=31536000, immutable")],
+                )],
+                true,
+            ),
+        ]
+        .into_iter()
+        // The same names from a program: it says nothing of a file, or that the answer is for one.
+        .chain(answer(&[]))
+        .chain(answer(&[
+            ("etag", "W/\"1a\""),
+            ("cache-control", "max-age=0"),
+        ]))
+        .chain(answer(&[CHANGED, ("cache-control", "max-age=0, private")]))
+        .chain(answer(&[CHANGED, ("set-cookie", "a=b")]))
+        .chain([
+            (versioned("x.tdf.xml?v=20310210", "<a/>", DAY), true),
+            (versioned("parts/row.html?v=20310210", "\n<li>", DAY), true),
+            // Data is an answer, whatever stands behind its name and however long it is kept.
+            (versioned("prices.json?v=20310210", "[1]", DAY), false),
+            (
+                versioned("prices.json?v=20310210", "[1]", "max-age=60"),
+                false,
+            ),
+            (versioned("prices.csv?v=20310210", "a,b", DAY), false),
+            // No version, one that no script has, and an answer that is not to be kept.
+            (versioned("x.tdf.xml", "<a/>", DAY), false),
+            (versioned("x.tdf.xml?", "<a/>", DAY), false),
+            (versioned("x.tdf.xml?day=20310211", "<a/>", DAY), false),
+            (
+                versioned("x.tdf.xml?v=20310210", "<a/>", "max-age=0"),
+                false,
+            ),
+            (
+                versioned("x.tdf.xml?v=20310210", "<a/>", "private, max-age=60"),
+                false,
+            ),
+            (versioned("x.tdf.xml?v=20310210", "<a/>", ""), false),
+            (
+                vec![sent(
+                    "https://b.test/ui/x.xml",
+                    "<a/>",
+                    &[CHANGED, ("cache-control", "max-age=0")],
+                )],
+                true,
+            ),
+        ]) {
+            let mut calls = SiteCalls::default();
+            for row in &rows {
+                calls.note_file(row);
+            }
+            calls.note_file(&script);
+            let path = url_path(&rows[0].url).split('?').next().unwrap();
+            let is_file = calls.is_file("GET", "https://b.test", path);
+            assert_eq!(
+                is_file, file,
+                "{} {:?}",
+                rows[0].url, rows[0].response_headers
+            );
+            assert!(!calls.is_file("POST", "https://b.test", path));
+            // The shelf has one row for several of them.
+            let (folder, name) = path.rsplit_once('/').unwrap();
+            let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
+            let row = format!("{folder}/{{id0}}.{ending}");
+            let on_shelf = calls.is_file_on_shelf("GET", "https://b.test", &row);
+            assert_eq!(on_shelf, file, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_asks_for_what_the_scan_fetched_too_made_a_call() {
+        let row = |id: &str, kind: &str| StoredRequest {
+            resource_type: kind.to_owned(),
+            status: Some(200),
+            completed_at: Some(2),
+            ..script_in(id, "https://b.test/enter", "<p>", 1)
+        };
+        // The scan read the page once by itself, and the page was opened once.
+        let own = [row("1", "Fetch"), row("2", "Document")];
+        let more = [row("3", "Fetch")];
+        let mut calls = SiteCalls::default();
+        calls.fetched(&["https://b.test/enter".to_owned()]);
+        for (rows, file) in [(&own[..], true), (&more[..], false)] {
+            calls.read(rows, "https://b.test/", 0, &HashSet::new());
+            assert_eq!(calls.is_file("GET", "https://b.test", "/enter"), file);
         }
     }
 
@@ -2256,6 +3143,44 @@ api(`/api/carts/${id}`);"
         assert!(seen_in(&traffic, "GET", "/posts/{id}.json"));
         assert!(!seen_in(&traffic, "GET", "/posts/7"));
         assert!(!seen_in(&traffic, "GET", "/posts/{id}"));
+    }
+
+    #[test]
+    fn a_word_that_a_script_spells_out_is_no_item_beside_it() {
+        let traffic = [
+            seen(ORIGIN, "GET", "/api/orders"),
+            seen(ORIGIN, "GET", "/api/orders/latest"),
+            seen(ORIGIN, "DELETE", "/api/orders/:id"),
+        ];
+        for (method, path, called) in [
+            (UNKNOWN_METHOD, "/api/orders/quote", false),
+            ("DELETE", "/api/orders/quote", false),
+            (UNKNOWN_METHOD, "/api/orders/latest", true),
+            // An id of the page, and a part that the script computes.
+            ("DELETE", "/api/orders/7", true),
+            (UNKNOWN_METHOD, "/api/orders/KIT-1", true),
+            (UNKNOWN_METHOD, "/api/orders/{id}", true),
+            (UNKNOWN_METHOD, "/api/orders/{order}", true),
+            (UNKNOWN_METHOD, "/api/orders/:order", true),
+            // The beginning of a call.
+            (UNKNOWN_METHOD, "/api/orders/", true),
+        ] {
+            assert_eq!(seen_in(&traffic, method, path), called, "{method} {path}");
+        }
+        let script = "function send(path, init) { return fetch(path, init); }
+send('/api/orders/quote', init);
+send('/api/orders/latest', init);";
+        let rows = [script_in("1", &format!("{ORIGIN}/app.js"), script, 1)];
+        let found = api_source(ORIGIN, &rows, &traffic, &SiteCalls::default());
+        let listed = ["/api/orders", "/api/orders/{id0}"].map(|path| EndpointRow {
+            host: host_of(&traffic[0]),
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            ..EndpointRow::default()
+        });
+        let named = named_rows(&found, ORIGIN, &traffic, &[], &listed);
+        let named: Vec<_> = named.iter().map(|row| (&*row.method, &*row.path)).collect();
+        assert_eq!(named, [("?", "/api/orders/quote")], "{found:?}");
     }
 
     fn one_host(site: ShelfSite) -> ApiHosts {
@@ -3696,6 +4621,109 @@ api(`/api/carts/${id}`);"
         }
 
         #[test]
+        fn a_call_only_a_script_names_is_listed_with_its_place() {
+            let seen = [seen("https://api.shop.test", "GET", "/v9/orders/:id")];
+            let named = |method: &str, url: &str| SourceEndpoint {
+                method: method.to_owned(),
+                url: url.to_owned(),
+                script: "https://www.shop.test/app.js".to_owned(),
+                line: 12,
+                ..SourceEndpoint::default()
+            };
+            let found = SourceFindings {
+                endpoints: vec![
+                    named("POST", "https://api.shop.test/v9/orders"),
+                    // In the list already.
+                    named("GET", "https://api.shop.test/v9/orders/{id}"),
+                    // Nobody knows its method, and nothing else has the path of the first.
+                    named(UNKNOWN_METHOD, "https://api.shop.test/v9/teams"),
+                    named(UNKNOWN_METHOD, "https://api.shop.test/v9/orders"),
+                    // No page called anything there: its start may be missing.
+                    named("GET", "https://api.shop.test/orders"),
+                ],
+                // An address in the markup of a page is whole.
+                markup: vec![SourceEndpoint {
+                    line: 0,
+                    ..named("DELETE", "https://api.shop.test/session")
+                }],
+                ..SourceFindings::default()
+            };
+            let listed = [EndpointRow {
+                host: "api.shop.test".to_owned(),
+                method: "GET".to_owned(),
+                path: "/v9/orders/{id0}".to_owned(),
+                ..EndpointRow::default()
+            }];
+            // Only the beginning of what was called.
+            let beginning = SourceFindings {
+                endpoints: vec![named("POST", "https://api.shop.test/v9/")],
+                ..SourceFindings::default()
+            };
+            assert!(named_rows(&beginning, WWW, &seen, &[], &[]).is_empty());
+            // Nothing of its folder was called, and it is a program with its method all the same.
+            let program = |method| named(method, "https://api.shop.test/old/list.do");
+            let programs = SourceFindings {
+                endpoints: vec![program("POST"), program(UNKNOWN_METHOD)],
+                ..SourceFindings::default()
+            };
+            let (rows, left_out) = named_and_left_out(&programs, WWW, &seen, &[], &[]);
+            assert_eq!((rows.len(), &*rows[0].method), (1, "POST"));
+            assert_eq!(left_out.into_values().sum::<usize>(), 1);
+            // The analyst read this one.
+            let read = [named("PUT", "https://api.shop.test/v9/orders/{id}/note")];
+            let rows = named_rows(&found, WWW, &seen, &read, &listed);
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        &*row.method,
+                        &*row.host,
+                        &*row.path,
+                        row.named_in.as_deref(),
+                    )
+                })
+                .collect();
+            let place = Some("/app.js line 12");
+            assert_eq!(
+                rows,
+                [
+                    ("DELETE", "api.shop.test", "/session", Some("/app.js")),
+                    ("POST", "api.shop.test", "/v9/orders", place),
+                    ("?", "api.shop.test", "/v9/teams", place),
+                    ("PUT", "api.shop.test", "/v9/orders/:id/note", place)
+                ]
+            );
+        }
+
+        #[test]
+        fn notes_name_what_nobody_pressed_with_the_reason() {
+            let on =
+                |label: &str, why| ("http://a.test/box?id=1".to_owned(), label.to_owned(), why);
+            let mut controls = vec![
+                on("button \"Log out\"", Unpressed::Never),
+                on("button \"Undo\"", Unpressed::Left),
+                on("button \"Yes\"", Unpressed::Question),
+            ];
+            assert_eq!(
+                unpressed_notes(&controls, Lang::En),
+                [
+                    "1 control(s) were not pressed, since their names say that they send, pay, \
+                     sign out or change your own site: button \"Log out\" (/box).",
+                    "1 control(s) were not pressed, since they answer the question before \
+                     something is deleted: button \"Yes\" (/box).",
+                    "1 control(s) were not pressed, since they did not show again: \
+                     button \"Undo\" (/box)."
+                ]
+            );
+            controls.extend((0..12).map(|n| on(&format!("button \"{n}\""), Unpressed::Left)));
+            let korean = unpressed_notes(&controls, Lang::Ko);
+            assert!(
+                korean[2].contains("13") && korean[2].contains("1개 더"),
+                "{korean:?}"
+            );
+        }
+
+        #[test]
         fn notes_say_which_groups_hosts_and_pages_the_scan_closed_in_the_app_language() {
             let (shelf, captured) = four_hosts();
             let hosts = api_hosts(&shelf, &[], &from_pages(&shelf, &captured), WWW);
@@ -3703,6 +4731,8 @@ api(`/api/carts/${id}`);"
                 shapes: vec![("/article/*".to_owned(), 5), ("/tag/".to_owned(), 3)],
                 hosts: vec![("blog.shop.test".to_owned(), 41)],
                 unfinished: (2, 100),
+                unstarted: [(3, [2, 5, 1]), (1, [0, 4, 0])],
+                tokens: 1_500_000,
                 ..LeftOut::default()
             };
             assert_eq!(
@@ -3712,6 +4742,8 @@ api(`/api/carts/${id}`);"
                     "3 page(s) of `/tag/` were left out: its pages found no new endpoint.",
                     "41 page(s) on blog.shop.test were left out: its pages found no new endpoint.",
                     "2 page(s) were left unfinished: new endpoints still came after 100 actions.",
+                    "3 job(s) for agents did not begin, since the scan had used its 1500000 tokens: 2 form(s), 5 control(s) and 1 call(s) are left.",
+                    "1 job(s) for agents did not begin, since the ones before found nothing new: 0 form(s), 4 control(s) and 0 call(s) are left.",
                 ]
             );
             assert_eq!(
@@ -3721,6 +4753,8 @@ api(`/api/carts/${id}`);"
                     "/tag/ 페이지에서 새 엔드포인트가 나오지 않아 페이지 3개를 넣지 않았습니다.",
                     "blog.shop.test 페이지에서 새 엔드포인트가 나오지 않아 페이지 41개를 넣지 않았습니다.",
                     "동작 100번 뒤에도 새 엔드포인트가 나와서 페이지 2개를 끝내지 못했습니다.",
+                    "스캔이 토큰 1500000개를 다 써서 에이전트 작업 3개를 시작하지 않았습니다. 폼 2개와 요소 5개와 호출 1개가 남았습니다.",
+                    "앞선 에이전트들이 새 호출을 찾지 못해 에이전트 작업 1개를 시작하지 않았습니다. 폼 0개와 요소 4개와 호출 0개가 남았습니다.",
                 ]
             );
         }
@@ -3793,18 +4827,12 @@ api(`/api/carts/${id}`);"
                 .iter()
                 .map(|row| (row.method.as_str(), row.path.as_str(), row.framework))
                 .collect();
-            assert_eq!(
-                held,
-                [
-                    ("OPTIONS", "/api/save", true),
-                    ("OPTIONS", "/api/lone", true)
-                ]
-            );
+            assert_eq!(held, [("OPTIONS", "/api/lone", true)]);
             input.endpoints.extend(rows);
             input.framework_label = Lang::En.t("apiScan.report.frameworkFiles").to_owned();
             let html = rever_scan_report::render(&input);
             assert!(
-                html.contains("Static files and preflights (2)</label>"),
+                html.contains("Static files and preflights (1)</label>"),
                 "{html}"
             );
             // With the switch off one endpoint is counted, and it alone can be summarized.
@@ -3817,7 +4845,7 @@ api(`/api/carts/${id}`);"
             let map = api_map_markdown(&hosts, ORIGIN, 100, &Summaries::new(), &left_out, Lang::En);
             assert!(!map.contains("OPTIONS /"), "{map}");
             assert!(
-                map.contains("2 static file(s) and preflight (OPTIONS) call(s)"),
+                map.contains("1 static file(s) and preflight (OPTIONS) call(s)"),
                 "{map}"
             );
             let bundle = api_bundle(&hosts.full[0].site, &[], "rever test", &Record::new());
@@ -4040,19 +5068,37 @@ api(`/api/carts/${id}`);"
             .collect();
             let map = api_map_markdown(&one(&shelf), ORIGIN, 100, &summaries, &hidden(3), Lang::Ko);
             for line in [
-                format!("# {} API 지도", shelf.title),
+                format!("# {} API 맵", shelf.title),
                 format!("{}의 엔드포인트 2개 중 1개를 요약했습니다.", shelf.title),
                 "스캔 중에 엔드포인트 1개를 호출했습니다.".to_owned(),
                 "## 이전 세션에서 본 엔드포인트".to_owned(),
                 "엔드포인트 1개입니다. 이번 스캔은 이 엔드포인트를 호출하지 않았습니다.".to_owned(),
                 "마지막 상태 201".to_owned(),
-                "정적 파일과 사전 요청(OPTIONS) 3개는 이 지도에서 뺐습니다.".to_owned(),
+                "정적 파일과 사전 요청(OPTIONS) 3개는 이 맵에서 뺐습니다.".to_owned(),
                 "- `GET /api/cart`: 장바구니를 읽습니다.".to_owned(),
             ] {
                 assert!(map.contains(&line), "{line}\n{map}");
             }
             // The CLI block stays English.
             assert!(map.contains("effect: read"), "{map}");
+            let named = EndpointRow {
+                host: "a.test".to_owned(),
+                method: "POST".to_owned(),
+                path: "/orders".to_owned(),
+                named_in: Some("/app.js line 12".to_owned()),
+                ..EndpointRow::default()
+            };
+            let (hosts, none) = (one(&shelf), hidden(0));
+            let map = crate::scan_report::api_map_markdown(
+                &[named],
+                &hosts,
+                ORIGIN,
+                100,
+                &summaries,
+                &none,
+                Lang::Ko,
+            );
+            assert!(map.contains(": /app.js 12번째 줄\n"), "{map}");
         }
 
         #[test]
@@ -4063,6 +5109,93 @@ api(`/api/carts/${id}`);"
         #[test]
         fn an_api_scan_leaves_out_a_sweep_path_from_before_the_scan() {
             assert!(kept(vec![seen_at("/.env", 50), seen_at("/phpinfo.php", 50)]).is_empty());
+        }
+
+        #[test]
+        fn the_action_of_a_form_that_a_script_took_over_is_no_call() {
+            let named = |method: &str, url: &str| SourceEndpoint {
+                method: method.to_owned(),
+                url: format!("https://a.test{url}"),
+                ..SourceEndpoint::default()
+            };
+            let mut found = SourceFindings {
+                markup: vec![
+                    named("POST", "/join/{id}"),
+                    named("POST", "/leave"),
+                    named("GET", "/join/{id}"),
+                ],
+                ..SourceFindings::default()
+            };
+            let taken = ("POST".to_owned(), "https://a.test/join/7?x=1".to_owned());
+            leave_out_taken_forms(&mut found, &HashSet::from([taken]));
+            let left: Vec<&str> = found.markup.iter().map(|e| e.url.as_str()).collect();
+            assert_eq!(left, ["https://a.test/leave", "https://a.test/join/{id}"]);
+        }
+
+        #[test]
+        fn a_picture_from_an_address_like_that_of_a_call_is_a_call() {
+            let mut scan = crate::scan::ScanRun::api_scan("http://127.0.0.1:8099", None);
+            scan.set_explore(true, false);
+            let load = |id: &str, url: &str| StoredRequest {
+                request_id: id.to_owned(),
+                method: "GET".to_owned(),
+                url: format!("http://127.0.0.1:8099{url}"),
+                resource_type: "Image".to_owned(),
+                status: Some(200),
+                started_at: scan.since_ms + 1,
+                ..StoredRequest::default()
+            };
+            let all = [
+                load("1", "/api/orders/7/label"),
+                load("2", "/api/orders/8/label?x=1"),
+                load("3", "/api/logo.png"),
+                load("4", "/pictures/7"),
+            ];
+            for request in &all {
+                scan.call_answered(None, request);
+            }
+            let seen = [seen("http://127.0.0.1:8099", "GET", "/api/orders")];
+            let rows = load_rows(scan.loads(), &seen, &[]);
+            let rows: Vec<_> = rows.iter().map(|row| (&*row.path, row.calls)).collect();
+            assert_eq!(rows, [("/api/orders/:id/label", 2)]);
+        }
+
+        #[test]
+        fn a_link_that_ends_the_session_is_listed_and_was_not_called() {
+            let listed = [EndpointRow {
+                host: "a.test".to_owned(),
+                method: "GET".to_owned(),
+                path: "/logoff".to_owned(),
+                ..EndpointRow::default()
+            }];
+            let home = "https://a.test/home?y=1";
+            let links = [
+                ("https://a.test/account/7/SignOut?x=1", home),
+                ("https://a.test/logoff", home),
+                ("https://a.test/may.csv", home),
+            ];
+            let captured = [StoredRequest {
+                method: "GET".to_owned(),
+                url: links[2].0.to_owned(),
+                status: Some(200),
+                ..StoredRequest::default()
+            }];
+            let place = Lang::En.t("apiScan.map.endsSession");
+            let rows = link_rows(&links, place, &captured, &listed);
+            let shown = rows
+                .iter()
+                .map(|row| (&*row.path, row.calls, row.named_in.as_deref()));
+            assert_eq!(
+                shown.collect::<Vec<_>>(),
+                [
+                    (
+                        "/account/:id/SignOut",
+                        0,
+                        Some("a link on /home that ends the session")
+                    ),
+                    ("/may.csv", 1, None)
+                ]
+            );
         }
 
         #[test]

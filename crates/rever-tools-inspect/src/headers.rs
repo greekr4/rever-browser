@@ -84,7 +84,7 @@ impl Tool for HeaderPresetList {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "header_preset_list",
-            "List saved header presets (X-Forwarded-For, custom UA, Referer, Authorization). Built-ins ship with the app.",
+            "[NOT SUPPORTED IN THIS BUILD] List saved header presets. No preset can be applied: set headers per request with repeater_send.",
             json!({
                 "type": "object",
                 "properties": {}
@@ -132,7 +132,7 @@ impl Tool for HeaderPresetSave {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "header_preset_save",
-            "Save a new header preset.",
+            "[NOT SUPPORTED IN THIS BUILD] Save a header preset. No preset can be applied: set headers per request with repeater_send.",
             json!({
                 "type": "object",
                 "properties": {

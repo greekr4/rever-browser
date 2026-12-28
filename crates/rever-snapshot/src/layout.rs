@@ -279,8 +279,12 @@ fn rect_of(rects: &[Vec<f64>], row: usize) -> Option<[f64; 4]> {
     }
 }
 
+/// Further than any page goes.
+const FAR: f64 = 1e9;
+
 /// Effective visible region for each laid-out node: the viewport intersected
-/// with every clipping ancestor's box.
+/// with every clipping ancestor's box. `unrolled`: a box that scrolls clips nothing in the
+/// direction it scrolls in.
 ///
 /// Without this a button scrolled out of an `overflow:auto` container still
 /// counts as visible, because its own rect is inside the page viewport — the
@@ -293,6 +297,7 @@ fn build_clip_rects(
     doc: &DocumentSnapshot,
     strings: &[String],
     viewport: Viewport,
+    unrolled: bool,
 ) -> HashMap<usize, Viewport> {
     let mut clip_by_node_index = HashMap::new();
     let Some(parent_index) = &doc.nodes.parent_index else {
@@ -314,12 +319,22 @@ fn build_clip_rects(
             continue;
         }
         if let Ok(node_index) = usize::try_from(node_index) {
-            let own = Viewport {
+            let mut own = Viewport {
                 x,
                 y,
                 width,
                 height,
             };
+            // A box that is folded up to nothing cannot be scrolled.
+            let scrolls = |way: &str| {
+                unrolled && width > 1.0 && height > 1.0 && SCROLLING_OVERFLOW.contains(&way)
+            };
+            if scrolls(ox) {
+                (own.x, own.width) = (-FAR, 2.0 * FAR);
+            }
+            if scrolls(oy) {
+                (own.y, own.height) = (-FAR, 2.0 * FAR);
+            }
             own_clip.insert(node_index, own);
         }
     }
@@ -470,6 +485,22 @@ pub fn build_page_layout(
     viewport: Viewport,
     clickable_paths: Option<&HashSet<String>>,
 ) -> Option<PageLayout> {
+    layout_of(snap, viewport, clickable_paths, false)
+}
+
+/// [`build_page_layout`], with what somebody has to scroll to as well when it is `unrolled`:
+/// the page below and above the fold, and the rest of what a scrolling box holds.
+fn layout_of(
+    snap: &CaptureResult,
+    viewport: Viewport,
+    clickable_paths: Option<&HashSet<String>>,
+    unrolled: bool,
+) -> Option<PageLayout> {
+    let shown = Viewport {
+        y: if unrolled { -FAR } else { viewport.y },
+        height: if unrolled { 2.0 * FAR } else { viewport.height },
+        ..viewport
+    };
     // Paths are only meaningful for the main document: the in-page scan does not
     // enter iframes, so an iframe document's paths would collide with the main
     // document's.
@@ -498,7 +529,7 @@ pub fn build_page_layout(
             continue;
         };
         let layout = &doc.layout;
-        let clip_by_node_index = build_clip_rects(doc, &snap.strings, viewport);
+        let clip_by_node_index = build_clip_rects(doc, &snap.strings, shown, unrolled);
         let style = |row, slot| style_at(layout, &snap.strings, row, slot);
         let first = entries.len();
 
@@ -568,7 +599,7 @@ pub fn build_page_layout(
             // Visible means inside the viewport AND inside every clipping ancestor.
             entry.in_viewport = intersects(
                 &entry,
-                clip_by_node_index.get(&node_index).unwrap_or(&viewport),
+                clip_by_node_index.get(&node_index).unwrap_or(&shown),
             );
 
             // A backendNodeId can appear more than once across documents; the first
@@ -726,11 +757,12 @@ pub fn capture_page_layout(
     clickable_paths: Option<&HashSet<String>>,
     // device-px → CSS-px divisor; 1 leaves the capture untouched.
     scale: f64,
+    unrolled: bool,
 ) -> Option<PageLayout> {
     if scale != 1.0 {
         normalize_snapshot_scale(&mut snap, scale);
     }
-    build_page_layout(&snap, viewport, clickable_paths)
+    layout_of(&snap, viewport, clickable_paths, unrolled)
 }
 
 /// A capture taken in device pixels has to be brought into CSS px, the space
@@ -1417,7 +1449,8 @@ mod tests {
         assert_eq!(layout.scroll_rects.as_ref().unwrap()[0][3], 270.0);
         assert_eq!(layout.client_rects.as_ref().unwrap()[0][3], 90.0);
 
-        let scaled = capture_page_layout(with_rects(S_AUTO, 540.0, 180.0), VIEWPORT, None, 2.0);
+        let scaled =
+            capture_page_layout(with_rects(S_AUTO, 540.0, 180.0), VIEWPORT, None, 2.0, false);
         assert_eq!(scaled.unwrap().get(901).unwrap().scrollable_by, 180.0);
     }
 

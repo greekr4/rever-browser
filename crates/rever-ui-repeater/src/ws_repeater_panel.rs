@@ -1028,7 +1028,7 @@ impl WsRepeaterPanel {
                     .child(Self::head(t).child(format!(
                         "{}{}",
                         lang.t("wsRepeater.original"),
-                        if as_binary { " · base64" } else { "" }
+                        if as_binary { " (base64)" } else { "" }
                     )))
                     .child(
                         // shortcut: the whole payload is one text block, shaped on every
@@ -1674,7 +1674,10 @@ mod tests {
             finish(&mut state, ok.clone(), Lang::En).as_deref(),
             Some("Sent")
         );
-        assert_eq!(finish(&mut state, ok, Lang::Ko).as_deref(), Some("전송됨"));
+        assert_eq!(
+            finish(&mut state, ok, Lang::Ko).as_deref(),
+            Some("보냈습니다")
+        );
         let reconnected = SendOutcome {
             ok: true,
             reconnected: true,
@@ -1794,7 +1797,7 @@ mod tests {
         );
         assert_eq!(
             finish(&mut state, 3, None, Lang::Ko).as_deref(),
-            Some("시퀀스 전송 완료 (3개 프레임)")
+            Some("시퀀스를 보냈습니다 (프레임 3개)")
         );
         // 실패한 단계는 보낸 개수 + 1 번째다.
         assert_eq!(

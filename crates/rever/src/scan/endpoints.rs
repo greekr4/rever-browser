@@ -1,17 +1,17 @@
 use std::sync::LazyLock;
 
-use rever_analysis::endpoint_template::{is_id, template_path};
+use rever_analysis::endpoint_template::{fold_items, is_id};
 use rever_core::traffic::{is_plain_mark, only_missing, site_call};
-use rever_scope::fence::is_loopback_host;
+use rever_scope::fence::{self, is_loopback_host};
 use rever_scope::scope::{open_to_scan, port_key, scope_key};
 use serde_json::Value;
 
-use super::checks::has_id_param;
+use super::checks::{has_id_param, query_pairs};
 
 // ── Parsers (pure) ───────────────────────────────────────────────────────────
 
 /// Static, non-navigable assets never become page tabs (`NON_PAGE_ASSET`).
-fn is_non_page_asset(url: &str) -> bool {
+pub(super) fn is_non_page_asset(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let Some(dot) = bare.rfind('.') else {
         return false;
@@ -52,7 +52,7 @@ fn is_non_page_asset(url: &str) -> bool {
 }
 
 /// The first JSON array in the text (the discovery/collector turns print one).
-fn json_array(text: &str) -> Option<Vec<Value>> {
+pub(super) fn json_array(text: &str) -> Option<Vec<Value>> {
     let start = text.find('[')?;
     let end = text.rfind(']')?;
     // The last `]` can stand before the first `[`.
@@ -79,12 +79,19 @@ pub(super) fn page_key(address: &str) -> String {
 
 /// Same-site absolute page URLs from the discovery turn's JSON array, each without a
 /// plain anchor ([`without_anchor`]). One that a rule of the Scope editor keeps out is no
-/// page of the scan.
+/// page of the scan. An entry is an address, or an address and the text of the row it stands
+/// in: of a list, rows that differ come first ([`varied`]).
 pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
-    let mut out = Vec::new();
+    parse_varied_links(text, site, cap).0
+}
+
+/// [`parse_links`], and those of them that stand for a kind of row of their list.
+pub(super) fn parse_varied_links(text: &str, site: &str, cap: usize) -> (Vec<String>, Vec<String>) {
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in json_array(text).unwrap_or_default() {
-        let Some(url) = item.as_str().map(without_anchor) else {
+        let part = |at: usize| item.get(at).and_then(Value::as_str);
+        let Some(url) = item.as_str().or_else(|| part(0)).map(without_anchor) else {
             continue;
         };
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -96,15 +103,100 @@ pub fn parse_links(text: &str, site: &str, cap: usize) -> Vec<String> {
         {
             continue;
         }
-        if is_non_page_asset(url) {
+        if is_non_page_asset(url) || ends_session(url, part(2)) {
             continue;
         }
-        out.push(url.to_owned());
-        if out.len() >= cap {
-            break;
+        out.push((url.to_owned(), part(1).unwrap_or_default().to_owned()));
+    }
+    let (mut links, others) = varied(out);
+    links.truncate(cap);
+    (links, others)
+}
+
+/// Whether a link to `url` that says `text` ends the session. No scan opens it.
+fn ends_session(url: &str, text: Option<&str>) -> bool {
+    fence::signs_out(url) || text.is_some_and(fence::says_sign_out)
+}
+
+/// The links of the site among those of `text` ([`parse_links`]) that end the session.
+pub(super) fn parse_ends(text: &str, site: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in json_array(text).unwrap_or_default() {
+        let part = |at: usize| item.get(at).and_then(Value::as_str);
+        let Some(url) = item.as_str().or_else(|| part(0)).map(without_anchor) else {
+            continue;
+        };
+        let known = out.iter().any(|known| known == url);
+        if ends_session(url, part(2)) && port_key(url).as_deref() == Some(site) && !known {
+            out.push(url.to_owned());
         }
     }
     out
+}
+
+/// Rows of a list that are opened for what is different in them, at most.
+pub(super) const KINDS_OF_ROWS: usize = 3;
+/// A list has this many rows or more.
+const ROWS: usize = 4;
+
+/// The `links`, each with the text of its row, in their order, but of the items of a list
+/// first those whose rows have words that other rows share and not all: `paid` and `open` in
+/// a list of orders. A page can offer something in one state only. Also the ones after the
+/// first of each list, which stand for the other kinds.
+fn varied(links: Vec<(String, String)>) -> (Vec<String>, Vec<String>) {
+    let folder = |url: &str| {
+        let page = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+        page.rsplit_once('/').map(|(folder, _)| folder.to_owned())
+    };
+    let words = |text: &str| -> std::collections::HashSet<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|word| word.chars().count() > 1 && word.len() <= 40);
+        let words = words.filter(|word| !word.contains(|c: char| c.is_ascii_digit()));
+        words.map(str::to_lowercase).collect()
+    };
+    let mut lists: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (at, (url, text)) in links.iter().enumerate() {
+        if let Some(folder) = folder(url).filter(|_| !text.is_empty()) {
+            lists.entry(folder).or_default().push(at);
+        }
+    }
+    let mut order: Vec<usize> = (0..links.len()).collect();
+    let mut kinds: Vec<usize> = Vec::new();
+    for rows in lists.values().filter(|rows| rows.len() >= ROWS) {
+        let texts: Vec<_> = rows.iter().map(|at| words(&links[*at].1)).collect();
+        let mut shared: std::collections::HashMap<&str, usize> = Default::default();
+        for word in texts.iter().flatten() {
+            *shared.entry(word).or_default() += 1;
+        }
+        shared.retain(|_, rows_with| (2..rows.len()).contains(rows_with));
+        let mut first: Vec<usize> = Vec::new();
+        while first.len() < KINDS_OF_ROWS {
+            let new = |row: &usize| -> usize {
+                let new = texts[*row]
+                    .iter()
+                    .filter_map(|word| shared.get(word.as_str()));
+                new.sum()
+            };
+            // The first of those that say the most.
+            let best = (0..rows.len()).max_by_key(|row| (new(row), std::cmp::Reverse(*row)));
+            let Some(row) = best.filter(|row| new(row) > 0) else {
+                break;
+            };
+            first.push(row);
+            shared.retain(|word, _| !texts[row].contains(*word));
+        }
+        kinds.extend(first.iter().skip(1).map(|row| rows[*row]));
+        let rest = (0..rows.len()).filter(|row| !first.contains(row));
+        let sorted: Vec<usize> = first.iter().copied().chain(rest).collect();
+        for (place, row) in rows.iter().zip(sorted) {
+            order[*place] = rows[row];
+        }
+    }
+    let url = |at: usize| links[at].0.clone();
+    (
+        order.into_iter().map(url).collect(),
+        kinds.into_iter().map(url).collect(),
+    )
 }
 
 /// "METHOD URL" endpoint strings from the collector turn, same-site, deduped
@@ -161,12 +253,13 @@ fn without_cache_busters(url: &str) -> String {
     out
 }
 
-type EndpointKey = (String, String, Vec<String>);
+pub(super) type EndpointKey = (String, String, Vec<String>);
 
 /// What makes two requests the same thing to probe: the method, the host and
 /// path, and the names of the query parameters. The host keeps a front end's
-/// `/api/x` on :8080 apart from its API's `/api/x` on :3000.
-fn endpoint_key(method: &str, url: &str) -> EndpointKey {
+/// `/api/x` on :8080 apart from its API's `/api/x` on :3000. One item of many stands for
+/// all of them: each booking a scan makes would be an endpoint with all its checks.
+pub(super) fn endpoint_key(method: &str, url: &str) -> EndpointKey {
     let url = without_cache_busters(url);
     let query = url
         .split_once('?')
@@ -188,7 +281,7 @@ fn endpoint_key(method: &str, url: &str) -> EndpointKey {
         .unwrap_or_default();
     (
         method.to_ascii_uppercase(),
-        format!("{host}{}", path_of(&url)),
+        format!("{host}{}", folded_path(&url)),
         names,
     )
 }
@@ -203,14 +296,32 @@ fn takes_input(endpoint: &str) -> bool {
         || has_id_param(url)
 }
 
-/// How well a capture stands for its endpoint, the best first: one that succeeded, one
-/// with any other answer or none, and a 404, which was about something else.
+/// How well a capture stands for its endpoint, the best first: one that succeeded for
+/// somebody who is signed in, one that succeeded without a login, one of these that a session
+/// of the scan sent to attack it, one with any other answer or none, and a 404, which was
+/// about something else.
 fn capture_rank(request: &CapturedRequest) -> u8 {
     match request.status {
-        Some(200..300) => 0,
-        Some(404) => 2,
-        _ => 1,
+        Some(200..300) if is_attack(&request.url) => 2,
+        Some(200..300) => u8::from(!is_signed_in(request)),
+        Some(404) => 4,
+        _ => 3,
     }
+}
+
+/// Whether the request carries what a login leaves. The checks of a login and of an owner
+/// start from it.
+pub(super) fn is_signed_in(request: &CapturedRequest) -> bool {
+    request.has_cookie || request.authorization.is_some()
+}
+
+/// Whether the query of `url` has what an attack is written with. A check that starts from
+/// such a request compares its answers with those of the attack.
+pub(super) fn is_attack(url: &str) -> bool {
+    const MARKS: [&str; 9] = ["'", "\"", "<", "../", "..\\", "{{", "${", "/etc/", "\n"];
+    let values = query_pairs(url);
+    let marked = |value: &str| MARKS.iter().any(|mark| value.contains(mark));
+    values.iter().any(|(_, value)| marked(value))
 }
 
 /// The requests of `site` a scan looks for endpoints in, newest first as captured: its
@@ -432,9 +543,10 @@ pub(super) fn template_masks(path: &str) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The path of `url` with its ids folded: `/orders/:id` for `/orders/7`.
+/// The path of `url` with its ids and keys folded: `/orders/:id` for `/orders/7` and for
+/// `/orders/SclMCpTqYU8RQiVr`.
 pub(super) fn folded_path(url: &str) -> String {
-    template_path(&path_of(url))
+    fold_items(&path_of(url))
 }
 
 pub(super) fn path_of(url: &str) -> String {
@@ -533,6 +645,8 @@ pub struct CapturedRequest {
     pub moved_to: Option<String>,
     /// The tab that sent it, as the engine names it.
     pub tab_id: Option<u64>,
+    /// Its answer never ends: an event stream, or one that was open when its page was left.
+    pub endless: bool,
     /// Whether it is a Next.js Server Action: its address is the page's, and the id in its
     /// header names nothing.
     pub server_action: bool,
@@ -631,6 +745,13 @@ impl From<&rever_core::traffic::StoredRequest> for CapturedRequest {
                     let to = url::Url::parse(&request.url).ok()?.join(to).ok()?;
                     Some(to.into())
                 }),
+            endless: request
+                .mime_type
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("text/event-stream"))
+                || request.started_at > 0
+                    && request.response_headers.is_some()
+                    && request.completed_at.is_none(),
             tab_id: request.tab_id,
             server_action: request.request_headers.as_ref().is_some_and(|headers| {
                 headers
@@ -733,9 +854,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_link_that_ends_the_session_is_no_page() {
+        let text = serde_json::json!([
+            ["https://a.test/orders", "", "Orders"],
+            ["https://a.test/account/leave.aspx", "", "Sign out"],
+            ["https://a.test/logoff", "", ""],
+            "https://a.test/logout?to=/",
+            ["https://b.test/logout", "", "Log out"],
+        ])
+        .to_string();
+        let site = port_key("https://a.test").unwrap();
+        assert_eq!(parse_links(&text, &site, 9), ["https://a.test/orders"]);
+        let ends = [
+            "https://a.test/account/leave.aspx",
+            "https://a.test/logoff",
+            "https://a.test/logout?to=/",
+        ];
+        assert_eq!(parse_ends(&text, &site), ends);
+    }
+
+    #[test]
+    fn of_a_list_the_rows_that_differ_come_first() {
+        let row = |n: usize| match n {
+            4 => "Kim 12 refused open order",
+            6 => "Lee 40 refused open order",
+            7 | 8 => "Roh waiting open order",
+            _ => "Park paid order",
+        };
+        let entry = |n: usize| serde_json::json!([format!("https://a.test/orders/no-{n}"), row(n)]);
+        let mut entries: Vec<Value> = vec!["https://a.test/about".into()];
+        entries.extend((1..=9).map(entry));
+        entries.push("https://a.test/help".into());
+        let text = Value::from(entries).to_string();
+        let (links, kinds) = parse_varied_links(&text, &port_key("https://a.test").unwrap(), 5);
+        let page = |name: &str| format!("https://a.test/{name}");
+        // Most were paid, then comes one that waits and then one that was refused.
+        let first = [
+            "about",
+            "orders/no-1",
+            "orders/no-7",
+            "orders/no-4",
+            "orders/no-2",
+        ];
+        assert_eq!(links, first.map(page));
+        assert_eq!(kinds, ["orders/no-7", "orders/no-4"].map(page));
+        // A few links, or some without a row, stay as they are.
+        let plain: Vec<String> = (1..=9).map(|n| page(&format!("orders/no-{n}"))).collect();
+        let text = Value::from(plain.clone()).to_string();
+        assert_eq!(
+            parse_links(&text, &port_key("https://a.test").unwrap(), 20),
+            plain
+        );
+    }
+
+    #[test]
     fn json_array_with_brackets_in_the_wrong_order_is_none() {
         assert_eq!(json_array("see the list] pages: ["), None);
         assert_eq!(json_array("pages: [1] end"), Some(vec![Value::from(1)]));
+    }
+
+    #[test]
+    fn one_item_of_many_stands_for_their_endpoint() {
+        let row = |url: &str, status| {
+            CapturedRequest::from(&StoredRequest {
+                method: "GET".to_owned(),
+                url: format!("https://shop.test/api{url}"),
+                resource_type: "Fetch".to_owned(),
+                status: Some(status),
+                mime_type: Some("application/json".to_owned()),
+                ..StoredRequest::default()
+            })
+        };
+        // Newest first, as captured. The attacks of a session come after the page's calls.
+        let captured = [
+            row("/bed/Tq7LmZ0xVb3KdR9w/soil?near=%27%20OR%201=1--", 200),
+            row("/bed/x4_NcP-8sHfW2jYv/soil?near=a", 500),
+            row("/bed/x4_NcP-8sHfW2jYv/soil?near=b", 200),
+            row("/bed/-mE6gU1tQzB5oXrK/soil?near=c", 200),
+            row("/hives/7", 200),
+            row("/hives/8", 200),
+            row("/open-beds", 200),
+            row("/open-bugs", 200),
+        ];
+        let site = scope_key("https://shop.test/").unwrap();
+        let found = api_endpoints(&captured, &site, usize::MAX);
+        assert_eq!(
+            found,
+            [
+                "GET https://shop.test/api/bed/x4_NcP-8sHfW2jYv/soil?near=b",
+                "GET https://shop.test/api/hives/7",
+                "GET https://shop.test/api/open-beds",
+                "GET https://shop.test/api/open-bugs",
+            ]
+        );
+        assert_eq!(
+            folded_path("https://shop.test/api/bed/Tq7LmZ0xVb3KdR9w/soil"),
+            "/api/bed/:id/soil"
+        );
     }
 
     #[test]

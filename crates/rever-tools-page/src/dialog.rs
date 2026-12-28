@@ -37,7 +37,7 @@ tool!(
     DialogHistory,
     ToolDef::new(
         "dialog_history",
-        "List recent JavaScript dialog events (alert/confirm/prompt) that the page tried to open. Useful to see what message a challenge popped — the agent never sees the modal because rever-browser auto-dismisses, but the content is recorded here. Also queries the in-page history captured by the script override.",
+        "List the recent alert/confirm/prompt dialogs of all tabs (outside Rever: of yours and the user's): what each said, its page and how it was answered. Also those that dialog_inject_override recorded in the selected tab.",
         schema(
             json!({
                 "limit": {

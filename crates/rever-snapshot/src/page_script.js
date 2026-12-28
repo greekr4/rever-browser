@@ -24,12 +24,28 @@ function (command, arg, taken) {
     // the text of that time. typed: by field, the text an agent put there last and whether
     // the field had one before the first. pressed, keyed: the press and the Enter key that
     // wait for their second half. before: what had the focus before the last press.
+    // errors: what the scripts of the page threw and nobody caught, the newest 20.
     state = {
       ids: new WeakMap(), next: 1, last: null, refs: new Map(), crossFrames: new Map(),
-      edited: new WeakMap(), typed: new WeakMap(), pressed: null, keyed: null, before: null
+      edited: new WeakMap(), typed: new WeakMap(), pressed: null, keyed: null, before: null,
+      errors: []
     }
     // Non-enumerable, so a page that lists its own globals does not see it.
     Object.defineProperty(window, KEY, { value: state, configurable: true })
+    const errors = state.errors
+    const threw = (what, place) => {
+      let text = ''
+      try { text = String(what && what.message ? (what.name || 'Error') + ': ' + what.message : what) } catch (e) { /* the page's own object */ }
+      // What an address has behind its path can be a secret.
+      text = (text + (place ? ' (' + place + ')' : '')).replace(/\s+/g, ' ').replace(/[?#][^\s"')]*=[^\s"')]*/g, '?...')
+      errors.push({ at: Date.now(), text: Array.from(text).slice(0, 200).join('') })
+      if (errors.length > 20) errors.shift()
+    }
+    window.addEventListener('error', (event) => {
+      const file = String(event.filename || '').split(/[?#]/)[0].split('/').pop()
+      if (event.message) threw(event.message, event.lineno ? (file || 'page') + ':' + event.lineno : '')
+    })
+    window.addEventListener('unhandledrejection', (event) => threw(event.reason, ''))
     // The page can come back as it was. The refs of that time then name other elements
     // than the snapshot the caller read last, so they go when the page is left. Not by
     // `window`, which is the next page's by then.
@@ -40,6 +56,7 @@ function (command, arg, taken) {
       state.pressed = null
       state.keyed = null
       state.before = null
+      state.hovered = null
     })
   }
 
@@ -178,14 +195,22 @@ function (command, arg, taken) {
   // Set by each capture: whether secret field values are hidden beyond passwords.
   let maskSecrets = false
 
+  // The shadow root of an element, a closed one too where a tab of a scan keeps those
+  // (`closed_roots.js`).
+  const rootOf = (el) => {
+    if (el.shadowRoot) return el.shadowRoot
+    const kept = window.__reverRoots && viewOf(el).__reverRoots
+    return (kept && kept.get(el)) || null
+  }
+
   // The element that receives keys: the focused element of the page, or of `doc`, followed
   // into open shadow roots and same-origin frames. A frame of another origin is returned as is.
-  // shortcut: a closed shadow root hides its focus; its host is returned.
+  // shortcut: a closed shadow root that nobody kept hides its focus; its host is returned.
   const focusLeaf = (doc) => {
     let el = (doc || document).activeElement
     for (let i = 0; el && i < 64; i++) {
-      if (el.shadowRoot && el.shadowRoot.activeElement) {
-        el = el.shadowRoot.activeElement
+      if (rootOf(el) && rootOf(el).activeElement) {
+        el = rootOf(el).activeElement
         continue
       }
       const tag = tagOf(el)
@@ -251,7 +276,7 @@ function (command, arg, taken) {
   // The rendered children: a shadow tree replaces the light children, and a slot shows
   // what was assigned to it.
   const flatKids = (el) => {
-    if (el.shadowRoot) return el.shadowRoot.childNodes
+    if (rootOf(el)) return rootOf(el).childNodes
     if (its(el).localName === 'slot' && el.assignedNodes) {
       const assigned = el.assignedNodes({ flatten: true })
       if (assigned.length) return assigned
@@ -421,6 +446,41 @@ function (command, arg, taken) {
     if (attr(input, 'aria-label') || attr(input, 'aria-labelledby')) return false
     const kids = its(el).children
     return kids.length === 0 || (kids.length === 1 && kids[0] === input)
+  }
+
+  // A checkbox, a radio or a field for a file: what sites hide and draw anew.
+  const isDrawnAnew = (el) => tagOf(el) === 'INPUT' && /^(checkbox|radio|file)$/.test(inputType(el))
+
+  // Whether `el` has a box that a press can go to: not one pixel, as `sr-only` of Tailwind has,
+  // and not one that is cut to nothing, as `btn-check` of Bootstrap.
+  const hasSize = (el, cs) => {
+    const r = el.getBoundingClientRect()
+    const cut = /^rect\(0(px)?(,? 0(px)?){3}\)$/.test(cs.clip || '') || /^inset\((50|100)%/.test(cs.clipPath || '')
+    return r.width > 1 && r.height > 1 && !cut
+  }
+
+  // What a person sees and presses for the control `el` that only its own style hides: its label,
+  // or the drawing it lies over with no opacity, as the switch of Material UI. null when it is
+  // shown as it is, or when nothing stands for it.
+  const drawnAs = (el, tag, cs) => {
+    if (tag !== 'INPUT' || !isDrawnAnew(el) || cs.visibility !== 'visible') return null
+    const size = hasSize(el, cs)
+    if (size && parseFloat(cs.opacity) !== 0) return null
+    const label = Array.from(el.labels || []).find(shownEl)
+    if (label) return label
+    // A trap for programs has no label and is left out of the order of the Tab key.
+    const pressed = size && cs.pointerEvents !== 'none' && attr(el, 'tabindex') !== '-1'
+    return pressed && hits(el, el.getBoundingClientRect()) !== false ? el : null
+  }
+
+  // The control without any box, as with `hidden peer` of Tailwind, that the label `el` is shown
+  // for: the label is the control then.
+  const standsFor = (el) => {
+    const control = its(el).control
+    if (!control || !isDrawnAnew(control) || control.getClientRects().length > 0) return null
+    const cs = styleOf(control)
+    if (!cs || cs.display !== 'none') return null
+    return Array.from(control.labels || []).find(shownEl) === el ? control : null
   }
 
   // The bullet or number Chrome reports as a list item's first child.
@@ -595,15 +655,18 @@ function (command, arg, taken) {
       // a row of zeros for those would count them as hidden controls.
       if (el.getClientRects().length > 0) {
         const r = el.getBoundingClientRect()
+        const drawn = drawnAs(el, tag, cs)
+        // Where a person sees and presses it, when it has no size of its own.
+        const at = drawn && drawn !== el && !hasSize(el, cs) ? drawn.getBoundingClientRect() : r
         // An iframe clips its document like overflow does.
         const ox = isFrame ? 'clip' : cs.overflowX
         const oy = isFrame ? 'clip' : cs.overflowY
         const scrolls = SCROLLING_OVERFLOW.has(ox) || SCROLLING_OVERFLOW.has(oy)
         lay.nodeIndex.push(idx)
         if (windowTakesOverflow(el, tag)) lay.windowOverflow.push(idx)
-        lay.bounds.push([r.left + ctx.offX, r.top + ctx.offY, r.width, r.height])
+        lay.bounds.push([at.left + ctx.offX, at.top + ctx.offY, at.width, at.height])
         lay.styles.push([
-          intern(cs.visibility), intern(cs.opacity), intern(ox), intern(oy),
+          intern(cs.visibility), intern(drawn ? '1' : cs.opacity), intern(ox), intern(oy),
           intern(cs.position), intern(cs.backgroundColor)
         ])
         // scrollRects/clientRects: the pair that says whether a box really scrolls
@@ -625,11 +688,13 @@ function (command, arg, taken) {
       let childOut = null
       // aria-hidden removes the element and everything under it from the tree.
       if (axOut && its(el).getAttribute('aria-hidden') !== 'true') {
-        const role = roleOf(el, tag)
+        const control = shown && tag === 'LABEL' ? standsFor(el) : null
+        const role = control ? roleOf(control, 'INPUT') : roleOf(el, tag)
         const node = { nodeId: String(id), backendDOMNodeId: id, role: { value: role }, childIds: [] }
         // visibility can be turned back on by a descendant, so the node stays as a
         // silent container instead of taking its subtree with it.
-        if (shown && !quiet) describe(el, tag, role, node)
+        if (control) describe(control, 'INPUT', role, node)
+        else if (shown && !quiet) describe(el, tag, role, node)
         else node.ignored = true
         // Chrome leaves out a canvas that has neither a name nor fallback content.
         if (tag === 'CANVAS' && !node.name && !its(el).children.length && !/\S/.test(its(el).textContent || '')) {
@@ -667,7 +732,7 @@ function (command, arg, taken) {
 
       const child = {
         ax: ctx.ax, parentIdx: idx, path: path, count: { n: 0 }, offX: ctx.offX, offY: ctx.offY,
-        shadowDepth: ctx.shadowDepth + (el.shadowRoot ? 1 : 0), frameDepth: ctx.frameDepth,
+        shadowDepth: ctx.shadowDepth + (rootOf(el) ? 1 : 0), frameDepth: ctx.frameDepth,
         cursor: cs.cursor, layer: layer, main: ctx.main
       }
       if (isFrame) {
@@ -744,7 +809,7 @@ function (command, arg, taken) {
       meta: {
         url: String(location.href), title: String(document.title || ''),
         scrollX: window.scrollX, scrollY: window.scrollY,
-        innerWidth: window.innerWidth, innerHeight: window.innerHeight
+        innerWidth: window.innerWidth, innerHeight: window.innerHeight, errors: state.errors
       },
       nodes: nodes,
       frames: frames,
@@ -876,11 +941,13 @@ function (command, arg, taken) {
   // still be scrolled out of view or covered; `point` checks for a cover.
   const shownEl = (el) => {
     if (!el.getClientRects || el.getClientRects().length === 0) return false
-    const r = el.getBoundingClientRect()
-    if (!(r.width > 0 && r.height > 0)) return false
     const cs = styleOf(el)
     if (!cs || cs.visibility !== 'visible') return false
-    for (let p = el, i = 0; p && i < 64; p = parentOf(p), i++) {
+    const drawn = drawnAs(el, tagOf(el), cs)
+    if (drawn && drawn !== el) return true
+    const r = el.getBoundingClientRect()
+    if (!(r.width > 0 && r.height > 0)) return false
+    for (let p = drawn ? parentOf(el) : el, i = 0; p && i < 64; p = parentOf(p), i++) {
       const ps = styleOf(p)
       if (ps && parseFloat(ps.opacity) === 0) return false
     }
@@ -953,7 +1020,7 @@ function (command, arg, taken) {
   const byCss = (css) => {
     const roots = [document]
     eachRendered((el) => {
-      if (el.shadowRoot) roots.push(el.shadowRoot)
+      if (rootOf(el)) roots.push(rootOf(el))
     })
     const found = []
     for (const root of roots) {
@@ -1087,7 +1154,7 @@ function (command, arg, taken) {
     const visit = (el) => {
       if (++visited > MAX_VISITED) throw TOO_BIG
       if (secretKind(el)) secrets.push(el)
-      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      if (rootOf(el)) kidsOf(rootOf(el))
       kidsOf(el)
     }
     const kidsOf = (node) => {
@@ -1198,7 +1265,7 @@ function (command, arg, taken) {
         const v = its(el).getAttribute ? its(el).getAttribute(String(name)) : null
         if (v != null && carries(v)) { hit = String(name); return }
       }
-      if (el.shadowRoot) kidsOf(el.shadowRoot)
+      if (rootOf(el)) kidsOf(rootOf(el))
       if (el.content && el.content.nodeType === 11) kidsOf(el.content)
       kidsOf(el)
     }
@@ -1382,8 +1449,8 @@ function (command, arg, taken) {
   // press on. Any other control gets none through a control or something larger than itself.
   const takesThePress = (cover, el, r) => {
     // Of a banner in a component the page sees only the element that holds it.
-    for (let i = 0; cover.shadowRoot && i < 64; i++) {
-      const inner = cover.shadowRoot.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    for (let i = 0; rootOf(cover) && i < 64; i++) {
+      const inner = rootOf(cover).elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
       if (!inner || inner === cover) break
       cover = inner
     }
@@ -1615,7 +1682,7 @@ function (command, arg, taken) {
     if (tag === 'A' || tag === 'AREA') return its(el).hasAttribute('href')
     return /^(INPUT|BUTTON|SELECT|TEXTAREA|IFRAME|SUMMARY)$/.test(tag) || delegates(el) || el.isContentEditable === true
   }
-  const delegates = (el) => !!el.shadowRoot && el.shadowRoot.delegatesFocus === true
+  const delegates = (el) => !!rootOf(el) && rootOf(el).delegatesFocus === true
 
   // The focus goes to the first element from `el` up that takes it. When there is none
   // the field that had it loses it.
@@ -1631,17 +1698,54 @@ function (command, arg, taken) {
     if (from && typeof from.blur === 'function') from.blur()
   }
 
-  // One event of a press at (x, y). False when the page prevented it.
-  const mouse = (el, type, x, y) => {
+  // One event of a press at (x, y), or of a move there when `other`, the element on its other
+  // end, is given or null. False when the page prevented it.
+  const mouse = (el, type, x, y, other) => {
     const view = viewOf(el)
     const down = type.endsWith('down')
     const pointer = type.startsWith('pointer')
+    const moves = other !== undefined
+    const alone = /(enter|leave)$/.test(type)
     const Kind = pointer || type === 'click' ? view.PointerEvent : view.MouseEvent
     return el.dispatchEvent(eventFor(el, Kind, type, {
-      bubbles: true, cancelable: true, composed: true, view, clientX: x, clientY: y,
-      button: 0, buttons: down ? 1 : 0, detail: pointer ? 0 : 1,
-      pointerType: 'mouse', isPrimary: true, pressure: down ? 0.5 : 0
+      bubbles: !alone, cancelable: !alone, composed: !alone, view, clientX: x, clientY: y,
+      button: pointer && moves ? -1 : 0, buttons: down ? 1 : 0, detail: pointer || moves ? 0 : 1,
+      pointerType: 'mouse', isPrimary: true, pressure: down ? 0.5 : 0, relatedTarget: other || null
     }))
+  }
+
+  // `el` and what is around it as it is drawn, the innermost first.
+  const around = (el) => {
+    const all = []
+    for (let p = el; p; p = p.assignedSlot || parentOf(p) || (viewOf(p) !== window && viewOf(p).frameElement)) all.push(p)
+    return all
+  }
+
+  // The pointer comes to `el`, from where the last hover or press left it or from outside of the page.
+  // The events and their order are the engine's. A script cannot give an element `:hover`:
+  // what only a style shows then stays closed.
+  // shortcut: around a frame the place is still that in the frame.
+  const hover = (el) => {
+    scrollIntoViewIfNeeded(el)
+    const r = pressedBox(el)
+    const [x, y] = [r.left + r.width / 2, r.top + r.height / 2]
+    // What the pointer meets: a part of `el` can be what listens.
+    const top = topAt(el, r)
+    const to = top && isInside(top, el) ? top : el
+    const entered = around(to)
+    const last = state.hovered || []
+    const left = last.filter((p) => p.isConnected)
+    const from = left[0] === last[0] && last[0] || null
+    state.hovered = entered
+    const both = (el, type, other) => { for (const kind of ['pointer', 'mouse']) mouse(el, kind + type, x, y, other) }
+    if (from !== to) {
+      if (from) both(from, 'out', to)
+      for (const p of left) if (!entered.includes(p)) both(p, 'leave', to)
+      both(to, 'over', from)
+      for (const p of entered.slice().reverse()) if (!left.includes(p)) both(p, 'enter', from)
+    }
+    both(to, 'move', null)
+    return { ok: true }
   }
 
   // The first half of a click. The page runs before the second one (`release`), as it does
@@ -1653,6 +1757,8 @@ function (command, arg, taken) {
     const r = pressedBox(el)
     const held = { el, x: r.left + r.width / 2, y: r.top + r.height / 2, mouse: true, left: false }
     state.pressed = held
+    // The pointer is here now: the next hover leaves this element.
+    state.hovered = around(el)
     // A page that prevents pointerdown gets no mouse events of this press, and with them
     // goes the move of the focus.
     held.mouse = mouse(el, 'pointerdown', held.x, held.y)
@@ -1782,6 +1888,9 @@ function (command, arg, taken) {
         line: oneLine(el),
         form: !!form,
         alone: plain && !(form ? others : outer) && !beside.editors.length,
+        bare: form
+          ? !inForm.buttons.length && !controls.some((control) => isButton(control, control.tagName.toUpperCase(), ''))
+          : !outer && !beside.buttons.length,
         filled: typed ? typed.had : text !== '',
         theirs: text !== '' && !(typed && sameText(typed.text, text)),
         named: normalize([nameOf(el, tag, roleOf(el, tag)), attr(el, 'placeholder'), attr(el, 'title')].join(' ')),
@@ -1967,6 +2076,8 @@ function (command, arg, taken) {
         return takeFocus(el, a.value === true)
       case 'press':
         return press(el)
+      case 'hover':
+        return hover(el)
       case 'field':
         return enterFacts(el)
       case 'keydown':

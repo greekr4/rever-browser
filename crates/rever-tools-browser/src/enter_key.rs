@@ -50,7 +50,10 @@ pub(crate) fn enter_refusal(field: &EnterField, role: &str, by: By) -> Option<&'
     let deletes = by == By::OwnSiteScan
         && (changes(&field.named)
             || (!field.filled && field.buttons.iter().any(|name| changes(name))));
-    let goes = field.alone && known && !deletes && !reaches_people(field, search);
+    // A form without a button is sent by the key. It is judged as the button would be, by the
+    // words of the form.
+    let sent_by_key = scan && field.bare;
+    let goes = (field.alone && known || sent_by_key) && !deletes && !reaches_people(field, search);
     (!goes).then_some(refusal)
 }
 
@@ -404,5 +407,29 @@ mod tests {
         ));
         // A lab is there to be changed.
         assert!(goes(&confirm, "textbox", By::Scan));
+    }
+
+    #[test]
+    fn a_form_without_a_button_is_sent_by_the_key_in_a_scan() {
+        let field = |around: &str| EnterField {
+            line: true,
+            form: true,
+            bare: true,
+            named: "Amount".to_owned(),
+            around: around.to_owned(),
+            ..EnterField::default()
+        };
+        let stock = field("stock count press enter");
+        for by in [By::Scan, By::OwnSiteScan] {
+            assert_eq!(enter_refusal(&stock, "textbox", by), None, "{by:?}");
+            // A button beside it is the way, and words for people are read as before.
+            let with_button = EnterField {
+                bare: false,
+                ..stock.clone()
+            };
+            assert!(enter_refusal(&with_button, "textbox", by).is_some());
+            let message = field("message to a friend");
+            assert!(enter_refusal(&message, "textbox", by).is_some());
+        }
     }
 }

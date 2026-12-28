@@ -5,8 +5,8 @@
 //!   1. Offline (always): decide whether the captured request actually accepts
 //!      XML (an XML / SOAP `Content-Type`, or a body that starts with an XML
 //!      declaration or a SOAP envelope). Sends nothing.
-//!   2. Active (one or two sends, gated by the capture-not-send fence exactly
-//!      like `cors_probe`): send ONE benign detection payload that defines an
+//!   2. Active (one or two sends, held by the capture-not-send fence while a
+//!      scan has it up): send ONE benign detection payload that defines an
 //!      external entity pointing at a nonexistent local resource and references
 //!      it. If the response names the file or errors with a libxml2-style "failed
 //!      to load external entity", the parser seems to load external entities (a high
@@ -281,7 +281,7 @@ impl Tool for XxeProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "xxe_probe",
-            "Test an XML-accepting endpoint for XML External Entity (XXE) injection, IN-BAND only (no out-of-band / collaborator path; the collaborator is not built). OFFLINE it confirms the captured request accepts XML (an application/xml, text/xml, application/soap+xml or +xml Content-Type, or a body starting with an XML declaration, a DOCTYPE or a SOAP envelope). It then sends ONE benign detection payload: an external entity pointing at a nonexistent local file, referenced in the body. If the response names that file or errors with a libxml2-style 'failed to load external entity', the parser seems to load external entities (high candidate). Only on a loopback / lab target it sends a second payload that reads /etc/passwd; if the signature comes back, that is a proven in-band file read (critical). Both sends go through the capture-not-send fence like every active probe, so off a loopback / lab target a state-changing request is recorded, not sent. Dedupes by (endpoint) and returns a top-level `vulnerable` boolean, true only for the proven file read. XXE methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Test an XML-accepting endpoint for XML External Entity (XXE) injection, in-band only: no callback host. Offline it checks that the captured request is XML, by its Content-Type or the start of its body. Then it sends one benign payload, an external entity that points at a nonexistent local file: a response that names the file, or a parser error about loading external entities, is a high candidate. On loopback / lab hosts only, a second payload reads /etc/passwd; when its signature comes back the file read is proven (critical, `vulnerable` true). The first payload goes to any host; active:false sends nothing.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured request to an XML / SOAP endpoint (an XML Content-Type, or an XML / SOAP body)" },
@@ -329,7 +329,7 @@ impl Tool for XxeProbe {
 
             let mut active: Vec<SendView> = Vec::new();
             if want_active && is_xml {
-                // Detection payload: benign, gated by the fence like cors_probe.
+                // Detection payload: benign, it goes to any host outside of a scan.
                 let marker = random_nonce();
                 let variant = xml_variant(&base, detection_payload(&marker));
                 let out = send(&variant, SEND_TIMEOUT).await;

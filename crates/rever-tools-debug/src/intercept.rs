@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use rever_core::secret_scan::{
     is_credential_header, is_secret_named_header, mask, mask_body_secrets,
 };
-use rever_core::traffic::Headers;
+use rever_core::traffic::{Headers, StoredRequest, encode_request_body};
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,7 +29,8 @@ use rever_scope::fence::is_verified_owned_host;
 use rever_scope::own_send::{Admitted, Outgoing, added_header_refusal, admit};
 use rever_scope::scope::{same_origin, same_site, scope_block_for_url};
 use rever_tools_api::caller::{is_external, is_scans};
-use rever_tools_api::tool::{BoxFuture, ToolDef, ToolRegistry, unsupported};
+use rever_tools_api::sent::SentLog;
+use rever_tools_api::tool::{BoxFuture, ToolContext, ToolDef, ToolRegistry, unsupported};
 use rever_tools_api::utils::{ResultStore, merge_replay_headers};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
@@ -676,7 +677,7 @@ tool!(
     }
 );
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 struct ReplayOverrides {
     url: Option<String>,
     method: Option<String>,
@@ -714,6 +715,21 @@ tool!(
                         "body": { "type": "string" }
                     },
                     "additionalProperties": false
+                },
+                "tries": {
+                    "description": "For a session of a scan: the request once for each of these, one after the other, each with its own overrides on top of `overrides`. The answer has a short line for each",
+                    "type": "array",
+                    "maxItems": TRIES,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "method": { "type": "string" },
+                            "headers": header_record_schema(),
+                            "body": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    }
                 }
             }),
             &["requestId"]
@@ -722,139 +738,289 @@ tool!(
     |ctx, args| {
         let request_id = text(args, "requestId").unwrap_or_default();
         let overrides: ReplayOverrides = arg(args, "overrides").unwrap_or_default();
-        // Copied out: the store's lock is not held while the request is in flight.
-        let entry = lock(&ctx.traffic).get(request_id).cloned();
-        let Some(mut entry) = entry else {
-            return Err(format!("unknown requestId: {request_id}"));
-        };
-        // A text is not in the encoding the capture names, whether it was captured or is
-        // new. The bytes of a captured body are. One given in the overrides is sent.
-        let as_sent = overrides.body.is_none() && entry.request_post_data_base64 == Some(true);
-        if let Some(captured) = entry.request_headers.as_mut().filter(|_| !as_sent) {
-            captured.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
+        let tries: Vec<ReplayOverrides> = arg(args, "tries").unwrap_or_default();
+        let sent = ctx.state::<SentLog>();
+        // The app itself, a macro of the user, is no session.
+        let of_a_scan = is_scans() && rever_tools_api::caller::sender().is_some();
+        if tries.is_empty() {
+            // Each answer stays in the context of a session until its end.
+            let shown = match of_a_scan {
+                true => SESSION_BODY_CHARS,
+                false => REPLAY_BODY_CHARS,
+            };
+            return Ok(pretty(&replay(ctx, request_id, overrides, shown).await?));
         }
-        let url = overrides.url.as_deref().unwrap_or(&entry.url);
-        let external = rever_tools_api::caller::is_external();
-        // An outside caller that aims a capture at another origin sends only what it
-        // gave: the captured headers and body would reach a host of its choosing.
-        let carry = !external || same_origin(url, &entry.url);
-        if carry && overrides.body.is_none() {
-            entry.check_body_is_whole()?;
+        // Who asks a person first asks for one request, and not for a list of them.
+        if !of_a_scan {
+            return Err(
+                "`tries` is for a session of a scan. Send one request with `overrides`.".to_owned(),
+            );
         }
-        // This request does not go through the browser, so enforce scope here
-        // too — the override URL would otherwise also receive the page's cookies.
-        if let Some(block) = scope_block_for_url(Some(url)) {
-            return Err(block);
+        let mut answers = Vec::new();
+        let mut first: Option<String> = None;
+        for one in tries.into_iter().take(TRIES) {
+            let answer = replay(ctx, request_id, one.on(&overrides), TRY_BODY_CHARS).await;
+            let answer = answer.map_or_else(
+                |error| json!({ "error": error }),
+                |answer| {
+                    let sent = answer["requestId"].as_str().and_then(|id| sent.get(id));
+                    let body = sent
+                        .and_then(|row| row.response_body.clone())
+                        .unwrap_or_default();
+                    match &first {
+                        None => {
+                            first = Some(body);
+                            short(answer)
+                        }
+                        Some(first) => unlike(short(answer), first, &body),
+                    }
+                },
+            );
+            answers.push(answer);
         }
-
-        // Collect cookies for the target URL. Best effort: a URL that does not
-        // parse fails below, and a browser that cannot list cookies sends none.
-        let mut cookie_header = String::new();
-        if let Ok(parsed) = reqwest::Url::parse(url)
-            && let Ok(cookies) = ctx
-                .browser
-                .cookies(&parsed.origin().ascii_serialization())
-                .await
-        {
-            let pairs: Vec<String> = cookies
-                .iter()
-                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-                .collect();
-            cookie_header = pairs.join("; ");
-        }
-
-        let override_headers = overrides.headers.as_ref().map(fold_override_headers);
-        let headers = merge_replay_headers(
-            entry.request_headers.as_ref().filter(|_| carry),
-            &cookie_header,
-            override_headers.as_ref(),
-        );
-        // Surface which credential headers survived the merge — an auto-injected
-        // page cookie can silently authenticate a replay the agent believed was
-        // credential-stripped (cookie-extracted JWTs do exactly this).
-        let credentials_sent: Vec<&str> = ["cookie", "authorization", "proxy-authorization"]
-            .into_iter()
-            .filter(|name| headers.contains_key(*name))
-            .collect();
-
-        let sent_method = overrides.method.as_deref().unwrap_or(if carry {
-            entry.method.as_str()
-        } else {
-            "GET"
-        });
-        let captured_body = entry.request_bytes().filter(|_| carry);
-        let sent_bytes = overrides
-            .body
-            .as_deref()
-            .map(str::as_bytes)
-            .or(captured_body.as_deref())
-            .unwrap_or_default();
-        // To read: what goes out are the bytes.
-        let sent_body = String::from_utf8_lossy(sent_bytes);
-        let admitted = if is_scans() {
-            admit(Outgoing::new(sent_method, url, &headers, Some(&sent_body)))?
-        } else {
-            Admitted::default()
-        };
-        let response = node_fetch(
-            url,
-            sent_method,
-            &headers,
-            sent_bytes,
-            external,
-            &admitted,
-            REPLAY_LIMITS,
-        )
-        .await?;
-        admitted.answered(response.status);
-        let body_chars = response.body.encode_utf16().count();
-        let kept = utf16_prefix(&response.body, REPLAY_KEPT_CHARS);
-        // `pretty` masks the body it prints for an outside caller. The rest is read
-        // through another tool, so it has to be masked before the cut.
-        let full = if external && body_chars > REPLAY_BODY_CHARS {
-            mask_body_secrets(kept)
-        } else {
-            kept.into()
-        };
-        let body = utf16_prefix(&full, REPLAY_BODY_CHARS);
-        let truncated = body.len() < full.len();
-        // The echo masks secrets for an outside caller, as get_request shows the body.
-        let shown_body = if external {
-            mask_body_secrets(&sent_body)
-        } else {
-            (&*sent_body).into()
-        };
-        let mut answer = json!({
-            "status": response.status,
-            "statusText": response.status_text,
-            "credentialsSent": credentials_sent,
-            // What actually went out — a silently-unchanged replay (e.g.
-            // overrides in the wrong shape) must be visible to the caller.
-            "sent": { "method": sent_method, "body": utf16_prefix(&shown_body, 200) },
-            "headers": response.headers,
-            "body": body,
-            "bodyChars": body_chars,
-            "truncated": truncated
-        });
-        if truncated {
-            // Never the whole body in the answer, and no footer that revb follows by
-            // itself: the caller asks for the rest when it needs it.
-            answer["rest"] = json!(if entry.user_held {
-                "not kept: the user had the tab when this request was captured".to_owned()
-            } else {
-                let offset = body.encode_utf16().count();
-                let id = lock(&ctx.state::<Mutex<ResultStore>>()).park(full.into_owned());
-                let past = if kept.len() < response.body.len() {
-                    format!(". Only the first {REPLAY_KEPT_CHARS} characters were kept")
-                } else {
-                    String::new()
-                };
-                format!("call tool_result_more with resultId={id}, offset={offset}{past}")
-            });
-        }
-        Ok(pretty(&answer))
+        Ok(pretty(&json!(answers)))
     }
 );
+
+/// How many requests one call sends, and how much of the body of each answer it shows.
+const TRIES: usize = 25;
+const TRY_BODY_CHARS: usize = 500;
+/// How much of a body a session of a scan sees.
+const SESSION_BODY_CHARS: usize = 4_000;
+
+impl ReplayOverrides {
+    /// These on top of `base`.
+    fn on(self, base: &Self) -> Self {
+        let mut headers = base.headers.clone().unwrap_or_default();
+        headers.extend(self.headers.unwrap_or_default());
+        Self {
+            url: self.url.or_else(|| base.url.clone()),
+            method: self.method.or_else(|| base.method.clone()),
+            headers: Some(headers),
+            body: self.body.or_else(|| base.body.clone()),
+        }
+    }
+}
+
+/// `line` with the lines of `body` that the `first` answer does not have, in place of a body
+/// that all of them have.
+fn unlike(mut line: Value, first: &str, body: &str) -> Value {
+    let pieces = |text: &str| -> Vec<String> {
+        // The answer of an API is one line: each of its fields is a piece.
+        let pieces = text.split(['\n', ',', '>']);
+        let pieces = pieces.map(|piece| piece.trim().to_owned());
+        pieces.filter(|piece| !piece.is_empty()).collect()
+    };
+    let known: std::collections::HashSet<String> = pieces(first).into_iter().collect();
+    let other: Vec<String> = pieces(body)
+        .into_iter()
+        .filter(|it| !known.contains(it))
+        .collect();
+    let Value::Object(fields) = &mut line else {
+        return line;
+    };
+    fields.shift_remove("body");
+    let text = match (other.is_empty(), body == first) {
+        (_, true) => "the same as the first answer".to_owned(),
+        (true, _) => "nothing that the first answer has not".to_owned(),
+        _ => utf16_prefix(&other.join(" | "), TRY_BODY_CHARS).to_owned(),
+    };
+    fields.insert("unlikeTheFirst".to_owned(), json!(text));
+    line
+}
+
+/// What tells one answer of many from the others.
+fn short(answer: Value) -> Value {
+    let mut line = json!({});
+    for key in ["requestId", "status", "body", "bodyChars"] {
+        if let Some(value) = answer.get(key) {
+            line[key] = value.clone();
+        }
+    }
+    for key in ["location", "retry-after"] {
+        if let Some(value) = answer["headers"].get(key) {
+            line[key] = value.clone();
+        }
+    }
+    line
+}
+
+/// Sends the request `request_id` with its `overrides`. The answer shows the first
+/// `body_chars_shown` of the body.
+async fn replay(
+    ctx: &ToolContext,
+    request_id: &str,
+    overrides: ReplayOverrides,
+    body_chars_shown: usize,
+) -> Result<Value, String> {
+    // Copied out: the store's lock is not held while the request is in flight.
+    let sent = ctx.state::<SentLog>();
+    let entry = lock(&ctx.traffic).get(request_id).cloned();
+    // The id of an earlier replay names what that one sent.
+    let earlier = || sent.get(request_id).map(|row| (*row).clone());
+    let Some(mut entry) = entry.or_else(earlier) else {
+        return Err(format!("unknown requestId: {request_id}"));
+    };
+    // A text is not in the encoding the capture names, whether it was captured or is
+    // new. The bytes of a captured body are. One given in the overrides is sent.
+    let as_sent = overrides.body.is_none() && entry.request_post_data_base64 == Some(true);
+    if let Some(captured) = entry.request_headers.as_mut().filter(|_| !as_sent) {
+        captured.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
+    }
+    let url = overrides.url.as_deref().unwrap_or(&entry.url);
+    let external = rever_tools_api::caller::is_external();
+    // An outside caller that aims a capture at another origin sends only what it
+    // gave: the captured headers and body would reach a host of its choosing.
+    let carry = !external || same_origin(url, &entry.url);
+    if carry && overrides.body.is_none() {
+        entry.check_body_is_whole()?;
+    }
+    // This request does not go through the browser, so enforce scope here
+    // too — the override URL would otherwise also receive the page's cookies.
+    if let Some(block) = scope_block_for_url(Some(url)) {
+        return Err(block);
+    }
+
+    // Collect cookies for the target URL. Best effort: a URL that does not
+    // parse fails below, and a browser that cannot list cookies sends none.
+    let mut cookie_header = String::new();
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Ok(cookies) = ctx
+            .browser
+            .cookies(&parsed.origin().ascii_serialization())
+            .await
+    {
+        let pairs: Vec<String> = cookies
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect();
+        cookie_header = pairs.join("; ");
+    }
+
+    let override_headers = overrides.headers.as_ref().map(fold_override_headers);
+    let headers = merge_replay_headers(
+        entry.request_headers.as_ref().filter(|_| carry),
+        &cookie_header,
+        override_headers.as_ref(),
+    );
+    // Surface which credential headers survived the merge — an auto-injected
+    // page cookie can silently authenticate a replay the agent believed was
+    // credential-stripped (cookie-extracted JWTs do exactly this).
+    let credentials_sent: Vec<&str> = ["cookie", "authorization", "proxy-authorization"]
+        .into_iter()
+        .filter(|name| headers.contains_key(*name))
+        .collect();
+
+    let sent_method =
+        overrides
+            .method
+            .as_deref()
+            .unwrap_or(if carry { entry.method.as_str() } else { "GET" });
+    let captured_body = entry.request_bytes().filter(|_| carry);
+    let sent_bytes = overrides
+        .body
+        .as_deref()
+        .map(str::as_bytes)
+        .or(captured_body.as_deref())
+        .unwrap_or_default();
+    // To read: what goes out are the bytes.
+    let sent_body = String::from_utf8_lossy(sent_bytes);
+    let admitted = if is_scans() {
+        admit(Outgoing::new(sent_method, url, &headers, Some(&sent_body)))?
+    } else {
+        Admitted::default()
+    };
+    let response = node_fetch(
+        url,
+        sent_method,
+        &headers,
+        sent_bytes,
+        external,
+        &admitted,
+        REPLAY_LIMITS,
+    )
+    .await?;
+    admitted.answered(response.status);
+    let body_chars = response.body.encode_utf16().count();
+    let kept = utf16_prefix(&response.body, REPLAY_KEPT_CHARS);
+    // `pretty` masks the body it prints for an outside caller. The rest is read
+    // through another tool, so it has to be masked before the cut.
+    let full = if external && body_chars > body_chars_shown {
+        mask_body_secrets(kept)
+    } else {
+        kept.into()
+    };
+    let body = utf16_prefix(&full, body_chars_shown);
+    let truncated = body.len() < full.len();
+    // The echo masks secrets for an outside caller, as get_request shows the body.
+    let shown_body = if external {
+        mask_body_secrets(&sent_body)
+    } else {
+        (&*sent_body).into()
+    };
+    // First, for who reads only the start of a long answer.
+    let as_kept = encode_request_body(sent_bytes.to_vec());
+    let kept_as = sent.keep(StoredRequest {
+        url: url.to_owned(),
+        method: sent_method.to_ascii_uppercase(),
+        request_headers: Some(headers.clone()),
+        request_post_data: Some(as_kept.text).filter(|body| !body.is_empty()),
+        request_post_data_base64: Some(as_kept.base64),
+        status: Some(response.status),
+        response_headers: Some(response.headers.clone().into_iter().collect()),
+        response_body: Some(response.body.clone()),
+        ..StoredRequest::default()
+    });
+    let mut answer = json!({});
+    if let Some(id) = kept_as {
+        answer["requestId"] = json!(id);
+    }
+    let Value::Object(shown) = json!({
+        "status": response.status,
+        "statusText": response.status_text,
+        "credentialsSent": credentials_sent,
+        // What actually went out — a silently-unchanged replay (e.g.
+        // overrides in the wrong shape) must be visible to the caller.
+        "sent": { "method": sent_method, "body": utf16_prefix(&shown_body, 200) },
+        "headers": shown_headers(response.headers, external),
+        "body": body,
+        "bodyChars": body_chars,
+        "truncated": truncated
+    }) else {
+        return Err("no answer".to_owned());
+    };
+    if let Value::Object(answer) = &mut answer {
+        answer.extend(shown);
+    }
+    if truncated && body_chars_shown > TRY_BODY_CHARS {
+        // Never the whole body in the answer, and no footer that revb follows by
+        // itself: the caller asks for the rest when it needs it.
+        answer["rest"] = json!(if entry.user_held {
+            "not kept: the user had the tab when this request was captured".to_owned()
+        } else {
+            let offset = body.encode_utf16().count();
+            let id = lock(&ctx.state::<Mutex<ResultStore>>()).park(full.into_owned());
+            let past = if kept.len() < response.body.len() {
+                format!(". Only the first {REPLAY_KEPT_CHARS} characters were kept")
+            } else {
+                String::new()
+            };
+            format!("call tool_result_more with resultId={id}, offset={offset}{past}")
+        });
+    }
+    Ok(answer)
+}
+
+/// The headers of an answer as the caller may see them. An `outside` one learns that a cookie
+/// was set, as in get_request, and not its value.
+fn shown_headers(mut headers: BTreeMap<String, String>, outside: bool) -> BTreeMap<String, String> {
+    for (name, value) in headers.iter_mut().filter(|_| outside) {
+        if is_credential_header(name) || is_secret_named_header(name) {
+            *value = value.split('\n').map(mask).collect::<Vec<_>>().join("\n");
+        }
+    }
+    headers
+}
 
 /// How much of a response body `replay_request` prints, in UTF-16 units as the offsets
 /// of `tool_result_more` are.
@@ -1068,21 +1234,25 @@ async fn node_fetch(
             Entry::Vacant(slot) => {
                 slot.insert(value);
             }
-            // forEach visits every set-cookie on its own, so the last one is
-            // what the result object keeps; other repeats arrive joined.
-            Entry::Occupied(mut slot) if name == reqwest::header::SET_COOKIE => {
-                slot.insert(value);
-            }
+            // Repeats arrive joined, as fetch gives them. A comma can stand in a cookie:
+            // each set-cookie has a line of its own, as in a capture.
             Entry::Occupied(mut slot) => {
-                slot.get_mut().push_str(", ");
+                let cookie = name == reqwest::header::SET_COOKIE;
+                slot.get_mut().push_str(if cookie { "\n" } else { ", " });
                 slot.get_mut().push_str(&value);
             }
         }
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| broke_off(error, "terminated"))?;
+    let kind = response_headers.get("content-type");
+    let bytes = match kind.is_some_and(|kind| kind.starts_with("text/event-stream")) {
+        true => start_of(response).await,
+        false => {
+            let whole = response.bytes().await;
+            whole
+                .map_err(|error| broke_off(error, "terminated"))?
+                .to_vec()
+        }
+    };
     // `Response.text()` decodes UTF-8 and drops a leading byte-order mark.
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     Ok(Fetched {
@@ -1093,6 +1263,19 @@ async fn node_fetch(
         headers: response_headers,
         body: String::from_utf8_lossy(bytes).into_owned(),
     })
+}
+
+/// What an event stream sent in the first two seconds: it never ends by itself.
+async fn start_of(mut response: reqwest::Response) -> Vec<u8> {
+    let mut start = Vec::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Ok(Some(piece))) = tokio::time::timeout_at(end, response.chunk()).await {
+        start.extend_from_slice(&piece);
+        if start.len() >= REPLAY_KEPT_CHARS {
+            break;
+        }
+    }
+    start
 }
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -1116,7 +1299,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{MutexGuard, PoisonError};
 
-    use rever_core::traffic::{MAX_IMPORTED_BODY_BYTES, RequestPatch, StoredRequest};
+    use rever_core::traffic::{MAX_IMPORTED_BODY_BYTES, RequestPatch};
     use rever_scope::scope::{clear_scope, set_scope};
     use rever_tools_api::tool::{Browser, Cookie, ToolContext};
 
@@ -2133,7 +2316,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{{\n  \"status\": 201,\n  \"statusText\": \"Created\",\n  \"credentialsSent\": [\n    \"cookie\",\n    \"authorization\"\n  ],\n  \"sent\": {{\n    \"method\": \"POST\",\n    \"body\": {}\n  }},\n  \"headers\": {{\n    \"connection\": \"close\",\n    \"content-length\": \"11\",\n    \"content-type\": \"application/json\",\n    \"set-cookie\": \"b=2\",\n    \"x-dup\": \"1, 2\"\n  }},\n  \"body\": \"{{\\\"ok\\\":true}}\",\n  \"bodyChars\": 11,\n  \"truncated\": false\n}}",
+                "{{\n  \"status\": 201,\n  \"statusText\": \"Created\",\n  \"credentialsSent\": [\n    \"cookie\",\n    \"authorization\"\n  ],\n  \"sent\": {{\n    \"method\": \"POST\",\n    \"body\": {}\n  }},\n  \"headers\": {{\n    \"connection\": \"close\",\n    \"content-length\": \"11\",\n    \"content-type\": \"application/json\",\n    \"set-cookie\": \"a=1\\nb=2\",\n    \"x-dup\": \"1, 2\"\n  }},\n  \"body\": \"{{\\\"ok\\\":true}}\",\n  \"bodyChars\": 11,\n  \"truncated\": false\n}}",
                 // Only the first 200 characters of what was sent are echoed.
                 json!(&sent_body[..200])
             )
@@ -2154,6 +2337,119 @@ mod tests {
         assert!(head.contains(&"sec-fetch-mode: cors".to_owned()));
         assert!(head.contains(&"accept-encoding: gzip, deflate".to_owned()));
         assert_eq!(body, sent_body);
+    }
+
+    /// A session tries several values with one call. Nobody else does: who is asked before a
+    /// request goes out is shown one.
+    #[tokio::test]
+    async fn replay_request_sends_several_forms_of_one_request_for_a_session() {
+        use rever_tools_api::caller::{AgentId, add_scan_session, as_external, as_own_agent};
+        let _scope = scope_guard();
+        let (_, context) = cookie_context(&[]);
+        capture(&context, "req-1", "http://127.0.0.1:1/api/notes/1", "GET");
+        let long = "x".repeat(900);
+        let served = [
+            ("/api/notes/2", "of somebody else"),
+            ("/api/notes/3", &long),
+        ];
+        let served = served.map(|(path, body)| {
+            let (origin, request) = serve_once(http_response("200 OK", &[], body.as_bytes()));
+            (format!("{origin}{path}"), request)
+        });
+        let mut tries: Vec<Value> = served
+            .iter()
+            .map(|(url, _)| json!({ "url": url }))
+            .collect();
+        tries[1]["headers"] = json!({ "x-b": "2" });
+        tries.push(json!({ "url": "http://[" }));
+        let args = json!({
+            "requestId": "req-1", "overrides": { "headers": { "x-a": "1" } }, "tries": tries
+        });
+        add_scan_session(77, None);
+        let session = AgentId::own("pid:77:1");
+        let answer = as_own_agent(session, call(&ReplayRequest, &context, args.clone())).await;
+        let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        assert_eq!(answer[0]["requestId"], "sent-1");
+        assert_eq!(answer[0]["body"], "of somebody else");
+        assert_eq!(answer[1]["requestId"], "sent-2");
+        assert_eq!(
+            (&answer[1]["bodyChars"], &answer[1]["status"]),
+            (&json!(900), &json!(200))
+        );
+        // Of the next ones only what the first has not.
+        assert_eq!(answer[1].get("body"), None);
+        assert_eq!(
+            answer[1]["unlikeTheFirst"].as_str().unwrap().len(),
+            TRY_BODY_CHARS
+        );
+        assert!(answer[2]["error"].is_string(), "{answer}");
+        let heads = served.map(|(_, request)| request.recv().unwrap());
+        assert!(
+            heads.iter().all(|head| head.contains("x-a: 1")),
+            "{heads:?}"
+        );
+        assert!(
+            !heads[0].contains("x-b") && heads[1].contains("x-b: 2"),
+            "{heads:?}"
+        );
+
+        let refused = [
+            as_external(call(&ReplayRequest, &context, args.clone())).await,
+            call(&ReplayRequest, &context, args).await,
+        ];
+        for refused in refused {
+            assert!(refused.unwrap_err().contains("session of a scan"));
+        }
+    }
+
+    #[test]
+    fn an_answer_is_told_by_what_the_first_one_has_not() {
+        let of = |first: &str, body: &str| {
+            unlike(json!({ "status": 200, "body": "x" }), first, body)["unlikeTheFirst"].clone()
+        };
+        let first = r#"{"id":1,"name":"Ann","open":true}"#;
+        assert_eq!(
+            of(first, r#"{"id":2,"name":"Ben","open":true}"#),
+            r#"{"id":2 | "name":"Ben""#
+        );
+        assert_eq!(of(first, first), "the same as the first answer");
+        assert_eq!(
+            of("<p>a</p>\n<p>b</p>", "<p>a</p>"),
+            "nothing that the first answer has not"
+        );
+    }
+
+    /// A session cites what it replayed, and replays that again by the same id.
+    #[tokio::test]
+    async fn replay_request_gives_a_session_an_id_for_what_it_sent() {
+        use rever_tools_api::caller::{AgentId, as_own_agent};
+        let _scope = scope_guard();
+        let (_, context) = cookie_context(&[]);
+        capture(&context, "req-1", "http://127.0.0.1:1/api/notes/1", "GET");
+        let mut id = "req-1".to_owned();
+        for (path, body) in [
+            ("/api/notes/2", "of somebody else"),
+            ("/api/notes/2", "again"),
+        ] {
+            let (origin, request) = serve_once(http_response("200 OK", &[], body.as_bytes()));
+            let args = json!({
+                "requestId": id, "overrides": { "url": format!("{origin}{path}") }
+            });
+            let session = AgentId::own("pid:1:2");
+            let answer = as_own_agent(session, call(&ReplayRequest, &context, args)).await;
+            let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+            assert_eq!(
+                answer.as_object().unwrap().keys().next().unwrap(),
+                "requestId"
+            );
+            id = answer["requestId"].as_str().unwrap().to_owned();
+            let row = context.state::<SentLog>().get(&id).unwrap();
+            assert_eq!((row.method.as_str(), row.status), ("GET", Some(200)));
+            assert_eq!(row.url, format!("{origin}{path}"));
+            assert_eq!(row.response_body.as_deref(), Some(body));
+            assert!(request.recv().unwrap().starts_with("GET /api/notes/2 "));
+        }
+        assert_eq!(id, "sent-2");
     }
 
     /// An upload with a picture in it, which is no UTF-8.
@@ -2360,6 +2656,36 @@ mod tests {
         assert!(!echo.contains("fake-pass-1"), "{echo}");
         let (_, body) = split_request(&request.recv().unwrap());
         assert_eq!(body, "user=kim&password=fake-pass-1");
+    }
+
+    /// Each cookie an answer sets counts for a sign in. An outside caller learns their names
+    /// at most.
+    #[tokio::test]
+    async fn an_outside_replay_shows_that_cookies_were_set_and_no_value() {
+        let _scope = scope_guard();
+        let set = [
+            "Set-Cookie: sid=fake-session-1; HttpOnly",
+            "Set-Cookie: csrf=fake-csrf-2; Path=/",
+            "X-Access-Token: fake-token-3",
+            "Vary: Origin",
+        ];
+        let answers = [(); 2].map(|()| serve_once(http_response("200 OK", &set, b"ok")));
+        let context = ToolContext::for_tests();
+        let [inside, outside] = answers.map(|(origin, _request)| {
+            let patch = capture(&context, &origin, &format!("{origin}/me"), "GET");
+            lock(&context.traffic).upsert(patch, 1);
+            call_json(&ReplayRequest, &context, json!({ "requestId": origin }))
+        });
+        let inside = inside.await;
+        assert_eq!(
+            inside["headers"]["set-cookie"],
+            json!("sid=fake-session-1; HttpOnly\ncsrf=fake-csrf-2; Path=/")
+        );
+        let outside = rever_tools_api::caller::as_external(outside).await;
+        let cookies = outside["headers"]["set-cookie"].as_str().unwrap();
+        assert_eq!(cookies.lines().count(), 2, "{cookies}");
+        assert!(!outside.to_string().contains("fake-"), "{outside}");
+        assert_eq!(outside["headers"]["vary"], json!("Origin"));
     }
 
     /// A login captured on 127.0.0.1:9 with a fake bearer token and password.

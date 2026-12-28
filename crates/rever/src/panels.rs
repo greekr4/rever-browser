@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{App, ClipboardItem, Context, Entity, Task, prelude::*};
 use rever_core::address::address_or_search;
@@ -155,6 +156,21 @@ impl<S: Storage> Storage for Watched<S> {
         self.told(self.storage.remove(key))
     }
 
+    fn set_later(&self, key: &str, value: &str) {
+        self.storage.set_later(key, value);
+    }
+
+    fn waits(&self) -> bool {
+        self.storage.waits()
+    }
+
+    fn write_waiting(&self) -> std::io::Result<()> {
+        if !self.storage.waits() {
+            return Ok(());
+        }
+        self.told(self.storage.write_waiting())
+    }
+
     fn opened_unreadable(&self) -> bool {
         self.storage.opened_unreadable()
     }
@@ -183,8 +199,27 @@ impl rever_ui_history::storage::Storage for HistoryStorage {
     }
 
     fn set(&mut self, key: &str, value: &str) {
-        save(self.0.as_ref(), key, value);
+        if let Err(error) = self.0.set(key, value) {
+            eprintln!("rever: {key} was not saved yet: {error}");
+            // Nobody hears of it, so it is tried again with the next write.
+            self.0.set_later(key, value);
+        }
     }
+}
+
+/// How long a change waits for its write, so that the address, the title and the calls of
+/// one page load are one write.
+const WRITE_AFTER: Duration = Duration::from_millis(300);
+/// How far two such writes are apart, for a page that counts in its title or polls its API.
+const WRITE_EVERY: Duration = Duration::from_secs(3);
+
+/// When the changes that wait in the stores were written last, and whether they will be.
+#[derive(Default)]
+struct Writes {
+    at: Cell<Option<Instant>>,
+    due: Cell<bool>,
+    /// A turn or a scan went on at the last look.
+    working: Cell<bool>,
 }
 
 /// What outlives a change of language or theme.
@@ -204,6 +239,7 @@ pub(crate) struct Stores {
     pub client_editor: Entity<RepeaterStore>,
     /// The same for the Repeater. "Send to repeater" loads a request here.
     pub repeater: Entity<RepeaterStore>,
+    writes: Rc<Writes>,
 }
 
 impl Stores {
@@ -211,10 +247,20 @@ impl Stores {
     /// memory only.
     pub fn new(traffic: Arc<Mutex<TrafficStore>>, persist: bool, tell: Tell, cx: &mut App) -> Self {
         let storage = open_storage(persist, tell.clone());
-        let boxed = || Box::new(HistoryStorage(storage.clone()));
         let shelf_files =
             persist.then(|| shelf_files(data_dir().join(CLIENT_SHELF_DIR), tell.clone()));
-        Self {
+        Self::with(traffic, storage, shelf_files, tell, cx)
+    }
+
+    fn with(
+        traffic: Arc<Mutex<TrafficStore>>,
+        storage: Rc<dyn Storage>,
+        shelf_files: Option<ShelfFiles>,
+        tell: Tell,
+        cx: &mut App,
+    ) -> Self {
+        let boxed = || Box::new(HistoryStorage(storage.clone()));
+        let stores = Self {
             traffic,
             traffic_state: cx.new(|_| TrafficState::default()),
             history: cx.new(|_| HistoryStore::new(boxed())),
@@ -224,7 +270,59 @@ impl Stores {
             client: cx.new(|_| ClientStore::new(shelf_files)),
             client_editor: cx.new(|_| RepeaterStore::new()),
             repeater: cx.new(|_| RepeaterStore::new()),
+            writes: Rc::default(),
+        };
+        // The stores are held here: a window that closed has let go of them by then.
+        let at_the_end = stores.clone();
+        cx.on_app_quit(move |cx| {
+            at_the_end.write_waiting(cx);
+            async {}
+        })
+        .detach();
+        stores
+    }
+
+    fn waits(&self, cx: &App) -> bool {
+        self.storage.waits() || self.history.read(cx).waits() || self.client.read(cx).waits()
+    }
+
+    /// Writes what waits in the stores, now.
+    pub fn write_waiting(&self, cx: &mut App) {
+        self.client.update(cx, |client, _| client.write_waiting());
+        // The history is in the file of the settings: both are one write.
+        self.history
+            .update(cx, |history, _| history.write_waiting());
+        if let Err(error) = self.storage.write_waiting() {
+            eprintln!("rever: the settings were not saved: {error}");
         }
+    }
+
+    /// Sees to it that what waits in the stores is written: soon, but not all the time. At once
+    /// when nobody is `working` any more: whoever waited for the turn or the scan reads the
+    /// files now.
+    pub fn write_soon(&self, working: bool, cx: &mut App) {
+        if self.writes.working.replace(working) && !working {
+            self.write_waiting(cx);
+        }
+        if self.writes.due.get() || !self.waits(cx) {
+            return;
+        }
+        self.writes.due.set(true);
+        let now = cx.background_executor().now();
+        let next = self.writes.at.get().map(|at| at + WRITE_EVERY);
+        let wait = next.map_or(WRITE_AFTER, |next| {
+            next.saturating_duration_since(now).max(WRITE_AFTER)
+        });
+        let stores = self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(wait).await;
+            cx.update(|cx| {
+                stores.writes.due.set(false);
+                stores.writes.at.set(Some(cx.background_executor().now()));
+                stores.write_waiting(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -294,9 +392,8 @@ impl Views {
             this.commit_queue_edit(cx)
         })
         .detach();
-        let redteam_target = cx.new(|cx| {
-            TextInput::new(crate::app::SCAN_TAB_LANG.t("scan.bar.placeholder"), cx).ellipsis()
-        });
+        let redteam_target =
+            cx.new(|cx| TextInput::new(lang.t("scan.bar.placeholder"), cx).ellipsis());
         cx.subscribe(&redteam_target, |this, _, _: &Edited, cx| {
             this.scan_target_edited(cx)
         })
@@ -447,8 +544,7 @@ impl Views {
             let traffic = stores.traffic.clone();
             cx.new(|cx| {
                 let host = Arc::new(NativeSender);
-                // English only in both languages (owner rule), as the Red Team terminal.
-                ClientPanel::new(shelf, editor, traffic, host, Lang::En, theme_mode, cx)
+                ClientPanel::new(shelf, editor, traffic, host, lang, theme_mode, cx)
             })
         };
         let workflows_store = cx.new(|_| {
@@ -864,6 +960,7 @@ impl ClientHost for NativeSender {
 /// What the native send path answered, as the repeater's editor shows a response. A
 /// send that was refused (scope), held (the fence) or failed says why in `error`.
 fn native_response(outcome: rever_tools_http::SendOutcome) -> RepeaterResponse {
+    use rever_tools_http::NoAnswer;
     let mut headers = rever_ui_repeater::Headers::new();
     for (name, value) in outcome.headers {
         // A header sent more than once keeps every value, one per line, as a capture does.
@@ -882,6 +979,12 @@ fn native_response(outcome: rever_tools_http::SendOutcome) -> RepeaterResponse {
         body_truncated: false,
         time_ms: outcome.elapsed_ms,
         error: outcome.error,
+        error_key: outcome.no_answer.map(|case| match case {
+            NoAnswer::NoHost => "client.failed.noHost",
+            NoAnswer::Refused => "client.failed.refused",
+            NoAnswer::TimedOut => "client.failed.timedOut",
+            NoAnswer::Certificate => "client.failed.certificate",
+        }),
         sent_from: None,
     }
 }
@@ -1205,6 +1308,158 @@ mod tests {
             storage.set("a", "4").unwrap();
             assert!(told.borrow().is_empty());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The stores of a run in `dir`, and the files of its settings and of the shelf's site.
+    fn stores_in(dir: &std::path::Path, cx: &mut App) -> (Stores, [std::path::PathBuf; 2]) {
+        let (tell, _) = notices();
+        let (settings, shelf) = (dir.join(STORAGE_FILE), dir.join(CLIENT_SHELF_DIR));
+        let storage = FileStorage::open(&settings);
+        let storage = Rc::new(Watched::new(storage, UserFile::Settings, tell.clone()));
+        let files = shelf_files(shelf.clone(), tell.clone());
+        let stores = Stores::with(Arc::default(), storage, Some(files), tell, cx);
+        (stores, [settings, shelf.join("https_api.test.json")])
+    }
+
+    /// A second of a page that counts in its title and polls its API, as a pump sees it.
+    fn a_second(stores: &Stores, second: usize, cx: &mut App) {
+        let title = format!("0:{second:02}");
+        let call = rever_core::traffic::RequestPatch {
+            request_id: title.clone(),
+            url: Some("https://api.test/news".to_owned()),
+            method: Some("GET".to_owned()),
+            resource_type: Some("XHR".to_owned()),
+            status: Some(200),
+            ..Default::default()
+        };
+        stores.traffic.lock().unwrap().upsert(call, 1_000);
+        stores.history.update(cx, |history, _| {
+            history.push(rever_ui_history::history::NewHistoryEntry {
+                tab_id: "t1".to_owned(),
+                url: "https://a.test/".to_owned(),
+                title: String::new(),
+            });
+            history.update_title("t1", "https://a.test/", &title);
+        });
+        stores.storage.set_later("rev:tabs", &title);
+        let traffic = stores.traffic.clone();
+        stores
+            .client
+            .update(cx, |client, _| client.ingest(&traffic, 5_000));
+        stores.write_soon(false, cx);
+    }
+
+    /// The title and the calls that the files have.
+    fn written([settings, site]: &[std::path::PathBuf; 2]) -> (Option<String>, String, u64) {
+        let settings = FileStorage::open(settings);
+        let history = settings.get("rev:history").unwrap_or_default();
+        let site = std::fs::read(site).unwrap_or_default();
+        let site: serde_json::Value = serde_json::from_slice(&site).unwrap_or_default();
+        let calls = site["endpoints"][0]["calls"].as_u64();
+        (settings.get("rev:tabs"), history, calls.unwrap_or_default())
+    }
+
+    #[gpui::test]
+    fn a_page_that_changes_every_second_is_written_every_few(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("ticks");
+        let (stores, files) = cx.update(|cx| stores_in(&dir, cx));
+        let wait = |ms: u64, cx: &gpui::TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.run_until_parked();
+        };
+        // One page load: its address, its title, its tab and its call are one write.
+        cx.update(|cx| a_second(&stores, 0, cx));
+        assert!(files.iter().all(|file| !file.exists()));
+        wait(300, cx);
+        let (tab, history, calls) = written(&files);
+        assert_eq!((tab.as_deref(), calls), (Some("0:00"), 1));
+        assert!(history.contains("0:00"), "{history}");
+
+        // Each write is a new file under the old name.
+        let inode = |file: &std::path::PathBuf| std::fs::metadata(file).unwrap().ino();
+        let mut writes = [0, 0];
+        let mut last = files.each_ref().map(inode);
+        for second in 1..=99 {
+            cx.update(|cx| a_second(&stores, second, cx));
+            for _ in 0..4 {
+                wait(250, cx);
+                for (at, file) in files.iter().enumerate() {
+                    let now = inode(file);
+                    writes[at] += usize::from(std::mem::replace(&mut last[at], now) != now);
+                }
+            }
+        }
+        eprintln!("99 seconds: {writes:?} writes of the settings and of the site");
+        assert!(
+            writes.iter().all(|writes| (30..=34).contains(writes)),
+            "{writes:?}"
+        );
+        // It is quiet: the end is written, and nothing after it.
+        wait(3_000, cx);
+        let (tab, history, calls) = written(&files);
+        assert_eq!((tab.as_deref(), calls), (Some("0:99"), 100));
+        assert!(history.contains("0:99"), "{history}");
+        let last = files.each_ref().map(inode);
+        cx.update(|cx| stores.write_soon(false, cx));
+        wait(60_000, cx);
+        assert_eq!(files.each_ref().map(inode), last);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_end_of_every_scan_is_written_at_once_and_what_follows_it_later(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = scratch("scans");
+        let (stores, files) = cx.update(|cx| stores_in(&dir, cx));
+        for second in [1, 3] {
+            cx.update(|cx| stores.write_soon(true, cx));
+            // This one ends in a pump that has news.
+            for second in [second, second + 1] {
+                cx.update(|cx| a_second(&stores, second, cx));
+            }
+            let (tab, history, calls) = written(&files);
+            let title = format!("0:0{second}");
+            assert_eq!((tab, calls), (Some(title.clone()), second as u64));
+            assert!(history.contains(&title), "{history}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Nothing can be written for a while, as on a full disk.
+    #[gpui::test]
+    fn what_could_not_be_written_is_written_later(cx: &mut gpui::TestAppContext) {
+        let dir = scratch("later");
+        let (stores, files) = cx.update(|cx| stores_in(&dir, cx));
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        cx.update(|cx| a_second(&stores, 1, cx));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        std::fs::remove_file(&dir).unwrap();
+        // No page does anything any more.
+        cx.quit();
+        let (tab, history, calls) = written(&files);
+        assert_eq!((tab.as_deref(), calls), (Some("0:01"), 1));
+        assert!(history.contains("0:01"), "{history}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn what_waits_is_written_when_the_app_ends(cx: &mut gpui::TestAppContext) {
+        let dir = scratch("ends");
+        let (stores, files) = cx.update(|cx| stores_in(&dir, cx));
+        cx.update(|cx| a_second(&stores, 7, cx));
+        assert!(files.iter().all(|file| !file.exists()));
+        // As when the window closed and took the browser with it.
+        drop(stores);
+        cx.run_until_parked();
+        cx.quit();
+        let (tab, history, calls) = written(&files);
+        assert_eq!((tab.as_deref(), calls), (Some("0:07"), 1));
+        assert!(history.contains("0:07"), "{history}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1537,7 +1792,7 @@ mod tests {
             ],
             body: "{\"ok\":true}".to_owned(),
             elapsed_ms: 12,
-            error: None,
+            ..rever_tools_http::SendOutcome::default()
         });
         assert_eq!(
             (

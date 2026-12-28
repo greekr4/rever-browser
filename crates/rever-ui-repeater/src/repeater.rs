@@ -152,6 +152,9 @@ pub struct RepeaterResponse {
     pub time_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The locale key of a sentence that says what `error` means, for the usual cases.
+    #[serde(skip)]
+    pub error_key: Option<&'static str>,
     /// The tab it was sent from, as `t3 shop.test`, when a page sent it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<String>,

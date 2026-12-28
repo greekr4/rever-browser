@@ -2,13 +2,11 @@
 //! in a sidebar. Either one is also the window's title bar, as in Chrome: the traffic
 //! lights sit at its left end and its empty part drags the window.
 
-use std::time::Duration;
-
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, FontWeight,
-    MouseButton, MouseDownEvent, Rgba, SharedString, TextRun, Window, div, img, point, prelude::*,
-    px, rgb,
+    AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, FontWeight, MouseButton,
+    MouseDownEvent, Rgba, SharedString, TextRun, Window, div, img, point, prelude::*, px, rgb,
 };
+use rever_ui_kit::halo;
 use rever_ui_kit::theme::Theme;
 use rever_ui_state::tabs::{NEW_TAB_URL, address_text};
 
@@ -28,8 +26,8 @@ const TRAFFIC_LIGHTS_WIDTH: f32 = 90.0;
 const AGENT_RING: u32 = 0x3ddc84;
 
 /// An agent tab's favicon in a 1.5px green ring 2px out; the gap shows the tab's own
-/// color. The ring pulses while the tab waits for the user (`Some(true)`). Drawn over
-/// the tab's padding, so the tab keeps its width.
+/// color. While the tab waits for the user (`Some(true)`) the ring has a halo, which pulses
+/// a few times first. Drawn over the tab's padding, so the tab keeps its width.
 fn agent_ring(ring: Option<bool>, favicon: AnyElement) -> AnyElement {
     let Some(pulsing) = ring else {
         return favicon;
@@ -46,25 +44,20 @@ fn agent_ring(ring: Option<bool>, favicon: AnyElement) -> AnyElement {
     if !pulsing {
         return ring.into_any_element();
     }
-    // The pill dot's pulse: a halo grows and fades once every 1.6 seconds.
-    ring.with_animation(
-        "agent-ring-pulse",
-        Animation::new(Duration::from_millis(1600)).repeat(),
-        |ring, progress| {
-            let eased = 1.0 - (1.0 - progress).powi(2);
-            ring.shadow(vec![BoxShadow {
-                color: Rgba {
-                    a: 0.55 * (1.0 - eased),
-                    ..rgb(AGENT_RING)
-                }
-                .into(),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(6.5 * eased),
-                inset: false,
-            }])
-        },
-    )
+    ring.with_animation("agent-ring-pulse", halo::waiting(), |ring, progress| {
+        let (grown, opacity) = halo::waiting_pulse(progress);
+        ring.shadow(vec![BoxShadow {
+            color: Rgba {
+                a: opacity,
+                ..rgb(AGENT_RING)
+            }
+            .into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(6.5 * grown),
+            inset: false,
+        }])
+    })
     .into_any_element()
 }
 

@@ -17,7 +17,7 @@ use rever_tools_redteam::findings::{
     Finding, ReportBucket, clear_findings_for_site, forget_removed, list_findings, mask_pii,
     merge_reported, removed_findings, report_bucket, reported, scan_findings,
 };
-use rever_tools_redteam::weakness::{Claim, Place, differ};
+use rever_tools_redteam::weakness::{Claim, Place, Same, differ};
 use rever_ui_kit::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -332,7 +332,7 @@ fn not_called(ctx: &ToolContext, scan: &ScanRun, changes: &Changes) -> usize {
     calls.extend(rows.map(|row| (row.method.clone(), row.url.clone())));
     let calls = calls
         .iter()
-        .filter_map(|(method, url)| Place::of_call(method, &spelled_alike(url)));
+        .filter_map(|(method, url)| Place::endpoint(method, &spelled_alike(url)));
     let found = changes.new.iter().chain(&changes.still);
     let looked_at: Vec<Place> = found.filter_map(Place::of).chain(calls).collect();
     gone.retain(|place| !looked_at.iter().any(|call| call.is(place)));
@@ -455,7 +455,7 @@ impl Row {
         tags.sort_unstable();
         Self {
             place: Place::of(&finding),
-            claim: Claim::of(&finding),
+            claim: Claim::of(&finding).filter(Claim::is_clear),
             vuln_key: vuln_key_of(&finding),
             address: address(&finding),
             tags,
@@ -494,7 +494,9 @@ impl Row {
     /// Whether both are at one address.
     fn at(&self, other: &Self) -> bool {
         match (&self.place, &other.place) {
-            (Some(a), Some(b)) => a.is(b),
+            // What only its address says is compared as an address: it leaves out the account
+            // of a scan.
+            (Some(a), Some(b)) if a.is_named() && b.is_named() => a.is(b),
             _ => !self.address.is_empty() && self.address == other.address,
         }
     }
@@ -619,7 +621,7 @@ fn same(a: &Row, b: &Row) -> bool {
             && both("param").is_none_or(|(a, b)| a == b);
     }
     if let Some((a, b)) = a.claim.as_ref().zip(b.claim.as_ref()) {
-        return a.fits(b);
+        return a.same(b) == Same::Yes;
     }
     let apart = a.address != b.address && !a.address.is_empty() && !b.address.is_empty();
     (a.vuln_key.is_some() && a.vuln_key == b.vuln_key && !differ(&a.finding, &b.finding, false))

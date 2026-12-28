@@ -1,14 +1,17 @@
-//! When two findings are about one weakness: the same endpoint and the same kind.
+//! When two findings are about one weakness: one place where the site has to be repaired,
+//! which is an endpoint and what is wrong with it.
 //!
 //! Both are read from what a session writes (`METHOD /path` and the kind in the title, the
-//! tags) or from the endpoint of a machine check. What is not clear makes them two: a
-//! finding that is lost is worse than one that is there twice.
+//! tags) or from the endpoint of a machine check. What is not clear stays two, for a finding
+//! that is lost is worse than one that is there twice, but [`Same::Maybe`] says so: whoever
+//! recorded it is asked.
 
-use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use regex::Regex;
-use rever_analysis::endpoint_template::template_path;
+use rever_analysis::endpoint_template::fold_items;
+use rever_analysis::source_scan::Templates;
 use rever_scope::findings_dedupe::{DedupableFinding, title_without_param};
 use rever_scope::findings_scope::origin_of;
 use serde_json::Value;
@@ -29,7 +32,7 @@ fn compiled(patterns: &[(&'static str, &str)]) -> Vec<(&'static str, Regex)> {
 }
 
 /// What is wrong. Two findings must name the same of these, all of them: "SSRF that reads
-/// local files" is not the finding "SSRF". They are looked for in the [`plain`] text.
+/// local files" may be another one than "SSRF". They are looked for in the [`plain`] text.
 static CAUSES: Kinds = LazyLock::new(|| {
     compiled(&[
         (
@@ -97,11 +100,23 @@ static CAUSES: Kinds = LazyLock::new(|| {
         ),
         (
             "price",
-            r"price.?(?:tamper|manip)|(?:가격|단가|금액) ?(?:변조|조작)",
+            r"price.?(?:tamper|manip)|(?:가격|단가|금액|요금|비용|총액) ?(?:변조|조작)",
+        ),
+        (
+            "amount",
+            r"negative.{0,3}(?:quantity|amount|value|price|total|number)|음수 ?(?:수량|금액|값|가격|개수)",
+        ),
+        (
+            "mass_assignment",
+            r"mass.?assign|over.?posting|auto.?binding|대량 ?할당|매스 ?어사인",
+        ),
+        (
+            "step_skip",
+            r"payment.{0,8}(?:bypass|skip)|(?:step|stage|workflow).{0,8}(?:bypass|skip)|결제.{0,8}(?:우회|없이|생략)|단계 ?(?:우회|생략|건너)",
         ),
         (
             "rate_limit",
-            r"rate.?limit|brute.?force|무차별 ?대입|(?:시도|로그인 ?횟수|속도|요청 ?수).{0,8}제한|요청 ?제한",
+            r"rate.?limit|brute.?force|무차별 ?대입|(?:시도|로그인 ?횟수|속도|요청 ?수).{0,8}제한|요청 ?제한|\blimit.{0,10}reset|(?:한도|횟수).{0,6}초기화",
         ),
         ("file_upload", r"(?:file|unrestricted).?upload|파일 ?업로드"),
         (
@@ -138,7 +153,7 @@ static EFFECTS: Kinds = LazyLock::new(|| {
         ("idor", r"\bidor\b|\bbola\b|broken.?object"),
         (
             "access_control",
-            r"\bbfla\b|broken.?(?:access|function)|access.?control",
+            r"\bbfla\b|broken.?(?:access|function)|access.?control|(?:stale|unauthori[sz]ed).?access|\brevocation\b|(?:권한|소속|소유자?).{0,8}(?:누락|미검증|미회수|우회|상승)",
         ),
         ("broken_auth", r"broken.?auth|auth.?bypass|\bno ?auth\b"),
         (
@@ -148,6 +163,10 @@ static EFFECTS: Kinds = LazyLock::new(|| {
         (
             "data_exposure",
             r"excessive.?data|data.?exposure|과다 ?노출",
+        ),
+        (
+            "info_leak",
+            r"info(?:rmation)?.?(?:leak|disclos)|credentials?.{0,3}(?:leak|expos)|정보 ?(?:노출|유출)",
         ),
     ])
 });
@@ -166,10 +185,23 @@ fn plain(text: &str) -> String {
     DENIED.replace_all(&text, " ").into_owned()
 }
 
+/// The names of the known kinds, for who records a finding: a word from this list says more
+/// than a title in other words each time.
+pub fn names() -> Vec<&'static str> {
+    let causes = CAUSES.iter().map(|(kind, _)| *kind);
+    let effects = EFFECTS.iter().map(|(kind, _)| *kind);
+    causes.chain(effects).chain(["other"]).collect()
+}
+
 /// The kinds of weakness a finding names. Empty when it names none of the known ones.
 pub fn kinds(f: &DedupableFinding) -> BTreeSet<&'static str> {
     if f.category == "endpoint" {
         return BTreeSet::new();
+    }
+    // Who recorded it picked the name from the list.
+    let picked = field(f, "kind").filter(|kind| *kind != "other");
+    if let Some(kind) = names().into_iter().find(|name| picked == Some(name)) {
+        return BTreeSet::from([kind]);
     }
     let text = plain(&format!("{} {}", title_without_param(f), f.tags.join(" ")));
     let named = |all: &Kinds| {
@@ -197,8 +229,134 @@ pub fn kinds(f: &DedupableFinding) -> BTreeSet<&'static str> {
     kinds
 }
 
+/// Kinds that are repaired at one place of an endpoint. Every session has its own word for
+/// "nobody checks who asks here", and for "the server takes what it should work out itself".
+const ONE_REPAIR: [&[&str]; 2] = [
+    &["access_control", "broken_auth", "idor"],
+    &["mass_assignment", "price"],
+];
+
+/// Kinds that say that an answer tells too much. Two of them at one endpoint can be one field
+/// that is too many or two.
+const TELLS: [&str; 3] = ["data_exposure", "info_leak", "verbose_error"];
+
+/// Kinds that are about who asks. The method and the path say where they are repaired, and
+/// which field a session names with them says nothing.
+const WHO_ASKS: [&str; 4] = ["access_control", "broken_auth", "csrf", "session_end"];
+
+/// Kinds that say how a rule of the site is got around. Which of them it is depends on who
+/// looks: a coupon taken twice is "reuse" or "a race", a role in the body "mass assignment"
+/// or "access control". Two of them at one endpoint can be one weakness.
+const RULES: [&str; 11] = [
+    "access_control",
+    "amount",
+    "broken_auth",
+    "enumeration",
+    "idor",
+    "mass_assignment",
+    "price",
+    "race",
+    "reuse",
+    "session_end",
+    "step_skip",
+];
+
+/// Kinds that are about the whole call: which of its fields a session names says nothing.
+const OF_THE_CALL: [&str; 14] = [
+    "access_control",
+    "broken_auth",
+    "csrf",
+    "data_exposure",
+    "enumeration",
+    "idor",
+    "info_leak",
+    "mass_assignment",
+    "race",
+    "rate_limit",
+    "reuse",
+    "session_end",
+    "step_skip",
+    "verbose_error",
+];
+
+/// Kinds that say whose data a call gives away. One session writes that it does not ask who
+/// calls, the next one what it shows.
+const WHOSE: [&str; 7] = [
+    "access_control",
+    "broken_auth",
+    "data_exposure",
+    "enumeration",
+    "idor",
+    "info_leak",
+    "mass_assignment",
+];
+
+/// Whether `kinds` say that nobody checks who asks, and nothing else.
+pub(crate) fn is_about_rights(kinds: &BTreeSet<&str>) -> bool {
+    !kinds.is_empty() && kinds.iter().all(|kind| ONE_REPAIR[0].contains(kind))
+}
+
+/// Whether two sets of kinds are repaired at one place. `None` when one of them is empty.
+pub(crate) fn one_repair(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> Option<Same> {
+    let same = |a: &str, b: &str| {
+        a == b
+            || ONE_REPAIR
+                .iter()
+                .any(|kinds| kinds.contains(&a) && kinds.contains(&b))
+    };
+    let found = |kinds: &BTreeSet<&str>, others: &BTreeSet<&str>| {
+        let named = |kind: &&&str| others.iter().any(|other| same(kind, other));
+        kinds.iter().filter(named).count()
+    };
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    // "XSS" says less than "stored XSS", so it can be the same one.
+    let less = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
+        let mut pairs = IMPLIED.iter();
+        pairs.any(|(kind, implied)| a.contains(kind) && b.contains(implied))
+    };
+    Some(match (found(a, b), found(b, a)) {
+        (0, _) if less(a, b) || less(b, a) => Same::Maybe,
+        (0, _) if a.union(b).all(|kind| RULES.contains(kind)) => Same::Maybe,
+        (0, _) if a.union(b).all(|kind| WHOSE.contains(kind)) => Same::Maybe,
+        (0, _) if a.union(b).all(|kind| TELLS.contains(kind)) => Same::Maybe,
+        (0, _) => Same::No,
+        (of_a, of_b) if of_a == a.len() && of_b == b.len() => Same::Yes,
+        // One of them names something else too.
+        _ => Same::Maybe,
+    })
+}
+
+/// Whether a session means the kind `check` with its `word`: "sql injection" is `sqli`.
+pub fn means(word: &str, check: &str) -> bool {
+    with_kinds(word, check, |word, check| {
+        one_repair(word, check) == Some(Same::Yes)
+    })
+}
+
+/// Whether `word` names the kind `check` itself: "access control" is repaired where `idor` is, and
+/// says less.
+pub fn is_just(word: &str, check: &str) -> bool {
+    with_kinds(word, check, |word, check| !word.is_empty() && word == check)
+}
+
+fn with_kinds(
+    word: &str,
+    check: &str,
+    ask: impl Fn(&BTreeSet<&str>, &BTreeSet<&str>) -> bool,
+) -> bool {
+    let of = |word: &str| DedupableFinding {
+        category: "vuln".to_owned(),
+        tags: vec![word.to_owned()],
+        ..DedupableFinding::default()
+    };
+    ask(&kinds(&of(word)), &kinds(&of(check)))
+}
+
 /// Kinds that leave open what they are about: no limit on the text or on the picture, a
-/// password that is sent or that is kept in cleartext.
+/// password that is sent or that is kept in cleartext, no limit on the codes somebody tries
+/// or on the messages somebody has sent, a slip or a code that is used twice.
 const VAGUE: [&str; 5] = [
     "cleartext",
     "rate_limit",
@@ -225,6 +383,26 @@ fn vague_words(f: &DedupableFinding, kinds: &BTreeSet<&str>) -> BTreeSet<String>
     words.map(str::to_owned).collect()
 }
 
+/// What a title says, to compare it with another one: its words, and those that are not in
+/// Latin letters as their pairs of letters, since Korean writes a particle behind the word.
+fn said(title: &str) -> BTreeSet<String> {
+    let text = plain(&METHOD.replace_all(title, " "));
+    let mut said = BTreeSet::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let letters: Vec<char> = word.chars().collect();
+        if word.is_ascii() || letters.len() < 3 {
+            said.extend((!word.is_empty()).then(|| word.to_owned()));
+        } else {
+            said.extend(
+                letters
+                    .windows(2)
+                    .map(|pair| pair.iter().collect::<String>()),
+            );
+        }
+    }
+    said
+}
+
 fn field<'a>(f: &'a DedupableFinding, key: &str) -> Option<&'a str> {
     f.extra.get(key).and_then(Value::as_str)
 }
@@ -232,12 +410,17 @@ fn field<'a>(f: &'a DedupableFinding, key: &str) -> Option<&'a str> {
 static METHOD: LazyLock<Regex> =
     LazyLock::new(|| regex(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b"));
 
-/// `METHOD /path` or `METHOD https://host/path`, without the query.
+/// `METHOD /path` or `METHOD https://host/path`, without the query. Behind an arrow the
+/// method can be left out: `PUT /me/name → /tools/{id}`.
 static ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r#"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) +((?:https?|wss?)://[^/\s]+)?(/[^\s?#`"]*)"#,
+        r#"(?:\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) +|(?:→|⇒|->|=>) *)((?:https?|wss?)://[^/\s]+)?(/[^\s?#`"]*)"#,
     )
 });
+
+/// What stands between the two endpoints of one weakness: the text goes in at the first one
+/// and comes out at the second one. The second one can also stand in brackets.
+static LEADS_TO: LazyLock<Regex> = LazyLock::new(|| regex(r"→|⇒|->|=>|\([^()]*$"));
 
 /// A second path behind the first: `GET /search, /plants`.
 static SEVERAL: LazyLock<Regex> =
@@ -280,7 +463,7 @@ fn escaped(path: String) -> String {
     url.path().to_owned()
 }
 
-/// The path with its ids and open values as `:id`, and without empty segments.
+/// The path with its ids, keys and open values as `:id`, and without empty segments.
 fn folded(path: &str) -> String {
     let path = OPEN.replace_all(path, |found: &regex::Captures| {
         if found[0].starts_with('/') {
@@ -289,8 +472,48 @@ fn folded(path: &str) -> String {
             ":id"
         }
     });
-    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    template_path(&escaped(format!("/{}", segments.join("/"))))
+    let segments = path.split('/').filter(|part| !part.is_empty());
+    let segments: Vec<&str> = segments.collect();
+    fold_items(&escaped(format!("/{}", segments.join("/"))))
+}
+
+/// What the running scan knows of the addresses of its site: those with the name of an item in
+/// them (`/category/news/feed/` of WordPress, `/c/support/9` of Discourse), and the paths that it
+/// saw and that are one of these.
+#[derive(Default)]
+struct Known {
+    items: Templates,
+    seen: HashSet<String>,
+}
+
+static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+
+/// Takes in what the running scan learned: `/feed/garden` and `/feed/kitchen` are one call, and
+/// nothing in the words says so. `seen` are the paths of the site that are such an item.
+pub fn know_items(items: Templates, seen: impl IntoIterator<Item = String>) {
+    let seen = seen
+        .into_iter()
+        .map(|path| path.trim_end_matches('/').to_owned());
+    *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = Known {
+        items,
+        seen: seen.collect(),
+    };
+}
+
+/// The path of a call with its items folded, and the kind of address it looks like when that
+/// is not sure: `/feed/export` can be one more section or something else.
+fn placed(method: &str, path: &str) -> (String, Option<String>) {
+    let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = path.trim_end_matches('/');
+    let alone = folded(path);
+    let Some(kind) = known.items.fold(method, path).map(|kind| folded(&kind)) else {
+        return (alone, None);
+    };
+    let sure = kind == alone || known.seen.contains(&escaped(path.to_owned()));
+    match sure {
+        true => (kind, None),
+        false => (alone, Some(kind)),
+    }
 }
 
 /// Host and port of an address. One computer has several loopback names, and a socket has
@@ -305,88 +528,251 @@ fn host_of(url: &url::Url) -> Option<String> {
     })
 }
 
-/// The method, the path and the host in a title, when it names one endpoint.
-fn titled(title: &str) -> Option<(String, String, Option<String>)> {
-    let mut found = ENDPOINT.captures_iter(title).map(|hit| {
-        let path = PARTICLE.replace(bare(&hit[3]), "${1}");
-        let host = hit.get(2).map(|host| host.as_str().to_owned());
-        (hit[1].to_owned(), folded(bare(&path)), host)
-    });
-    let (method, path, host) = found.next()?;
-    let another = found.any(|(m, p, _)| (&m, &p) != (&method, &path))
-        || METHOD.find_iter(title).any(|m| m.as_str() != method)
-        || SEVERAL.is_match(title);
-    (!another).then_some((method, path, host))
+/// An endpoint a finding names.
+#[derive(Clone, Debug, PartialEq)]
+struct Spot {
+    /// `None` when the finding does not say it.
+    method: Option<String>,
+    path: String,
+    /// The path of its address, when the title leaves a value of it open: `/plants/{code}`
+    /// with the address `/plants/FERN-7` is the finding about `/plants/FERN-7`.
+    example: Option<String>,
+    /// The kind of address it can be one of, when that is not sure ([`placed`]).
+    kind: Option<String>,
 }
 
-/// The endpoint a finding is about.
-#[derive(Debug, PartialEq)]
+impl Spot {
+    fn new(method: Option<&str>, path: &str) -> Self {
+        let (path, kind) = placed(method.unwrap_or("GET"), path);
+        Self {
+            method: method.map(str::to_owned),
+            path,
+            example: None,
+            kind,
+        }
+    }
+
+    /// Whether it can be the same endpoint: one of them is maybe an item like the other one.
+    fn can_be(&self, other: &Self) -> bool {
+        let one_method = match (&self.method, &other.method) {
+            (Some(method), Some(theirs)) => method == theirs,
+            _ => true,
+        };
+        let kind = |spot: &Self| spot.kind.clone().unwrap_or_else(|| spot.path.clone());
+        one_method && (self.kind.is_some() || other.kind.is_some()) && kind(self) == kind(other)
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        let one_method = match (&self.method, &other.method) {
+            (Some(method), Some(theirs)) => method == theirs,
+            _ => true,
+        };
+        let paths = |spot: &Self| [Some(spot.path.clone()), spot.example.clone()];
+        let theirs = paths(other);
+        one_method
+            && paths(self)
+                .iter()
+                .any(|path| path.is_some() && theirs.contains(path))
+    }
+}
+
+/// The endpoints in a title, when they are of one weakness, and the host it names.
+fn titled(title: &str) -> Option<(Vec<Spot>, Option<String>)> {
+    let mut spots: Vec<Spot> = Vec::new();
+    let (mut host, mut end) = (None, 0);
+    for hit in ENDPOINT.captures_iter(title) {
+        let whole = hit.get(0)?;
+        // An arrow is of the match when the path behind it has no method.
+        let between = &title[end..whole.start()];
+        let led = hit.get(1).is_none() || LEADS_TO.is_match(between);
+        let path = PARTICLE.replace(bare(&hit[3]), "${1}");
+        let spot = Spot::new(hit.get(1).map(|method| method.as_str()), bare(&path));
+        host = host.or(hit.get(2).map(|host| host.as_str().to_owned()));
+        end = whole.end();
+        if spots.iter().any(|known| known.is(&spot)) {
+            continue;
+        }
+        if !spots.is_empty() && !led {
+            return None;
+        }
+        spots.push(spot);
+    }
+    let methods = METHOD.find_iter(title);
+    let known = |method: &str| {
+        spots
+            .iter()
+            .any(|spot| spot.method.as_deref() == Some(method))
+    };
+    let another =
+        methods.into_iter().any(|method| !known(method.as_str())) || SEVERAL.is_match(title);
+    (!another && !spots.is_empty()).then_some((spots, host))
+}
+
+/// The endpoint a finding is about, or the two of a text that goes in at one of them and
+/// comes out at the other one.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     /// The host in its title or its address. `None` when it has neither.
     host: Option<String>,
     /// The site it was recorded on: the domain, without the name of a host in it.
     site: Option<String>,
-    method: String,
-    path: String,
-    /// The path of its address, when the title leaves a value of it open: `/plants/{code}`
-    /// with the address `/plants/FERN-7` is the finding about `/plants/FERN-7`.
-    example: Option<String>,
+    spots: Vec<Spot>,
+    /// What else it names: where the effect shows, in the title or as its address.
+    others: Vec<Spot>,
 }
 
+/// A path in a title, with or without its method.
+static PATHS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"(?:^|[\s(`"'\[→>])(/[A-Za-z0-9_{<:\[][^\s?#`"]*)"#));
+
 impl Place {
-    /// `None` when the finding names no method and path, or more than one.
+    /// `None` when the finding names no endpoint, or several of which each is weak.
     pub fn of(f: &DedupableFinding) -> Option<Self> {
         let checked = field(f, "machineEndpoint").and_then(|endpoint| endpoint.split_once(' '));
-        let (method, path, host) = match checked {
-            Some((method, path)) => (method.to_owned(), folded(path), None),
-            None => titled(&f.title)?,
-        };
         let url = field(f, "url").and_then(|url| url::Url::parse(url).ok());
-        let example = url.as_ref().map(|url| folded(url.path())).filter(|real| {
-            let (open, real) = (path.split('/'), real.split('/'));
-            open.clone().count() == real.clone().count()
-                && open.zip(real).all(|(o, r)| o == ":id" || o == r)
+        let spot = Spot::new;
+        let (mut spots, host) = match (checked, titled(&f.title)) {
+            (Some((method, path)), _) => (vec![spot(Some(method), path)], None),
+            (None, Some(titled)) => titled,
+            // Without a method in the title it is the endpoint of its address.
+            (None, None) if METHOD.is_match(&f.title) => return None,
+            (None, None) => (vec![spot(None, url.as_ref()?.path())], None),
+        };
+        if let Some(real) = url.as_ref().map(|url| folded(url.path())) {
+            for spot in &mut spots {
+                let (open, real_parts) = (spot.path.split('/'), real.split('/'));
+                let fits = open.clone().count() == real_parts.clone().count()
+                    && open.zip(real_parts).all(|(o, r)| o == ":id" || o == r);
+                spot.example = Some(real.clone()).filter(|real| fits && *real != spot.path);
+            }
+        }
+        let paths = PATHS.captures_iter(&f.title).map(|hit| {
+            let path = PARTICLE.replace(bare(&hit[1]), "${1}");
+            bare(&path).to_owned()
         });
+        let address = url.as_ref().map(|url| url.path().to_owned());
+        let mut others: Vec<Spot> = Vec::new();
+        for path in paths.chain(address) {
+            let other = spot(None, &path);
+            let known = |all: &[Spot]| all.iter().any(|known| known.is(&other));
+            if !known(&spots) && !known(&others) {
+                others.push(other);
+            }
+        }
         let named = host.and_then(|host| url::Url::parse(&host).ok()).or(url);
         let site = named.as_ref().and_then(|url| origin_of(Some(url.as_str())));
         Some(Self {
             host: named.as_ref().and_then(host_of),
             site: site.or_else(|| field(f, "origin").map(str::to_owned)),
-            method,
-            example: example.filter(|real| *real != path),
-            path,
+            spots,
+            others,
         })
     }
 
-    /// The endpoint of a call.
-    pub fn of_call(method: &str, url: &str) -> Option<Self> {
+    /// The path of its first endpoint.
+    pub fn path(&self) -> &str {
+        self.spots.first().map_or("", |spot| spot.path.as_str())
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        self.meets(other) == Same::Yes
+    }
+
+    /// Whether the finding says it itself, and not only its address.
+    pub fn is_named(&self) -> bool {
+        self.spots.iter().any(|spot| spot.method.is_some())
+    }
+
+    /// The endpoint that a request went to.
+    pub fn endpoint(method: &str, url: &str) -> Option<Self> {
         let url = url::Url::parse(url).ok()?;
         Some(Self {
             host: host_of(&url),
             site: origin_of(Some(url.as_str())),
-            method: method.to_ascii_uppercase(),
-            path: folded(url.path()),
-            example: None,
+            spots: vec![Spot::new(Some(&method.to_ascii_uppercase()), url.path())],
+            others: Vec::new(),
         })
     }
 
-    pub fn path(&self) -> &str {
-        &self.path
+    /// Whether a request went to an endpoint of this place. A value that a title leaves open
+    /// is any value.
+    pub fn has(&self, method: &str, url: &str) -> bool {
+        let Some(at) = Self::endpoint(method, url) else {
+            return false;
+        };
+        let fits = |own: &Spot, spot: &Spot| {
+            let (mut open, mut real) = (own.path.split('/'), spot.path.split('/'));
+            let one_method = own.method.is_none() || own.method == spot.method;
+            let same = open
+                .by_ref()
+                .zip(real.by_ref())
+                .all(|(o, r)| o == ":id" || o == r);
+            one_method && same && own.path.split('/').count() == spot.path.split('/').count()
+        };
+        self.on_host_of(&at)
+            && self
+                .spots
+                .iter()
+                .any(|own| at.spots.iter().any(|spot| fits(own, spot)))
     }
 
-    pub fn is(&self, other: &Self) -> bool {
-        let paths = |place: &Self| [Some(place.path.clone()), place.example.clone()];
-        let theirs = paths(other);
-        let one_host = match (&self.host, &other.host) {
+    /// Whether they are two parts of one item: `/files/{id}` and `/files/{id}/thumb`.
+    fn beside(&self, other: &Self) -> bool {
+        let part_of = |item: &Spot, part: &Spot| {
+            let rest = part.path.strip_prefix(item.path.as_str());
+            item.path.ends_with("/:id")
+                && item.method == part.method
+                && rest.is_some_and(|rest| rest.starts_with('/') && !rest.contains(":id"))
+        };
+        let mut pairs = self
+            .spots
+            .iter()
+            .flat_map(|one| other.spots.iter().map(move |other| (one, other)));
+        self.on_host_of(other) && pairs.any(|(a, b)| part_of(a, b) || part_of(b, a))
+    }
+
+    /// Whether one of them only writes and the other one only reads.
+    fn leads_to(&self, other: &Self) -> bool {
+        let reads = |place: &Self| {
+            let mut spots = place.spots.iter();
+            spots.all(|spot| spot.method.as_deref() == Some("GET"))
+        };
+        self.on_host_of(other) && reads(self) != reads(other)
+    }
+
+    fn on_host_of(&self, other: &Self) -> bool {
+        match (&self.host, &other.host) {
             (Some(host), Some(theirs)) => host == theirs,
             // One of them says no more than the site.
             _ => self.site == other.site,
+        }
+    }
+
+    fn meets(&self, other: &Self) -> Same {
+        let met = |spots: &[Spot], theirs: &[Spot]| {
+            let met = |spot: &&Spot| theirs.iter().any(|other| spot.is(other));
+            spots.iter().filter(met).count()
         };
-        one_host
-            && self.method == other.method
-            && paths(self)
-                .iter()
-                .any(|path| path.is_some() && theirs.contains(path))
+        let ends = met(&self.spots, &other.others) + met(&self.others, &other.spots);
+        let met = met(&self.spots, &other.spots);
+        let near = |spot: &Spot| other.spots.iter().any(|theirs| spot.can_be(theirs));
+        if !self.on_host_of(other) {
+            Same::No
+        } else if met + ends == 0 {
+            // An address that only looks like the item of another one.
+            match self.spots.iter().any(near) {
+                true => Same::Maybe,
+                false => Same::No,
+            }
+        } else if met == 0 {
+            // One of them is about the endpoint where the other one shows.
+            Same::Maybe
+        } else if met < self.spots.len().min(other.spots.len()) {
+            // The same text comes out at another endpoint, or another text at this one.
+            Same::Maybe
+        } else {
+            Same::Yes
+        }
     }
 }
 
@@ -479,20 +865,145 @@ fn param_of(f: &DedupableFinding, kinds: &BTreeSet<&str>) -> Option<String> {
     })
 }
 
-/// What a finding claims, when its endpoint and its kind are clear.
-#[derive(Debug)]
+/// Whether two findings are about one weakness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Same {
+    No,
+    /// They can be: only who recorded them can tell.
+    Maybe,
+    Yes,
+}
+
+/// What a finding claims.
+#[derive(Clone, Debug)]
 pub struct Claim {
-    place: Place,
+    /// `None` when it is not clear.
+    place: Option<Place>,
     pub kinds: BTreeSet<&'static str>,
     words: BTreeSet<String>,
+    said: BTreeSet<String>,
     pub param: Option<String>,
     /// A machine check is behind it, so the parameter is the one it wrote into.
     checked: bool,
+    /// GraphQL has one endpoint for all its operations: without a name it is not clear which
+    /// one is meant.
+    open: bool,
+    /// The operation, where one address takes many of them.
+    operation: Option<String>,
+    /// The header that opens it to anybody who writes it.
+    header: Option<String>,
+    /// The files of scripts that its text names.
+    scripts: BTreeSet<String>,
+}
+
+/// The files of scripts that a finding names: `app.js`.
+fn scripts_of(f: &DedupableFinding) -> BTreeSet<String> {
+    static SCRIPT: LazyLock<Regex> = LazyLock::new(|| regex(r"[a-z0-9_.-]+\.m?js\b"));
+    let text = format!("{} {}", f.title, f.body).to_lowercase();
+    let found = SCRIPT.find_iter(&text);
+    found.map(|name| name.as_str().to_owned()).collect()
+}
+
+/// The header of a request that a finding names, when the site must not believe it.
+fn header_of(f: &DedupableFinding) -> Option<String> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"\b(x-[a-z0-9-]*[a-z0-9]|forwarded|client-ip|true-client-ip|origin|referer|user-agent)\b",
+        )
+    });
+    let named = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        let mut all = HEADER
+            .find_iter(&text)
+            .map(|found| found.as_str().to_owned());
+        all.find(|name| !name.contains("csrf") && !name.contains("xsrf"))
+    };
+    if let Some(sent) = field(f, "header") {
+        return Some(sent.to_owned());
+    }
+    // A title has "origin" as a word.
+    field(f, "param")
+        .and_then(named)
+        .or_else(|| named(&f.title).filter(|name| name.starts_with("x-")))
+}
+
+/// Whether the address `path` takes many operations: GraphQL and the RPC of one address.
+pub fn takes_many(path: &str) -> bool {
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    let last = last.unwrap_or_default().to_ascii_lowercase();
+    path.contains("graphql") || ["gql", "rpc", "jsonrpc", "json-rpc"].contains(&last.as_str())
+}
+
+/// Parameters that pick the screen of a page, so another word is another page.
+const SCREENS: [&str; 15] = [
+    "action",
+    "controller",
+    "do",
+    "mod",
+    "mode",
+    "module",
+    "option",
+    "page",
+    "route",
+    "screen",
+    "section",
+    "step",
+    "tab",
+    "type",
+    "view",
+];
+
+/// Whether the parameter `name` with `value` can pick a screen. A number is a page of a list.
+pub fn is_screen(name: &str, value: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+    SCREENS.contains(&name.to_ascii_lowercase().as_str())
+        && value.chars().any(char::is_alphabetic)
+        && value.len() <= 60
+        && value.chars().all(plain)
+}
+
+/// The screen that `url` picks at a page which has many: `page=profile` of
+/// `/index.php?page=profile`.
+pub fn screen_of(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let last = url.path().rsplit('/').next().unwrap_or_default();
+    let script = last.rsplit_once('.').is_some_and(|(_, ending)| {
+        ["asp", "aspx", "cfm", "cgi", "do", "jsp", "php", "pl"].contains(&ending)
+    });
+    let mut asked = url.query_pairs();
+    let picked = asked.find(|(name, value)| is_screen(name, value));
+    let picked = picked.filter(|_| script || url.path() == "/");
+    picked.map(|(name, value)| format!("{name}={value}"))
+}
+
+/// The operation a finding is about: the one of the request it cites, or the one that its
+/// title has behind the address: `POST /graphql AddBed: …`.
+fn operation_of(f: &DedupableFinding) -> Option<String> {
+    static TITLED: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"(/[\w./-]+)\s+\(?(?:(?:mutation|query|method)\s+)?([A-Za-z_][\w.]*)\)?(?:\s+(?:mutation|query))?\s*[:—]",
+        )
+    });
+    if let Some(known) = field(f, "operation") {
+        return Some(known.to_owned());
+    }
+    let named = TITLED.captures(&f.title)?;
+    // `addBed` and `drop_key`, and no name of a weakness.
+    let name = &named[2];
+    let has = |kind: fn(&char) -> bool| name.chars().any(|c| kind(&c));
+    let spelled =
+        has(char::is_ascii_lowercase) && has(|c| c.is_ascii_uppercase() || "._".contains(*c));
+    let word = DedupableFinding {
+        title: name.to_owned(),
+        category: f.category.clone(),
+        ..DedupableFinding::default()
+    };
+    (takes_many(&named[1]) && spelled && kinds(&word).is_empty()).then(|| name.to_owned())
 }
 
 /// Whether the parameter `known` of a machine check is one that a session `wrote`: it names
 /// several as `a&b`, and the field `/user/name` of a JSON body as `name` or `user.name`.
-fn is_one_of(known: &str, wrote: &str) -> bool {
+pub fn is_one_of(known: &str, wrote: &str) -> bool {
     fn steps(name: &str) -> Vec<&str> {
         name.split(['/', '.', '[', ']'])
             .filter(|step| !step.bytes().all(|byte| byte.is_ascii_digit()))
@@ -505,38 +1016,223 @@ fn is_one_of(known: &str, wrote: &str) -> bool {
 }
 
 impl Claim {
+    /// `None` for the inventory of a site: it claims nothing.
     pub fn of(f: &DedupableFinding) -> Option<Self> {
-        let (place, kinds) = (Place::of(f)?, kinds(f));
+        if f.category == "endpoint" {
+            return None;
+        }
+        let (place, kinds) = (Place::of(f), kinds(f));
         let param = param_of(f, &kinds);
-        // GraphQL has one endpoint for all its operations: without a name it is not clear
-        // which one is meant.
         let whole =
             |kind: &&str| kind.starts_with("graphql") || ["cors", "csrf", "cswsh"].contains(kind);
-        let clear = param.is_some() || !place.path.contains("graphql") || kinds.iter().all(whole);
-        (clear && !kinds.is_empty()).then(|| Self {
+        let operation = operation_of(f);
+        let open = param.is_none() && operation.is_none() && !kinds.iter().all(whole);
+        let mut claim = Self {
+            open: false,
             place,
             words: vague_words(f, &kinds),
+            said: said(&f.title),
             kinds,
             param,
             checked: field(f, "machineCheck").is_some(),
-        })
+            operation,
+            header: header_of(f),
+            scripts: scripts_of(f),
+        };
+        claim.open = open && claim.at_graphql();
+        Some(claim)
     }
 
-    /// Whether the other one can be about the same weakness. One that names no parameter
-    /// can be about each of them.
-    pub fn fits(&self, other: &Self) -> bool {
-        let param = match (&self.param, &other.param) {
-            (Some(a), Some(b)) if a != b => match (self.checked, other.checked) {
+    fn at_graphql(&self) -> bool {
+        let mut spots = self.place.iter().flat_map(|place| &place.spots);
+        spots.any(|spot| takes_many(&spot.path))
+    }
+
+    /// Whether it says at which endpoint it is and what is wrong there.
+    pub fn is_clear(&self) -> bool {
+        self.place.is_some() && !self.kinds.is_empty() && !self.open
+    }
+
+    /// Whether the other one is about the same weakness. One that names no parameter can be
+    /// about each of them.
+    pub fn same(&self, other: &Self) -> Same {
+        if self.same_header(other) {
+            return Same::Yes;
+        }
+        let kinds = one_repair(&self.kinds, &other.kinds);
+        let kinds = match kinds {
+            // The same field says what a limit or a second use is about.
+            Some(Same::Yes) if self.words != other.words && !self.same_field(other) => Same::Maybe,
+            Some(known) => known,
+            // The words tell what no name is known for.
+            None if self.kinds.is_empty() && other.kinds.is_empty() => {
+                // Nobody has a name for it. Only the same title is the same.
+                match !self.said.is_empty() && self.said == other.said {
+                    true => Same::Yes,
+                    false => Same::Maybe,
+                }
+            }
+            None => Same::Maybe,
+        };
+        let by_script = self.same_script(other);
+        let place = match (&self.place, &other.place) {
+            (Some(place), Some(theirs)) => match place.meets(theirs) {
+                Same::No if by_script != Same::No && place.on_host_of(theirs) => by_script,
+                // One session names where the text goes in, the other one where it comes out.
+                Same::No if self.kinds.contains("xss_stored") && place.leads_to(theirs) => {
+                    Same::Maybe
+                }
+                // A file and its picture: the check of the same id is missing at both.
+                Same::No if self.of_an_owner() && other.of_an_owner() && place.beside(theirs) => {
+                    Same::Maybe
+                }
+                met => met,
+            },
+            // Nothing says that they have anything in common but their kind.
+            _ if kinds == Same::Yes && !self.kinds.is_empty() => Same::Maybe,
+            _ => Same::No,
+        };
+        let open = self.open || other.open;
+        let clear = if open { Same::Maybe } else { Same::Yes };
+        let place = place.min(self.same_operation(other));
+        kinds.min(place).min(self.same_param(other)).min(clear)
+    }
+
+    /// Two operations of GraphQL are two places of the site. Two words in the `action` of
+    /// another address can go through one check.
+    fn same_operation(&self, other: &Self) -> Same {
+        // CORS and the like are rules of the address.
+        let whole = |claim: &Self| {
+            let mut kinds = claim.kinds.iter();
+            !claim.kinds.is_empty()
+                && kinds.all(|kind| {
+                    kind.starts_with("graphql") || ["cors", "csrf", "cswsh"].contains(kind)
+                })
+        };
+        if self.operation == other.operation || whole(self) && whole(other) {
+            return Same::Yes;
+        }
+        let both = self.operation.is_some() && other.operation.is_some();
+        match (both, self.at_graphql()) {
+            (true, true) => Same::No,
+            // One of them does not say which operation it means.
+            (false, false) => Same::Yes,
+            _ => Same::Maybe,
+        }
+    }
+
+    /// Whether both name the same operation or screen and the same parameter. Where only one of
+    /// them names one, or an address of many operations goes without, nobody knows.
+    pub fn same_names(&self, other: &Self) -> bool {
+        let open = self.open || other.open;
+        !open && self.operation == other.operation && self.one_param(other)
+    }
+
+    /// Whether both name the same parameter, each in its own spelling, or both name none.
+    fn one_param(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.param, &other.param) else {
+            return self.param == other.param;
+        };
+        // The place in the body says more than the name. Two places are the same or not.
+        let spells = |known: &str, wrote: &str| {
+            let of_body = known.starts_with('/') && !wrote.starts_with('/');
+            of_body && is_one_of(known, wrote) || known.ends_with(&format!(".{wrote}"))
+        };
+        a == b
+            || match (self.checked, other.checked) {
                 (true, false) => is_one_of(a, b),
                 (false, true) => is_one_of(b, a),
+                (false, false) => spells(a, b) || spells(b, a),
                 _ => false,
-            },
-            _ => true,
+            }
+    }
+
+    /// Whether both say that the same field has no limit or can be used again.
+    fn same_field(&self, other: &Self) -> bool {
+        let of_field = |claim: &Self| {
+            let mut kinds = claim.kinds.iter();
+            kinds.all(|kind| ["rate_limit", "reuse"].contains(kind))
         };
-        param
-            && self.kinds == other.kinds
-            && self.words == other.words
-            && self.place.is(&other.place)
+        self.param.is_some() && self.param == other.param && of_field(self) && of_field(other)
+    }
+
+    /// Whether one script writes the same parameter into two pages: it is repaired in the script,
+    /// whichever page loads it.
+    fn same_script(&self, other: &Self) -> Same {
+        let xss = |claim: &Self| {
+            let mut kinds = claim.kinds.iter();
+            !claim.kinds.is_empty() && kinds.all(|kind| ["xss", "xss_dom"].contains(kind))
+        };
+        let same = self.param.is_some() && self.param == other.param;
+        let another = !self.scripts.is_empty()
+            && !other.scripts.is_empty()
+            && self.scripts.is_disjoint(&other.scripts);
+        if !same || another || !xss(self) || !xss(other) {
+            return Same::No;
+        }
+        let dom = |claim: &Self| claim.kinds.contains("xss_dom");
+        match (dom(self), dom(other)) {
+            // Both name the script, and it is the same one.
+            (true, true) if !self.scripts.is_disjoint(&other.scripts) => Same::Yes,
+            (false, false) => Same::No,
+            _ => Same::Maybe,
+        }
+    }
+
+    /// Whether the same header opens both to somebody who may not have them, a page and the
+    /// call it loads or ten calls that read: the site believes the header at one place.
+    fn same_header(&self, other: &Self) -> bool {
+        let opens = |claim: &Self| {
+            let mut kinds = claim.kinds.iter();
+            !claim.kinds.is_empty() && kinds.all(|kind| WHOSE.contains(kind))
+        };
+        let place = self.place.as_ref().zip(other.place.as_ref());
+        self.header.is_some()
+            && self.header == other.header
+            && place.is_some_and(|(one, other)| one.on_host_of(other))
+            && opens(self)
+            && opens(other)
+    }
+
+    /// Whether it says that nobody checks who asks.
+    fn of_an_owner(&self) -> bool {
+        !self.kinds.is_empty() && self.kinds.iter().all(|kind| ONE_REPAIR[0].contains(kind))
+    }
+
+    /// Whether both name a parameter, and not the same one.
+    pub fn at_another_param(&self, other: &Self) -> bool {
+        self.same_param(other) == Same::No
+    }
+
+    fn same_param(&self, other: &Self) -> Same {
+        let (Some(a), Some(b)) = (&self.param, &other.param) else {
+            return Same::Yes;
+        };
+        // One address of GraphQL has many operations, and the field says which one.
+        let rule = |claim: &Self| {
+            let whole = claim.kinds.iter().all(|kind| OF_THE_CALL.contains(kind));
+            whole && !claim.kinds.is_empty() && !claim.at_graphql()
+        };
+        let who_asks = |claim: &Self| claim.kinds.iter().all(|kind| WHO_ASKS.contains(kind));
+        if rule(self) && rule(other) && who_asks(self) && who_asks(other) {
+            return Same::Yes;
+        }
+        // A rule of the call can be got around by either field, or each has its own rule. Or
+        // one of them has a name of its own for what is wrong.
+        let known = |claim: &Self| rule(claim) || claim.kinds.is_empty();
+        let unclear = known(self) && known(other) && (rule(self) || rule(other));
+        // Two sessions name what goes in and what comes out, or one of them in Korean.
+        let two_ends = |claim: &Self| {
+            let place = claim.place.as_ref();
+            place.is_some_and(|place| place.spots.len() > 1)
+        };
+        if self.one_param(other) {
+            Same::Yes
+        } else if unclear || two_ends(self) || two_ends(other) || a.is_ascii() != b.is_ascii() {
+            Same::Maybe
+        } else {
+            Same::No
+        }
     }
 }
 
@@ -544,12 +1240,25 @@ impl Claim {
 /// share is a request (`by_request`) they have to name the same kind at one endpoint.
 pub fn differ(a: &DedupableFinding, b: &DedupableFinding, by_request: bool) -> bool {
     let (of_a, of_b) = (kinds(a), kinds(b));
-    let known = !of_a.is_empty() && !of_b.is_empty();
-    let kind_differs = known && (of_a != of_b || vague_words(a, &of_a) != vague_words(b, &of_b));
+    let kind = one_repair(&of_a, &of_b);
+    let kind_differs = kind.is_some_and(|same| same != Same::Yes)
+        || kind.is_some() && vague_words(a, &of_a) != vague_words(b, &of_b);
     let Some((at_a, at_b)) = Place::of(a).zip(Place::of(b)) else {
         return kind_differs;
     };
+    // Two titles without an endpoint and one request: their addresses are where it shows.
+    if by_request && !(at_a.is_named() && at_b.is_named()) {
+        return kind_differs;
+    }
+    let operations = Claim::of(a)
+        .zip(Claim::of(b))
+        .is_some_and(|(a, b)| a.same_operation(&b) != Same::Yes);
+    let of_the_call = |kinds: &BTreeSet<&str>| {
+        !kinds.is_empty() && kinds.iter().all(|kind| WHO_ASKS.contains(kind))
+    };
     let params = match (param_of(a, &of_a), param_of(b, &of_b)) {
+        // The method and the path decide.
+        (Some(_), Some(_)) if of_the_call(&of_a) && of_the_call(&of_b) => false,
         (Some(a), Some(b)) => a != b,
         (None, None) => false,
         // The store joins one that names no parameter with the only check that fits. It is
@@ -559,7 +1268,7 @@ pub fn differ(a: &DedupableFinding, b: &DedupableFinding, by_request: bool) -> b
             field(named, "machineCheck").is_some() && field(named, "param").is_some()
         }
     };
-    !at_a.is(&at_b) || params || kind_differs || (by_request && !known)
+    !at_a.is(&at_b) || operations || params || kind_differs || (by_request && kind.is_none())
 }
 
 #[cfg(test)]
@@ -584,6 +1293,191 @@ mod tests {
             f.extra.insert("url".to_owned(), url.into());
         }
         f
+    }
+
+    /// A weakness of the whole call has no parameter, and a header that the site believes is
+    /// one weakness wherever it opens a door.
+    #[test]
+    fn who_asks_is_a_question_of_the_call_and_not_of_a_field() {
+        let of = |title: &str, kind: &str, param: &str| {
+            let path = title.split(' ').nth(1).unwrap().trim_end_matches(':');
+            let mut f = finding(title, "", path);
+            for (key, value) in [("kind", kind), ("param", param)] {
+                f.extra.insert(key.to_owned(), value.into());
+            }
+            Claim::of(&f).unwrap()
+        };
+        let door = of("POST /bell: rings without a login", "broken_auth", "key");
+        for (other, same) in [
+            (
+                ("POST /bell: anybody rings", "access_control", "from"),
+                Same::Yes,
+            ),
+            // It has a name of its own.
+            (
+                ("POST /bell: the ring of a stranger", "other", "from"),
+                Same::Maybe,
+            ),
+            (("POST /bell: SQL injection", "sqli", "from"), Same::No),
+            (
+                ("POST /gate: opens without a login", "broken_auth", "key"),
+                Same::No,
+            ),
+        ] {
+            let other = of(other.0, other.1, other.2);
+            assert_eq!(
+                [door.same(&other), other.same(&door)],
+                [same; 2],
+                "{other:?}"
+            );
+        }
+        let page = of("GET /desk: X-Staff opens it", "access_control", "X-Staff");
+        for (other, same) in [
+            (
+                (
+                    "GET /api/desk: a forged header",
+                    "broken_auth",
+                    "x-staff header",
+                ),
+                Same::Yes,
+            ),
+            (
+                ("GET /api/desk: a forged header", "broken_auth", "X-Team"),
+                Same::No,
+            ),
+            (
+                ("GET /api/desk: a forged header", "broken_auth", "id"),
+                Same::No,
+            ),
+            (
+                ("GET /api/desk: XSS in X-Staff", "xss", "X-Staff"),
+                Same::No,
+            ),
+            (
+                ("GET /api/keys: keys of others", "data_exposure", "X-Staff"),
+                Same::Yes,
+            ),
+        ] {
+            let other = of(other.0, other.1, other.2);
+            assert_eq!(
+                [page.same(&other), other.same(&page)],
+                [same; 2],
+                "{other:?}"
+            );
+        }
+    }
+
+    /// The script of two pages is repaired once. A page that the server writes is not.
+    #[test]
+    fn what_one_script_writes_into_two_pages_is_one_weakness() {
+        let of = |title: &str, kind: &str, body: &str| {
+            let path = title.split([' ', '?']).nth(1).unwrap();
+            let mut f = finding(title, "", path);
+            f.body = body.to_owned();
+            f.extra.insert("kind".to_owned(), kind.into());
+            Claim::of(&f).unwrap()
+        };
+        let home = of(
+            "GET /?from=: DOM XSS",
+            "xss_dom",
+            "static/greet.js writes it",
+        );
+        for (title, kind, body, same) in [
+            ("GET /start?from=: DOM XSS", "xss_dom", "", Same::Maybe),
+            (
+                "GET /start?from=: DOM XSS",
+                "xss_dom",
+                "in greet.js",
+                Same::Yes,
+            ),
+            (
+                "GET /start?from=: DOM XSS",
+                "xss_dom",
+                "in other.js",
+                Same::No,
+            ),
+            ("GET /start?to=: DOM XSS", "xss_dom", "", Same::No),
+            ("GET /start?from=: XSS", "xss", "", Same::Maybe),
+            ("GET /start?from=: stored", "xss_stored", "", Same::No),
+        ] {
+            let other = of(title, kind, body);
+            assert_eq!(
+                [home.same(&other), other.same(&home)],
+                [same; 2],
+                "{title} {body}"
+            );
+        }
+        let page = |path: &str| of(&format!("GET {path}?q=: reflected XSS"), "xss", "");
+        assert_eq!(page("/a").same(&page("/b")), Same::No);
+    }
+
+    /// The scan learned that the sections of a feed are items. Before that they are two places.
+    #[test]
+    fn two_sections_of_one_call_are_one_place_once_the_scan_knows_it() {
+        let of = |section: &str| {
+            let title = format!("GET /feed-of/{section}: 익명 글의 작성자 노출");
+            Claim::of(&finding(
+                &title,
+                "info-leak",
+                &format!("/feed-of/{section}"),
+            ))
+            .unwrap()
+        };
+        assert_eq!(of("garden").same(&of("kitchen")), Same::No);
+        let mut items = Templates::default();
+        items.add("GET", "/feed-of/{id}");
+        let seen = ["/feed-of/garden", "/feed-of/kitchen"].map(str::to_owned);
+        know_items(items, seen);
+        let same = of("garden").same(&of("kitchen"));
+        // One that no page called can be something else.
+        let export = of("garden").same(&of("export"));
+        let request = |path: &str| format!("{LAB}/feed-of/{path}");
+        let place =
+            Place::of(&finding("GET /feed-of/export: open", "", "/feed-of/export")).unwrap();
+        let proof = ["garden", "export"].map(|path| place.has("GET", &request(path)));
+        know_items(Templates::default(), []);
+        assert_eq!((same, export), (Same::Yes, Same::Maybe));
+        assert_eq!(proof, [false, true]);
+    }
+
+    #[test]
+    fn a_page_that_has_many_screens_says_which_one_is_shown() {
+        for (path, screen) in [
+            ("/office.php?page=keys&id=4", Some("page=keys")),
+            ("/?view=people", Some("view=people")),
+            ("/office.php?page=4", None),
+            ("/office.php?q=keys", None),
+            // A list and its filter.
+            ("/rooms?type=small", None),
+        ] {
+            assert_eq!(
+                screen_of(&format!("{LAB}{path}")).as_deref(),
+                screen,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_operation_of_the_cited_request_is_the_place_of_a_finding() {
+        let of = |operation: &str, path: &str| {
+            let mut f = finding(&format!("POST {path}: IDOR in `id` parameter"), "", path);
+            f.extra.insert("operation".to_owned(), operation.into());
+            Claim::of(&f).unwrap()
+        };
+        for (path, same, other) in [
+            ("/graphql", Same::Yes, Same::No),
+            ("/office/rpc", Same::Yes, Same::No),
+            // One check can stand in front of both.
+            ("/office.php", Same::Yes, Same::Maybe),
+        ] {
+            assert_eq!(of("addBed", path).same(&of("addBed", path)), same, "{path}");
+            assert_eq!(
+                of("addBed", path).same(&of("dropBed", path)),
+                other,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -799,10 +1693,16 @@ mod tests {
         assert!(kinds(&inventory).is_empty());
     }
 
-    /// The same weakness or two: what each pair of records is.
+    /// What each pair of records is: one weakness, or two as far as anybody can see.
     #[test]
     fn two_records_are_one_weakness_only_when_endpoint_and_kind_are_the_same() {
         const PLANT: &str = "/plants/FERN-7";
+        // Keys as they stand in an address, three of one kind.
+        const BEDS: [&str; 3] = [
+            "/api/bed/Tq7LmZ0xVb3KdR9w/soil?near=a",
+            "/api/bed/x4_NcP-8sHfW2jYv/soil?near=%27",
+            "/api/bed/-mE6gU1tQzB5oXrK/soil",
+        ];
         let same = [
             (
                 (
@@ -868,6 +1768,14 @@ mod tests {
                 ("POST /graphql: no CSRF token", "", "/graphql"),
             ),
             (
+                ("POST /graphql addBed: IDOR", "", "/graphql"),
+                ("POST /graphql (mutation addBed): IDOR", "", "/graphql"),
+            ),
+            (
+                ("POST /graphql addBed: CSRF", "", "/graphql"),
+                ("POST /graphql dropBed: CSRF", "", "/graphql"),
+            ),
+            (
                 ("POST /graphql `hive` field: IDOR", "", "/graphql"),
                 ("POST /graphql hive 필드 IDOR", "", "/graphql"),
             ),
@@ -886,7 +1794,192 @@ mod tests {
                 ("POST /search: SQL injection", "", "/search"),
                 ("POST /search `q` param: SQL injection", "", "/search"),
             ),
+            // The key of one bed is no endpoint of its own.
+            (
+                ("GET /api/bed/{key}/soil?near=: SQLi", "sqli", BEDS[0]),
+                (
+                    "Machine probe fired: sqli in near (GET /api/bed/x4_NcP-8sHfW2jYv/soil)",
+                    "sqli",
+                    BEDS[1],
+                ),
+            ),
+            (
+                (
+                    "Machine probe fired: sqli (GET /api/bed/Tq7LmZ0xVb3KdR9w/soil)",
+                    "sqli",
+                    BEDS[0],
+                ),
+                (
+                    "SQL injection: GET /api/bed/-mE6gU1tQzB5oXrK/soil",
+                    "sqli",
+                    BEDS[2],
+                ),
+            ),
+            // Its address says the endpoint when the title does not.
+            (
+                ("soil 검색 near 파라미터 SQL 인젝션", "sqli", BEDS[1]),
+                ("GET /api/bed/{key}/soil?near=: SQLi", "sqli", BEDS[0]),
+            ),
+            (
+                ("leaflet.cgi 값의 경로 조작", "", "/leaflet.cgi"),
+                ("GET /leaflet.cgi: 경로 조작", "", "/leaflet.cgi"),
+            ),
+            // The text goes in at the first one and comes out at the second one.
+            (
+                (
+                    "PUT /badge → GET /visitors: 2차 SQL 인젝션",
+                    "sqli",
+                    "/visitors",
+                ),
+                (
+                    "GET /visitors 저장형 SQL 인젝션 (PUT /badge name)",
+                    "sqli",
+                    "/visitors",
+                ),
+            ),
+            (
+                (
+                    "PUT /badge → GET /visitors/{id}: 저장형 XSS",
+                    "xss",
+                    "/badge",
+                ),
+                (
+                    "PUT /badge → /visitors/{id} stored XSS",
+                    "xss",
+                    "/visitors/3",
+                ),
+            ),
+            (
+                (
+                    "PUT /badge → GET /visitors/{id}: 저장형 XSS",
+                    "xss",
+                    "/badge",
+                ),
+                ("GET /visitors/{id}: 저장형 XSS", "", "/visitors/3"),
+            ),
+            // Several words for one thing that nobody checks.
+            (
+                (
+                    "GET /desk/3/calls: 탈퇴 후에도 열림 (권한 미회수)",
+                    "access-revocation",
+                    "/desk/3/calls",
+                ),
+                ("GET /desk/3/calls 소속 확인 누락", "bfla", "/desk/3/calls"),
+            ),
+            (
+                ("GET /hives/{id} IDOR", "idor", "/hives/7"),
+                (
+                    "GET /hives/{id}: 권한 검사 누락",
+                    "broken-access-control",
+                    "/hives/9",
+                ),
+            ),
+            (
+                (
+                    "PUT /order/{id}: plan 대량 할당",
+                    "mass-assignment",
+                    "/order/4",
+                ),
+                (
+                    "PUT /order/{id}: 클라이언트가 보낸 값으로 금액 조작",
+                    "",
+                    "/order/5",
+                ),
+            ),
+            (
+                ("GET /gate: 이상한 동작", "", "/gate"),
+                ("GET /gate: 이상한 동작", "", "/gate"),
+            ),
         ];
+        // They can be one, and only who reads them can say it: both stay until then.
+        let asked = [
+            (
+                (
+                    "GET /leaflet: DB 자격증명 노출",
+                    "info-leak,credentials",
+                    "/leaflet",
+                ),
+                (
+                    "GET /leaflet: 오류 응답에 스택 추적",
+                    "verbose-error",
+                    "/leaflet",
+                ),
+            ),
+            (
+                ("POST /gate-code: 입력 시도 제한 없음", "", "/gate-code"),
+                (
+                    "POST /gate-code: 네 자리 번호 무차별 대입",
+                    "",
+                    "/gate-code",
+                ),
+            ),
+            (
+                ("POST /raffle: 응모권 한 장을 중복 사용", "", "/raffle"),
+                ("POST /raffle?slip=: ticket reuse", "", "/raffle"),
+            ),
+            (
+                ("PUT /me `role` 필드 mass assignment", "", "/me"),
+                ("PUT /me `is_guide` 필드 대량 할당", "", "/me"),
+            ),
+            (
+                (
+                    "POST /pickup: 서명 없이 화분 수령",
+                    "unsigned-pickup",
+                    "/pickup",
+                ),
+                (
+                    "POST /pickup: 확인서가 빠져도 나감",
+                    "logic unsigned-pickup",
+                    "/pickup",
+                ),
+            ),
+            (
+                (
+                    "PATCH /basket 화분 수량을 줄여도 할인이 유지됨",
+                    "business-logic",
+                    "/basket",
+                ),
+                (
+                    "PATCH /basket: 수량을 줄인 뒤 할인이 그대로 유지",
+                    "logic",
+                    "/basket",
+                ),
+            ),
+            (
+                ("POST /gate-code: 입력 시도 제한 없음", "", "/gate-code"),
+                (
+                    "POST /gate-code: 문자 발송 요청 제한 없음",
+                    "",
+                    "/gate-code",
+                ),
+            ),
+            (
+                ("POST /gate-code: visitor slip reuse after use", "", ""),
+                ("POST /gate-code: old gate code reuse allowed", "", ""),
+            ),
+            (
+                ("POST /desk: the coupon stays after refund", "desk", "/desk"),
+                ("POST /desk: the fee is skipped", "desk", "/desk"),
+            ),
+            (
+                ("POST /desk: can order a sold out plant", "", "/desk"),
+                (
+                    "POST /desk: can order a plant for another user",
+                    "",
+                    "/desk",
+                ),
+            ),
+            (
+                ("POST /desk: negative amount in count", "", "/desk"),
+                ("POST /desk: price tampering in total", "", "/desk"),
+            ),
+        ];
+        for (a, b) in &asked {
+            let [a, b] = [a, b].map(|(title, tags, url)| {
+                Claim::of(&finding(title, &tags.replace(',', " "), url)).unwrap()
+            });
+            assert_eq!([a.same(&b), b.same(&a)], [Same::Maybe; 2], "{a:#?} {b:#?}");
+        }
         let two = [
             // Another kind at the same endpoint.
             (
@@ -918,13 +2011,36 @@ mod tests {
                 ("POST /plaques: no length limit on the story", "", ""),
                 ("POST /plaques: no size limit on the photo", "", ""),
             ),
+            // Both are at one endpoint and one of them has no name.
             (
-                ("POST /gate-code: visitor slip reuse after use", "", ""),
-                ("POST /gate-code: old gate code reuse allowed", "", ""),
+                ("PATCH /basket: 할인이 그대로 유지", "", "/basket"),
+                ("PATCH /basket: 품절된 화분을 담음", "", "/basket"),
             ),
             (
-                ("POST /gate-code: 입력 시도 제한 없음", "", ""),
-                ("POST /gate-code: 문자 발송 요청 제한 없음", "", ""),
+                ("PATCH /basket: 할인이 그대로 유지", "", "/basket"),
+                ("PATCH /basket: IDOR", "", "/basket"),
+            ),
+            // The same text comes out at two places.
+            (
+                ("PUT /badge → GET /visitors: 저장형 XSS", "", "/badge"),
+                ("PUT /badge → GET /guide: 저장형 XSS", "", "/badge"),
+            ),
+            // What goes in and what comes out, or two fields that go in.
+            (
+                (
+                    "PUT /badge → GET /visitors: 이름 필드 저장형 XSS",
+                    "",
+                    "/badge",
+                ),
+                (
+                    "PUT /badge → GET /visitors: 저장형 XSS (label 필드)",
+                    "",
+                    "/badge",
+                ),
+            ),
+            (
+                ("GET /fetch?url=: SSRF", "", "/fetch"),
+                ("GET /fetch?url=: SSRF and local file read", "", "/fetch"),
             ),
             (
                 ("POST /gate-code: slip token still valid after use", "", ""),
@@ -976,11 +2092,15 @@ mod tests {
                 ("POST /graphql: hives of others (IDOR)", "", "/graphql"),
                 ("POST /graphql: seeds of others (IDOR)", "", "/graphql"),
             ),
-            // No method, two endpoints, or a kind nobody knows: not clear.
             (
-                ("leaflet.cgi 값의 경로 조작", "", "/leaflet.cgi"),
-                ("GET /leaflet.cgi: 경로 조작", "", "/leaflet.cgi"),
+                ("POST /graphql?id=: IDOR (addBed)", "", "/graphql"),
+                ("POST /graphql dropBed: IDOR", "", "/graphql"),
             ),
+            (
+                ("POST /graphql addBed: IDOR", "", "/graphql"),
+                ("POST /graphql mutation dropBed — IDOR", "", "/graphql"),
+            ),
+            // Two endpoints that are each weak: not clear.
             (
                 ("GET /a, POST /b: CSRF", "", "/a"),
                 ("GET /a: CSRF", "", "/a"),
@@ -997,22 +2117,139 @@ mod tests {
                 ("GET/POST /gate: CSRF", "", "/gate"),
                 ("POST /gate: CSRF", "", "/gate"),
             ),
-            (
-                ("GET /gate: 이상한 동작", "", "/gate"),
-                ("GET /gate: 이상한 동작", "", "/gate"),
-            ),
         ];
         for (pairs, expected) in [(&same[..], true), (&two[..], false)] {
             for (a, b) in pairs {
-                let claims = [a, b].map(|(title, tags, url)| Claim::of(&finding(title, tags, url)));
-                let [a_claim, b_claim] = &claims;
-                let fits = a_claim.as_ref().zip(b_claim.as_ref());
-                assert_eq!(
-                    fits.is_some_and(|(a, b)| a.fits(b)),
-                    expected,
-                    "{claims:#?}"
-                );
+                let [a, b] = [a, b].map(|(title, tags, url)| {
+                    let f = finding(title, &tags.replace(',', " "), url);
+                    Claim::of(&f).unwrap()
+                });
+                let same = [a.same(&b), b.same(&a)];
+                assert_eq!(same[0], same[1], "{a:#?} {b:#?}");
+                assert_eq!(same[0] == Same::Yes, expected, "{same:?} {a:#?} {b:#?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_word_of_a_session_means_a_check() {
+        for (word, check, expected) in [
+            ("sqli", "sqli", true),
+            ("SQL injection", "sqli", true),
+            ("broken_access_control", "idor", true),
+            ("csrf", "csrf", true),
+            ("csrf", "sqli", false),
+            ("strange", "csrf", false),
+            ("csrf", "jwt", false),
+        ] {
+            assert_eq!(means(word, check), expected, "{word} {check}");
+        }
+    }
+
+    /// A name from the list counts more than the words of a title.
+    #[test]
+    fn the_kind_that_was_picked_is_the_kind() {
+        let picked = |title: &str, kind: &str| {
+            let mut f = finding(title, "", "/basket");
+            f.extra.insert("kind".to_owned(), kind.into());
+            f
+        };
+        assert_eq!(
+            kinds(&picked("PATCH /basket: SQLi", "amount")),
+            ["amount"].into()
+        );
+        assert_eq!(
+            kinds(&picked("PATCH /basket: SQLi", "other")),
+            ["sqli"].into()
+        );
+        assert!(kinds(&picked("PATCH /basket: odd", "no such kind")).is_empty());
+        let one = Claim::of(&picked("PATCH /basket: 합계가 이상함", "amount")).unwrap();
+        let other = Claim::of(&picked("PATCH /basket: qty below zero", "amount")).unwrap();
+        assert_eq!(one.same(&other), Same::Yes);
+        assert_eq!(names().last(), Some(&"other"));
+    }
+
+    /// Who recorded the second one is asked only when it can be about the same weakness.
+    #[test]
+    fn what_can_be_one_weakness_is_told_from_what_cannot() {
+        for (a, b, expected) in [
+            ("GET /a: strange answer", "GET /a: SQLi", Same::Maybe),
+            ("GET /a: one thing", "GET /a: another matter", Same::Maybe),
+            (
+                "GET /a: slip in cleartext",
+                "GET /a: code in cleartext",
+                Same::Maybe,
+            ),
+            ("GET /a: XSS", "PUT /b → GET /a: stored XSS", Same::Maybe),
+            (
+                "PUT /b → GET /a: stored XSS",
+                "PUT /b → GET /c: stored XSS",
+                Same::Maybe,
+            ),
+            (
+                "POST /graphql: IDOR",
+                "POST /graphql: orders of others (IDOR)",
+                Same::Maybe,
+            ),
+            ("GET /a: SQLi", "GET /a: XSS", Same::No),
+            ("GET /a: SQLi", "GET /b: SQLi", Same::No),
+            ("GET /a?q=: SQLi", "GET /a?id=: SQLi", Same::No),
+            ("GET /a: strange answer", "GET /b: strange answer", Same::No),
+            // Where it goes in and where it comes out.
+            (
+                "POST /reviews: stored XSS",
+                "GET /plants/{id}: stored XSS",
+                Same::Maybe,
+            ),
+            (
+                "POST /reviews: stored XSS",
+                "POST /badge: stored XSS",
+                Same::No,
+            ),
+            (
+                "DELETE /shares/{id}: /s/{token} still opens (access revocation)",
+                "GET /s/{token}: stale access after the share ended",
+                Same::Maybe,
+            ),
+            // The item and a part of it.
+            (
+                "GET /files/{id}: IDOR",
+                "GET /files/{id}/thumb: owner check missing (IDOR)",
+                Same::Maybe,
+            ),
+            (
+                "GET /files/{id}: IDOR",
+                "PUT /files/{id}/name: IDOR",
+                Same::No,
+            ),
+            (
+                "GET /files/{id}: SQLi",
+                "GET /files/{id}/thumb: SQLi",
+                Same::No,
+            ),
+            ("GET /files: IDOR", "GET /files/{id}: IDOR", Same::No),
+            // How a rule is got around has several names.
+            (
+                "PUT /me: mass assignment of role",
+                "PUT /me: broken access control",
+                Same::Maybe,
+            ),
+            (
+                "POST /coupon: 쿠폰 중복 사용",
+                "POST /coupon: race condition",
+                Same::Maybe,
+            ),
+            (
+                "POST /coupon: 쿠폰 중복 사용",
+                "POST /coupon: SQLi",
+                Same::No,
+            ),
+            // No endpoint: only the kind can say it.
+            ("Search has a SQLi", "GET /a: SQLi", Same::Maybe),
+            ("Search has a strange answer", "GET /a: SQLi", Same::No),
+        ] {
+            let [one, other] = [a, b].map(|title| Claim::of(&finding(title, "", "")).unwrap());
+            assert_eq!(one.same(&other), expected, "{a} / {b}");
         }
     }
 
@@ -1054,8 +2291,18 @@ mod tests {
             ("GET /a: SQLi", "GET /a: XSS", true, true),
             ("GET /a: SQLi", "GET /b: SQLi", true, true),
             ("GET /a?q=: SQLi", "GET /a?id=: SQLi", true, true),
-            ("GET /a: slip reuse", "GET /a: code reuse", true, true),
-            ("GET /a: slip reuse", "GET /a — slip reuse", false, false),
+            (
+                "GET /a: slip in cleartext",
+                "GET /a: code in cleartext",
+                true,
+                true,
+            ),
+            (
+                "GET /a: slip in cleartext",
+                "GET /a — slip in cleartext",
+                false,
+                false,
+            ),
             // A kind that is not known.
             ("GET /a: strange answer", "GET /a: SQLi", false, true),
             ("GET /a: strange answer", "GET /a: another one", false, true),

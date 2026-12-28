@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use rever_analysis::operation::{operation, operation_of};
 use rever_core::address::normalize_address;
 use rever_core::traffic::{Headers, LetGo, StoredRequest};
 use rever_scan_report::Table;
@@ -16,7 +17,6 @@ use rever_ui_kit::i18n::Lang;
 use serde_json::{Map, Value};
 
 use super::endpoints::{captures_of, path_of};
-use super::novelty;
 use super::prompts::{
     FORM_RULE, LEAD_FIELDS, LEAD_FILLS, LEAD_SEND_RULE, LEAD_VALUES, SEND_RULE, escalate_prompt,
     level_line,
@@ -137,7 +137,7 @@ impl ScanRun {
     }
 
     /// Whether the scan may do anything to its target: on loopback, never on a real site.
-    pub(super) fn disposable(&self) -> bool {
+    pub(crate) fn disposable(&self) -> bool {
         self.aggressive && self.own_mark.is_none()
     }
 
@@ -355,11 +355,7 @@ impl ScanRun {
 
 /// A request as the log names it: `POST /graphql PlaceOrder`.
 fn call_name(request: &CapturedRequest) -> String {
-    let body = request.body.as_deref();
-    let body = body.and_then(|body| serde_json::from_str::<Value>(body).ok());
-    let operation = url::Url::parse(&request.url)
-        .map(|url| novelty::operation(&url, body.as_ref()))
-        .unwrap_or_default();
+    let operation = operation(&request.url, request.body.as_deref());
     let name = format!("{} {} {operation}", request.method, path_of(&request.url));
     name.trim_end().to_owned()
 }
@@ -371,7 +367,7 @@ const OWN_LEVEL: &str = "강도: redteam. 사용자가 소유를 증명한 실�
 /// [`escalate_prompt`] for a real site: the impact is shown by reading only.
 fn own_escalate_prompt(target: &str) -> String {
     format!(
-        "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 읽기만으로 증명한다. 타겟 {target} 은 사용자가 소유를 증명한 실제 사이트이고 일회성이 아니다. 먼저 finding_list(category:\"vuln\") 로 이 호스트의 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). SSTI 면 템플릿 산술과 설정 이름 읽기, SQLi 면 DB 버전 또는 데이터 한 행 읽기, BOLA 면 다른 테넌트 리소스 한 건 읽기, broken auth 면 인증 없이 보호 데이터 한 건 읽기까지만 한다. 파일 쓰기와 삭제와 덮어쓰기와 결제와 계정 변경과 메시지 발송은 하지 않는다. 다른 호스트로 요청하지 않는다. 읽은 개인정보와 비밀 값은 옮겨 적지 않고 필드 이름과 건수만 적는다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 원본 finding id 를 evidenceIds 에 넣고 제목은 원본 finding 의 제목을 글자 그대로 쓰고 증명한 것은 본문에 써서 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다."
+        "에스컬레이션 단계: 확인된 취약점의 최종 임팩트를 읽기만으로 증명한다. 타겟 {target} 은 사용자가 소유를 증명한 실제 사이트이고 일회성이 아니다. 먼저 finding_list(category:\"vuln\") 로 이 호스트의 severity critical/high 인 항목을 최대 5개 고른다(임팩트 태그가 이미 붙은 것은 건너뛴다). SSTI 면 템플릿 산술과 설정 이름 읽기, SQLi 면 DB 버전 또는 데이터 한 행 읽기, BOLA 면 다른 테넌트 리소스 한 건 읽기, broken auth 면 인증 없이 보호 데이터 한 건 읽기까지만 한다. 파일 쓰기와 삭제와 덮어쓰기와 결제와 계정 변경과 메시지 발송은 하지 않는다. 다른 호스트로 요청하지 않는다. 읽은 개인정보와 비밀 값은 옮겨 적지 않고 필드 이름과 건수만 적는다. 임팩트가 증명되면 finding_add(category:\"vuln\", severity:\"critical\", tags:[\"impact\"]) 로 증명한 요청의 requestId 를 evidenceIds 의 맨 앞에 넣고 shows 에는 그 응답에서 임팩트를 보여 주는 문구를 짧게 그대로 옮기되 개인정보와 비밀 값이 아닌 부분을 고르고 제목은 원본 finding 의 제목을 글자 그대로 쓰고 증명한 것은 본문에 써서 그 자리에서 바로 기록하고 그다음에 다음 항목으로 넘어간다. 이 세션은 시간 상한에서 강제로 끊기고 끊긴 뒤에는 기록할 수 없다. 증명에 실패하면 새로 기록하지 않는다. 끝나면 증명된 임팩트 개수만 한 줄로 답한다."
     )
 }
 
@@ -558,25 +554,6 @@ impl Sent {
 fn kind(method: &str, url: &str, operation: &str) -> String {
     let address = url.split(['?', '#']).next().unwrap_or_default();
     format!("{method} {address} {operation}")
-}
-
-/// What `row` does when its address takes more than one thing: a GraphQL operation or a
-/// Next.js Server Action.
-fn operation_of(row: &StoredRequest) -> String {
-    let action = row.request_headers.as_ref().and_then(|headers| {
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("next-action"))
-            .map(|(_, id)| id.clone())
-    });
-    action.unwrap_or_else(|| {
-        let body = row
-            .request_text()
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok());
-        url::Url::parse(&row.url)
-            .map(|url| super::novelty::operation(&url, body.as_ref()))
-            .unwrap_or_default()
-    })
 }
 
 /// `2026-12-09T06:42:30.000Z` as `2026-12-09 06:42:30`.

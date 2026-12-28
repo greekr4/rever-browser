@@ -23,7 +23,7 @@
 
 Rever는 탭이 보내는 요청을 모두 기록하는 데스크톱 브라우저입니다. 스캔은 두 가지입니다.
 
-- **API Scan**은 사이트를 클릭하고 입력하며 돌아다니고 그때 나가는 API 호출까지 모두 지도로 정리합니다. 내 것이 아닌 사이트에서는 데이터를 바꾸는 요청을 기록만 하고 보내지 않습니다. 끝나면 리포트가 열리고 찾은 API는 CLI로 내보낼 수 있습니다.
+- **API Scan**은 사이트를 클릭하고 입력하며 돌아다니고 그때 나가는 API 호출까지 모두 맵으로 정리합니다. 내 것이 아닌 사이트에서는 데이터를 바꾸는 요청을 기록만 하고 보내지 않습니다. 끝나면 리포트가 열리고 찾은 API는 CLI로 내보낼 수 있습니다.
 - **Red Team**은 사이트의 보안 취약점을 점검하고 결과 보고서를 씁니다. 공격적인 탐침은 내 컴퓨터와 실습 호스트에만 보냅니다. 소유를 확인한 호스트에는 스캔을 시작할 때마다 먼저 묻고 허락한 때만 보냅니다.
 
 API Map에는 사이트가 부른 엔드포인트가 모두 모입니다. Repeater에서는 요청을 고쳐 보내고 응답을 봅니다.
@@ -55,9 +55,9 @@ Rever가 꺼져 있으면 `revb`가 켭니다. 새 릴리스가 나오면 `revb 
 
 ### 스캔이 끝나면 무엇이 남을까?
 
-<img src="./docs/media/readme/report.png" alt="en.wikipedia.org API Scan 리포트입니다. 개요 숫자와 엔드포인트 7개의 API 지도가 보입니다." width="800" />
+<img src="./docs/media/readme/report.png" alt="en.wikipedia.org API Scan 리포트입니다. 개요 숫자와 엔드포인트 7개의 API 맵이 보입니다." width="800" />
 
-Rever가 HTML 리포트를 새 탭에 엽니다. 리포트는 읽기와 쓰기를 따로 세고 엔드포인트를 호스트와 경로별로 묶은 API 지도에 메서드와 상태를 함께 보여 줍니다.
+Rever가 HTML 리포트를 새 탭에 엽니다. 리포트는 읽기와 쓰기를 따로 세고 엔드포인트를 호스트와 경로별로 묶은 API 맵에 메서드와 상태를 함께 보여 줍니다.
 
 ### 찾은 API를 바로 불러 볼 수 있을까?
 
@@ -65,7 +65,7 @@ Rever가 HTML 리포트를 새 탭에 엽니다. 리포트는 읽기와 쓰기�
 
 <img src="./docs/media/readme/export-run.png" alt="내보낸 위키백과 CLI를 터미널에서 보고 제목 검색 명령을 실행해 문서 3개를 받은 화면입니다." width="800" />
 
-Scan 패널의 **Export CLI**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`가 실행합니다. 또는 AI 에이전트에게 `api.json`을 바탕으로 만들어 달라고 해도 됩니다. 같은 API를 OpenAPI 3.1 형식으로 적은 `openapi.json`도 함께 저장합니다.
+스캔 탭의 **CLI 내보내기**가 엔드포인트마다 명령을 하나씩 담은 `api.json`을 저장하고 앱 안의 실행 파일 `rever`가 실행합니다. 또는 AI 에이전트에게 `api.json`을 바탕으로 만들어 달라고 해도 됩니다. 같은 API를 OpenAPI 3.1 형식으로 적은 `openapi.json`도 함께 저장합니다.
 
 ```bash
 rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
@@ -121,6 +121,8 @@ rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 </picture>
 
 ## Build from source
+
+Rever가 켜져 있으면 먼저 종료하세요. 종료하지 않으면 켜져 있던 창이 주소를 대신 열고 새로 빌드한 앱은 켜지지 않습니다.
 
 Claude Code나 셸을 쓸 수 있는 코딩 에이전트에 아래 내용을 붙여 넣으세요.
 

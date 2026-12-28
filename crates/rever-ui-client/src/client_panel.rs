@@ -348,8 +348,9 @@ impl ClientPanel {
     fn save(&mut self, cx: &mut Context<Self>) {
         let editor = self.editor_store.read(cx);
         // Saved without its body it would be another request, and nothing would say so.
-        if let Some(why) = editor.missing_body() {
-            self.notice = Some(Notice::NotSaved(why.to_owned()));
+        if editor.missing_body().is_some() {
+            let why = self.lang.t("repeater.bodyMissing").to_owned();
+            self.notice = Some(Notice::NotSaved(why));
             cx.notify();
             return;
         }
@@ -709,7 +710,7 @@ impl ClientPanel {
                         .flex_none()
                         .text_size(px(11.0))
                         .text_color(theme.text_dim)
-                        .child(command.kind.to_string()),
+                        .child(self.lang.t(command.kind.text_key())),
                 )
             })
             .when(endpoint.last_status != 0, |row| {

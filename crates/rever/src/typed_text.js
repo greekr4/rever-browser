@@ -1,8 +1,8 @@
 // Text somebody types into this document, which is lost with it. Two questions:
 //
 // note: a key brings text. Remember where it goes: the element that has the focus, weakly.
-// True when that is done. lost: the focus has moved since. taken: the page took the key for
-// itself, no text went in by Servo.
+// True when that is done. lost: the focus has moved since. taken: it was a plain key that the
+// page took for itself, no text went in by Servo. A paste is never one.
 // Without note, asked before the tab would go to sleep: is text that was typed still here?
 // An element that is empty now has none, a message was sent. One that is gone took its text
 // with it, a step of a form has it still. What cannot be told apart counts as text.

@@ -9,12 +9,13 @@ use rever_tools_redteam::findings::Listed;
 use rever_tools_redteam::kept::{CheckResult, NeedsScan};
 use rever_ui_chat::chat_history_menu::relative_time;
 use rever_ui_console::format_time;
+use rever_ui_kit::i18n::Lang;
 
 use super::redteam::{
     CRT_DIM, CRT_EDGE, CRT_FG, CRT_HOVER, CRT_PANEL, CRT_VULN, asked_host, question_text,
 };
 use crate::app::redteam::check_again::{Question, Step};
-use crate::app::{Browser, SCAN_TAB_LANG, now_ms};
+use crate::app::{Browser, now_ms};
 
 /// The amber of a risk to be careful with.
 const CRT_WARN: u32 = 0xe0_a3_3e;
@@ -58,18 +59,17 @@ fn result_text(result: CheckResult) -> (&'static str, u32) {
 }
 
 /// When a check was: the time of day, and for one of another day how long ago.
-fn when(at: u64, now: u64) -> String {
+fn when(at: u64, now: u64, lang: Lang) -> String {
     const DAY: u64 = 20 * 60 * 60 * 1000;
     if now.saturating_sub(at) < DAY {
-        format_time(at, SCAN_TAB_LANG)
+        format_time(at, lang)
     } else {
-        relative_time(at, now, SCAN_TAB_LANG)
+        relative_time(at, now, lang)
     }
 }
 
 /// The lines of the question before a check of `url`.
-fn question_lines(question: Question, url: &str) -> Vec<String> {
-    let lang = SCAN_TAB_LANG;
+fn question_lines(question: Question, url: &str, lang: Lang) -> Vec<String> {
     let own = lang.t("scan.ask.own").replace("{host}", &asked_host(url));
     let what = if question.writes {
         "scan.again.askWrites"
@@ -82,13 +82,13 @@ fn question_lines(question: Question, url: &str) -> Vec<String> {
 
 /// One finding with its `button`. Under it stands what the last check said, or why it takes
 /// a scan.
-fn finding_row(row: &Listed, now: u64, button: Option<AnyElement>) -> Div {
+fn finding_row(row: &Listed, now: u64, button: Option<AnyElement>, lang: Lang) -> Div {
     let severe = ["critical", "high"].contains(&row.severity.as_str());
-    let scan = takes_a_scan(row).map(|key| (SCAN_TAB_LANG.t(key), CRT_DIM, None));
+    let scan = takes_a_scan(row).map(|key| (lang.t(key), CRT_DIM, None));
     let note = scan.or_else(|| {
         let checked = row.checked?;
         let (key, color) = result_text(checked.result);
-        Some((SCAN_TAB_LANG.t(key), color, Some(when(checked.at, now))))
+        Some((lang.t(key), color, Some(when(checked.at, now, lang))))
     });
     div()
         .flex()
@@ -142,7 +142,7 @@ fn findings_box(rows: impl IntoIterator<Item = Div>, scroll: &ScrollHandle) -> S
 impl Browser {
     /// The findings of the target in the field. `None` when there are none.
     pub(super) fn findings_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let lang = SCAN_TAB_LANG;
+        let lang = self.lang;
         let found = self.listed_findings(self.views.redteam_target.read(cx).text().trim());
         if found.is_empty() {
             return None;
@@ -180,14 +180,14 @@ impl Browser {
             });
             let question = check.and_then(|check| match check.step {
                 Step::Asks(question) => Some(self.question_box(
-                    question_lines(question, check.url()),
+                    question_lines(question, check.url(), lang),
                     ["scan.again.yes", "scan.again.no"],
                     Self::answer_check_again,
                     cx,
                 )),
                 Step::Runs => None,
             });
-            finding_row(row, now, button).children(question)
+            finding_row(row, now, button, lang).children(question)
         });
         let list = findings_box(rows, &self.findings_scroll);
         let title = div()
@@ -207,7 +207,6 @@ impl Browser {
 mod tests {
     use gpui::{TestAppContext, Window};
     use rever_tools_redteam::kept::{Checked, KeptRequest};
-    use rever_ui_kit::i18n::Lang;
 
     use super::*;
 
@@ -290,7 +289,7 @@ mod tests {
                 let rows = (0..=LAST).map(|at| {
                     let question = div().h(px(60.0)).debug_selector(|| "question".to_owned());
                     let question = (at == LAST).then_some(question);
-                    finding_row(&row(None), 0, None).children(question)
+                    finding_row(&row(None), 0, None, Lang::En).children(question)
                 });
                 let list = findings_box(rows, &self.0).debug_selector(|| "list".to_owned());
                 div().w(px(500.0)).child(list)
@@ -315,7 +314,7 @@ mod tests {
     fn a_question_says_whose_site_it_is_and_that_the_check_writes() {
         let ask = |own_site, writes| {
             let url = "https://notes.own-site.test:8443/a";
-            question_lines(Question { own_site, writes }, url)
+            question_lines(Question { own_site, writes }, url, Lang::En)
         };
         assert_eq!(ask(true, false).len(), 2);
         assert_eq!(
@@ -332,8 +331,12 @@ mod tests {
     #[test]
     fn a_check_of_another_day_says_how_long_ago_it_was() {
         let (hour, now) = (60 * 60 * 1000, 1_798_000_000_000);
-        assert_eq!(when(now - hour, now), format_time(now - hour, Lang::En));
-        assert_eq!(when(now - 49 * hour, now), "2 days ago");
+        assert_eq!(
+            when(now - hour, now, Lang::En),
+            format_time(now - hour, Lang::En)
+        );
+        assert_eq!(when(now - 49 * hour, now, Lang::En), "2 days ago");
+        assert_eq!(when(now - 49 * hour, now, Lang::Ko), "그저께");
     }
 
     #[gpui::test]
@@ -353,7 +356,7 @@ mod tests {
                     }),
                     ..row(Some(KeptRequest::default()))
                 };
-                let row = finding_row(&long, 0, Some(button.into_any_element()));
+                let row = finding_row(&long, 0, Some(button.into_any_element()), Lang::En);
                 div()
                     .w(px(500.0))
                     .text_size(px(11.0))

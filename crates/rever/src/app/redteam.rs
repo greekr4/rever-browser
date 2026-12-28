@@ -9,6 +9,7 @@ use gpui::{
 use rever_core::address::normalize_address;
 use rever_core::traffic::ListFilter;
 use rever_tools_api::tool::ToolContext;
+use rever_tools_browser::cdp_eval::everywhere;
 use rever_ui_chat::model_picker::ModelPickerProps;
 use rever_ui_state::constants::AcpAgentId;
 
@@ -19,9 +20,7 @@ use crate::engine::TabId;
 use crate::scan::ScanPurpose;
 
 use super::chat::model_names;
-use super::{
-    Browser, SCAN_SPACE, SCAN_TAB_LANG, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry,
-};
+use super::{Browser, SCAN_SPACE, Tab, TabKind, data_dir, is_web_url, now_ms, tool_registry};
 
 pub(crate) mod check_again;
 mod history;
@@ -204,6 +203,10 @@ fn red_team_scan(
     answer: Option<bool>,
 ) -> crate::scan::ScanRun {
     history::start(ctx, target, now_ms());
+    // The second user of the scan before this one is of another site.
+    rever_scope::redteam_tenants::clear_alt_session();
+    rever_tools_api::caller::set_brief(true);
+    rever_tools_redteam::weakness::know_items(Default::default(), []);
     let mut scan = crate::scan::ScanRun::new(
         target,
         pages,
@@ -213,7 +216,33 @@ fn red_team_scan(
     if answer == Some(true) {
         scan.allow_own_site();
     }
+    rever_tools_api::caller::set_scan_stop(scan.stop_of_checks());
     scan
+}
+
+/// Lets `scan` read what is stored of its findings while it runs.
+fn read_own_findings(ctx: &std::sync::Arc<ToolContext>, scan: &mut crate::scan::ScanRun) {
+    let (ctx, target, since) = (ctx.clone(), scan.target().to_owned(), scan.started_ms);
+    scan.read_findings_with(move || {
+        rever_tools_redteam::findings::scan_findings(&ctx, &target, since)
+    });
+}
+
+/// Lets `scan` read what its sessions sent by themselves, and what the site answered a request.
+fn read_own_requests(ctx: &std::sync::Arc<ToolContext>, scan: &mut crate::scan::ScanRun) {
+    let traffic = ctx.traffic.clone();
+    let (ctx, since) = (ctx.clone(), scan.started_ms);
+    scan.read_sent_with(move || {
+        let mut sent = ctx.state::<rever_tools_api::sent::SentLog>().rows();
+        sent.retain(|row| row.started_at >= since);
+        sent
+    });
+    scan.read_answers_with(move |request_id| {
+        let traffic = traffic.lock().unwrap_or_else(|p| p.into_inner());
+        let row = traffic.get(request_id)?;
+        let text = row.response_body_base64 != Some(true);
+        row.response_body.clone().filter(|_| text)
+    });
 }
 
 /// [`red_team_scan`] that holds its rules in `slot` from here on ([`ScanHold::take`]): what
@@ -382,6 +411,123 @@ fn lock_allow(allow: &ToolAllow) -> std::sync::MutexGuard<'_, Option<&'static [&
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The address of each link of a page, with the text of the row it stands in: a row of a
+/// table, an item of a list, or one of several parts alike that each have a link. Of a very long
+/// page only the first links have one: what comes behind counts for the page limit.
+const READ_LINKS: &str = r"() => {
+  const words = (e) => (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim();
+  const alike = (e) => {
+    const all = e.parentElement ? Array.from(e.parentElement.children) : [];
+    return all.filter((o) => o.tagName === e.tagName && o.querySelector('a[href]')).length > 3;
+  };
+  const row = (a) => {
+    const known = a.closest('tr,li,article,[role=row],[role=listitem]');
+    if (known) return known;
+    let e = a;
+    for (let n = 0; e && n < 5; n++, e = e.parentElement) if (alike(e)) return e;
+    return null;
+  };
+  return JSON.stringify(everywhere('a[href]').slice(0, 5000).map((a, n) => {
+    const r = n < 1000 ? row(a) : null, icon = a.querySelector('img[alt]');
+    const says = a.getAttribute('aria-label') || words(a) || a.title || (icon ? icon.alt : '');
+    return [a.href, r ? words(r).slice(0, 300) : '', says.slice(0, 60)];
+  }));
+}";
+
+/// Asks for files from a page and reads the head of each answer only.
+const ASK_FILES: &str = r"((urls) => {
+  for (const url of urls) {
+    fetch(url, { credentials: 'same-origin' }).then((r) => r.body && r.body.cancel()).catch(() => {});
+  }
+  return urls.length;
+})";
+
+/// Fetches files from a page as a whole.
+const READ_FILES: &str = r"((urls) => {
+  for (const url of urls) {
+    fetch(url, { credentials: 'same-origin' }).then((r) => r.text()).catch(() => {});
+  }
+  return urls.length;
+})";
+
+/// Reads the start page and the page to sign in as somebody without a session gets them: no cookie
+/// goes out and none is kept. [`VISITOR_SAYS`] gives what it read and the links it found.
+pub(crate) const READ_AS_VISITOR: &str = r"((start) => {
+  const said = { read: [], links: [] };
+  Object.defineProperty(window, '__reverVisitor', { value: said, configurable: true });
+  const out = /(sign|log)[-_ ]?(out|off)|\uB85C\uADF8\uC544\uC6C3/i;
+  const into = /(sign|log)[-_ ]?in|\uB85C\uADF8\uC778/i;
+  const read = (url) => {
+    said.read.push(String(url));
+    return fetch(url, { credentials: 'omit' }).then((r) => {
+      if (!/html/.test(r.headers.get('content-type') || '')) throw new Error('no page');
+      // Each request once: the page it led to is one more.
+      if (r.url !== String(url)) said.read.push(r.url);
+      return r.text().then((text) => [r.url, text]);
+    });
+  };
+  const links = ([at, text]) => {
+    const page = new DOMParser().parseFromString(text, 'text/html');
+    const all = Array.from(page.querySelectorAll('a[href]')).slice(0, 300).map((a) => {
+      try { return [new URL(a.getAttribute('href'), at), a.textContent] } catch (e) { return null }
+    }).filter((link) => link && link[0].origin === location.origin && !out.test(link[0].href + ' ' + link[1]));
+    said.links.push(...all.map(([url]) => url.href));
+    return all;
+  };
+  read(start).then(links).then((all) => {
+    const doors = all.filter(([url, text]) => into.test(url.pathname + ' ' + text)).slice(0, 2);
+    return Promise.all(doors.map(([url]) => read(url.href).then(links)));
+  }).catch(() => {});
+})";
+/// What [`READ_AS_VISITOR`] found so far.
+pub(crate) const VISITOR_SAYS: &str = "JSON.stringify(window.__reverVisitor || {})";
+
+/// How long [`ASK_FILES`] gets before its tab goes on to another page.
+const FILES_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How long [`SCROLL_THROUGH`] gets before the links of the page are read.
+const SCROLL_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Scrolls a page and the parts of it that scroll down to their end, a screen at a time.
+const SCROLL_THROUGH: &str = r"() => {
+  const page = document.scrollingElement;
+  const long = (e) => e.scrollHeight - e.clientHeight > 40;
+  const wide = (e) => e.scrollWidth - e.clientWidth > 40;
+  const may = (e, axis) => e === page || /auto|scroll/.test(getComputedStyle(e)['overflow' + axis]);
+  const all = everywhere('*').slice(0, 5000).filter((e) => e !== page);
+  const scrolls = (e) => long(e) && may(e, 'Y') || wide(e) && may(e, 'X');
+  const boxes = [page, ...all].filter((e) => e && scrolls(e)).slice(0, 12);
+  let left = 10;
+  const step = () => {
+    for (const box of boxes) {
+      box.scrollTop += Math.max(200, box.clientHeight * 0.8);
+      box.scrollLeft += Math.max(200, box.clientWidth * 0.8);
+    }
+    const more = boxes.some((e) => e.scrollTop + e.clientHeight < e.scrollHeight - 4
+      || e.scrollLeft + e.clientWidth < e.scrollWidth - 4);
+    if (more && --left > 0) setTimeout(step, 120);
+  };
+  step();
+  return boxes.length;
+}";
+
+/// The endpoints of `sites`, each by its site, its method and its path.
+fn shelf_keys(
+    sites: &[rever_cli_spec::shelf::ShelfSite],
+) -> std::collections::HashSet<(String, String, String)> {
+    let keys = sites.iter().flat_map(|site| {
+        let key = |command: &rever_cli_spec::cli_spec::CliCommand| {
+            (
+                site.base_url.clone(),
+                command.method.clone(),
+                command.path.clone(),
+            )
+        };
+        site.endpoints.iter().map(move |one| key(&one.command))
+    });
+    keys.collect()
+}
+
 /// What a tool that asks for a scan is told while `scan` runs.
 fn already_runs(scan: Option<&crate::scan::ScanRun>) -> String {
     let Some(scan) = scan else {
@@ -480,7 +626,7 @@ impl Browser {
         self.queue_scan_tab(cx);
         let phase = if autostart {
             if self.agent_busy {
-                return Err("an agent turn is already running — close it first".to_owned());
+                return Err("an agent turn is already running. Close it first".to_owned());
             }
             if self.checks_again() {
                 return Err("a finding is being checked again. Try again in a minute".to_owned());
@@ -678,6 +824,41 @@ impl Browser {
             self.redteam_intensity,
             answer,
         );
+        read_own_findings(&self.tool_context, &mut scan);
+        read_own_requests(&self.tool_context, &mut scan);
+        let (traffic, site) = (self.stores.traffic.clone(), target.clone());
+        // On a real site nobody asks for what no page asks for.
+        let fields = scan
+            .disposable()
+            .then(|| crate::scan::fields::Fields::new(scan.stop_of_checks()));
+        let context = self.tool_context.clone();
+        scan.read_site_with(move || {
+            let rows = {
+                let store = traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rows = store.live_snapshot().into_iter();
+                let rows = rows.map(|row| match row.resource_type == "WebSocket" {
+                    true => std::sync::Arc::new(store.with_messages(&row)),
+                    false => row,
+                });
+                rows.collect::<Vec<_>>()
+            };
+            let mut read = crate::scan::named::read_site(&rows, &site);
+            let seen = rows.iter().filter_map(|row| {
+                let url = url::Url::parse(&row.url).ok()?;
+                let item = read
+                    .items
+                    .fold(&row.method, url.path().trim_end_matches('/'));
+                item.map(|_| url.path().to_owned())
+            });
+            rever_tools_redteam::weakness::know_items(read.items.clone(), seen);
+            read.unsent = crate::scan::fields::unsent(&rows, &read, &site);
+            if let Some(fields) = &fields {
+                fields.find(&rows, &mut read, &site, &context);
+            }
+            read
+        });
         // Every session calls the tools through `revb`, so it gets their signatures
         // up front instead of spending turns on looking them up. GLM sessions go
         // without: the cards cost every request input tokens on a metered plan.
@@ -734,6 +915,7 @@ impl Browser {
         answer: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        rever_tools_api::caller::set_brief(false);
         let mut scan = crate::scan::ScanRun::api_scan(target, pages);
         scan.set_agents(self.typed_agents(cx));
         scan.set_explore(explore, crate::scan::explore_confirmed(target, answer));
@@ -746,7 +928,8 @@ impl Browser {
         // A scan without model workers takes a limit of its own: the field shows it.
         let taken = scan
             .pages()
-            .map_or_else(|| "all".to_owned(), |pages| pages.to_string());
+            .map(|pages| pages.to_string())
+            .unwrap_or_else(|| self.lang.t("scan.bar.allPages").to_owned());
         self.views
             .redteam_pages
             .update(cx, |input, cx| input.set_placeholder(taken, cx));
@@ -762,6 +945,18 @@ impl Browser {
             .client
             .update(cx, |store, _| store.ingest(&traffic, ingested));
         scan.since_ms = ingested + 1;
+        scan.on_shelf = shelf_keys(self.stores.client.read(cx).shelf().sites());
+        let earlier = scan.on_shelf.iter();
+        let earlier =
+            earlier.filter(|(origin, ..)| crate::scan_report::same_site(scan.target(), origin));
+        let earlier =
+            // The shelf writes `{id0}` where the traffic has `:id`.
+            earlier.map(|(origin, method, path)| {
+                let part = |part: &str| if part.starts_with('{') { ":id" } else { part }.to_owned();
+                let path: Vec<String> = path.split('/').map(part).collect();
+                (method.clone(), origin.clone(), path.join("/"))
+            });
+        scan.site_calls.earlier = earlier.collect();
         // The fences come before the first pump: no page is queued while they are open.
         ScanHold::take(
             &mut self.scan_fence,
@@ -770,9 +965,20 @@ impl Browser {
         );
         if scan.explores() {
             // The workers' tools share what each pressed until the scan ends.
-            self.tool_context
-                .state::<rever_tools_browser::explore_share::ExploreShare>()
-                .start();
+            let share = self
+                .tool_context
+                .state::<rever_tools_browser::explore_share::ExploreShare>();
+            share.start();
+            share.name_files(scan.file_name());
+            // The controls the workers leave need no model.
+            let (context, wake) = (self.tool_context.clone(), self.wake.clone());
+            scan.set_presser(move |job| {
+                let wake = wake.clone();
+                crate::scan::Presser::start(job, context.clone(), tool_registry, move || {
+                    let _ = wake.unbounded_send(());
+                })
+            });
+            scan.walk_first();
             // Each worker gets its tools up front. GLM goes without as in Red Team.
             if self.redteam_agent != AcpAgentId::Glm {
                 scan.set_tool_cards(crate::scan::explore_tool_cards(
@@ -974,14 +1180,16 @@ impl Browser {
             let rows = crate::scan_report::source_rows(target, &snapshot, &scan.site_calls);
             drop(snapshot);
             input.analysis = scan.analysis.clone();
-            input.source = Some(crate::scan_report::api_source(
-                target,
-                &rows,
-                &seen,
-                &scan.site_calls,
-            ));
+            if input.source.is_none() {
+                input.source = Some(crate::scan_report::api_source(
+                    target,
+                    &rows,
+                    &seen,
+                    &scan.site_calls,
+                ));
+            }
             if let Some(outcome) = self.scan_summary.outcome(scan.since_ms) {
-                crate::scan_summary::apply(&mut input, &outcome);
+                crate::scan_summary::apply(&mut input, &outcome, self.lang);
             }
             crate::scan_params::attach(&mut input.endpoints, &hosts, &tables);
             input.credentials = crate::scan_credentials::part(&credentials, self.lang);
@@ -1019,6 +1227,7 @@ impl Browser {
             confirmed,
             token_kind: None,
             request: None,
+            disputed: None,
         };
         // One that can be checked again.
         let profile = "https://api.shop.test/v1/user/profile";
@@ -1078,7 +1287,7 @@ impl Browser {
             ScanPurpose::RedTeam => "redteam",
             ScanPurpose::ApiScan => "apiscan",
         };
-        let html = rever_scan_report::render(input);
+        let html = rever_scan_report::render_in(input, self.report_lang);
         let target = scan.target().to_owned();
         let create = |html: &str| crate::shell::report::save_report_html(prefix, &target, html);
         match scan.html_file.hold(&html, create) {
@@ -1212,6 +1421,23 @@ impl Browser {
                     scan.note_sent(request);
                 }
             }
+            if scan.by_calls() {
+                let slots = self
+                    .scan_slot_ids
+                    .iter()
+                    .filter_map(|(slot, id)| Some((self.engine.webview_u64(*id)?, *slot)));
+                let slots: std::collections::HashMap<u64, usize> = slots.collect();
+                let traffic = self.stores.traffic.lock().unwrap();
+                let calls = traffic.list(&ListFilter {
+                    since: Some(scan.started_ms),
+                    limit: Some(1_000),
+                    ..ListFilter::default()
+                });
+                for request in calls {
+                    let slot = request.tab_id.and_then(|key| slots.get(&key).copied());
+                    scan.note_own_call(slot, request);
+                }
+            }
             let traffic = self.stores.traffic.clone();
             self.stores
                 .client
@@ -1224,17 +1450,27 @@ impl Browser {
         let model = model.filter(|model| model != "default");
         let env = self.redteam_cli_env.clone();
         let wake = self.wake.clone();
+        let of_api = scan.purpose() == ScanPurpose::ApiScan;
         let mut spawn = move |prompt: &str| {
             let _ = prompt;
             let wake = wake.clone();
-            crate::agent::AgentSession::spawn_scan_worker(
-                &scratch,
-                model.as_deref(),
-                &env,
-                move || {
-                    let _ = wake.unbounded_send(());
-                },
-            )
+            let wake = move || {
+                let _ = wake.unbounded_send(());
+            };
+            match of_api {
+                true => crate::agent::AgentSession::spawn_page_worker(
+                    &scratch,
+                    model.as_deref(),
+                    &env,
+                    wake,
+                ),
+                false => crate::agent::AgentSession::spawn_scan_worker(
+                    &scratch,
+                    model.as_deref(),
+                    &env,
+                    wake,
+                ),
+            }
         };
         if feed_open && scan.ui_shot_time.is_none() {
             // Reuse these Arc handles after releasing the capture lock. All URL and
@@ -1325,7 +1561,7 @@ impl Browser {
                         self.lang,
                     );
                     let sent = scan.sent_markdown(self.lang);
-                    let suspected = crate::scan_analysts::markdown(&scan.analysis);
+                    let suspected = crate::scan_analysts::markdown(&scan.analysis, self.lang);
                     let parts = crate::scan_params::markdown(hosts, tables, credentials, self.lang);
                     Ok(crate::scan_credentials::with_notice(
                         map + &sent + &suspected + &parts,
@@ -1347,6 +1583,7 @@ impl Browser {
                 .outcome(scan.since_ms)
                 .map_or(0, |outcome| outcome.reused);
             scan.html_input = Some(Box::new(input));
+            self.report_lang = self.lang;
             scan.close_run_log(summaries, reused);
         }
         for action in actions {
@@ -1576,15 +1813,23 @@ impl Browser {
             return;
         };
         let settle = scan.links_wait(tab);
+        let scrolls = scan.scrolls_through(tab);
         let commands = self.tool_tx.clone();
         let wake = self.wake.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(settle).await;
+            if scrolls {
+                // What only loads when somebody scrolls to it, links among it.
+                let (answer, _) = oneshot::channel();
+                let script = everywhere(SCROLL_THROUGH, "");
+                let _ = commands.unbounded_send(bridge::Command::EvaluateTab(id, script, answer));
+                let _ = wake.unbounded_send(());
+                cx.background_executor().timer(SCROLL_TIME).await;
+            }
             let (answer, answered) = oneshot::channel();
             let sent = commands.unbounded_send(bridge::Command::EvaluateTab(
                 id,
-                "JSON.stringify(Array.from(document.querySelectorAll('a[href]'), a => a.href))"
-                    .to_owned(),
+                everywhere(READ_LINKS, ""),
                 answer,
             ));
             let _ = wake.unbounded_send(());
@@ -1603,6 +1848,57 @@ impl Browser {
             } else {
                 String::new()
             };
+            // The files among them are asked for from their own page, and no tab opens one.
+            let files = this.update(cx, |this, _| {
+                let scan = this.scan.as_mut();
+                scan.map(|scan| scan.files_on(tab, &text))
+            });
+            let files = files.ok().flatten().unwrap_or_default();
+            // So are the pieces of the site's scripts that no page needed so far.
+            let pieces = this.update(cx, |this, _| {
+                let rows = this.stores.traffic.lock().unwrap().live_snapshot();
+                let scan = this.scan.as_mut();
+                scan.map(|scan| scan.pieces_in(&rows))
+            });
+            let pieces = pieces.ok().flatten().unwrap_or_default();
+            for (script, urls) in [(ASK_FILES, &files), (READ_FILES, &pieces)] {
+                if urls.is_empty() {
+                    continue;
+                }
+                let (answer, _) = oneshot::channel();
+                let script = format!("({script})({})", serde_json::json!(urls));
+                let _ = commands.unbounded_send(bridge::Command::EvaluateTab(id, script, answer));
+                let _ = wake.unbounded_send(());
+            }
+            // And once the start page, as it is without a session.
+            let start = this.update(cx, |this, _| this.scan.as_mut()?.visitor_start());
+            let start = start.ok().flatten();
+            if let Some(start) = &start {
+                let (answer, _) = oneshot::channel();
+                let script = format!("({READ_AS_VISITOR})({})", serde_json::json!(start));
+                let _ = commands.unbounded_send(bridge::Command::EvaluateTab(id, script, answer));
+                let _ = wake.unbounded_send(());
+            }
+            if !files.is_empty() || !pieces.is_empty() || start.is_some() {
+                cx.background_executor().timer(FILES_TIME).await;
+            }
+            if start.is_some() {
+                let (answer, answered) = oneshot::channel();
+                let script = VISITOR_SAYS.to_owned();
+                let _ = commands.unbounded_send(bridge::Command::EvaluateTab(id, script, answer));
+                let _ = wake.unbounded_send(());
+                let timer = Box::pin(cx.background_executor().timer(FILES_TIME));
+                if let futures::future::Either::Left((Ok(Ok(said)), _)) =
+                    futures::future::select(answered, timer).await
+                {
+                    let said = said.as_str().unwrap_or_default().to_owned();
+                    let _ = this.update(cx, |this, _| {
+                        if let Some(scan) = this.scan.as_mut() {
+                            scan.visitor_links(&said);
+                        }
+                    });
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 if let Some(scan) = this.scan.as_mut() {
                     scan.links_collected(tab, &text);
@@ -1620,7 +1916,7 @@ impl Browser {
     fn scan_summaries_ready(
         &mut self,
         scan: &mut crate::scan::ScanRun,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         if scan.purpose() != ScanPurpose::ApiScan {
             return true;
@@ -1640,6 +1936,8 @@ impl Browser {
                 mut input,
                 items,
                 answers,
+                items_of,
+                names,
             } = sources.read();
             scan.site_calls = calls;
             // The readers that began beside the last agents know the most of it.
@@ -1664,6 +1962,62 @@ impl Browser {
             input
                 .endpoints
                 .extend(self.api_framework_rows(scan, &hosts, cx));
+            // The files of the site that the pages of the scan fetched are no calls on the shelf
+            // either. What was there before stays.
+            let (files, had) = (&scan.site_calls, &scan.on_shelf);
+            let new = |base_url: &str, method: &str, path: &str| {
+                let key = (base_url.to_owned(), method.to_owned(), path.to_owned());
+                !had.contains(&key)
+            };
+            let written = self.stores.client.update(cx, |store, _| {
+                let forgotten = store.forget(|base_url, endpoint| {
+                    let (method, path) = (&endpoint.command.method, &endpoint.command.path);
+                    files.is_file_on_shelf(method, base_url, path) && new(base_url, method, path)
+                });
+                // And two calls with another code or name each are one there too, also when the
+                // line above could not write.
+                forgotten.and(store.fold_by(|base_url, method, path| {
+                    let folded = items_of.fold(method, path);
+                    folded.filter(|_| new(base_url, method, path))
+                }))
+            });
+            if let Err(error) = written {
+                eprintln!("[scan] the shelf was not saved: {error}");
+            }
+            // What only a script names stands in the list beside what the pages called.
+            let seen = scan.api_seen();
+            let target = scan.target().to_owned();
+            let snapshot = self.stores.traffic.lock().unwrap().live_snapshot();
+            let rows = crate::scan_report::source_rows(&target, &snapshot, &scan.site_calls);
+            drop(snapshot);
+            let mut source =
+                crate::scan_report::api_source(&target, &rows, &seen, &scan.site_calls);
+            crate::scan_report::leave_out_taken_forms(&mut source, &scan.taken_forms());
+            // An address that takes many operations has a line for each of them.
+            let does = crate::scan_params::operation_rows(&hosts, &captured, self.lang);
+            input.endpoints.extend(does);
+            let loads = crate::scan_report::load_rows(scan.loads(), &seen, &input.endpoints);
+            input.endpoints.extend(loads);
+            let read = &scan.analysis.calls;
+            let listed = &input.endpoints;
+            let (named, left_out) =
+                crate::scan_report::named_and_left_out(&source, &target, &seen, read, listed);
+            input.endpoints.extend(named);
+            if !left_out.is_empty() {
+                let why = left_out.iter().map(|(why, n)| format!("{n} {why}"));
+                let why = why.collect::<Vec<_>>().join(", ");
+                scan.note(format!("Names out of scripts that are not listed: {why}"));
+            }
+            for (links, place) in [
+                (Vec::from_iter(scan.ends()), "apiScan.map.endsSession"),
+                (Vec::from_iter(scan.file_links()), "apiScan.map.toFile"),
+            ] {
+                let place = self.lang.t(place);
+                let listed = &input.endpoints;
+                let rows = crate::scan_report::link_rows(&links, place, &captured, listed);
+                input.endpoints.extend(rows);
+            }
+            input.source = Some(source);
             let now = crate::scan_summary::seen_now(&items);
             let total = items.len();
             scan.report_endpoints = Some(now);
@@ -1672,7 +2026,8 @@ impl Browser {
                 &captured.iter().collect::<Vec<_>>(),
                 scan.target(),
             );
-            let tables = crate::scan_params::endpoint_tables(&hosts, &captured, self.lang);
+            let mut tables = crate::scan_params::endpoint_tables(&hosts, &captured, self.lang);
+            crate::scan_params::note_names(&mut tables, &hosts, &names, self.lang);
             scan.api_tables = Some((hosts, tables, credentials, Box::new(input)));
             // The rows are the report's, scoped by its hosts: a summary of a host out
             // of this scan's scope is neither read nor written.
@@ -1687,7 +2042,7 @@ impl Browser {
                     .as_ref()
                     .filter(|(id, _)| id != "default")
                     .map_or_else(
-                        || "the CLI's default model".to_owned(),
+                        || self.lang.t("scan.panel.cliModel").to_owned(),
                         |(_, name)| name.clone(),
                     ),
             );
@@ -1753,6 +2108,7 @@ impl Browser {
             calls: scan.site_calls.clone(),
             map: capture.map.sorted(),
             shelf: self.api_shelf(scan, cx),
+            pages: scan.opened_pages().to_vec(),
         }
     }
 
@@ -1823,7 +2179,7 @@ impl Browser {
         let loaded_by = snapshot
             .iter()
             .rev()
-            .filter(|row| row.resource_type == "Script" && of_scan(row))
+            .filter(|row| crate::scan_report::is_script_file(row) && of_scan(row))
             .filter_map(|row| referer(row))
             .collect();
         crate::scan_analysts::drop_older_scripts(&mut snapshot);
@@ -1925,9 +2281,9 @@ impl Browser {
         let hosts = self.api_hosts(scan, cx).full;
         if hosts.is_empty() {
             self.scan_export_notice = Some(
-                SCAN_TAB_LANG
+                self.lang
                     .t("scan.panel.notExported")
-                    .replace("{error}", "no API endpoint was seen"),
+                    .replace("{error}", self.lang.t("scan.panel.noEndpoints")),
             );
             cx.notify();
             return;
@@ -1958,7 +2314,7 @@ impl Browser {
             .filter(|host| host.why != crate::scan_report::Why::SameSite)
             .map(|host| host.site.title.clone())
             .collect();
-        let note = crate::scan_report::unsigned_note(&unsigned, SCAN_TAB_LANG);
+        let note = crate::scan_report::unsigned_note(&unsigned, self.lang);
         let asked: Vec<_> = hosts
             .into_iter()
             .zip(bundles)
@@ -2036,7 +2392,7 @@ impl Browser {
             export.note_released(released);
             if let Err(error) = export.write() {
                 self.scan_export_notice = Some(
-                    SCAN_TAB_LANG
+                    self.lang
                         .t("scan.panel.notExported")
                         .replace("{error}", &error.to_string()),
                 );
@@ -2058,7 +2414,8 @@ impl Browser {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = shown;
-        let saved = SCAN_TAB_LANG
+        let saved = self
+            .lang
             .t("scan.panel.exported")
             .replace("{path}", &dirs.join("\n"));
         self.scan_export_notice = Some(match note {
@@ -2394,7 +2751,7 @@ pub enum VerifyStatus {
     /// The read worked but the token was not there yet.
     NotFound,
     /// The read itself failed.
-    Failed(String),
+    Failed(&'static str, String),
 }
 
 impl Browser {
@@ -2476,12 +2833,13 @@ impl Browser {
                     self.trust_verify = None;
                     self.refresh_pages_placeholder(cx);
                 } else {
-                    verify.status =
-                        VerifyStatus::Failed("could not save the verified host".to_owned());
+                    verify.status = VerifyStatus::Failed("scan.trust.notSaved", String::new());
                 }
             }
             VerifyOutcome::TokenNotFound => verify.status = VerifyStatus::NotFound,
-            VerifyOutcome::Failed(error) => verify.status = VerifyStatus::Failed(error.clone()),
+            VerifyOutcome::Failed(key, error) => {
+                verify.status = VerifyStatus::Failed(key, error.clone());
+            }
         }
         cx.notify();
     }
@@ -2512,7 +2870,8 @@ impl Browser {
         let target = self.views.redteam_target.read(cx).text().trim().to_owned();
         let placeholder = match self.redteam_purpose {
             ScanPurpose::RedTeam => crate::scan::redteam_pages_placeholder(&target),
-            ScanPurpose::ApiScan => crate::scan::pages_placeholder(self.redteam_purpose),
+            // Without a limit it takes them all.
+            ScanPurpose::ApiScan => self.lang.t("scan.bar.allPages").to_owned(),
         };
         self.views
             .redteam_pages
@@ -3114,7 +3473,8 @@ mod hold_tests {
         for saves in [false, true] {
             set_rules(ScopeRules::from_saved("null").0);
             let (allow, mut slot) = (ToolAllow::new(None), None);
-            let mut scan = ScanRun::new("http://127.0.0.1:8099/shop", 5, "full");
+            // A site no other test of this process scans: these rules close all of it.
+            let mut scan = ScanRun::new("http://127.0.0.1:8197/shop", 5, "full");
             ScanHold::take(&mut slot, &mut scan, &allow);
             let mut hold = slot.take().unwrap();
             if saves {
@@ -3509,13 +3869,14 @@ mod start_tests {
             confirmed: true,
             token_kind: None,
             request: None,
+            disputed: None,
         };
         persist_machine_findings(ctx, vec![hit]);
     }
 
     #[rstest]
-    #[case("localhost:3000", "8")]
-    #[case("shop.example.test", "8")]
+    #[case("localhost:3000", "24")]
+    #[case("shop.example.test", "24")]
     fn the_scan_runs_with_the_page_number_of_the_setup_page(
         #[case] typed: &str,
         #[case] shown: &str,

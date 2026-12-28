@@ -9,6 +9,7 @@ use rever_analysis::endpoints::{
     EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
 };
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
+use rever_tools_api::sent::SentLog;
 use rever_tools_api::tool::{TabRef, ToolContext, ToolDef};
 use rever_tools_api::utils::{ResultStore, ToolResult, ok};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -176,6 +177,23 @@ async fn list_requests(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult,
         ..ListFilter::default()
     };
     let store = store(ctx);
+    if rever_tools_api::caller::is_brief() {
+        let all = ListFilter {
+            limit: Some(store.len()),
+            ..filter.clone()
+        };
+        let mut shown: Vec<_> = store.list(&all).into_iter().map(held::for_caller).collect();
+        // A picture or a style is asked for by its type.
+        if filter.method_or_type.is_none() {
+            shown.retain(|entry| !rever_core::traffic::is_static_request(entry));
+        }
+        shown.truncate(filter.limit.unwrap_or(BRIEF_ROWS));
+        let lines: Vec<String> = shown.iter().map(|entry| line_of(entry)).collect();
+        return Ok(ok(format!(
+            "requestId method address, status, type, bytes; newest first, without files\n{}",
+            lines.join("\n")
+        )));
+    }
     let shown: Vec<_> = store
         .list(&filter)
         .into_iter()
@@ -183,6 +201,75 @@ async fn list_requests(ctx: &ToolContext, args: &Args<'_>) -> Result<ToolResult,
         .collect();
     let rows: Vec<Summary> = shown.iter().map(|entry| to_summary(entry)).collect();
     ok_pretty(&rows)
+}
+
+/// Requests that a session of a scan gets when it names no number.
+const BRIEF_ROWS: usize = 40;
+
+/// A request in one line.
+fn line_of(entry: &StoredRequest) -> String {
+    let status = entry
+        .status
+        .map_or("no answer".to_owned(), |it| it.to_string());
+    let size = entry.response_body.as_ref().map_or(0, String::len);
+    format!(
+        "{} {} {}, {status}, {}, {size}",
+        entry.request_id, entry.method, entry.url, entry.resource_type
+    )
+}
+
+/// The letters of a body that a session sees at once.
+const BRIEF_BODY: usize = 4_000;
+
+/// `entry` without what every request has, and with the start of its bodies.
+fn brief_of(entry: &StoredRequest) -> serde_json::Value {
+    let telling = |headers: &Option<rever_core::traffic::Headers>| {
+        const USUAL: [&str; 14] = [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "age",
+            "cache-control",
+            "connection",
+            "content-length",
+            "date",
+            "etag",
+            "keep-alive",
+            "pragma",
+            "transfer-encoding",
+            "user-agent",
+            "vary",
+        ];
+        let usual = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            USUAL.contains(&name.as_str()) || name.starts_with("sec-")
+        };
+        let headers = headers.iter().flatten().filter(|(name, _)| !usual(name));
+        let headers = headers.map(|(name, value)| (name.clone(), json!(value)));
+        serde_json::Value::Object(headers.collect())
+    };
+    let cut = |body: &str| match body.char_indices().nth(BRIEF_BODY) {
+        Some((at, _)) => format!("{}…", &body[..at]),
+        None => body.to_owned(),
+    };
+    let binary = entry.response_body_base64 == Some(true);
+    let answer = entry.response_body.as_deref().filter(|_| !binary);
+    let mut brief = json!({
+        "requestId": entry.request_id,
+        "method": entry.method,
+        "url": entry.url,
+        "requestHeaders": telling(&entry.request_headers),
+        "sent": entry.request_text().map(|body| cut(&body)),
+        "status": entry.status,
+        "responseHeaders": telling(&entry.response_headers),
+        "body": answer.map(cut),
+    });
+    let chars = answer.map_or(0, |body| body.chars().count());
+    if chars > BRIEF_BODY {
+        brief["bodyChars"] = json!(chars);
+        brief["whole"] = json!("get_request with full=true");
+    }
+    brief
 }
 
 tool!(
@@ -303,13 +390,22 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     let full = args.bool("full")?;
     // Copied out: masking runs after the store is unlocked, so a slow body never
     // holds up every tab's capture.
-    let Some(entry) = store(ctx)
+    let captured = store(ctx)
         .get(request_id)
-        .map(|entry| held::for_caller(entry).into_owned())
-    else {
+        .map(|entry| held::for_caller(entry).into_owned());
+    // What an agent sent itself has an id too, and only its own tools hand that out.
+    let sent = || {
+        let own = !rever_tools_api::caller::is_external();
+        let sent = ctx.state::<SentLog>().get(request_id).filter(|_| own)?;
+        Some((*sent).clone())
+    };
+    let Some(entry) = captured.or_else(sent) else {
         return Err(format!("unknown requestId: {request_id}"));
     };
     let entry = &entry;
+    if rever_tools_api::caller::is_brief() && full != Some(true) {
+        return ok_pretty(&brief_of(entry));
+    }
     let text = if rever_tools_api::caller::is_external() {
         // A caller outside the app gets header names, not session secrets.
         let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
@@ -383,7 +479,7 @@ tool!(
     GetRequestInitiator,
     ToolDef::new(
         "get_request_initiator",
-        "Show what caused a captured request to fire: the initiator type (script/parser/preload/other) and, for script-initiated XHR/Fetch, the JavaScript call stack (top frame = the code that directly issued it). Use this to jump from a request straight to the script:line that built it, before setting a breakpoint. Line/column are 1-based for readability.",
+        "Show what made a request fire: the initiator type (script/parser/preload/other) and the JavaScript call stack (top frame = the code that directly issued it). Only requests loaded with import_har have these: this build records none for a live one, which answers `unknown`. Find the code of a live one with grep_scripts for its path. Line and column are 1-based here: take 1 off both for resolve_source.",
         schema(
             json!({
                 "requestId": { "type": "string", "description": "requestId returned by list_requests" }
@@ -431,7 +527,7 @@ fn get_request_initiator(ctx: &ToolContext, args: &Args) -> Result<ToolResult, S
         fired_from: stack.first().map(|top| top.location.as_str()),
         stack: &stack,
         note: stack.is_empty().then_some(
-            "No JS call stack — this request was not script-initiated (e.g. parser/document, preload, or a redirect). initiatorType tells you which.",
+            "No call stack: this build records none for a live request, only a row of import_har can have one. grep_scripts for the path finds the code that sends it.",
         ),
     })
 }
@@ -656,6 +752,72 @@ mod tests {
             outside.contains("https://a.test/api?q=1&access_token=****"),
             "{outside}"
         );
+    }
+
+    /// A session of a scan reads all its earlier answers again at each turn. It gets a line for
+    /// each request and none for a file, and of one request what tells it from others.
+    #[tokio::test]
+    async fn a_session_of_a_scan_gets_short_answers_and_nobody_else_does() {
+        use rever_tools_api::caller::{AgentId, add_scan_session, as_own_agent, set_brief};
+        let ctx = ToolContext::for_tests();
+        let long = "x".repeat(BRIEF_BODY + 50);
+        let mut call_row = request("1", "https://a.test/api/x?q=1", "GET", "XHR");
+        call_row.status = Some(200);
+        call_row.response_body = Some(long);
+        let headers = [("accept", "*/*"), ("x-team", "7")];
+        let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        call_row.request_headers = Some(headers.into_iter().collect());
+        put(&ctx, call_row, 0);
+        put(
+            &ctx,
+            request("2", "https://a.test/a.png", "GET", "Image"),
+            1,
+        );
+        add_scan_session(88, None);
+        set_brief(true);
+        let session = || AgentId::own("pid:88:1");
+        let list = as_own_agent(session(), call(&ListRequests, &ctx, json!({}))).await;
+        let list = list.unwrap();
+        assert!(
+            list.contains("1 GET https://a.test/api/x?q=1, 200, XHR, 4050"),
+            "{list}"
+        );
+        assert!(!list.contains("a.png"), "{list}");
+        let one = |full: bool| json!({ "requestId": "1", "full": full });
+        let brief = as_own_agent(
+            session(),
+            call(&GetRequest, &ctx, json!({ "requestId": "1" })),
+        );
+        let brief: Value = serde_json::from_str(&brief.await.unwrap()).unwrap();
+        assert_eq!(brief["requestHeaders"], json!({ "x-team": "7" }));
+        assert_eq!(brief["bodyChars"], 4050);
+        assert_eq!(
+            brief["body"].as_str().unwrap().chars().count(),
+            BRIEF_BODY + 1
+        );
+        let whole = as_own_agent(session(), call(&GetRequest, &ctx, one(true))).await;
+        assert!(whole.unwrap().contains("responseBody"));
+        // What it sent with another tool can be read by its id.
+        let row = StoredRequest {
+            url: "https://a.test/api/x?q=2".to_owned(),
+            method: "GET".to_owned(),
+            response_body: Some("of the second".to_owned()),
+            ..StoredRequest::default()
+        };
+        let log = ctx.state::<SentLog>();
+        let id = as_own_agent(session(), async { log.keep(row) })
+            .await
+            .unwrap();
+        let args = json!({ "requestId": id });
+        let sent = as_own_agent(session(), call(&GetRequest, &ctx, args.clone())).await;
+        assert!(sent.unwrap().contains("of the second"));
+        let outside = rever_tools_api::caller::as_external(call(&GetRequest, &ctx, args)).await;
+        assert!(outside.unwrap_err().contains("unknown requestId"));
+        // The agent of the chat asks once and wants all of it.
+        let chat = AgentId::own("pid:89:1");
+        let list = as_own_agent(chat, call(&ListRequests, &ctx, json!({}))).await;
+        set_brief(false);
+        assert!(list.unwrap().contains("a.png"));
     }
 
     #[tokio::test]
@@ -1114,7 +1276,7 @@ mod tests {
             json!({
                 "requestId": "1", "method": "GET", "url": "https://a.test/",
                 "initiatorType": "unknown", "stack": [],
-                "note": "No JS call stack — this request was not script-initiated (e.g. parser/document, preload, or a redirect). initiatorType tells you which."
+                "note": "No call stack: this build records none for a live request, only a row of import_har can have one. grep_scripts for the path finds the code that sends it."
             })
         );
         assert_eq!(

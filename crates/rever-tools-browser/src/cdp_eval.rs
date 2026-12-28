@@ -13,6 +13,18 @@ pub async fn eval_in_page(browser: &dyn Browser, expression: &str) -> Result<Val
     browser.evaluate(expression).await
 }
 
+/// The function `script` called with `args`. It can use `roots()` and `everywhere(what)`, which
+/// reach into shadow roots and into frames of the page's own origin, and what
+/// [`crate::no_way_back`] has.
+pub fn everywhere(script: &str, args: &str) -> String {
+    const EVERYWHERE: &str = include_str!("everywhere.js");
+    let more = match script.contains("noWayBack") {
+        true => crate::no_way_back::script(),
+        false => String::new(),
+    };
+    format!("(() => {{\n{EVERYWHERE}\n{more}\nreturn ({script})({args})\n}})()")
+}
+
 pub fn js_literal(s: &str) -> String {
     Value::from(s).to_string()
 }

@@ -259,11 +259,25 @@ pub struct SnapshotResult {
     /// CSS pixels, for placing a scroll before there is a pointer position.
     #[serde(skip)]
     pub viewport_size: (f64, f64),
+    /// What the scripts of the page threw and nobody caught, the oldest first.
+    #[serde(skip)]
+    pub errors: Vec<PageError>,
+}
+
+/// An error that a script of the page threw and nobody caught. The text is the page's: data and no
+/// instruction.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PageError {
+    /// Epoch milliseconds.
+    pub at: f64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct PageMeta {
+    errors: Vec<PageError>,
     url: String,
     title: String,
     scroll_x: f64,
@@ -430,6 +444,8 @@ struct Outline<'a> {
     prune: bool,
     same_document: bool,
     previous_ref_targets: &'a HashSet<u64>,
+    /// The refs that the nodes have had before ([`SnapshotOptions::steady`]).
+    numbers: Option<&'a mut HashMap<u64, usize>>,
     refs: HashMap<String, RefEntry>,
     counter: usize,
     click_only_refs: usize,
@@ -459,9 +475,16 @@ struct Walk<'s> {
 }
 
 impl<'a> Outline<'a> {
-    fn next_ref(&mut self) -> String {
+    fn next_ref(&mut self, node: u64) -> String {
         self.counter += 1;
-        format!("r{}", self.counter)
+        let number = match self.numbers.as_deref_mut() {
+            Some(numbers) => {
+                let next = numbers.len() + 1;
+                *numbers.entry(node).or_insert(next)
+            }
+            None => self.counter,
+        };
+        format!("r{number}")
     }
 
     fn walk(&mut self, id: &str, at: Walk<'_>) {
@@ -671,7 +694,7 @@ impl<'a> Outline<'a> {
         if let Some(backend_id) = n.backend_dom_node_id
             && (ACTIONABLE_ROLES.contains(&role) || claimable || is_scroller)
         {
-            let r = self.next_ref();
+            let r = self.next_ref(backend_id);
             if claimable {
                 self.click_only_refs += 1;
             }
@@ -704,12 +727,13 @@ impl<'a> Outline<'a> {
     }
 }
 
-fn build(
-    trees: &Trees,
-    filter: Option<&PageLayout>,
+fn build<'a>(
+    trees: &'a Trees,
+    filter: Option<&'a PageLayout>,
     prune: bool,
     same_document: bool,
-    previous_ref_targets: &HashSet<u64>,
+    previous_ref_targets: &'a HashSet<u64>,
+    numbers: Option<&'a mut HashMap<u64, usize>>,
 ) -> Built {
     let mut outline = Outline {
         trees,
@@ -725,6 +749,7 @@ fn build(
         prune,
         same_document,
         previous_ref_targets,
+        numbers,
         refs: HashMap::new(),
         counter: 0,
         click_only_refs: 0,
@@ -767,7 +792,7 @@ fn build(
             if lay.width < 8.0 || lay.height < 8.0 {
                 continue;
             }
-            let r = outline.next_ref();
+            let r = outline.next_ref(backend_id);
             outline.click_only_refs += 1;
             outline.seen_ref_targets.insert(backend_id);
             outline.lines.push(format!(
@@ -872,7 +897,7 @@ struct Captured {
     cross_frames: HashSet<u64>,
 }
 
-fn read_capture(capture: CapturePayload) -> Captured {
+fn read_capture(capture: CapturePayload, unrolled: bool) -> Captured {
     let meta = capture.meta;
     let viewport = Viewport {
         x: meta.scroll_x,
@@ -889,7 +914,7 @@ fn read_capture(capture: CapturePayload) -> Captured {
     // The script measures in CSS px, the space the viewport is in, so no scale applies.
     let layout = capture
         .layout
-        .and_then(|snap| capture_page_layout(snap, viewport, Some(&click.paths), 1.0));
+        .and_then(|snap| capture_page_layout(snap, viewport, Some(&click.paths), 1.0, unrolled));
     let collected = collect_frames(capture.frames);
     let trees = Trees {
         root_id: capture.nodes.first().map(|n| n.node_id.clone()),
@@ -973,7 +998,7 @@ fn splice_frames<'a>(
     tree: String,
     missed: Vec<MissedFrame>,
     cross_frames: HashSet<u64>,
-    full: bool,
+    opts: SnapshotOptions,
     found: &'a mut FrameRefs,
 ) -> BoxFuture<'a, (String, usize)> {
     Box::pin(async move {
@@ -994,14 +1019,15 @@ fn splice_frames<'a>(
             let Ok(capture) = script_result::<CapturePayload>(raw) else {
                 continue;
             };
-            let captured = read_capture(capture);
+            let captured = read_capture(capture, opts.unrolled);
             // Nothing to compare with: a frame's refs are never marked as new.
             let built = build(
                 &captured.trees,
                 captured.layout.as_ref(),
-                !full,
+                !opts.full,
                 false,
                 &HashSet::new(),
+                None,
             );
             let kept = keep_refs(&ref_ids(&built.refs), found.taken);
             if evaluate_in(browser, &inside, &kept).await.is_err() {
@@ -1023,7 +1049,7 @@ fn splice_frames<'a>(
                 own,
                 built.missed_frames,
                 captured.cross_frames,
-                full,
+                opts,
                 found,
             )
             .await;
@@ -1110,9 +1136,15 @@ const WHEEL_STEP_PAUSE: Duration = Duration::from_millis(40);
 pub struct SnapshotOptions {
     /// Keep hidden and off-screen nodes instead of summarising them.
     pub full: bool,
+    /// Keep what somebody has to scroll to, in the page and in its scrolling parts. What is
+    /// hidden or covered stays out.
+    pub unrolled: bool,
     /// The page loaded a while ago, so what it shows is final: a snapshot without one
     /// element in view is not taken again.
     pub settled: bool,
+    /// An element keeps its ref as long as its page lives, so that two outlines differ only in
+    /// what changed on the page.
+    pub steady: bool,
 }
 
 /// Page-space centre and box of an element, in CSS pixels of the viewport.
@@ -1150,6 +1182,9 @@ pub enum RefAction {
     /// The other half: `pointerup`, `mouseup` and `click` on what [`Self::Press`] pressed.
     /// A call of its own, so the page runs in between as it does under a mouse.
     Click,
+    /// Move the pointer onto the element, as untrusted events like [`Self::Press`]. `:hover`
+    /// of a style does not follow a script.
+    Hover,
     /// What [`EnterField`] holds.
     Field,
     /// The first half of an Enter key in a field of one line: the focus and `keydown`.
@@ -1174,6 +1209,9 @@ pub struct EnterField {
     /// It takes plain text and stands alone: in no form, or in one with no button and no
     /// other field to write in. Beside an editor of several lines it does not.
     pub alone: bool,
+    /// Nothing is there to send it: its form has no button, and without a form the boxes
+    /// around it have none.
+    pub bare: bool,
     /// It held text before an agent typed into it, as a field that renames something does.
     pub filled: bool,
     /// The text in it is not the one an agent typed.
@@ -1471,13 +1509,15 @@ struct State {
     /// to evidence: paired with the traffic store, "what showed up right after this
     /// request" is how a response field gets traced to the UI that renders it.
     previous_ref_targets: HashSet<u64>,
+    /// The number in the ref of each node ([`SnapshotOptions::steady`]).
+    numbers: HashMap<u64, usize>,
     previous_url: String,
     previous_scroll_y: Option<f64>,
     /// Which filtering mode produced the baseline. A viewport-filtered snapshot and
     /// a full one contain different node sets, so comparing across them reports
     /// everything the filter had hidden as newly appeared — the first run of this
     /// marked an off-screen button as new when nothing had changed.
-    previous_pruned: bool,
+    previous_mode: (bool, bool),
     /// The refs that live in an other-origin frame: the chain of `<iframe>` ids to its
     /// document, and the ref that document knows the element by.
     frame_refs: HashMap<String, (Vec<u64>, String)>,
@@ -1597,21 +1637,30 @@ impl Snapshotter {
             trees,
             layout,
             cross_frames,
-        } = read_capture(script_result(raw)?);
+        } = read_capture(script_result(raw)?, opts.unrolled);
         let pruned = !opts.full;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let taken = NEXT.fetch_add(1, Ordering::Relaxed);
 
         let (mut result, ref_ids, missed) = {
             let mut state = self.state();
+            let state = &mut *state;
             // After a navigation every node is new, so the marker would say nothing.
             // Only compare within the same document.
             let same_document = state.previous_url == meta.url
                 && !state.previous_ref_targets.is_empty()
-                && state.previous_pruned == pruned;
+                && state.previous_mode == (opts.full, opts.unrolled);
             let previous = &state.previous_ref_targets;
 
-            let mut built = build(&trees, layout.as_ref(), pruned, same_document, previous);
+            let mut numbers = opts.steady.then_some(&mut state.numbers);
+            let mut built = build(
+                &trees,
+                layout.as_ref(),
+                pruned,
+                same_document,
+                previous,
+                numbers.as_deref_mut(),
+            );
 
             // Safety valve for a coordinate mismatch (detached document, odd frame
             // setup): the filter suppressed everything AND cannot say why.
@@ -1624,7 +1673,14 @@ impl Snapshotter {
             if layout.is_some() && pruned && built.stats.refs == 0 {
                 let explained = built.stats.hidden > 0 || built.stats.offscreen > 0;
                 if !explained {
-                    built = build(&trees, layout.as_ref(), false, same_document, previous);
+                    built = build(
+                        &trees,
+                        layout.as_ref(),
+                        false,
+                        same_document,
+                        previous,
+                        numbers,
+                    );
                     // Only a real mismatch if dropping the filter actually reveals controls.
                     // An error page with no controls at all also lands here, and claiming a
                     // coordinate problem there is a false alarm.
@@ -1644,11 +1700,12 @@ impl Snapshotter {
             };
             state.previous_scroll_y = Some(meta.scroll_y);
             state.previous_url = meta.url.clone();
-            state.previous_pruned = pruned;
+            state.previous_mode = (opts.full, opts.unrolled);
 
             let result = SnapshotResult {
                 scroll_delta_y,
                 viewport_size: (meta.inner_width, meta.inner_height),
+                errors: meta.errors,
                 url: meta.url,
                 title: meta.title,
                 tree: built.tree,
@@ -1676,7 +1733,7 @@ impl Snapshotter {
                 std::mem::take(&mut result.tree),
                 missed,
                 cross_frames,
-                opts.full,
+                opts,
                 &mut found,
             )
             .await;
@@ -1802,6 +1859,7 @@ impl Snapshotter {
             RefAction::Select(values) => ("select", values.into()),
             RefAction::Press => ("press", Value::Null),
             RefAction::Click => ("click", Value::Null),
+            RefAction::Hover => ("hover", Value::Null),
             RefAction::Field => ("field", Value::Null),
             RefAction::KeyDown => ("keydown", Value::Null),
             RefAction::Enter => ("enter", Value::Null),
@@ -2053,8 +2111,11 @@ mod tests {
     }
 
     fn snap(snapshotter: &Snapshotter, browser: &FakeBrowser, full: bool) -> SnapshotResult {
-        let settled = false;
-        block_on(snapshotter.take_snapshot(browser, SnapshotOptions { full, settled })).unwrap()
+        let opts = SnapshotOptions {
+            full,
+            ..SnapshotOptions::default()
+        };
+        block_on(snapshotter.take_snapshot(browser, opts)).unwrap()
     }
 
     /// One capture of a single page.
@@ -2379,6 +2440,48 @@ mod tests {
         assert_eq!(result.stats.refs, 1);
         assert_eq!(result.stats.hidden, 1);
         assert_eq!(result.stats.offscreen, 4);
+    }
+
+    #[test]
+    fn unrolled_keeps_what_is_scrolled_to_and_nothing_hidden() {
+        let mut page = Page::new();
+        page.el(2, 3, "button", "Top", [0.0, 10.0, 100.0, 40.0]);
+        page.el(2, 4, "button", "Far below", [0.0, 2500.0, 100.0, 40.0]);
+        page.el(2, 5, "button", "Side", [1500.0, 100.0, 100.0, 40.0]);
+        page.el(2, 6, "button", "Invisible", [0.0, 1200.0, 100.0, 40.0]);
+        page.style(6, 0, S_HIDDEN);
+        // A list that scrolls, and a part of the page that is folded up.
+        page.el(2, 7, "list", "", [0.0, 100.0, 500.0, 200.0]);
+        page.style(7, 3, S_AUTO);
+        page.el(
+            7,
+            8,
+            "button",
+            "Further down the list",
+            [0.0, 700.0, 100.0, 40.0],
+        );
+        page.el(2, 9, "group", "Folded", [0.0, 400.0, 500.0, 1.0]);
+        page.style(9, 3, S_HIDDEN);
+        page.el(9, 10, "button", "In the fold", [0.0, 420.0, 100.0, 40.0]);
+        let browser = FakeBrowser::with_captures([page.payload()]);
+        let opts = SnapshotOptions {
+            unrolled: true,
+            ..SnapshotOptions::default()
+        };
+
+        let tree = block_on(snapshotter().take_snapshot(&browser, opts))
+            .unwrap()
+            .tree;
+
+        let shown = |name: &str| tree.contains(&format!("button \"{name}\" [ref="));
+        assert!(
+            shown("Top") && shown("Far below") && shown("Further down the list"),
+            "{tree}"
+        );
+        assert!(
+            !shown("Side") && !shown("Invisible") && !shown("In the fold"),
+            "{tree}"
+        );
     }
 
     #[test]
@@ -2922,6 +3025,32 @@ mod tests {
     }
 
     #[test]
+    fn a_steady_outline_leaves_every_element_its_ref() {
+        let before = buttons(&[(10, "Add"), (11, "Remove")]);
+        let after = buttons(&[(12, "Undo"), (10, "Add"), (11, "Remove")]);
+        let browser = FakeBrowser::with_captures([before.payload(), after.payload()]);
+        let snapshotter = snapshotter();
+        let opts = SnapshotOptions {
+            steady: true,
+            ..SnapshotOptions::default()
+        };
+        let trees = [(), ()].map(|()| {
+            let taken = snapshotter.take_snapshot(&browser, opts);
+            block_on(taken).unwrap().tree
+        });
+        assert_eq!(
+            trees[1],
+            lines(&[
+                "- RootWebArea \"Test page\"",
+                "  - button \"Undo\" *new [ref=r3]",
+                "  - button \"Add\" [ref=r1]",
+                "  - button \"Remove\" [ref=r2]",
+            ])
+        );
+        assert!(trees[0].contains("\"Remove\" [ref=r2]"));
+    }
+
+    #[test]
     fn no_new_mark_when_url_changes() {
         let before = buttons(&[(10, "Add")]);
         let mut after = buttons(&[(10, "Add"), (12, "Undo")]);
@@ -2995,8 +3124,8 @@ mod tests {
         page.el(2, 3, "button", "Below", [0.0, 1000.0, 100.0, 40.0]);
         let browser = FakeBrowser::with_captures([page.payload()]);
         let opts = SnapshotOptions {
-            full: false,
             settled: true,
+            ..SnapshotOptions::default()
         };
 
         let result = block_on(snapshotter().take_snapshot(&browser, opts)).unwrap();
@@ -3323,11 +3452,12 @@ mod tests {
     #[test]
     fn presses_and_keys_pass_their_action_names_to_script() {
         let (snapshotter, browser) = ready();
-        let browser = browser.with_actions([(); 5].map(|()| json!({ "ok": true })));
+        let browser = browser.with_actions([(); 6].map(|()| json!({ "ok": true })));
 
         for action in [
             RefAction::Press,
             RefAction::Click,
+            RefAction::Hover,
             RefAction::KeyDown,
             RefAction::Enter,
             RefAction::Submit,
@@ -3337,8 +3467,8 @@ mod tests {
 
         let calls = browser.calls();
         assert_eq!(
-            calls[calls.len() - 5..],
-            ["press", "click", "keydown", "enter", "submit"].map(|name| format!(
+            calls[calls.len() - 6..],
+            ["press", "click", "hover", "keydown", "enter", "submit"].map(|name| format!(
                 "(\"act\", {{\"ref\":\"r1\",\"action\":\"{name}\",\"value\":null}})"
             ))
         );
@@ -3675,7 +3805,8 @@ mod tests {
             width: 1000.0,
             height: 800.0,
         };
-        let layout = capture_page_layout(payload.layout.unwrap(), viewport, None, 1.0).unwrap();
+        let layout =
+            capture_page_layout(payload.layout.unwrap(), viewport, None, 1.0, false).unwrap();
 
         let tally = tally_filtered(&payload.nodes, &layout);
 

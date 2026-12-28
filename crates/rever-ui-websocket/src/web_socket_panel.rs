@@ -1681,7 +1681,7 @@ mod tests {
         assert_eq!(state.send_result(), Some("Sent"));
         assert!(!state.sending());
         state.finish_send("wss://a.example/ws", &outcome, Lang::Ko, &store);
-        assert_eq!(state.send_result(), Some("전송됨"));
+        assert_eq!(state.send_result(), Some("보냈습니다"));
     }
 
     #[test]

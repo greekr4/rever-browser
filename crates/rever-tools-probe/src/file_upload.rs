@@ -5,7 +5,7 @@
 //!    its `Content-Type`), classify whether the uploaded type is dangerous
 //!    (script/executable → RCE, or markup → stored XSS), and note whether the
 //!    captured response already exposes the stored path / URL.
-//! 2. Active (gated to loopback / lab hosts through `send`, like `cors_probe`):
+//! 2. Active (loopback / lab hosts only, like `race_probe`):
 //!    re-send the upload with a few filter-bypass variants, one at a time (double
 //!    extension `file.php.jpg`, null-byte `file.php%00.jpg`, Content-Type
 //!    mismatch `image/jpeg` on a `.php` body, `.svg` with a script, case
@@ -26,6 +26,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use rever_core::traffic::Headers;
+use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_scope::scope::same_site;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
@@ -449,7 +450,7 @@ impl Tool for FileUploadProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "file_upload_probe",
-            "Confirm unrestricted file upload / upload-filter bypass on a captured multipart/form-data upload. Offline: parses the captured upload (file part filename, its Content-Type), classifies whether the type is dangerous (script/executable → RCE, or markup like .svg/.html → stored XSS), and notes whether the captured response already exposes the stored path/URL. Active (gated to loopback / lab hosts, like cors_probe): re-sends the upload with a few filter-bypass variants one at a time (double extension file.php.jpg, null-byte file.php%00.jpg, Content-Type mismatch image/jpeg on a .php body, .svg with a script, case variation .pHp) and for each checks whether the server accepts it (2xx + stored) and whether the stored file is served back — an executable/script type accepted and reachable is an RCE / stored-XSS candidate (vulnerable:true). Variants are capped at five, no fuzzing. Distinct from path_write_probe (which tests a param whose value becomes a server FILENAME); this tests the uploaded file part itself. Returns a top-level `vulnerable` boolean.",
+            "Confirm unrestricted file upload / filter bypass on a captured multipart/form-data upload. Offline it reads the file part (filename, Content-Type), says whether the type is dangerous (script/executable: RCE; .svg/.html: stored XSS) and whether the captured response exposes the stored path: a dangerous type that was accepted and exposed is `vulnerable` true as it is, and nothing is sent. Else, on loopback / lab hosts only, it re-sends the upload with at most five bypass variants, one at a time (file.php.jpg, file.php%00.jpg, image/jpeg on a .php body, .svg with a script, .pHp), and checks whether each is accepted and served back: a dangerous type that is served back is `vulnerable` true, but whether it runs is not checked (its source as text counts too). For a param whose value becomes a server FILENAME use path_write_probe.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "The captured multipart/form-data upload request (the file submit)" },
@@ -520,13 +521,14 @@ impl Tool for FileUploadProbe {
                 });
             }
 
-            // Active: re-send the bypass variants through `send`, which carries the
-            // same loopback / lab capture-not-send fence as cors / noauth. They
+            // Active: re-send the bypass variants, to loopback / lab hosts only. The
+            // fence of `send` holds nothing outside of a crawl or an API scan. They
             // get past a filter, so they go out only while one may exist: once the
             // captured upload itself was a dangerous file the server accepted and
             // whose path it exposed, there is nothing left to bypass.
             let mut outcomes: Vec<VariantOutcome> = Vec::new();
-            if want_active && !offline_ok && !boundary_missing(&body) {
+            let lab = is_loopback_host(&base.url) || is_lab_host(&base.url);
+            if want_active && lab && !offline_ok && !boundary_missing(&body) {
                 let boundary = extract_boundary(&body).unwrap_or_default();
                 let nonce = random_nonce();
                 let stem = format!("{}{nonce}", filename_stem(&filename));
@@ -592,6 +594,8 @@ impl Tool for FileUploadProbe {
                     "exposesStoredPath": exposed,
                     "confirmed": offline_ok,
                 },
+                "activeNote": (want_active && !lab)
+                    .then_some("Nothing was sent: the bypass variants go to loopback / lab hosts only"),
                 "active": outcomes
                     .iter()
                     .map(|o| json!({
@@ -767,6 +771,32 @@ mod tests {
              {content}\r\n\
              --{BOUNDARY}--\r\n"
         )
+    }
+
+    /// The variants are files a server could run: they go to the machines the text names.
+    #[tokio::test]
+    async fn the_variants_go_to_loopback_and_lab_hosts_only() {
+        let probed = async |url: &str| {
+            let ctx = ToolContext::for_tests();
+            let captured = rever_core::traffic::RequestPatch {
+                request_id: "r".to_owned(),
+                url: Some(url.to_owned()),
+                method: Some("POST".to_owned()),
+                request_post_data: Some(multipart_fixture("a.png", "image/png", "data")),
+                ..Default::default()
+            };
+            ctx.traffic.lock().unwrap().upsert(captured, 1);
+            let answer = FileUploadProbe
+                .call(&ctx, json!({ "requestId": "r" }))
+                .await;
+            let rever_tools_api::utils::Content::Text { text } = &answer.content[0];
+            let answer: Value = serde_json::from_str(text).unwrap();
+            let sent = answer["active"].as_array().unwrap().len();
+            (sent, answer["activeNote"].is_string())
+        };
+        // Nothing listens there.
+        assert_eq!(probed("http://127.0.0.1:9/upload").await, (5, false));
+        assert_eq!(probed("https://upload.shop.test/upload").await, (0, true));
     }
 
     #[test]

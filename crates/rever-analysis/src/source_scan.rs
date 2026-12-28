@@ -19,6 +19,30 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+mod clients;
+mod declared;
+mod files;
+mod joined;
+mod markup;
+mod operations;
+mod pages;
+mod sisters;
+mod tables;
+mod worded;
+mod wrapped;
+
+pub use clients::client_calls;
+pub use declared::{Templates, declared_routes};
+pub use files::{opened_files, pieces_not_loaded};
+pub use joined::joined_calls;
+pub use markup::markup_calls;
+pub use operations::named_operations;
+pub use pages::Pages;
+pub use sisters::{method_of, sister_calls};
+pub use tables::{pair_calls, table_calls};
+pub use worded::worded_calls;
+pub use wrapped::{SeenCall, WrappedCalls, completed, hole_of, placed, wrapped_calls};
+
 /// One endpoint a script calls or describes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceEndpoint {
@@ -30,7 +54,7 @@ pub struct SourceEndpoint {
     pub url: String,
     /// The URL of the script that names it.
     pub script: String,
-    /// 1-based line in that script.
+    /// 1-based line in that script, 0 when an answer of the site declares it.
     pub line: usize,
     /// Every mention is inside a comment: code that was commented out.
     pub commented: bool,
@@ -86,6 +110,15 @@ pub struct SourceFindings {
     pub sockets: Vec<SourceSocket>,
     pub comment_params: Vec<CommentParam>,
     pub secrets: Vec<SourceSecret>,
+    /// Addresses that are none by themselves ([`WrappedCalls::written`]).
+    pub written: Vec<String>,
+    /// What only the scripts name of the operations of an address that takes many, each with
+    /// its whole address and its name behind a space ([`named_operations`]).
+    pub operations: Vec<SourceEndpoint>,
+    /// The addresses of the site's own pages: no call goes there.
+    pub pages: Pages,
+    /// What the markup of the pages names, each with its whole address ([`markup_calls`]).
+    pub markup: Vec<SourceEndpoint>,
 }
 
 impl SourceFindings {
@@ -95,6 +128,8 @@ impl SourceFindings {
             && self.sockets.is_empty()
             && self.comment_params.is_empty()
             && self.secrets.is_empty()
+            && self.markup.is_empty()
+            && self.operations.is_empty()
     }
 }
 
@@ -416,6 +451,58 @@ struct Source<'a> {
     blocks: Vec<Block<'a>>,
     /// What [`Self::bound`] found, for [`Scope::means`].
     names: RefCell<Names<'a>>,
+}
+
+/// The calls that a reader finds in the scripts: each once, at most so many, and none that stands
+/// in a comment.
+struct Rows<'a> {
+    rows: Vec<SourceEndpoint>,
+    most: usize,
+    /// The script of the last one. A script is only read as code when a call was found in it.
+    source: Option<Source<'a>>,
+}
+
+impl<'a> Rows<'a> {
+    fn new(most: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            most,
+            source: None,
+        }
+    }
+
+    /// Whether the address `url` is there, with any method.
+    fn has(&self, url: &str) -> bool {
+        self.rows.iter().any(|row| row.url == url)
+    }
+
+    /// The call `method` `url`, which the script at `address` with the text `body` names at the byte
+    /// `at`.
+    fn add(&mut self, method: &str, url: String, (address, body): (&'a str, &'a str), at: usize) {
+        let twice = |row: &SourceEndpoint| row.method == method && row.url == url;
+        if self.rows.len() >= self.most || self.rows.iter().any(twice) {
+            return;
+        }
+        // Several scripts of one page have its address.
+        let other = |source: &Source| !std::ptr::eq(source.body, body);
+        if self.source.as_ref().is_none_or(other) {
+            self.source = Some(Source::new(address, body));
+        }
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.commented(at))
+        {
+            return;
+        }
+        self.rows.push(SourceEndpoint {
+            method: method.to_owned(),
+            url,
+            script: address.to_owned(),
+            line: body[..at].matches('\n').count() + 1,
+            ..SourceEndpoint::default()
+        });
+    }
 }
 
 /// For a block and a name in it, the blocks that give the name a meaning of its own, each

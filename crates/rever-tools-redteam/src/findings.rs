@@ -13,16 +13,18 @@ use std::cmp::Ordering;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{
-    LazyLock, Mutex, PoisonError,
+    Arc, LazyLock, Mutex, PoisonError,
     atomic::{self, AtomicU64},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Captures, Regex};
+use rever_analysis::operation::operation_of;
 use rever_analysis::token_decode::{jwts_in, token_kind};
 use rever_core::kept_file;
 use rever_core::kept_list::KeptList;
-use rever_core::secret_scan::{mask_address_values, mask_secret_values};
+use rever_core::secret_scan::{mask_address_values, mask_body_secrets, mask_secret_values};
+use rever_core::traffic::StoredRequest;
 use rever_scope::findings_dedupe::{
     DedupableFinding, MergeResult, endpoint_key_of, is_scan_noise, is_token_claim, merge_duplicates,
 };
@@ -30,6 +32,7 @@ use rever_scope::findings_scope::{
     ExportScope, HasOrigin, canonical_origin_key, filter_by_origin, origin_of, resolve_export_scope,
 };
 use rever_scope::scope::{get_scope, site_block};
+use rever_tools_api::caller;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{Content, ToolResult, err, ok};
 use serde::{Deserialize, Serialize};
@@ -39,8 +42,9 @@ use uuid::Uuid;
 use crate::args::{strings, text, validate};
 use crate::fix_hints::fix_hint;
 use crate::kept::{Checked, KeptRequest};
+use crate::proof;
 use crate::robots::RobotsNotes;
-use crate::weakness::{self, Claim, Place};
+use crate::weakness::{self, Claim, Place, Same};
 use crate::{pretty, schema};
 
 pub fn register(registry: &mut ToolRegistry) {
@@ -48,6 +52,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(FindingList);
     registry.register(FindingExport);
     registry.register(FindingRemove);
+    registry.register(FindingUpdate);
 }
 
 /// One stored finding: `id`, `title`, `severity`, `category`, `body`,
@@ -135,6 +140,48 @@ impl Finding {
             self.0.insert("severity".into(), json!("medium"));
             self.0.insert("claimedSeverity".into(), json!(claimed));
         }
+    }
+
+    /// Rever has seen it: the finding is proven, and says by which answer.
+    fn prove(&mut self, proof: &proof::Proof) {
+        let line = mask_pii(&mask_body_secrets(&proof.line));
+        let body = format!("{}\n\n{line}", self.text("body"));
+        let mut evidence = vec![proof.request.clone()];
+        evidence.extend(proof.control.clone());
+        for id in self.list("evidenceIds") {
+            if !evidence.contains(&id) {
+                evidence.push(id);
+            }
+        }
+        if let Some(claimed) = self.0.get("claimedSeverity").cloned() {
+            self.0.insert("severity".into(), claimed);
+        }
+        self.0.insert("body".into(), json!(body.trim_start()));
+        self.0.insert("evidenceIds".into(), json!(evidence));
+        self.0.insert("status".into(), json!("validated"));
+        if let Some(shown) = &proof.shown {
+            let mask = |text: &str| mask_pii(&mask_body_secrets(text));
+            let shown = proof::Shown {
+                request: mask(&shown.request),
+                object: mask(&shown.object),
+                quote: mask(&shown.quote),
+                ..shown.clone()
+            };
+            self.0.insert(SHOWN.into(), json!(shown));
+        }
+        self.cap_unproven();
+    }
+
+    /// A session saw an answer that speaks against it. The answer can be to another request
+    /// than the one that shows the weakness, so nothing is taken back: the finding keeps its
+    /// status and its severity, and the user reads both.
+    fn dispute(&mut self, line: &str) {
+        let line = mask_pii(&mask_body_secrets(line));
+        if !self.text("body").contains(&line) {
+            let body = format!("{}\n\n{line}", self.text("body"));
+            self.0.insert("body".into(), json!(body.trim_start()));
+        }
+        self.0.insert("disputed".into(), json!(true));
     }
 
     fn capped(mut self) -> Self {
@@ -624,6 +671,8 @@ pub struct MachineFinding {
     pub token_kind: Option<String>,
     /// The request the check started from, to run it again later.
     pub request: Option<KeptRequest>,
+    /// What a session said against it, when nobody has proven it.
+    pub disputed: Option<String>,
 }
 
 /// The open finding about a token of `kind` on this site. One that does not say its kind,
@@ -656,40 +705,206 @@ fn token_finding<'a>(
     Some(rows.swap_remove(at))
 }
 
-/// The open finding about the weakness that `new` is about, when that is clear
-/// ([`Claim`]). One that names no parameter or no host fits several that are not one
-/// weakness: it is not clear which of them it is about, and it stays alone.
-fn weakness_finding<'a>(findings: &'a mut [Finding], new: &Finding) -> Option<&'a mut Finding> {
-    let site = canonical_origin_key(new.origin())?;
-    let claim_of = |f: &Finding| f.open().then(|| Claim::of(&f.view())).flatten();
-    let claim = claim_of(new)?;
+/// What the findings that joined a stored one said ([`remember`]).
+const JOINED: &str = "joined";
+/// How many of them are kept.
+const JOINED_KEPT: usize = 40;
+
+/// `f` and each finding that joined it: a title that leads does not say what the others
+/// said. All of them are about its parameter.
+fn with_joined(f: &DedupableFinding) -> Vec<DedupableFinding> {
+    let joined = f.extra.get(JOINED).and_then(Value::as_array);
+    let joined = joined.into_iter().flatten().filter_map(|said| {
+        let mut one = Finding(said.as_object()?.clone()).view();
+        for key in ["origin", "param"] {
+            if let Some(known) = f.extra.get(key).filter(|_| !one.extra.contains_key(key)) {
+                one.extra.insert(key.to_owned(), known.clone());
+            }
+        }
+        Some(one)
+    });
+    [f.clone()].into_iter().chain(joined).collect()
+}
+
+/// What `f` claims, and what each finding claims that joined it.
+fn claims_of(f: &DedupableFinding) -> Vec<Claim> {
+    with_joined(f).iter().filter_map(Claim::of).collect()
+}
+
+/// Keeps what `rows` said on the first of them, which took the second one in.
+fn remember(into: &mut Finding, said: [Finding; 2]) {
+    let mut all: Vec<Value> = Vec::new();
+    for f in said {
+        let earlier = f.0.get(JOINED).and_then(Value::as_array).cloned();
+        let mut own = Map::new();
+        for key in [
+            "title",
+            "tags",
+            "category",
+            "url",
+            "kind",
+            "param",
+            "operation",
+            "header",
+            "machineCheck",
+            "machineEndpoint",
+        ] {
+            if let Some(value) = f.0.get(key) {
+                own.insert(key.into(), value.clone());
+            }
+        }
+        for one in earlier.into_iter().flatten().chain([Value::Object(own)]) {
+            if one["title"] != into.0["title"] && !all.contains(&one) {
+                all.push(one);
+            }
+        }
+    }
+    all.truncate(JOINED_KEPT);
+    if !all.is_empty() {
+        into.0.insert(JOINED.into(), json!(all));
+    }
+}
+
+/// The findings that somebody said are another weakness than this one.
+const APART: &str = "notSameAs";
+
+/// What a proven finding is shown by ([`proof::Shown`]).
+const SHOWN: &str = "shownBy";
+
+/// Letters of a quote that two findings share when the same piece of an answer shows both.
+const SHARED: usize = 6;
+
+/// Whether two findings are one weakness when what Rever saw is looked at too, and `same` when
+/// only their words are. Two sessions that begin together write one down as "IDOR" and as
+/// "access control", or once at the call that sets a thing (a rule that is saved) and once at
+/// the call that uses it (the rule runs). The kinds alone never say so: two calls that ask
+/// nobody for the owner of a thing are repaired at two places.
+fn by_evidence(a: &DedupableFinding, b: &DedupableFinding, same: Same) -> Same {
+    let shown = |f: &DedupableFinding| -> Option<proof::Shown> {
+        serde_json::from_value(f.extra.get(SHOWN)?.clone()).ok()
+    };
+    // An address can do many things, and a call can miss a check for each of its parameters.
+    let one_name = Claim::of(a)
+        .zip(Claim::of(b))
+        .is_some_and(|(a, b)| a.same_names(&b));
+    if same == Same::Yes || !one_name || told_apart(a, b) {
+        return same;
+    }
+    let Some((one, other)) = shown(a).zip(shown(b)) else {
+        return same;
+    };
+    let (kinds, theirs) = (weakness::kinds(a), weakness::kinds(b));
+    // Without a login anybody gets it, with one another user: two checks are missing.
+    if one.signed_in != other.signed_in {
+        return same;
+    }
+    let one_place = Place::of(a)
+        .zip(Place::of(b))
+        .is_some_and(|(a, b)| a.is(&b));
+    let rights = weakness::is_about_rights(&kinds) && weakness::is_about_rights(&theirs);
+    if one_place && rights && one.object == other.object {
+        return Same::Yes;
+    }
+    let (long, short) = match one.quote.len() >= other.quote.len() {
+        true => (&one.quote, &other.quote),
+        false => (&other.quote, &one.quote),
+    };
+    let quoted = short.chars().count() >= SHARED && long.contains(short.as_str());
+    let related = weakness::one_repair(&kinds, &theirs) == Some(Same::Yes);
+    match one.request == other.request && quoted && related {
+        true => Same::Yes,
+        false => same,
+    }
+}
+
+/// Whether somebody said of one of the two that it is another weakness than the other one.
+fn told_apart(a: &DedupableFinding, b: &DedupableFinding) -> bool {
+    let says = |f: &DedupableFinding, other: &str| {
+        let apart = f.extra.get(APART).and_then(Value::as_array);
+        apart.is_some_and(|apart| apart.iter().any(|id| id.as_str() == Some(other)))
+    };
+    says(a, &b.id) || says(b, &a.id)
+}
+
+/// Whether two findings are about one weakness, by all that is known of either.
+fn same_weakness(a: &[Claim], b: &[Claim]) -> Same {
+    let pairs = a
+        .iter()
+        .flat_map(|one| b.iter().map(move |other| (one, other)));
+    // The first claim is of the finding itself, which knows its parameter.
+    let apart = a.first().zip(b.first());
+    if apart.is_none_or(|(one, other)| one.at_another_param(other)) {
+        return Same::No;
+    }
+    pairs
+        .map(|(one, other)| one.same(other))
+        .max()
+        .unwrap_or(Same::No)
+}
+
+/// The open findings of the site that can be about the weakness that `new` is about, the
+/// newest last, and how sure that is.
+fn near(findings: &[Finding], new: &Finding) -> Vec<(usize, Vec<Claim>, Same)> {
+    let Some(site) = canonical_origin_key(new.origin()).filter(|_| new.open()) else {
+        return Vec::new();
+    };
+    let claims = claims_of(&new.view());
     // What a machine check wrote into. A row of the same check is about another parameter
     // when it names another one or none, see `same_check`.
     let (check, checked) = (new.text("machineCheck"), new.text("param"));
     let another = |f: &Finding| {
-        !checked.is_empty() && f.text("machineCheck") == check && f.text("param") != checked
+        let same_check = !check.is_empty() && f.text("machineCheck") == check;
+        same_check && !checked.is_empty() && f.text("param") != checked
     };
-    let fitting: Vec<(usize, Claim)> = findings
+    findings
         .iter()
         .enumerate()
-        .filter(|(_, f)| canonical_origin_key(f.origin()).as_ref() == Some(&site) && !another(f))
-        .filter_map(|(at, f)| Some((at, claim_of(f)?)))
-        .filter(|(_, stored)| stored.fits(&claim))
-        .collect();
-    let same = |(_, stored): &&(usize, Claim)| stored.param == claim.param;
+        .filter(|(_, f)| f.open() && canonical_origin_key(f.origin()).as_ref() == Some(&site))
+        .filter(|(_, f)| !another(f) && f.text("id") != new.text("id"))
+        .filter(|(_, f)| !told_apart(&f.view(), &new.view()))
+        .map(|(at, f)| {
+            let stored = claims_of(&f.view());
+            let same = same_weakness(&stored, &claims);
+            (at, stored, by_evidence(&f.view(), &new.view(), same))
+        })
+        .filter(|(_, _, same)| *same != Same::No)
+        .collect()
+}
+
+/// The open finding about the weakness that `new` is about, when that is clear
+/// ([`Claim::same`]). One that names no parameter or no host fits several that are not one
+/// weakness: it is not clear which of them it is about, and it stays alone. Of several that
+/// can be one it goes to the first.
+fn weakness_finding<'a>(findings: &'a mut [Finding], new: &Finding) -> Option<&'a mut Finding> {
+    let mut fitting = near(findings, new);
+    fitting.retain(|(_, _, same)| *same == Same::Yes);
+    let named = param_of(new);
+    let of_stored = |at: usize| param_of(&findings[at]);
+    let same = |(at, ..): &&(usize, Vec<Claim>, Same)| of_stored(*at) == named;
     let mut among: Vec<_> = fitting.iter().filter(same).collect();
     if among.is_empty() {
         among = fitting.iter().collect();
     }
-    let clear = |(_, one): &&&(usize, Claim)| among.iter().all(|(_, other)| other.fits(one));
-    let (at, stored) = among.iter().find(clear)?;
-    let row = findings.get_mut(*at)?;
-    let checked = Some(checked.to_owned()).filter(|name| !name.is_empty());
-    if let Some(named) = checked.or(stored.param.clone()).or(claim.param) {
+    let clear = |(_, one, _): &&&(usize, Vec<Claim>, Same)| {
+        let mut others = among.iter();
+        others.all(|(_, other, _)| same_weakness(one, other) != Same::No)
+    };
+    let at = among.iter().find(clear)?.0;
+    // The parameter a machine check wrote into. A session says it in its own words.
+    let checked = Some(new.text("param").to_owned())
+        .filter(|name| !name.is_empty() && !new.text("machineCheck").is_empty());
+    let param = checked.or_else(|| of_stored(at)).or(named);
+    let row = findings.get_mut(at)?;
+    if let Some(param) = param {
         // From here on another parameter is another finding, whichever title leads.
-        row.0.insert("param".into(), json!(named));
+        row.0.insert("param".into(), json!(param));
     }
     Some(row)
+}
+
+/// The parameter a finding is about, when it names one.
+fn param_of(f: &Finding) -> Option<String> {
+    Claim::of(&f.view())?.param
 }
 
 /// Whether `f` is from the same machine check at the same endpoint of the same site, and about
@@ -701,6 +916,8 @@ fn same_check(f: &Finding, new: &Finding) -> bool {
         // A check without one can have a row that a session gave a parameter.
         && (new.text("param").is_empty() || f.text("param") == new.text("param"))
         && canonical_origin_key(f.origin()) == origin
+        // Each screen of `/index.php?page=` is a place of its own.
+        && weakness::screen_of(f.text("url")) == weakness::screen_of(new.text("url"))
         // Two rows with no origin are not one site: a legacy origin-less
         // row once swallowed every later site's firing of the same check.
         && (origin.is_some() || f.text("url") == new.text("url"))
@@ -740,11 +957,12 @@ fn standing(f: &Finding) -> (bool, u8, u8) {
 /// that both texts stay. The row goes by the one that stands higher.
 fn absorb(row: &mut Finding, new: &Finding, what: &str) {
     row.cap_unproven();
+    let said = [row.clone(), new.clone()];
     let leads = standing(new) > standing(row);
     let (first, second) = if leads { (new, &*row) } else { (&*row, new) };
-    let said = format!("{}\n{}", first.text("title"), first.text("body"));
+    let text = format!("{}\n{}", first.text("title"), first.text("body"));
     let mut body = first.text("body").to_owned();
-    let news = !said.contains(second.text("title")) || !said.contains(second.text("body"));
+    let news = !text.contains(second.text("title")) || !text.contains(second.text("body"));
     let claimed = match second.text("claimedSeverity") {
         "" => String::new(),
         claimed => format!(", recorded as {claimed}"),
@@ -789,6 +1007,7 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
         "severity",
         "claimedSeverity",
         "category",
+        "kind",
         "status",
         "url",
         "requestId",
@@ -797,6 +1016,9 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
         "machineEndpoint",
         "tokenKind",
         "keptRequest",
+        "operation",
+        "header",
+        SHOWN,
     ] {
         if let Some(value) = new.0.get(key)
             && (leads || !row.0.contains_key(key))
@@ -808,6 +1030,7 @@ fn absorb(row: &mut Finding, new: &Finding, what: &str) {
     row.0.insert("tags".into(), tags);
     row.0.insert("evidenceIds".into(), evidence);
     row.cap_unproven();
+    remember(row, said);
 }
 
 /// The kind of the first token in the captured requests a finding cites.
@@ -859,6 +1082,9 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
                 }),
             );
             f.insert("machineCheck".into(), json!(item.check));
+            if let Some(screen) = weakness::screen_of(&item.url) {
+                f.insert("operation".into(), json!(screen));
+            }
             if let Some(endpoint) = &item.endpoint {
                 f.insert("machineEndpoint".into(), json!(mask_address(endpoint)));
             }
@@ -878,7 +1104,10 @@ pub fn persist_machine_findings(ctx: &ToolContext, items: Vec<MachineFinding>) -
             if let Some(request) = &item.request {
                 f.insert("keptRequest".into(), json!(request));
             }
-            let new = Finding(f).capped();
+            let mut new = Finding(f).capped();
+            if let Some(line) = &item.disputed {
+                new.dispute(line);
+            }
             // A finding about a token goes by its kind, see `token_finding`.
             let (row, what) = if kind.is_some() {
                 let row = token_finding(findings, origin.as_deref(), kind.as_deref());
@@ -1130,7 +1359,36 @@ pub fn reported(all: &[Finding]) -> Vec<DedupableFinding> {
 
 /// Each weakness of the [`reported`] findings once: what every report lists and counts.
 pub fn merge_reported(reported: Vec<DedupableFinding>) -> MergeResult {
-    merge_duplicates(reported, weakness::differ)
+    let claims: Vec<Vec<Claim>> = reported.iter().map(claims_of).collect();
+    let apart: Vec<DedupableFinding> = reported.clone();
+    let like = |a: usize, b: usize| match told_apart(&apart[a], &apart[b]) {
+        true => Same::No,
+        false => by_evidence(&apart[a], &apart[b], same_weakness(&claims[a], &claims[b])),
+    };
+    // One that fits two which are not one weakness is about nobody knows which of them.
+    let clear = |a: usize, b: usize| {
+        let mut others = 0..claims.len();
+        others.all(|other| like(a, other) != Same::Yes || like(b, other) != Same::No)
+    };
+    let same = |a: usize, b: usize| like(a, b) == Same::Yes && clear(a, b) && clear(b, a);
+    let differ = |a: &DedupableFinding, b: &DedupableFinding, by_request: bool| {
+        told_apart(a, b) || weakness::differ(a, b, by_request)
+    };
+    merge_duplicates(reported, differ, same)
+}
+
+/// The pairs of the listed findings `all` that can be one weakness, by their places in it:
+/// only who reads them can tell.
+pub fn doubtful(all: &[DedupableFinding]) -> Vec<(usize, usize)> {
+    let claims: Vec<Vec<Claim>> = all.iter().map(claims_of).collect();
+    let pairs = (0..all.len()).flat_map(|one| (one + 1..all.len()).map(move |other| (one, other)));
+    pairs
+        .filter(|&(one, other)| {
+            let same = same_weakness(&claims[one], &claims[other]);
+            !told_apart(&all[one], &all[other])
+                && by_evidence(&all[one], &all[other], same) == Same::Maybe
+        })
+        .collect()
 }
 
 fn render_markdown(all: &[Finding], scope_note: Option<&str>, robots: &RobotsNotes) -> String {
@@ -1271,7 +1529,7 @@ impl Tool for FindingAdd {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "finding_add",
-            "Save a finding/evidence note as a durable session artifact (persisted to disk). Use during reversing to bookmark endpoints, auth flows, secrets, or vulnerabilities. Markdown body supported. Back the claim with `evidenceIds` (requestIds and/or other finding ids) and a `reproCommand`; a finding stays `candidate` until it carries ≥2 independent evidence items (best: 1 static + 1 dynamic), at which point you may mark it `validated`.",
+            "Save a finding/evidence note as a durable session artifact (persisted to disk). Use during reversing to bookmark endpoints, auth flows, secrets, or vulnerabilities. Markdown body supported. A finding is proven when Rever itself has the answer that shows it: put the requestId of that request first into `evidenceIds`, the requestId of an ordinary request to the same endpoint second, and into `shows` a piece of the answer that only the weakness gives, copied as it stands there. Without that it stays a `candidate`.",
             schema(
                 json!({
                     "title": {
@@ -1291,6 +1549,15 @@ impl Tool for FindingAdd {
                         "type": "string",
                         "enum": ["endpoint", "auth", "vuln", "secret", "other"]
                     },
+                    "kind": {
+                        "description": "What is wrong, by the closest name of the list. Two findings of one kind at one endpoint are one",
+                        "type": "string",
+                        "enum": weakness::names()
+                    },
+                    "param": {
+                        "description": "The field of the query or of the body that is weak, as the request names it",
+                        "type": "string"
+                    },
                     "severity": {
                         "type": "string",
                         "enum": ["info", "low", "medium", "high", "critical"]
@@ -1300,16 +1567,20 @@ impl Tool for FindingAdd {
                         "type": "string"
                     },
                     "evidenceIds": {
-                        "description": "requestIds and/or other finding ids that back this claim (the evidence chain)",
+                        "description": "requestIds and/or other finding ids that back this claim (the evidence chain). First the request whose answer shows it. replay_request and raw_http give the id of what they sent; list_requests has the calls of the pages",
                         "type": "array",
                         "items": { "type": "string" }
+                    },
+                    "shows": {
+                        "description": "A piece of the answer to the first of the evidenceIds that shows the weakness, copied as it stands there: the name of the other user, the value the server worked out, a line of the file. `HTTP 204` when the status shows it. Rever looks it up and marks the finding as proven",
+                        "type": "string"
                     },
                     "reproCommand": {
                         "description": "Exact command/script that reproduces the claim (e.g. an export_python_client path)",
                         "type": "string"
                     },
                     "status": {
-                        "description": "Defaults to candidate. `validated` requires ≥2 independent evidence items.",
+                        "description": "Defaults to candidate. Rever sets `validated` itself when `shows` is in the answer.",
                         "type": "string",
                         "enum": ["candidate", "validated", "false_positive", "accepted_risk"]
                     },
@@ -1338,6 +1609,27 @@ impl Tool for FindingAdd {
             let repro_command = text(&args, "reproCommand").filter(|repro| !repro.is_empty());
             let status = text(&args, "status").unwrap_or("candidate");
             let tags = strings(&args, "tags").unwrap_or_default();
+            let quote = text(&args, "shows").filter(|quote| !quote.trim().is_empty());
+            // `?code=` and `body.code` are the field `code`.
+            let param = text(&args, "param").map(|param| {
+                let param = param.trim().trim_matches(['?', '&', '=', '`']);
+                let within = ["body.", "query.", "json.", "form."];
+                let bare = within.iter().find_map(|start| param.strip_prefix(start));
+                bare.unwrap_or(param)
+            });
+            if category == "endpoint" && caller::is_scans() && caller::sender().is_some() {
+                // The scan has every call its pages and its sessions made.
+                return ok(
+                    "not saved: the app lists the calls of the site itself. Record weaknesses only.",
+                );
+            }
+            // The word of an agent proves nothing. The app itself, a macro of the user, has
+            // nobody else to ask.
+            let agent = caller::sender().is_some() && category != "endpoint" && severity != "info";
+            let rows = match agent || quote.is_some() {
+                true => proof::seen(ctx),
+                false => Vec::new(),
+            };
 
             // Asked before the store is locked: the duplicate check and the insert
             // below must be one step, or two parallel tab workers both pass the check.
@@ -1345,7 +1637,19 @@ impl Tool for FindingAdd {
                 .into_iter()
                 .chain(evidence_ids.iter().map(String::as_str));
             let origin = finding_origin(ctx, url, cited.clone()).await;
-            let kind = cited_token_kind(ctx, cited).map(|kind| mask_pii(&kind));
+            let kind = cited_token_kind(ctx, cited.clone()).map(|kind| mask_pii(&kind));
+            let cited: Vec<&str> = cited.filter(|id| !id.is_empty()).collect();
+            // Of an address that takes many operations one is weak.
+            let cites = |row: &&Arc<StoredRequest>| cited.first() == Some(&row.request_id.as_str());
+            let operation = rows.iter().find(cites).and_then(|row| {
+                let named = Some(operation_of(row)).filter(|name| !name.is_empty());
+                named.or_else(|| weakness::screen_of(&row.url))
+            });
+            let texts = [param.unwrap_or_default(), title, body];
+            let header = rows
+                .iter()
+                .find(cites)
+                .and_then(|row| written_header(row, &texts));
 
             answer_from_store(ctx, |findings| {
                 // Duplicate gate: parallel tab workers each see the same public endpoint
@@ -1385,7 +1689,9 @@ impl Tool for FindingAdd {
                 let mut warning = None;
                 let evidence =
                     evidence_ids.len() + usize::from(request_id.is_some_and(|id| !id.is_empty()));
-                if status == "validated" && evidence < 2 {
+                if status == "validated" && (agent || quote.is_some()) {
+                    effective_status = "candidate";
+                } else if status == "validated" && evidence < 2 {
                     effective_status = "candidate";
                     warning = Some(format!(
                         "status downgraded to 'candidate': 'validated' needs ≥2 independent evidence items, got {evidence}. Add more evidenceIds (best: 1 static + 1 dynamic) or record it as residual risk."
@@ -1406,6 +1712,18 @@ impl Tool for FindingAdd {
                 f.insert("title".into(), json!(mask_pii(title)));
                 f.insert("severity".into(), json!(severity));
                 f.insert("category".into(), json!(category));
+                if let Some(kind) = text(&args, "kind") {
+                    f.insert("kind".into(), json!(kind));
+                }
+                if let Some(param) = param.filter(|param| !param.is_empty()) {
+                    f.insert("param".into(), json!(mask_pii(param)));
+                }
+                if let Some(header) = header {
+                    f.insert("header".into(), json!(header));
+                }
+                if let Some(operation) = operation {
+                    f.insert("operation".into(), json!(operation));
+                }
                 f.insert("body".into(), json!(mask_pii(body)));
                 if let Some(url) = url {
                     f.insert("url".into(), json!(mask_address(url)));
@@ -1423,9 +1741,28 @@ impl Tool for FindingAdd {
                     f.insert("origin".into(), json!(origin));
                 }
                 f.insert("createdAt".into(), json!(now_ms()));
-                let mut new = Finding(f).capped();
+                let mut new = Finding(f);
+                let proven = quote.map(|quote| proof::check(&[new.view()], &cited, quote, &rows));
+                match &proven {
+                    Some(Ok(proof)) => {
+                        effective_status = "validated";
+                        new.prove(proof);
+                    }
+                    Some(Err(missing)) => warning = Some(format!("not proven: {missing}.")),
+                    None if agent && status == "validated" => {
+                        warning = Some("not proven: only what Rever itself has seen proves a finding, so say in `shows` what the answer has.".to_owned());
+                    }
+                    None => {}
+                }
+                let mut new = new.capped();
                 let shown = new.text("severity").to_owned();
-                if shown != severity {
+                if shown != severity && agent {
+                    let lowered = format!("severity '{severity}' counts when it is proven.");
+                    warning = Some(match warning {
+                        Some(missing) => format!("{missing} {lowered}"),
+                        None => lowered,
+                    });
+                } else if shown != severity {
                     let lowered = format!(
                         "severity lowered from '{severity}' to '{shown}': it is not proven yet. When you prove it, call finding_add again with the same title and tags, status 'validated' and ≥2 evidenceIds: its severity counts then, and the answer says whether it joined this finding."
                     );
@@ -1474,8 +1811,23 @@ impl Tool for FindingAdd {
                     if let Some(warning) = warning.filter(|_| more || !row.settled()) {
                         told = format!("{told}\n{warning}");
                     }
+                    if agent && !row.settled() {
+                        let how = how_to_prove(row, &rows);
+                        told = format!("{told}\n{how}");
+                    }
                     return (ok(told), true);
                 }
+                // The caller knows whether they are about one weakness. It is told now: it has
+                // no other way to see what the sessions beside it recorded.
+                let mut close = near(findings, &new);
+                close.reverse();
+                let close: Vec<Value> = close
+                    .iter()
+                    .filter_map(|(at, ..)| findings.get(*at))
+                    .take(NEAR_SHOWN)
+                    .map(|f| json!({ "id": f.text("id"), "title": f.text("title"), "status": f.text("status") }))
+                    .collect();
+                let how = (agent && !new.settled()).then(|| how_to_prove(&new, &rows));
                 findings.push(new);
 
                 let mut saved = Map::new();
@@ -1488,10 +1840,282 @@ impl Tool for FindingAdd {
                 if let Some(warning) = warning {
                     saved.insert("warning".into(), json!(warning));
                 }
+                if let Some(how) = how {
+                    saved.insert("toProve".into(), json!(how));
+                }
+                if !close.is_empty() {
+                    saved.insert("near".into(), json!(close));
+                    saved.insert(
+                        "question".into(),
+                        json!(format!(
+                            "Is yours the same weakness as one of `near`, so that the site is repaired at one place for both? Answer before you go on: finding_update with id \"{id}\" and sameAs \"<its id>\" makes them one, and with notSameAs \"<its id>\" they stay two."
+                        )),
+                    );
+                }
                 (ok(pretty(&saved)), true)
             })
         })
     }
+}
+
+/// The header of `row` that one of `texts` names and that no browser writes by itself: the
+/// site believes it.
+fn written_header(row: &StoredRequest, texts: &[&str]) -> Option<String> {
+    const USUAL: [&str; 19] = [
+        "authorization",
+        "cache-control",
+        "connection",
+        "cookie",
+        "dnt",
+        "host",
+        "keep-alive",
+        "origin",
+        "pragma",
+        "priority",
+        "referer",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "upgrade-insecure-requests",
+        "user-agent",
+        "via",
+        "x-requested-with",
+    ];
+    const KINDS: [&str; 7] = [
+        "accept",
+        "access-control-",
+        "content-",
+        "if-",
+        "sec-",
+        "x-csrf",
+        "x-xsrf",
+    ];
+    let usual =
+        |name: &str| USUAL.contains(&name) || KINDS.iter().any(|kind| name.starts_with(kind));
+    let texts: Vec<String> = texts.iter().map(|text| text.to_ascii_lowercase()).collect();
+    let names = row.request_headers.iter().flatten();
+    let mut names = names.map(|(name, _)| name.to_ascii_lowercase());
+    names.find(|name| {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let mut said = texts
+            .iter()
+            .flat_map(|text| text.split(move |c: char| !part(c)));
+        !usual(name) && said.any(|word| word == name)
+    })
+}
+
+/// How many findings an answer names that can be the same weakness.
+const NEAR_SHOWN: usize = 3;
+
+/// What an agent does to get the finding `f` proven, with the requests that Rever has of it.
+fn how_to_prove(
+    f: &Finding,
+    rows: &[std::sync::Arc<rever_core::traffic::StoredRequest>],
+) -> String {
+    let id = f.text("id");
+    let known = proof::citable(&with_joined(&f.view()), rows);
+    let known = match known.is_empty() {
+        true => "Rever has no request to this endpoint yet: send it with replay_request, whose answer has its requestId.".to_owned(),
+        false => format!("Rever has these requests to this endpoint: {}.", known.join(", ")),
+    };
+    let limit = weakness::kinds(&f.view()).contains("rate_limit");
+    let limit = if limit {
+        format!(" {}.", proof::LIMIT_PROOF)
+    } else {
+        String::new()
+    };
+    format!(
+        "{known}{limit} When the answer to one shows the weakness, call finding_update with id \"{id}\", evidenceIds [\"<its requestId>\", \"<that of an ordinary request>\"] and shows \"<the piece of the answer that shows it>\"."
+    )
+}
+
+pub struct FindingUpdate;
+
+impl Tool for FindingUpdate {
+    fn def(&self) -> ToolDef {
+        ToolDef::new(
+            "finding_update",
+            "Prove a saved finding, or say that it is the same weakness as another one. To prove it, name in `evidenceIds` the request whose answer shows it (and an ordinary request to the same endpoint) and copy the piece of the answer that shows it into `shows`: Rever looks it up. Two findings are the same weakness when the site is repaired at one place for both: `id` goes into `sameAs`, and the text and the evidence of both stay.",
+            schema(
+                json!({
+                    "id": {
+                        "description": "The saved finding",
+                        "type": "string"
+                    },
+                    "evidenceIds": {
+                        "description": "requestIds, first the one whose answer shows the weakness",
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "shows": {
+                        "description": "A piece of that answer, copied as it stands there. `HTTP 204` when the status shows it",
+                        "type": "string"
+                    },
+                    "sameAs": {
+                        "description": "The finding that stays, when `id` is the same weakness",
+                        "type": "string"
+                    },
+                    "notSameAs": {
+                        "description": "A finding that is another weakness than `id`, when you were asked",
+                        "type": "string"
+                    },
+                    "status": {
+                        "description": "`false_positive` when an answer speaks against it: the first of `evidenceIds` went to its endpoint, and `shows` is the piece of the answer (or `HTTP 403`) that says so. The finding stays in the list with that note",
+                        "type": "string",
+                        "enum": ["false_positive"]
+                    }
+                }),
+                &["id"],
+            ),
+        )
+    }
+
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            if let Err(refusal) = validate(&self.def(), &args) {
+                return refusal;
+            }
+            let id = text(&args, "id").unwrap_or_default();
+            let other = text(&args, "sameAs").filter(|other| !other.is_empty());
+            let another = text(&args, "notSameAs").filter(|other| !other.is_empty());
+            let quote = text(&args, "shows").filter(|quote| !quote.trim().is_empty());
+            let cited = strings(&args, "evidenceIds").unwrap_or_default();
+            let cited: Vec<&str> = cited.iter().map(String::as_str).collect();
+            if other.is_none() && quote.is_none() && another.is_none() {
+                return err(
+                    "pass shows and evidenceIds to prove the finding, or sameAs or notSameAs to say whether it is another one",
+                );
+            }
+            let denied = text(&args, "status") == Some("false_positive");
+            if denied && quote.is_none() {
+                return err(
+                    "name in evidenceIds the request that speaks against it, and in shows the piece of its answer that does",
+                );
+            }
+            let rows = quote.map_or_else(Vec::new, |_| proof::seen(ctx));
+            answer_from_store(ctx, |findings| {
+                let mut told = Vec::new();
+                let mut changed = false;
+                if let Some(other) = other {
+                    match join(findings, id, other) {
+                        Ok(joined) => told.push(joined),
+                        Err(refusal) => return (refusal, false),
+                    }
+                    changed = true;
+                }
+                let id = other.unwrap_or(id);
+                if let Some(another) = another {
+                    if !findings.iter().any(|f| f.text("id") == another) {
+                        return (err(format!("unknown finding: {another}")), changed);
+                    }
+                    if let Some(row) = findings.iter_mut().find(|f| f.text("id") == id) {
+                        let mut apart = row.list(APART);
+                        if !apart.iter().any(|known| known == another) {
+                            apart.push(another.to_owned());
+                        }
+                        row.0.insert(APART.into(), json!(apart));
+                        told.push(format!("#{id} and #{another} stay two"));
+                        changed = true;
+                    }
+                }
+                let Some(row) = findings.iter_mut().find(|f| f.text("id") == id) else {
+                    return (err(format!("unknown finding: {id}")), changed);
+                };
+                if let Some(quote) = quote {
+                    let state = |row: &Finding| {
+                        format!("({}, {})", row.text("severity"), row.text("status"))
+                    };
+                    if denied {
+                        let said = with_joined(&row.view());
+                        match proof::against(&said, &cited, quote, &rows) {
+                            Ok(line) => {
+                                row.dispute(&line);
+                                changed = true;
+                                told.push(format!(
+                                    "#{id} stays in the list {}, with what you saw: {line}",
+                                    state(row)
+                                ));
+                            }
+                            Err(missing) => told.push(format!("not changed: {missing}")),
+                        }
+                    } else if row.settled() {
+                        told.push(format!("#{id} is settled already {}", state(row)));
+                    } else {
+                        match proof::check(&with_joined(&row.view()), &cited, quote, &rows) {
+                            Ok(proof) => {
+                                row.prove(&proof);
+                                row.seen_again();
+                                changed = true;
+                                told.push(format!(
+                                    "#{id} is proven now {}: {}",
+                                    state(row),
+                                    proof.line
+                                ));
+                            }
+                            Err(missing) => {
+                                let how = how_to_prove(row, &rows);
+                                told.push(format!("not proven: {missing}. {how}"));
+                            }
+                        }
+                    }
+                }
+                (ok(told.join("\n")), changed)
+            })
+        })
+    }
+}
+
+/// Puts the finding `id` into `other`, when they can be about one weakness.
+fn join(findings: &mut Vec<Finding>, id: &str, other: &str) -> Result<String, ToolResult> {
+    let find = |id: &str| findings.iter().position(|f| f.text("id") == id);
+    let (Some(from), Some(into)) = (find(id), find(other)) else {
+        let unknown = if find(id).is_none() { id } else { other };
+        return Err(err(format!("unknown finding: {unknown}")));
+    };
+    if from == into {
+        return Err(err("a finding is always the same as itself"));
+    }
+    let one = findings[from].clone();
+    let row = &mut findings[into];
+    // What somebody decided on takes no other one with it. Two endpoints can be about one
+    // weakness when the same request shows both: a limit, and the setting that sets it back.
+    let near = !near(std::slice::from_ref(row), &one).is_empty();
+    if !row.open() || !near && !shown_by_one(row, &one) {
+        return Err(ok(
+            "not joined: they name another endpoint, another kind of weakness or another parameter, or one of them is decided on. Both stay.",
+        ));
+    }
+    absorb(row, &one, "weakness");
+    row.seen_again();
+    let told = format!(
+        "#{id} is in finding #{other} now ({}, {})",
+        row.text("severity"),
+        row.text("status")
+    );
+    findings.remove(from);
+    Ok(told)
+}
+
+/// Whether two open findings of one site and one kind, about the same parameter, name a request
+/// in common that shows them.
+fn shown_by_one(a: &Finding, b: &Finding) -> bool {
+    let evidence = |f: &Finding| {
+        let mut all = f.list("evidenceIds");
+        all.push(f.text("requestId").to_owned());
+        all.retain(|id| !id.is_empty());
+        all
+    };
+    let (kinds, theirs) = (weakness::kinds(&a.view()), weakness::kinds(&b.view()));
+    let known = evidence(b);
+    b.open()
+        && canonical_origin_key(a.origin()).is_some()
+        && canonical_origin_key(a.origin()) == canonical_origin_key(b.origin())
+        && !told_apart(&a.view(), &b.view())
+        && !kinds.is_empty()
+        && kinds == theirs
+        && param_of(a) == param_of(b)
+        && evidence(a).iter().any(|id| known.contains(id))
 }
 
 pub struct FindingList;
@@ -1544,6 +2168,8 @@ impl Tool for FindingList {
             // For the app's own check. The finding says what was found.
             for f in &mut list {
                 f.0.shift_remove("keptRequest");
+                f.0.shift_remove(JOINED);
+                f.0.shift_remove(SHOWN);
             }
             ok(pretty(&list))
         })
@@ -2462,6 +3088,7 @@ mod tests {
             confirmed: false,
             token_kind: None,
             request: None,
+            disputed: None,
         };
 
         assert_eq!(persist_machine_findings(&ctx, vec![hmr]), 1);
@@ -2486,6 +3113,7 @@ mod tests {
             confirmed: false,
             token_kind: None,
             request: None,
+            disputed: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![sqli()]), 1);
 
@@ -2546,6 +3174,7 @@ mod tests {
             confirmed: false,
             token_kind: token_kind(token),
             request: None,
+            disputed: None,
         }
     }
 
@@ -2745,6 +3374,7 @@ mod tests {
             confirmed: true,
             token_kind: None,
             request: None,
+            disputed: None,
         };
         assert_eq!(persist_machine_findings(&ctx, vec![proven]), 1);
         let list = list_findings(&ctx);
@@ -2790,6 +3420,7 @@ mod tests {
             confirmed,
             token_kind: None,
             request: None,
+            disputed: None,
         }
     }
 
@@ -2858,6 +3489,694 @@ mod tests {
                 .contains("\"id\"")
         );
         assert_eq!(list_findings(&ctx).len(), 2);
+    }
+
+    /// Who records a finding cannot see what the sessions beside it recorded, so the answer
+    /// says it, and one word makes them one.
+    #[tokio::test]
+    async fn a_session_is_told_what_can_be_its_finding_and_joins_it() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let add = async |title: &str, body: &str, status: &str| {
+            let (failed, answer) = call(
+                &FindingAdd,
+                &ctx,
+                json!({
+                    "title": title, "body": body, "category": "vuln", "severity": "high",
+                    "status": status, "url": "http://127.0.0.1:8099/basket",
+                    "evidenceIds": if status == "validated" { vec!["1", "2"] } else { vec![] },
+                }),
+            )
+            .await;
+            assert!(!failed, "{answer}");
+            parsed(&answer)
+        };
+        let first = add("PATCH /basket: 할인이 그대로 유지", "one", "candidate").await;
+        assert_eq!(first.get("near"), None);
+        add("GET /basket: IDOR", "elsewhere", "candidate").await;
+        let second = add("PATCH /basket 환불 뒤에도 쿠폰이 남음", "two", "validated").await;
+        assert_eq!(second["near"].as_array().map(Vec::len), Some(1), "{second}");
+        assert_eq!(second["near"][0]["id"], first["id"]);
+        assert!(
+            second["question"]
+                .as_str()
+                .unwrap()
+                .contains(second["id"].as_str().unwrap())
+        );
+
+        let join = async |id: &Value, other: &Value| {
+            call(&FindingUpdate, &ctx, json!({ "id": id, "sameAs": other })).await
+        };
+        let (failed, told) = join(&second["id"], &first["id"]).await;
+        assert!(!failed && told.contains("(high, validated)"), "{told}");
+        let rows = list_findings(&ctx);
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|f| f.0["id"] == first["id"]).unwrap();
+        assert!(row.text("body").contains("one") && row.text("body").contains("two"));
+        // What either of them said finds it from here on.
+        for title in [
+            "PATCH /basket: 할인이 그대로 유지",
+            "PATCH /basket: 환불 뒤에도 쿠폰이 남음",
+        ] {
+            let (_, told) = call(
+                &FindingAdd,
+                &ctx,
+                json!({
+                    "title": title, "body": "again", "category": "vuln", "severity": "high",
+                    "url": "http://127.0.0.1:8099/basket",
+                }),
+            )
+            .await;
+            assert!(told.starts_with("added to finding"), "{title}: {told}");
+        }
+        assert_eq!(list_findings(&ctx).len(), 2);
+        assert_eq!(
+            merge_reported(reported(&list_findings(&ctx))).merged.len(),
+            2
+        );
+    }
+
+    /// A tool call of a scan's session.
+    async fn by_session(tool: &impl Tool, ctx: &ToolContext, args: Value) -> String {
+        let session = caller::AgentId::own("pid:1:2");
+        let (failed, told) = caller::as_own_agent(session, call(tool, ctx, args)).await;
+        assert!(!failed, "{told}");
+        told
+    }
+
+    fn captured(ctx: &ToolContext, id: &str, path: &str, answer: &str) {
+        let mut traffic = ctx.traffic.lock().unwrap();
+        let at = traffic.len() as u64 + 1;
+        let patch = rever_core::traffic::RequestPatch {
+            request_id: id.to_owned(),
+            method: Some("GET".to_owned()),
+            url: Some(format!("http://127.0.0.1:8099{path}")),
+            status: Some(200),
+            response_body: Some(answer.to_owned()),
+            started_at: Some(at),
+            ..Default::default()
+        };
+        traffic.upsert(patch, at);
+    }
+
+    /// The piece that proves a leak is the secret itself. The finding says where it stands.
+    #[tokio::test]
+    async fn the_piece_that_proves_a_finding_is_written_without_its_secret() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        captured(
+            &ctx,
+            "leak",
+            "/debug",
+            r#"{"db_password":"S3cr3t-9","up":true}"#,
+        );
+        let args = json!({
+            "title": "GET /debug: DB credentials leak", "body": "The answer has them.",
+            "category": "vuln", "severity": "high", "kind": "info_leak",
+            "evidenceIds": ["leak"], "shows": r#""db_password":"S3cr3t-9""#
+        });
+        let told = by_session(&FindingAdd, &ctx, args).await;
+        assert!(told.contains("validated"), "{told}");
+        let row = list_findings(&ctx).remove(0);
+        assert!(row.text("body").contains("Seen by Rever"), "{row:?}");
+        assert!(row.text("body").contains("db_password"), "{row:?}");
+        assert!(!disk(&dir).contains("S3cr3t-9"), "{row:?}");
+    }
+
+    /// A session proves a finding by what Rever has, and its word and any number of ids do
+    /// not.
+    #[tokio::test]
+    async fn a_session_proves_a_finding_only_by_an_answer_that_rever_has() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        captured(&ctx, "own", "/hives/7", "keeper: Me");
+        captured(&ctx, "theirs", "/hives/8", "keeper: Ada Bee, ada@bees.test");
+        let claim = |extra: Value| {
+            let mut args = json!({
+                "title": "GET /hives/{id}: IDOR", "body": "seen", "category": "vuln",
+                "severity": "high", "status": "validated", "tags": ["idor"],
+                "url": "http://127.0.0.1:8099/hives/8", "evidenceIds": ["x-1", "x-2", "x-3"]
+            });
+            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+                args[key] = value;
+            }
+            args
+        };
+        let told = parsed(&by_session(&FindingAdd, &ctx, claim(json!({}))).await);
+        assert_eq!(
+            (&told["status"], &told["severity"]),
+            (&json!("candidate"), &json!("medium"))
+        );
+        let warning = told["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("not proven") && warning.contains("`shows`"),
+            "{warning}"
+        );
+        // It is told what to do, with the requests it has.
+        let how = told["toProve"].as_str().unwrap();
+        assert!(how.contains("`theirs` (GET /hives/8, HTTP 200)"), "{how}");
+        let id = told["id"].as_str().unwrap();
+        assert!(
+            how.contains(&format!("finding_update with id \"{id}\"")),
+            "{how}"
+        );
+
+        let prove =
+            |shows: &str| json!({ "id": id, "evidenceIds": ["theirs", "own"], "shows": shows });
+        let told = by_session(&FindingUpdate, &ctx, prove("Bob Bee")).await;
+        assert!(
+            told.starts_with("not proven: `shows` is in no answer"),
+            "{told}"
+        );
+        assert_eq!(list_findings(&ctx)[0].text("status"), "candidate");
+        let told = by_session(&FindingUpdate, &ctx, prove("Ada Bee, ada@bees.test")).await;
+        assert!(told.contains("is proven now (high, validated)"), "{told}");
+        let row = &list_findings(&ctx)[0];
+        assert_eq!(
+            (row.text("status"), row.text("severity")),
+            ("validated", "high")
+        );
+        assert_eq!(row.list("evidenceIds")[..2], ["theirs", "own"]);
+        let line = "Seen by Rever: the answer to `theirs` (GET /hives/8, HTTP 200) has `Ada Bee, ad****@bees.test`. That of `own` (GET /hives/7, HTTP 200) has not.";
+        assert!(row.text("body").contains(line), "{}", row.text("body"));
+        assert!(!row.0.contains_key("claimedSeverity"));
+        // Nothing is left to prove.
+        let told = by_session(&FindingUpdate, &ctx, prove("Ada Bee")).await;
+        assert!(told.contains("is settled already"), "{told}");
+
+        // The same in one call, whatever status it asks for.
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        captured(&ctx, "own", "/hives/7", "keeper: Me");
+        captured(&ctx, "theirs", "/hives/8", "keeper: Ada Bee");
+        let args =
+            claim(json!({ "evidenceIds": ["theirs"], "shows": "Ada Bee", "status": "candidate" }));
+        let told = parsed(&by_session(&FindingAdd, &ctx, args).await);
+        assert_eq!(
+            (&told["status"], &told["severity"]),
+            (&json!("validated"), &json!("high"))
+        );
+        assert_eq!((told.get("warning"), told.get("toProve")), (None, None));
+    }
+
+    /// Four sessions wrote it in four ways. The kind and the field say that it is one.
+    #[tokio::test]
+    async fn the_kind_and_the_field_make_one_finding_of_four_titles() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let add = async |title: &str, kind: &str, param: &str| {
+            let args = json!({
+                "title": title, "body": title, "category": "vuln", "severity": "high",
+                "kind": kind, "param": param, "url": "http://127.0.0.1:8099/raffle"
+            });
+            by_session(&FindingAdd, &ctx, args).await
+        };
+        add("POST /raffle: 같은 표로 여러 번 참가", "reuse", "slip").await;
+        for (title, kind, param) in [
+            (
+                "POST /raffle: a ticket counts every time",
+                "reuse",
+                "?slip=",
+            ),
+            ("POST /raffle — 사용 여부를 보지 않음", "reuse", "body.slip"),
+            ("POST /raffle?slip= 무제한", "reuse", ""),
+        ] {
+            let told = add(title, kind, param).await;
+            assert!(told.starts_with("added to finding"), "{title}: {told}");
+        }
+        // Another name for a rule that is got around: it is asked.
+        let told = parsed(&add("POST /raffle: twice at once", "race", "slip").await);
+        assert_eq!(told["near"].as_array().map(Vec::len), Some(1));
+        let (_, other) = (&told["near"][0]["id"], &told["id"]);
+        let args = json!({ "id": other, "notSameAs": told["near"][0]["id"] });
+        let answer = by_session(&FindingUpdate, &ctx, args).await;
+        assert!(answer.ends_with("stay two"), "{answer}");
+        let rows = reported(&list_findings(&ctx));
+        assert_eq!(
+            (
+                merge_reported(rows.clone()).merged.len(),
+                doubtful(&rows).len()
+            ),
+            (2, 0)
+        );
+        assert_eq!(
+            list_findings(&ctx)
+                .iter()
+                .filter(|f| f.text("param") == "slip")
+                .count(),
+            2
+        );
+    }
+
+    /// A list of calls is no weakness, and the app has it.
+    #[tokio::test]
+    async fn a_session_of_a_scan_records_no_inventory() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let args = || {
+            json!({
+                "title": "GET /hives: list of hives", "body": "b", "category": "endpoint"
+            })
+        };
+        caller::add_scan_session(1, None);
+        let told = by_session(&FindingAdd, &ctx, args()).await;
+        assert!(
+            told.starts_with("not saved: the app lists the calls"),
+            "{told}"
+        );
+        assert!(list_findings(&ctx).is_empty());
+        // The user's own agent keeps notes as before.
+        let chat = caller::AgentId::own("pid:77:2");
+        caller::as_own_agent(chat, call(&FindingAdd, &ctx, args())).await;
+        assert_eq!(list_findings(&ctx).len(), 1);
+    }
+
+    /// A session that sees the site refuse it can say so, by the answer that refuses. That is a
+    /// note for the user: no finding goes, sinks or hides the next one by it.
+    #[tokio::test]
+    async fn what_speaks_against_a_finding_is_a_note_and_takes_nothing_back() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        captured(&ctx, "no", "/profile", "this form is not yours");
+        let found = |confirmed| hit("cors", "GET /profile", "medium", confirmed);
+        persist_machine_findings(&ctx, vec![found(false)]);
+        let id = list_findings(&ctx)[0].text("id").to_owned();
+        let args = |shows: &str| json!({ "id": id, "status": "false_positive", "evidenceIds": ["no"], "shows": shows });
+        let told = by_session(&FindingUpdate, &ctx, args("all is fine")).await;
+        assert!(told.starts_with("not changed:"), "{told}");
+        let told = by_session(&FindingUpdate, &ctx, args("not yours")).await;
+        assert!(
+            told.contains("stays in the list (medium, candidate)"),
+            "{told}"
+        );
+        let again = by_session(&FindingUpdate, &ctx, args("not yours")).await;
+        assert!(again.contains("stays in the list"), "{again}");
+        let left = reported(&list_findings(&ctx));
+        assert_eq!((left.len(), left[0].status.as_str()), (1, "candidate"));
+        assert_eq!(
+            left[0].body.matches("Against it:").count(),
+            1,
+            "{}",
+            left[0].body
+        );
+        // A hit of the check counts as before.
+        persist_machine_findings(&ctx, vec![found(true)]);
+        let left = reported(&list_findings(&ctx));
+        assert_eq!((left.len(), left[0].status.as_str()), (1, "confirmed"));
+
+        // A sign that a session tried by itself is stored with what the session says.
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let mut sign = found(false);
+        sign.disputed = Some("Against it: a session tried this.".to_owned());
+        assert_eq!(persist_machine_findings(&ctx, vec![sign]), 1);
+        let left = reported(&list_findings(&ctx));
+        assert!(
+            left[0].body.ends_with("Against it: a session tried this."),
+            "{:?}",
+            left[0]
+        );
+
+        // Nor does a proven one sink.
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        captured(&ctx, "no", "/profile", "this form is not yours");
+        persist_machine_findings(&ctx, vec![found(true)]);
+        let id = list_findings(&ctx)[0].text("id").to_owned();
+        let args = json!({ "id": id, "status": "false_positive", "evidenceIds": ["no"], "shows": "HTTP 200" });
+        let told = by_session(&FindingUpdate, &ctx, args).await;
+        assert!(
+            told.contains("stays in the list (medium, confirmed)"),
+            "{told}"
+        );
+        assert_eq!(list_findings(&ctx)[0].text("status"), "confirmed");
+        let (failed, _) = call(
+            &FindingUpdate,
+            &ctx,
+            json!({ "id": id, "status": "false_positive" }),
+        )
+        .await;
+        assert!(failed);
+    }
+
+    #[tokio::test]
+    async fn an_update_needs_something_to_do() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let told = call(&FindingUpdate, &ctx, json!({ "id": "a", "shows": " " })).await;
+        assert!(
+            told.0 && told.1.contains("sameAs or notSameAs"),
+            "{}",
+            told.1
+        );
+        let told = call(&FindingUpdate, &ctx, json!({ "id": "a", "shows": "text" })).await;
+        assert_eq!(told, (true, "unknown finding: a".to_owned()));
+    }
+
+    /// Two sessions that work side by side show the same and give it two names, or write it
+    /// down at the call that sets a thing and at the one that uses it.
+    #[tokio::test]
+    async fn one_answer_that_shows_two_findings_makes_them_one() {
+        use rever_core::traffic::StoredRequest;
+        use rever_tools_api::caller::{AgentId, as_own_agent};
+        use rever_tools_api::sent::SentLog;
+        let dir = TempDir::new();
+        let ctx = &dir.ctx(None);
+        let log = ctx.state::<SentLog>();
+        let send = async |call: &str, body: &str, answer: &str, cookie: &str| {
+            let (method, path) = call.split_once(' ').unwrap();
+            let cookie = ("Cookie".to_owned(), cookie.to_owned());
+            let row = StoredRequest {
+                method: method.to_owned(),
+                url: format!("http://127.0.0.1:8099{path}"),
+                status: Some(200),
+                request_headers: Some([cookie].into_iter().filter(|it| !it.1.is_empty()).collect()),
+                request_post_data: (!body.is_empty()).then(|| body.to_owned()),
+                response_body: Some(answer.to_owned()),
+                ..StoredRequest::default()
+            };
+            let agent = AgentId::own("pid:1:2");
+            as_own_agent(agent, async { log.keep(row) }).await.unwrap()
+        };
+        let user = "sid=0123456789abcdef";
+        let own = send("GET /sheets/2", "", r#"{"owner":"Me","sum":1}"#, user).await;
+        let sheet = r#"{"owner":"Ada Bee","sum":7}"#;
+        // One request, sent by two sessions.
+        let read = [
+            send("GET /sheets/7", "", sheet, user).await,
+            send("GET /sheets/7", "", sheet, user).await,
+        ];
+        let nobody = send("GET /sheets/7", "", sheet, "").await;
+        send(
+            "POST /rules",
+            r#"{"from":"/sheets/7"}"#,
+            r#"{"id":3}"#,
+            user,
+        )
+        .await;
+        let idle = send("POST /rules/2/run", "", r#"{"rows":[]}"#, user).await;
+        let ran = r#"{"rows":["Ada Bee, 7"]}"#;
+        let runs = [
+            send("POST /rules/3/run", "", ran, user).await,
+            send("POST /rules/3/run", "", ran, user).await,
+        ];
+        let write = send("PATCH /sheets/7", r#"{"note":"mark-51"}"#, "{}", user).await;
+        let marked = send(
+            "GET /sheets/7",
+            "",
+            r#"{"owner":"Ada Bee","note":"mark-51"}"#,
+            user,
+        )
+        .await;
+        let add = async |title: &str, kind: &str, shows: &str, ids: [&String; 2]| {
+            let args = json!({
+                "title": title, "body": title, "category": "vuln", "severity": "high",
+                "status": "candidate", "kind": kind, "url": "http://127.0.0.1:8099/",
+                "evidenceIds": ids, "shows": shows
+            });
+            let (failed, told) = call(&FindingAdd, ctx, args).await;
+            assert!(!failed && !told.contains("not proven"), "{told}");
+            list_findings(ctx).len()
+        };
+        let before = add(
+            "GET /sheets/{id}: IDOR",
+            "idor",
+            "Ada Bee",
+            [&read[0], &own],
+        )
+        .await;
+        // The same thing at the same call, with another name.
+        let title = "GET /sheets/{id}: 역할 확인 누락";
+        assert_eq!(
+            add(title, "access_control", r#""sum":7"#, [&read[1], &own]).await,
+            before
+        );
+        // Without a login is another check.
+        let title = "GET /sheets/{id}: no login is asked for by this address";
+        let kind = "data_exposure";
+        assert_eq!(
+            add(title, kind, r#""sum":7"#, [&nobody, &own]).await,
+            before + 1
+        );
+        // At the call that runs a rule and at the one that saves it, which has a longer name for
+        // the field.
+        let title = "POST /rules/{id}/run: IDOR (param: id)";
+        assert_eq!(
+            add(title, "idor", "Ada Bee, 7", [&runs[0], &idle]).await,
+            before + 2
+        );
+        let title = "POST /rules: access control of the source (param: source.id)";
+        assert_eq!(
+            add(title, "access_control", "Ada Bee, 7", [&runs[1], &idle]).await,
+            before + 2
+        );
+        // Another call that asks for no owner is another weakness, and what it wrote is its own.
+        let title = "PATCH /sheets/{id}: IDOR";
+        assert_eq!(
+            add(title, "idor", "mark-51", [&marked, &write]).await,
+            before + 3
+        );
+        let merged = merge_reported(reported(&list_findings(ctx))).merged;
+        assert_eq!(merged.len(), before + 3);
+    }
+
+    /// Two operations and two screens of one address are two places, and a call can miss a check
+    /// for each of its parameters. The same answer, or the same path, makes them no single one.
+    #[tokio::test]
+    async fn one_answer_joins_no_two_operations_screens_or_parameters() {
+        use rever_core::traffic::StoredRequest;
+        use rever_tools_api::caller::{AgentId, as_own_agent};
+        use rever_tools_api::sent::SentLog;
+        let dir = TempDir::new();
+        let ctx = &dir.ctx(None);
+        let log = ctx.state::<SentLog>();
+        let send = async |call: &str, answer: &str| {
+            let (call, body) = call.split_once(" {").unwrap_or((call, ""));
+            let (method, path) = call.split_once(' ').unwrap();
+            let cookie = ("Cookie".to_owned(), "sid=0123456789abcdef".to_owned());
+            let row = StoredRequest {
+                method: method.to_owned(),
+                url: format!("http://127.0.0.1:8099{path}"),
+                status: Some(200),
+                request_headers: Some([cookie].into_iter().collect()),
+                request_post_data: (!body.is_empty()).then(|| format!("{{{body}")),
+                response_body: Some(answer.to_owned()),
+                ..StoredRequest::default()
+            };
+            as_own_agent(AgentId::own("pid:1:2"), async { log.keep(row) })
+                .await
+                .unwrap()
+        };
+        let foreign = r#"{"owner":"Ada Bee"}"#;
+        let own = r#"{"owner":"Me"}"#;
+        let mut rows = 0;
+        for (call_of, title, kind) in [
+            (
+                r#"POST /graphql {"operationName":"order","variables":{"id":§}}"#,
+                "POST /graphql order: IDOR",
+                "idor",
+            ),
+            (
+                r#"POST /graphql {"operationName":"updateProfile","variables":{"id":§}}"#,
+                "POST /graphql updateProfile: IDOR",
+                "idor",
+            ),
+            (
+                "GET /index.php?page=orders&id=§",
+                "GET /index.php?page=orders: IDOR",
+                "idor",
+            ),
+            (
+                "GET /index.php?page=people&id=§",
+                "GET /index.php?page=people: IDOR",
+                "idor",
+            ),
+            (
+                "GET /api/report?userId=§",
+                "GET /api/report: IDOR (param: userId)",
+                "idor",
+            ),
+            (
+                "GET /api/report?teamId=§",
+                "GET /api/report: IDOR (param: teamId)",
+                "idor",
+            ),
+            (
+                "GET /sheets/§",
+                "GET /sheets/{id}: IDOR (param: id)",
+                "idor",
+            ),
+            (
+                "GET /sheets/§",
+                "GET /sheets/{id}: 역할 확인 누락 (param: sum)",
+                "access_control",
+            ),
+        ] {
+            let ids = [
+                send(&call_of.replace('§', "7"), foreign).await,
+                send(&call_of.replace('§', "2"), own).await,
+            ];
+            let args = json!({
+                "title": title, "body": title, "category": "vuln", "severity": "high",
+                "status": "candidate", "kind": kind, "url": "http://127.0.0.1:8099/",
+                "evidenceIds": ids, "shows": "Ada Bee"
+            });
+            let (failed, told) = call(&FindingAdd, ctx, args).await;
+            assert!(!failed && !told.contains("not proven"), "{told}");
+            rows += 1;
+            assert_eq!(list_findings(ctx).len(), rows, "{title}: {told}");
+        }
+        let merged = merge_reported(reported(&list_findings(ctx))).merged;
+        assert_eq!(merged.len(), rows);
+    }
+
+    /// A session names a field of the body by its name or by its place in there.
+    #[tokio::test]
+    async fn a_field_that_two_sessions_spell_in_two_ways_is_one_parameter() {
+        for (first, second, one) in [
+            ("user.id", "/user/id", true),
+            ("/user/id", "user.id", true),
+            ("/user/id", "id", true),
+            ("user.id", "/team/id", false),
+            ("/user/id", "/id", false),
+            ("userId", "teamId", false),
+        ] {
+            let dir = TempDir::new();
+            let ctx = dir.ctx(None);
+            let add = async |title: &str, kind: &str, param: &str| {
+                let args = json!({
+                    "title": title, "body": title, "category": "vuln", "severity": "high",
+                    "kind": kind, "param": param, "url": "http://127.0.0.1:8099/api/orders"
+                });
+                by_session(&FindingAdd, &ctx, args).await
+            };
+            add("POST /api/orders: IDOR", "idor", first).await;
+            let told = add("POST /api/orders: access control", "access_control", second).await;
+            let rows = if one { 1 } else { 2 };
+            assert_eq!(list_findings(&ctx).len(), rows, "{first} {second}: {told}");
+            // Where it is not clear the session is asked.
+            assert_eq!(told.contains("\"near\""), !one, "{first} {second}: {told}");
+        }
+    }
+
+    /// Who may ask is checked once for a call, whichever of its fields a session names.
+    #[tokio::test]
+    async fn a_missing_check_of_who_asks_is_one_finding_whatever_field_it_names() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        for (title, kind, param) in [
+            ("access control", "access_control", "userId"),
+            ("broken auth", "broken_auth", "teamId"),
+        ] {
+            let title = format!("POST /api/orders: {title}");
+            let args = json!({
+                "title": title, "body": title, "category": "vuln", "severity": "high",
+                "kind": kind, "param": param, "url": "http://127.0.0.1:8099/api/orders"
+            });
+            by_session(&FindingAdd, &ctx, args).await;
+        }
+        // The first one leads, and the field is that of its title.
+        assert_eq!(params(&ctx), ["userId"]);
+    }
+
+    /// The check fires again after a session wrote its field down in another way.
+    #[tokio::test]
+    async fn the_field_of_a_check_stays_when_a_session_joins_it() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        let machine = || vec![hit_in("/user/name", "GET /search")];
+        persist_machine_findings(&ctx, machine());
+        let args = json!({
+            "title": "GET /search: SQL injection", "body": "reads the users table",
+            "category": "vuln", "severity": "high", "kind": "sqli", "param": "name",
+            "url": "http://127.0.0.1:8099/search"
+        });
+        by_session(&FindingAdd, &ctx, args).await;
+        assert_eq!(persist_machine_findings(&ctx, machine()), 0);
+        assert_eq!(params(&ctx), ["/user/name"]);
+    }
+
+    /// A limit and the setting that sets it back are written down at two endpoints. The request
+    /// that shows both says that they are one.
+    #[tokio::test]
+    async fn two_endpoints_with_one_request_that_shows_them_can_be_one() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        for (title, evidence) in [
+            ("POST /seats: rate limit of a day starts again", "s-4"),
+            ("PATCH /me: rate limit of a day starts again", "s-4"),
+            ("POST /votes: rate limit is missing", "s-9"),
+        ] {
+            let args = json!({
+                "title": title, "body": title, "category": "vuln", "severity": "medium",
+                "status": "candidate", "kind": "rate_limit", "url": "http://127.0.0.1:8099/",
+                "evidenceIds": [evidence]
+            });
+            assert!(!call(&FindingAdd, &ctx, args).await.0);
+        }
+        let id = |start: &str| {
+            let rows = list_findings(&ctx);
+            let row = rows.iter().find(|f| f.text("title").starts_with(start));
+            row.unwrap().text("id").to_owned()
+        };
+        let seats = id("POST /seats");
+        let apart = json!({ "id": id("POST /votes"), "sameAs": seats });
+        let (_, told) = call(&FindingUpdate, &ctx, apart).await;
+        assert!(told.starts_with("not joined:"), "{told}");
+        let one = json!({ "id": id("PATCH /me"), "sameAs": seats });
+        let (_, told) = call(&FindingUpdate, &ctx, one).await;
+        assert!(
+            told.contains(&format!("is in finding #{seats} now")),
+            "{told}"
+        );
+        assert_eq!(list_findings(&ctx).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn findings_that_are_clearly_two_do_not_become_one() {
+        let dir = TempDir::new();
+        let ctx = dir.ctx(None);
+        for title in ["GET /a: SQLi", "GET /b: SQLi", "GET /a: XSS"] {
+            session_adds(
+                &ctx,
+                (title, "", "http://127.0.0.1:8099/"),
+                "low",
+                "candidate",
+            )
+            .await;
+        }
+        let id = |title: &str| {
+            let rows = list_findings(&ctx);
+            let row = rows.iter().find(|f| f.text("title") == title).unwrap();
+            row.text("id").to_owned()
+        };
+        for (one, other) in [
+            ("GET /a: SQLi", "GET /b: SQLi"),
+            ("GET /a: XSS", "GET /a: SQLi"),
+        ] {
+            let args = json!({ "id": id(one), "sameAs": id(other) });
+            let (_, told) = call(&FindingUpdate, &ctx, args).await;
+            assert!(told.starts_with("not joined:"), "{told}");
+        }
+        let one = id("GET /a: SQLi");
+        for (args, expected) in [
+            (
+                json!({ "id": "none", "sameAs": one }),
+                "unknown finding: none",
+            ),
+            (
+                json!({ "id": one, "sameAs": "none" }),
+                "unknown finding: none",
+            ),
+            (
+                json!({ "id": one, "sameAs": one }),
+                "a finding is always the same as itself",
+            ),
+        ] {
+            let told = call(&FindingUpdate, &ctx, args).await;
+            assert_eq!(told, (true, expected.to_owned()));
+        }
+        assert_eq!(list_findings(&ctx).len(), 3);
     }
 
     #[tokio::test]
@@ -3918,20 +5237,23 @@ mod tests {
         assert!(told.contains("now high, validated"), "{told}");
         assert_eq!(list_findings(&ctx).len(), 1);
 
-        // More words can be another weakness, and a kind nobody knows joins none.
+        // More words can be another weakness.
         let longer = (
             "POST /gate: pass code sent in cleartext to the log",
             "cleartext",
             GATE,
         );
         let unknown = ("POST /gate: the door opens twice", "door", GATE);
-        for claim in [longer, unknown, unknown] {
+        for claim in [longer, unknown] {
             let told = session_adds(&ctx, claim, "high", "candidate").await;
             assert!(!told.starts_with("added to finding"), "{told}");
             // Who removes a finding by this text can hit one that others share.
             assert!(!told.contains("finding_remove"), "{told}");
         }
-        assert_eq!(list_findings(&ctx).len(), 4);
+        // The same words at the same place are the same.
+        let told = session_adds(&ctx, unknown, "high", "candidate").await;
+        assert!(told.starts_with("added to finding"), "{told}");
+        assert_eq!(list_findings(&ctx).len(), 3);
     }
 
     #[tokio::test]

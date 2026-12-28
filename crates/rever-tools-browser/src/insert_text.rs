@@ -7,7 +7,7 @@ use rever_tools_api::caller::is_external;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry};
 use serde_json::json;
 
-use crate::browser::{scan_tab_refusal, snapshot_after_in};
+use crate::browser::{scan_refusal, snapshot_after_in};
 use crate::gestures::{named_ref, snapshotter_for};
 use crate::page_wait::Expect;
 use crate::{Args, schema, tab_ref_schema, tab_target};
@@ -58,8 +58,12 @@ pub(crate) async fn commit(
         return Err("The text is too long. Keep it under 1,000,000 bytes.".into());
     }
     let tab = tab_target(ctx, args).await?;
+    let target = match (args.opt_str("ref"), args.opt_str("selector")) {
+        (None, Some(selector)) if named_ref(selector).is_some() => (named_ref(selector), None),
+        given => given,
+    };
     // While a scan explores, text goes into its worker tabs only, as a typed text does.
-    if let Some(refusal) = scan_tab_refusal(ctx, tab.as_ref()) {
+    if let Some(refusal) = scan_refusal(ctx, tab.as_ref(), target.0) {
         return Ok(refusal);
     }
     let held = crate::gestures::hold_tab(ctx, tab.as_ref().map(|tab| tab.key)).await?;
@@ -68,10 +72,6 @@ pub(crate) async fn commit(
         text,
         paste,
         guard: is_external(),
-    };
-    let target = match (args.opt_str("ref"), args.opt_str("selector")) {
-        (None, Some(selector)) if named_ref(selector).is_some() => (named_ref(selector), None),
-        given => given,
     };
     let (refused, into) = match target {
         (Some(r), None) => {

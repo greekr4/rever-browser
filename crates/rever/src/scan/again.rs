@@ -10,7 +10,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rever_core::traffic::{Headers, RequestPatch, StoredRequest, TrafficStore, mime_of};
+use rever_core::traffic::{
+    Headers, RequestPatch, StoredRequest, TrafficStore, joined_headers, mime_of,
+};
 use rever_tools_api::tool::{ToolContext, ToolRegistry};
 use rever_tools_http::{
     RequestSpec, SendOutcome, replay_spec, send, send_once, sent_on_this_thread, take_held,
@@ -247,7 +249,7 @@ async fn send_unchanged(kept: &KeptRequest, cookie: &str) -> Result<SendOutcome,
         });
     }
     let (status, location) = (answer.status, answer.header("location"));
-    let headers = answer.headers.iter().cloned().collect();
+    let headers = joined_headers(answer.headers.iter().cloned());
     let now = AnswerKind::of(status, &mime_of(&headers), location, &answer.body);
     if Some(status) == kept.status && now.fits(&kept.answer) {
         return Ok(answer);
@@ -269,7 +271,7 @@ async fn send_unchanged(kept: &KeptRequest, cookie: &str) -> Result<SendOutcome,
 
 /// A sent request and its answer as the capture would have it.
 fn row(id: &str, spec: &RequestSpec, answer: &SendOutcome) -> RequestPatch {
-    let headers: Headers = answer.headers.iter().cloned().collect();
+    let headers = joined_headers(answer.headers.iter().cloned());
     RequestPatch {
         request_id: id.to_owned(),
         url: Some(spec.url.clone()),
@@ -548,15 +550,17 @@ mod tests {
         scan.probe_params = vec![param.map(str::to_owned)];
         scan.keep_requests(&probes, &context.traffic.lock().unwrap());
         let outcomes = run_probes(&probes, &context, registry, &Arc::default(), |_, _, _| ());
+        // A burst that nothing speaks against is no finding any more, and there are old ones.
+        let result = outcomes[0].as_ref().ok().filter(|_| check == "race");
+        let old = result
+            .and_then(|result| scan.kept_request(0, probe_fired(result) == Some(true), result));
         // The store may have dropped the row by the time the outcomes come.
         context.traffic.lock().unwrap().clear();
         scan.set_probe_outcomes(outcomes.clone());
         assert!(scan.probe_sources.is_empty());
         let found = scan.pending_machine_findings.pop();
-        found
-            .unwrap_or_else(|| panic!("{outcomes:?}"))
-            .request
-            .expect("a finding keeps its request")
+        let kept = found.and_then(|found| found.request).or(old);
+        kept.unwrap_or_else(|| panic!("{outcomes:?}"))
     }
 
     fn cors_finding(site: &Site) -> KeptRequest {
@@ -745,6 +749,20 @@ mod tests {
             });
             assert_eq!(again(&kept, Some("1")), CheckResult::SignedOut, "{calls}");
         }
+    }
+
+    #[test]
+    fn the_row_of_an_answer_keeps_each_cookie_it_sets() {
+        let line = |value: &str| ("set-cookie".to_owned(), value.to_owned());
+        let answer = SendOutcome {
+            headers: vec![line("sid=1; SameSite=Strict"), line("theme=dark")],
+            ..SendOutcome::default()
+        };
+        let headers = row(ID, &RequestSpec::default(), &answer).response_headers;
+        assert_eq!(
+            headers.unwrap()["set-cookie"],
+            "sid=1; SameSite=Strict\ntheme=dark"
+        );
     }
 
     #[test]

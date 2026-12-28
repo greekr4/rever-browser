@@ -15,8 +15,8 @@ use crate::host::{WorkflowHost, WorkflowRunStep, WorkflowStepProgress};
 /// Called with the whole working copy after every edit.
 pub type OnChange = Rc<dyn Fn(Workflow, &mut App)>;
 
-/// What a list item's primary action does with its workflow.
-pub type ActionFn = fn(&Workflow) -> Result<WorkflowAction, String>;
+/// What a list item's primary action does with its workflow, or why it cannot.
+pub type ActionFn = fn(&Workflow, Lang) -> Result<WorkflowAction, String>;
 
 /// `WorkflowEditorProps`, plus what the React editors took from context: the IPC
 /// surface, the language and the theme.
@@ -43,7 +43,7 @@ pub enum WorkflowAction {
     /// Replay these steps; `check` turns the finished steps into the row's error.
     RunSteps {
         steps: Vec<WorkflowRunStep>,
-        check: fn(&[WorkflowStepProgress]) -> Result<(), String>,
+        check: fn(&[WorkflowStepProgress], Lang) -> Result<(), String>,
     },
 }
 

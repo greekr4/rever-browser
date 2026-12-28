@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use rever_core::traffic::Headers;
 use rever_scope::fence::{is_lab_host, is_loopback_host};
-use rever_scope::redteam_tenants::{get_alt_session, set_alt_session};
+use rever_scope::redteam_tenants::{
+    get_alt_authorization, get_alt_session, set_alt_authorization, set_alt_session,
+};
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use rever_tools_http::{
@@ -37,7 +39,7 @@ struct RawReply {
 
 /// Copy request headers, drop the ones `build_raw_request` manages and the two
 /// that carry a credential, then set the credentials given (absent when `None`).
-fn with_credentials(
+pub(crate) fn with_credentials(
     headers: &Headers,
     cookie: Option<&str>,
     authorization: Option<&str>,
@@ -64,7 +66,7 @@ fn with_credentials(
 }
 
 /// The value of the header named `name`, whatever its case.
-fn header(headers: &Headers, name: &str) -> Option<String> {
+pub(crate) fn header(headers: &Headers, name: &str) -> Option<String> {
     headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -427,7 +429,7 @@ async fn base_and_url(
 
 /// The owner's live session cookies from the logged-in partition (httpOnly
 /// included) — captured XHRs often omit the Cookie header.
-async fn partition_cookie_header(ctx: &ToolContext, url: &str) -> Option<String> {
+pub(crate) async fn partition_cookie_header(ctx: &ToolContext, url: &str) -> Option<String> {
     let cookies = ctx.browser.cookies(url).await.ok()?;
     if cookies.is_empty() {
         return None;
@@ -456,7 +458,7 @@ impl Tool for NoauthProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "noauth_probe",
-            "Confirm broken authentication (OWASP API2) reliably — use this instead of replay_request-with-cookie-blanked, which CANNOT drop httpOnly session cookies (browser fetch re-attaches them via credentials:include) and so reports false \"no-auth 200\"s. Replays the captured request three ways over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential, and with a GARBAGE credential (negative control). Broken auth is confirmed when the request without a credential returns the SAME protected resource and the garbage one is denied, or when the garbage one is served it and no credential is denied (the credential is never validated). Served both ways, the endpoint ignores identity (public-by-design) and is NOT confirmed. When the denial is only another body, all three are asked once more for a GET; a call that may change something is not sent again and is a candidate unless the garbage credential got the very answer of the owner. Gated to loopback / lab hosts.",
+            "Confirm broken authentication (OWASP API2). Use it instead of replay_request with a blanked cookie, which CANNOT drop httpOnly session cookies and so reports false \"no-auth 200\"s. Sends the captured request three times over a raw socket: with the owner's credential (the captured Cookie and Authorization headers, else the logged-in partition's cookies), with NO credential (no Cookie and Authorization; a token in another header still goes along), and with a GARBAGE one. Confirmed when no credential gets the SAME protected resource and garbage is denied, or when garbage gets it and no credential is denied. Served both ways, the endpoint is public by design and NOT confirmed. When the denial is only another body, all three are asked once more for a GET; a call that may change something is not sent again and is a candidate unless garbage got the very answer of the owner. Loopback / lab hosts only.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a protected resource" },
@@ -502,12 +504,13 @@ impl Tool for RedteamAltSessionSet {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "redteam_alt_session_set",
-            "Store a SECOND tenant's session Cookie for idor_probe to use as the cross-tenant attacker. Call this during auth bootstrap after registering + logging in a throwaway account: read its Cookie (cookie_list), then pass the full `Cookie:` header value here. idor_probe then replays owner resources with this cookie to confirm cross-tenant access.",
+            "Store a SECOND tenant's session Cookie for idor_probe to use as the cross-tenant attacker. Call this during auth bootstrap after registering + logging in a throwaway account: read its Cookie (cookie_list), then pass the full `Cookie:` header value here, or the `Authorization:` value of a site that signs in with a header. idor_probe then replays owner resources with it to confirm cross-tenant access.",
             schema(
                 json!({
-                    "cookie": { "type": "string", "description": "The full Cookie header value of the alternate (attacker) tenant session" }
+                    "cookie": { "type": "string", "description": "The full Cookie header value of the alternate (attacker) tenant session" },
+                    "authorization": { "type": "string", "description": "Its Authorization header value, e.g. \"Bearer <token>\"" }
                 }),
-                &["cookie"],
+                &[],
             ),
         )
     }
@@ -517,8 +520,13 @@ impl Tool for RedteamAltSessionSet {
             if let Err(refusal) = validate(&self.def(), &args) {
                 return refusal;
             }
-            let cookie = text(&args, "cookie").unwrap_or_default();
-            set_alt_session(Some(cookie));
+            let (cookie, header) = (text(&args, "cookie"), text(&args, "authorization"));
+            let given = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+            if !given(cookie) && !given(header) {
+                return err("pass cookie or authorization");
+            }
+            set_alt_session(cookie);
+            set_alt_authorization(header);
             ok(
                 "alternate-tenant session stored — idor_probe will use it as the cross-tenant attacker.",
             )
@@ -532,7 +540,7 @@ impl Tool for IdorProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "idor_probe",
-            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with the alternate tenant cookie set via redteam_alt_session_set and no Authorization header (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not; when anonymous got only another body, all three are asked once more for a GET. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
+            "Confirm BOLA / IDOR (broken object-level authorization) at an authenticated resource — the active test for UUID/id-keyed cookie-auth APIs where injection probes do not apply. Replays the captured OWNER request three ways over a raw socket: with the owner's cookie and Authorization header (baseline), with neither (noauth), and with what redteam_alt_session_set stored of the alternate tenant alone (cross). Confirms BOLA when the cross-tenant session reads the same resource that anonymous could not; when anonymous got only another body, all three are asked once more for a GET. Needs an alternate-tenant session (set it first) and a captured authenticated request. Gated to loopback / lab hosts.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured authenticated request to a UUID/id-keyed resource (the owner baseline)" },
@@ -554,27 +562,22 @@ impl Tool for IdorProbe {
                 Ok(pair) => pair,
                 Err(refusal) => return refusal,
             };
-            let alt = match text(&args, "altCookie")
-                .map(str::to_owned)
-                .or_else(get_alt_session)
-            {
-                Some(alt) => alt,
-                None => {
-                    return err(
-                        "no alternate-tenant session: register a 2nd throwaway account, read its cookie (cookie_list), then redteam_alt_session_set({ cookie }) — or pass altCookie here.",
-                    );
-                }
+            let given = text(&args, "altCookie").map(str::to_owned);
+            let other = Credentials {
+                authorization: get_alt_authorization().filter(|_| given.is_none()),
+                cookie: given.or_else(get_alt_session),
             };
+            if !other.exists() {
+                return err(
+                    "no alternate-tenant session: register a 2nd throwaway account, read its cookie (cookie_list), then redteam_alt_session_set({ cookie }) — or pass altCookie here.",
+                );
+            }
             let owner = owner_credentials(ctx, &args, &base).await;
             if !owner.exists() {
                 return err(
                     "no owner credential for the baseline (the capture has neither a Cookie nor an Authorization header, and the partition has none for this origin) — pass ownerCookie.",
                 );
             }
-            let other = Credentials {
-                cookie: Some(alt),
-                authorization: None,
-            };
             let ask = || {
                 [
                     raw_replay(&base, &u, &owner, "baseline"),
