@@ -182,10 +182,11 @@ mod tests {
             .into_iter()
             .chain(browse_only)
             .collect();
-        // Seven more than the 144 below: run_steps, browser_insert_text,
+        // Eight more than the 144 below: run_steps, browser_insert_text,
         // wait_for_request, browser_hand_off, browser_wait_for_user,
-        // clear_site_data and finding_update, which the frozen TypeScript order lacks.
-        assert_eq!(allowed.len(), 151);
+        // clear_site_data, finding_update and value_origin, which the frozen TypeScript
+        // order lacks.
+        assert_eq!(allowed.len(), 152);
         let filtered: Vec<String> = order
             .into_iter()
             .filter(|name| allowed.contains(name.as_str()))

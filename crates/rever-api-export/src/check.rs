@@ -178,17 +178,19 @@ impl Rule {
     /// Why `request`, the finished one of a call with `flags`, is not sent, if it may write.
     pub(crate) fn refuses(&self, request: &Request, flags: &Record<String>) -> Option<String> {
         let headers = request.headers.iter().map(|(name, _)| name);
-        names_a_method(headers.chain(flags.keys())).or_else(|| self.refuses_at(&request.url))
+        names_a_method(headers.chain(flags.keys()))
+            .or_else(|| self.refuses_at(&request.url, self.strict))
     }
 
-    /// Whether a redirect to `address` is followed.
+    /// Whether a redirect to `address` is followed. Always strict: the user can name a command
+    /// and not the place it leads to.
     pub(crate) fn follows(&self, address: &str) -> bool {
-        self.refuses_at(address).is_none()
+        self.refuses_at(address, true).is_none()
     }
 
     /// The path of the file and the inputs can hide a word that only shows in the finished
     /// `address`: its parser drops a line break in it and goes back at a `..`.
-    fn refuses_at(&self, address: &str) -> Option<String> {
+    fn refuses_at(&self, address: &str, strict: bool) -> Option<String> {
         let Ok(url) = Url::parse(address) else {
             return Some("its address cannot be read".to_owned());
         };
@@ -197,7 +199,7 @@ impl Rule {
             ..self.command.clone()
         };
         names_a_method(url.query_pairs().map(|(name, _)| name))
-            .or_else(|| may_write(&sent, &Record::new(), self.strict))
+            .or_else(|| may_write(&sent, &Record::new(), strict))
     }
 }
 
@@ -1201,6 +1203,31 @@ mod tests {
             let report = check(runner, &Record::new(), only, |_| {}).await;
             assert_eq!(!fake.sent().is_empty(), is_asked, "{only:?} {report:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_of_a_command_that_the_user_names_is_judged_strictly() {
+        let (address, asked) = site(&[
+            ("/inbox", "302 Found\r\nLocation: /inbox/clear\r\n\r\n"),
+            ("/old", "301 Moved\r\nLocation: /items\r\n\r\n"),
+            ("/items", "200 OK\r\n\r\n[]"),
+        ])
+        .await;
+        let mut lines = Vec::new();
+        for (only, path) in [("get-inbox", "/inbox"), ("get-old", "/old")] {
+            let bundle = bundle_with(&address, vec![endpoint(only, "GET", path)]);
+            let runner = Runner::new(bundle, Credentials::None, Arc::new(Verified));
+            let report = check(runner, &Record::new(), Some(only), |_| {}).await;
+            lines.push(report.expect("runs").commands[0].to_string());
+        }
+        assert_eq!(
+            *asked.lock().expect("not poisoned"),
+            ["/inbox", "/old", "/items"]
+        );
+        assert_eq!(
+            lines[0],
+            "cannot tell     get-inbox  HTTP 302, was 200. It leads to /inbox/clear, which may write, so the check stopped there"
+        );
     }
 
     #[tokio::test]

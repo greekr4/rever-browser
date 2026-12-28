@@ -17,6 +17,7 @@ pub mod stats;
 pub mod token_decode;
 pub mod triggered_requests;
 pub mod unread;
+pub mod value_origin;
 
 // ── JavaScript semantics shared by the ported modules ───────────────────────
 

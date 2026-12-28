@@ -35,6 +35,7 @@ pub const READ_TOOLS: &[&str] = &[
     "list_websockets",
     "request_diff",
     "scan_secrets",
+    "value_origin",
     "ws_capture_list",
     // Waits, then returns a row list_requests already gives.
     "wait_for_request",

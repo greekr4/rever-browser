@@ -1487,6 +1487,7 @@ mod tests {
         "replay_request",
         "request_diff",
         "resolve_source",
+        "value_origin",
         "vision_judge",
         "wasm_decompile",
         "wasm_info",
