@@ -45,6 +45,7 @@ pub mod body;
 pub mod console;
 pub mod diff;
 pub mod har;
+pub mod origin;
 pub mod secrets;
 pub mod traffic;
 pub mod wait;
@@ -73,6 +74,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(console::ConsoleGetProps);
     registry.register(secrets::ScanSecrets);
     registry.register(wait::WaitForRequest);
+    registry.register(origin::ValueOrigin);
 }
 
 // A tool that panicked while holding a lock must not take the others down with it.
@@ -229,14 +231,14 @@ mod tests {
     use super::register;
 
     #[test]
-    fn registers_twenty_one_tools_with_distinct_names() {
+    fn registers_twenty_two_tools_with_distinct_names() {
         let mut registry = ToolRegistry::default();
         register(&mut registry);
         let defs = registry.defs();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 22);
 
         let names: HashSet<&str> = defs.iter().map(|def| def.name.as_str()).collect();
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 22);
         for name in [
             "list_requests",
             "fetch_body",
@@ -244,6 +246,7 @@ mod tests {
             "ws_send",
             "scan_secrets",
             "wait_for_request",
+            "value_origin",
         ] {
             assert!(names.contains(name), "{name}");
         }

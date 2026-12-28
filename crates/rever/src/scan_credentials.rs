@@ -5,15 +5,17 @@
 //! value first: a response of an endpoint in the report, a page file, a host outside
 //! the report, or nowhere.
 //!
-//! Read from the scan's retained and live rows without making requests.
-//! Each body is searched up to [`BODY_SEARCHED`] bytes and all of
-//! them up to [`TOTAL_SEARCHED`]. Whether a value is printed is decided by [`shown`]
-//! alone. A value never goes anywhere but the report and its Markdown map.
+//! Read from the scan's retained and live rows without making requests, with the search of
+//! [`rever_analysis::value_origin`] and its limits. Whether a value is printed is decided by
+//! [`shown`] alone. A value never goes anywhere but the report and its Markdown map.
 
 use std::collections::{HashMap, HashSet};
 
-use regex::Regex;
 use rever_analysis::token_decode::{decode_base64_url, try_parse_json};
+pub(crate) use rever_analysis::value_origin::{BODY_SEARCHED, TOTAL_SEARCHED, VALUE_MAX};
+use rever_analysis::value_origin::{
+    How, Values, came_before, cut, first_uses, holders, set_cookies,
+};
 use rever_cli_spec::shelf::ShelfEndpoint;
 use rever_core::call_kind::{CallKind, call_kind};
 use rever_core::secret_scan::is_sign_in_key;
@@ -30,16 +32,6 @@ use crate::scan_report::{ApiHosts, page_path, same_site};
 /// [`shown`]. The exports, the summary input and the logs never get a value.
 pub(crate) const SHOW_VALUES: bool = true;
 
-/// Bytes of one body searched for a credential value. A longer body is searched up to
-/// here only.
-pub(crate) const BODY_SEARCHED: usize = 2 * 1024 * 1024;
-/// Bytes of all bodies searched, so the traffic lock is held briefly.
-pub(crate) const TOTAL_SEARCHED: usize = 16 * 1024 * 1024;
-/// Bytes of a value searched for and printed. A longer value is printed cut and is not
-/// searched.
-pub(crate) const VALUE_MAX: usize = 8 * 1024;
-/// Bytes of all values searched at once, so the pattern stays small.
-const PATTERN_MAX: usize = 64 * 1024;
 /// Distinct values of one credential traced.
 // shortcut: the count a report gives stops here, raise it if a scan ever rotates more.
 const VALUES: usize = 8;
@@ -386,15 +378,6 @@ fn kind_of(value: &str) -> Kind {
     Kind::Opaque
 }
 
-/// `text` cut to at most `max` bytes, at a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 /// One value a credential sent: the call that sent it first and when it was last sent.
 struct Sent<'a> {
     value: String,
@@ -410,16 +393,6 @@ struct Traced<'a> {
     scheme: Option<String>,
     values: Vec<Sent<'a>>,
     sent_by: Vec<(String, String)>,
-}
-
-/// How a row held a value.
-#[derive(Clone)]
-enum How {
-    Json,
-    Body,
-    Header(String),
-    SetCookie(String),
-    Page,
 }
 
 /// The first row seen holding a value: a response before a page file, then the
@@ -497,69 +470,14 @@ pub(crate) fn credentials<'a>(
             }
         }
     }
-    // The values searched: shortest first into the pattern's room, then longest first so
-    // a value inside another is not found in its place.
-    let mut texts: Vec<&str> = traced
-        .iter()
-        .flat_map(|t| &t.values)
-        .map(|seen| seen.value.as_str())
-        .filter(|value| value.len() <= VALUE_MAX)
-        .collect();
-    texts.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-    texts.dedup();
-    let mut room = PATTERN_MAX;
-    texts.retain(|text| {
-        let fits = text.len() <= room;
-        if fits {
-            room -= text.len();
-        }
-        fits
-    });
-    texts.reverse();
-    let pattern = if texts.is_empty() {
-        None
-    } else {
-        let alternatives: Vec<String> = texts.iter().map(|text| regex::escape(text)).collect();
-        Regex::new(&alternatives.join("|")).ok()
-    };
-    if pattern.is_none() {
-        texts.clear();
-    }
-    let searched: HashSet<&str> = texts.iter().copied().collect();
-    // When each value was first sent, by any call of the scan. Oldest first.
-    let mut first_use: HashMap<&str, &'a StoredRequest> = HashMap::new();
-    for &row in rows.iter().rev() {
-        let mut found: Vec<&str> = texts
-            .iter()
-            .copied()
-            .filter(|text| {
-                row.url.contains(text)
-                    || row
-                        .request_headers
-                        .iter()
-                        .flatten()
-                        .any(|(_, value)| value.contains(text))
-            })
-            .collect();
-        if let (Some(pattern), Some(body)) = (&pattern, row.request_text())
-            && budget > 0
-        {
-            let body = cut(&body, BODY_SEARCHED.min(budget));
-            budget -= body.len();
-            found.extend(
-                pattern
-                    .find_iter(body)
-                    .filter_map(|hit| searched.get(hit.as_str()).copied()),
-            );
-        }
-        for text in found {
-            first_use.entry(text).or_insert(row);
-        }
-    }
+    let sent_values = traced.iter().flat_map(|t| &t.values);
+    let searched = Values::new(sent_values.map(|seen| seen.value.as_str()));
+    // When each value was first sent, by any call of the scan.
+    let mut first_use = first_uses(&searched, rows, &mut budget);
     // A value read out of an escaped JSON body may not be found as it is written.
     for seen in traced.iter().flat_map(|t| &t.values) {
         let value = seen.value.as_str();
-        if !searched.contains(value) {
+        if !searched.has(value) {
             continue;
         }
         let first = first_use.entry(value).or_insert(seen.first);
@@ -568,80 +486,45 @@ pub(crate) fn credentials<'a>(
         }
     }
     let mut best: HashMap<&str, Hit<'a>> = HashMap::new();
-    // Per host, each credential named cookie a listed endpoint set, the newest last.
-    let mut set_cookies: Vec<(usize, &'a str, &'a str, &ShelfEndpoint)> = Vec::new();
     // Oldest first: the search budget goes to the rows that can issue a value.
-    for &row in rows.iter().rev() {
-        let mut offer = |text: &str, rank: u8, how: How| {
-            let Some((&text, first)) = first_use.get_key_value(text) else {
-                return;
-            };
-            let before = row.request_id != first.request_id
-                && row
-                    .completed_at
-                    .is_some_and(|done| done <= first.started_at);
-            if before
+    let oldest_first = || rows.iter().rev().copied();
+    holders(
+        &searched,
+        oldest_first(),
+        &mut budget,
+        |text, row, how, _| {
+            let rank = u8::from(how == How::Page);
+            if first_use
+                .get(text)
+                .is_some_and(|first| came_before(row, first))
                 && best
                     .get(text)
                     .is_none_or(|hit| (rank, row.started_at) < (hit.rank, hit.row.started_at))
             {
                 best.insert(text, Hit { rank, row, how });
             }
+        },
+    );
+    // Per host, each credential named cookie a listed endpoint set, the newest last.
+    let mut newest_cookies: Vec<(usize, &'a str, &'a str, &ShelfEndpoint)> = Vec::new();
+    for row in oldest_first() {
+        let Some(&(host, endpoint)) = of_endpoint.get(row.request_id.as_str()) else {
+            continue;
         };
-        for (name, value) in row.response_headers.iter().flatten() {
-            if name.eq_ignore_ascii_case("set-cookie") {
-                for line in value.lines() {
-                    let pair = line.split(';').next().unwrap_or_default();
-                    let Some((cookie, value)) = pair.split_once('=') else {
-                        continue;
-                    };
-                    let (cookie, value) = (cookie.trim(), value.trim());
-                    offer(value, 0, How::SetCookie(cookie.to_owned()));
-                    if credential_name(cookie)
-                        && real_value(value)
-                        && let Some(&(host, endpoint)) = of_endpoint.get(row.request_id.as_str())
-                    {
-                        let set = (host, cookie, value, endpoint);
-                        match set_cookies
-                            .iter_mut()
-                            .find(|known| known.0 == host && known.1 == cookie)
-                        {
-                            Some(known) => *known = set,
-                            None => set_cookies.push(set),
-                        }
-                    }
-                }
-            } else {
-                for text in texts.iter().filter(|text| value.contains(**text)) {
-                    offer(text, 0, How::Header(name.to_ascii_lowercase()));
-                }
+        let headers = row.response_headers.iter().flatten();
+        let set = headers.filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"));
+        for (cookie, value) in set.flat_map(|(_, value)| set_cookies(value)) {
+            if !credential_name(cookie) || !real_value(value) {
+                continue;
             }
-        }
-        let Some(pattern) = pattern.as_ref().filter(|_| budget > 0) else {
-            continue;
-        };
-        let Some(body) = row
-            .response_body
-            .as_deref()
-            .filter(|_| row.response_body_base64 != Some(true))
-        else {
-            continue;
-        };
-        let body = cut(body, BODY_SEARCHED.min(budget));
-        budget -= body.len();
-        let (rank, how) = if matches!(row.resource_type.as_str(), "Document" | "Script") {
-            (1, How::Page)
-        } else if row
-            .mime_type
-            .as_deref()
-            .is_some_and(|mime| mime.to_ascii_lowercase().contains("json"))
-        {
-            (0, How::Json)
-        } else {
-            (0, How::Body)
-        };
-        for found in pattern.find_iter(body) {
-            offer(found.as_str(), rank, how.clone());
+            let set = (host, cookie, value, endpoint);
+            match newest_cookies
+                .iter_mut()
+                .find(|known| known.0 == host && known.1 == cookie)
+            {
+                Some(known) => *known = set,
+                None => newest_cookies.push(set),
+            }
         }
     }
     let mut out: Vec<Vec<Credential>> = vec![Vec::new(); hosts.full.len()];
@@ -652,7 +535,7 @@ pub(crate) fn credentials<'a>(
         let value = newest.value.as_str();
         // The source of the value printed, and not of an older one.
         let source = match best.get(value) {
-            _ if !searched.contains(value) => Source::NotSearched,
+            _ if !searched.has(value) => Source::NotSearched,
             None => Source::Unknown,
             Some(hit) => named(hit, value, hosts, &of_endpoint, target, &mut budget),
         };
@@ -671,7 +554,7 @@ pub(crate) fn credentials<'a>(
     }
     // A cookie a listed endpoint set, that no captured call shows being sent: the capture
     // of a request is taken before the browser adds its cookies.
-    for (host, cookie, value, endpoint) in set_cookies {
+    for (host, cookie, value, endpoint) in newest_cookies {
         if out[host]
             .iter()
             .any(|known| known.carrier == Carrier::Cookie && known.name == cookie)

@@ -272,6 +272,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("script_runs", PROBE),
     // Commits a whole text in one step (Korean, rich editors).
     ("browser_insert_text", BROWSE),
+    ("value_origin", REVERSE),
     // hidden (17) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
@@ -462,7 +463,7 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 24] = [
+    const ADDED_IN_RUST: [&str; 25] = [
         "finding_update",
         "refused_path_probe",
         "shown_where",
@@ -487,6 +488,7 @@ mod tests {
         "browser_hand_off",
         "browser_wait_for_user",
         "clear_site_data",
+        "value_origin",
     ];
 
     const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 8] = [
@@ -615,10 +617,10 @@ mod tests {
     }
 
     #[test]
-    fn browse_88_reverse_117_probe_69_within_budget_120() {
+    fn browse_88_reverse_118_probe_69_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
         assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 88);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 117);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 118);
         assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 69);
         // A scan worker (probe) never hands a tab to the user.
         for name in ["browser_hand_off", "browser_wait_for_user"] {

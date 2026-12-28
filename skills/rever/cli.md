@@ -381,7 +381,15 @@ revb call list_endpoints --host api.example.com
 revb call get_request --requestId <id>          # headers and body
 revb call export_client --requestId <id> --lang curl  # or python, typescript; secrets masked
 revb call grep_scripts --pattern 'x-signature'  # find the code that signs a request
+revb call value_origin --requestId <id> --field accountId  # where the request has that value from
 ```
+
+`value_origin` names the earlier request whose answer handed the value out and the place in
+it, never the value. `seen` says in how many calls of the endpoint the pair held: one call can
+be chance. A `*` in a pointer stands for a key that is no plain name, such as an id. When a
+name is there twice, ask with `query:id`, `header:x-csrf-token`, `cookie:sid`, `form:token`,
+`/user/id` for the JSON body or `path:3` for the third segment of the path. WebSocket frames,
+the storage of the page and a redirect that a fetch followed are not searched.
 
 `list_requests` also filters by `--since <epoch ms>` and `--tab <index>`. Use the
 feature in the page first (or ask the user to) so the calls are captured.

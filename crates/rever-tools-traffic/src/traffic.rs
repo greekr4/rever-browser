@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use rever_analysis::endpoints::{
     EndpointScope, EndpointSummary, SiteSplit, format_endpoints, split_by_site, summarize_endpoints,
 };
+use rever_analysis::value_origin::is_usual_header;
 use rever_core::traffic::{ListFilter, Source, StoredRequest};
 use rever_tools_api::sent::SentLog;
 use rever_tools_api::tool::{TabRef, ToolContext, ToolDef};
@@ -224,27 +225,8 @@ const BRIEF_BODY: usize = 4_000;
 /// `entry` without what every request has, and with the start of its bodies.
 fn brief_of(entry: &StoredRequest) -> serde_json::Value {
     let telling = |headers: &Option<rever_core::traffic::Headers>| {
-        const USUAL: [&str; 14] = [
-            "accept",
-            "accept-encoding",
-            "accept-language",
-            "age",
-            "cache-control",
-            "connection",
-            "content-length",
-            "date",
-            "etag",
-            "keep-alive",
-            "pragma",
-            "transfer-encoding",
-            "user-agent",
-            "vary",
-        ];
-        let usual = |name: &str| {
-            let name = name.to_ascii_lowercase();
-            USUAL.contains(&name.as_str()) || name.starts_with("sec-")
-        };
-        let headers = headers.iter().flatten().filter(|(name, _)| !usual(name));
+        let headers = headers.iter().flatten();
+        let headers = headers.filter(|(name, _)| !is_usual_header(name));
         let headers = headers.map(|(name, value)| (name.clone(), json!(value)));
         serde_json::Value::Object(headers.collect())
     };
@@ -407,22 +389,7 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
         return ok_pretty(&brief_of(entry));
     }
     let text = if rever_tools_api::caller::is_external() {
-        // A caller outside the app gets header names, not session secrets.
-        let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
-        rever_core::secret_scan::mask_credential_headers(&mut value);
-        // And any other header named like a credential: x-airbnb-api-key.
-        for key in ["requestHeaders", "responseHeaders"] {
-            if let Some(headers) = value.get_mut(key) {
-                rever_core::secret_scan::mask_secret_named_headers(headers);
-            }
-        }
-        if let Some(sent) = rever_core::secret_scan::masked_request_body(entry) {
-            value["requestPostData"] = sent.into();
-        }
-        // The URL, Referer and Location carry the same credentials in a query,
-        // and the request and response bodies their secret fields.
-        rever_core::secret_scan::mask_urls_in(&mut value);
-        serde_json::to_string_pretty(&value)
+        serde_json::to_string_pretty(&masked(entry)?)
     } else {
         serde_json::to_string_pretty(entry)
     }
@@ -447,6 +414,25 @@ fn get_request(ctx: &ToolContext, args: &Args) -> Result<ToolResult, String> {
     lock(&results)
         .ok_full_or_summary(text, summarize, full)
         .map_err(|error| error.to_string())
+}
+
+/// `entry` as a caller outside the app may see it: header names, not session secrets.
+pub(crate) fn masked(entry: &StoredRequest) -> Result<Value, String> {
+    let mut value = serde_json::to_value(entry).map_err(|error| error.to_string())?;
+    rever_core::secret_scan::mask_credential_headers(&mut value);
+    // And any other header named like a credential: x-airbnb-api-key.
+    for key in ["requestHeaders", "responseHeaders"] {
+        if let Some(headers) = value.get_mut(key) {
+            rever_core::secret_scan::mask_secret_named_headers(headers);
+        }
+    }
+    if let Some(sent) = rever_core::secret_scan::masked_request_body(entry) {
+        value["requestPostData"] = sent.into();
+    }
+    // The URL, Referer and Location carry the same credentials in a query,
+    // and the request and response bodies their secret fields.
+    rever_core::secret_scan::mask_urls_in(&mut value);
+    Ok(value)
 }
 
 #[derive(Serialize)]
