@@ -1147,6 +1147,15 @@ fn visual_rows(lines: &[Range<usize>], wraps: &[Vec<usize>]) -> Vec<Range<usize>
     rows
 }
 
+/// Where a cursor that has `before` in front of it in its row lands in the row `to`: behind
+/// as many characters. An emoji of several code points is one character, and so is a Korean
+/// syllable that is stored letter by letter. Inside of one the next key would split it.
+pub fn same_column(before: &str, to: &str) -> usize {
+    to.grapheme_indices(true)
+        .nth(before.graphemes(true).count())
+        .map_or(to.len(), |(index, _)| index)
+}
+
 /// Where the cursor lands one row up (`delta` < 0) or down. Past the first or last row
 /// it goes to the start or end of the text, as in a textarea.
 fn vertical_target(text: &str, rows: &[Range<usize>], cursor: usize, delta: isize) -> usize {
@@ -1157,16 +1166,11 @@ fn vertical_target(text: &str, rows: &[Range<usize>], cursor: usize, delta: isiz
     else {
         return if delta < 0 { 0 } else { text.len() };
     };
-    let column = rows
+    let before = rows
         .get(row)
-        .and_then(|range| text.get(range.start..cursor))
-        .map_or(0, |before| before.chars().count());
+        .and_then(|range| text.get(range.start..cursor));
     let target_text = text.get(target.clone()).unwrap_or_default();
-    let in_row = target_text
-        .char_indices()
-        .nth(column)
-        .map_or(target_text.len(), |(index, _)| index);
-    target.start + in_row
+    target.start + same_column(before.unwrap_or_default(), target_text)
 }
 
 /// How far the text is scrolled along one axis after a wheel move or a cursor move:
@@ -1334,6 +1338,26 @@ mod tests {
         assert_eq!(vertical_target(text, &rows, 7, -1), 4);
         // 셋째 줄은 두 글자뿐이다: 둘째 줄 끝(접힌 자리, 6)에서 아래로 가면 줄 끝.
         assert_eq!(vertical_target(text, &rows, 6, 1), 8);
+    }
+
+    /// A flag, a family, a skin tone and a syllable stored letter by letter: several code
+    /// points each, one character for whoever types.
+    #[test]
+    fn vertical_move_never_lands_inside_of_a_character() {
+        for one in [
+            "🇰🇷",
+            "👨\u{200d}👩\u{200d}👧",
+            "👍🏽",
+            "\u{1112}\u{1161}\u{11ab}",
+        ] {
+            let text = format!("a\n{one}b\nxy");
+            let rows = line_ranges(&text);
+            let behind = 2 + one.len();
+            assert_eq!(vertical_target(&text, &rows, 1, 1), behind, "{one}");
+            // It counts as one on the way out of its line too.
+            assert_eq!(vertical_target(&text, &rows, behind, -1), 1, "{one}");
+            assert_eq!(vertical_target(&text, &rows, behind, 1), behind + 3);
+        }
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub fn format_run(result: &CliRunResult, lang: Lang) -> String {
                 .iter()
                 .map(|(key, value)| format!("{key}: {value}"))
                 .collect();
-            lines.push(format!("{}. {}", index + 1, cells.join("  ·  ")));
+            lines.push(format!("{}. {}", index + 1, cells.join("  ")));
         }
         let count = result.matched.unwrap_or(items.len() as u64).to_string();
         lines.push(fill(
@@ -593,12 +593,12 @@ impl Render for CliEditor {
                 button(
                     ("cli-command", index),
                     html_text(&format!(
-                        "{} · {} {}{} · {}",
+                        "{}: {} {}{} ({})",
                         item.name,
                         item.method,
                         item.base_url(""),
                         item.path,
-                        item.effect
+                        lang.t(item.effect.text_key())
                     )),
                     ButtonKind::Toggle(pressed),
                     true,
@@ -1014,7 +1014,7 @@ mod tests {
         };
         assert_eq!(
             format_run(&result, Lang::En),
-            "200\n1. title: Keyboard  ·  price: 98,000\n2. title: Keycaps\nMatched 7"
+            "200\n1. title: Keyboard  price: 98,000\n2. title: Keycaps\nMatched 7"
         );
         assert!(format_run(&result, Lang::Ko).ends_with("7개 일치"));
     }
@@ -1028,7 +1028,7 @@ mod tests {
         };
         assert_eq!(
             format_run(&result, Lang::En),
-            "1. title: Keyboard  ·  price: 98,000\n2. title: Keycaps\nMatched 2"
+            "1. title: Keyboard  price: 98,000\n2. title: Keycaps\nMatched 2"
         );
         let none = CliRunResult {
             ok: true,

@@ -71,6 +71,9 @@ impl Expect {
     /// After text or a hover: fields wait for the next key before they ask the server,
     /// and menus open with a delay.
     pub(crate) const DELAYED: Self = Self::React(Duration::from_millis(500));
+    /// After text in a field that searches while somebody types: it waits longer for the
+    /// next letter.
+    pub(crate) const SEARCHED: Self = Self::React(Duration::from_millis(1000));
 }
 
 /// The page right before an action, to tell what the action set off.

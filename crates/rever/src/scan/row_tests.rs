@@ -74,11 +74,13 @@ impl Row {
     /// Start a worker on each page that has its tab, as many as may run at once.
     fn start_workers(&mut self) {
         while self.scan.pool.len() < self.scan.agent_slots() {
-            let ready = |job: &Job| self.scan.tab_of.contains_key(&job.url);
+            let ready = |job: &Job| self.scan.open_tab(&job.url).is_some();
             let Some(at) = self.scan.queue.iter().position(ready) else {
                 return;
             };
             let job = self.scan.queue.remove(at).unwrap();
+            let tab = self.scan.open_tab(&job.url).unwrap();
+            assert!(self.open.contains(&tab), "a worker in the closed tab {tab}");
             self.worked.push(job.url.clone());
             let mut turn = live_turn(&job.url);
             turn.job = Some(job);
@@ -172,6 +174,24 @@ fn a_page_that_fails_or_does_not_open_does_not_stop_the_row() {
     assert_eq!(row.scan.pages_progress(), "20 of 20");
 }
 
+/// Somebody closes the tab of a page that waits for its worker, and that of one at work whose
+/// worker fails then: both pages get another tab.
+#[test]
+fn a_page_whose_tab_somebody_closed_gets_another_one() {
+    let mut row = Row::of(20);
+    row.start_workers();
+    row.failing = Some(page(1));
+    for tab in [1, 6] {
+        row.open.retain(|open| *open != tab);
+        row.scan.tab_closed(tab);
+    }
+    let row = row.run();
+    let pages: std::collections::BTreeSet<&String> = row.worked.iter().collect();
+    assert_eq!((pages.len(), row.most), (20, 8));
+    let again = |n: usize| row.opened.iter().filter(|url| **url == page(n)).count();
+    assert_eq!([1, 2, 6, 7].map(again), [2, 1, 2, 1]);
+}
+
 #[test]
 fn a_done_page_keeps_its_tab_until_another_page_needs_it() {
     let mut row = Row::of(9);
@@ -242,14 +262,15 @@ fn a_stopped_scan_says_how_many_pages_it_did_not_start() {
 }
 
 #[rstest]
-#[case::empty("", Some(8), None)]
-#[case::blank("  ", Some(8), None)]
+#[case::empty("", Some(24), None)]
+#[case::blank("  ", Some(24), None)]
 #[case::a_number("12", Some(12), Some(12))]
 #[case::none("0", Some(1), Some(1))]
 #[case::more_than_there_are_links("500", Some(200), Some(200))]
 #[case::all("all", None, None)]
 #[case::all_in_capitals(" ALL ", None, None)]
-#[case::something_else("many", Some(8), None)]
+#[case::all_as_the_korean_field_shows_it("전체", None, None)]
+#[case::something_else("many", Some(24), None)]
 fn the_page_field_takes_a_number_or_all(
     #[case] text: &str,
     #[case] red_team: Option<u32>,

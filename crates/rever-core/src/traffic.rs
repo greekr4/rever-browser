@@ -854,6 +854,22 @@ impl TrafficStore {
             .collect()
     }
 
+    /// The WebSocket `row` with its messages as what it sent and what it got, a line for each:
+    /// for who looks for a text in the answers of a site.
+    pub fn with_messages(&self, row: &StoredRequest) -> StoredRequest {
+        let lines = |direction: WsDirection| {
+            let frames = self.ws_frames(&row.request_id, None).into_iter();
+            let frames = frames.filter(|frame| frame.direction == direction && frame.opcode == 1);
+            let lines: Vec<&str> = frames.map(|frame| frame.payload_data.as_str()).collect();
+            Some(lines.join("\n")).filter(|lines| !lines.is_empty())
+        };
+        StoredRequest {
+            request_post_data: lines(WsDirection::Sent),
+            response_body: lines(WsDirection::Received),
+            ..row.clone()
+        }
+    }
+
     pub fn web_socket_count(&self) -> usize {
         self.order
             .iter()
@@ -1224,6 +1240,18 @@ pub fn resource_type_of(destination: &str) -> &'static str {
         "None" => "XHR",
         _ => "Other",
     }
+}
+
+/// The header `lines` of a request or an answer as a capture keeps them: the values of a repeated
+/// header are joined with a newline, as CDP does. An answer can set two cookies.
+pub fn joined_headers(lines: impl IntoIterator<Item = (String, String)>) -> Headers {
+    let mut map = Headers::new();
+    for (name, value) in lines {
+        map.entry(name)
+            .and_modify(|all| *all = format!("{all}\n{value}"))
+            .or_insert(value);
+    }
+    map
 }
 
 /// The media type of a `Content-Type` header value, lowercased and without parameters.
@@ -2021,6 +2049,22 @@ mod tests {
         }
         assert_eq!(stored(&store, "Image"), 0);
         assert_eq!(store.len(), SCAN_ENTRIES);
+    }
+
+    #[test]
+    fn a_socket_has_its_messages_as_what_it_sent_and_got() {
+        let mut store = TrafficStore::default();
+        store.upsert(request("live", "ws://a.test/live", "GET"), NOW);
+        for (direction, text) in [
+            (WsDirection::Sent, "join 7"),
+            (WsDirection::Received, "hello"),
+            (WsDirection::Received, "Ann is here"),
+        ] {
+            store.append_ws_frame("live", frame(direction, text, NOW));
+        }
+        let row = store.with_messages(store.get("live").unwrap());
+        assert_eq!(row.request_post_data.as_deref(), Some("join 7"));
+        assert_eq!(row.response_body.as_deref(), Some("hello\nAnn is here"));
     }
 
     #[test]

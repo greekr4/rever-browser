@@ -1,7 +1,7 @@
 [
   {
     "name": "finding_add",
-    "description": "Save a finding/evidence note as a durable session artifact (persisted to disk). Use during reversing to bookmark endpoints, auth flows, secrets, or vulnerabilities. Markdown body supported. Back the claim with `evidenceIds` (requestIds and/or other finding ids) and a `reproCommand`; a finding stays `candidate` until it carries ≥2 independent evidence items (best: 1 static + 1 dynamic), at which point you may mark it `validated`.",
+    "description": "Save a finding/evidence note as a durable session artifact (persisted to disk). Use during reversing to bookmark endpoints, auth flows, secrets, or vulnerabilities. Markdown body supported. A finding is proven when Rever itself has the answer that shows it: put the requestId of that request first into `evidenceIds`, the requestId of an ordinary request to the same endpoint second, and into `shows` a piece of the answer that only the weakness gives, copied as it stands there. Without that it stays a `candidate`.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -29,6 +29,61 @@
             "other"
           ]
         },
+        "kind": {
+          "description": "What is wrong, by the closest name of the list. Two findings of one kind at one endpoint are one",
+          "type": "string",
+          "enum": [
+            "nosqli",
+            "sqli",
+            "cmdi",
+            "ssti",
+            "xxe",
+            "ssrf",
+            "deserialization",
+            "pathwrite",
+            "lfi",
+            "crlf",
+            "cache_poison",
+            "host_header",
+            "oauth_redirect",
+            "oauth_pkce",
+            "open_redirect",
+            "cors",
+            "csrf",
+            "xss_stored",
+            "xss_dom",
+            "xss",
+            "cswsh",
+            "smuggling",
+            "race",
+            "reuse",
+            "price",
+            "amount",
+            "mass_assignment",
+            "step_skip",
+            "rate_limit",
+            "file_upload",
+            "session_end",
+            "cleartext",
+            "graphql_introspection",
+            "graphql_batching",
+            "graphql_depth",
+            "size_limit",
+            "enumeration",
+            "default_login",
+            "idor",
+            "access_control",
+            "broken_auth",
+            "verbose_error",
+            "data_exposure",
+            "info_leak",
+            "other"
+          ]
+        },
+        "param": {
+          "description": "The field of the query or of the body that is weak, as the request names it",
+          "type": "string"
+        },
         "severity": {
           "type": "string",
           "enum": [
@@ -44,18 +99,22 @@
           "type": "string"
         },
         "evidenceIds": {
-          "description": "requestIds and/or other finding ids that back this claim (the evidence chain)",
+          "description": "requestIds and/or other finding ids that back this claim (the evidence chain). First the request whose answer shows it. replay_request and raw_http give the id of what they sent; list_requests has the calls of the pages",
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "shows": {
+          "description": "A piece of the answer to the first of the evidenceIds that shows the weakness, copied as it stands there: the name of the other user, the value the server worked out, a line of the file. `HTTP 204` when the status shows it. Rever looks it up and marks the finding as proven",
+          "type": "string"
         },
         "reproCommand": {
           "description": "Exact command/script that reproduces the claim (e.g. an export_python_client path)",
           "type": "string"
         },
         "status": {
-          "description": "Defaults to candidate. `validated` requires ≥2 independent evidence items.",
+          "description": "Defaults to candidate. Rever sets `validated` itself when `shows` is in the answer.",
           "type": "string",
           "enum": [
             "candidate",
@@ -146,8 +205,51 @@
     }
   },
   {
+    "name": "finding_update",
+    "description": "Prove a saved finding, or say that it is the same weakness as another one. To prove it, name in `evidenceIds` the request whose answer shows it (and an ordinary request to the same endpoint) and copy the piece of the answer that shows it into `shows`: Rever looks it up. Two findings are the same weakness when the site is repaired at one place for both: `id` goes into `sameAs`, and the text and the evidence of both stay.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The saved finding",
+          "type": "string"
+        },
+        "evidenceIds": {
+          "description": "requestIds, first the one whose answer shows the weakness",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "shows": {
+          "description": "A piece of that answer, copied as it stands there. `HTTP 204` when the status shows it",
+          "type": "string"
+        },
+        "sameAs": {
+          "description": "The finding that stays, when `id` is the same weakness",
+          "type": "string"
+        },
+        "notSameAs": {
+          "description": "A finding that is another weakness than `id`, when you were asked",
+          "type": "string"
+        },
+        "status": {
+          "description": "`false_positive` when an answer speaks against it: the first of `evidenceIds` went to its endpoint, and `shows` is the piece of the answer (or `HTTP 403`) that says so. The finding stays in the list with that note",
+          "type": "string",
+          "enum": [
+            "false_positive"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
     "name": "redteam_start",
-    "description": "Launch a site-wide Red Team scan of one target URL: opens up to N same-site pages as background tabs, runs one inspecting agent per tab in parallel (read + dynamic exploration), then (at probe/redteam intensity) single-shot probes against the deduped endpoint set, and finishes with a merged Markdown report. By default the user confirms the run in the Scan tab — active intensities are never started silently. Pass start:true to run the whole pipeline without a click; this is honoured ONLY for loopback targets (localhost/127.x/::1 — your own machine), matching the network fence, so the agent can self-drive local benchmarks. Non-loopback targets ignore start:true and still wait for the human click. Use this instead of spawning sub-agents per tab. Poll progress with finding_list / list_requests; the final report is exported by finding_export.",
+    "description": "Scan one whole site with Red Team: opens up to `pages` same-site pages in background tabs with one inspecting agent each, then probes the endpoints found as far as `intensity` allows, and ends with a merged Markdown report. Use it instead of spawning sub-agents per tab. The user confirms the run in the Scan tab; `start` skips that only on a loopback target and not while a chat turn runs. Follow it with finding_list / list_requests and get the report with finding_export.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -172,7 +274,7 @@
           ]
         },
         "start": {
-          "description": "Run the full pipeline immediately without the user click. Honoured only for loopback targets (localhost/127.x/::1); ignored otherwise.",
+          "description": "Run without the user's click. Loopback targets only (localhost/127.x/::1), ignored for others, and refused while a chat turn runs.",
           "type": "boolean"
         },
         "purpose": {
@@ -249,7 +351,7 @@
   },
   {
     "name": "lab_target",
-    "description": "Mark EXTRA (non-loopback) hosts as disposable LAB targets so the capture-not-send fence steps aside for them: POST/PUT/PATCH/DELETE pass through to the real server instead of being answered with a synthetic 204, letting the red team CONFIRM mutation-only vulns (SSTI, SQLi/cmd-injection via POST) instead of stopping at \"candidate\". Loopback (localhost / 127.x / ::1) is ALREADY a lab target by default, so you only need this for a non-loopback host the user owns and lets you mutate (e.g. an authorized staging domain). The user is asked on the pill each time, and no host is marked unless they press Allow. Name at most 3 hosts. Pass no hosts to use the current tab; pass clear:true to drop the extra hosts.",
+    "description": "Mark hosts the user owns and lets you change, such as a staging domain, as LAB targets. The probes that send only to loopback / lab hosts then run there, and ui_crawl and an API scan let POST/PUT/PATCH/DELETE reach the server instead of answering them with a synthetic 204. A name opens its whole site: staging.example.com opens example.com with every subdomain. Loopback (localhost / 127.x / ::1) is a lab target already. Each call replaces the list: name the hosts to keep as well. The user is asked about new ones, at most 3 at once, and nothing is marked unless they press Allow. No hosts = the current tab; clear:true drops them all.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",

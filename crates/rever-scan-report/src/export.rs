@@ -2,12 +2,13 @@
 
 use rever_cli_spec::cli_spec::{CliCommand, CliData, CliEffect, export_curl, slug_site};
 use rever_cli_spec::shelf::ShelfEndpoint;
+use rever_ui_kit::i18n::Lang;
 
-use crate::{EndpointRow, ReportInput, esc, flag_chips};
+use crate::{EndpointRow, ReportInput, esc, flag_chips, say};
 
-const NO_COMMANDS: &str =
-    "No command was compiled for the endpoints of this scan. There is nothing to export.";
-const NONE: &str = "<span class=\"dim\">none</span>";
+fn none(lang: Lang) -> String {
+    format!("<span class=\"dim\">{}</span>", lang.t("report.cli.none"))
+}
 
 /// Styles for the export section and the command name on a card. Only an API
 /// scan's report carries them. A Red Team report stays byte for byte the same.
@@ -41,7 +42,7 @@ pub(crate) fn effect_counts(endpoints: &[EndpointRow]) -> (usize, usize) {
 }
 
 /// Each host gets a table and script in the same order as its exported commands.
-pub(crate) fn sections(out: &mut String, input: &ReportInput) {
+pub(crate) fn sections(out: &mut String, input: &ReportInput, lang: Lang) {
     let joined: Vec<(&EndpointRow, &ShelfEndpoint)> = input
         .endpoints
         .iter()
@@ -63,7 +64,7 @@ pub(crate) fn sections(out: &mut String, input: &ReportInput) {
                 .collect()
         })
         .collect();
-    cli(out, &groups);
+    cli(out, &groups, lang);
 }
 
 /// The heading of a host's part of a section, when the report has more than one host.
@@ -79,51 +80,65 @@ struct Row<'a> {
     shelf: &'a ShelfEndpoint,
 }
 
-fn cli(out: &mut String, groups: &[Vec<Row<'_>>]) {
-    out.push_str(
-        "<section id=\"cli\">\n<h2>CLI export</h2>\n<p class=\"note\">Each command is one \
-         curl line. BASE is the site origin and the flags are placeholders. Captured secrets \
-         and cookie values are not in the script. Save the files from the Scan dialog with \
-         Export CLI.</p>\n",
-    );
+fn cli(out: &mut String, groups: &[Vec<Row<'_>>], lang: Lang) {
+    out.push_str(&format!(
+        "<section id=\"cli\">\n<h2>{}</h2>\n<p class=\"note\">{}</p>\n",
+        lang.t("report.cli.title"),
+        lang.t("report.cli.note"),
+    ));
     let Some(first) = groups.first().and_then(|rows| rows.first()) else {
         out.push_str(&format!(
-            "<p class=\"note\">{NO_COMMANDS}</p>\n</section>\n"
+            "<p class=\"note\">{}</p>\n</section>\n",
+            lang.t("report.cli.nothing")
         ));
         return;
     };
-    out.push_str(&format!(
-        "<div class=\"exports\">\n\
-         <div class=\"export\"><b>api.json</b><span>List commands and flags with \
-         <code>rever api list api.json</code>.</span></div>\n\
-         <div class=\"export\"><b>api.curl.sh</b><span>The script below. One curl line per \
-         command.</span></div>\n\
-         <div class=\"export\"><b>openapi.json</b><span>The same API as OpenAPI 3.1. Import \
-         it into Postman or Insomnia.</span></div>\n\
-         <div class=\"export\"><b>rever api call</b><span>Runs one command from a shell. \
-         <code>rever api call api.json {}</code></span></div>\n\
-         <div class=\"export\"><b>secrets.json</b><span>Only when you tick Include my \
-         sign-in. Its values are never shown in this report.</span></div>\n\
-         </div>\n",
-        esc(&first.shelf.command.name),
+    let code = |text: &str| format!("<code>{text}</code>");
+    let list = code("rever api list api.json");
+    let call = code(&format!(
+        "rever api call api.json {}",
+        esc(&first.shelf.command.name)
     ));
+    out.push_str("<div class=\"exports\">\n");
+    for (name, key, command) in [
+        ("api.json", "report.cli.file.json", list.as_str()),
+        ("api.curl.sh", "report.cli.file.curl", ""),
+        ("openapi.json", "report.cli.file.openapi", ""),
+        ("rever api call", "report.cli.file.call", call.as_str()),
+        ("secrets.json", "report.cli.file.secrets", ""),
+    ] {
+        out.push_str(&format!(
+            "<div class=\"export\"><b>{name}</b><span>{}</span></div>\n",
+            say(lang, key, &[("command", command)])
+        ));
+    }
+    out.push_str("</div>\n");
     for rows in groups {
         host_heading(out, groups, rows);
-        cli_host(out, rows);
+        cli_host(out, rows, lang);
     }
     out.push_str("</section>\n");
 }
 
 /// One host's table and script of the CLI export section.
-fn cli_host(out: &mut String, rows: &[Row<'_>]) {
-    out.push_str(
-        "<table class=\"list\">\n<thead><tr><th>Command</th><th>Request</th><th>Flags</th>\
-         <th>Session headers</th><th>Effect</th></tr></thead>\n<tbody>\n",
-    );
+fn cli_host(out: &mut String, rows: &[Row<'_>], lang: Lang) {
+    let head: String = [
+        "report.cli.command",
+        "report.cli.request",
+        "report.cli.flags",
+        "report.cli.sessionHeaders",
+        "report.cli.effect",
+    ]
+    .iter()
+    .map(|key| format!("<th>{}</th>", lang.t(key)))
+    .collect();
+    out.push_str(&format!(
+        "<table class=\"list\">\n<thead><tr>{head}</tr></thead>\n<tbody>\n"
+    ));
     for row in rows {
         let command = &row.shelf.command;
         let headers = if command.session_headers.is_empty() {
-            NONE.to_owned()
+            none(lang)
         } else {
             esc_seams(&command.session_headers.join(", "))
         };
@@ -131,8 +146,8 @@ fn cli_host(out: &mut String, rows: &[Row<'_>]) {
             "<tr><td class=\"m\">{}</td>{}<td>{}</td><td class=\"m\">{headers}</td><td>{}</td></tr>\n",
             esc_seams(&command.name),
             request(command),
-            chips(flag_chips(command)),
-            command.effect,
+            chips(flag_chips(command, lang), lang),
+            lang.t(command.effect.text_key()),
         ));
     }
     out.push_str("</tbody>\n</table>\n");
@@ -179,9 +194,9 @@ fn esc_seams(text: &str) -> String {
 }
 
 /// The chips of a cell. The word none when there is no flag.
-fn chips(flags: Vec<String>) -> String {
+fn chips(flags: Vec<String>, lang: Lang) -> String {
     if flags.is_empty() {
-        NONE.to_owned()
+        none(lang)
     } else {
         flags.concat()
     }

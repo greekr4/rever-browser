@@ -1,14 +1,14 @@
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use super::checks::{
-    CHECKS, has_id_param, is_auth_endpoint, is_redirect_param, needs_model_probe, query_pairs,
+    CHECKS, has_id_param, is_auth_endpoint, leads_on, needs_model_probe, query_pairs,
 };
-use super::endpoints::{CapturedRequest, busts_cache, captures_of};
+use super::endpoints::{CapturedRequest, busts_cache, captures_of, is_signed_in};
 
 /// What the probes the app ran came to, one per probe.
 pub type ProbeOutcomes = Vec<Result<String, String>>;
@@ -20,6 +20,20 @@ pub(super) struct ProbePlan {
     pub(super) indices: Vec<usize>,
     /// It has a check the machine cannot run, so it gets a model probe anyway.
     pub(super) judged: bool,
+}
+
+/// The checks of the machine for the endpoints of a scan.
+pub(super) struct Checks {
+    /// What each endpoint gets.
+    pub(super) plan: Vec<ProbePlan>,
+    /// All of them in one list.
+    pub(super) probes: Vec<Probe>,
+    /// One is left out because the site has no second user here.
+    pub(super) one_user: bool,
+    /// The endpoints where one is, because the thing is no longer foreign to the second user.
+    pub(super) left_out: Vec<String>,
+    /// The endpoints where nobody can tell whether it is.
+    pub(super) unjudged: std::collections::HashSet<String>,
 }
 
 /// One probe the scan runs as it is: a tool, what it is given, and the check and
@@ -211,6 +225,13 @@ pub fn probes_for(
     // in-band ssrf_probe. A relative value (open-redirect territory) is excluded
     // by the value check inside ssrf_url_params.
     let ssrf_names = rever_tools_probe::ssrf_url_params(url, body);
+    let mut sent = query_pairs(url);
+    let fields = body.filter(|_| probes_body(method)).unwrap_or_default();
+    sent.extend(url::form_urlencoded::parse(fields.as_bytes()).into_owned());
+    let leads = |name: &str| {
+        let value = sent.iter().find(|(own, _)| own == name);
+        leads_on(name, value.map_or("", |(_, value)| value))
+    };
     let query: Vec<String> = query_pairs(url)
         .into_iter()
         .filter(|(name, value)| !busts_cache(name, value))
@@ -230,7 +251,7 @@ pub fn probes_for(
         ] {
             add(tool, with(Some(param)), check);
         }
-        if is_redirect_param(param) {
+        if leads(param) {
             add("open_redirect_probe", with(Some(param)), "open_redirect");
         }
         if ssrf_names.contains(param) {
@@ -257,7 +278,7 @@ pub fn probes_for(
         ] {
             add(tool, with(Some(&param)), check);
         }
-        if is_redirect_param(rever_tools_probe::field_name(&name)) {
+        if leads(rever_tools_probe::field_name(&name)) {
             add("open_redirect_probe", with(Some(&param)), "open_redirect");
         }
         if ssrf_names.contains(&name) {
@@ -278,7 +299,7 @@ pub fn probe_plan(endpoint: &str, captured: &[CapturedRequest]) -> (Vec<Probe>, 
         ),
         Some(request) => {
             let body = request.body.as_deref();
-            probes_for(
+            let mut probes = probes_for(
                 endpoint,
                 method,
                 url,
@@ -295,11 +316,40 @@ pub fn probe_plan(endpoint: &str, captured: &[CapturedRequest]) -> (Vec<Probe>, 
                 request.cache_poison_relevant,
                 rever_tools_probe::is_xml_endpoint(request.content_type.as_deref(), body),
                 request.response_proxy,
-            )
+            );
+            // What everybody gets has no login and no owner to look for.
+            let signed_in = is_signed_in(request);
+            probes.retain(|probe| signed_in || !["broken_auth", "idor"].contains(&probe.check));
+            // Each request to it waits for the end of its time. A session looks at it.
+            let endless = captures_of(method, url, captured)
+                .iter()
+                .any(|row| row.endless);
+            // The two that wait for no end of an answer stay: one reads the token, and one knows
+            // that it asks for a socket.
+            probes.retain(|probe| !endless || ["jwt", "websocket"].contains(&probe.check));
+            probes
         }
     };
     (probes, needs_model_probe(method, url))
 }
+
+/// The checks that run beside the sessions of a scan.
+pub(super) struct Early {
+    pub(super) probes: Vec<Probe>,
+    /// The captured request that each of them starts from ([`ScanRun::keep_requests`]).
+    pub(super) sources: Sources,
+    /// One for each of them, once they ran.
+    pub(super) outcomes: ProbeOutcomes,
+    /// Those that one of the last checks stands for.
+    pub(super) asked_again: std::collections::HashSet<usize>,
+    pub(super) running: bool,
+}
+
+/// The tool of each check, and the captured request that it starts from.
+pub(super) type Sources = Vec<(
+    &'static str,
+    Option<Arc<rever_core::traffic::StoredRequest>>,
+)>;
 
 /// The probes of one scan while the app runs them: a thread sends them, and the scan takes
 /// what it found. Every scan has its own, so the outcomes of one never reach another.
@@ -337,6 +387,11 @@ impl ProbeRun {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    /// What tells a thread of the scan that it was stopped.
+    pub(super) fn flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
     /// The outcomes, once, when the thread is done.
     pub(super) fn take(&self) -> Option<ProbeOutcomes> {
         let mut outcomes = self.outcomes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -358,18 +413,26 @@ pub fn run_probes(
     done: impl Fn(usize, u64, u64) + Sync,
 ) -> ProbeOutcomes {
     let registry = registry();
-    let piece_len = probes.len().div_ceil(4).max(1);
-    let mut slots: Vec<Option<Result<String, String>>> = probes.iter().map(|_| None).collect();
+    let slots: Vec<Mutex<Option<Result<String, String>>>> =
+        probes.iter().map(|_| Mutex::new(None)).collect();
+    // Each thread takes the next one: a slow check holds up none of the others.
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let pieces = probes.chunks(piece_len).zip(slots.chunks_mut(piece_len));
-        for (at, (piece, piece_slots)) in pieces.enumerate() {
+        for _ in 0..probes.len().min(4) {
             let (registry, context, done) = (&registry, context, &done);
+            let (slots, next) = (&slots, &next);
             scope.spawn(move || {
                 rever_tools_http::stop_on(stop.clone());
-                for (offset, (probe, slot)) in piece.iter().zip(piece_slots.iter_mut()).enumerate()
-                {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let (Some(probe), Some(slot)) = (probes.get(at), slots.get(at)) else {
+                        return;
+                    };
+                    let slot = |outcome| {
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+                    };
                     if stop.load(Ordering::Relaxed) {
-                        *slot = Some(Err(rever_tools_http::STOPPED.to_owned()));
+                        slot(Err(rever_tools_http::STOPPED.to_owned()));
                         continue;
                     }
                     let started = Instant::now();
@@ -390,18 +453,21 @@ pub fn run_probes(
                         (outcome, _) => outcome,
                     };
                     done(
-                        at * piece_len + offset,
+                        at,
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         rever_tools_http::sent_on_this_thread() - sent,
                     );
-                    *slot = Some(outcome);
+                    slot(outcome);
                 }
             });
         }
     });
     slots
         .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err("the probe did not run".to_owned())))
+        .map(|slot| {
+            let slot = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
+            slot.unwrap_or_else(|| Err("the probe did not run".to_owned()))
+        })
         .collect()
 }
 
@@ -412,11 +478,18 @@ pub(super) fn run_probe(
     context: &Arc<rever_tools_api::tool::ToolContext>,
     args: serde_json::Value,
 ) -> Result<String, String> {
+    answer_of(tool.call(context, args))
+}
+
+/// The text of a tool `call`, run here.
+pub(super) fn answer_of(
+    call: impl Future<Output = rever_tools_api::utils::ToolResult>,
+) -> Result<String, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(tool.call(context, args));
+    let result = runtime.block_on(call);
     let text = result
         .content
         .into_iter()
@@ -439,6 +512,25 @@ pub fn probe_fired(result: &str) -> Option<bool> {
     Some(fields.iter().any(|(key, value)| {
         *value == Value::Bool(true) && !matches!(key.as_str(), "ok" | "sent" | "fired")
     }))
+}
+
+/// The address that a check of the whole site names in its `result`.
+pub(super) fn found_at(result: &str) -> Option<String> {
+    let result = serde_json::from_str::<Value>(result).ok()?;
+    result["opened"]
+        .is_array()
+        .then(|| result["url"].as_str().map(str::to_owned))?
+}
+
+/// The check of the whole site at `origin` for addresses that it refuses.
+pub(super) fn refused_paths(origin: &str) -> Probe {
+    Probe {
+        endpoint: format!("GET {origin}"),
+        tool: "refused_path_probe",
+        args: json!({ "baseUrl": origin }),
+        check: "access_control",
+        severity: "high",
+    }
 }
 
 /// Whether a probe's result is a deterministic candidate: it did not fire but it
@@ -511,6 +603,11 @@ pub(super) fn proven_severity(result: &str) -> Option<&'static str> {
         .filter(|_| worst(false) <= Some(proven))
 }
 
+/// Checks that say yes only to what the server did each time it was asked: an error of its
+/// database that comes with the quote mark and not without it, or an answer that follows a
+/// condition with new numbers three times.
+const SEEN_EACH_TIME: [&str; 2] = ["sqli", "nosqli"];
+
 /// Whether a probe's result says it ACTIVELY PROVED impact, not just read an
 /// offline signal, so the scan can persist it Confirmed without a model session.
 /// Four shapes carry that proof: the probes that fold an active send into a
@@ -519,8 +616,11 @@ pub(super) fn proven_severity(result: &str) -> Option<&'static str> {
 /// true); noauth_probe proves over a raw socket and reports `brokenAuth:true` only in
 /// that proven case; a probe with finding rows calls the proven ones `validated`
 /// ([`proven_severity`]); and a row that is `evaluated` holds the result of a random sum
-/// between two random marks, which no page shows unless it did the sum. An offline-only or
+/// between two random marks, which no page shows unless it did the sum, or `injected`: a header
+/// with the number of that one request, or a script with it at the start of the body, where a
+/// split header puts it. An offline-only or
 /// production (capture-not-send) run leaves `verdict:"candidate"` and is not promoted.
+/// [`SEEN_EACH_TIME`] has the checks whose hit is a proof by itself.
 pub fn probe_confirmed(result: &str) -> bool {
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(result) else {
         return false;
@@ -528,9 +628,21 @@ pub fn probe_confirmed(result: &str) -> bool {
     if fields.get("verdict").and_then(Value::as_str) == Some("confirmed") {
         return fields.get("vulnerable") == Some(&Value::Bool(true));
     }
-    let sums = fields.get("results").and_then(Value::as_array);
+    if SEEN_EACH_TIME
+        .iter()
+        .any(|hit| fields.get(*hit) == Some(&Value::Bool(true)))
+    {
+        return true;
+    }
+    let rows = fields.get("results").and_then(Value::as_array);
+    // The answer did the sum, or it has a header that only this request can have written.
+    let did = |row: &Value| row["evaluated"] == true || row["injected"] == true;
+    // `vulnerable` of a burst says that something moved once for each call of it.
+    let moved =
+        fields.get("fired").is_some() && fields.get("vulnerable") == Some(&Value::Bool(true));
     fields.get("brokenAuth") == Some(&Value::Bool(true))
-        || sums.is_some_and(|rows| rows.iter().any(|row| row["evaluated"] == true))
+        || moved
+        || rows.is_some_and(|rows| rows.iter().any(did))
         || proven_severity(result).is_some()
 }
 
@@ -652,7 +764,7 @@ mod tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
         let endpoint = format!("GET {url}");
-        // Two for each of the four threads.
+        // Four threads take one after the other.
         let probes = Vec::from_iter((0..8).map(|at| Probe {
             endpoint: endpoint.clone(),
             tool: ["sqli_probe", "jwt_probe"][at % 2],
@@ -701,11 +813,12 @@ mod tests {
             .unwrap();
         server.set_nonblocking(true).unwrap();
         assert!(server.accept().is_err(), "a request came after the stop");
-        // No hit from a check that has one of its two answers, and all eight count as not run.
+        // No hit from a check that has one of its two answers. The three that send nothing
+        // were done, and the other five count as not run.
         let mut actions = pump(&mut scan);
         actions.extend(pump(&mut scan));
         assert_eq!(actions, [ScanAction::ExportReport]);
-        assert_eq!(scan.missed, 8);
+        assert_eq!(scan.missed, 5);
     }
 
     /// What each check answers when it has proven something and when it has not: whether the
@@ -752,12 +865,17 @@ mod tests {
             (
                 "sqli",
                 r#"{"sqli": true, "contexts": ["boolean"], "difference": "status", "note": "SQL injection confirmed", "results": [{"context": "bool-true", "status": 200, "preview": ""}]}"#,
+                (true, "critical"),
+            ),
+            (
+                "sqli",
+                r#"{"sqli": false, "contexts": [], "difference": null, "note": "No database error", "results": [{"context": "bool-true", "status": 200, "preview": ""}]}"#,
                 (false, "critical"),
             ),
             (
                 "nosqli",
                 r#"{"nosqli": true, "contexts": ["operator"], "difference": "status", "note": "NoSQL/Cypher injection confirmed", "results": [{"context": "op-true", "status": 200, "preview": ""}]}"#,
-                (false, "critical"),
+                (true, "critical"),
             ),
             (
                 "xss",
@@ -767,7 +885,13 @@ mod tests {
             (
                 "crlf",
                 r#"{"vulnerable": true, "results": [{"payload": "\r\nX-Injected: 1", "status": 200, "injectedHeaderPresent": true, "injected": true}]}"#,
-                (false, "medium"),
+                (true, "medium"),
+            ),
+            // The header came, and nobody can say that it is of that request.
+            (
+                "crlf",
+                r#"{"vulnerable": false, "findings": [{"tag": "crlf", "severity": "low", "category": "vuln", "status": "candidate"}], "results": [{"payload": "\r\nX-Injected: yes", "status": 200, "injectedHeaderPresent": true, "injected": false}]}"#,
+                (false, "low"),
             ),
             (
                 "ssrf",
@@ -862,12 +986,18 @@ mod tests {
                 r#"{"vulnerable": false, "issues": ["no exp"], "findings": [{"tag": "jwt_exp_missing", "severity": "medium", "status": "candidate", "kind": "user"}]}"#,
                 (false, "medium"),
             ),
-            // These have no word for a proven row, `confirmed` says that a request was sent.
+            // Something moved once for each call.
             (
                 "race",
-                r#"{"vulnerable": true, "fired": true, "note": "none was rejected", "fired_count": 15, "successes": 15, "rejects": 0, "results": [{"status": 200, "length": 29}]}"#,
-                (false, "high"),
+                r#"{"vulnerable": true, "fired": true, "note": "the balance moved 15 times", "fired_count": 15, "successes": 15, "rejects": 0, "results": [{"status": 200, "length": 29}]}"#,
+                (true, "high"),
             ),
+            (
+                "race",
+                r#"{"vulnerable": false, "fired": true, "note": "none was rejected", "fired_count": 15, "successes": 15, "rejects": 0, "findings": [{"severity": "medium", "status": "candidate"}]}"#,
+                (false, "medium"),
+            ),
+            // These have no word for a proven row, `confirmed` says that a request was sent.
             (
                 "file_upload",
                 r#"{"vulnerable": true, "findingsCount": 1, "offline": {"filename": "shell.php", "confirmed": true}, "active": [{"variant": "php", "accepted": true, "confirmed": true, "severity": "critical"}], "findings": [{"stage": "offline", "variant": "php", "severity": "critical", "note": "accepted"}]}"#,
@@ -882,6 +1012,11 @@ mod tests {
                 "host_header",
                 r#"{"vulnerable": true, "findingsCount": 1, "active": [{"header": "Host", "status": 200, "confirmed": true, "severity": "high"}], "findings": [{"header": "Host", "stage": "active", "severity": "high", "note": "reflected into a link"}]}"#,
                 (false, "high"),
+            ),
+            (
+                "access_control",
+                r#"{"vulnerable": true, "verdict": "confirmed", "url": "http://a.test/desk", "opened": [{"address": "/desk", "opensAs": "/Desk", "status": 200}]}"#,
+                (true, "high"),
             ),
             (
                 "http_smuggling",

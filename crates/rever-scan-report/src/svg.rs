@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 
 use rever_ui_apimap::tree_layout::{Leaf, NodeKind, RowKind, curve, layout};
+use rever_ui_kit::i18n::Lang;
 
-use crate::{Badge, EndpointRow, esc, method_color};
+use crate::{Badge, EndpointRow, count, esc, method_color, say};
 
 const WIDTH: f32 = 1100.0;
 /// `layout` opens every branch once each endpoint has this much height.
@@ -18,7 +19,13 @@ const CHAR_W: f32 = 7.22;
 const PATH_CHARS: usize = 32;
 const BAR_W: f32 = 48.0;
 
-pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badges: &[Badge]) {
+pub(crate) fn map(
+    out: &mut String,
+    root: &str,
+    endpoints: &[EndpointRow],
+    badges: &[Badge],
+    lang: Lang,
+) {
     let leaves: Vec<Leaf> = endpoints
         .iter()
         .enumerate()
@@ -40,8 +47,8 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
     // its drawn size so they follow it.
     out.push_str(&format!(
         "<div class=\"mapbox\">\n\
-         <svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo, Consolas, monospace\" font-size=\"12\" viewBox=\"0 0 {WIDTH} {h:.0}\" role=\"img\" aria-label=\"API map of {}\">\n",
-        esc(root),
+         <svg xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Menlo, Consolas, monospace\" font-size=\"12\" viewBox=\"0 0 {WIDTH} {h:.0}\" role=\"img\" aria-label=\"{}\">\n",
+        say(lang, "report.map.label", &[("site", &esc(root))]),
     ));
     for link in &lay.links {
         let [a, c1, c2, b] = curve(link.from, link.to);
@@ -139,15 +146,10 @@ pub(crate) fn map(out: &mut String, root: &str, endpoints: &[EndpointRow], badge
             esc(rest),
         ));
         if badge.issues > 0 {
-            let word = if badge.issues == 1 {
-                "finding"
-            } else {
-                "findings"
-            };
             out.push_str(&format!(
-                "&nbsp;<span class=\"issues\" style=\"right:{}\">{} {word}</span>",
+                "&nbsp;<span class=\"issues\" style=\"right:{}\">{}</span>",
                 of_row(WIDTH - bar_x + 8.0),
-                badge.issues
+                count(lang, badge.issues, ["report.finding", "report.findings"])
             ));
         }
         out.push_str(&format!(

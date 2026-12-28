@@ -15,11 +15,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use serde_json::Value;
+
+use crate::browser::NO_ADDRESS;
 use crate::explore_ledger::{
-    ActionClaim, Called, Control, ExploreLedger, Lead, Outcome, PageClaim, PageState, Place,
+    self, ActionClaim, Called, Control, ExploreLedger, Lead, Outcome, PageClaim, PageState, Place,
     Worker, action_key, page_key,
 };
+use crate::languages::are_one;
+use crate::no_way_back;
 
+/// Links kept of all pages of a scan.
+const LINK_CAP: usize = 5_000;
 /// Claim events kept between two [`ExploreShare::take_events`]. The scan drains them
 /// on every pump, so the cap is only reached when the app stalls.
 const EVENT_CAP: usize = 1_000;
@@ -54,19 +61,250 @@ struct Shared {
     owners: HashMap<usize, Worker>,
     /// The workers that come back to what others explored ([`ExploreShare::revisit`]).
     revisiting: HashSet<Worker>,
+    /// The workers that are pressers now ([`ExploreShare::presses`]).
+    pressers: HashSet<Worker>,
     /// What the last snapshot of each tab showed, by the tab's number.
     seen: HashMap<usize, Seen>,
     /// The last press in each tab, by the tab's number, and the page it was on. A press
     /// that led to another page explains nothing the tab shows there, and one in a window
     /// of the worker nothing its own tab shows.
     pressed: HashMap<usize, Held>,
+    /// What each tab showed at that press, until its page loads anew.
+    at_press: HashMap<usize, AtPress>,
+    /// The page of each tab and the entry of the menu whose screen it shows there, where a page has
+    /// several at its address. And whether a press draws all of it anew.
+    screens: HashMap<usize, (String, String, bool)>,
     /// The number of the scan's tab at each place, for a call that names it by that.
     places: HashMap<usize, usize>,
     /// Claim decisions not yet taken by the scan, at most [`EVENT_CAP`].
     events: Vec<ClaimEvent>,
+    /// What the files are called that a page gets ([`ExploreShare::name_files`]).
+    file_name: Option<String>,
+    /// The links that pages showed at any time, each once: those the scan did not take yet,
+    /// and the addresses of all.
+    links: Vec<SeenLink>,
+    known_links: HashSet<String>,
+    taken_forms: HashSet<(String, String)>,
+    /// The last outline each tab gave its worker, by the tab's number, with the page's address
+    /// and whether it went below the fold.
+    outlines: HashMap<usize, Outline>,
+    /// The language of the first page, and the one the page of each tab has now.
+    language: String,
+    languages: HashMap<usize, String>,
+    /// The pages that a tab showed in the first one.
+    spoken: HashSet<String>,
+    /// The tab whose presser changed the language of the site.
+    switched: Option<usize>,
+    /// The refs that only open something in the page of each tab, until its outline comes.
+    opens: HashMap<usize, HashSet<String>>,
+    /// What tells the controls without a name apart in the page of each tab, by their refs, until
+    /// then too.
+    hints: HashMap<usize, HashMap<String, String>>,
+    /// What stands in a part of the page of each tab that says it cannot be undone, by the refs:
+    /// the text of that part, and whether it is a layer ([`crate::no_way_back`]).
+    last: HashMap<usize, HashMap<String, (String, bool)>>,
+    /// The words that say so, by the refs too, and the controls that were told with theirs.
+    last_words: HashMap<usize, HashMap<String, String>>,
+    told_last: HashSet<String>,
+    /// The nodes that the page of each tab showed once and shows no more, and whether its outline
+    /// is a part of it. None for a page that does not say it.
+    away: HashMap<usize, (HashSet<String>, bool)>,
+    /// The events that the page of each tab listens to.
+    hears: HashMap<usize, HashSet<String>>,
+    /// The node of the page behind each ref in each tab. A ref is only a place in one outline.
+    nodes: HashMap<usize, HashMap<String, String>>,
+    /// The workers whose pages tell nothing new ([`ExploreShare::hush`]).
+    hushed: HashSet<Worker>,
 }
 
+/// What a tab showed when something was pressed there.
+#[derive(Debug)]
+struct AtPress {
+    page: String,
+    /// What was pressed.
+    label: String,
+    /// The nodes that the tab had shown by then ([`Seen::nodes`]).
+    nodes: HashSet<String>,
+    /// Those that it showed then, with the shapes of their names.
+    shown: HashMap<String, String>,
+    /// What it looked like then ([`face`]).
+    face: Face,
+}
+
+/// An outline that a worker was given.
+#[derive(Clone, Debug, Default)]
+struct Outline {
+    url: String,
+    tree: String,
+    unrolled: bool,
+}
+
+/// An outline is told as what changed in it when it has this many lines or more, and when that
+/// is no longer than two thirds of it. Of the lines that are gone [`GONE`] are named.
+const LONG: usize = 24;
+const GONE: usize = 8;
+
+/// A link that a page of the scan showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenLink {
+    /// The address of the page.
+    pub page: String,
+    pub url: String,
+    /// What the link says.
+    pub text: String,
+    /// The page offers it as a file.
+    pub download: bool,
+}
+
+/// This many new controls outside of lists and windows after a press of a menu entry are another
+/// screen.
+const NEW_SCREEN: usize = 2;
+
 impl Shared {
+    /// Give the controls `named` of the outline in `tab`, by their line and their ref, the names
+    /// they have on the screen that the page `page` shows now
+    /// ([`ExploreLedger::name_on`]). `inside`: the lines in lists, forms and windows. Returns
+    /// whether that screen is another one than before.
+    fn by_screen(
+        &mut self,
+        tab: usize,
+        page: &str,
+        inside: &HashSet<usize>,
+        face: &Face,
+        named: &mut [(usize, &str, String)],
+    ) -> bool {
+        let shape = |label: &str| explore_ledger::label_shape(label);
+        let had = self
+            .screens
+            .get(&tab)
+            .filter(|(of, ..)| of == page)
+            .cloned();
+        let mut now = had.clone();
+        let nodes = self.nodes.get(&tab);
+        let node = |r: &str| -> String {
+            let node = nodes.and_then(|nodes| nodes.get(r)).cloned();
+            node.unwrap_or_else(|| r.to_owned())
+        };
+        let at = self.at_press.get(&tab).filter(|at| at.page == page);
+        let label =
+            |of: &Option<(String, String, bool)>| of.as_ref().map(|(_, label, _)| label.clone());
+        let chosen = at.filter(|at| label(&had).as_ref() != Some(&at.label));
+        let menu = chosen.and_then(|at| Some((at, self.ledger.menu_of(page, &at.label)?)));
+        if let Some((at, menu)) = menu {
+            let of_menu = |label: &str| menu.contains(&shape(label));
+            let fresh = named.iter();
+            let fresh = fresh.filter(|(_, r, _)| !at.nodes.contains(&node(r)));
+            let anew = fresh.clone().any(|(.., label)| of_menu(label));
+            let fresh = fresh.filter(|(line, _, label)| !inside.contains(line) && !of_menu(label));
+            let enough = fresh.count() >= NEW_SCREEN;
+            // An outline can hold only what is in view, so what is gone says nothing.
+            let before = looks_of(&at.face, &menu);
+            let differs = looks_of(face, &menu).difference(&before).next().is_some();
+            if enough && differs && self.is_replaced(tab, at, &menu, named, &node) {
+                now = Some((page.to_owned(), at.label.clone(), anew));
+            }
+        }
+        let moved = label(&now) != label(&had);
+        self.ledger.on_screen(page, label(&now).as_ref());
+        let Some((_, screen, whole)) = &now else {
+            return moved;
+        };
+        let menu = self.ledger.menu_of(page, screen).unwrap_or_default();
+        let seen = self.seen.get(&tab).filter(|seen| seen.page == page);
+        let old = self.at_press.get(&tab).map(|at| &at.nodes);
+        for (_, r, label) in named.iter_mut() {
+            // It stands there since before, whatever was drawn around it.
+            let node = node(r);
+            let stays = !moved || old.is_some_and(|old| old.contains(&node));
+            let known = seen.and_then(|seen| seen.nodes.get(&node));
+            let known = known.filter(|_| stays);
+            let known = known.map(|known| explore_ledger::uncounted(known));
+            let known = known.filter(|known| explore_ledger::without_count(known) == *label);
+            *label = match known {
+                Some(known) => known.to_owned(),
+                None if menu.contains(&shape(label)) => continue,
+                None => self.ledger.name_on(page, label, *whole),
+            };
+        }
+        self.screens.extend(now.map(|now| (tab, now)));
+        moved
+    }
+
+    /// Whether what `tab` showed at the press `at` made room for something else, beside the `menu`.
+    /// An editor where each press adds a part is one screen, and so is a list that was drawn anew
+    /// with the same names.
+    fn is_replaced(
+        &self,
+        tab: usize,
+        at: &AtPress,
+        menu: &HashSet<String>,
+        named: &[(usize, &str, String)],
+        node: &dyn Fn(&str) -> String,
+    ) -> bool {
+        // One in so many has to be gone: the head of a page stays.
+        const GONE: usize = 4;
+        let had: Vec<(&String, &String)> = at
+            .shown
+            .iter()
+            .filter(|(_, shape)| !menu.contains(*shape))
+            .collect();
+        if had.is_empty() {
+            return true;
+        }
+        let now: HashSet<String> = named.iter().map(|(_, r, _)| node(r)).collect();
+        let shapes = named
+            .iter()
+            .map(|(.., label)| explore_ledger::label_shape(label));
+        let shapes: HashSet<String> = shapes.collect();
+        let (away, part) = match self.away.get(&tab) {
+            Some((away, part)) => (Some(away), *part),
+            None => (None, false),
+        };
+        let is_away = |node: &String| match away {
+            Some(away) => away.contains(node),
+            None => !now.contains(node),
+        };
+        let gone: Vec<&String> = had
+            .iter()
+            .filter(|(node, _)| is_away(node))
+            .map(|(_, shape)| *shape)
+            .collect();
+        gone.len() * GONE >= had.len()
+            && (part || gone.iter().any(|shape| !shapes.contains(*shape)))
+    }
+
+    /// Whether the page `page` in `tab` shows what it showed before in the language of the
+    /// site, now in another one.
+    fn is_foreign(&self, tab: usize, page: &str) -> bool {
+        let other = |lang: &String| !are_one(lang, &self.language);
+        self.switched.is_some()
+            && self.spoken.contains(page)
+            && self.languages.get(&tab).is_some_and(other)
+    }
+
+    /// The page `page` in `tab` has the language `lang` now.
+    fn speaks(&mut self, tab: usize, page: String, lang: &str) {
+        if lang.is_empty() {
+            self.languages.remove(&tab);
+            return;
+        }
+        if self.language.is_empty() {
+            lang.clone_into(&mut self.language);
+        }
+        self.languages.insert(tab, lang.to_owned());
+        if are_one(lang, &self.language) {
+            self.spoken.insert(page);
+            self.switched = self.switched.filter(|switched| *switched != tab);
+            return;
+        }
+        let owner = self.owners.get(&tab);
+        let presser = owner.is_some_and(|worker| self.pressers.contains(worker));
+        let pressed = self.pressed.contains_key(&tab);
+        if presser && pressed && self.switched.is_none() && self.spoken.contains(&page) {
+            self.switched = Some(tab);
+        }
+    }
+
     /// [`ExploreLedger::claim_page`], kept as a `page` event.
     fn claim_page(&mut self, tab: Worker, page: &str) -> PageClaim {
         let claim = self.ledger.claim_page(page, tab);
@@ -105,7 +343,18 @@ impl Shared {
 #[derive(Debug)]
 struct Seen {
     page: String,
+    /// Its controls in the order of the outline.
+    line: Vec<(String, Option<Place>)>,
+    /// Their nodes ([`Shared::nodes`]), in the same order.
+    order: Vec<String>,
     refs: HashMap<String, (String, Option<Place>)>,
+    /// The names by the nodes ([`Shared::nodes`]), also of those that the outlines before showed
+    /// since the page loaded: one of them can hold only what is in view.
+    nodes: HashMap<String, String>,
+    /// The refs of what is switched off now.
+    off: HashSet<String>,
+    /// What the page looks like ([`face`]).
+    face: Face,
 }
 
 /// A claim a worker won: the number of the tab and the page it was made on, the element's
@@ -128,6 +377,16 @@ impl ExploreShare {
     /// Begin sharing with a fresh ledger and no workers.
     pub fn start(&self) {
         *self.lock() = Some(Shared::default());
+        // The hook of the bench, for its practice sites. A build for users has none.
+        let hook = || std::env::var("REVER_SCAN_PRESS_ALL").is_ok_and(|value| value == "1");
+        let lifts = cfg!(debug_assertions) && hook();
+        self.with(|ledger| ledger.lift_sends(lifts));
+    }
+
+    /// Whether the pages of this computer take what a scan sends to people: the workers and the
+    /// pressers of the scan press a send there, and nowhere else.
+    pub(crate) fn lifts_sends(&self) -> bool {
+        self.with(|ledger| ledger.lifts_sends()).unwrap_or(false)
     }
 
     /// Stop sharing and drop the ledger.
@@ -217,7 +476,29 @@ impl ExploreShare {
             }
             // The page opens anew: no press led to what the worker sees first.
             shared.pressed.retain(|_, last| last.worker != worker);
+            shared.at_press.remove(&worker);
+            shared.screens.remove(&worker);
         }
+    }
+
+    /// `worker` is a presser from here on (`on`), or an agent.
+    pub fn presses(&self, worker: Worker, on: bool) {
+        if let Some(shared) = self.lock().as_mut() {
+            if on {
+                shared.pressers.insert(worker);
+            } else {
+                shared.pressers.remove(&worker);
+            }
+        }
+    }
+
+    /// Whether the worker of `tab` is a presser now.
+    pub(crate) fn is_pressed(&self, tab: usize) -> bool {
+        let guard = self.lock();
+        guard.as_ref().is_some_and(|shared| {
+            let worker = shared.owners.get(&tab);
+            worker.is_some_and(|worker| shared.pressers.contains(worker))
+        })
     }
 
     /// What the workers saw and did not use ([`ExploreLedger::open_leads`]). Empty while
@@ -225,6 +506,267 @@ impl ExploreShare {
     pub fn open_leads(&self, own_site: bool) -> Vec<Lead> {
         self.with(|ledger| ledger.open_leads(own_site))
             .unwrap_or_default()
+    }
+
+    /// The worker of `tab` was given the whole outline `tree` of the page `url`.
+    pub(crate) fn gave_outline(&self, tab: usize, url: &str, tree: &str, unrolled: bool) {
+        if let Some(shared) = self.lock().as_mut()
+            && shared.owners.contains_key(&tab)
+        {
+            let (url, tree) = (url.to_owned(), tree.to_owned());
+            shared.outlines.insert(
+                tab,
+                Outline {
+                    url,
+                    tree,
+                    unrolled,
+                },
+            );
+        }
+    }
+
+    /// Whether the worker of `tab` last looked below the fold. What it is shown after an action
+    /// goes as far.
+    pub(crate) fn looks_below(&self, tab: usize) -> bool {
+        let guard = self.lock();
+        let outlines = guard.as_ref().map(|shared| &shared.outlines);
+        outlines.is_some_and(|outlines| outlines.get(&tab).is_some_and(|last| last.unrolled))
+    }
+
+    /// The outline `tree` of the page `url` for the worker of `tab`, which had one before: only
+    /// what is new in it and what is gone, when that is little. Every look goes to the model
+    /// again with each of its turns.
+    pub(crate) fn what_changed(&self, tab: usize, url: &str, tree: &str) -> Option<String> {
+        let mut guard = self.lock();
+        let last = guard.as_mut()?.outlines.get_mut(&tab)?;
+        let same_page = last.url == url;
+        // What was new in one outline is not in the next one, and nothing changed.
+        let tree = &tree.replace(" *new [", " [");
+        let before = std::mem::replace(&mut last.tree, tree.to_owned());
+        let before = before.replace(" *new [", " [");
+        url.clone_into(&mut last.url);
+        let mut left: HashMap<&str, usize> = HashMap::new();
+        for line in before.lines() {
+            *left.entry(line).or_default() += 1;
+        }
+        let mut new: Vec<&str> = Vec::new();
+        for line in tree.lines() {
+            match left.get_mut(line).filter(|times| **times > 0) {
+                Some(times) => *times -= 1,
+                None => new.push(line),
+            }
+        }
+        let mut gone: Vec<&str> = Vec::new();
+        for line in before.lines() {
+            if let Some(times) = left.get_mut(line).filter(|times| **times > 0) {
+                *times -= 1;
+                gone.push(line);
+            }
+        }
+        let more = gone.len().saturating_sub(GONE);
+        gone.truncate(GONE);
+        let told: usize = new.iter().chain(&gone).map(|line| line.len() + 3).sum();
+        if !same_page || tree.lines().count() < LONG || told * 3 > tree.len() * 2 {
+            return None;
+        }
+        let more = match more {
+            0 => String::new(),
+            more => format!("\n- and {more} more lines are gone"),
+        };
+        let list = |mark: char, lines: &[&str]| -> String {
+            lines
+                .iter()
+                .map(|line| format!("\n{mark} {line}"))
+                .collect()
+        };
+        Some(match new.is_empty() && gone.is_empty() {
+            true => "(The page shows what it showed before. All refs stay.)".to_owned(),
+            false => format!(
+                "(The page shows what it showed before, but for the lines below: + is new, - is gone. The refs of all other lines stay.){}{}{more}",
+                list('+', &new),
+                list('-', &gone)
+            ),
+        })
+    }
+
+    /// The tab whose press changed the language of the site is `tab`: the language it had.
+    pub fn other_language(&self, tab: usize) -> Option<String> {
+        let guard = self.lock();
+        let shared = guard.as_ref()?;
+        (shared.switched == Some(tab)).then(|| shared.language.clone())
+    }
+
+    /// The language of the site keeps to the one that the page of `tab` has.
+    pub fn keep_language(&self, tab: usize) {
+        if let Some(shared) = self.lock().as_mut() {
+            shared.switched = None;
+            if let Some(lang) = shared.languages.get(&tab) {
+                shared.language.clone_from(lang);
+            }
+        }
+    }
+
+    /// The language of the site, empty when no page says it.
+    pub fn language(&self) -> String {
+        let guard = self.lock();
+        let language = guard.as_ref().map(|shared| shared.language.clone());
+        language.unwrap_or_default()
+    }
+
+    /// The ref of the control that has the name of the language `lang`, in the last snapshot of
+    /// the tab.
+    pub fn ref_of_language(&self, tab: usize, lang: &str) -> Option<String> {
+        let guard = self.lock();
+        let refs = &guard.as_ref()?.seen.get(&tab)?.refs;
+        let of_lang = refs
+            .iter()
+            .filter(|(_, (label, _))| explore_ledger::tongue_of(label).is_of(lang));
+        let of_lang = of_lang.map(|(r, _)| (r.len(), r));
+        of_lang.min().map(|(_, r)| r.clone())
+    }
+
+    /// What the pages of `worker` show from here on (`on`) is no news for the scan.
+    pub fn hush(&self, worker: Worker, on: bool) {
+        if let Some(shared) = self.lock().as_mut() {
+            if on {
+                shared.hushed.insert(worker);
+            } else {
+                shared.hushed.remove(&worker);
+            }
+        }
+    }
+
+    /// The page `page` in `tab` of a worker shows the `links` of `seen`, each as `[address, text,
+    /// download]`, and a script of it took over the submit of its `forms`, each as `[method,
+    /// action]`. Its language is `lang`, and `opens` are the refs of what only opens something
+    /// ([`Control::opens`]).
+    pub(crate) fn saw_links(&self, tab: usize, page: &str, seen: &Value) {
+        let mut guard = self.lock();
+        let Some(shared) = guard.as_mut() else {
+            return;
+        };
+        if let Some(key) = page_key(page) {
+            shared.speaks(tab, key, seen["lang"].as_str().unwrap_or_default());
+        }
+        let list = |name: &str| seen[name].as_array().into_iter().flatten();
+        let opens = list("opens").filter_map(Value::as_str);
+        let opens = opens.map(str::to_owned).collect();
+        shared.opens.insert(tab, opens);
+        let hints = list("hints").filter_map(|hint| {
+            let (r, says) = (hint[0].as_str()?, hint[1].as_str()?);
+            Some((r.to_owned(), says.to_owned()))
+        });
+        let hints = hints.collect();
+        shared.hints.insert(tab, hints);
+        let last = list("last").filter_map(|one| {
+            let (r, says) = (one[0].as_str()?, one[1].as_str()?);
+            Some((r.to_owned(), (says.to_owned(), one[2] == Value::Bool(true))))
+        });
+        let last = last.collect();
+        shared.last.insert(tab, last);
+        let words = list("last").filter_map(|one| {
+            let (r, word) = (one[0].as_str()?, one[3].as_str()?);
+            Some((r.to_owned(), word.to_owned()))
+        });
+        let words = words.collect();
+        shared.last_words.insert(tab, words);
+        let tells: Vec<String> = list("tells")
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some(key) = page_key(page).filter(|_| !tells.is_empty()) {
+            shared.ledger.tells(&key, tells);
+        }
+        shared.away.remove(&tab);
+        if seen["away"].is_array() {
+            let away = list("away").filter_map(Value::as_str);
+            let away = away.map(str::to_owned).collect();
+            let part = seen["part"] == Value::Bool(true);
+            shared.away.insert(tab, (away, part));
+        }
+        let hears = list("hears").filter_map(Value::as_str);
+        let hears = hears.map(str::to_owned).collect();
+        shared.hears.insert(tab, hears);
+        let nodes = list("nodes").filter_map(|one| {
+            let (r, node) = (one[0].as_str()?, one[1].as_str()?);
+            Some((r.to_owned(), node.to_owned()))
+        });
+        let nodes = nodes.collect();
+        shared.nodes.insert(tab, nodes);
+        for form in list("forms") {
+            if let (Some(method), Some(action)) = (form[0].as_str(), form[1].as_str())
+                && shared.taken_forms.len() < LINK_CAP
+            {
+                let form = (method.to_owned(), action.to_owned());
+                shared.taken_forms.insert(form);
+            }
+        }
+        for link in list("links") {
+            let Some(url) = link.get(0).and_then(Value::as_str) else {
+                continue;
+            };
+            if shared.known_links.len() >= LINK_CAP || !shared.known_links.insert(url.to_owned()) {
+                continue;
+            }
+            let text = link.get(1).and_then(Value::as_str).unwrap_or_default();
+            shared.links.push(SeenLink {
+                page: page.to_owned(),
+                url: url.to_owned(),
+                text: text.to_owned(),
+                download: link.get(2) == Some(&Value::Bool(true)),
+            });
+        }
+    }
+
+    /// The method and the action of each form whose submit a script of its page took over.
+    pub fn taken_forms(&self) -> HashSet<(String, String)> {
+        let guard = self.lock();
+        let forms = guard.as_ref().map(|shared| shared.taken_forms.clone());
+        forms.unwrap_or_default()
+    }
+
+    /// The links that pages showed since the last call.
+    pub fn take_links(&self) -> Vec<SeenLink> {
+        let mut guard = self.lock();
+        guard
+            .as_mut()
+            .map(|shared| std::mem::take(&mut shared.links))
+            .unwrap_or_default()
+    }
+
+    /// The files that the pages of the scan get are called `name`, with an ending.
+    pub fn name_files(&self, name: &str) {
+        if let Some(shared) = self.lock().as_mut() {
+            shared.file_name = Some(name.to_owned());
+        }
+    }
+
+    pub(crate) fn file_name(&self) -> String {
+        let guard = self.lock();
+        let name = guard.as_ref().and_then(|shared| shared.file_name.clone());
+        name.unwrap_or_else(|| "rever test".to_owned())
+    }
+
+    /// The page ([`page_key`]) the last snapshot of the tab showed.
+    pub fn page_shown(&self, tab: usize) -> Option<String> {
+        let guard = self.lock();
+        Some(guard.as_ref()?.seen.get(&tab)?.page.clone())
+    }
+
+    /// The ref of the control `label` of a lead in the last snapshot of the tab: the one of
+    /// that name, or else the first that differs in a number.
+    pub fn ref_shown(&self, tab: usize, label: &str) -> Option<String> {
+        let guard = self.lock();
+        let refs = &guard.as_ref()?.seen.get(&tab)?.refs;
+        let number = |r: &str| {
+            r.trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+        };
+        let fits = |(r, (shown, _)): (&String, &(String, _))| {
+            let same = explore_ledger::fits(shown, label)?;
+            Some((!same, r.len(), number(r).unwrap_or(u32::MAX), r.clone()))
+        };
+        refs.iter().filter_map(fits).min().map(|(.., r)| r)
     }
 
     /// The claim decisions since the last call, oldest first. Empty while stopped.
@@ -251,6 +793,18 @@ impl ExploreShare {
         let mut guard = self.lock();
         let shared = guard.as_mut()?;
         let worker = *shared.owners.get(&tab)?;
+        // Every page behind the sign in would be lost to all of the scan.
+        if rever_scope::fence::signs_out(url) {
+            return Some(format!(
+                "Skipped: {url} ends the session. Pick another element."
+            ));
+        }
+        // The page loads anew, with its first screen.
+        shared.at_press.remove(&tab);
+        shared.screens.remove(&tab);
+        if let Some(seen) = shared.seen.get_mut(&tab) {
+            seen.nodes.clear();
+        }
         // It passes through: a page nobody explored still waits for its explorer.
         if shared.revisiting.contains(&worker) {
             return None;
@@ -274,8 +828,8 @@ impl ExploreShare {
     /// The tab took a snapshot of `url` whose outline is `tree`: its refs belong to
     /// that page now. Returns the outline with a mark after each element another
     /// worker pressed. `label_of` gives a ref's label; a label met again in the same
-    /// outline gets its count (`button "Save" #2`), so two elements alike are two
-    /// actions. `None` while stopped or for a tab that is not a worker.
+    /// outline gets its count (`button "Save" #2`, and outside of a list `button "Save" '`), so
+    /// two elements alike are two actions. `None` while stopped or for a tab that is not a worker.
     pub(crate) fn annotate(
         &self,
         tab: usize,
@@ -291,30 +845,62 @@ impl ExploreShare {
             return Some(tree.to_owned());
         };
         let now = Instant::now();
+        let opens = shared.opens.remove(&tab).unwrap_or_default();
+        let hints = shared.hints.remove(&tab).unwrap_or_default();
+        let last = shared.last.get(&tab).cloned().unwrap_or_default();
         // shortcut: the count is within this outline, which the viewport filter
         // cuts, so a scroll can renumber; count in document order if that bites.
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut refs: Vec<&str> = Vec::new();
-        let mut controls: Vec<(usize, String, bool)> = Vec::new();
+        let mut off: HashSet<String> = HashSet::new();
+        let mut controls: Vec<Line> = Vec::new();
+        let items = in_items(tree);
+        let lines = tree.split('\n').enumerate();
+        let named = lines.filter_map(|(at, line)| {
+            let r = crate::ui_crawl::ref_of_line(line)?;
+            let base = label_of(r)?;
+            let base = match hints.get(r) {
+                Some(hint) if !base.contains('"') => {
+                    format!("{base} {}", Value::from(format!("({hint})")))
+                }
+                _ => base,
+            };
+            Some((at, r, base))
+        });
+        let mut named: Vec<(usize, &str, String)> = named.collect();
+        let foreign = shared.is_foreign(tab, &page) || shared.hushed.contains(&worker);
+        let face = face(tree);
+        let moved = !foreign && shared.by_screen(tab, &page, &items, &face, &mut named);
+        let mut named = named.into_iter().peekable();
         let marked = tree
             .split('\n')
             .enumerate()
             .map(|(at, line)| {
-                let Some((r, base)) = crate::ui_crawl::ref_of_line(line)
-                    .and_then(|r| label_of(r).map(|label| (r, label)))
-                else {
+                let Some((_, r, base)) = named.next_if(|(own, ..)| *own == at) else {
                     return line.to_owned();
                 };
                 let count = counts.entry(base.clone()).or_default();
                 *count += 1;
-                let label = if *count == 1 {
-                    base
-                } else {
-                    format!("{base} #{count}")
+                // Two buttons `Edit` of two sections are two things. In a list they are one.
+                let twin = *count <= TWINS && !items.contains(&at) && is_button(&base);
+                let label = match *count {
+                    1 => base,
+                    count if twin => format!("{base} {}", "'".repeat(count - 1)),
+                    count => format!("{base} #{count}"),
                 };
                 let mark = shared.ledger.mark(&page, &label, worker, now);
-                controls.push((at, label, is_read_only(line)));
+                controls.push(Line {
+                    at,
+                    label,
+                    read_only: has_state(line, "readonly"),
+                    acts: line.ends_with(NO_ADDRESS),
+                    opens: opens.contains(r),
+                    for_good: last.contains_key(r),
+                });
                 refs.push(r);
+                if has_state(line, "disabled") {
+                    off.insert(r.to_owned());
+                }
                 match mark {
                     Some(mark) => format!("{line} {mark}"),
                     None => line.to_owned(),
@@ -325,14 +911,74 @@ impl ExploreShare {
         let after = shared.pressed.get(&tab).filter(|held| held.page == page);
         let controls = in_forms(tree, controls);
         let after = after.map(|held| held.label.as_str());
-        let places = shared.ledger.saw(&page, url, &controls, after);
+        shared.ledger.looks(shared.pressers.contains(&worker));
+        let of_tab = shared.nodes.get(&tab);
+        let order: Vec<String> = refs
+            .iter()
+            .map(|r| {
+                of_tab
+                    .and_then(|nodes| nodes.get(*r))
+                    .map_or(*r, String::as_str)
+            })
+            .map(str::to_owned)
+            .collect();
+        // A tab of a page shows another part of it, however alike the two are.
+        let turns = after.is_some_and(|after| explore_ledger::role_of(after) == "tab");
+        let before = shared
+            .seen
+            .get(&tab)
+            .filter(|seen| seen.page == page && !moved && !turns);
+        let same = before.and_then(|seen| under_new_names(seen, &controls, &order));
+        let places = match (foreign, same) {
+            (true, _) => shared.ledger.known(&page, &controls),
+            (_, Some(places)) => places,
+            _ => shared.ledger.saw(&page, url, &controls, after),
+        };
+        let labels = controls.iter().map(|control| control.label.clone());
+        let line = labels.zip(places.iter().copied()).collect();
         let labels = controls.into_iter().map(|control| control.label);
-        let refs = refs
+        let refs: HashMap<String, (String, Option<Place>)> = refs
             .into_iter()
             .map(str::to_owned)
             .zip(labels.zip(places))
             .collect();
-        shared.seen.insert(tab, Seen { page, refs });
+        let layer = refs
+            .iter()
+            .filter(|(r, _)| last.get(*r).is_some_and(|(_, layer)| *layer));
+        let layer: Vec<Place> = layer.filter_map(|(_, (_, place))| *place).collect();
+        if let Some(held) = shared.pressed.get(&tab).filter(|held| held.page == page) {
+            let (label, place) = (held.label.clone(), held.place);
+            if place.is_none_or(|place| !layer.contains(&place)) {
+                shared.ledger.led_to_the_end(&page, &label, &layer);
+            }
+        }
+        // The log says which word held a control back.
+        let words = shared.last_words.get(&tab).cloned().unwrap_or_default();
+        for (r, word) in words {
+            let key = refs
+                .get(&r)
+                .map(|(label, _)| format!("{} ({word})", action_key(&page, label)));
+            if let Some(key) = key.filter(|key| shared.told_last.insert(key.clone())) {
+                shared.note(worker, "for_good", key, "left", None);
+            }
+        }
+        let of_tab = shared.nodes.get(&tab);
+        let node = |r: &String| of_tab.and_then(|nodes| nodes.get(r)).unwrap_or(r).clone();
+        let named = refs.iter().map(|(r, (label, _))| (node(r), label.clone()));
+        let named: Vec<(String, String)> = named.collect();
+        let before = shared.seen.remove(&tab).filter(|seen| seen.page == page);
+        let mut nodes = before.map(|seen| seen.nodes).unwrap_or_default();
+        nodes.extend(named);
+        let seen = Seen {
+            page,
+            line,
+            order,
+            refs,
+            nodes,
+            off,
+            face,
+        };
+        shared.seen.insert(tab, seen);
         Some(marked)
     }
 
@@ -366,6 +1012,24 @@ impl ExploreShare {
             // Known before the press: the snapshot that shows what it uncovered comes
             // before its result is recorded.
             shared.pressed.insert(tab, held.clone());
+            let shape =
+                |label: &str| explore_ledger::label_shape(explore_ledger::without_count(label));
+            let of_tab = shared.nodes.get(&tab);
+            let node = |r: &String| of_tab.and_then(|nodes| nodes.get(r)).unwrap_or(r).clone();
+            let seen = shared.seen.get(&tab);
+            let nodes = seen.into_iter().flat_map(|seen| seen.nodes.keys().cloned());
+            let at = AtPress {
+                page: held.page.clone(),
+                label: held.label.clone(),
+                nodes: nodes.collect(),
+                shown: seen
+                    .into_iter()
+                    .flat_map(|seen| &seen.refs)
+                    .map(|(r, (label, _))| (node(r), shape(label)))
+                    .collect(),
+                face: seen.map(|seen| seen.face.clone()).unwrap_or_default(),
+            };
+            shared.at_press.insert(tab, at);
         }
         let (result, by) = match &claim {
             ActionClaim::Won => ("won", None),
@@ -381,6 +1045,94 @@ impl ExploreShare {
             by,
         );
         Some((held, claim))
+    }
+
+    /// Whether the control `r` of the tab stands in a part of the page that says it cannot be
+    /// undone, and does more than to leave it. No worker of the scan touches it, and the report
+    /// names it. `None` for a tab that is not the scan's.
+    pub(crate) fn is_for_good(&self, tab: usize, r: &str) -> Option<bool> {
+        let guard = self.lock();
+        let shared = guard.as_ref()?;
+        shared.owners.get(&tab)?;
+        let (says, _) = shared.last.get(&tab)?.get(r)?;
+        let (label, _) = shared.seen.get(&tab)?.refs.get(r)?;
+        Some(!no_way_back::leaves(label, says))
+    }
+
+    /// The last press in the tab brought up a native question that says it cannot be undone. The
+    /// answer was no, and the report names the control.
+    pub fn declined(&self, tab: usize) {
+        if let Some(shared) = self.lock().as_mut()
+            && let Some(held) = shared.pressed.get(&tab).cloned()
+        {
+            shared.ledger.declined(&held.page, &held.label);
+        }
+    }
+
+    /// The way out of a layer that says it cannot be undone, when the page of the tab shows one:
+    /// the ref of the control that leaves it. `Some(None)` when it has none.
+    pub fn way_out(&self, tab: usize) -> Option<Option<String>> {
+        let guard = self.lock();
+        let shared = guard.as_ref()?;
+        let refs = &shared.seen.get(&tab)?.refs;
+        let of_layer = shared
+            .last
+            .get(&tab)?
+            .iter()
+            .filter(|(r, (_, layer))| *layer && refs.contains_key(*r));
+        let mut of_layer = of_layer.peekable();
+        of_layer.peek()?;
+        let mut out: Vec<&String> = of_layer
+            .filter(|(r, (says, _))| {
+                let label = refs.get(*r).map(|(label, _)| label.as_str());
+                let field = label.is_some_and(explore_ledger::is_field);
+                !field && label.is_some_and(|label| no_way_back::leaves(label, says))
+            })
+            .map(|(r, _)| r)
+            .collect();
+        out.sort_by_key(|r| (r.len(), (*r).clone()));
+        Some(out.first().map(|r| (*r).clone()))
+    }
+
+    /// Whether the page of the tab listens to one of `events`.
+    pub fn hears(&self, tab: usize, events: &[&str]) -> bool {
+        let guard = self.lock();
+        let heard = guard.as_ref().and_then(|shared| shared.hears.get(&tab));
+        heard.is_some_and(|heard| events.iter().any(|event| heard.contains(*event)))
+    }
+
+    /// Whether the control `r` in the tab is switched off now: a press of it does nothing.
+    pub fn is_off(&self, tab: usize, r: &str) -> bool {
+        let guard = self.lock();
+        let seen = guard.as_ref().and_then(|shared| shared.seen.get(&tab));
+        seen.is_some_and(|seen| seen.off.contains(r))
+    }
+
+    /// The worker of `tab` does `label` there, which is no press of a control
+    /// ([`crate::other_gestures`]): what shows next comes after it. Returns what came before,
+    /// for [`Self::undo`].
+    pub(crate) fn does(&self, tab: usize, label: &str) -> Option<Held> {
+        let mut guard = self.lock();
+        let shared = guard.as_mut()?;
+        let worker = *shared.owners.get(&tab)?;
+        let page = shared.seen.get(&tab)?.page.clone();
+        let held = Held {
+            worker,
+            tab,
+            page,
+            label: label.to_owned(),
+            place: None,
+        };
+        shared.at_press.remove(&tab);
+        shared.pressed.insert(tab, held)
+    }
+
+    /// It came to nothing, so what came `before` it is the last press again.
+    pub(crate) fn undo(&self, tab: usize, before: Option<Held>) {
+        if let Some(shared) = self.lock().as_mut() {
+            shared.pressed.remove(&tab);
+            shared.pressed.extend(before.map(|before| (tab, before)));
+        }
     }
 
     /// The press did not happen: let another worker have it.
@@ -430,20 +1182,186 @@ impl ExploreShare {
     }
 }
 
-/// Whether the outline `line` is of a field that takes no value. The word stands between
-/// the value and the ref, outside of any quotes.
-fn is_read_only(line: &str) -> bool {
+/// The places of the controls `before` when a page shows the same ones `now`, in the same order
+/// and under other names: in another language, or as the next part of a list. `nodes`: what each of
+/// them is now. `None` for a page with others, or with too few to say it. Two parts of a page can
+/// have the same kinds of fields in the same order. So one with another name is the same node, or
+/// stands in the items of a list, or the whole page is another one.
+fn under_new_names(before: &Seen, now: &[Control], nodes: &[String]) -> Option<Vec<Option<Place>>> {
+    const ENOUGH: usize = 10;
+    if before.line.len() != now.len() || now.len() < ENOUGH {
+        return None;
+    }
+    let pairs = || before.line.iter().zip(now);
+    let role = |label: &str| explore_ledger::role_of(label).to_owned();
+    let alike = pairs().all(|((had, _), control)| role(had) == role(&control.label));
+    let shape = explore_ledger::label_shape;
+    let renamed: Vec<usize> = pairs()
+        .enumerate()
+        .filter(|(_, ((had, _), control))| shape(had) != shape(&control.label))
+        .map(|(at, _)| at)
+        .collect();
+    let same = |at: &usize| {
+        before.order.get(*at) == nodes.get(*at) || explore_ledger::is_of_item(&now[*at].kin)
+    };
+    let anew = !before.order.iter().any(|node| nodes.contains(node));
+    let known = anew || renamed.iter().all(same);
+    (alike && 2 * renamed.len() >= now.len() && known)
+        .then(|| before.line.iter().map(|(_, place)| *place).collect())
+}
+
+/// Whether the outline `line` says `word` of its control: `readonly` for a field that takes no
+/// value. The word stands between the value and the ref, outside of any quotes.
+fn has_state(line: &str, word: &str) -> bool {
     let Some((before, _)) = line.rsplit_once(" [ref=") else {
         return false;
     };
     let states = before.rsplit_once('"').map_or(before, |(_, states)| states);
-    states.split(' ').any(|state| state == "readonly")
+    states.split(' ').any(|state| state == word)
 }
 
-/// The controls of the outline `tree`, each `(line, label, read only)`, with the form or the
-/// dialog around it. The outer one counts: the buttons of a dialog can stand beside
+/// A line of an outline with a control.
+struct Line {
+    at: usize,
+    label: String,
+    read_only: bool,
+    /// See [`Control::acts`].
+    acts: bool,
+    /// See [`Control::opens`].
+    opens: bool,
+    /// See [`Control::for_good`].
+    for_good: bool,
+}
+
+/// The roles of a part of a list or a table that the others of it look like.
+const ITEMS: [&str; 7] = [
+    "article", "cell", "gridcell", "listitem", "option", "row", "treeitem",
+];
+
+/// Controls with one name on a page outside of lists that count as different ones at most.
+const TWINS: usize = 4;
+
+/// Whether `label` is one of a control that does something when it is pressed.
+fn is_button(label: &str) -> bool {
+    let role = explore_ledger::role_of(label);
+    matches!(
+        role,
+        "button" | "clickable" | "generic" | "menuitem" | "switch"
+    )
+}
+
+/// The lines of the outline `tree` that stand in an item of a list or a table, in a form or in a
+/// dialog: what stands there is known by more than its name.
+fn in_items(tree: &str) -> HashSet<usize> {
+    let mut item: Option<usize> = None;
+    let mut inside = HashSet::new();
+    for (at, line) in tree.split('\n').enumerate() {
+        let depth = line.len() - line.trim_start_matches(' ').len();
+        item = item.filter(|outer| depth > *outer);
+        if item.is_some() {
+            inside.insert(at);
+            continue;
+        }
+        let body = line
+            .trim_start_matches(' ')
+            .strip_prefix("- ")
+            .unwrap_or("");
+        let role = body.split([' ', ':']).next().unwrap_or_default();
+        let form = matches!(role, "form" | "dialog" | "alertdialog");
+        item = (form || ITEMS.contains(&role)).then_some(depth);
+    }
+    inside
+}
+
+/// The headings, fields and buttons of an outline, each with its depth and its role.
+type Face = Vec<((usize, String), String)>;
+
+/// The headings, fields and buttons of the outline `tree`, by their shape, without the rows of a
+/// list and without windows. Two screens at one address differ in them ([`looks_of`]), and a filter
+/// only changes the rows.
+fn face(tree: &str) -> Face {
+    let mut inside: Option<usize> = None;
+    let mut found = Face::new();
+    for line in tree.split('\n') {
+        let depth = line.len() - line.trim_start_matches(' ').len();
+        inside = inside.filter(|outer| depth > *outer);
+        let body = line.trim_start_matches(' ').strip_prefix("- ");
+        let Some(body) = body.filter(|_| inside.is_none()) else {
+            continue;
+        };
+        let says = body.split(" [").next().unwrap_or(body);
+        let role = explore_ledger::role_of(says);
+        if ITEMS.contains(&role) || matches!(role, "dialog" | "alertdialog") {
+            inside = Some(depth);
+        } else if role == "heading" || is_button(says) || explore_ledger::is_field(says) {
+            let says = says.split(" value=").next().unwrap_or(says);
+            let place = (depth, role.to_owned());
+            found.push((place, explore_ledger::label_shape(says)));
+        }
+    }
+    found
+}
+
+/// What tells a screen with the `face` from another one, without the entries of the `menu` that
+/// leads to them.
+fn looks_of<'a>(face: &'a Face, menu: &HashSet<String>) -> HashSet<&'a String> {
+    // So many of one role in one depth are rows, whatever the page calls them.
+    const ROWS: usize = 6;
+    let mut counts: HashMap<&(usize, String), usize> = HashMap::new();
+    let own = || face.iter().filter(|(_, says)| !menu.contains(says));
+    for (place, _) in own() {
+        *counts.entry(place).or_default() += 1;
+    }
+    let single = own().filter(|(place, _)| counts[place] < ROWS);
+    single.map(|(_, says)| says).collect()
+}
+
+/// What each control of the outline `tree`, by its line, has in common with the others of
+/// its list ([`Control::kin`]).
+fn kin_in(tree: &str, controls: &[Line]) -> HashMap<usize, String> {
+    let lines: HashMap<usize, &str> = controls
+        .iter()
+        .map(|line| (line.at, explore_ledger::role_of(&line.label)))
+        .collect();
+    // The lines the walk is in, with their depth, what they add to a path and whether they
+    // are an item, by the number of the line.
+    let mut around: Vec<(usize, usize, String, bool)> = Vec::new();
+    let mut places: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut kin = HashMap::new();
+    for (at, line) in tree.split('\n').enumerate() {
+        let depth = line.len() - line.trim_start_matches(' ').len();
+        around.retain(|(outer, ..)| *outer < depth);
+        let body = line.trim_start_matches(' ').strip_prefix("- ");
+        let says = body.map_or("", |body| body.split(" [").next().unwrap_or(body));
+        let role = explore_ledger::role_of(says);
+        let item = around.iter().rfind(|(.., item)| *item);
+        if let Some(own) = lines.get(&at) {
+            let path: Vec<&str> = around.iter().map(|(_, _, says, _)| says.as_str()).collect();
+            let place = item.map(|(_, item, ..)| {
+                let place = places.entry((*item, own)).or_default();
+                *place += 1;
+                format!("#{place}")
+            });
+            kin.insert(
+                at,
+                format!("{}>{own}{}", path.join(">"), place.unwrap_or_default()),
+            );
+        }
+        let is_item = ITEMS.contains(&role);
+        let inside = is_item || item.is_some();
+        let adds = match inside {
+            true => role.to_owned(),
+            false => explore_ledger::label_shape(says),
+        };
+        around.push((depth, at, adds, is_item));
+    }
+    kin
+}
+
+/// The controls of the outline `tree` with the form or the dialog around each. The outer one
+/// counts: the buttons of a dialog can stand beside
 /// the form in it.
-fn in_forms(tree: &str, controls: Vec<(usize, String, bool)>) -> Vec<Control> {
+fn in_forms(tree: &str, controls: Vec<Line>) -> Vec<Control> {
     let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
     // The form the walk is in: its depth, its line and what the line says.
     let mut form: Option<(usize, usize, &str)> = None;
@@ -469,13 +1387,18 @@ fn in_forms(tree: &str, controls: Vec<(usize, String, bool)>) -> Vec<Control> {
             around.insert(at, (opens, says));
         }
     }
+    let mut kin = kin_in(tree, &controls);
     controls
         .into_iter()
-        .map(|(at, label, read_only)| Control {
-            label,
-            read_only,
+        .map(|line| Control {
+            label: line.label,
+            read_only: line.read_only,
+            acts: line.acts,
+            opens: line.opens,
+            for_good: line.for_good,
+            kin: kin.remove(&line.at).unwrap_or_default(),
             form: around
-                .get(&at)
+                .get(&line.at)
                 .map(|(opens, says)| (*opens, (*says).to_owned())),
         })
         .collect()
@@ -484,7 +1407,7 @@ fn in_forms(tree: &str, controls: Vec<(usize, String, bool)>) -> Vec<Control> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explore_ledger::Fate;
+    use crate::explore_ledger::{Fate, Unpressed, Unsent};
 
     const TREE: &str = "- button \"Save\" [ref=r1]\n- link \"Home\" [ref=r2]\ntext";
 
@@ -816,6 +1739,8 @@ mod tests {
             method: method.to_owned(),
             url: url.to_owned(),
             body: body.map(str::to_owned),
+            refused: false,
+            nothing: false,
         }
     }
 
@@ -875,6 +1800,1316 @@ mod tests {
         send(&share, 1, "r4");
         press(&share, 1, "r1");
         assert_eq!(leads(&share), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_a_press_uncovered_on_a_page_is_open_there_at_once() {
+        const LIST: &str = "- button \"Menu\" [ref=r1]\n- button \"Other 2\" [ref=r2]";
+        const OPENED: &str = "- button \"Menu\" [ref=r1]\n- menuitem \"Export\" [ref=r3]\n\
+            - form \"Rename\"\n  - textbox \"Name\" [ref=r4]\n  - button \"Save\" [ref=r5]";
+        let share = started();
+        let url = "https://b.test/list";
+        show(&share, 1, url, LIST);
+        show(
+            &share,
+            2,
+            "https://b.test/else",
+            "- button \"Else\" [ref=r1]",
+        );
+        press(&share, 1, "r1");
+        show(&share, 1, url, OPENED);
+        let page = page_key(url).unwrap();
+        let open = || {
+            let leads = share.with(|ledger| ledger.open_controls(Some(&page), false));
+            let leads = leads.unwrap().into_iter();
+            leads
+                .map(|lead| (lead.controls.join(", "), lead.after))
+                .collect::<Vec<_>>()
+        };
+        let (menu, export) = ("button \"Menu\"", "menuitem \"Export\"");
+        assert_eq!(
+            [open(), open()],
+            [
+                vec![
+                    ("button \"Other 2\"".to_owned(), None),
+                    (export.to_owned(), Some(menu.to_owned()))
+                ],
+                vec![]
+            ]
+        );
+        assert_eq!(
+            share.with(|ledger| ledger.way(&page, export)),
+            Some(vec![menu.to_owned(), export.to_owned()])
+        );
+        // The form and the other page are as open as before.
+        assert_eq!(
+            leads(&share),
+            [
+                "button \"Menu\" > Form: textbox \"Name\"",
+                "Controls: button \"Else\""
+            ]
+        );
+        assert_eq!(share.page_shown(1), Some(page));
+        assert_eq!(share.ref_shown(1, export).as_deref(), Some("r3"));
+        assert_eq!(share.ref_shown(1, "button \"Other 2\""), None);
+        // A count in a name can change.
+        show(&share, 1, url, LIST);
+        let changed = share.ref_shown(1, "button \"Other 7\"");
+        assert_eq!(changed.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn a_few_rows_of_a_long_list_stand_for_the_others() {
+        // Eight rows whose names say nothing of one another, and a toolbar of eight.
+        let row = |n: usize| {
+            let name = ["Ash", "Bay", "Elm", "Fir", "Oak", "Pine", "Teak", "Yew"][n];
+            (
+                format!("clickable \"{name}\""),
+                format!("r{}", 2 * n + 1),
+                format!("button \"Do {name}\""),
+                format!("r{}", 2 * n + 2),
+            )
+        };
+        let mut tree = "- table \"Trees\"\n".to_owned();
+        for n in 0..8 {
+            let (name, r, button, b) = row(n);
+            tree += &format!("  - row \"\"\n    - {name} [ref={r}]\n    - {button} [ref={b}]\n");
+        }
+        let tree: &'static str = tree.leak();
+        let page = page_key("https://b.test/trees").unwrap();
+        for (pressed, call, others) in [
+            (2, Some("GET https://b.test/api/trees/:id"), true),
+            (1, Some("GET https://b.test/api/trees/:id"), false),
+            (3, None, true),
+            (2, None, false),
+        ] {
+            let share = started();
+            show(&share, 1, "https://b.test/trees", tree);
+            let calls: Vec<String> = call.into_iter().map(str::to_owned).collect();
+            for n in 0..pressed {
+                press_calling(&share, 1, &row(n).1, &calls);
+            }
+            let repeats = |label: &str| share.with(|ledger| ledger.repeats(&page, label));
+            assert_eq!(repeats(&row(7).0), Some(others), "{pressed} {call:?}");
+            // The buttons beside them are another list, and nobody pressed one.
+            assert_eq!(repeats(&row(7).2), Some(false));
+        }
+    }
+
+    #[test]
+    fn three_rows_of_a_long_column_are_enough_for_each_of_its_buttons() {
+        const NAMES: [&str; 10] = [
+            "Ash", "Bay", "Elm", "Fir", "Oak", "Pine", "Teak", "Yew", "Lime", "Larch",
+        ];
+        let mut tree = String::new();
+        for (n, name) in NAMES.iter().enumerate() {
+            let (more, less) = (2 * n + 1, 2 * n + 2);
+            tree += &format!("- button \"{name} more\" [ref=r{more}]\n");
+            tree += &format!("- button \"{name} less\" [ref=r{less}]\n");
+        }
+        let share = started();
+        let url = "https://b.test/basket";
+        let page = page_key(url).unwrap();
+        show(&share, 1, url, tree.leak());
+        let repeats = |label: &str| {
+            let label = format!("button \"{label}\"");
+            share.with(|ledger| ledger.repeats(&page, &label)) == Some(true)
+        };
+        // The one adds, and the other has nothing to take away.
+        for n in 0..3 {
+            assert!(!repeats("Larch more") && !repeats("Larch less"));
+            let calls = ["PUT https://b.test/api/basket/:id".to_owned()];
+            press_calling(&share, 1, &format!("r{}", 2 * n + 1), &calls);
+            press(&share, 1, &format!("r{}", 2 * n + 2));
+        }
+        assert!(repeats("Larch more") && repeats("Larch less"));
+    }
+
+    #[test]
+    fn what_the_items_of_one_list_did_stands_for_those_of_the_next() {
+        let trees: [[&str; 3]; 3] = [
+            ["Ash", "Red oak", "Elm"],
+            ["Fir", "Old pine", "Bay"],
+            ["Teak", "Yew", "Lime"],
+        ];
+        let list = |names: [&str; 3]| -> &'static str {
+            let mut tree = "- list \"Trees\"\n".to_owned();
+            for (n, name) in names.iter().enumerate() {
+                let (save, print) = (2 * n + 1, 2 * n + 2);
+                tree += &format!(
+                    "  - listitem \"\"\n    - button \"Save: {name}\" [ref=r{save}]\n    \
+                     - button \"{name} print\" [ref=r{print}]\n"
+                );
+            }
+            tree.leak()
+        };
+        let url = |n: usize| format!("https://b.test/trees/{}", ["a", "b", "c"][n]);
+        let save = "POST https://b.test/api/saved".to_owned();
+        let other = "POST https://b.test/api/other".to_owned();
+        for (calls, others) in [
+            ([&save, &save, &save], true),
+            ([&save, &save, &other], false),
+        ] {
+            let share = started();
+            for (n, names) in trees.into_iter().enumerate() {
+                show(&share, 1, &url(n), list(names));
+            }
+            show(&share, 1, &url(0), list(trees[0]));
+            for (r, call) in ["r1", "r3", "r5"].into_iter().zip(calls) {
+                press_calling(&share, 1, r, std::slice::from_ref(call));
+            }
+            let page = page_key(&url(1)).unwrap();
+            let repeats = |label: &str| share.with(|ledger| ledger.repeats(&page, label));
+            assert_eq!(repeats("button \"Save: Old pine\""), Some(others));
+            assert_eq!(repeats("button \"Old pine print\""), Some(false));
+        }
+    }
+
+    #[test]
+    fn an_agent_gets_two_items_of_a_list_on_the_users_own_site() {
+        const LIST: &str = "- list \"Trees\"\n  - listitem \"\"\n    - button \"Save: Ash\" [ref=r1]\n  \
+            - listitem \"\"\n    - button \"Save: Elm\" [ref=r2]\n  - listitem \"\"\n    \
+            - button \"Save: Fir\" [ref=r3]\n- button \"Print\" [ref=r4]";
+        for (own_site, controls) in [(true, 3), (false, 4)] {
+            let share = started();
+            show(&share, 1, "https://b.test/trees", LIST);
+            let open = share.open_leads(own_site).into_iter();
+            assert_eq!(
+                open.map(|lead| lead.controls.len()).sum::<usize>(),
+                controls
+            );
+        }
+    }
+
+    #[test]
+    fn a_toolbar_repeats_only_when_all_of_it_does_the_same() {
+        let names = [
+            "All", "Mine", "Open", "New", "Late", "Paid", "Lost", "Label",
+        ];
+        let lines = names.iter().enumerate();
+        let lines = lines.map(|(n, name)| format!("- button \"{name}\" [ref=r{n}]"));
+        let tree: &'static str = lines.collect::<Vec<_>>().join("\n").leak();
+        let page = page_key("https://b.test/trees").unwrap();
+        for (alike, others) in [(3, false), (6, true)] {
+            let share = started();
+            show(&share, 1, "https://b.test/trees", tree);
+            for (n, name) in names.iter().enumerate().take(6) {
+                let what = if n < alike {
+                    "rows".to_owned()
+                } else {
+                    name.to_lowercase()
+                };
+                let call = format!("GET https://b.test/api/{what}");
+                press_calling(&share, 1, &format!("r{n}"), &[call]);
+            }
+            let repeats = share.with(|ledger| ledger.repeats(&page, "button \"Label\""));
+            assert_eq!(repeats, Some(others), "{alike}");
+        }
+    }
+
+    #[test]
+    fn a_worker_hears_what_changed_in_a_long_outline() {
+        let share = started();
+        let url = "https://b.test/a";
+        let outline = |field: &str, lines: usize| {
+            let rows = (0..lines).map(|n| format!("- button \"Row {n}\" [ref=r{n}]"));
+            let rows: Vec<String> = rows.collect();
+            format!("- textbox \"Name\" [ref=r99]{field}\n{}", rows.join("\n"))
+        };
+        share.gave_outline(1, url, &outline("", 40), true);
+        assert!(share.looks_below(1) && !share.looks_below(2));
+        let said = share.what_changed(1, url, &outline(": Kim", 40)).unwrap();
+        let name = "- textbox \"Name\" [ref=r99]";
+        let shown: Vec<&str> = said.lines().skip(1).collect();
+        assert_eq!(shown, [format!("+ {name}: Kim"), format!("- {name}")]);
+        let said = share.what_changed(1, url, &outline(": Kim", 40));
+        assert!(said.is_some_and(|said| said.contains("All refs stay")));
+        // A window over most of the page: what is new in full, and of the rest that it is gone.
+        let window = (0..12).map(|n| format!("- button \"Key {n}\" [ref=k{n}]"));
+        let window = window.collect::<Vec<_>>().join("\n");
+        let covered = format!("{}\n{window}", outline(": Kim", 30));
+        let said = share.what_changed(1, url, &covered).unwrap();
+        assert!(said.contains("+ - button \"Key 11\""), "{said}");
+        assert!(said.ends_with("- and 2 more lines are gone"), "{said}");
+        share.gave_outline(1, url, &outline(": Kim", 40), true);
+        // Another page, a page of its own, a short one and one that changed a lot.
+        let other = share.what_changed(1, "https://b.test/b", &outline(": Kim", 40));
+        assert_eq!(other, None);
+        assert_eq!(
+            share.what_changed(1, "https://b.test/b", &outline("", 20)),
+            None
+        );
+        assert_eq!(
+            share.what_changed(1, "https://b.test/b", &outline("", 5)),
+            None
+        );
+        assert_eq!(
+            share.what_changed(1, "https://b.test/b", &outline("", 5)),
+            None
+        );
+        // Nobody that is no worker of the scan.
+        share.gave_outline(7, url, &outline("", 40), true);
+        assert_eq!(share.what_changed(7, url, &outline("", 40)), None);
+    }
+
+    #[test]
+    fn the_same_control_in_the_same_place_of_two_pages_is_one() {
+        const NOTICE: &str =
+            "- dialog \"Cookies\"\n  - button \"Accept\" [ref=r1]\n- button \"Edit\" [ref=r2]";
+        const OTHER: &str = "- dialog \"Cookies\"\n  - button \"Accept\" [ref=r1]\n- region \"Team\"\n  - button \"Edit\" [ref=r2]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", NOTICE);
+        press_calling(&share, 1, "r1", &[]);
+        press_calling(&share, 1, "r2", &[]);
+        show(&share, 1, "https://b.test/b", OTHER);
+        let page = page_key("https://b.test/b").unwrap();
+        let used = |label: &str| share.with(|ledger| ledger.used_elsewhere(&page, label));
+        assert_eq!(used("button \"Accept\""), Some(true));
+        assert_eq!(used("button \"Edit\""), Some(false));
+    }
+
+    #[test]
+    fn what_an_agent_had_on_screen_first_is_no_other_agents() {
+        let share = started();
+        let url = "https://b.test/a";
+        let page = page_key(url).unwrap();
+        share.presses(1, true);
+        show(&share, 1, url, "- button \"New\" [ref=r1]");
+        share.presses(1, false);
+        show(
+            &share,
+            1,
+            url,
+            "- button \"New\" [ref=r1]\n- button \"Done\" [ref=r2]",
+        );
+        assert!(!share.is_pressed(1));
+        share.presses(1, true);
+        assert!(share.is_pressed(1) && !share.is_pressed(2));
+        let left = |label: &str| share.with(|ledger| ledger.left_by_agent(&page, label));
+        assert_eq!(left("button \"New\""), Some(false));
+        assert_eq!(left("button \"Done\""), Some(true));
+        assert_eq!(left("button \"None\""), Some(false));
+    }
+
+    #[test]
+    fn a_page_in_another_language_shows_nothing_new() {
+        const EN: &str = "- button \"English\" [ref=r1]\n- button \"Deutsch\" [ref=r2]\n\
+            - button \"Save\" [ref=r3]";
+        const DE: &str = "- button \"English\" [ref=r1]\n- button \"Deutsch\" [ref=r2]\n\
+            - button \"Sichern\" [ref=r3]";
+        let url = "https://b.test/a";
+        let speaks = |share: &ExploreShare, tab: usize, lang: &str| {
+            share.saw_links(tab, url, &serde_json::json!({ "lang": lang }));
+        };
+        for presser in [true, false] {
+            let share = started();
+            share.presses(1, presser);
+            speaks(&share, 1, "en");
+            show(&share, 1, url, EN);
+            assert_eq!(leads(&share), ["Controls: button \"Save\""]);
+            let of_main = share.with(|ledger| ledger.languages("en")).flatten();
+            let of_main = of_main.map(|lead| lead.controls);
+            assert_eq!(of_main, Some(vec!["button \"Deutsch\"".to_owned()]));
+            press(&share, 1, "r2");
+            speaks(&share, 1, "de-DE");
+            show(&share, 1, url, DE);
+            // What an agent did stays, since nobody puts it back.
+            let news: &[&str] = match presser {
+                true => &[],
+                false => &["button \"Deutsch\" > Controls: button \"Sichern\""],
+            };
+            assert_eq!(leads(&share), news);
+            assert_eq!(share.other_language(1), presser.then(|| "en".to_owned()));
+            assert_eq!(share.other_language(2), None);
+            assert_eq!(share.ref_of_language(1, "en").as_deref(), Some("r1"));
+            // Pressed once is enough for a scan.
+            assert_eq!(share.with(|ledger| ledger.languages("en")).flatten(), None);
+            speaks(&share, 1, "en");
+            assert_eq!(share.other_language(1), None);
+        }
+        let share = started();
+        share.presses(1, true);
+        speaks(&share, 1, "en");
+        show(&share, 1, url, EN);
+        press(&share, 1, "r2");
+        speaks(&share, 1, "de");
+        share.keep_language(1);
+        assert_eq!(
+            (share.language(), share.other_language(1)),
+            ("de".to_owned(), None)
+        );
+        show(&share, 1, url, DE);
+        assert!(leads(&share).concat().contains("Sichern"));
+        // What the last presser of a scan sees is no news.
+        share.hush(1, true);
+        show(&share, 1, url, "- button \"New\" [ref=r9]");
+        assert!(leads(&share).is_empty());
+    }
+
+    #[test]
+    fn the_same_controls_under_new_names_are_no_new_ones() {
+        let page = |names: &[&str]| -> &'static str {
+            let lines = names.iter().enumerate();
+            let lines = lines.map(|(n, name)| format!("- button \"{name}\" [ref=r{n}]"));
+            lines.collect::<Vec<_>>().join("\n").leak()
+        };
+        const EN: [&str; 10] = [
+            "Home", "Orders", "Teams", "Files", "Notes", "Plans", "Print", "Search", "Help", "DE",
+        ];
+        const DE: [&str; 10] = [
+            "Start",
+            "Auftr\u{e4}ge",
+            "Gruppen",
+            "Dateien",
+            "Notizen",
+            "Pl\u{e4}ne",
+            "Drucken",
+            "Suche",
+            "Hilfe",
+            "EN",
+        ];
+        let url = "https://b.test/a";
+        for (then, new) in [(&DE[..], 0), (&DE[..9], 9)] {
+            let share = started();
+            show(&share, 1, url, page(&EN));
+            press(&share, 1, "r9");
+            share.open_leads(false);
+            show(&share, 1, url, page(then));
+            let open = share.open_leads(false).into_iter();
+            assert_eq!(open.map(|lead| lead.controls.len()).sum::<usize>(), new);
+        }
+    }
+
+    #[test]
+    fn another_part_of_a_page_with_the_same_kinds_of_fields_is_another_one() {
+        const PROFILE: [&str; 7] = ["Name", "Born", "Phone", "Title", "Team", "Room", "Hint"];
+        const BILLING: [&str; 7] = ["Holder", "Street", "Town", "Zip", "Land", "Tax", "Note"];
+        let page = |strip: &str, fields: &[&str]| -> &'static str {
+            let strip = ["Me", "Money", "More"].map(|name| format!("{strip} \"{name}\""));
+            let fields = fields.iter().map(|name| format!("textbox \"{name}\""));
+            let lines = strip.into_iter().chain(fields).enumerate();
+            let lines = lines.map(|(n, label)| format!("- {label} [ref=r{n}]"));
+            lines.collect::<Vec<_>>().join("\n").leak()
+        };
+        // The nodes: those of the strip and those of the fields.
+        let nodes = |strip: &str, fields: &str| {
+            let node = |n: usize| {
+                serde_json::json!([
+                    format!("r{n}"),
+                    format!("{}{n}", if n < 3 { strip } else { fields })
+                ])
+            };
+            serde_json::json!({ "nodes": (0..10).map(node).collect::<Vec<_>>() })
+        };
+        let url = "https://b.test/me";
+        for (strip, then, same) in [
+            // Other fields under the same strip, whatever switched them.
+            ("tab", nodes("a", "c"), false),
+            ("switch", nodes("a", "c"), false),
+            // A page can write the new names into the fields it has.
+            ("tab", nodes("a", "b"), false),
+            // The same ones in another language, in place or as another page.
+            ("switch", nodes("a", "b"), true),
+            ("switch", nodes("x", "y"), true),
+        ] {
+            let share = started();
+            let places = |share: &ExploreShare| -> Vec<Option<Place>> {
+                let guard = share.lock();
+                let refs = &guard.as_ref().unwrap().seen[&1].refs;
+                (3..10).map(|n| refs[&format!("r{n}")].1).collect()
+            };
+            share.saw_links(1, url, &nodes("a", "b"));
+            show(&share, 1, url, page(strip, &PROFILE));
+            let before = places(&share);
+            press(&share, 1, "r1");
+            share.saw_links(1, url, &then);
+            show(&share, 1, url, page(strip, &BILLING));
+            assert_eq!(places(&share) == before, same, "{strip} {then}");
+        }
+    }
+
+    #[test]
+    fn a_gesture_that_brings_nothing_on_some_pages_is_given_up() {
+        let (hold, wake) = ("hold \"0\"", "wake \"0\"");
+        let mut ledger = ExploreLedger::new();
+        for page in ["a", "b", "c", "d", "e", "g", "h", "i"] {
+            assert!(!ledger.gives_up_gesture(page, hold));
+            ledger.tried_gesture(page, hold, false);
+            ledger.tried_gesture(page, wake, page == "b");
+        }
+        assert!(ledger.gives_up_gesture("f", hold) && !ledger.gives_up_gesture("e", hold));
+        assert!(!ledger.gives_up_gesture("f", wake));
+    }
+
+    #[test]
+    fn the_screens_that_a_menu_shows_at_one_address_are_told_apart() {
+        const MENU: &str = "- button \"Stock\" [ref=r1]\n- button \"Orders\" [ref=r2]\n\
+            - button \"Rooms\" [ref=r3]\n- button \"Log out\" [ref=r4]";
+        const STOCK: &str = "- button \"Stock\" [ref=r1]\n- button \"Orders\" [ref=r2]\n\
+            - button \"Rooms\" [ref=r3]\n- button \"Log out\" [ref=r4]\n\
+            - button \"Find stock\" [ref=r5]\n- button \"New item\" [ref=r6]\n\
+            - button \"As a file\" [ref=r7]";
+        const ORDERS: &str = "- button \"Stock\" [ref=r1]\n- button \"Orders\" [ref=r2]\n\
+            - button \"Rooms\" [ref=r3]\n- button \"Log out\" [ref=r4]\n\
+            - button \"Today\" [ref=r8]\n- button \"This week\" [ref=r9]\n\
+            - button \"Print list\" [ref=r10]";
+        let share = started();
+        let url = "https://b.test/app";
+        let page = page_key(url).unwrap();
+        show(&share, 1, url, MENU);
+        let looks = |share: &ExploreShare| share.with(|ledger| ledger.screens_of(&page)).unwrap();
+        assert_eq!(looks(&share).len(), 1);
+        press_calling(&share, 1, "r1", &["GET https://b.test/stock".to_owned()]);
+        show(&share, 1, url, STOCK);
+        press_calling(
+            &share,
+            1,
+            "r5",
+            &["GET https://b.test/stock/find".to_owned()],
+        );
+        press(&share, 1, "r6");
+        press_calling(&share, 1, "r2", &["GET https://b.test/orders".to_owned()]);
+        show(&share, 1, url, ORDERS);
+        let told: Vec<_> = looks(&share)
+            .into_iter()
+            .map(|look| {
+                (
+                    look.entry,
+                    look.closed,
+                    look.left,
+                    look.silent,
+                    look.calls.len(),
+                )
+            })
+            .collect();
+        let button = |name: &str| format!("button \"{name}\"");
+        let silent = vec![button("New item")];
+        assert_eq!(
+            told,
+            [
+                (None, false, 0, Vec::new(), 0),
+                (Some(button("Stock")), false, 1, silent, 2),
+                (Some(button("Orders")), false, 3, Vec::new(), 1),
+                (Some(button("Rooms")), true, 1, Vec::new(), 0),
+            ]
+        );
+        let on = |name: &str| {
+            let screen = share.with(|ledger| ledger.screen_of(&page, &button(name)));
+            screen.flatten()
+        };
+        assert_eq!(on("Print list"), Some(button("Orders")));
+        assert_eq!(on("Stock"), Some(button("Stock")));
+    }
+
+    /// The outline of an application with a menu and one screen of it. `n` numbers its nodes.
+    fn screen_of_app(name: &str, field: &str, n: usize, menu: usize) -> String {
+        let entries = ["Stock", "Orders", "Rooms"].iter().enumerate();
+        let entries =
+            entries.map(|(at, name)| format!("- button \"{name}\" [ref=r9{}]\n", menu + at));
+        format!(
+            "{}- heading \"{name}\"\n- textbox \"{field}\" [ref=r{n}0]\n- button \"Print\" \
+             [ref=r{n}1]\n- button \"New\" [ref=r{n}2]\n- table\n  - row\n    - button \"Edit\" \
+             [ref=r{n}3]\n  - row\n    - button \"Edit\" [ref=r{n}4]",
+            entries.collect::<String>()
+        )
+    }
+
+    #[test]
+    fn the_same_buttons_on_two_screens_at_one_address_are_two() {
+        let url = "https://b.test/app";
+        let page = page_key(url).unwrap();
+        // The menu stays, or a press draws all of the page anew.
+        for anew in [false, true] {
+            let menu = |n: usize| if anew { 10 * n } else { 0 };
+            let share = started();
+            let show = |tree: &str| {
+                let labels = label_in(Box::leak(tree.to_owned().into_boxed_str()));
+                share.annotate(1, url, tree, labels);
+            };
+            let shown = |r: &str| {
+                let guard = share.lock();
+                let seen = &guard.as_ref().unwrap().seen[&1];
+                seen.refs[r].0.clone()
+            };
+            // A screen that is there from the start can have such buttons as well.
+            let start = screen_of_app("Start", "Search all", 0, 0);
+            let rest = start.find("- button \"Print").unwrap();
+            show(if anew { &start[..rest] } else { &start });
+            press(&share, 1, "r90");
+            show(&screen_of_app("Stock", "Article", 1, menu(1)));
+            let [print, new, edit] = ["r11", "r12", "r14"].map(shown);
+            press(&share, 1, "r12");
+            press(&share, 1, &format!("r9{}", menu(1) + 1));
+            // The outline of a press holds only what is in view, and the whole page comes behind it.
+            let orders = screen_of_app("Orders", "Customer", 2, menu(2));
+            show(&orders[..orders.find("- table").unwrap()]);
+            show(&orders);
+            let others = ["r21", "r22", "r24"].map(shown);
+            for (here, there) in [&print, &new, &edit].into_iter().zip(&others) {
+                assert_ne!(here, there, "{anew}");
+                let plain = explore_ledger::without_count;
+                assert_eq!(plain(here), plain(there));
+            }
+            assert_eq!(explore_ledger::numbered(&others[2]), "button \"Edit\" #2");
+            // Nobody pressed the one of this screen, and the menu is the same.
+            let open: Vec<String> = leads(&share);
+            let open = open.join("\n");
+            assert!(open.contains(&others[1]), "{open}");
+            assert_eq!(shown(&format!("r9{}", menu(2))), "button \"Stock\"");
+            // Drawn anew by one of its own buttons it is the same screen.
+            press(&share, 1, "r21");
+            show(&screen_of_app("Orders", "Customer", 3, menu(2)));
+            assert_eq!(["r31", "r32", "r34"].map(shown), others);
+            // And back on the first one they have their first names.
+            press(&share, 1, &format!("r9{}", menu(2)));
+            show(&screen_of_app("Stock", "Article", 4, menu(4)));
+            assert_eq!(["r41", "r42", "r44"].map(shown), [print, new, edit]);
+            let on = |label: &str| {
+                share
+                    .with(|ledger| ledger.screen_of(&page, label))
+                    .flatten()
+            };
+            assert_eq!(on(&others[1]).as_deref(), Some("button \"Orders\""));
+            assert!(share.claim_move(1, url).is_none());
+            show(&screen_of_app("Start", "Search all", 5, 50));
+            assert_eq!(shown("r52"), "button \"New\"");
+        }
+    }
+
+    #[test]
+    fn an_editor_where_each_press_adds_a_part_is_one_screen() {
+        let url = "https://b.test/editor";
+        let share = started();
+        let mut tree = "- button \"Text\" [ref=r1]\n- button \"Choice\" [ref=r2]\n\
+            - button \"Scale\" [ref=r3]\n- heading \"Questions\"\n- textbox \"Title\" [ref=r4]"
+            .to_owned();
+        let show = |tree: &str| {
+            let labels = label_in(Box::leak(tree.to_owned().into_boxed_str()));
+            share.annotate(1, url, tree, labels);
+        };
+        show(&tree);
+        for (n, kind) in ["Text", "Choice", "Scale"].iter().enumerate() {
+            press(&share, 1, &format!("r{}", n + 1));
+            let at = 10 * (n + 1);
+            tree += &format!(
+                "\n- heading \"{kind}\"\n- textbox \"What the {kind} asks\" [ref=r{at}]\n\
+                 - button \"Move up\" [ref=r{}]\n- button \"Compare\" [ref=r{}]",
+                at + 1,
+                at + 2
+            );
+            show(&tree);
+        }
+        let labels = share.with(|ledger| ledger.labels()).unwrap().remove(0).1;
+        let signed = |label: &&String| explore_ledger::without_count(label) != *label;
+        let signed: Vec<&String> = labels.iter().filter(signed).collect();
+        assert!(
+            signed.iter().all(|label| label.ends_with('\'')),
+            "{signed:?}"
+        );
+    }
+
+    #[test]
+    fn a_field_gets_the_code_that_the_site_gave_for_it() {
+        let share = started();
+        let answer = r#"{"orders":[{"orderNo":"AB-10477"}],"seat":"12A","ticketCode":"TK-9931","at":"2031"}"#;
+        share.with(|ledger| ledger.note_codes(answer));
+        for (label, value) in [
+            ("textbox \"Order number\"", Some("AB-10477")),
+            ("textbox \"Your ticket\"", Some("TK-9931")),
+            ("textbox \"Reference\"", Some("TK-9931")),
+            (
+                "textbox \"\u{c608}\u{c57d}\u{bc88}\u{d638}\"",
+                Some("TK-9931"),
+            ),
+            ("textbox \"Number of seats\"", None),
+            ("textbox \"Postal code\"", None),
+            ("textbox \"Order amount\"", None),
+            ("textbox \"Name\"", None),
+            ("spinbutton \"Order number\"", None),
+            ("textbox \"Password\"", None),
+        ] {
+            let found = share.with(|ledger| ledger.known_value(label)).flatten();
+            assert_eq!(found.as_deref(), value, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_a_message_goes_into_the_field_that_asks_for_it() {
+        let share = started();
+        let known = |label: &str| share.with(|ledger| ledger.known_value(label)).flatten();
+        share.with(|ledger| ledger.note_codes(r#"{"code":"2000","count":48213,"smsCode":482913}"#));
+        let code = "textbox \"Code from the message\"";
+        assert_eq!(known(code).as_deref(), Some("482913"));
+        assert_eq!(known("textbox \"Order number\""), None);
+        // One that has the shape of a code comes first.
+        share.with(|ledger| ledger.note_codes(r#"{"accessCode":"QX-20471"}"#));
+        share.with(|ledger| ledger.note_codes(r#"{"code":"4822"}"#));
+        assert_eq!(known(code).as_deref(), Some("QX-20471"));
+    }
+
+    #[test]
+    fn a_form_that_looks_something_up_is_open_again_when_the_site_gave_a_code() {
+        const FORM: &str =
+            "- form\n  - textbox \"Booking code\" [ref=r1]\n  - button \"Find\" [ref=r2]";
+        for (refused, code, again) in [
+            (
+                true,
+                r#"{"booking":{"code":"QX-20471"},"at":"2031-01-01"}"#,
+                1,
+            ),
+            (true, r#"{"ok":true,"note":"QX is gone"}"#, 0),
+            (false, r#"{"code":"QX-20471"}"#, 0),
+        ] {
+            let share = started();
+            show(&share, 1, "https://b.test/find", FORM);
+            let send = |text: &str| {
+                assert_eq!(unsent(&share, "find").len(), 1);
+                fill(&share, 1, "r1", text);
+                let (held, _) = share.claim(1, "r2").unwrap();
+                let body = format!(r#"{{"code":"{text}"}}"#);
+                let mut call = called("POST https://b.test/api/find", Some(&body));
+                call.refused = refused;
+                share.record(&held, Outcome::Pressed, &[call]);
+                assert_eq!(unsent(&share, "find").len(), 0);
+            };
+            send("rever test");
+            share.with(|ledger| ledger.note_codes(code));
+            let pages = share.with(|ledger| ledger.reopen_lookups()).unwrap();
+            assert_eq!(pages.len(), again);
+            let value = share
+                .with(|ledger| ledger.known_value("textbox \"Booking code\""))
+                .flatten();
+            assert_eq!(value.is_some(), code.contains("20471"));
+            // Once: the site can know nothing of that code either.
+            match again {
+                0 => assert_eq!(unsent(&share, "find").len(), 0),
+                _ => send("QX-20471"),
+            }
+            let more = share.with(|ledger| ledger.reopen_lookups());
+            assert_eq!(more, Some(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn a_number_that_an_agent_made_up_is_tried_again_with_a_real_one() {
+        const FORM: &str =
+            "- form\n  - textbox \"Order number\" [ref=r1]\n  - button \"Find\" [ref=r2]";
+        for (answer, again) in [
+            (
+                r#"{"orderNumber":48213,"orderAmount":99000}"#,
+                Some("48213"),
+            ),
+            (
+                r#"{"order_no":"20310501-0000123"}"#,
+                Some("20310501-0000123"),
+            ),
+            (
+                r#"{"orderDate":"2031-05-01","orderCount":48213,"number":7}"#,
+                None,
+            ),
+        ] {
+            let share = started();
+            show(&share, 1, "https://b.test/find", FORM);
+            fill(&share, 1, "r1", "1000001");
+            let (held, _) = share.claim(1, "r2").unwrap();
+            let sent = Some(r#"{"number":"1000001"}"#);
+            let mut call = called("POST https://b.test/api/find", sent);
+            call.refused = true;
+            // The page asks for the time by itself.
+            let own = called("GET https://b.test/api/time", None);
+            share.record(&held, Outcome::Pressed, &[call, own]);
+            share.with(|ledger| ledger.note_codes(answer));
+            let pages = share.with(|ledger| ledger.reopen_lookups()).unwrap();
+            assert_eq!(pages.len(), usize::from(again.is_some()), "{answer}");
+            let known = |ledger: &mut ExploreLedger| ledger.known_value("textbox \"Order number\"");
+            assert_eq!(share.with(known).flatten().as_deref(), again);
+        }
+    }
+
+    #[test]
+    fn another_choice_of_a_group_that_was_used_is_known() {
+        const PAGE: &str = "- main\n  - radio \"Small\" [ref=r1]\n  - radio \"Large\" [ref=r2]\n  \
+            - button \"Red\" [ref=r3]\n  - button \"Blue\" [ref=r4]\n  - button \"Green\" [ref=r5]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        let key = page_key("https://b.test/a").unwrap();
+        let other = |label: &str| {
+            let known = |ledger: &mut ExploreLedger| ledger.is_other_choice(&key, label);
+            share.with(known).unwrap()
+        };
+        let press = |r: &str, call: &str| {
+            let (held, _) = share.claim(1, r).unwrap();
+            share.record(&held, Outcome::Pressed, &[called(call, None)]);
+        };
+        assert!(!other("radio \"Large\"") && !other("button \"Green\""));
+        press("r1", "POST https://b.test/size");
+        press("r3", "POST https://b.test/color");
+        assert!(other("radio \"Large\"") && !other("button \"Green\""));
+        press("r4", "POST https://b.test/color");
+        assert!(other("button \"Green\""));
+        assert!(!other("button \"Gone\""));
+    }
+
+    #[test]
+    fn a_form_that_called_nothing_of_its_own_is_open_for_an_agent() {
+        const FORM: &str = "- form\n  - textbox \"Sum\" [ref=r1]\n  - button \"Go on\" [ref=r2]";
+        const LOOSE: &str = "- textbox \"Sum\" [ref=r1]\n- button \"Go on\" [ref=r2]";
+        for page in [FORM, LOOSE] {
+            // The page asks for the time by itself, or the call has what was typed.
+            for (body, left) in [(None, 1), (Some(r#"{"sum":"rever test"}"#), 0)] {
+                let share = started();
+                show(&share, 1, "https://b.test/a", page);
+                let key = page_key("https://b.test/a").unwrap();
+                let forms = share.with(|ledger| ledger.unsent(&key, false)).unwrap();
+                fill(&share, 1, "r1", "rever test");
+                let (held, _) = share.claim(1, "r2").unwrap();
+                let call = called("POST https://b.test/api/time", body);
+                share.record(&held, Outcome::Pressed, &[call]);
+                share.with(|ledger| ledger.note_said(&key, &forms[0], "Enter the code first"));
+                let open = leads(&share)
+                    .iter()
+                    .filter(|lead| lead.contains("Form"))
+                    .count();
+                assert_eq!(open, left, "{page} {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_undone_is_nobodys_and_the_report_names_it() {
+        const PAGE: &str = "- button \"Drop\" [ref=r1]\n- alertdialog \"Drop it?\"\n  \
+            - textbox \"Name of the project\" [ref=r2]\n  - button \"Keep\" [ref=r3]\n  \
+            - button \"Drop it\" [ref=r4]\n- button \"Print\" [ref=r5]";
+        let url = "http://127.0.0.1:8101/project";
+        let share = started();
+        // Also on a practice site.
+        share.with(|ledger| ledger.lift_sends(true));
+        let says = "Drop it? This cannot be undone. Keep Drop it";
+        let last = ["r2", "r3", "r4"].map(|r| serde_json::json!([r, says, true]));
+        share.saw_links(1, url, &serde_json::json!({ "last": last }));
+        show(&share, 1, url, PAGE);
+        let refused = ["r1", "r2", "r3", "r4", "r5"].map(|r| share.is_for_good(1, r) == Some(true));
+        assert_eq!(refused, [false, true, false, true, false]);
+        assert_eq!(share.way_out(1), Some(Some("r3".to_owned())));
+        assert_eq!(share.way_out(2), None);
+        // Neither the walk nor an agent gets any of it.
+        let page = page_key(url).unwrap();
+        let forms = share.with(|ledger| ledger.unsent(&page, false)).unwrap();
+        assert!(forms.is_empty(), "{forms:?}");
+        let open: Vec<String> = leads(&share);
+        assert_eq!(open, ["Controls: button \"Drop\", button \"Print\""]);
+        press(&share, 1, "r1");
+        share.declined(1);
+        let left = share.with(|ledger| ledger.not_pressed(false)).unwrap();
+        let alone = left.iter().filter(|(.., why)| *why == Unpressed::ForGood);
+        let alone: Vec<&str> = alone.map(|(_, label, _)| label.as_str()).collect();
+        assert_eq!(alone, ["button \"Drop\"", "button \"Drop it\""]);
+        // The layer is gone, and the page shows no such part any more.
+        share.saw_links(1, url, &serde_json::json!({}));
+        show(
+            &share,
+            1,
+            url,
+            "- button \"Drop\" [ref=r1]\n- button \"Print\" [ref=r5]",
+        );
+        assert_eq!(share.way_out(1), None);
+    }
+
+    #[test]
+    fn the_button_that_does_the_act_is_no_way_out_whatever_it_begins_with() {
+        const PAGE: &str = "- alertdialog \"Reset\"\n  - button \"그대로 진행\" [ref=r1]\n  \
+            - button \"취소\" [ref=r2]";
+        let url = "http://127.0.0.1:8101/settings";
+        for (says, out) in [
+            (
+                "초기화하면 되돌릴 수 없습니다. 그대로 진행 취소",
+                Some("r2"),
+            ),
+            // Cancel is what the layer is about, so nothing in it leaves it for sure.
+            ("주문 취소는 되돌릴 수 없습니다. 그대로 진행 취소", None),
+        ] {
+            let share = started();
+            let last = ["r1", "r2"].map(|r| serde_json::json!([r, says, true]));
+            share.saw_links(1, url, &serde_json::json!({ "last": last }));
+            show(&share, 1, url, PAGE);
+            assert_eq!(share.is_for_good(1, "r1"), Some(true), "{says}");
+            assert_eq!(share.way_out(1), Some(out.map(str::to_owned)), "{says}");
+        }
+    }
+
+    #[test]
+    fn the_button_that_led_to_a_layer_nobody_confirms_is_left_alone() {
+        let url = "http://127.0.0.1:8101/project";
+        let share = started();
+        show(
+            &share,
+            1,
+            url,
+            "- button \"Drop\" [ref=r1]\n- button \"Print\" [ref=r2]",
+        );
+        press(&share, 1, "r2");
+        press(&share, 1, "r1");
+        let says = "Drop it? This cannot be undone. Keep Drop";
+        let last = ["r3", "r4"].map(|r| serde_json::json!([r, says, true]));
+        share.saw_links(1, url, &serde_json::json!({ "last": last }));
+        show(
+            &share,
+            1,
+            url,
+            "- button \"Drop\" [ref=r1]\n- button \"Print\" [ref=r2]\n\
+             - dialog \"Drop it?\"\n  - button \"Keep\" [ref=r3]\n  - button \"Drop\" [ref=r4]",
+        );
+        press(&share, 1, "r3");
+        let left = share.with(|ledger| ledger.not_pressed(false)).unwrap();
+        let left: Vec<(&str, Unpressed)> = left
+            .iter()
+            .map(|(_, label, why)| (&**label, *why))
+            .collect();
+        assert_eq!(left, [("button \"Drop\"", Unpressed::ForGood)]);
+    }
+
+    #[test]
+    fn two_buttons_of_one_name_are_two_outside_of_a_list() {
+        const PAGE: &str = "- heading \"Team\"\n- button \"Edit\" [ref=r1]\n- heading \"Mail\"\n\
+            - button \"Edit\" [ref=r2]\n- button \"Edit\" [ref=r3]\n- list\n  - listitem\n    \
+            - button \"Open\" [ref=r4]\n  - listitem\n    - button \"Open\" [ref=r5]";
+        let url = "https://b.test/a";
+        for (calls, others) in [(["team", "mail"], 1), (["team", "team"], 0)] {
+            let share = started();
+            show(&share, 1, url, PAGE);
+            let open = share.open_leads(false).into_iter();
+            let open: Vec<String> = open.flat_map(|lead| lead.controls).collect();
+            let edit = "button \"Edit\"";
+            let all = [
+                edit,
+                &format!("{edit} '"),
+                &format!("{edit} ''"),
+                "button \"Open\"",
+            ];
+            assert_eq!(open, all);
+            for (label, call) in all.iter().zip(calls) {
+                let r = share.ref_shown(1, label).unwrap();
+                press_calling(&share, 1, &r, &[format!("GET https://b.test/api/{call}")]);
+            }
+            // The third one does what the first two did, when these did the same.
+            let page = page_key(url).unwrap();
+            let left = all[..3]
+                .iter()
+                .filter(|label| share.with(|ledger| ledger.repeats(&page, label)) == Some(false));
+            assert_eq!(left.count(), if others == 0 { 1 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn buttons_without_a_name_are_told_apart_by_their_pictures() {
+        const PAGE: &str = "- button [ref=r1]\n- button [ref=r2]\n- button [ref=r3]\n\
+            - button \"Save\" [ref=r4]";
+        let share = started();
+        let hints = [
+            ["r1", "icon-print"],
+            ["r2", "icon-share"],
+            ["r3", "icon-share"],
+            ["r4", "x"],
+        ];
+        let seen = serde_json::json!({ "hints": hints });
+        share.saw_links(1, "https://b.test/a", &seen);
+        show(&share, 1, "https://b.test/a", PAGE);
+        let open = share.open_leads(false).into_iter();
+        let controls: Vec<String> = open.flat_map(|lead| lead.controls).collect();
+        let named = [
+            "(icon-print)\"",
+            "(icon-share)\"",
+            "(icon-share)\" '",
+            "Save\"",
+        ];
+        assert_eq!(controls, named.map(|name| format!("button \"{name}")));
+        let share_button = share.ref_shown(1, "button \"(icon-share)\"");
+        assert_eq!(share_button.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn a_link_that_a_page_showed_is_told_once() {
+        let share = started();
+        let seen = serde_json::json!({
+            "links": [["https://b.test/get?id=1", "May", true], ["https://b.test/a", "A"], 7],
+            "forms": [["POST", "https://b.test/join"], 3],
+        });
+        share.saw_links(1, "https://b.test/list", &seen);
+        share.saw_links(1, "https://b.test/other", &seen);
+        let links = share.take_links();
+        let told: Vec<_> = links
+            .iter()
+            .map(|link| (&*link.page, &*link.url, link.download))
+            .collect();
+        let page = "https://b.test/list";
+        assert_eq!(
+            told,
+            [
+                (page, "https://b.test/get?id=1", true),
+                (page, "https://b.test/a", false)
+            ]
+        );
+        assert!(share.take_links().is_empty());
+        let join = ("POST".to_owned(), "https://b.test/join".to_owned());
+        assert_eq!(share.taken_forms(), HashSet::from([join]));
+    }
+
+    #[test]
+    fn no_worker_goes_to_an_address_that_ends_the_session() {
+        let share = started();
+        for on in [false, true] {
+            share.revisit(1, on);
+            let refused = share.claim_move(1, "https://b.test/account/logoff");
+            assert!(refused.is_some_and(|text| text.contains("ends the session")));
+        }
+    }
+
+    #[test]
+    fn a_link_without_an_address_is_pressed_and_sends_its_form() {
+        const PAGE: &str = "- link \"Load more\" [ref=r1] (no address)\n- link \"Home\" [ref=r2]\n\
+            - form \"New\"\n  - textbox \"Name\" [ref=r3]\n  - link \"Save\" [ref=r4] (no address)";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        fill(&share, 1, "r3", "Kim");
+        let call = called("POST https://b.test/api", Some("name=Kim"));
+        let (held, _) = share.claim(1, "r4").unwrap();
+        share.record(&held, Outcome::Pressed, std::slice::from_ref(&call));
+        assert_eq!(leads(&share), ["Controls: link \"Load more\""]);
+    }
+
+    /// The forms that a presser gets on `/page`, as `after > fields | choices | senders`.
+    fn unsent(share: &ExploreShare, page: &str) -> Vec<String> {
+        let page = page_key(&format!("https://b.test/{page}")).unwrap();
+        let forms = share.with(|ledger| ledger.unsent(&page, false)).unwrap();
+        let names = |labels: &[String]| -> String {
+            let names = labels.iter().map(|label| label.split('"').nth(1).unwrap());
+            names.collect::<Vec<_>>().join(" ")
+        };
+        let line = |form: &Unsent| {
+            let after = form.after.clone().unwrap_or_default();
+            let (fields, choices) = (names(&form.fields), names(&form.choices));
+            format!("{after}> {fields} | {choices} | {}", names(&form.senders))
+        };
+        forms.iter().map(line).collect()
+    }
+
+    #[test]
+    fn a_presser_gets_a_form_once_and_an_agent_what_it_did_not_send() {
+        const PAGE: &str = "- form \"New\"\n  - textbox \"Name\" [ref=r1]\n  - checkbox \"I agree\" [ref=r2]\n  \
+            - combobox \"Kind\" [ref=r3]\n  - button \"Help\" [ref=r4]\n  - button \"Save\" [ref=r5]\n  - button \"Cancel\" [ref=r6]\n\
+            - dialog \"Write\"\n  - textbox \"Text\" [ref=r7]\n  - button \"Send message\" [ref=r8]\n\
+            - form \"Sign in\"\n  - textbox \"User\" [ref=r9]\n  - textbox \"Password\" [ref=r10]\n  - button \"Go\" [ref=r11]\n\
+            - form \"Buy\"\n  - textbox \"Count\" [ref=r12]\n  - button \"Pay now\" [ref=r13]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        assert_eq!(unsent(&share, "a"), ["> Name | I agree Kind | Save Help"]);
+        assert_eq!(unsent(&share, "a"), [""; 0]);
+        // What nobody sent is told, but for the one that signs in.
+        let names = || {
+            let left = share
+                .with(|ledger| ledger.not_sent())
+                .unwrap_or_default()
+                .into_iter();
+            left.map(|(_, name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(),
+            [
+                "textbox \"Name\" > button \"Save\"",
+                "textbox \"Text\" > button \"Send message\"",
+                "textbox \"Count\" > button \"Pay now\""
+            ]
+        );
+        let sent = |share: &ExploreShare| !leads(share).iter().any(|lead| lead.contains("Name"));
+        // Nothing went out.
+        press_calling(&share, 1, "r4", &[]);
+        assert!(!sent(&share));
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        unsent(&share, "a");
+        fill(&share, 1, "r1", "rever test");
+        let call = called("POST https://b.test/api", Some(r#"{"name":"rever test"}"#));
+        let (held, _) = share.claim(1, "r5").unwrap();
+        share.record(&held, Outcome::Pressed, std::slice::from_ref(&call));
+        assert!(sent(&share));
+        // A write that carries nothing of it is its own too, unless the server refused it.
+        for refused in [true, false] {
+            let share = started();
+            show(&share, 1, "https://b.test/a", PAGE);
+            unsent(&share, "a");
+            fill(&share, 1, "r1", "rever test");
+            let call = Called {
+                refused,
+                ..called("PUT https://b.test/api", Some("{}"))
+            };
+            let (held, _) = share.claim(1, "r5").unwrap();
+            share.record(&held, Outcome::Pressed, std::slice::from_ref(&call));
+            assert_eq!(sent(&share), !refused);
+        }
+    }
+
+    #[test]
+    fn a_presser_gets_nothing_that_no_worker_may_send() {
+        const PAGE: &str = "- button \"Log out\" [ref=r1]\n- button \"Pay now\" [ref=r2]\n- button \"Delete team\" [ref=r3]\n\
+            - button \"Show\" [ref=r4]\n- form \"Order\"\n  - textbox \"Title\" [ref=r5]\n  - button \"Order now\" [ref=r6]\n\
+            - form \"Team\"\n  - textbox \"Name\" [ref=r7]\n  - button \"Delete team\" [ref=r8]\n\
+            - form \"Note\"\n  - textbox \"Name\" [ref=r9]\n  - button \"Save\" [ref=r10]";
+        // On another site what orders is held where it is sent, as it is for an agent.
+        for (own_site, controls, sends) in [
+            (
+                false,
+                &["Delete team", "Show"][..],
+                &["Order now", "Save"][..],
+            ),
+            // On the user's own site it presses what only opens something, and no form is its.
+            (true, &["Show"], &[]),
+        ] {
+            let share = started();
+            let opens = serde_json::json!({ "opens": ["r3", "r4"] });
+            share.saw_links(1, "https://b.test/a", &opens);
+            show(&share, 1, "https://b.test/a", PAGE);
+            let page = page_key("https://b.test/a").unwrap();
+            let open = share.with(|ledger| ledger.open_controls(Some(&page), own_site));
+            let open: Vec<String> = open
+                .unwrap()
+                .into_iter()
+                .flat_map(|lead| lead.controls)
+                .collect();
+            let named: Vec<&str> = open
+                .iter()
+                .map(|label| label.split('"').nth(1).unwrap())
+                .collect();
+            assert_eq!(named, controls, "{own_site}");
+            let forms = share.with(|ledger| ledger.unsent(&page, own_site)).unwrap();
+            let senders: Vec<String> = forms.into_iter().flat_map(|form| form.senders).collect();
+            let sends = sends.iter().map(|name| format!("button \"{name}\""));
+            assert_eq!(senders, sends.collect::<Vec<_>>(), "{own_site}");
+        }
+    }
+
+    #[test]
+    fn what_reaches_people_is_sent_only_with_a_yes_to_that() {
+        const PAGE: &str = "- button \"Send all\" [ref=r1]\n- button \"Show\" [ref=r2]\n\
+            - form \"Comment\"\n  - textbox \"Text\" [ref=r3]\n  - button \"Post comment\" [ref=r4]\n\
+            - form \"Note\"\n  - textbox \"To\" [ref=r5]\n  - button \"Send\" [ref=r6]\n\
+            - form\n  - textbox \"Your question\" [ref=r7]\n  - button \"Submit\" [ref=r8]";
+        let here = "http://127.0.0.1:8101/desk";
+        for (url, own_site, lifts, presses, sends) in [
+            (here, false, false, &["Show"][..], &[][..]),
+            (
+                here,
+                false,
+                true,
+                &["Send all", "Show"],
+                &["Post comment", "Send", "Submit"],
+            ),
+            ("https://b.test/desk", false, true, &["Show"], &[]),
+            // The user said yes to forms on their own site: an agent sends them.
+            ("https://b.test/desk", true, false, &[], &[]),
+        ] {
+            let share = started();
+            share.with(|ledger| ledger.lift_sends(lifts));
+            show(&share, 1, url, PAGE);
+            let page = page_key(url).unwrap();
+            let named = |labels: Vec<String>| -> Vec<String> {
+                let name = |label: &String| label.split('"').nth(1).unwrap().to_owned();
+                labels.iter().map(name).collect()
+            };
+            let forms = share.with(|ledger| ledger.unsent(&page, own_site)).unwrap();
+            let senders = forms.into_iter().flat_map(|form| form.senders);
+            assert_eq!(named(senders.collect()), sends, "{url} {own_site} {lifts}");
+            let open = share.with(|ledger| ledger.open_controls(Some(&page), own_site));
+            let open = open.into_iter().flatten().flat_map(|lead| lead.controls);
+            assert_eq!(named(open.collect()), presses, "{url} {own_site} {lifts}");
+            // The report names what the scan did not press.
+            let left = share.with(|ledger| ledger.not_pressed(own_site)).unwrap();
+            let never = left.iter().filter(|(.., why)| *why == Unpressed::Never);
+            let never = named(never.map(|(_, label, _)| label.clone()).collect());
+            let held = |name: &str| never.iter().any(|label| label == name);
+            assert_eq!(held("Send all"), !(lifts && url == here), "{never:?}");
+            assert_eq!(held("Send"), !(lifts && url == here), "{never:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_narrows_its_choices_is_no_form_for_an_agent() {
+        const PAGE: &str = "- button \"Owner\" [ref=r1]";
+        const OPEN: &str = "- button \"Owner\" [ref=r1]\n- dialog\n  - textbox \"Find a person\" [ref=r2]\n  \
+            - option \"Ann\" [ref=r3]\n  - option \"Bob\" [ref=r4]\n  - option \"Cho\" [ref=r5]";
+        let share = started();
+        for page in ["a", "b", "c", "d"] {
+            let url = format!("https://b.test/{page}");
+            show(&share, 1, &url, PAGE);
+            press_calling(&share, 1, "r1", &[]);
+            show(&share, 1, &url, OPEN);
+        }
+        let find = "button \"Owner\"> Find a person |  | ";
+        for (page, forms) in [("a", 1), ("b", 1), ("c", 1), ("d", 0)] {
+            assert_eq!(unsent(&share, page), vec![find; forms], "{page}");
+        }
+        let left = leads(&share);
+        assert!(
+            left.iter()
+                .any(|lead| lead.contains("option \"Ann\", option \"Bob\"")),
+            "{left:?}"
+        );
+        assert!(!left.iter().any(|lead| lead.contains("Cho")), "{left:?}");
+        assert!(!left.iter().any(|lead| lead.contains("Form")), "{left:?}");
+    }
+
+    #[test]
+    fn two_choices_of_a_list_that_a_press_opens_are_pressed() {
+        const PAGE: &str = "- combobox \"Kind\" [ref=r1]\n- option \"Own\" [ref=r2]";
+        const OPEN: &str = "- combobox \"Kind\" [ref=r1]\n- option \"Own\" [ref=r2]\n- listbox\n  - option \"Big\" [ref=r3]\n  \
+            - option \"Mid\" [ref=r4]\n  - option \"Small\" [ref=r5]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        press_calling(&share, 1, "r1", &[]);
+        show(&share, 1, "https://b.test/a", OPEN);
+        let left = leads(&share);
+        assert_eq!(
+            left,
+            ["combobox \"Kind\" > Controls: option \"Big\", option \"Mid\""]
+        );
+    }
+
+    #[test]
+    fn each_field_goes_with_the_button_behind_it() {
+        const PAGE: &str = "- button \"Menu\" [ref=r1]\n- textbox \"Name\" [ref=r2]\n- button \"Set\" [ref=r3]\n\
+            - textbox \"City\" [ref=r4]\n- spinbutton \"Count\" [ref=r5]\n- button \"Save\" [ref=r6]\n- textbox \"Look up\" [ref=r7]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        let groups = [
+            "> Name |  | Set",
+            "> City Count |  | Save",
+            "> Look up |  | ",
+        ];
+        assert_eq!(unsent(&share, "a"), groups);
+        fill(&share, 1, "r2", "rever test");
+        let call = called("POST https://b.test/api", Some("name=rever+test"));
+        let (held, _) = share.claim(1, "r3").unwrap();
+        share.record(&held, Outcome::Pressed, std::slice::from_ref(&call));
+        let left = leads(&share);
+        assert!(!left.iter().any(|lead| lead.contains("Name")), "{left:?}");
+        assert!(left.iter().any(|lead| lead.contains("City")), "{left:?}");
+        // A button that does something without the field is one of its own.
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        press_calling(&share, 1, "r3", &["GET https://b.test/api".to_owned()]);
+        assert_eq!(unsent(&share, "a")[0], "> Name |  | ");
+    }
+
+    #[test]
+    fn a_text_that_says_save_sends_a_form_and_fields_without_a_button_are_left_to_the_presser() {
+        const PAGE: &str = "- form \"New\"\n  - textbox \"Name\" [ref=r1]\n  - generic \"Save it\" [ref=r2]\n\
+            - form \"Filter\"\n  - textbox \"City\" [ref=r3]\n  - Date \"From\" [ref=r4]\n  - button \"Clear\" [ref=r5]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        assert_eq!(
+            unsent(&share, "a"),
+            ["> Name |  | Save it", "> City From |  | "]
+        );
+        let left = leads(&share);
+        assert!(left.iter().any(|lead| lead.contains("Name")), "{left:?}");
+        assert!(!left.iter().any(|lead| lead.contains("City")), "{left:?}");
+    }
+
+    #[test]
+    fn fields_without_a_form_go_with_the_button_behind_them() {
+        const PAGE: &str = "- button \"Menu\" [ref=r1]\n- textbox \"Name\" [ref=r2]\n- button \"Add\" [ref=r3]\n\
+            - button \"One\" [ref=r4]";
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        assert_eq!(unsent(&share, "a"), ["> Name |  | Add One"]);
+        fill(&share, 1, "r2", "rever test");
+        // The page did not take it, so an agent goes.
+        assert!(leads(&share).iter().any(|lead| lead.contains("Name")));
+        let share = started();
+        show(&share, 1, "https://b.test/a", PAGE);
+        unsent(&share, "a");
+        fill(&share, 1, "r2", "rever test");
+        let call = called("POST https://b.test/api", Some("name=rever+test"));
+        let (held, _) = share.claim(1, "r3").unwrap();
+        share.record(&held, Outcome::Pressed, std::slice::from_ref(&call));
+        assert!(!leads(&share).iter().any(|lead| lead.contains("Name")));
+    }
+
+    #[test]
+    fn pages_of_two_items_are_one_kind_and_two_screens_are_not() {
+        let share = started();
+        let page = |name: &str| format!("https://b.test/{name}");
+        for (name, tree) in [
+            (
+                "coin/EUR",
+                "- button \"Buy EUR\" [ref=r1]\n- button \"Chart of EUR\" [ref=r2]\n- textbox \"Amount\" [ref=r3]\n- link \"EUR news\" [ref=r4]",
+            ),
+            (
+                "coin/JPY",
+                "- button \"Buy JPY\" [ref=r1]\n- button \"Chart of JPY\" [ref=r2]\n- textbox \"Amount\" [ref=r3]",
+            ),
+            (
+                "coin/rules",
+                "- button \"Print\" [ref=r1]\n- button \"Send to a friend\" [ref=r2]\n- textbox \"Question\" [ref=r3]",
+            ),
+            ("coin/CHF", "- button \"Buy CHF\" [ref=r1]"),
+            ("coin/SEK", "- button \"Buy SEK\" [ref=r1]"),
+        ] {
+            show(&share, 1, &page(name), tree);
+        }
+        let same = |a: &str, b: &str| {
+            let key = |name: &str| page_key(&page(name)).unwrap();
+            share.with(|ledger| ledger.same_kind(&key(a), &key(b)))
+        };
+        assert_eq!(same("coin/EUR", "coin/JPY"), Some(true));
+        assert_eq!(same("coin/EUR", "coin/rules"), Some(false));
+        // One button says too little.
+        assert_eq!(same("coin/CHF", "coin/SEK"), Some(false));
+    }
+
+    #[test]
+    fn a_short_row_of_buttons_is_no_list() {
+        const BAR: &str = "- toolbar \"\"\n  - button \"Reload\" [ref=r1]\n  \
+            - button \"Sort\" [ref=r2]\n  - button \"Filter\" [ref=r3]\n  \
+            - button \"Export\" [ref=r4]";
+        let share = started();
+        show(&share, 1, "https://b.test/trees", BAR);
+        let call = ["GET https://b.test/api/trees".to_owned()];
+        for r in ["r1", "r2", "r3"] {
+            press_calling(&share, 1, r, &call);
+        }
+        let page = page_key("https://b.test/trees").unwrap();
+        let repeats = share.with(|ledger| ledger.repeats(&page, "button \"Export\""));
+        assert_eq!(repeats, Some(false));
+    }
+
+    #[test]
+    fn what_nobody_pressed_is_named_with_the_reason() {
+        const PAGE: &str = "- button \"Log out\" [ref=r1]\n- button \"Undo\" [ref=r2]\n\
+            - button \"Share\" [ref=r3]\n- form \"New\"\n  - textbox \"Name\" [ref=r4]\n  \
+            - button \"Save\" [ref=r5]\n- link \"Home\" [ref=r6]";
+        let share = started();
+        for url in ["https://b.test/a", "https://b.test/b"] {
+            show(&share, 1, url, PAGE);
+        }
+        press(&share, 1, "r3");
+        show(
+            &share,
+            1,
+            "https://b.test/a",
+            "- button \"Delete\" [ref=r1]",
+        );
+        press(&share, 1, "r1");
+        show(&share, 1, "https://b.test/a", "- button \"Yes\" [ref=r1]");
+        let left = share.with(|ledger| ledger.not_pressed(false)).unwrap();
+        let on = |label: &str, why| ("https://b.test/a".to_owned(), label.to_owned(), why);
+        assert_eq!(
+            left,
+            [
+                on("button \"Log out\"", Unpressed::Never),
+                on("button \"Undo\"", Unpressed::Left),
+                on("button \"Yes\"", Unpressed::Question)
+            ]
+        );
     }
 
     const TRANSFER: &str = "- form \"Transfer\"\n  - textbox \"To\" [ref=r1]\n  \
@@ -1268,6 +3503,60 @@ mod tests {
     }
 
     #[test]
+    fn a_button_of_every_page_is_pressed_on_each_when_it_does_another_thing() {
+        const PAGE: &str =
+            "- navigation\n  - button \"Alerts\" [ref=r1]\n- button \"Export\" [ref=r2]";
+        for (names, open) in [
+            (["orders", "teams"], vec!["button \"Export\""]),
+            (["all", "all"], Vec::new()),
+        ] {
+            let share = started();
+            for page in ["a", "b", "c"] {
+                show(&share, 1, &format!("https://b.test/{page}"), PAGE);
+            }
+            for (page, name) in ["a", "b"].iter().zip(names) {
+                show(&share, 1, &format!("https://b.test/{page}"), PAGE);
+                press_calling(
+                    &share,
+                    1,
+                    "r2",
+                    &[format!("GET https://b.test/api/{name}/export")],
+                );
+            }
+            press(&share, 1, "r1");
+            let page = page_key("https://b.test/c").unwrap();
+            let leads = share.with(|ledger| ledger.open_controls(Some(&page), false));
+            let left: Vec<String> = leads
+                .unwrap()
+                .into_iter()
+                .flat_map(|lead| lead.controls)
+                .collect();
+            assert_eq!(left, open);
+        }
+    }
+
+    #[test]
+    fn the_same_fields_are_filled_in_on_each_page_when_they_save_another_thing() {
+        const PAGE: &str = "- form\n  - textbox \"Name\" [ref=r1]\n  - button \"Save\" [ref=r2]";
+        for (differ, forms) in [(true, 1), (false, 0)] {
+            let share = started();
+            for page in ["orders", "teams", "files"] {
+                let url = format!("https://b.test/{page}");
+                show(&share, 1, &url, PAGE);
+                assert_eq!(unsent(&share, page).len(), 1);
+                fill(&share, 1, "r1", "rever test");
+                let what = if differ { page } else { "names" };
+                let (held, _) = share.claim(1, "r2").unwrap();
+                let body = Some(r#"{"name":"rever test"}"#);
+                let call = called(&format!("POST https://b.test/api/{what}"), body);
+                share.record(&held, Outcome::Pressed, &[call]);
+            }
+            show(&share, 1, "https://b.test/notes", PAGE);
+            assert_eq!(unsent(&share, "notes").len(), forms, "{differ}");
+        }
+    }
+
+    #[test]
     fn rows_that_differ_in_their_number_are_one_control() {
         let share = started();
         show(
@@ -1278,7 +3567,11 @@ mod tests {
              - button \"Edit\" [ref=r3]\n- button \"Edit\" [ref=r4]",
         );
         press(&share, 1, "r4");
-        assert_eq!(leads(&share), ["Controls: button \"Open 1001\""]);
+        // The two buttons `Edit` stand in no list.
+        assert_eq!(
+            leads(&share),
+            ["Controls: button \"Open 1001\", button \"Edit\""]
+        );
     }
 
     #[test]

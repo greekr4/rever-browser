@@ -12,9 +12,11 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rever_core::traffic::{StoredRequest, joined_headers};
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_scope::own_send::{Admitted, admit_raw, raw_block};
 use rever_tools_api::caller::is_scans;
+use rever_tools_api::sent::SentLog;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef, ToolRegistry};
 use rever_tools_api::utils::{ToolResult, err, ok};
 use serde_json::{Value, json};
@@ -222,10 +224,16 @@ fn reply_complete(reply: &[u8], head_only: bool) -> bool {
     if status.is_none_or(|status| matches!(status, 204 | 304 | 100..=199)) {
         return true;
     }
-    let length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+    let header = |wanted: &str| {
+        let mut named = lines.clone().filter_map(|line| line.split_once(':'));
+        let found = named.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+        found.map(|(_, value)| value.trim())
+    };
+    // It never ends: its first events are enough.
+    if header("content-type").is_some_and(|kind| kind.starts_with(crate::send::EVENTS)) {
+        return reply.len() > head_end + 4;
+    }
+    let length = header("content-length").and_then(|value| value.parse::<usize>().ok());
     length.is_some_and(|length| reply.len() >= head_end + 4 + length)
 }
 
@@ -402,7 +410,7 @@ impl Tool for RawHttp {
         )
     }
 
-    fn call<'a>(&'a self, _ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
+    fn call<'a>(&'a self, ctx: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let Some(host) = args["host"].as_str().map(str::to_owned) else {
                 return err("host is required");
@@ -453,21 +461,56 @@ impl Tool for RawHttp {
                 return err("no response (connection made, nothing returned before timeout)");
             }
             let parsed = parse_raw_response(&result);
-            let headers: serde_json::Map<String, Value> = parsed
+            // A line for each, in their order: an answer that signs in can set two cookies.
+            let headers: Vec<String> = parsed
                 .headers
                 .iter()
-                .map(|(name, value)| (name.clone(), json!(value)))
+                .map(|(name, value)| format!("{name}: {value}"))
                 .collect();
             let body_bytes = parsed.body.chars().count();
-            ok(pretty(&json!({
-                "sent": payload.split("\r\n").next().unwrap_or_default(),
-                "statusLine": parsed.status_line,
-                "status": parsed.status,
-                "headers": headers,
-                "bodyPreview": parsed.body.chars().take(1200).collect::<String>(),
-                "bodyBytes": body_bytes,
-            })))
+            let kept_as = ctx.state::<SentLog>().keep(sent_row(&url, &bytes, &parsed));
+            let mut answer = json!({});
+            if let Some(id) = kept_as {
+                answer["requestId"] = json!(id);
+            }
+            answer["sent"] = json!(payload.split("\r\n").next().unwrap_or_default());
+            answer["statusLine"] = json!(parsed.status_line);
+            answer["status"] = json!(parsed.status);
+            answer["headers"] = json!(headers);
+            answer["bodyPreview"] = json!(parsed.body.chars().take(1200).collect::<String>());
+            answer["bodyBytes"] = json!(body_bytes);
+            ok(pretty(&answer))
         })
+    }
+}
+
+/// The raw request `sent` to `origin` (`http://host:port/`) and its answer as the capture
+/// would have them. What came in one byte a letter is read as UTF-8 where it is that.
+fn sent_row(origin: &str, sent: &[u8], answer: &RawResponse) -> StoredRequest {
+    let text = String::from_utf8_lossy(sent);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.split("\r\n");
+    let mut line = lines.next().unwrap_or_default().split(' ');
+    let (method, target) = (line.next().unwrap_or_default(), line.next().unwrap_or("/"));
+    let header = |line: &str| {
+        let (name, value) = line.split_once(':')?;
+        Some((name.trim().to_owned(), value.trim().to_owned()))
+    };
+    let bytes: Vec<u8> = answer.body.chars().map(|c| c as u8).collect();
+    let answered = String::from_utf8(bytes).unwrap_or_else(|_| answer.body.clone());
+    StoredRequest {
+        url: if target.starts_with('/') {
+            format!("{}{target}", origin.trim_end_matches('/'))
+        } else {
+            target.to_owned()
+        },
+        method: method.to_ascii_uppercase(),
+        request_headers: Some(lines.filter_map(header).collect()),
+        request_post_data: (!body.is_empty()).then(|| body.to_owned()),
+        status: Some(answer.status),
+        response_headers: Some(joined_headers(answer.headers.iter().cloned())),
+        response_body: Some(answered),
+        ..StoredRequest::default()
     }
 }
 
@@ -533,6 +576,30 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_request_is_kept_as_the_capture_would_have_it() {
+        let sent = "POST /notes/2 HTTP/1.1\r\nHost: a\r\nCookie: s=1\r\n\r\nx=메모";
+        let answer =
+            "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-A: 1\r\nSet-Cookie: b=2\r\n\r\n남의 메모";
+        let answer = parse_raw_response(answer.as_bytes());
+        let row = sent_row("http://127.0.0.1:81/", sent.as_bytes(), &answer);
+        assert_eq!(
+            (&*row.method, &*row.url),
+            ("POST", "http://127.0.0.1:81/notes/2")
+        );
+        assert_eq!(row.request_headers.unwrap()["Cookie"], "s=1");
+        assert_eq!(row.request_post_data.as_deref(), Some("x=메모"));
+        assert_eq!(
+            (row.status, row.response_body.as_deref()),
+            (Some(200), Some("남의 메모"))
+        );
+        let headers = row.response_headers.unwrap();
+        assert_eq!(
+            (&*headers["x-a"], &*headers["set-cookie"]),
+            ("1", "a=1\nb=2")
+        );
+    }
+
+    #[test]
     fn splits_status_line_headers_and_body() {
         let raw =
             b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nno";
@@ -544,6 +611,35 @@ mod tests {
             Some(&("content-type".to_owned(), "text/html".to_owned()))
         );
         assert_eq!(parsed.body, "no");
+    }
+
+    #[tokio::test]
+    async fn the_answer_of_the_tool_has_every_header_line_in_its_order() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 2048]);
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nVary: Origin\r\n\
+                Set-Cookie: csrf=2\r\nVary: Cookie\r\nContent-Length: 0\r\n\r\n",
+            );
+        });
+        let args = json!({ "host": "127.0.0.1", "port": port });
+        let answer = RawHttp.call(&ToolContext::for_tests(), args).await;
+        let rever_tools_api::utils::Content::Text { text } = &answer.content[0];
+        let answer: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            answer["headers"],
+            json!([
+                "set-cookie: sid=1; Path=/",
+                "vary: Origin",
+                "set-cookie: csrf=2",
+                "vary: Cookie",
+                "content-length: 0",
+            ]),
+            "{text}"
+        );
     }
 
     #[test]

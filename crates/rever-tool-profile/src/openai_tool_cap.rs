@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn reverse_plus_34_browse_only_146_cuts_list_endpoints_and_registered_tail() {
+    fn reverse_plus_34_browse_only_144_cuts_list_endpoints_and_registered_tail() {
         let order = registration_order();
         assert_eq!(order.len(), 177);
         let browse_only: Vec<&str> = advertised_names(ToolProfile::Browse, [])
@@ -182,15 +182,15 @@ mod tests {
             .into_iter()
             .chain(browse_only)
             .collect();
-        // Six more than the 146 below: run_steps, browser_insert_text,
-        // wait_for_request, browser_hand_off, browser_wait_for_user and
-        // clear_site_data, which the frozen TypeScript order lacks.
-        assert_eq!(allowed.len(), 152);
+        // Seven more than the 144 below: run_steps, browser_insert_text,
+        // wait_for_request, browser_hand_off, browser_wait_for_user,
+        // clear_site_data and finding_update, which the frozen TypeScript order lacks.
+        assert_eq!(allowed.len(), 151);
         let filtered: Vec<String> = order
             .into_iter()
             .filter(|name| allowed.contains(name.as_str()))
             .collect();
-        assert_eq!(filtered.len(), 146);
+        assert_eq!(filtered.len(), 144);
         assert_eq!(
             filtered.last().map(String::as_str),
             Some("tool_profile_set")
@@ -203,8 +203,6 @@ mod tests {
                 "dialog_inject_override",
                 "dialog_clear_history",
                 "list_endpoints",
-                "detect_antibot_vm",
-                "graphql_introspect",
                 "protobuf_decode",
                 "list_wasm",
                 "wasm_decompile",

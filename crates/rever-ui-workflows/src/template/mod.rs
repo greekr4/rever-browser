@@ -5,6 +5,7 @@
 
 pub mod template_editor;
 
+use rever_ui_kit::i18n::Lang;
 use serde_json::Value;
 
 use crate::core::registry::{WorkflowAction, WorkflowKind};
@@ -26,7 +27,7 @@ fn create() -> Workflow {
 }
 
 /// "Use": the body goes to the chat input, unless it is blank.
-fn action(workflow: &Workflow) -> Result<WorkflowAction, String> {
+fn action(workflow: &Workflow, _: Lang) -> Result<WorkflowAction, String> {
     let body = match workflow.data.get("body") {
         Some(Value::String(body)) => body.clone(),
         // The component calls `.trim()` on whatever is there.
@@ -89,7 +90,7 @@ mod tests {
 
     #[test]
     fn use_sends_body_to_chat_input() {
-        let action = action(&with_body(json!("  Summarise the traffic.\n")));
+        let action = action(&with_body(json!("  Summarise the traffic.\n")), Lang::En);
         // 다듬지 않은 본문 그대로다.
         assert!(matches!(
             action,
@@ -101,7 +102,10 @@ mod tests {
     fn does_not_send_whitespace_only_body() {
         for body in ["", "   ", "\n\t", "\u{feff}"] {
             assert!(
-                matches!(action(&with_body(json!(body))), Ok(WorkflowAction::Done)),
+                matches!(
+                    action(&with_body(json!(body)), Lang::En),
+                    Ok(WorkflowAction::Done)
+                ),
                 "{body:?}"
             );
         }
@@ -113,7 +117,7 @@ mod tests {
             data: json!({}),
             ..create()
         };
-        assert!(action(&missing).is_err());
-        assert!(action(&with_body(json!(5))).is_err());
+        assert!(action(&missing, Lang::En).is_err());
+        assert!(action(&with_body(json!(5)), Lang::En).is_err());
     }
 }

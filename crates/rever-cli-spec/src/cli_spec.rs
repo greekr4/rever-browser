@@ -14,9 +14,9 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 use rever_core::call_kind::CallKind;
-use rever_core::endpoint_path::id_ending;
+use rever_core::endpoint_path::{id_ending, is_area, is_document, names_a_program, program_ending};
 use rever_core::secret_scan::is_sign_in_key;
-use rever_core::traffic::asks_for_a_file;
+use rever_core::traffic::{asks_for_a_file, file_ending};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -35,6 +35,17 @@ pub enum CliEffect {
     Read,
     Write,
     Unknown,
+}
+
+impl CliEffect {
+    /// The locale key of its name.
+    pub fn text_key(self) -> &'static str {
+        match self {
+            Self::Read => "effect.read",
+            Self::Write => "effect.write",
+            Self::Unknown => "effect.unknown",
+        }
+    }
 }
 
 impl fmt::Display for CliEffect {
@@ -1177,7 +1188,8 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
     let mut offset = 0;
     pathname
         .split('/')
-        .map(|seg| {
+        .enumerate()
+        .map(|(at, seg)| {
             let end = offset + seg.len();
             offset = end + 1;
             let member = !members.is_empty()
@@ -1189,7 +1201,7 @@ fn templify(pathname: &str, origin: &str, members: &BTreeSet<&str>) -> String {
                 .strip_prefix('{')
                 .and_then(|rest| rest.split_once('}'))
                 .map(|(_, ext)| ext);
-            let suffix = held.or_else(|| id_ending(seg));
+            let suffix = held.or_else(|| id_ending(seg).filter(|_| !is_area(at, seg)));
             if !member && suffix.is_none() {
                 return seg.to_owned();
             }
@@ -1296,10 +1308,19 @@ fn file_type(seg: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether a path segment is a code: a few capital letters and nothing else, as a currency,
+/// a country or an airport has one.
+pub fn is_code(seg: &str) -> bool {
+    (2..=12).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_uppercase())
+}
+
 /// Whether a path segment, without its [`file_type`], reads as a value and not a resource
-/// name: it holds a digit, joins two or more words with `-` or `_`, or is [`LONG_VALUE`]
-/// bytes or more. A version (`v1`) is none.
+/// name: it holds a digit, joins two or more words with `-` or `_`, is a [code](is_code) or
+/// is [`LONG_VALUE`] bytes or more. A version (`v1`) is none.
 pub fn looks_like_value(seg: &str) -> bool {
+    if names_a_program(seg) {
+        return false;
+    }
     let seg = &seg[..seg.len() - file_type(seg).len()];
     let version = seg
         .strip_prefix(['v', 'V'])
@@ -1311,13 +1332,21 @@ pub fn looks_like_value(seg: &str) -> bool {
                 .filter(|word| !word.is_empty())
                 .count()
                 >= 2
+            || is_code(seg)
             || seg.len() >= LONG_VALUE)
 }
 
-/// A value strong enough to join a slot alone: it holds a digit or is [`LONG_VALUE`]
-/// bytes or more (`tool20` joins `/tools/{id0}`, `current-user` does not).
+/// A value strong enough to join a slot alone: it holds a digit, is a code or is
+/// [`LONG_VALUE`] bytes or more (`tool20` joins `/tools/{id0}`, `current-user` does not).
 fn joins_alone(seg: &str) -> bool {
-    looks_like_value(seg) && (seg.bytes().any(|b| b.is_ascii_digit()) || seg.len() >= LONG_VALUE)
+    let strong = |b: u8| b.is_ascii_digit();
+    looks_like_value(seg)
+        && (seg.bytes().any(strong) || seg.len() >= LONG_VALUE || names_a_code(seg))
+}
+
+/// [`is_code`] of a segment without its [`file_type`].
+fn names_a_code(seg: &str) -> bool {
+    is_code(&seg[..seg.len() - file_type(seg).len()])
 }
 
 /// What a slot keeps behind its name: `.json` of `{id0}.json`. None for no slot.
@@ -1332,9 +1361,30 @@ fn slot_ending(seg: &str) -> Option<&str> {
 /// there [looks like a value](looks_like_value) fold, and a row whose value [joins
 /// alone](joins_alone) folds beside a slot already there. What stands after the value stays
 /// (`{}.json`): the ending of such a slot, the one all siblings share, or a
-/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) folds only with one of
-/// its path that has a shape. The result depends on the set of rows only, not on their order.
+/// [`file_type`]. A row without a shape ([`fold_shape`]: GET only) folds with one of its path
+/// that has a shape, and by a [code](is_code) where a sibling has a slot: a write under
+/// `/coins/EUR` beside the reads of `/coins/{id0}`. The result depends on the set of rows only,
+/// not on their order.
 pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+    // An ending that all addresses of a site share is that of its programs, whatever it is.
+    let mut endings: BTreeMap<&str, (usize, BTreeMap<&str, usize>)> = BTreeMap::new();
+    for (group, path, _) in rows {
+        let (all, by_ending) = endings.entry(site_of(group)).or_default();
+        *all += 1;
+        let last = path.rsplit('/').next().unwrap_or_default();
+        let ending = file_ending(last).strip_prefix('.');
+        if let Some(ending) = ending.filter(|ending| !is_document(ending)) {
+            *by_ending.entry(ending).or_default() += 1;
+        }
+    }
+    let is_program = |group: &str, seg: &str| {
+        program_ending(seg).is_some_and(|ending| {
+            endings.get(site_of(group)).is_some_and(|(all, by_ending)| {
+                let with = by_ending.get(ending).copied().unwrap_or(0);
+                *all > VALUE_SIBLINGS && 10 * with >= 9 * all
+            })
+        })
+    };
     // Without the names of the slots, an id and a value that folded are the same.
     let unnamed = |path: &str| {
         let slot =
@@ -1357,10 +1407,13 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
                 .collect();
             let distinct: Vec<_> = distinct.into_iter().collect();
             let mut folds: BTreeMap<(&str, &str), String> = BTreeMap::new();
-            for (row, fold) in distinct.iter().zip(fold_one(&distinct)) {
+            for (row, fold) in distinct.iter().zip(fold_one(&distinct, &is_program)) {
                 if let Some(path) = fold {
                     folds.entry((row.0, row.1)).or_insert(path);
                 }
+            }
+            if folds.is_empty() {
+                folds = fold_codes(&distinct);
             }
             let rows = rows.iter().zip(&paths);
             rows.map(|(row, path)| folds.get(&(row.0, path.as_str())).cloned())
@@ -1380,8 +1433,45 @@ pub fn fold_values(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     paths.map(|(path, folded)| folded.then_some(path)).collect()
 }
 
-/// [`fold_values`] for one value segment of each path.
-fn fold_one(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
+/// The site in the group of a row, which has the method before it.
+fn site_of(group: &str) -> &str {
+    group.split_once(' ').map_or("", |(_, site)| site)
+}
+
+/// [`fold_values`] for one [code](is_code) of each path, where the site has a slot already by
+/// what stands before it. The method says nothing here.
+fn fold_codes<'a>(
+    rows: &[(&'a str, &'a str, Option<&'a str>)],
+) -> BTreeMap<(&'a str, &'a str), String> {
+    let mut slots: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (group, path, _) in rows {
+        for (at, _) in path.match_indices("/{") {
+            slots.insert((site_of(group), &path[..at]));
+        }
+    }
+    let mut folds = BTreeMap::new();
+    for &(group, path, _) in rows {
+        // The first segment is no value.
+        for (at, _) in path.match_indices('/').skip(1) {
+            let rest = &path[at + 1..];
+            let seg = &rest[..rest.find('/').unwrap_or(rest.len())];
+            if names_a_code(seg) && slots.contains(&(site_of(group), &path[..at])) {
+                let after = &rest[seg.len()..];
+                let fold = format!("{}/{{}}{}{after}", &path[..at], file_type(seg));
+                folds.insert((group, path), fold);
+                break;
+            }
+        }
+    }
+    folds
+}
+
+/// [`fold_values`] for one value segment of each path. `is_program` says whether the last one of
+/// a group is a program of its site.
+fn fold_one(
+    rows: &[(&str, &str, Option<&str>)],
+    is_program: &dyn Fn(&str, &str) -> bool,
+) -> Vec<Option<String>> {
     // Each row's candidate families: (group, shape, segment index, path with `*` there),
     // and the ending of the slot the row holds there already.
     type Key<'a> = (&'a str, &'a str, usize, String);
@@ -1429,6 +1519,9 @@ fn fold_one(rows: &[(&str, &str, Option<&str>)]) -> Vec<Option<String>> {
     rows.iter()
         .map(|row| {
             let mut segs: Vec<&str> = row.1.split('/').collect();
+            if segs.last().is_some_and(|last| is_program(row.0, last)) {
+                return None;
+            }
             let qualifies = |key: &Key| {
                 let (values, slots) = &counts[key];
                 values.len() >= VALUE_SIBLINGS || (!slots.is_empty() && joins_alone(segs[key.2]))
@@ -4797,6 +4890,32 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_and_a_number_before_the_ending_of_a_program_is_its_name() {
+        // Sealed answers all look the same.
+        let sealed = r#"{"iv":"a","data":"b"}"#;
+        let paths_of = |names: &[&str]| {
+            let urls: Vec<String> = names
+                .iter()
+                .map(|name| format!("https://t.test/x/acct/{name}"))
+                .collect();
+            let calls: Vec<(&str, &str)> = urls.iter().map(|url| (url.as_str(), sealed)).collect();
+            compiled_paths(&calls).len()
+        };
+        for ending in ["act", "do", "jsp", "php", "aspx"] {
+            let names = ["ABC1010", "ABC1125", "ABC1340"].map(|name| format!("{name}.{ending}"));
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            assert_eq!(paths_of(&names), 3, "{ending}");
+        }
+        // An ending that nobody knows, and that all calls of the site have.
+        assert_eq!(paths_of(&["A-1.xyz", "A-2.xyz", "A-3.xyz", "B-1.xyz"]), 4);
+        // Digits alone are an id, and so is the name of a document.
+        assert_eq!(paths_of(&["1010.act", "1125.act", "1340.act"]), 1);
+        assert_eq!(paths_of(&["ABC1010.json", "ABC1125.json"]), 1);
+        assert!(names_a_program("ABC1010.act") && !names_a_program("12.act"));
+        assert!(!names_a_program("ABC1010.json") && !names_a_program("act"));
+    }
+
+    #[test]
     fn a_query_key_that_copies_a_path_parameter_is_no_flag() {
         let data = compile(&[
             call(
@@ -5434,6 +5553,42 @@ mod tests {
     }
 
     #[test]
+    fn codes_of_capital_letters_are_values() {
+        let coin = r#"{"code":"EUR","rate":1.5}"#;
+        let parts = r#"[{"at":"x","rate":1.5}]"#;
+        let codes = ["EUR", "JPY", "CHF"];
+        let mut urls: Vec<(String, &str)> = codes
+            .iter()
+            .map(|code| (format!("https://t.test/api/coins/{code}"), coin))
+            .collect();
+        urls.extend(codes.map(|code| (format!("https://t.test/api/coins/{code}/parts"), parts)));
+        // A word beside them stays, also with the same answer.
+        urls.push(("https://t.test/api/coins/latest".to_owned(), coin));
+        let calls: Vec<(&str, &str)> = urls.iter().map(|(url, body)| (&**url, *body)).collect();
+        assert_eq!(
+            compiled_paths(&calls),
+            [
+                "/api/coins/latest",
+                "/api/coins/{id0}",
+                "/api/coins/{id0}/parts"
+            ]
+        );
+        // The write says nothing of its own answer, so the reads beside it do.
+        let write = |path: &str| post(path, &format!("https://t.test/api{path}"), "{}");
+        let mut calls: Vec<CapturedCall> = calls
+            .iter()
+            .map(|(url, body)| tool_call(url, url, body))
+            .collect();
+        calls.push(write("/coins/JPY/watch"));
+        calls.push(write("/banks/JPY/watch"));
+        let data = compile(&calls);
+        let written = data.commands.iter().filter(|c| c.method == "POST");
+        let mut written: Vec<&str> = written.map(|c| c.path.as_str()).collect();
+        written.sort_unstable();
+        assert_eq!(written, ["/api/banks/JPY/watch", "/api/coins/{id0}/watch"]);
+    }
+
+    #[test]
     fn trivial_shapes_never_fold() {
         for body in [
             r#"{"success":true}"#,
@@ -5584,6 +5739,16 @@ mod tests {
         calls[2].status = Some(200);
         calls[6].url = "https://t.example/items/v2/events".into();
         assert_eq!(compile(&calls).commands.len(), 7);
+    }
+
+    #[test]
+    fn capital_letters_with_a_number_are_the_name_of_an_item() {
+        for seg in ["QX204", "ABC1234567890", "KIT-1", "2031-32", "2024-01-15"] {
+            assert!(id_ending(seg).is_some(), "{seg}");
+        }
+        for seg in ["RS256", "SHA256", "ISO4217", "AB12", "MAIN", "v204"] {
+            assert!(id_ending(seg).is_none(), "{seg}");
+        }
     }
 
     #[test]

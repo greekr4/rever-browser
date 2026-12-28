@@ -18,6 +18,7 @@ use gpui::{
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
     Window, div, fill, point, prelude::*, px, relative, rgba, size,
 };
+use rever_ui_kit::text_area::same_column;
 use rever_ui_kit::text_input as kit;
 use rever_ui_kit::text_input::Submitted;
 use unicode_segmentation::UnicodeSegmentation;
@@ -807,16 +808,11 @@ fn vertical_target(text: &str, cursor: usize, delta: isize) -> usize {
     else {
         return if delta < 0 { 0 } else { text.len() };
     };
-    let column = ranges
+    let before = ranges
         .get(line)
-        .and_then(|range| text.get(range.start..cursor))
-        .map_or(0, |before| before.chars().count());
+        .and_then(|range| text.get(range.start..cursor));
     let target_text = text.get(target.clone()).unwrap_or_default();
-    let in_line = target_text
-        .char_indices()
-        .nth(column)
-        .map_or(target_text.len(), |(index, _)| index);
-    target.start + in_line
+    target.start + same_column(before.unwrap_or_default(), target_text)
 }
 
 /// How a line's bytes split into [before, inside, after] the text the IME is composing.
@@ -940,6 +936,13 @@ mod tests {
         assert_eq!(vertical_target(text, 16, -1), 9);
         // "x|y" 에서 위로: 첫 줄의 1열.
         assert_eq!(vertical_target(text, 8, -1), 1);
+    }
+
+    #[test]
+    fn vertical_move_never_lands_inside_of_a_character() {
+        let text = "a\n🇰🇷b";
+        assert_eq!(vertical_target(text, 1, 1), 2 + "🇰🇷".len());
+        assert_eq!(vertical_target(text, 2 + "🇰🇷".len(), -1), 1);
     }
 
     #[test]

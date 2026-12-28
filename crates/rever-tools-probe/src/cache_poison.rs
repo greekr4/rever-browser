@@ -261,7 +261,7 @@ impl Tool for CachePoisonProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "cache_poison_probe",
-            "Confirm web cache poisoning via an unkeyed request header at a cacheable GET endpoint. OFFLINE it reads the captured response and reports whether it is cacheable by a shared cache (Cache-Control public/s-maxage, an Age header, an X-Cache/CF-Cache-Status HIT, a Via/CDN header) and whether an unkeyed request header (X-Forwarded-Host, X-Forwarded-Scheme, X-Forwarded-Proto, X-Host, X-Original-URL, X-Rewrite-URL) is reflected into the body or Location: a cacheable response that reflects one is a medium candidate. ACTIVE (gated to loopback / lab hosts) it sends the request with one unkeyed header set to an attacker marker plus a cache-buster query, checks the response reflects the marker and is cacheable, then sends a SECOND clean request with the same cache key: if that clean request serves the marker, a shared cache stored the poisoned response (high, vulnerable:true). When the endpoint is cacheable and the marker is reflected but the clean request does not serve it the result is that medium candidate and not a confirmed one. Two requests only, no sweeping. Dedupes by (endpoint, header) and returns a top-level `vulnerable` boolean. Checklist adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Confirm web cache poisoning by an unkeyed request header at a cacheable GET endpoint. Offline: a captured response that a shared cache may keep (Cache-Control public/s-maxage, Age, an X-Cache/CF-Cache-Status HIT, Via or a CDN header such as CF-Ray) and that reflects such a header (X-Forwarded-Host/-Scheme/-Proto, X-Host, X-Original-URL, X-Rewrite-URL) in the body or Location is a medium candidate. On loopback / lab hosts only, it sends the request with one such header set to a marker plus a cache-buster query, then a clean one with the same cache key: when the clean answer serves the marker, the cache stored it (high, `vulnerable` true). A marker that is only reflected is a candidate. Without one of those cache headers there is no finding at all: read active.clean.servedPoisoned. Two requests, no sweeping.",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured GET request whose response is cacheable or already reflects an unkeyed header (X-Forwarded-Host etc.)" },
@@ -454,6 +454,8 @@ mod tests {
         assert!(cache_signals(&pairs(&[("CF-Cache-Status", "hit")])).hit);
         assert!(cache_signals(&pairs(&[("Via", "1.1 varnish")])).via_cdn);
         assert!(cache_signals(&pairs(&[("CF-Ray", "abc")])).via_cdn);
+        // An agent leaves the tool out where its text names no header of the answer.
+        assert!(CachePoisonProbe.def().description.contains("CF-Ray"));
     }
 
     #[test]

@@ -365,7 +365,7 @@ tool!(
     RunSteps,
     ToolDef::new(
         "run_steps",
-        "Run several tool calls in ONE call: they run in order and stop at the first failure. Use it whenever you already know the next few actions (fill three fields and submit, open a page then read two things) instead of one call per action. Returns each step's status and output; the outputs share one answer, so a long one is cut. Element refs are renumbered by every action, so inside a batch address elements by CSS selector (browser_click_selector, browser_type_selector) or in browser_evaluate. A step's `saveAs` result is available to later steps as {{name}}. Steps that need the user's consent (intruder, state-changing replays, CLI writes) are refused here: call those tools directly.",
+        "Run several tool calls in ONE call, in order, up to the first failure. Use it whenever you already know the next few actions (fill three fields and submit, open a page then read two things). Returns each step's status and output; the outputs share one answer, so a long one is cut. Every action renumbers the refs, so inside a batch address elements by CSS selector (browser_click_selector, browser_type_selector) or in browser_evaluate. A step's `saveAs` result is available to later steps as {{name}}. Steps that need the user's consent (intruder, a replay that does not name the method GET or HEAD, CLI writes) are refused here: call those tools directly.",
         schema(
             json!({
                 "steps": {

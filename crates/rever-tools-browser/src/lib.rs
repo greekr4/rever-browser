@@ -61,8 +61,13 @@ pub mod gestures;
 pub mod handoff;
 pub mod human_input;
 pub mod insert_text;
+pub mod languages;
 pub mod markdown;
+pub mod no_way_back;
+pub mod other_gestures;
 mod page_wait;
+pub mod script_runs;
+pub mod test_files;
 pub mod ui_crawl;
 pub mod upload;
 pub mod wait;
@@ -75,6 +80,7 @@ pub fn register(registry: &mut ToolRegistry) {
     // Added in this build, after the TypeScript order.
     insert_text::register(registry);
     handoff::register(registry);
+    script_runs::register(registry);
 }
 
 pub(crate) fn done(result: Result<String, String>) -> ToolResult {
@@ -97,8 +103,8 @@ pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
-/// The optional `tab` argument, as zod's `z.number().int().optional()` lists it.
-pub(crate) fn tab_schema(description: &str) -> Value {
+/// An optional whole number, as zod's `z.number().int().optional()` lists it.
+pub(crate) fn int_schema(description: &str) -> Value {
     json!({
         "description": description,
         "type": "integer",
@@ -120,16 +126,6 @@ pub(crate) fn tab_ref_schema(description: &str) -> Value {
             { "type": "string", "pattern": "^t?[0-9]+$" },
         ],
     })
-}
-
-/// `Browser` addresses the one tab the agent works in, so a call that names
-/// another tab by index cannot be routed. Used by the interaction tools that
-/// still need `Browser::input`, which reaches only the active tab.
-pub(crate) fn no_tab(args: &Args) -> Result<(), String> {
-    match args.0.get("tab") {
-        Some(_) => Err(unsupported("driving a tab by index")),
-        None => Ok(()),
-    }
 }
 
 /// The selector gestures act in the selected tab only. A `tab` arg is refused, not
@@ -702,6 +698,8 @@ pub(crate) mod test_support {
         pub accepts_files: bool,
         /// No picker opens, so none takes the armed files.
         pub opens_no_picker: bool,
+        /// An engine with the fence, as the app's is.
+        pub holds_requests: bool,
         /// The upload that armed files last.
         pub armed: Mutex<Option<u64>>,
         /// What the engine reports and what the page is, each from a time on: ms after
@@ -908,6 +906,10 @@ pub(crate) mod test_support {
             Box::pin(async { Ok(vec![0x89, b'P', b'N', b'G']) })
         }
 
+        fn holds_fenced_requests(&self) -> bool {
+            self.holds_requests
+        }
+
         fn load_state(&self, _page: u64) -> Option<LoadState> {
             self.chapter().map(|(state, _)| state)
         }
@@ -1101,7 +1103,8 @@ mod tests {
             .defs()
             .into_iter()
             .filter(|def| {
-                !["browser_hand_off", "browser_wait_for_user"].contains(&def.name.as_str())
+                !["browser_hand_off", "browser_wait_for_user", "script_runs"]
+                    .contains(&def.name.as_str())
             })
             .collect();
         assert_eq!(defs.len(), expected.len());
@@ -1125,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn registers_29_tools_in_server_registration_order() {
+    fn registers_30_tools_in_server_registration_order() {
         let names: Vec<String> = registry().defs().into_iter().map(|def| def.name).collect();
         assert_eq!(names.first().map(String::as_str), Some("browser_navigate"));
         assert_eq!(names.get(24).map(String::as_str), Some("ui_crawl"));
@@ -1136,9 +1139,65 @@ mod tests {
             [
                 "browser_insert_text",
                 "browser_hand_off",
-                "browser_wait_for_user"
+                "browser_wait_for_user",
+                "script_runs"
             ]
         );
+    }
+
+    /// A `tab` in a schema is a promise: an agent with a tab of its own passes it on every
+    /// call that takes it.
+    #[tokio::test(start_paused = true)]
+    async fn every_tool_that_offers_a_tab_takes_it() {
+        let _scope = crate::test_support::SCOPE.lock().await;
+        let mut offers = Vec::new();
+        for def in registry().defs() {
+            let schema = &def.input_schema;
+            if schema["properties"].get("tab").is_none() {
+                continue;
+            }
+            let mut args = json!({ "tab": 1 });
+            for name in schema["required"].as_array().into_iter().flatten() {
+                let name = name.as_str().unwrap();
+                args[name] = match name {
+                    "ref" => "r1".into(),
+                    "url" => "https://a.test/".into(),
+                    "values" => json!(["x"]),
+                    "key" => "Escape".into(),
+                    "direction" => "back".into(),
+                    "action" => "select".into(),
+                    "text" | "expression" | "reason" => "1".into(),
+                    "tab" => continue,
+                    _ => panic!("{}: give a value for {name}", def.name),
+                };
+            }
+            let tabs = || {
+                let tab = |id| rever_tools_api::tool::TabInfo {
+                    id,
+                    active: id == 7,
+                    ..Default::default()
+                };
+                vec![tab(7), tab(8)]
+            };
+            let (_, ctx) = context(FakeBrowser {
+                tab_pages: vec![Arc::default(), Arc::new(FakeBrowser::new())],
+                tabs: Mutex::new(tabs()),
+                holds_requests: true,
+                ..FakeBrowser::new()
+            });
+            let find = |name: &str| registry().find(name).unwrap();
+            let snapshot = find("browser_snapshot");
+            call(snapshot.as_ref(), &ctx, json!({ "tab": 1 }))
+                .await
+                .unwrap();
+            let answer = call(find(&def.name).as_ref(), &ctx, args).await;
+            let said = answer.unwrap_or_else(|error| error);
+            for refused in ["driving a tab by index", SELECTED_TAB_ONLY] {
+                assert!(!said.contains(refused), "{}: {said}", def.name);
+            }
+            offers.push(def.name);
+        }
+        assert!(offers.len() > 10, "{offers:?}");
     }
 
     #[tokio::test]

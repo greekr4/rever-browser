@@ -933,7 +933,7 @@ impl RepeaterPanel {
                     // `{' '}` between the status and its text.
                     .child(format!(" {}", response.status_text))
                     .child(div().ml(px(10.0)).opacity(0.6).child(format!(
-                        "{}ms · {}",
+                        "{}ms {}",
                         response.time_ms,
                         format_bytes(response.body_byte_length)
                     )))
@@ -1037,6 +1037,16 @@ impl RepeaterPanel {
         let latest = store.history().first();
         // An empty error text shows nothing, as an empty string is falsy in the component.
         let error = store.error().filter(|error| !error.is_empty());
+        let error = match error {
+            // The store says it for an agent.
+            Some(_) if error == store.missing_body() => Some(lang.t("repeater.bodyMissing")),
+            error => error,
+        };
+        // A sentence for the usual cases: the error itself is what the library said.
+        let sentence = latest
+            .filter(|sent| sent.response.error.as_deref() == error)
+            .and_then(|sent| sent.response.error_key)
+            .map(|key| lang.t(key));
         let note = |opacity: f32, text: &'static str| {
             div()
                 .opacity(opacity)
@@ -1071,7 +1081,17 @@ impl RepeaterPanel {
                                 .font_family(MONO)
                                 .text_size(px(11.0))
                                 .line_height(px(LINE_HEIGHT))
-                                .child(lang.t("drawer.error").replace("{error}", error)),
+                                .map(|told| match sentence {
+                                    Some(sentence) => told.child(sentence).child(
+                                        div()
+                                            .debug_selector(|| "repeater-error-detail".into())
+                                            .opacity(0.6)
+                                            .child(error.to_owned()),
+                                    ),
+                                    None => {
+                                        told.child(lang.t("drawer.error").replace("{error}", error))
+                                    }
+                                }),
                         )
                     })
                     .when_some(latest.filter(|_| !loading), |area, latest| {
@@ -1499,6 +1519,7 @@ mod tests {
             body_byte_length: 11,
             time_ms: 42,
             error: None,
+            error_key: None,
             sent_from: None,
         }
     }
@@ -2290,6 +2311,18 @@ mod tests {
                 .panel
                 .read_with(stage.cx, |panel, _| panel.body_view.is_none())
         );
+    }
+
+    #[gpui::test]
+    fn a_usual_failure_has_a_sentence_before_what_the_library_said(cx: &mut TestAppContext) {
+        let failed = RepeaterResponse {
+            error: Some("error sending request for url (http://127.0.0.1:1/)".into()),
+            error_key: Some("client.failed.refused"),
+            ..RepeaterResponse::default()
+        };
+        let mut stage = open(cx, Ok(failed), true);
+        stage.click("repeater-send");
+        assert!(stage.shown("repeater-error-detail"));
     }
 
     #[gpui::test]

@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
+use rever_ui_kit::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,11 +40,16 @@ pub(crate) static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `JSON.parse(varsText)` when there is any text, else an empty object.
-pub(crate) fn parse_vars(vars_text: &str) -> Result<Value, String> {
+pub(crate) fn parse_vars(vars_text: &str, lang: Lang) -> Result<Value, String> {
     if js_trim(vars_text).is_empty() {
         return Ok(Value::Object(Default::default()));
     }
-    serde_json::from_str(vars_text).map_err(|_| "Variables are not valid JSON".to_owned())
+    serde_json::from_str(vars_text).map_err(|_| lang.t("workflow.varsNotJson").to_owned())
+}
+
+/// Why a step of `tool` does not run: its input is no JSON.
+pub(crate) fn not_json(tool: &str, lang: Lang) -> String {
+    lang.t("workflow.inputNotJson").replace("{tool}", tool)
 }
 
 /// `vars[key]`: `Ok(None)` is `undefined`, `Err` the TypeError of reading a property
@@ -110,20 +116,23 @@ fn substitute(text: &str, vars: &Value) -> Result<String, String> {
     }
 }
 
-fn resolve_list(nodes: &[PipeNode], vars: &Value) -> Result<Vec<ResolvedPipeNode>, String> {
+fn resolve_list(
+    nodes: &[PipeNode],
+    vars: &Value,
+    lang: Lang,
+) -> Result<Vec<ResolvedPipeNode>, String> {
     nodes
         .iter()
         .map(|node| match node {
             PipeNode::Tool { id, tool, input } => {
                 if tool.is_empty() {
-                    return Err("A step has no tool selected".to_owned());
+                    return Err(lang.t("workflow.noTool").to_owned());
                 }
                 let substituted = substitute(input, vars)?;
                 let input = if js_trim(&substituted).is_empty() {
                     Value::Object(Default::default())
                 } else {
-                    serde_json::from_str(&substituted)
-                        .map_err(|_| format!("Step \"{tool}\" input is not valid JSON"))?
+                    serde_json::from_str(&substituted).map_err(|_| not_json(tool, lang))?
                 };
                 Ok(ResolvedPipeNode::Tool {
                     id: id.clone(),
@@ -139,8 +148,8 @@ fn resolve_list(nodes: &[PipeNode], vars: &Value) -> Result<Vec<ResolvedPipeNode
             } => Ok(ResolvedPipeNode::If {
                 id: id.clone(),
                 cond: cond.clone(),
-                then: resolve_list(then, vars)?,
-                otherwise: resolve_list(otherwise, vars)?,
+                then: resolve_list(then, vars, lang)?,
+                otherwise: resolve_list(otherwise, vars, lang)?,
             }),
         })
         .collect()
@@ -149,9 +158,10 @@ fn resolve_list(nodes: &[PipeNode], vars: &Value) -> Result<Vec<ResolvedPipeNode
 pub fn resolve_pipeline(
     nodes: &[PipeNode],
     vars_text: &str,
+    lang: Lang,
 ) -> Result<Vec<ResolvedPipeNode>, String> {
-    let vars = parse_vars(vars_text)?;
-    resolve_list(nodes, &vars)
+    let vars = parse_vars(vars_text, lang)?;
+    resolve_list(nodes, &vars, lang)
 }
 
 #[cfg(test)]
@@ -159,6 +169,10 @@ mod tests {
     use super::*;
     use crate::pipeline::types::{CondOn, CondOp};
     use serde_json::json;
+
+    fn resolve_pipeline(nodes: &[PipeNode], vars: &str) -> Result<Vec<ResolvedPipeNode>, String> {
+        super::resolve_pipeline(nodes, vars, Lang::En)
+    }
 
     fn tool(id: &str, tool: &str, input: &str) -> PipeNode {
         PipeNode::Tool {

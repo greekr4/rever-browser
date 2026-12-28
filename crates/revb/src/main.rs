@@ -431,6 +431,10 @@ mod tests {
         // Rever refuses the cookie import to its own agents, so only outside ones learn it.
         assert!(outside.contains("import_browser_cookies"));
         assert!(!inside.contains("import_browser_cookies"));
+        // So it does with a call that closes a tab.
+        for closes in ["--action close", "--action finish"] {
+            assert!(outside.contains(closes) && !inside.contains(closes));
+        }
         for text in [&outside, &inside] {
             assert!(!text.contains("<!--"), "{text}");
             assert!(text.contains("## Work DOM first") && text.contains("## Commands"));

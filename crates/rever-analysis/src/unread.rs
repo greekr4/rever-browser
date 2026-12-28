@@ -912,10 +912,21 @@ fn is_address(text: &str) -> bool {
 /// The text of a string when it is a method or an address, the values of its query as
 /// `...`.
 fn method_or_path(text: &str) -> Option<String> {
-    if is_method(text) {
+    if is_method(text) || is_version(text) {
         return Some(text.to_owned());
     }
     path_part(text, &mut false).filter(|_| is_address(text))
+}
+
+/// Whether `text` is the version of an API, which stands in its addresses: `v3`, `v2.1`,
+/// `2031-01`. It says nothing about anybody.
+fn is_version(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let numbered = text.strip_prefix('v');
+    let numbered = numbered.is_some_and(|rest| rest.len() < 6 && rest.split('.').all(digits));
+    let mut dated = text.split('-').map(|part| (part.len(), digits(part)));
+    let month = [dated.next(), dated.next(), dated.next()];
+    numbered || month == [Some((4, true)), Some((2, true)), None]
 }
 
 /// `text`, a part of an address, with each id of its path as `:id` and each value of its
@@ -988,7 +999,7 @@ fn without_parts(text: &str, is_key: impl Fn(&str) -> bool) -> String {
 
 /// Whether the part `text` of a path is a key and no word: `aB3xK9q2LmN8pR4t`,
 /// `aB-cD_eF-gH_iJ`, `qwjzkxvbnmpl`.
-fn is_key(text: &str) -> bool {
+pub fn is_key(text: &str) -> bool {
     if is_unsaid(text) {
         return true;
     }
@@ -1048,7 +1059,7 @@ fn is_unsaid(text: &str) -> bool {
 
 /// Whether half of `text` or more is words somebody could say: `getMyT1T2List` is one of
 /// those, and the `xkqp` of a key is there by chance.
-fn is_mostly_words(text: &str) -> bool {
+pub(crate) fn is_mostly_words(text: &str) -> bool {
     static UNSAID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("(?i)[bcdfghjklmnpqrstvwxz]{4}|^[^aeiouy]+$").expect("constant pattern")
     });
@@ -1899,6 +1910,15 @@ load(`...
         ] {
             assert_eq!(without_values(script), script);
         }
+    }
+
+    #[test]
+    fn the_version_of_an_api_stays() {
+        let script = r#"T={ver:"v3",when:"2031-01",pin:"4711",day:"2031-01-15",v:"vera"}"#;
+        assert_eq!(
+            without_values(script),
+            r#"T={ver:"v3",when:"2031-01",pin:"...",day:"...",v:"..."}"#
+        );
     }
 
     #[test]

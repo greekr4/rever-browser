@@ -6,11 +6,9 @@
 //! close a modal) → repeat. The P1 fence makes it safe: mutating requests are
 //! captured and answered with a 204, never sent.
 //!
-//! The fence holds requests through `Fetch.enable`, and `Browser` cannot
-//! intercept requests. Clicking everything on a page without it would send what
-//! the fence exists to hold back, so the `ui_crawl` tool validates its arguments
-//! and then reports the interception as unsupported. The loop itself is
-//! [`crawl`], for an embedder that does hold the requests.
+//! Clicking everything on a page without the fence would send what it exists to
+//! hold back, so the `ui_crawl` tool refuses in an engine that does not hold
+//! requests (`Browser::holds_fenced_requests`).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -18,18 +16,20 @@ use std::time::Duration;
 
 use rever_analysis::triggered_requests::ActionWindows;
 use rever_scope::fence::{acquire_fence, fence_reason, release_fence};
-use rever_scope::scope::holds_writes;
+use rever_scope::scope::{holds_writes, scope_key};
 use rever_snapshot::snapshot::SnapshotOptions;
 use rever_tools_api::tool::{ToolContext, ToolDef, ToolRegistry, unsupported};
 use serde_json::json;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::browser::{TAB, scan_tab_refusal, webview_id};
 use crate::gestures::{
-    Settle, click_ref, navigate_history, page_url, snapshotter, wait_for_settle,
+    Settle, click_ref, click_ref_in, navigate_history_in, page_url_in, snapshotter_for,
+    wait_for_settle_in,
 };
 use crate::human_input::{HumanInput, Pointer};
-use crate::{js_number, js_space, lock, no_tab, now_ms, schema, tab_schema};
+use crate::{Tab, drive_target, int_schema, js_space, lock, now_ms, schema, tab_ref_schema};
 
 const ACTION_WINDOW_MS: u64 = 500;
 const DEFAULT_MAX_ELEMENTS: f64 = 40.0;
@@ -168,6 +168,8 @@ pub struct CrawlResult {
     pub start_url: String,
     pub elements: Vec<ElemResult>,
     pub endpoints: Vec<String>,
+    /// The page that ended the crawl, as its writes would really be sent.
+    pub left_for: Option<String>,
 }
 
 /// How many elements a crawl may click: `maxElements`, at least 1, at most the hard cap.
@@ -177,20 +179,27 @@ pub fn click_budget(max_elements: Option<f64>) -> usize {
         .clamp(1.0, HARD_MAX_ELEMENTS) as usize
 }
 
-/// Clicks every actionable element of the page once and maps each to the
-/// requests it fired.
+/// Clicks every actionable element of the page in `tab`, or in the selected tab, once and
+/// maps each to the requests it fired.
 ///
 /// Nothing here holds a request back. The caller must have mutating requests
 /// captured instead of sent (the fence) for as long as this runs.
-pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
+pub(crate) async fn crawl(ctx: &ToolContext, tab: Option<&Tab>, budget: usize) -> CrawlResult {
+    let browser = tab.map_or(&ctx.browser, |tab| &tab.browser);
+    let snapshotter = snapshotter_for(ctx, tab.map(|tab| tab.number));
+    let tab_id = match tab {
+        Some(tab) => webview_id(ctx, tab.key).await,
+        None => None,
+    };
+    let settled = || wait_for_settle_in(ctx, Settle::default(), tab_id);
     let mut visited: HashSet<String> = HashSet::new();
     let mut result = CrawlResult::default();
     let deadline = Instant::now() + Duration::from_millis(MAX_MS);
 
     let mut clicks = 0;
     while clicks < budget && Instant::now() < deadline {
-        let Ok(snap) = snapshotter(ctx)
-            .take_snapshot(ctx.browser.as_ref(), SnapshotOptions::default())
+        let Ok(snap) = snapshotter
+            .take_snapshot(browser.as_ref(), SnapshotOptions::default())
             .await
         else {
             break;
@@ -198,6 +207,11 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         let url = snap.url;
         if result.start_url.is_empty() {
             result.start_url.clone_from(&url);
+        }
+        // Each page anew: a click can lead to another site and leave no way back.
+        if really_writes(&url) {
+            result.left_for = Some(url);
+            break;
         }
 
         let actionable = parse_actionable(&snap.tree);
@@ -208,9 +222,13 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         clicks += 1;
 
         let since = now_ms().saturating_sub(ACTION_WINDOW_MS);
-        let clicked =
-            crate::gestures::bounded(ctx, click_ref(ctx, &next.r#ref, Pointer::Direct)).await;
-        if clicked.is_err() {
+        let click = async {
+            match tab {
+                Some(tab) => click_ref_in(ctx, tab, &next.r#ref).await.map(drop),
+                None => click_ref(ctx, &next.r#ref, Pointer::Direct).await.map(drop),
+            }
+        };
+        if crate::gestures::bounded(ctx, click).await.is_err() {
             result.elements.push(ElemResult {
                 label: next.label,
                 status: ElemStatus::Failed,
@@ -218,7 +236,7 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
             });
             continue;
         }
-        wait_for_settle(ctx, Settle::default()).await;
+        settled().await;
 
         let mut eps: Vec<String> = Vec::new();
         let mut blocked_any = false;
@@ -226,7 +244,7 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
             let traffic = lock(&ctx.traffic);
             let windows = ctx.state::<Mutex<ActionWindows>>();
             let mut windows = lock(&windows);
-            let triggered = windows.collect_triggered_requests(&traffic, since, None, now_ms());
+            let triggered = windows.collect_triggered_requests(&traffic, since, tab_id, now_ms());
             for request in triggered.shown {
                 let sig = endpoint_sig(&request.method, &request.url);
                 if !eps.contains(&sig) {
@@ -244,15 +262,15 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         // Recover: a navigation leaves the crawl on the wrong page — go back; a
         // same-page click may have opened a modal — Escape closes the common ones.
         let mut navigated = false;
-        let after = page_url(ctx).await;
+        let after = page_url_in(browser.as_ref()).await;
         if !after.is_empty() && !url.is_empty() && after != url {
             navigated = true;
-            if navigate_history(ctx, "back").await.is_ok() {
-                wait_for_settle(ctx, Settle::default()).await;
+            if navigate_history_in(browser.as_ref(), "back").await.is_ok() {
+                settled().await;
             }
         } else {
             let human = ctx.state::<HumanInput>();
-            let escape = human.press_key(&ctx.browser, "Escape", &[], None);
+            let escape = human.press_key_in(browser, "Escape", &[], None, tab.map(|tab| tab.key));
             let _ = crate::gestures::bounded(ctx, escape).await;
         }
 
@@ -269,11 +287,11 @@ pub async fn crawl(ctx: &ToolContext, budget: usize) -> CrawlResult {
         });
     }
     // The answer names no refs, so an older r5 must not press the r5 of the last look here.
-    snapshotter(ctx).forget_refs();
+    snapshotter.forget_refs();
     result
 }
 
-pub fn format_crawl(tab: Option<f64>, r: &CrawlResult) -> String {
+pub fn format_crawl(tab: Option<usize>, r: &CrawlResult) -> String {
     let by = |status: ElemStatus| r.elements.iter().filter(|e| e.status == status).count();
     let summary = format!(
         "elements: {} — clicked {}, blocked-destructive {}, failed {}, navigated {}, noop {}",
@@ -297,14 +315,17 @@ pub fn format_crawl(tab: Option<f64>, r: &CrawlResult) -> String {
             format!("  \"{}\" → {}{tag}", e.label, e.endpoints.join(", "))
         })
         .collect();
-    let tab = tab.map_or(String::new(), |tab| format!(" (tab {})", js_number(tab)));
+    let tab = tab.map_or(String::new(), |tab| format!(" (tab t{tab})"));
     let map = if map.is_empty() {
         String::new()
     } else {
         format!("element → API map:\n{}\n", map.join("\n"))
     };
+    let ended = r.left_for.as_ref().map_or(String::new(), |url| {
+        format!("ended early: a click led to {url}, where writes would really be sent\n")
+    });
     format!(
-        "--- ui_crawl{tab} ---\npage: {}\n{summary}\n{map}endpoints discovered:\n{}",
+        "--- ui_crawl{tab} ---\npage: {}\n{summary}\n{ended}{map}endpoints discovered:\n{}",
         r.start_url,
         json!(r.endpoints)
     )
@@ -338,15 +359,25 @@ impl Drop for Fence {
     }
 }
 
+const NOT_FENCED: &str = "Refused: this page is on no host of the scope, so the writes its \
+    buttons set off would really be sent. Open the site and call scope_set with its address first.";
+
+/// Whether a write of the page at `url` would be sent though nobody opened its host to writes:
+/// the fence holds those to the hosts of the scope alone.
+fn really_writes(url: &str) -> bool {
+    let held = scope_key(url).is_some() && holds_writes(url);
+    fence_reason("POST", url).is_some() && !held
+}
+
 tool!(
     UiCrawl,
     ToolDef::new(
         "ui_crawl",
-        "Red Team exhaustive-click crawler: deterministically clicks every actionable element on the page once, attributes the requests each fired (button→API map), and returns the discovered endpoints for the probe phase. On non-loopback hosts, mutating requests are captured and answered with a synthetic 204 by the capture-not-send fence — the server state is never changed; loopback / lab_target hosts pass through so local benchmarks can be confirmed. Pass `tab` (browser_tabs index) to crawl a background tab.",
+        "Red Team click crawler: clicks every actionable element in view once, maps each to the requests it fired (button→API map) and returns the endpoints found, for the probe phase. It does not scroll, takes the same role and name for one element, and ends after 60 s. The page has to be on a host of the scope (scope_set), on loopback or on a lab_target host. Writes to the hosts of the scope are answered with a synthetic 204 and never sent; those to any other host, to loopback, to lab_target hosts and to hosts the user proved to own do go out. With `tab` it crawls a background tab, with clicks from script.",
         schema(
             json!({
-                "tab": tab_schema("Tab index from browser_tabs (default: the selected tab)"),
-                "maxElements": tab_schema(&format!(
+                "tab": tab_ref_schema(TAB),
+                "maxElements": int_schema(&format!(
                     "Max elements to click (default {DEFAULT_MAX_ELEMENTS}, hard cap {HARD_MAX_ELEMENTS})"
                 )),
             }),
@@ -354,7 +385,11 @@ tool!(
         )
     ),
     |ctx, args| {
-        no_tab(args)?;
+        let tab = drive_target(ctx, args).await?;
+        // Not in a tab of the scan either: a crawl asks none of its workers' questions.
+        if let Some(refusal) = scan_tab_refusal(ctx, None) {
+            return Ok(refusal);
+        }
         // Without the fence a crawl would really send every mutating request it
         // triggers, on a tool that promises the server state is never changed.
         if !ctx.browser.holds_fenced_requests() {
@@ -364,9 +399,12 @@ tool!(
         }
         let budget = click_budget(args.opt_number("maxElements"));
         let mut fence = Fence::hold();
-        let result = crawl(ctx, budget).await;
+        let result = crawl(ctx, tab.as_ref(), budget).await;
         fence.settled = true;
-        Ok(format_crawl(None, &result))
+        if result.elements.is_empty() && result.left_for.is_some() {
+            return Err(NOT_FENCED.to_owned());
+        }
+        Ok(format_crawl(tab.map(|tab| tab.number), &result))
     }
 );
 
@@ -622,12 +660,14 @@ mod tests {
                 "GET https://a.test/api/items".to_owned(),
                 "DELETE https://a.test/api/items/1".to_owned(),
             ],
+            left_for: Some("https://pay.test/".to_owned()),
         };
         assert_eq!(
             format_crawl(None, &result),
             "--- ui_crawl ---\n\
              page: https://a.test/\n\
              elements: 5 — clicked 1, blocked-destructive 1, failed 1, navigated 1, noop 1\n\
+             ended early: a click led to https://pay.test/, where writes would really be sent\n\
              element → API map:\n  \"button \"Load\"\" → GET https://a.test/api/items\n  \"button \"Delete\"\" → DELETE https://a.test/api/items/1, GET https://a.test/api/items  [blocked]\n\
              endpoints discovered:\n\
              [\"GET https://a.test/api/items\",\"DELETE https://a.test/api/items/1\"]"
@@ -637,13 +677,14 @@ mod tests {
     #[test]
     fn result_without_requests_omits_api_map() {
         assert_eq!(
-            format_crawl(Some(2.0), &CrawlResult::default()),
-            "--- ui_crawl (tab 2) ---\npage: \nelements: 0 — clicked 0, blocked-destructive 0, failed 0, navigated 0, noop 0\nendpoints discovered:\n[]"
+            format_crawl(Some(2), &CrawlResult::default()),
+            "--- ui_crawl (tab t2) ---\npage: \nelements: 0 — clicked 0, blocked-destructive 0, failed 0, navigated 0, noop 0\nendpoints discovered:\n[]"
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn tool_only_validates_args_and_refuses_since_requests_cannot_be_held() {
+        let _scope = SCOPE.lock().await;
         let (browser, ctx) = context(FakeBrowser::new());
         assert_eq!(
             call(&UiCrawl, &ctx, json!({ "tab": 1 })).await,
@@ -675,7 +716,10 @@ mod tests {
         assert!(!is_fence_active());
     }
 
-    fn page(buttons: &[&str]) -> Value {
+    /// Loopback, where a write may be sent.
+    const HERE: &str = "http://localhost/";
+
+    fn page(url: &str, buttons: &[&str]) -> Value {
         let mut nodes = vec![json!({
             "nodeId": "1", "role": { "value": "RootWebArea" },
             "childIds": (0..buttons.len()).map(|i| (i + 2).to_string()).collect::<Vec<_>>()
@@ -686,26 +730,26 @@ mod tests {
                 "name": { "value": name }, "backendDOMNodeId": i + 10
             }));
         }
-        json!({ "meta": { "url": "https://a.test/", "title": "A" }, "nodes": nodes })
+        json!({ "meta": { "url": url, "title": "A" }, "nodes": nodes })
     }
 
     fn crawl_browser(buttons: &[&str], evaluations: Vec<Result<Value, String>>) -> FakeBrowser {
         let browser = FakeBrowser::answering(evaluations);
-        *browser.capture.lock().unwrap() = Some(page(buttons));
+        *browser.capture.lock().unwrap() = Some(page(HERE, buttons));
         browser
     }
 
     #[tokio::test(start_paused = true)]
     async fn clicks_each_label_once_and_stops_when_done() {
-        let here = || Ok(json!("https://a.test/"));
+        let here = || Ok(json!(HERE));
         let focused = || Ok(json!(true));
         // Per click: where the page is, then the focus check of Escape.
         let (browser, ctx) = context(crawl_browser(
             &["One", "Two", "One"],
             vec![here(), focused(), here(), focused()],
         ));
-        let result = crawl(&ctx, 40).await;
-        assert_eq!(result.start_url, "https://a.test/");
+        let result = crawl(&ctx, None, 40).await;
+        assert_eq!(result.start_url, HERE);
         assert_eq!(
             result.elements,
             [
@@ -732,18 +776,129 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_crawl_of_a_named_tab_leaves_the_selected_one_alone() {
+        let _scope = SCOPE.lock().await;
+        // Where the page is after the click, then the focus check of Escape.
+        let own = crawl_browser(&["Load"], vec![Ok(json!(HERE)), Ok(json!(true))]);
+        let own = std::sync::Arc::new(own);
+        let (front, ctx) = context(FakeBrowser {
+            tab_pages: vec![Default::default(), own.clone()],
+            tabs: Mutex::new([7, 8].map(tab_info).into()),
+            holds_requests: true,
+            ..FakeBrowser::new()
+        });
+        // Only what the page of that tab sends is set off by the click.
+        for (id, tab, path) in [("1", 7, "other"), ("2", 8, "items")] {
+            let url = format!("https://a.test/api/{path}");
+            fire_request(&ctx, id, "GET", &url);
+            let patch = RequestPatch {
+                request_id: id.to_owned(),
+                tab_id: Some(tab),
+                ..RequestPatch::default()
+            };
+            lock(&ctx.traffic).upsert(patch, now_ms());
+        }
+
+        let said = call(&UiCrawl, &ctx, json!({ "tab": 1 })).await.unwrap();
+
+        assert!(said.starts_with("--- ui_crawl (tab t1) ---\n"), "{said}");
+        assert!(
+            said.ends_with(
+                "\nelement → API map:\n  \"button \"Load\"\" → GET https://a.test/api/items\n\
+                 endpoints discovered:\n[\"GET https://a.test/api/items\"]"
+            ),
+            "{said}"
+        );
+        let pressed = |call: &String| call.contains("\"action\":\"click\"");
+        assert_eq!(own.calls().iter().filter(|call| pressed(call)).count(), 1);
+        let escape = rever_tools_api::tool::Input::Key {
+            key: "Escape".to_owned(),
+        };
+        assert_eq!(own.inputs(), [escape]);
+        assert!(front.calls().is_empty() && front.inputs().is_empty());
+        assert!(!is_fence_active());
+    }
+
+    fn tab_info(id: u64) -> rever_tools_api::tool::TabInfo {
+        rever_tools_api::tool::TabInfo {
+            id,
+            active: id == 7,
+            ..Default::default()
+        }
+    }
+
+    /// The fence holds writes to the hosts of the scope alone, and a crawl presses
+    /// everything: on another site its writes would be sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_whose_writes_would_be_sent_is_not_crawled() {
+        let _scope = SCOPE.lock().await;
+        let crawled = async |url: &str| {
+            let browser = FakeBrowser {
+                holds_requests: true,
+                ..FakeBrowser::new()
+            };
+            *browser.capture.lock().unwrap() = Some(page(url, &["Delete"]));
+            let (browser, ctx) = context(browser);
+            let said = call(&UiCrawl, &ctx, json!({})).await;
+            (said, !browser.inputs().is_empty())
+        };
+        let refused = (Err(NOT_FENCED.to_owned()), false);
+        let shop = "https://shop.test/";
+        assert_eq!(crawled(shop).await, refused);
+        assert!(crawled(HERE).await.1);
+        rever_scope::scope::set_scope(&["shop.test"]);
+        let in_scope = crawled(shop).await;
+        // A page that is only on its way to its site has no host yet.
+        let elsewhere = [
+            crawled("https://bank.test/").await,
+            crawled("about:blank").await,
+            crawled("").await,
+        ];
+        rever_scope::scope::clear_scope();
+        assert!(in_scope.1, "{in_scope:?}");
+        assert_eq!(elsewhere, [refused.clone(), refused.clone(), refused]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crawl_ends_on_a_site_it_was_led_to_without_a_way_back() {
+        let _scope = SCOPE.lock().await;
+        // Where the click led to, and that nothing is behind that page.
+        let pay = "https://pay.test/";
+        let own = crawl_browser(&["Buy"], vec![Ok(json!(pay)), Ok(json!(1))]);
+        *own.click_leads_to.lock().unwrap() = Some(page(pay, &["Pay"]));
+        let own = std::sync::Arc::new(own);
+        let (_, ctx) = context(FakeBrowser {
+            tab_pages: vec![Default::default(), own.clone()],
+            tabs: Mutex::new([7, 8].map(tab_info).into()),
+            holds_requests: true,
+            ..FakeBrowser::new()
+        });
+        let said = call(&UiCrawl, &ctx, json!({ "tab": 1 })).await.unwrap();
+        assert!(said.contains("elements: 1 "), "{said}");
+        assert!(
+            said.contains("ended early: a click led to https://pay.test/,"),
+            "{said}"
+        );
+        let clicks = own.calls();
+        let clicks = clicks
+            .iter()
+            .filter(|call| call.contains("\"action\":\"click\""));
+        assert_eq!(clicks.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn clicks_only_up_to_budget() {
         let (_, ctx) = context(crawl_browser(&["One", "Two", "Three"], Vec::new()));
-        let result = crawl(&ctx, 1).await;
+        let result = crawl(&ctx, None, 1).await;
         assert_eq!(result.elements.len(), 1);
-        assert_eq!(crawl(&ctx, 0).await, CrawlResult::default());
+        assert_eq!(crawl(&ctx, None, 0).await, CrawlResult::default());
     }
 
     #[tokio::test(start_paused = true)]
     async fn stops_when_snapshot_fails() {
         let (browser, ctx) = context(FakeBrowser::new());
         *browser.capture.lock().unwrap() = None;
-        assert_eq!(crawl(&ctx, 5).await, CrawlResult::default());
+        assert_eq!(crawl(&ctx, None, 5).await, CrawlResult::default());
     }
 
     #[tokio::test(start_paused = true)]
@@ -752,7 +907,7 @@ mod tests {
             json!({ "error": "ref \"r1\" is no longer on the page — call browser_snapshot again" });
         let browser = crawl_browser(&["One", "Two"], Vec::new()).with_actions([gone]);
         let (_, ctx) = context(browser);
-        let result = crawl(&ctx, 40).await;
+        let result = crawl(&ctx, None, 40).await;
         assert_eq!(
             result.elements,
             [
@@ -766,9 +921,9 @@ mod tests {
     async fn goes_back_and_records_navigated_when_page_changes() {
         let (browser, ctx) = context(crawl_browser(
             &["Go"],
-            vec![Ok(json!("https://a.test/next")), Ok(json!(2))],
+            vec![Ok(json!("http://localhost/next")), Ok(json!(2))],
         ));
-        let result = crawl(&ctx, 40).await;
+        let result = crawl(&ctx, None, 40).await;
         assert_eq!(
             result.elements,
             [element("button \"Go\"", ElemStatus::Navigated, &[])]
@@ -814,7 +969,7 @@ mod tests {
         fire_request_at(&ctx, "1", "get", "https://a.test/api/items?page=1", at);
 
         // No scope is set, so nothing counts as held by the fence.
-        let result = crawl(&ctx, 40).await;
+        let result = crawl(&ctx, None, 40).await;
         let endpoints = [
             "GET https://a.test/api/items",
             "POST https://a.test/api/items",
@@ -840,7 +995,7 @@ mod tests {
         );
         let (_, ctx) = context(crawl_browser(&["Delete"], Vec::new()));
         fire_request(&ctx, "1", "DELETE", "https://a.test/api/items/1");
-        let result = crawl(&ctx, 40).await;
+        let result = crawl(&ctx, None, 40).await;
         rever_scope::scope::clear_scope();
 
         assert_eq!(blocked, (true, false, true, false, false));

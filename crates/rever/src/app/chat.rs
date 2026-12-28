@@ -124,6 +124,14 @@ pub(super) fn queue_end_edit(
     edit.held
 }
 
+/// Another conversation takes the place of the one in the panel. What waits to be sent and
+/// what is selected belong to the one that goes: the messages of both have the same ids.
+pub(super) fn leave_conversation(queue: &mut Vec<QueuedMessage>, edit: &mut Option<QueueEdit>) {
+    queue.clear();
+    *edit = None;
+    rever_ui_markdown::forget_selection();
+}
+
 /// Open the row `id` in the editor. There is one editor, so what was `typed` for the row
 /// that is open now is kept, as with Enter. The text of the new row, and whether the queue
 /// waited for the edit that ended.
@@ -691,8 +699,7 @@ impl Browser {
             return;
         }
         self.chat.clear();
-        self.chat_queue.clear();
-        self.queue_edit = None;
+        leave_conversation(&mut self.chat_queue, &mut self.queue_edit);
         self.forget_agent();
         self.conversation_id = fresh_conversation_id();
         cx.notify();
@@ -713,8 +720,7 @@ impl Browser {
             return;
         };
         self.chat = messages_to_lines(&saved.messages);
-        self.chat_queue.clear();
-        self.queue_edit = None;
+        leave_conversation(&mut self.chat_queue, &mut self.queue_edit);
         self.conversation_id = saved.id.clone();
         self.forget_agent();
         self.chat_scroll.scroll_to_bottom();

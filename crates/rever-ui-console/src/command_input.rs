@@ -14,6 +14,7 @@ use gpui::{
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
     point, prelude::*, px, relative, rgba, size,
 };
+use rever_ui_kit::text_area::same_column;
 use rever_ui_kit::text_input::{self as keys, Submitted};
 
 /// `rows={Math.min(6, input.split('\n').length)}`.
@@ -59,15 +60,9 @@ fn move_vertical(text: &str, offset: usize, up: bool) -> usize {
     let (Some(from), Some(to)) = (lines.get(current), target.and_then(|t| lines.get(t))) else {
         return if up { 0 } else { text.len() };
     };
-    let column = text
-        .get(from.start..offset)
-        .map_or(0, |before| before.chars().count());
+    let before = text.get(from.start..offset).unwrap_or_default();
     let line = text.get(to.clone()).unwrap_or_default();
-    to.start
-        + line
-            .char_indices()
-            .nth(column)
-            .map_or(line.len(), |(byte, _)| byte)
+    to.start + same_column(before, line)
 }
 
 /// The first visible line that keeps `cursor_line` inside a window of `rows` lines.
@@ -850,6 +845,7 @@ mod tests {
     #[test]
     fn does_not_crash_on_mid_char_or_out_of_range_position() {
         assert_eq!(move_vertical("한\n글", 1, false), 4);
+        assert_eq!(move_vertical("a\n🇰🇷b", 1, false), 2 + "🇰🇷".len());
         assert_eq!(move_vertical("ab", 99, true), 0);
         assert_eq!(move_vertical("ab", 99, false), 2);
     }

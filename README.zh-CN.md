@@ -122,6 +122,8 @@ rever api call api.json get-w-restphp-v1-search-title --q Rust --limit 3
 
 ## 从源码构建
 
+如果 Rever 正在运行，请先退出。否则网址会在已打开的窗口中打开，新构建的应用不会启动。
+
 把下面这段话粘贴到 Claude Code 或任何能运行 shell 命令的编程智能体中：
 
 ```text

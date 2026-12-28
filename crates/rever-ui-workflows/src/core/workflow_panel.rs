@@ -166,7 +166,7 @@ impl WorkflowPanel {
         self.running_id = Some(workflow.id.clone());
         self.row_error.remove(&workflow.id);
         cx.notify();
-        match action(&workflow) {
+        match action(&workflow, self.lang) {
             Err(error) => self.finish_run(&workflow.id, Err(error), cx),
             Ok(WorkflowAction::Done) => self.finish_run(&workflow.id, Ok(()), cx),
             Ok(WorkflowAction::ChatDraft(prompt)) => {
@@ -176,9 +176,9 @@ impl WorkflowPanel {
             Ok(WorkflowAction::RunSteps { steps, check }) => {
                 // Per-step results are only shown in the editor, so progress is dropped.
                 let run = self.host.run(steps, Box::new(|_, _| {}), cx);
-                let id = workflow.id;
+                let (id, lang) = (workflow.id, self.lang);
                 cx.spawn(async move |panel, cx| {
-                    let outcome = run.await.and_then(|results| check(&results));
+                    let outcome = run.await.and_then(|results| check(&results, lang));
                     let _ = panel.update(cx, |panel, cx| panel.finish_run(&id, outcome, cx));
                 })
                 .detach();

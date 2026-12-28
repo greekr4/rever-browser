@@ -20,7 +20,7 @@ use crate::core::registry::{EditorProps, OnChange};
 use crate::core::types::{Workflow, new_id, now_ms, read_list, write_list};
 use crate::host::{StepStatus, ToolInfo, WorkflowHost, WorkflowRunStep, WorkflowStepProgress};
 use crate::js::{js_number, js_trim, number_value, stringify_pretty, utf16_prefix};
-use crate::pipeline::resolve::{LookedUp, PLACEHOLDER, lookup, parse_vars};
+use crate::pipeline::resolve::{LookedUp, PLACEHOLDER, lookup, not_json, parse_vars};
 use crate::text_area::TextArea;
 use crate::ui::{
     ButtonKind, MONO, SANS, SelectOption, Tokens, area_box, button, field_label, html_text,
@@ -83,12 +83,16 @@ pub(crate) fn step_id() -> String {
 /// Substitute `{{var}}` then parse each step's input into a runnable form.
 /// Public so the list's Run button (macros/mod.rs) replays a macro the same
 /// way the editor does.
-pub fn resolve_steps(steps: &[MacroStep], vars_text: &str) -> Result<Vec<WorkflowRunStep>, String> {
-    let vars = parse_vars(vars_text)?;
+pub fn resolve_steps(
+    steps: &[MacroStep],
+    vars_text: &str,
+    lang: Lang,
+) -> Result<Vec<WorkflowRunStep>, String> {
+    let vars = parse_vars(vars_text, lang)?;
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         if step.tool.is_empty() {
-            return Err("A step has no tool selected".to_owned());
+            return Err(lang.t("workflow.noTool").to_owned());
         }
         let mut failure = None;
         // Placeholders with no matching variable are left in place: they may refer
@@ -119,8 +123,7 @@ pub fn resolve_steps(steps: &[MacroStep], vars_text: &str) -> Result<Vec<Workflo
         let input = if js_trim(&substituted).is_empty() {
             Value::Object(Default::default())
         } else {
-            serde_json::from_str(&substituted)
-                .map_err(|_| format!("Step \"{}\" input is not valid JSON", step.tool))?
+            serde_json::from_str(&substituted).map_err(|_| not_json(&step.tool, lang))?
         };
         let trimmed = |text: &Option<String>| {
             text.as_deref()
@@ -475,7 +478,7 @@ impl MacroEditor {
     }
 
     pub fn run(&mut self, cx: &mut Context<Self>) {
-        let steps = match resolve_steps(&self.data.steps, &self.data.vars) {
+        let steps = match resolve_steps(&self.data.steps, &self.data.vars, self.lang) {
             _ if !self.kept.unread().is_empty() => Err(unread_run(&self.kept, self.lang)),
             Ok(steps) if steps.is_empty() => Err(self.lang.t("macro.nothingToRun").to_owned()),
             other => other,
@@ -931,6 +934,10 @@ mod tests {
             input: input.into(),
             ..Default::default()
         }
+    }
+
+    fn resolve_steps(steps: &[MacroStep], vars: &str) -> Result<Vec<WorkflowRunStep>, String> {
+        super::resolve_steps(steps, vars, Lang::En)
     }
 
     fn run_step(tool: &str, input: Value) -> WorkflowRunStep {

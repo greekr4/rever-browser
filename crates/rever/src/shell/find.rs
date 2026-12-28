@@ -1175,6 +1175,49 @@ window.first = "loaded";
             finder.end(page, "in the note");
         }
 
+        // The names of files from a Mac hold a syllable letter by letter, and an accent
+        // behind its letter. The search field gives each as one character.
+        page.open(
+            "<!doctype html><meta charset=utf-8><p>보고서 <b></b>.hwp, 보고</p><p>resume, \
+            résumé Å 끝</p><script>const [file, cv] = document.querySelectorAll('p');\
+            file.childNodes[0].data = '보고서 한'.normalize('NFD');\
+            file.childNodes[1].textContent = '글'.normalize('NFD');\
+            cv.textContent = cv.textContent.normalize('NFD') + '\u{f9da}';\
+            window.first = 'loaded'</script>",
+        );
+        assert_eq!(first_read(page), r#"Ok(String("loaded"))"#);
+        const LETTERS: &str = "String(getSelection()).length";
+        for piece in [PIECE, 0] {
+            page.evaluate("getSelection().removeAllRanges()");
+            let mut finder = Finder::new(piece);
+            for (query, answer, letters) in [
+                ("한글.hwp", (1, 1), 10.0),
+                // Written letter by letter itself, in a text that has it as one.
+                ("\u{1107}\u{1169}\u{1100}\u{1169}", (1, 2), 4.0),
+                ("고서", (1, 1), 4.0),
+                ("하", (0, 0), 0.0),
+                ("RÉSUMÉ", (1, 1), 8.0),
+                ("resume", (1, 1), 6.0),
+                // Behind others, and with a character that has two codes.
+                ("Å 끝", (1, 1), 6.0),
+                ("끝\u{6817}", (1, 1), 4.0),
+            ] {
+                assert_eq!(finder.find(page, query, 0), answer, "{query}");
+                let marked = format!("Ok(Number({letters:?}))");
+                assert_eq!(page.evaluate(LETTERS), marked, "{query}");
+            }
+            // The end of the search knows its mark.
+            assert_eq!(finder.find(page, "한글", 0), (1, 1));
+            finder.end(page, "한글");
+            assert_eq!(page.evaluate(LETTERS), "Ok(Number(0.0))");
+            // A step goes on from a match that is written letter by letter.
+            page.evaluate("getSelection().removeAllRanges()");
+            let mut finder = Finder::new(piece);
+            for (step, at) in [(0, 1), (1, 2), (1, 1), (-1, 2)] {
+                assert_eq!(finder.find(page, "보고", step), (at, 2), "{step}");
+            }
+        }
+
         finds_what_is_there_at_the_end_of_a_search_in_pieces(page);
     }
 

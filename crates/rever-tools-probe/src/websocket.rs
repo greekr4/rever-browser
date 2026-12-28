@@ -6,7 +6,8 @@
 //!   1. Cross-Site WebSocket Hijacking (CSWSH): the handshake authenticates via
 //!      cookies and the server shows no evidence of an Origin check — it completed
 //!      (`101`) with a cross-site or absent `Origin`. A high candidate.
-//!   2. Cleartext `ws://` (not `wss://`) carrying auth or sensitive data. Medium.
+//!   2. Cleartext `ws://` (not `wss://`) carrying auth or sensitive data, from an https page
+//!      or to another computer. A note about the transport, low.
 //!   3. An auth token in the handshake URL query (leaks via logs / referer).
 //!      Medium.
 //!
@@ -21,10 +22,10 @@
 //! their checklist: cookie-authed handshake + no Origin validation (CSWSH),
 //! cleartext transport, and token-in-URL leakage.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use rever_core::traffic::Headers;
+use rever_core::traffic::{Headers, StoredRequest};
 use rever_scope::fence::{is_lab_host, is_loopback_host};
 use rever_scope::scope::scope_key;
 use rever_tools_api::tool::{BoxFuture, Tool, ToolContext, ToolDef};
@@ -38,6 +39,7 @@ use url::Url;
 
 use crate::args::{text, validate};
 use crate::common::random_nonce;
+use crate::foreign::lookalikes;
 use crate::{pretty, schema};
 
 const RAW_TIMEOUT: Duration = Duration::from_secs(8);
@@ -151,9 +153,8 @@ struct Issue {
     id: &'static str,
     severity: &'static str,
     /// `true` while only observed offline (CSWSH needs the active upgrade to
-    /// prove the server completes a cross-origin handshake); `false` for a fact
-    /// read straight from the capture (cleartext transport, token in the URL) or
-    /// an active-proven CSWSH.
+    /// prove the server completes a cross-origin handshake) and for the transport;
+    /// `false` for a token in the URL or an active-proven CSWSH.
     candidate: bool,
     title: String,
     detail: String,
@@ -199,16 +200,23 @@ fn evaluate_cswsh(
     })
 }
 
-/// Cleartext `ws://` carrying auth or sensitive data: the whole stream, cookies
-/// and tokens included, crosses the network in the clear.
-fn evaluate_cleartext(secure: bool, sensitive: bool) -> Option<Issue> {
-    if secure || !sensitive {
+/// Cleartext `ws://` carrying auth or sensitive data: the whole stream, cookies and tokens
+/// included, crosses the network in the clear. It is a note about the transport and proves
+/// nothing. Nothing crosses a network on this computer, and a page that is `http://` itself has
+/// sent the cookie in the clear already: the socket of a development server (Vite, webpack) is
+/// always so.
+fn evaluate_cleartext(url: &str, page: Option<&str>, sensitive: bool) -> Option<Issue> {
+    let page_is_secure = page.is_some_and(|page| {
+        let page = page.trim_start().to_ascii_lowercase();
+        page.starts_with("https://")
+    });
+    if is_secure(url) || !sensitive || is_loopback_host(url) && !page_is_secure {
         return None;
     }
     Some(Issue {
         id: "ws_cleartext",
-        severity: "medium",
-        candidate: false,
+        severity: "low",
+        candidate: true,
         title: "Authentication data sent over cleartext ws://".to_owned(),
         detail: "The handshake uses ws:// rather than wss:// and carries authentication data such as cookies or tokens. A man in the middle on the same network can read the session as it is. Allow connections over wss:// only.".to_owned(),
     })
@@ -255,10 +263,11 @@ fn offline_issues(
     origin: OriginCheck,
     handshake_ok: bool,
     token_param: Option<&str>,
+    page: Option<&str>,
 ) -> Vec<Issue> {
     let mut issues = Vec::new();
     issues.extend(evaluate_cswsh(cookie_authed, origin, handshake_ok, false));
-    issues.extend(evaluate_cleartext(is_secure(url), has_auth));
+    issues.extend(evaluate_cleartext(url, page, has_auth));
     issues.extend(evaluate_token_in_url(token_param));
     issues
 }
@@ -323,12 +332,13 @@ fn report(
             "tokenInUrl": token_param,
         },
         "active": active.summary,
+        "held": active.refused.then_some("the server refused the upgrade with a foreign Origin"),
         "findings": findings,
         "findingsCount": findings.len(),
         "note": if findings.is_empty() {
             "No WebSocket issue found. The handshake is wss://, carries no URL token, and showed no cookie-authed cross-origin acceptance."
         } else {
-            "A `candidate` CSWSH leaves `vulnerable` false until the active upgrade (loopback / lab only) proves it; cleartext and URL-token findings are read straight from the capture."
+            "A `candidate` CSWSH leaves `vulnerable` false until the active upgrade (loopback / lab only) proves it. A URL token is read straight from the capture, and cleartext is a note about the transport that proves nothing."
         },
     })
 }
@@ -402,7 +412,7 @@ impl Tool for WebsocketProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "websocket_probe",
-            "Check a captured WebSocket handshake for security issues, mostly OFFLINE. It reads the captured handshake (ws:// or wss:// URL, request headers, and the 101 status) and flags: Cross-Site WebSocket Hijacking (CSWSH) when a cookie-authenticated handshake completed with a cross-site or absent Origin and no Origin check is evident (high candidate); a cleartext ws:// handshake that carries auth or sensitive data (medium); and an auth token in the handshake URL query, which leaks via logs and Referer (medium). It then sends ONE active upgrade (loopback / lab only, through the same capture-not-send raw-socket path as cors_probe / host_header_probe) with a cross-site Origin and the captured Cookie: if the server completes the upgrade with 101 it confirms CSWSH and vulnerable becomes true, and after a 403 it sends the captured Origin once, to tell a refusal from an ended session. Dedupes by endpoint and returns a top-level `vulnerable` boolean. Use on a captured WebSocket handshake (resource type WebSocket, a ws(s):// endpoint). Methodology adapted from Claude-BugHunter (CC-BY-4.0).",
+            "Check a captured WebSocket handshake for security issues, mostly OFFLINE. It reads the captured handshake (ws:// or wss:// URL, request headers, and the 101 status) and flags: Cross-Site WebSocket Hijacking (CSWSH) when a cookie-authenticated handshake completed with a cross-site or absent Origin and no Origin check is evident (high candidate); a cleartext ws:// handshake that carries auth or sensitive data, when the page is https or the host is not this computer (a note, low); and an auth token in the handshake URL query, which leaks via logs and Referer (medium). It then sends ONE active upgrade (loopback / lab only, through the same capture-not-send raw-socket path as cors_probe / host_header_probe) with a cross-site Origin and the captured Cookie: if the server completes the upgrade with 101 it confirms CSWSH and vulnerable becomes true, and after a 403 it sends the captured Origin once, to tell a refusal from an ended session. Dedupes by endpoint and returns a top-level `vulnerable` boolean. Use on a captured WebSocket handshake (resource type WebSocket, a ws(s):// endpoint). Methodology adapted from Claude-BugHunter (CC-BY-4.0).",
             schema(
                 json!({
                     "requestId": { "type": "string", "description": "A captured WebSocket handshake (resource type WebSocket, a ws:// or wss:// endpoint)" },
@@ -426,14 +436,14 @@ impl Tool for WebsocketProbe {
 
             // One lock: read the captured handshake and build the base spec for the
             // active send. Drop it before any send so the store is not held across awaits.
-            let (base, handshake_ok) = {
+            let (base, handshake_ok, rows) = {
                 let store = ctx.traffic.lock().unwrap_or_else(PoisonError::into_inner);
                 let handshake_ok = store
                     .get(&request_id)
                     .and_then(|stored| stored.status)
                     .is_some_and(|status| status == 101);
                 match build_spec_ignoring_body(&store, &request_id) {
-                    Ok(spec) => (spec, handshake_ok),
+                    Ok(spec) => (spec, handshake_ok, store.live_snapshot()),
                     Err(error) => return err(error),
                 }
             };
@@ -459,10 +469,11 @@ impl Tool for WebsocketProbe {
                 origin,
                 handshake_ok,
                 token_param.as_deref(),
+                header_ci(&base.headers, "origin"),
             );
 
             let active = if active_confirm && cookie_authed {
-                run_active_confirm(&base, origin)
+                run_active_confirm(&base, origin, &rows)
             } else {
                 ActiveResult {
                     issue: None,
@@ -494,7 +505,11 @@ impl Tool for WebsocketProbe {
 
 /// The one active upgrade, gated to loopback / lab hosts. Resends the handshake
 /// with a cross-site `Origin`; a `101` back confirms CSWSH.
-fn run_active_confirm(base: &RequestSpec, origin: OriginCheck) -> ActiveResult {
+fn run_active_confirm(
+    base: &RequestSpec,
+    origin: OriginCheck,
+    rows: &[Arc<StoredRequest>],
+) -> ActiveResult {
     let Ok(u) = Url::parse(&base.url) else {
         return ActiveResult {
             issue: None,
@@ -515,7 +530,7 @@ fn run_active_confirm(base: &RequestSpec, origin: OriginCheck) -> ActiveResult {
             }),
         };
     }
-    let attacker = attacker_origin();
+    let mut attacker = attacker_origin();
     let host = u.host_str().unwrap_or("");
     let port = ws_port(&u);
     let tls = u.scheme() == "wss";
@@ -525,7 +540,17 @@ fn run_active_confirm(base: &RequestSpec, origin: OriginCheck) -> ActiveResult {
         send_raw_until_headers(host, port, &bytes, tls, RAW_TIMEOUT)
             .map(|raw| parse_raw_response(&raw).status)
     };
-    match upgrade(Some(&attacker)) {
+    let mut answer = upgrade(Some(&attacker));
+    // One that looks like the own name gets in where a wholly foreign one does not.
+    if answer.as_ref().is_ok_and(|status| *status != 101) {
+        let other = lookalikes(&base.url, rows)
+            .into_iter()
+            .find(|other| upgrade(Some(other)) == Ok(101));
+        if let Some(other) = other {
+            (attacker, answer) = (other, Ok(101));
+        }
+    }
+    match answer {
         Ok(status) => {
             let completed = status == 101;
             let issue = if completed {
@@ -674,13 +699,49 @@ mod tests {
 
     #[test]
     fn cleartext_only_for_ws_carrying_auth() {
-        let issue = evaluate_cleartext(false, true).expect("cleartext+auth");
+        let ws = "ws://app.example/socket";
+        let issue = evaluate_cleartext(ws, None, true).expect("cleartext+auth");
         assert_eq!(issue.id, "ws_cleartext");
-        assert_eq!(issue.severity, "medium");
-        assert!(!issue.candidate);
+        // It is no proof of anything.
+        assert_eq!((issue.severity, issue.candidate), ("low", true));
         // wss:// is safe, and ws:// without auth is not flagged.
-        assert_eq!(evaluate_cleartext(true, true), None);
-        assert_eq!(evaluate_cleartext(false, false), None);
+        assert_eq!(
+            evaluate_cleartext("wss://app.example/socket", None, true),
+            None
+        );
+        assert_eq!(evaluate_cleartext(ws, None, false), None);
+        // On this computer it says something about a page that is https only.
+        let here = "ws://127.0.0.1:8099/live";
+        for (page, found) in [
+            (Some("http://127.0.0.1:8099"), false),
+            (None, false),
+            (Some("https://127.0.0.1:8443"), true),
+        ] {
+            assert_eq!(
+                evaluate_cleartext(here, page, true).is_some(),
+                found,
+                "{page:?}"
+            );
+        }
+    }
+
+    /// The server refused the foreign page, and the page itself is http on this computer.
+    #[test]
+    fn a_refused_upgrade_of_a_plain_page_is_nothing_but_held() {
+        let (url, page) = ("ws://127.0.0.1:8099/live", Some("http://127.0.0.1:8099"));
+        let same = OriginCheck::SameSite;
+        let offline = offline_issues(url, true, true, same, true, None, page);
+        let active = ActiveResult {
+            issue: None,
+            refused: true,
+            summary: json!({ "attempted": true, "status": 403, "completed": false }),
+        };
+        let out = report(url, false, true, same, true, None, offline, active);
+        assert_eq!(
+            (&out["vulnerable"], &out["findingsCount"]),
+            (&json!(false), &json!(0))
+        );
+        assert!(out["held"].as_str().unwrap().contains("foreign Origin"));
     }
 
     #[test]
@@ -704,7 +765,7 @@ mod tests {
     #[test]
     fn dedup_keeps_distinct_ids_and_sorts_by_severity() {
         let cswsh = evaluate_cswsh(true, OriginCheck::CrossSite, true, false).unwrap();
-        let cleartext = evaluate_cleartext(false, true).unwrap();
+        let cleartext = evaluate_cleartext("ws://app.example/socket", None, true).unwrap();
         let token = evaluate_token_in_url(Some("token")).unwrap();
         let out = dedup_issues(vec![cleartext, token, cswsh]);
         assert_eq!(out.len(), 3);
@@ -720,6 +781,7 @@ mod tests {
             OriginCheck::CrossSite,
             true,
             Some("token"),
+            None,
         );
         let active = ActiveResult {
             issue: None,
@@ -739,7 +801,7 @@ mod tests {
         assert_eq!(out["vulnerable"], json!(true));
         let findings = out["findings"].as_array().unwrap();
         assert_eq!(out["findingsCount"], json!(findings.len()));
-        // cswsh (high) + ws_cleartext (medium) + ws_token_in_url (medium).
+        // cswsh (high) + ws_token_in_url (medium) + ws_cleartext (low).
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0]["severity"], "high");
     }
@@ -749,7 +811,7 @@ mod tests {
     #[test]
     fn an_unproven_cswsh_is_a_candidate_until_the_server_refuses_the_origin() {
         for (refused, rows) in [(false, 1), (true, 0)] {
-            let offline = offline_issues(WSS, true, true, OriginCheck::CrossSite, true, None);
+            let offline = offline_issues(WSS, true, true, OriginCheck::CrossSite, true, None, None);
             let active = ActiveResult {
                 issue: None,
                 refused,
@@ -776,7 +838,7 @@ mod tests {
     #[test]
     fn report_marks_not_vulnerable_when_handshake_is_clean() {
         // wss://, same-site origin, no token: nothing to flag.
-        let offline = offline_issues(WSS, true, true, OriginCheck::SameSite, true, None);
+        let offline = offline_issues(WSS, true, true, OriginCheck::SameSite, true, None, None);
         let active = ActiveResult {
             issue: None,
             refused: false,

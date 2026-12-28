@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Div,
-    DragMoveEvent, Entity, KeyDownEvent, MouseButton, MouseDownEvent, Transformation, Window, div,
-    percentage, prelude::*, px, svg,
+    DragMoveEvent, ElementId, Empty, Entity, KeyDownEvent, MouseButton, MouseDownEvent,
+    SharedString, Transformation, Window, div, percentage, prelude::*, px, svg,
 };
+use rever_ui_kit::in_sight::in_sight;
 use rever_ui_kit::text_area::TextArea;
 use rever_ui_kit::theme::Theme;
-use rever_ui_markdown::{markdown, plain};
+use rever_ui_markdown::{has_keyboard, markdown, plain};
 
 use super::{icon, icon_button};
 use crate::app::{Browser, ChatLine, hold_end, link_target, reveal_frame, shows_end};
@@ -73,6 +74,16 @@ fn message_box(field: &Entity<TextArea>, cx: &App) -> Div {
     div().h(px(height)).flex().flex_col()
 }
 
+/// The id of the text of the message at `index` of the conversation.
+fn message_id(index: usize, from_user: bool) -> ElementId {
+    let name = if from_user {
+        "chat-user-plaintext"
+    } else {
+        "chat-message"
+    };
+    (name, index).into()
+}
+
 impl Browser {
     /// How much of reply `index` to draw. The newest reply of a running turn grows at a
     /// steady pace (and keeps going after the turn ends until it is whole); every other
@@ -97,6 +108,78 @@ impl Browser {
         text.char_indices()
             .nth(chars)
             .map_or(text, |(at, _)| &text[..at])
+    }
+
+    /// The message at `index`: the user's bubble, or the first `shown` bytes of the agent's
+    /// reply as Markdown.
+    fn message(
+        &self,
+        index: usize,
+        shown: usize,
+        width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(line) = self.chat.get(index) else {
+            return Empty.into_any_element();
+        };
+        // Shown while the pointer is over its message: puts the message's text on the
+        // clipboard, as it was written (the Markdown source of a reply).
+        let hover = theme.chrome_hover;
+        let copy_button = div()
+            .id(("chat-copy", index))
+            .flex_none()
+            .p(px(4.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .invisible()
+            .group_hover("chat-line", |button| button.visible())
+            .hover(move |button| button.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(line) = this.chat.get(index) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(line.text.clone()));
+                }
+            }))
+            .child(icon("copy", 13.0, theme.text_dim));
+        let row = div().group("chat-line").w_full().flex_none().flex();
+        let text = line.text.get(..shown).unwrap_or_default();
+        let id = message_id(index, line.from_user);
+        if line.from_user {
+            // `.chat-user-bubble`
+            let bubble = div()
+                .max_w(px(width - 80.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(theme.border_2)
+                .bg(theme.surface_2)
+                .child(plain(text, theme).id(id).selectable(true));
+            return row
+                .justify_end()
+                .items_end()
+                .gap(px(4.0))
+                .child(copy_button)
+                .child(bubble)
+                .into_any_element();
+        }
+        let this = cx.weak_entity();
+        let reply = markdown(text, theme)
+            .id(id)
+            .lang(self.lang)
+            .selectable(true)
+            .on_link(move |href, window, cx| {
+                let Some(url) = link_target(href) else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| this.open_tab(url, window, cx));
+            });
+        row.flex_col()
+            .items_start()
+            .gap(px(2.0))
+            .child(reply)
+            .child(copy_button)
+            .into_any_element()
     }
 
     pub(super) fn chat_panel(
@@ -146,25 +229,7 @@ impl Browser {
             hold_end(&self.chat_scroll);
         }
         let this = cx.weak_entity();
-        // Shown while the pointer is over its message: puts the message's text on the
-        // clipboard, as it was written (the Markdown source of a reply).
         let hover = theme.chrome_hover;
-        let copy_button = |index: usize, text: &str| {
-            let text = text.to_owned();
-            div()
-                .id(("chat-copy", index))
-                .flex_none()
-                .p(px(4.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .invisible()
-                .group_hover("chat-line", |button| button.visible())
-                .hover(move |button| button.bg(hover))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                })
-                .child(icon("copy", 13.0, theme.text_dim))
-        };
         let footer_chip = |name: &'static str, label: &'static str| {
             div()
                 .flex()
@@ -177,7 +242,9 @@ impl Browser {
                 .child(label)
         };
         // The conversation: the user's bubbles, the agent's replies as Markdown, and each
-        // run of tool calls folded into one line, as Orca's chat shows them.
+        // run of tool calls folded into one line, as Orca's chat shows them. A message out of
+        // sight is not built: the panel is drawn with every frame of the page.
+        let conversation = SharedString::from(self.conversation_id.clone());
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut index = 0;
         while index < self.chat.len() {
@@ -232,34 +299,7 @@ impl Browser {
                 index += calls.len();
                 continue;
             }
-            if line.from_user {
-                // `.chat-user-bubble`
-                rows.push(
-                    div()
-                        .group("chat-line")
-                        .flex()
-                        .justify_end()
-                        .items_end()
-                        .gap(px(4.0))
-                        .child(copy_button(index, &line.text))
-                        .child(
-                            div()
-                                .max_w(px(width - 80.0))
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(12.0))
-                                .border_1()
-                                .border_color(theme.border_2)
-                                .bg(theme.surface_2)
-                                .child(
-                                    plain(&line.text, theme)
-                                        .id(("chat-user-plaintext", index))
-                                        .selectable(true),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            } else if line.failed {
+            if line.failed && !line.from_user {
                 rows.push(
                     div()
                         .text_size(px(12.0))
@@ -267,32 +307,21 @@ impl Browser {
                         .child(line.text.clone())
                         .into_any_element(),
                 );
-            } else if !line.text.is_empty() {
-                // Parsed again on every render, so a streaming reply grows in place.
-                let this = this.clone();
-                rows.push(
-                    div()
-                        .group("chat-line")
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(px(2.0))
-                        .child(
-                            markdown(self.revealed(index, &line.text, at_end, window), theme)
-                                .id(("chat-message", index))
-                                .lang(lang)
-                                .selectable(true)
-                                .on_link(move |href, window, cx| {
-                                    let Some(url) = link_target(href) else {
-                                        return;
-                                    };
-                                    let _ =
-                                        this.update(cx, |this, cx| this.open_tab(url, window, cx));
-                                }),
-                        )
-                        .child(copy_button(index, &line.text))
-                        .into_any_element(),
-                );
+            } else if line.from_user || !line.text.is_empty() {
+                let shown = if line.from_user {
+                    line.text.len()
+                } else {
+                    self.revealed(index, &line.text, at_end, window).len()
+                };
+                let (this, theme) = (this.clone(), *theme);
+                let id = (conversation.clone(), index);
+                let row = in_sight(id, (shown, width.to_bits()), move |_, cx| {
+                    let row =
+                        this.update(cx, |this, cx| this.message(index, shown, width, &theme, cx));
+                    row.unwrap_or_else(|_| Empty.into_any_element())
+                });
+                let used = has_keyboard(message_id(index, line.from_user), window);
+                rows.push(row.always(used).into_any_element());
             }
             index += 1;
         }

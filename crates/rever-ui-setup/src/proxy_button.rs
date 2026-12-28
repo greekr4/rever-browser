@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(chip_label(Some(&proxy()), Lang::En), "Proxy: 10.0.0.2:1080");
         assert_eq!(
             chip_title(Some(&proxy()), Lang::En),
-            "Proxy: socks5://10.0.0.2:1080 — click to edit"
+            "Proxy socks5://10.0.0.2:1080. Click to change it."
         );
         assert_eq!(chip_title(None, Lang::En), "Set a proxy for the browser");
     }

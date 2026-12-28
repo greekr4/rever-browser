@@ -36,6 +36,7 @@ mod scan;
 mod scan_ahead;
 mod scan_analysts;
 mod scan_credentials;
+mod scan_items;
 mod scan_params;
 mod scan_report;
 mod scan_summary;
@@ -119,6 +120,8 @@ fn main() {
             .detach();
             cx.on_action(|_: &shell::shortcuts::Quit, cx| cx.quit());
             #[cfg(target_os = "macos")]
+            quit_when_told(cx);
+            #[cfg(target_os = "macos")]
             set_dock_icon();
             // A --self-check run reads pixels from the engine surface, not the window, so
             // put its window far offscreen to keep it off the screen of whoever is at the
@@ -159,6 +162,52 @@ fn main() {
             })
             .detach();
         });
+}
+
+/// `kill`, Ctrl-C and a terminal that closes end the app as Cmd+Q does, so that the last
+/// changes are written. One that hangs ends all the same.
+#[cfg(target_os = "macos")]
+fn quit_when_told(cx: &App) {
+    use tokio::signal::unix::{SignalKind, signal};
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+    // Under `nohup` a closing terminal is no reason to end, and it stays so.
+    let ignored = |signal: &i32| {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: it only asks for the action, which is plain data and all zero before.
+        let action = unsafe {
+            libc::sigaction(*signal, std::ptr::null(), action.as_mut_ptr());
+            action.assume_init()
+        };
+        action.sa_sigaction == libc::SIG_IGN
+    };
+    let mut signals = vec![libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    signals.retain(|signal| !ignored(signal));
+    if signals.is_empty() {
+        return;
+    }
+    let (tell, told) = futures::channel::oneshot::channel::<()>();
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        runtime.block_on(async {
+            let signals = signals.into_iter().map(SignalKind::from_raw).map(signal);
+            let mut signals: Vec<_> = signals.collect::<std::io::Result<_>>()?;
+            let came = signals.iter_mut().map(|signal| Box::pin(signal.recv()));
+            futures::future::select_all(came).await;
+            std::io::Result::Ok(())
+        })?;
+        let _ = tell.send(());
+        std::thread::sleep(PATIENCE);
+        // SAFETY: it ends the process and nothing else.
+        unsafe { libc::_exit(128 + libc::SIGTERM) }
+    });
+    cx.spawn(async move |cx| {
+        if told.await.is_ok() {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 /// One app per data folder: a second process on the same folder would share the

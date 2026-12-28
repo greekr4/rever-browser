@@ -3,8 +3,9 @@
 //! masked; this module never sees a full value.
 
 use rever_analysis::source_scan::{SourceFindings, UNKNOWN_METHOD};
+use rever_ui_kit::i18n::Lang;
 
-use crate::esc;
+use crate::{esc, say};
 
 /// Only a report with the section carries these rules.
 pub(crate) const CSS: &str = r#"
@@ -20,6 +21,11 @@ pub(crate) const CSS: &str = r#"
 /// in `#inline-script-<n>-L<start>`, as the page line of `line`. The query is left
 /// out: it can carry a token.
 pub fn location(script: &str, line: usize) -> String {
+    // An answer of the site, not a script.
+    if line == 0 {
+        let path = location(script, 1);
+        return path.trim_end_matches(" line 1").to_owned();
+    }
     let path = script
         .split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
@@ -39,18 +45,46 @@ pub fn location(script: &str, line: usize) -> String {
     inline.unwrap_or_else(|| format!("{path} line {line}"))
 }
 
+/// A place that [`location`] wrote, in `lang`.
+pub fn place_in(place: &str, lang: Lang) -> String {
+    let Some((path, line)) = place.rsplit_once(" line ") else {
+        return place.to_owned();
+    };
+    let inline = line
+        .strip_suffix(')')
+        .and_then(|line| line.split_once(" (inline script "));
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match inline {
+        Some((n, script)) if number(n) => say(
+            lang,
+            "report.place.inline",
+            &[("n", n), ("script", script), ("path", path)],
+        ),
+        None if number(line) => say(lang, "report.place.line", &[("n", line), ("path", path)]),
+        _ => place.to_owned(),
+    }
+}
+
 /// Rows one table shows. A generated client can name thousands of paths.
 const MAX_ROWS: usize = 300;
 
-pub(crate) fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec<Vec<String>>) {
+/// A table whose `heading` and `columns` are locale keys.
+pub(crate) fn table(
+    out: &mut String,
+    lang: Lang,
+    heading: &'static str,
+    columns: &[&'static str],
+    rows: Vec<Vec<String>>,
+) {
     if rows.is_empty() {
         return;
     }
     out.push_str(&format!(
-        "<h3>{heading}</h3>\n<table class=\"list\"><thead><tr>"
+        "<h3>{}</h3>\n<table class=\"list\"><thead><tr>",
+        lang.t(heading)
     ));
     for column in columns {
-        out.push_str(&format!("<th>{column}</th>"));
+        out.push_str(&format!("<th>{}</th>", lang.t(column)));
     }
     out.push_str("</tr></thead><tbody>\n");
     let more = rows.len().saturating_sub(MAX_ROWS);
@@ -63,7 +97,8 @@ pub(crate) fn table(out: &mut String, heading: &str, columns: &[&str], rows: Vec
     }
     out.push_str("</tbody></table>\n");
     if more > 0 {
-        out.push_str(&format!("<p class=\"note\">{more} more not shown.</p>\n"));
+        let more = say(lang, "apiScan.params.more", &[("n", &more.to_string())]);
+        out.push_str(&format!("<p class=\"note\">{more}.</p>\n"));
     }
 }
 
@@ -71,16 +106,21 @@ pub(crate) fn mono(text: &str) -> String {
     format!("<td class=\"m\">{}</td>", esc(text))
 }
 
-pub(crate) fn section(out: &mut String, found: &SourceFindings) {
-    out.push_str(
-        "<section id=\"source\">\n<h2>Found in source</h2>\n<p class=\"note\">Read from the \
-         page's scripts and its inline scripts without running them. No model was used. \
-         These rows are not captured calls and are not in the API map. \
-         <span class=\"src unsent\">not sent</span> marks a call the scan did not send in this \
-         session. Secrets are masked.</p>\n",
+pub(crate) fn section(out: &mut String, found: &SourceFindings, lang: Lang) {
+    let unsent = format!(
+        "<span class=\"src unsent\">{}</span>",
+        lang.t("report.source.unsent")
     );
+    out.push_str(&format!(
+        "<section id=\"source\">\n<h2>{}</h2>\n<p class=\"note\">{}</p>\n",
+        lang.t("report.source.title"),
+        say(lang, "report.source.note", &[("unsent", &unsent)]),
+    ));
     if found.is_empty() {
-        out.push_str("<p class=\"note\">The scripts name nothing more.</p>\n</section>\n");
+        out.push_str(&format!(
+            "<p class=\"note\">{}</p>\n</section>\n",
+            lang.t("report.source.empty")
+        ));
         return;
     }
     // What the scan did not send comes first, so the cap of the table does not hide it.
@@ -88,65 +128,91 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings) {
     endpoints.sort_by_key(|e| e.commented || e.seen);
     let endpoints = endpoints.into_iter().map(|e| {
         let (class, label) = match (e.commented, e.seen) {
-            (true, _) => ("commented", "commented out"),
+            (true, _) => ("commented", "report.source.commented"),
             // Another method of the path can be the one that was sent.
-            (false, true) if e.method == UNKNOWN_METHOD => {
-                ("unsent", "path in traffic (method not known)")
-            }
-            (false, true) => ("seen", "in traffic"),
-            (false, false) => ("unsent", "not sent"),
+            (false, true) if e.method == UNKNOWN_METHOD => ("unsent", "report.source.pathOnly"),
+            (false, true) => ("seen", "report.source.inTraffic"),
+            (false, false) => ("unsent", "report.source.unsent"),
         };
         vec![
             mono(&e.method),
             mono(&e.url),
-            format!("<td><span class=\"src {class}\">{label}</span></td>"),
-            mono(&location(&e.script, e.line)),
+            format!(
+                "<td><span class=\"src {class}\">{}</span></td>",
+                lang.t(label)
+            ),
+            mono(&place_in(&location(&e.script, e.line), lang)),
         ]
     });
     table(
         out,
-        "Endpoints",
-        &["Method", "URL", "Seen", "Where"],
+        lang,
+        "report.endpoints.title",
+        &[
+            "traffic.method",
+            "traffic.url",
+            "report.source.seen",
+            "apiScan.params.where",
+        ],
         endpoints.collect(),
     );
     let constants = found.constants.iter().map(|c| {
         vec![
             mono(&c.name),
             mono(&c.value),
-            mono(&location(&c.script, c.line)),
+            mono(&place_in(&location(&c.script, c.line), lang)),
         ]
     });
     table(
         out,
-        "URL constants",
-        &["Name", "Value", "Where"],
+        lang,
+        "report.source.constants",
+        &[
+            "apiScan.params.name",
+            "report.source.value",
+            "apiScan.params.where",
+        ],
         constants.collect(),
     );
     let sockets = found.sockets.iter().map(|s| {
-        let note = if s.commented { "commented out" } else { "" };
+        let note = if s.commented {
+            lang.t("report.source.commented")
+        } else {
+            ""
+        };
         vec![
             mono(&s.url),
             format!("<td>{note}</td>"),
-            mono(&location(&s.script, s.line)),
+            mono(&place_in(&location(&s.script, s.line), lang)),
         ]
     });
     table(
         out,
-        "WebSocket URLs",
-        &["URL", "Note", "Where"],
+        lang,
+        "report.source.sockets",
+        &[
+            "traffic.url",
+            "report.source.noteColumn",
+            "apiScan.params.where",
+        ],
         sockets.collect(),
     );
     let params = found.comment_params.iter().map(|p| {
         vec![
             mono(&p.param),
             mono(p.path.as_deref().unwrap_or("")),
-            mono(&location(&p.script, p.line)),
+            mono(&place_in(&location(&p.script, p.line), lang)),
         ]
     });
     table(
         out,
-        "Parameters named only in comments",
-        &["Parameter", "Near path", "Where"],
+        lang,
+        "report.source.params",
+        &[
+            "report.source.param",
+            "report.source.near",
+            "apiScan.params.where",
+        ],
         params.collect(),
     );
     let secrets = found
@@ -155,8 +221,13 @@ pub(crate) fn section(out: &mut String, found: &SourceFindings) {
         .map(|s| vec![mono(&s.kind), mono(&s.masked), mono(&s.location)]);
     table(
         out,
-        "Secrets",
-        &["Type", "Masked value", "Where"],
+        lang,
+        "report.source.secrets",
+        &[
+            "apiScan.params.type",
+            "report.source.masked",
+            "apiScan.params.where",
+        ],
         secrets.collect(),
     );
     out.push_str("</section>\n");
@@ -178,6 +249,22 @@ mod tests {
             location("http://127.0.0.1:8120/static/api.js", 25),
             "/static/api.js line 25"
         );
+    }
+
+    #[test]
+    fn a_place_is_in_the_language_of_the_report() {
+        for (place, korean) in [
+            (
+                "/ line 60 (inline script 2)",
+                "/ 60번째 줄 (인라인 스크립트 2)",
+            ),
+            ("/a.js line 25", "/a.js 25번째 줄"),
+            ("GET a.test/api/line one", "GET a.test/api/line one"),
+            ("/on line sale", "/on line sale"),
+        ] {
+            assert_eq!(place_in(place, Lang::En), place);
+            assert_eq!(place_in(place, Lang::Ko), korean);
+        }
     }
 
     #[test]
@@ -211,7 +298,7 @@ mod tests {
             ..SourceFindings::default()
         };
         let mut out = String::new();
-        section(&mut out, &found);
+        section(&mut out, &found, Lang::En);
         assert_eq!(out.matches("<tr><td").count(), MAX_ROWS);
         // Those that the scan sent.
         assert!(out.contains(&format!("/api/item{}<", MAX_ROWS + 6)));
@@ -245,7 +332,7 @@ mod tests {
             ..SourceFindings::default()
         };
         let mut out = String::new();
-        section(&mut out, &found);
+        section(&mut out, &found, Lang::En);
         assert!(out.contains("<span class=\"src unsent\">not sent</span></td>"));
         assert!(out.contains(">path in traffic (method not known)</span></td>"));
         assert!(!out.contains(">in traffic</span>"));

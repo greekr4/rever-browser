@@ -163,6 +163,34 @@ pub struct ApiEndpoint {
     pub auth: bool,
 }
 
+impl ApiEndpoint {
+    /// Count the calls of `other` too, an endpoint that turned out to be this one.
+    pub fn absorb(&mut self, other: Self) {
+        self.count += other.count;
+        self.kind = self.kind.max(other.kind);
+        self.auth |= other.auth;
+        if other.last_seen >= self.last_seen {
+            self.last_seen = other.last_seen;
+            self.last_request_id = other.last_request_id;
+        }
+        for status in other.statuses {
+            if !self.statuses.contains(&status) {
+                self.statuses.push(status);
+            }
+        }
+        for (status, calls) in other.status_counts {
+            match self
+                .status_counts
+                .iter_mut()
+                .find(|entry| entry.0 == status)
+            {
+                Some(entry) => entry.1 += calls,
+                None => self.status_counts.push((status, calls)),
+            }
+        }
+    }
+}
+
 /// A request [`EndpointMap::apply`] counted for the first time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrival {
@@ -546,25 +574,7 @@ impl EndpointMap {
                 });
                 continue;
             };
-            let row = &mut folded.endpoints[index];
-            row.count += ep.count;
-            row.kind = row.kind.max(ep.kind);
-            row.auth |= ep.auth;
-            if ep.last_seen >= row.last_seen {
-                row.last_seen = ep.last_seen;
-                row.last_request_id.clone_from(&ep.last_request_id);
-            }
-            for status in &ep.statuses {
-                if !row.statuses.contains(status) {
-                    row.statuses.push(*status);
-                }
-            }
-            for &(status, calls) in &ep.status_counts {
-                match row.status_counts.iter_mut().find(|entry| entry.0 == status) {
-                    Some(entry) => entry.1 += calls,
-                    None => row.status_counts.push((status, calls)),
-                }
-            }
+            folded.endpoints[index].absorb(ep.clone());
         }
         // A row with a folded endpoint is noise when all of its endpoints are: a folded
         // path need not end as its files do.

@@ -37,8 +37,9 @@ values come back unmasked, so follow Secrets below.
   httpOnly ones included. Without `--urls` it reads the selected tab's site.
   `local_storage_get` and `session_storage_get` read the selected tab.
 - `replay_request` sends a captured request again from Rever, with the page's
-  cookies. `repeater_send` sends a captured or a new request from the selected
-  tab. Both let you change the method, address, headers and body.
+  cookies. `repeater_send` sends a captured or a new request from an open tab of
+  its site. Without one it sends nothing and names the address to open. Both let
+  you change the method, address, headers and body.
 - A captured request you move to another origin (a different scheme, host or
   port) carries none of its captured headers or body. Only the method, headers
   and body you give go out, and the method is GET when you give none.
@@ -113,10 +114,11 @@ revb call browser_evaluate '{"expression":"document.title"}'  # run JavaScript i
 
 Write an apostrophe inside the quoted JSON as `'\''`. Rever may ask the user
 before `revb eval` and `revb run`, since they read a file, and before a `revb call`
-whose argument is neither flags nor one valid JSON object. For several steps put
-the calls on one line with `&&` between them. If one fails, the earlier ones
-stay in effect: check the page before retrying and do not repeat completed
-actions.
+whose argument is neither flags nor one valid JSON object. When the user has
+chosen Ask every time, Rever asks before each call that does something. Reading
+goes without a question. For several steps put the calls on one line with `&&`
+between them. If one fails, the earlier ones stay in effect: check the page
+before retrying and do not repeat completed actions.
 <!-- /inside -->
 
 ## Work DOM first
@@ -124,7 +126,9 @@ actions.
 1. `revb call browser_tabs --action list` and pick the tab the user means.
    If it is not open, open it with `browser_tabs --action open --url <url>`.
 2. `revb call browser_snapshot --tab 0 --markdown` reads it (0 is the index
-   from the list; without `--tab` the selected tab is used).
+   from the list; without `--tab` the selected tab is used). The outline holds
+   only what is painted in the viewport. `--belowFold` adds what has to be
+   scrolled to, and `--full` returns the whole document.
 3. `revb call dom_extract ...` for tables, lists or attributes in the selected
    tab (`revb describe dom_extract` shows the input).
 
@@ -136,6 +140,9 @@ It never shows you the page before a navigation as the result: when the new page
 does not answer within 10 seconds, the answer says that the action was done and
 has no snapshot. Do not repeat the action then. Call
 `revb call browser_wait_for --loadState load`, then `browser_snapshot`.
+
+The user can keep addresses out with scope rules. Rever then refuses to open or
+call them, also when a click leads there. Tell the user and do not try another way.
 
 When a page fills in its content later, wait for that instead of taking
 snapshots again and again: `revb call browser_wait_for --url /order/ --text Paid`.
@@ -150,8 +157,7 @@ not an error: check `ready`, and `unmet` names what did not hold.
 Several matches are not yet unique: the timeout names the candidates. A wait
 stays on the tab it started in, even when another tab is selected. Pass `--tab t3`
 to wait in another tab. If that tab closes the wait ends with "the tab is closed".
-A click that opens a new tab says so in a `[popup]` note. Wait in that tab by
-its id.
+When a click opened a new tab, wait in that tab by its id.
 
 ### Selectors
 
@@ -179,13 +185,13 @@ ref yet: narrow the selector or take a snapshot.
 
 `text=` lands on the nearest button, link or field around the text. Visible
 means the element has a box that is not empty or transparent. It can still be
-scrolled out of view. A native checkbox, radio or file input hidden with
-opacity 0 under a styled label is not visible: reach it through its label or
-`role=checkbox[name="..."]`. A click is refused when something else covers the
-element's centre. Typing is refused when something that is not part of the
-field covers it. A dialog does, and so do a sticky header and a banner. A
-placeholder or a label inside the field does not. Selectors do not look inside
-frames: use a ref from a snapshot there.
+scrolled out of view. A native checkbox, radio or file input that a site hides
+under a styled label has a ref in the outline while that label is shown. Use the
+ref: a press goes where a person presses. A click goes to a part of the element
+that nothing covers, and is refused when Rever finds none. Typing is refused when
+something that is not part of the field covers it. A dialog does, and so do a
+sticky header and a banner. A placeholder or a label inside the field does not.
+Selectors do not look inside frames: use a ref from a snapshot there.
 
 Outside Rever a css selector may test the `value` or `content` attribute only
 for an exact value such as `[value="pro"]`, and only once in a selector. Xpath
@@ -209,8 +215,10 @@ pauses, follows an eased path and holds the button like a person, which takes on
 to two seconds more for each action. `browser_click`, `browser_click_modified`,
 `browser_hover`, `browser_type`, `browser_drag`, `browser_draw` and the
 `*_selector` forms take it. It needs the selected tab, so it is refused together
-with `--tab`: a click with `--tab` is sent by script, and the page can tell. Do
-not use `--human` to get past a CAPTCHA or a block: hand those to the user.
+with `--tab`: a click or a hover with `--tab` is sent by script, and the page can
+tell. What only a CSS `:hover` rule shows stays closed then: for that select the tab
+and leave out `--tab`.
+Do not use `--human` to get past a CAPTCHA or a block: hand those to the user.
 
 ### Typing text
 
@@ -241,9 +249,14 @@ the tab (`agent` or `user`). Pass the id as `--tab t3` to a tool that takes it
 closes. An index does not. These tools have no `tab` and work in the selected
 tab only: `browser_click_selector` and its hover and type forms,
 `browser_click_modified`, `browser_drag`, `browser_draw`,
-`browser_scroll_element`, `browser_file_upload`, `dom_extract`, `set_viewport`,
-the storage reads and `repeater_send`. Select your tab with
+`browser_scroll_element`, `browser_file_upload`, `dom_extract`, `set_viewport`
+and the storage reads. Select your tab with
 `browser_tabs --action select --tab t3` before you call one of them.
+<!-- inside -->
+Tabs you open are `user` tabs. A tab marked `agent` belongs to an agent outside
+Rever: leave it alone. You cannot close tabs.
+<!-- /inside -->
+<!-- outside -->
 Tabs you open are `agent` tabs. A popup your action opens is one too, and the
 result says `[popup] tab t5 opened <url> (by the page in tab t3)`. When it opens a
 moment later, your next call with `--tab t3` says so. A popup the user
@@ -278,6 +291,7 @@ through a runner (make, uv, npm, a script that starts a new process each time),
 set `REVB_AGENT` to one name for the whole session, or Rever may see each call
 as a new agent. The id is not a password: it keeps agents from stepping on each
 other, it does not keep a local program out.
+<!-- /outside -->
 
 ## Hand off to the user
 
@@ -337,8 +351,9 @@ is the download. Then call `revb call wait_for_download`. It waits up to 30 seco
 state. A download that ended in the last 30 seconds counts too, and each one is
 returned once. It returns only what you started. `revb call list_downloads` lists the
 last 20, also those of the user and of other agents, the newest last. The files are in
-`~/Downloads/Rever`. An empty `savePath` means that the user has Rever ask where to
-save, and that no file was written.
+`~/Downloads/Rever`. An empty `savePath` means that no file was written: the
+download broke off (its `state` is `interrupted`), or the user has Rever ask where
+to save.
 
 ## Clearing one site
 
@@ -385,9 +400,16 @@ Write the number itself: Rever may ask the user about a line with a shell variab
 <!-- /inside -->
 It returns the `list_requests` row of the first match. Its `status` is missing
 while the response is still on its way. For the next call pass a `--since`
-greater than the `startedAt` you got. Without `--tab` it matches requests of
-the tab selected when the wait starts and of your own tabs. It does not match
-the user's other tabs. `--tab t3` matches one tab only. A timeout is not an error: check
+greater than the `startedAt` you got.
+<!-- outside -->
+Without `--tab` it matches requests of the tab selected when the wait starts and
+of your own tabs, not of the user's other tabs.
+<!-- /outside -->
+<!-- inside -->
+Without `--tab` it matches requests of the tab selected when the wait starts, not
+of one you opened in the background.
+<!-- /inside -->
+`--tab t3` matches one tab only. A timeout is not an error: check
 `matched`, and `arrived` says how many requests came in meanwhile. The same
 8 second default and 30000 ms cap apply.
 
@@ -412,8 +434,8 @@ part of the app's own program. `api list api.json` after
 
 `get_request`, `auth_dump`, `cookie_list`, storage reads and replay results can
 return real cookies, tokens and API keys from the user's sessions (outside
-Rever the headers of `get_request` and the bodies `replay_request` and
-`repeater_send` show come masked, and `auth_dump` is refused). Do not print them
+Rever the headers of `get_request` and `replay_request` and the bodies
+`replay_request` and `repeater_send` show come masked, and `auth_dump` is refused). Do not print them
 in your answer, write them to files or put them in commands. Prefer
 `export_client` and
 `scan_secrets`, which mask them (keep `export_client` at its default), and

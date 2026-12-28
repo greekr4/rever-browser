@@ -42,7 +42,38 @@
   // shadow root.
   const holder = (node) => of(node, "parentElement") || node.getRootNode().host;
 
-  const wanted = fold(query.replace(/\s+/g, " "));
+  // A letter and its marks or the letters of a Korean syllable, one by one, as the name of a
+  // file from a Mac has them.
+  const APART = /(?:[\u1100-\u1112][\u1161-\u1175][\u11a8-\u11c2]?|[\uac00-\ud7a3][\u11a8-\u11c2])\p{M}*|.\p{M}+/gsu;
+  // The text with each of them as one character, and what gives for a place in it the one in
+  // `text`. That is asked for one place after the other.
+  const compose = (text) => {
+    if (text.normalize("NFC") === text) return [text, (index) => index];
+    let whole = "";
+    let from = 0;
+    const joined = [];
+    for (const { 0: part, index } of text.matchAll(APART)) {
+      const one = part.normalize("NFC");
+      if (one === part) continue;
+      whole += text.slice(from, index);
+      from = index + part.length;
+      joined.push({ start: whole.length, end: whole.length + one.length, after: from });
+      whole += one;
+    }
+    whole += text.slice(from);
+    // What is left to change are single characters that have another one for the same.
+    const same = whole.normalize("NFC");
+    let next = 0;
+    return [same.length === whole.length ? same : whole, (index) => {
+      while (next < joined.length && joined[next].start < index) next++;
+      if (!next) return index;
+      const { end, after } = joined[next - 1];
+      // A match that ends inside of a character ends behind it.
+      return after + Math.max(index - end, 0);
+    }];
+  };
+
+  const wanted = fold(query.normalize("NFC").replace(/\s+/g, " "));
 
   if (step === null) {
     // The mark goes and its place stays, for the caret and for the next search. A
@@ -50,7 +81,8 @@
     const bare = (text) => text.replace(/\s/g, "");
     const end = (doc) => {
       const selection = doc?.getSelection();
-      if (selection?.rangeCount && bare(fold(String(selection))) === bare(wanted)) {
+      if (selection?.rangeCount &&
+        bare(fold(String(selection).normalize("NFC"))) === bare(wanted)) {
         selection.collapseToStart();
       }
       for (const frame of doc?.getElementsByTagName("iframe") ?? []) end(frame.contentDocument);
@@ -115,7 +147,8 @@
 
   // The end of a line of text: its matches are taken and the next line starts.
   const endLine = () => {
-    const line = fold(text);
+    const [composed, inText] = compose(text);
+    const line = fold(composed);
     let piece = 0;
     const spot = (index) => {
       while (piece + 1 < pieces.length && pieces[piece + 1].at <= index) piece++;
@@ -124,12 +157,13 @@
     };
     let at = line.indexOf(wanted);
     while (at >= 0 && found.length <= limit) {
-      const start = spot(at);
+      const from = inText(at);
+      const start = spot(from);
       const first = piece;
-      const end = spot(at + wanted.length - 1);
+      const end = spot(inText(at + wanted.length) - 1);
       end.offset++;
       const parts = pieces.slice(first, piece + 1);
-      if (parts.every(isSeen)) found.push({ start, end, at: walked + at, parts });
+      if (parts.every(isSeen)) found.push({ start, end, at: walked + from, parts });
       at = line.indexOf(wanted, at + wanted.length);
     }
     walked += text.length;

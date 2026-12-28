@@ -7,6 +7,9 @@ pub fn fix_hint(id: &str) -> Option<&'static str> {
         "broken_auth" => {
             "Check the session on the server before the handler reads or changes anything, and answer 401 without one. Put the check where every route passes, so that a new route cannot miss it. Send the same request again without cookies and tokens, and once more with invalid ones: both must get a 401 and no data."
         }
+        "access_control" => {
+            "Ask who may come in at the place that answers, and not by the text of the path in front of it. When a rule has to look at the path, let it look at the one that the router found: in one case, decoded and without extra slashes and dots. Refuse what no rule knows. Send the same address in the other spelling again: it must be refused like the first one."
+        }
         "idor" => {
             "Compare the owner of the object with the signed-in user on the server, in the query that loads it. An id that is hard to guess is no check. Ask for the same object with the session of another user again: it must get a 403 or a 404."
         }

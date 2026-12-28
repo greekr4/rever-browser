@@ -19,6 +19,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 use rever_core::approval::ApprovalDetail;
+use rever_ui_kit::halo;
 use rever_ui_kit::i18n::Lang;
 use rever_ui_kit::theme::Theme;
 
@@ -28,8 +29,6 @@ use crate::ui::{LookFn, Tokens, shadow, text};
 pub const REASON_LIMIT: usize = 80;
 /// Diameter of the status dot.
 const DOT: f32 = 7.0;
-/// `.dot.live`: `pulse 1.6s ease-out infinite`
-const PULSE_MS: u64 = 1600;
 /// `.glow`: `breathe 2.4s ease-in-out infinite`
 const BREATHE_MS: u64 = 2400;
 /// The pill's distance from the bottom of the page area.
@@ -237,7 +236,7 @@ pub fn detail_lines(lang: Lang, detail: &ApprovalDetail) -> Vec<String> {
             if let Some(which) = which {
                 lines.push(match lang {
                     Lang::En => format!("{origin}: {which}"),
-                    Lang::Ko => format!("저장소: {origin} ({which})"),
+                    Lang::Ko => format!("스토리지: {origin} ({which})"),
                 });
             }
             lines.join("\n")
@@ -537,6 +536,13 @@ impl Render for HandoffPill {
             Dot::Idle => GREY,
             Dot::Ask => AMBER,
         };
+        // `.dot.live`: it pulses while the agent drives. A question to the user can wait for
+        // hours, and pulses a few times.
+        let (animation, pulse): (_, fn(f32) -> _) = if *state == HandoffPillState::AgentDriving {
+            (halo::endless(), halo::pulse)
+        } else {
+            (halo::waiting(), halo::waiting_pulse)
+        };
         // A spread shadow keeps the dot's small corner radius and draws a rounded
         // square, so the halo is its own circle centered on the dot, under it.
         let dot = div()
@@ -545,17 +551,18 @@ impl Render for HandoffPill {
             .flex_none()
             .when(content.dot != Dot::Idle, |dot| {
                 dot.child(div().absolute().with_animation(
-                    "handoff-pulse",
-                    Animation::new(Duration::from_millis(PULSE_MS)).repeat(),
+                    // Anew for each state.
+                    ("handoff-pulse", self.arm_seq),
+                    animation,
                     move |halo, progress| {
-                        let eased = 1.0 - (1.0 - progress).powi(2);
-                        let spread = 8.0 * eased;
+                        let (grown, opacity) = pulse(progress);
+                        let spread = 8.0 * grown;
                         let size = DOT + 2.0 * spread;
                         halo.left(px(-spread))
                             .top(px(-spread))
                             .size(px(size))
                             .rounded(px(size / 2.0))
-                            .bg(alpha(color, 0.55 * (1.0 - eased)))
+                            .bg(alpha(color, opacity))
                     },
                 ))
             })
@@ -918,7 +925,7 @@ mod tests {
         let ko = pill_content(Lang::Ko, &clear);
         assert_eq!(
             ko.text,
-            "에이전트가 아래 사이트의 쿠키와 저장소를 지워도 될까요? 그 사이트에서 로그아웃됩니다."
+            "에이전트가 아래 사이트의 쿠키와 스토리지를 지워도 될까요? 그 사이트에서 로그아웃됩니다."
         );
         assert_eq!(ko.detail, vec!["쿠키: 3개 (a.test 모든 포트)"]);
         // Stop stays next to Allow and Deny, as the quiet last button.
@@ -944,7 +951,7 @@ mod tests {
             [
                 "쿠키: 12,345개 (a.test 모든 포트)",
                 "공유 쿠키: 6,172개 (test 전체)",
-                "저장소: https://a.test:8443 (로컬과 세션)",
+                "스토리지: https://a.test:8443 (로컬과 세션)",
             ]
         );
         let one = clear(Some(1), Some((1, "test")), (true, false));
@@ -961,7 +968,7 @@ mod tests {
             [
                 "쿠키: 1개 (a.test 모든 포트)",
                 "공유 쿠키: 1개 (test 전체)",
-                "저장소: https://a.test:8443 (로컬)",
+                "스토리지: https://a.test:8443 (로컬)",
             ]
         );
         let storage_only = clear(None, None, (false, true));
@@ -971,7 +978,7 @@ mod tests {
         );
         assert_eq!(
             detail_lines(Lang::Ko, &storage_only),
-            ["저장소: https://a.test:8443 (세션)"]
+            ["스토리지: https://a.test:8443 (세션)"]
         );
         let none = clear(Some(0), None, (false, false));
         assert_eq!(
@@ -1048,7 +1055,7 @@ mod tests {
         assert_eq!(ko[0].chars().count(), DETAIL_LINE_LIMIT);
         assert!(ko[0].starts_with("쿠키: 3개 (login-login-"), "{ko:?}");
         assert!(ko[0].ends_with("login-example.com 모든 포트)"), "{ko:?}");
-        assert!(ko[1].starts_with("저장소: https://login-"), "{ko:?}");
+        assert!(ko[1].starts_with("스토리지: https://login-"), "{ko:?}");
         assert!(ko[1].ends_with("example.com (로컬)"), "{ko:?}");
     }
 
@@ -1178,7 +1185,7 @@ mod tests {
             [
                 "쿠키: 2개 (a.test 모든 포트)",
                 "공유 쿠키: 1개 (test 전체)",
-                "저장소: https://a.test x (로컬)",
+                "스토리지: https://a.test x (로컬)",
             ]
         );
     }
@@ -1392,6 +1399,33 @@ mod view_tests {
         );
         // The host decides when the pill changes; a press alone keeps it.
         assert!(pill.read_with(cx, |pill, _| pill.state().is_some()));
+    }
+
+    /// The next frames the pill asks for once `state` has shown for an hour.
+    fn frames_after_an_hour(
+        state: HandoffPillState,
+        pill: &Entity<HandoffPill>,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        show(state, pill, cx);
+        assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+        cx.executor().advance_clock(Duration::from_secs(3600));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx))
+    }
+
+    #[gpui::test]
+    fn a_question_that_waits_draws_no_more_frames_and_the_next_one_pulses_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (pill, _, cx) = pill(cx);
+        let waiting = HandoffPillState::WaitingForUser { reason: None };
+        assert_eq!(frames_after_an_hour(waiting, &pill, cx), 0);
+        assert_eq!(frames_after_an_hour(upload("a.pdf"), &pill, cx), 0);
+        assert_eq!(frames_after_an_hour(upload("b.pdf"), &pill, cx), 0);
+        assert!(frames_after_an_hour(HandoffPillState::AgentDriving, &pill, cx) > 0);
     }
 
     #[gpui::test]

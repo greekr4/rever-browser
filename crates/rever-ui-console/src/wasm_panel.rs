@@ -382,6 +382,14 @@ mod tests {
         assert_eq!(clip("short".into(), 9), "short");
     }
 
+    #[test]
+    fn the_tabs_have_a_name_and_not_a_key() {
+        for lang in [Lang::En, Lang::Ko] {
+            assert_ne!(lang.t("wasm.summary"), "wasm.summary");
+            assert_ne!(lang.t("wasm.wat"), "wasm.wat");
+        }
+    }
+
     #[gpui::test]
     fn lists_only_wasm_and_opens_its_exports(cx: &mut TestAppContext) {
         let (panel, cx) = cx.add_window_view(|_, cx| {

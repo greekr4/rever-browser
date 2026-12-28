@@ -61,6 +61,11 @@ pub fn random_nonce() -> String {
     s
 }
 
+/// A number of nine digits that no page has by chance, another one each time.
+pub fn random_number() -> u64 {
+    100_000_000 + entropy() % 900_000_000
+}
+
 /// A random prime from [`PRIMES`] (the default arithmetic factor).
 pub fn pick_prime() -> u32 {
     PRIMES[(entropy() as usize) % PRIMES.len()]

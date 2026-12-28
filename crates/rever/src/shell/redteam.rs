@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use rever_ui_kit::theme::Theme;
 
+use crate::app::Browser;
 use crate::app::redteam::{TrustVerify, VerifyStatus};
-use crate::app::{Browser, SCAN_TAB_LANG};
 use crate::scan::ScanPurpose;
 use rever_scope::fence::TrustTier;
 use rever_scope::owned::{VerifyMethod, well_known_url};
@@ -224,18 +224,17 @@ impl Browser {
             .border_1()
             .border_color(theme.status_warn)
             .text_color(theme.status_warn)
-            .child(format!("🛡 {}", SCAN_TAB_LANG.t("scan.panel.fenced")))
+            .child(format!("🛡 {}", self.lang.t("scan.panel.fenced")))
     }
 
     /// The trust-tier badge for the current target: which set the host is in, and
-    /// for an external host a link to prove ownership. Text is English in both
-    /// languages, like the rest of this panel.
+    /// for an external host a link to prove ownership.
     fn trust_badge(&self, cx: &mut Context<Self>) -> Div {
         let (label, color, external) = match self.target_trust_tier(cx) {
-            TrustTier::Loopback => ("Lab (loopback)", CRT_GREEN, false),
-            TrustTier::VerifiedOwned => ("Verified owned host", CRT_GREEN, false),
-            TrustTier::Lab => ("Lab target", CRT_GREEN, false),
-            TrustTier::External => ("External (unverified)", CRT_DIM, true),
+            TrustTier::Loopback => ("scan.trust.loopback", CRT_GREEN, false),
+            TrustTier::VerifiedOwned => ("scan.trust.owned", CRT_GREEN, false),
+            TrustTier::Lab => ("scan.trust.lab", CRT_GREEN, false),
+            TrustTier::External => ("scan.trust.external", CRT_DIM, true),
         };
         let pill = div()
             .px(px(6.0))
@@ -245,7 +244,7 @@ impl Browser {
             .border_1()
             .border_color(rgb(color))
             .text_color(rgb(color))
-            .child(label);
+            .child(self.lang.t(label));
         let row = div().flex().items_center().gap(px(6.0)).child(pill);
         if external && self.trust_verify.is_none() {
             row.child(
@@ -256,7 +255,7 @@ impl Browser {
                     .cursor_pointer()
                     .hover(move |s| s.text_color(rgb(CRT_GREEN)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_trust_verify(cx)))
-                    .child("Verify ownership to enable"),
+                    .child(self.lang.t("scan.trust.verify")),
             )
         } else {
             row
@@ -267,7 +266,7 @@ impl Browser {
     /// Check button. Active testing is only for hosts the user owns, and the token
     /// round-trip is what proves it.
     fn verify_card(&self, verify: &TrustVerify, cx: &mut Context<Self>) -> Div {
-        let hover = rgb(CRT_HOVER);
+        let (hover, lang) = (rgb(CRT_HOVER), self.lang);
         let method = verify.method;
         let token = verify.token.clone();
         let host = verify.host.clone();
@@ -313,13 +312,13 @@ impl Browser {
                 .child(
                     div()
                         .text_color(rgb(CRT_FG))
-                        .child("Publish a file at this URL:"),
+                        .child(lang.t("scan.trust.file")),
                 )
                 .child(code(well_known_url(&host).unwrap_or_else(|| host.clone())))
                 .child(
                     div()
                         .text_color(rgb(CRT_FG))
-                        .child("The file must contain this token:"),
+                        .child(lang.t("scan.trust.token")),
                 )
                 .child(code(token.clone())),
             VerifyMethod::DnsTxt => div()
@@ -328,19 +327,18 @@ impl Browser {
                 .child(
                     div()
                         .text_color(rgb(CRT_FG))
-                        .child(format!("Add a DNS TXT record on {host} with this value:")),
+                        .child(lang.t("scan.trust.dns").replace("{host}", &host)),
                 )
                 .child(code(format!("rever-verify={token}"))),
         };
 
         let status = match &verify.status {
             VerifyStatus::Idle => None,
-            VerifyStatus::Checking => Some(("Checking the host.".to_owned(), CRT_DIM)),
-            VerifyStatus::NotFound => Some((
-                "Token not found yet. Publish it and check again.".to_owned(),
-                CRT_VULN,
-            )),
-            VerifyStatus::Failed(error) => Some((format!("Could not read it. {error}"), CRT_VULN)),
+            VerifyStatus::Checking => Some((lang.t("scan.trust.checking").to_owned(), CRT_DIM)),
+            VerifyStatus::NotFound => Some((lang.t("scan.trust.notFound").to_owned(), CRT_VULN)),
+            VerifyStatus::Failed(key, error) => {
+                Some((lang.t(key).replace("{error}", error), CRT_VULN))
+            }
         };
         let checking = verify.status == VerifyStatus::Checking;
 
@@ -363,7 +361,7 @@ impl Browser {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(CRT_FG))
-                            .child(format!("Verify ownership of {host}")),
+                            .child(lang.t("scan.trust.title").replace("{host}", &host)),
                     )
                     .child(
                         div()
@@ -378,9 +376,11 @@ impl Browser {
                             .child("✕"),
                     ),
             )
-            .child(div().text_color(rgb(CRT_DIM)).child(
-                "Active testing is only for hosts you own. This proves you control the host.",
-            ))
+            .child(
+                div()
+                    .text_color(rgb(CRT_DIM))
+                    .child(lang.t("scan.trust.why")),
+            )
             .child(
                 div()
                     .flex()
@@ -389,7 +389,7 @@ impl Browser {
                     .child(method_button(
                         "verify-method-file",
                         VerifyMethod::WellKnown,
-                        "File",
+                        lang.t("scan.trust.asFile"),
                     ))
                     .child(method_button(
                         "verify-method-dns",
@@ -417,7 +417,7 @@ impl Browser {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.check_trust_verify(cx)
                             }))
-                            .child("Check now"),
+                            .child(lang.t("scan.trust.check")),
                     )
                     .children(status.map(|(text, color)| div().text_color(rgb(color)).child(text))),
             )
@@ -436,7 +436,11 @@ impl Browser {
             .flex_col()
             .gap(px(4.0))
             .text_size(px(11.0))
-            .child(div().text_color(rgb(CRT_DIM)).child("Verified owned hosts"));
+            .child(
+                div()
+                    .text_color(rgb(CRT_DIM))
+                    .child(self.lang.t("scan.trust.list")),
+            );
         for host in hosts {
             let key = host.host.clone();
             let when = rever_core::time::to_iso_string(host.verified_ms)
@@ -469,7 +473,7 @@ impl Browser {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.remove_trusted_host(key.clone(), cx)
                             }))
-                            .child("Remove"),
+                            .child(self.lang.t("common.remove")),
                     ),
             );
         }
@@ -486,7 +490,7 @@ impl Browser {
         answer: fn(&mut Self, bool, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> AnyElement {
-        let lang = SCAN_TAB_LANG;
+        let lang = self.lang;
         let hover = rgb(CRT_HOVER);
         let line = |glyph: &'static str| {
             div()
@@ -549,7 +553,7 @@ impl Browser {
     }
 
     pub(super) fn scan_setup_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let lang = SCAN_TAB_LANG;
+        let lang = self.lang;
         let hover = rgb(CRT_HOVER);
         let scan = self.scan.as_ref();
         let fenced = scan.is_some_and(|scan| scan.fenced());
@@ -754,7 +758,7 @@ impl Browser {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(CRT_DIM))
-                            .child("Target follows the last page tab you looked at."),
+                            .child(lang.t("scan.panel.follows")),
                     )
                 })
                 .child(intensity_row)
@@ -1018,7 +1022,7 @@ impl Browser {
     /// What a finished API scan offers: its HTML report, the two exports and its map,
     /// the sign-in choice for the exports, and what the last export did.
     fn api_scan_actions(&self, cx: &Context<Self>) -> AnyElement {
-        let lang = SCAN_TAB_LANG;
+        let lang = self.lang;
         let hover = rgb(CRT_HOVER);
         let button = |id: &'static str, key: &'static str| {
             div()
@@ -1153,6 +1157,7 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_color(match line.kind {
                             crate::scan::LineKind::Tool => rgb(CRT_TOOL),
                             _ => color,
@@ -1168,10 +1173,14 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
     // its index so it plays once). When the next line arrives this one
     // joins the history above and the new line types at the prompt, like
     // pressing enter in a terminal. The block caret stays steady.
-    let caret = div().flex_none().text_color(rgb(CRT_GREEN)).child("█");
+    let caret = div()
+        .flex_none()
+        .self_end()
+        .text_color(rgb(CRT_GREEN))
+        .child("█");
     let mut prompt = div()
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(6.0))
         .child(div().flex_none().text_color(rgb(CRT_GREEN)).child("$"));
     if let Some(line) = scan.log.last() {
@@ -1185,7 +1194,7 @@ pub(super) fn log_rows(scan: &crate::scan::ScanRun) -> Vec<AnyElement> {
         let chars = full.chars().count().max(1);
         prompt = prompt.child(
             div()
-                .flex_none()
+                .min_w_0()
                 .text_color(rgb(CRT_FG))
                 .line_height(relative(1.4))
                 .with_animation(
@@ -1208,6 +1217,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Bounds, Pixels, TestAppContext, Window, canvas};
+    use rever_ui_kit::i18n::Lang;
 
     use super::*;
 
@@ -1245,26 +1255,56 @@ mod tests {
         column.get()
     }
 
+    /// The tab speaks the language of the window. What a scan writes into its log is English.
     #[test]
-    fn scan_setup_results_labels_are_english_in_both_languages() {
-        use rever_ui_kit::i18n::Lang;
-        for (key, label) in [
-            ("scan.panel.report", "Open report"),
-            ("scan.panel.sendChat", "Send to chat"),
-            ("scan.panel.log", "Activity log"),
+    fn the_labels_of_the_tab_are_in_the_language_of_the_window() {
+        for (key, en, ko) in [
+            ("scan.panel.start", "Scan this site", "이 사이트 스캔"),
+            ("scan.panel.report", "Open report", "보고서 열기"),
+            ("scan.panel.sendChat", "Send to chat", "채팅으로 보내기"),
+            ("scan.panel.log", "Activity log", "활동 기록"),
+            ("scan.risk.caution", "Caution", "주의"),
+            ("scan.trust.check", "Check now", "지금 확인"),
+            ("scan.view.results", "Results", "결과"),
         ] {
-            assert_eq!(Lang::Ko.t(key), Lang::En.t(key));
-            assert_eq!(SCAN_TAB_LANG.t(key), label);
+            assert_eq!((Lang::En.t(key), Lang::Ko.t(key)), (en, ko));
         }
-        // These translations are still used by the separate report window.
-        for (key, label) in [
-            ("scan.panel.fenced", "Safety fence on"),
-            ("scan.panel.copy", "Copy"),
-            ("scan.panel.save", "Save .md"),
-            ("scan.panel.html", "HTML report"),
+    }
+
+    /// A text that stands in the code would be English in both languages.
+    #[test]
+    fn the_client_tab_and_the_scan_tab_have_no_fixed_language() {
+        let panels = include_str!("../panels.rs").split("#[cfg(test)]").next();
+        assert!(!panels.unwrap().contains("Lang::En"));
+        assert!(!include_str!("../app/mod.rs").contains("lang: Lang::En"));
+        // Names, the font, and what a scan writes between two numbers.
+        let names = [
+            "API Scan",
+            "Red Team",
+            "DNS TXT",
+            "rever ❯ api scan",
+            "rever ❯ red team",
+            "Menlo",
+            " of ",
+        ];
+        for (file, code) in [
+            ("redteam.rs", include_str!("redteam.rs")),
+            ("scan_view.rs", include_str!("scan_view.rs")),
+            ("findings_list.rs", include_str!("findings_list.rs")),
         ] {
-            assert_eq!(SCAN_TAB_LANG.t(key), label);
-            assert_ne!(Lang::Ko.t(key), label);
+            let code = code.split("#[cfg(test)]").next().unwrap().lines();
+            for line in code.filter(|line| !line.trim_start().starts_with("//")) {
+                for text in line.split('"').skip(1).step_by(2) {
+                    // Without the places for a value. A locale key has no space.
+                    let words: String = text.split(['{', '}']).step_by(2).collect();
+                    let letters = words.chars().filter(|c| c.is_alphabetic()).count() > 1;
+                    let shown = words.contains(' ') || words.starts_with(char::is_uppercase);
+                    assert!(
+                        !(letters && shown) || names.contains(&text),
+                        "{file}: {text}"
+                    );
+                }
+            }
         }
     }
 
@@ -1314,7 +1354,7 @@ mod tests {
     fn an_own_site_has_a_question_for_each_kind_of_scan() {
         let _own = crate::scan::own_hosts_for_test(&["notes.own-site.test"]);
         let (own, foreign) = ("https://notes.own-site.test/", "https://shop.example.com/");
-        let says = |purpose| question_keys(purpose, own).map(|key| SCAN_TAB_LANG.t(key));
+        let says = |purpose| question_keys(purpose, own).map(|key| Lang::En.t(key));
         let checks = says(ScanPurpose::RedTeam);
         assert!(checks[1].starts_with("Run the machine checks too?"));
         assert_eq!(checks[2..], ["run the checks", "skip the checks"]);
@@ -1351,7 +1391,7 @@ mod tests {
         struct Question;
         impl Render for Question {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let text = question_text(SCAN_TAB_LANG.t("scan.ask.ownChecks"));
+                let text = question_text(Lang::En.t("scan.ask.ownChecks"));
                 div()
                     .w(px(400.0))
                     .text_size(px(11.0))
@@ -1364,6 +1404,41 @@ mod tests {
         let size = cx.debug_bounds("question").unwrap().size;
         assert_eq!(f32::from(size.width), 400.0);
         assert!(f32::from(size.height) > 30.0, "{size:?}");
+    }
+
+    #[gpui::test]
+    fn every_line_of_the_log_wraps_in_its_box(cx: &mut TestAppContext) {
+        struct Log(crate::scan::ScanRun);
+        impl Render for Log {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = log_rows(&self.0).into_iter().enumerate();
+                let rows = rows.map(|(at, row)| {
+                    let row = div().flex().flex_col().child(row);
+                    row.debug_selector(move || format!("line-{at}"))
+                });
+                div()
+                    .w(px(400.0))
+                    .text_size(px(11.0))
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut scan = crate::scan::ScanRun::new("http://127.0.0.1:8099/", 1, "full");
+            for _ in 0..2 {
+                scan.note("a line that goes on ".repeat(20));
+            }
+            Log(scan)
+        });
+        // The newest line types itself in.
+        cx.executor().advance_clock(Duration::from_millis(301));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for line in ["line-0", "line-1"] {
+            let size = cx.debug_bounds(line).unwrap().size;
+            assert!(f32::from(size.height) > 30.0, "{line}: {size:?}");
+        }
     }
 
     #[test]

@@ -7,10 +7,10 @@ use gpui::{
     AnyElement, Context, Entity, MouseButton, MouseDownEvent, Subscription, Window, deferred, div,
     prelude::*, px, rgba, svg,
 };
-use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::i18n::{Lang, import_error};
 use rever_ui_kit::text_input::TextInput;
 
-use crate::browser_import_modal::{empty_import, import_error};
+use crate::browser_import_modal::empty_import;
 use crate::host::{
     BrowserId, BrowserInfo, BrowserProfile, BrowserProfileInfo, ProfileKind, SetupHost,
 };

@@ -26,7 +26,7 @@ tool!(
     WaitForRequest,
     ToolDef::new(
         "wait_for_request",
-        "Wait until a captured request matching the filter arrives, then return its list_requests row. Only requests of `tab` count, or without it your own tabs: the tab selected when the call starts, and for an agent outside Rever its agent tabs too (a popup its click opened included). Use it after a click or a navigation instead of polling list_requests. Every filter you give must match. Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. The row has no status while the response is still on its way; read it with get_request. To wait for the next one, pass a since greater than the startedAt you got, or the same request comes back. A timeout is not an error: read `matched`. Default timeout 8000 ms, at most 30000.",
+        "Wait until a captured request that matches every filter you give arrives, then return its list_requests row. Use it after a click or a navigation instead of polling list_requests. Without `tab` your own tabs count: the tab selected when the call starts, and for an agent outside Rever its agent tabs too (a popup its click opened included). Without `since` only requests that start after this call count, so pass the epoch ms from before your click to catch a request the click already sent. To wait for the next one, pass a since greater than the startedAt you got. The row has no status while the response is still on its way; read it with get_request. A timeout is not an error: read `matched`.",
         schema(
             json!({
                 "host": prop("string", "Substring of the host (e.g. \"api.example.com\")"),
@@ -95,7 +95,10 @@ async fn own_tabs(
     let outside = rever_tools_api::caller::is_external();
     let ids: Vec<u64> = tabs
         .iter()
-        .filter(|tab| Some(tab.id) == selected || (outside && tab.opened_by == TabOwner::Agent))
+        .filter(|tab| {
+            let agents = outside && tab.opened_by == TabOwner::Agent;
+            Some(tab.id) == selected || (agents && tab.other_agent().is_none())
+        })
         .map(|tab| tab.id)
         .collect();
     Some(ids)
@@ -426,7 +429,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn waits_count_the_callers_own_tabs_or_the_tab_named() {
         use rever_tools_api::caller::as_external;
-        use rever_tools_api::tool::{TabInfo, TabOwner};
+        use rever_tools_api::tool::{TabAgent, TabInfo, TabOwner};
 
         let tab = |number: u32, id: u64, active: bool, opened_by: TabOwner| TabInfo {
             number,
@@ -440,6 +443,14 @@ mod tests {
                 tab(1, 10, true, TabOwner::User),
                 tab(2, 20, false, TabOwner::User),
                 tab(3, 30, false, TabOwner::Agent),
+                TabInfo {
+                    agent: Some(TabAgent {
+                        label: "codex".to_owned(),
+                        gone: false,
+                        mine: false,
+                    }),
+                    ..tab(4, 40, false, TabOwner::Agent)
+                },
             ],
             ..Default::default()
         }));
@@ -450,6 +461,7 @@ mod tests {
         };
         sent("none", None, 10_000);
         sent("user", Some(20), 10_001);
+        sent("other agent", Some(40), 10_001);
         sent("agent", Some(30), 10_002);
         sent("selected", Some(10), 10_003);
         let found = |value: Value| value["request"]["requestId"].clone();

@@ -25,6 +25,12 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         check: "noauth_probe({ requestId }) 를 1회 실행한다 — 캡처 요청을 raw 소켓으로 (1) 오너 세션(파티션에서 자동) (2) 쿠키 없이 두 번 보내, 쿠키 없이도 같은 보호 리소스가 오면 인증 우회 확정(high). replay_request 로 Cookie 를 비워도 httpOnly 세션은 credentials:include 로 재첨부되어 \"무인증 200\" 오탐이 나므로, 반드시 noauth_probe 를 쓴다. loopback/lab 게이트.",
     },
     VulnCheck {
+        id: "access_control",
+        owasp: "API5:Broken Function Level Authorization",
+        severity: "high",
+        check: "사용자에게 401 이나 403 을 준 주소가 있으면 refused_path_probe({ baseUrl }) 를 1회 실행한다 — 그 주소들을 대소문자와 빗금과 점과 코드로 쓴 글자가 다른 열 가지 표기로 다시 묻는다. 거절이 표기에만 걸려 있으면 다른 표기가 200 을 받아 접근 통제 우회 확정(high).",
+    },
+    VulnCheck {
         id: "idor",
         owasp: "API1:BOLA/IDOR",
         severity: "high",
@@ -154,7 +160,7 @@ pub(super) const CHECKS: &[VulnCheck] = &[
         id: "websocket",
         owasp: "WSTG-CLNT:WebSocket (CSWSH)",
         severity: "high",
-        check: "WebSocket 핸드셰이크(ws:// 또는 wss:// 엔드포인트)면 websocket_probe({ requestId }) 를 1회 실행한다. 캡처된 핸드셰이크를 오프라인으로 읽어 판정한다. 자격증명 쿠키가 붙은 핸드셰이크가 교차 사이트 또는 없는 Origin 으로도 101 로 완료되어 Origin 검증 흔적이 없으면 교차 사이트 WebSocket 하이재킹(CSWSH) 후보(high), 쿠키나 토큰을 평문 ws:// 로 보내면 medium, URL 쿼리에 인증 토큰이 들어 있으면 medium 이다. loopback/lab 타겟이면 교차 사이트 Origin 과 캡처 쿠키로 업그레이드를 1회 보내 서버가 101 로 완료하면 CSWSH 를 확정(vulnerable:true)한다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지난다. 엔드포인트로 중복을 제거한다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
+        check: "WebSocket 핸드셰이크(ws:// 또는 wss:// 엔드포인트)면 websocket_probe({ requestId }) 를 1회 실행한다. 캡처된 핸드셰이크를 오프라인으로 읽어 판정한다. 자격증명 쿠키가 붙은 핸드셰이크가 교차 사이트 또는 없는 Origin 으로도 101 로 완료되어 Origin 검증 흔적이 없으면 교차 사이트 WebSocket 하이재킹(CSWSH) 후보(high), 쿠키나 토큰을 평문 ws:// 로 보내는 것은 페이지가 https 이거나 호스트가 이 컴퓨터가 아닐 때만 전송에 대한 참고(low)이고 아무것도 증명하지 않는다, URL 쿼리에 인증 토큰이 들어 있으면 medium 이다. loopback/lab 타겟이면 교차 사이트 Origin 과 캡처 쿠키로 업그레이드를 1회 보내 서버가 101 로 완료하면 CSWSH 를 확정(vulnerable:true)한다. 한 번의 전송은 다른 액티브 프로브와 같은 capture-not-send 펜스를 지난다. 엔드포인트로 중복을 제거한다. 기법은 Claude-BugHunter(CC-BY-4.0)에서 가져왔다.",
     },
     VulnCheck {
         id: "http_smuggling",
@@ -177,21 +183,38 @@ pub(super) fn is_auth_endpoint(url: &str) -> bool {
 /// Redirect-like parameter names (narrower than SSRF's URL-bearing set): only the ones
 /// that carry a post-action navigation target, so the open-redirect matcher
 /// attaches to a redirect flow and not to every URL-shaped parameter.
-pub(super) fn is_redirect_param(name: &str) -> bool {
+fn is_redirect_param(name: &str) -> bool {
+    let letters = name.chars().filter(char::is_ascii_alphanumeric);
+    let name: String = letters.map(|c| c.to_ascii_lowercase()).collect();
+    let name = ["url", "uri", "to"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end).filter(|name| !name.is_empty()))
+        .unwrap_or(&name);
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name,
         "url"
             | "next"
             | "return"
-            | "returnurl"
-            | "returnto"
             | "redirect"
-            | "redirect_uri"
             | "callback"
             | "dest"
+            | "destination"
             | "continue"
+            | "forward"
+            | "go"
+            | "goto"
+            | "back"
             | "u"
     )
+}
+
+/// Whether a parameter can say where the browser goes next: its name says so, or the pages send
+/// an address in it.
+pub(super) fn leads_on(name: &str, value: &str) -> bool {
+    let is_address = ["/", "http://", "https://"]
+        .iter()
+        .any(|start| value.starts_with(start));
+    is_redirect_param(name) || is_address
 }
 
 fn is_file_param(name: &str) -> bool {
@@ -306,7 +329,7 @@ pub(super) fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
     {
         push(&mut picked, "ssrf");
     }
-    if names.iter().any(|name| is_redirect_param(name)) {
+    if params.iter().any(|(name, value)| leads_on(name, value)) {
         push(&mut picked, "open_redirect");
     }
     if names.iter().any(|name| is_file_param(name))
@@ -322,7 +345,8 @@ pub(super) fn checks_for(method: &str, url: &str) -> Vec<&'static VulnCheck> {
 
 /// The checks the scan runs on the machine for an endpoint: each is a tool that
 /// takes a captured request and a parameter and answers yes or no.
-pub(super) const MACHINE_CHECKS: [&str; 22] = [
+pub(super) const MACHINE_CHECKS: [&str; 23] = [
+    "access_control",
     "broken_auth",
     "idor",
     "xss",

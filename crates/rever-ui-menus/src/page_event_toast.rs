@@ -166,7 +166,7 @@ pub fn toast_content(lang: Lang, event: &PageEvent) -> (String, Option<i64>) {
         PageEvent::Download { download } => (
             fill(
                 lang.t("toast.downloadFailed"),
-                &[("name", &download.filename), ("state", &download.state)],
+                &[("name", &download.filename)],
             ),
             None,
         ),
@@ -459,19 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn failed_download_reports_state_without_button() {
-        assert_eq!(
-            toast_content(Lang::En, &download(7, "cancelled")),
-            ("Download cancelled: report.pdf".to_owned(), None)
-        );
+    fn a_download_that_is_not_there_has_no_button_and_says_what_to_do() {
         assert_eq!(
             toast_content(Lang::En, &download(7, "interrupted")),
-            ("Download interrupted: report.pdf".to_owned(), None)
+            (
+                "report.pdf was not saved. Check the connection and the free disk space, then try again.".to_owned(),
+                None
+            )
         );
-        // The state is an English word, so the Korean notice does not show it.
         assert_eq!(
             toast_content(Lang::Ko, &download(7, "interrupted")),
-            ("report.pdf 다운로드가 중단되었습니다".to_owned(), None)
+            (
+                "report.pdf 파일을 저장하지 못했습니다. 연결과 디스크 여유 공간을 확인하고 다시 받아 보세요.".to_owned(),
+                None
+            )
         );
     }
 
@@ -634,7 +635,10 @@ mod tests {
         let event: PageEvent = serde_json::from_str(json).unwrap();
         assert_eq!(
             toast_content(Lang::En, &event),
-            ("Download interrupted: a.zip".to_owned(), None)
+            (
+                "a.zip was not saved. Check the connection and the free disk space, then try again.".to_owned(),
+                None
+            )
         );
     }
 
@@ -787,7 +791,10 @@ mod view_tests {
             ("page-event-toast-3", width),
         ] {
             toast.update(cx, |toast, _| toast.beside_chat(chat));
-            push(download(1, &"interrupted ".repeat(20)), &toast, cx);
+            let long = PageEvent::NotSaved {
+                error: "no space left ".repeat(20),
+            };
+            push(long, &toast, cx);
             let notice = cx.debug_bounds(name).unwrap();
             assert!(
                 notice.left() >= px(16.0) && notice.top() >= px(0.0),

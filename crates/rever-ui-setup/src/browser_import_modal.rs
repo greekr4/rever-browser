@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, Context, Empty, Entity, FontWeight, SharedString, Window, anchored, deferred, div,
     point, prelude::*, px, rgba, svg,
 };
-use rever_ui_kit::i18n::Lang;
+use rever_ui_kit::i18n::{Lang, import_error};
 use rever_ui_kit::text_input::TextInput;
 use rever_ui_state::Storage;
 
@@ -64,39 +64,6 @@ const PRIVACY_DENIED: &str = "import.privacyDenied";
 /// System Settings, Privacy and Security, Full Disk Access.
 const FULL_DISK_ACCESS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
-
-/// The first lines a host gives for an import it could not run, each a locale key.
-const HOST_ERROR_CODES: [&str; 8] = [
-    "import.notInstalled",
-    "import.noProfile",
-    "import.keyNotFound",
-    "import.keychainDenied",
-    "import.dbUnreadable",
-    "import.unsupportedDb",
-    "import.unsupportedBrowser",
-    PRIVACY_DENIED,
-];
-
-/// Keep the host's first line short enough for either import view.
-pub(super) fn import_error(error: Option<&str>, lang: Lang) -> String {
-    let line = error
-        .and_then(|message| message.split(['\r', '\n']).next())
-        .unwrap_or_default()
-        .trim();
-    if line.is_empty() {
-        return lang.t("import.failed").to_owned();
-    }
-    if let Some(code) = HOST_ERROR_CODES.iter().find(|code| **code == line) {
-        return lang.t(code).to_owned();
-    }
-    let mut text = line.to_owned();
-    if let Some(home) = std::env::home_dir()
-        && let Some(home) = home.to_str().filter(|path| path.len() > 1)
-    {
-        text = text.replace(home, "~");
-    }
-    text.chars().take(160).collect()
-}
 
 pub(super) fn empty_import(total: u64, lang: Lang) -> &'static str {
     if total == 0 {
@@ -181,7 +148,8 @@ pub struct BrowserImportModal {
     look: LookFn,
     /// `useBrowserImport`'s `open`.
     open: bool,
-    /// On a Mac an empty browser list almost always means Full Disk Access is off.
+    /// On a Mac an empty browser list can mean that Full Disk Access is off. It says the same
+    /// when there is no browser with cookies.
     mac: bool,
     /// Whether the last render showed the modal: the browsers are listed anew each time
     /// it appears.
@@ -419,13 +387,25 @@ fn done_screen(result: Option<&ImportOutcome>, tokens: &Tokens, lang: Lang) -> g
     card
 }
 
-/// The flat guide shown when macOS privacy protection hid the browsers or refused the
-/// cookies file: Full Disk Access is the one setting that lets an app read another app's
-/// data and that the user can add an app to by hand. A one-line summary with an Open
-/// System Settings button, and a disclosure that reveals the steps. `retry`, inside the
+/// What the guide says above its steps, when macOS refused the data of `browser` and when no
+/// browser was found at all. Nobody knows why none was found, so that is only an "if".
+fn guide_text(browser: Option<&str>, lang: Lang) -> (String, &'static str) {
+    match browser {
+        Some(browser) => (
+            fill(lang.t("import.privacyTitle"), &[("browser", browser)]),
+            lang.t("import.privacySub"),
+        ),
+        None => (lang.t("import.none").to_owned(), lang.t("import.noneSub")),
+    }
+}
+
+/// The flat guide shown when macOS privacy protection may have hidden the browsers or refused
+/// the cookies file of `browser`: Full Disk Access is the one setting that lets an app read
+/// another app's data and that the user can add an app to by hand. A one-line summary with an
+/// Open System Settings button, and a disclosure that reveals the steps. `retry`, inside the
 /// last step, runs again what was refused.
 fn privacy_guide(
-    title: String,
+    browser: Option<&str>,
     steps_open: bool,
     busy: bool,
     tokens: &Tokens,
@@ -434,6 +414,7 @@ fn privacy_guide(
     cx: &mut Context<BrowserImportModal>,
 ) -> gpui::Div {
     let theme = tokens.theme;
+    let (title, sub) = guide_text(browser, lang);
     let step3 = lang.t("import.privacyStep3");
     let (before, after) = step3.split_once("{retry}").unwrap_or((step3, ""));
     let step = |n: &'static str, body: AnyElement| {
@@ -517,7 +498,7 @@ fn privacy_guide(
                             div()
                                 .text_size(px(12.5))
                                 .text_color(theme.text_2)
-                                .child(lang.t("import.privacySub")),
+                                .child(sub),
                         ),
                 )
                 .child(
@@ -584,7 +565,7 @@ impl Render for BrowserImportModal {
         // Everything between the title row and the footer.
         let body: AnyElement = if none_found && self.mac {
             privacy_guide(
-                lang.t("import.noneTitle").to_owned(),
+                None,
                 self.guide_open,
                 busy,
                 &tokens,
@@ -821,9 +802,8 @@ impl Render for BrowserImportModal {
                     let browser = selected
                         .as_ref()
                         .map_or("Chrome", |browser| browser.name.as_str());
-                    let title = fill(lang.t("import.privacyTitle"), &[("browser", browser)]);
                     body = body.child(privacy_guide(
-                        title,
+                        Some(browser),
                         self.guide_open,
                         busy,
                         &tokens,
@@ -1104,7 +1084,7 @@ mod tests {
             import_outcome(Err(error.to_owned()), Lang::Ko).text,
             "Keychain 접근이 허용되지 않았습니다. 허용한 뒤 다시 시도해 주세요."
         );
-        for code in HOST_ERROR_CODES {
+        for code in rever_ui_kit::i18n::HOST_ERROR_CODES {
             let text = import_outcome(Err(format!("{code}\ndetail")), Lang::Ko).text;
             assert_ne!(text, code, "{code} has no Korean line");
             assert!(!text.contains("detail"));
@@ -1133,7 +1113,7 @@ mod tests {
     fn appends_count_of_undecryptable_cookies() {
         assert_eq!(
             import_outcome(imported(980, 1_204), Lang::En).text,
-            "Imported 980 cookies. 1,204 could not be decrypted and were skipped."
+            "Imported 980 cookies. 1,204 could not be decrypted."
         );
     }
 
@@ -1404,8 +1384,7 @@ mod view_tests {
                 modal.result(),
                 Some(&ImportOutcome {
                     ok: true,
-                    text: "Imported 1,500 cookies. 3 could not be decrypted and were skipped."
-                        .to_owned(),
+                    text: "Imported 1,500 cookies. 3 could not be decrypted.".to_owned(),
                     privacy: false,
                     imported: 1_500,
                     skipped: 3,
@@ -1554,6 +1533,21 @@ mod view_tests {
         assert_eq!(fixture.host.calls(), ["browsers"]);
         click("import-close", cx);
         assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    }
+
+    #[test]
+    fn a_mac_without_a_browser_is_not_told_that_a_right_is_off() {
+        for (lang, off, says_if) in [(Lang::En, "is off", "If "), (Lang::Ko, "꺼져", "있다면")]
+        {
+            let (title, sub) = guide_text(None, lang);
+            assert!(!title.contains(off), "{title}");
+            assert_eq!(title, lang.t("import.none"));
+            assert!(sub.contains(says_if), "{sub}");
+            // macOS named the browser that it refused, so the cause is known.
+            let (title, refused) = guide_text(Some("Arc"), lang);
+            assert!(title.contains("Arc"), "{title}");
+            assert_ne!(refused, sub);
+        }
     }
 
     #[gpui::test]

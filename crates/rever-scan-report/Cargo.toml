@@ -13,6 +13,8 @@ rever-cli-spec = { path = "../rever-cli-spec" }
 rever-analysis = { path = "../rever-analysis" }
 # Only tree_layout: the map's coordinates. Nothing here draws with gpui.
 rever-ui-apimap = { path = "../rever-ui-apimap" }
+# i18n: the texts of the report's frame in both languages.
+rever-ui-kit = { path = "../rever-ui-kit" }
 # DedupableFinding: what a finding is to the reports.
 rever-scope = { path = "../rever-scope" }
 rever-tools-redteam = { path = "../rever-tools-redteam" }

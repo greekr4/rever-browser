@@ -343,6 +343,26 @@ fn marks_of_json(path: &str, value: &Value, depth: usize, marks: &mut Vec<String
     }
 }
 
+fn plain_name(name: &str) -> String {
+    name.replace(['_', '-'], "").to_ascii_lowercase()
+}
+
+/// Whether one of the `fields` of an answer tells of an error.
+pub fn has_error(fields: &Map<String, Value>) -> bool {
+    const ERROR: [&str; 5] = ["err", "error", "errormessage", "errors", "exception"];
+    let nothing = [
+        json!(null),
+        json!(false),
+        json!(0),
+        json!(""),
+        json!([]),
+        json!({}),
+    ];
+    fields
+        .iter()
+        .any(|(name, value)| ERROR.contains(&plain_name(name).as_str()) && !nothing.contains(value))
+}
+
 /// What the fields that name a state say, and that there is no error.
 fn marks_of_fields(path: &str, fields: &Map<String, Value>) -> Vec<String> {
     /// The answer to somebody who is signed out differs in these alone, in some APIs.
@@ -360,27 +380,14 @@ fn marks_of_fields(path: &str, fields: &Map<String, Value>) -> Vec<String> {
         "statuscode",
         "success",
     ];
-    const ERROR: [&str; 5] = ["err", "error", "errormessage", "errors", "exception"];
-    let plain = |name: &str| name.replace(['_', '-'], "").to_ascii_lowercase();
-    let nothing = [
-        json!(null),
-        json!(false),
-        json!(0),
-        json!(""),
-        json!([]),
-        json!({}),
-    ];
     let mut marks: Vec<String> = fields
         .iter()
         .filter(|(name, value)| {
-            STATE.contains(&plain(name).as_str()) && !value.is_object() && !value.is_array()
+            STATE.contains(&plain_name(name).as_str()) && !value.is_object() && !value.is_array()
         })
         .map(|(name, value)| format!("state {path}/{name} {value}"))
         .collect();
-    if !fields
-        .iter()
-        .any(|(name, value)| ERROR.contains(&plain(name).as_str()) && !nothing.contains(value))
-    {
+    if !has_error(fields) {
         marks.push(format!("no error {path}"));
     }
     marks

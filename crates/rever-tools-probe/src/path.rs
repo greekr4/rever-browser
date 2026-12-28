@@ -53,13 +53,12 @@ impl Tool for PathProbe {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "path_probe",
-            "Probe common backup/disclosure paths (.git/HEAD, .env, *.swp, server-status, sourcemaps, wp-config). Reports any path returning 200 / non-default response. Provide baseUrl OR use the active page origin.",
+            "Probe common backup/disclosure paths (.git/HEAD, .env, *.swp, server-status, sourcemaps, wp-config). The page in the selected tab fetches them, so open the target there first: for another origin, and for a path that redirects, every status is 0. `interesting` marks a status other than that of a random absent path (where that one redirects, only 2xx and 3xx); where that one is 200 too, compare `length` and `contentType`. Paths go out one at a time, yours first, for at most 120 s; `skipped` counts those the page did not ask for or gave no answer to, as when it was left.",
             schema(
                 json!({
                     "baseUrl": { "type": "string", "description": "e.g. https://target.com/. Defaults to active origin." },
-                    "wordlist": { "type": "array", "items": { "type": "string" }, "description": "Override the default path list (max 2000)" },
-                    "concurrency": { "type": "integer", "description": "Default 6" },
-                    "useDefault": { "type": "boolean", "description": "Merge user wordlist with builtin (default true)" }
+                    "wordlist": { "type": "array", "items": { "type": "string" }, "description": "Your own paths, before the builtin ones" },
+                    "useDefault": { "type": "boolean", "description": "Add the builtin list (default true)" }
                 }),
                 &[],
             ),
@@ -115,70 +114,87 @@ impl Tool for PathProbe {
 
             // Learn the "absent" response so a real hidden path is one whose
             // status differs from it.
-            let baseline_status = fetch_status(ctx, &baseline_url).await;
-
-            // shortcut: probes sequentially (the `concurrency` arg is accepted
-            // for API parity); switch to buffered futures if the list grows.
-            let deadline = Instant::now() + SWEEP_BUDGET;
-            let mut results = Vec::with_capacity(queue.len());
-            for u in &queue {
-                if Instant::now() > deadline {
-                    break;
+            let baseline_status = match fetch_status(ctx, &baseline_url).await {
+                Ok(status) => status,
+                Err(error) => {
+                    return err(format!(
+                        "no path was probed, since the page in the selected tab gave no answer: {error}. Open the target there first."
+                    ));
                 }
-                let (status, length, content_type) = fetch_probe(ctx, u).await;
-                let interesting = is_interesting_status(status, baseline_status);
-                results.push(json!({
-                    "url": u,
-                    "status": status,
-                    "length": length,
-                    "contentType": content_type,
-                    "interesting": interesting,
-                }));
-            }
-            // Interesting first (stable), as the TS sort does.
-            results.sort_by(|a, b| b["interesting"].as_bool().cmp(&a["interesting"].as_bool()));
-
-            let interesting = results
-                .iter()
-                .filter(|r| r["interesting"].as_bool() == Some(true))
-                .count();
-            ok(pretty(&json!({
-                "baseUrl": base,
-                "probed": results.len(),
-                "interesting": interesting,
-                "results": results,
-            })))
+            };
+            let answer = sweep(ctx, &base, &queue, baseline_status, SWEEP_BUDGET).await;
+            ok(pretty(&answer))
         })
     }
 }
 
+/// Ask for each address of `queue`, one after the other, for as long as `budget`.
+async fn sweep(
+    ctx: &ToolContext,
+    base: &str,
+    queue: &[String],
+    baseline_status: u64,
+    budget: Duration,
+) -> Value {
+    let deadline = Instant::now() + budget;
+    let mut results = Vec::with_capacity(queue.len());
+    for u in queue {
+        if Instant::now() > deadline {
+            break;
+        }
+        // The page gave no answer: that says nothing about the path.
+        let Ok((status, length, content_type)) = fetch_probe(ctx, u).await else {
+            continue;
+        };
+        let interesting = is_interesting_status(status, baseline_status);
+        results.push(json!({
+            "url": u,
+            "status": status,
+            "length": length,
+            "contentType": content_type,
+            "interesting": interesting,
+        }));
+    }
+    // Interesting first (stable), as the TS sort does.
+    results.sort_by(|a, b| b["interesting"].as_bool().cmp(&a["interesting"].as_bool()));
+
+    let interesting = results
+        .iter()
+        .filter(|r| r["interesting"].as_bool() == Some(true))
+        .count();
+    json!({
+        "baseUrl": base,
+        "probed": results.len(),
+        "skipped": queue.len() - results.len(),
+        "interesting": interesting,
+        "results": results,
+    })
+}
+
 /// `fetch(u, {credentials:'include', redirect:'manual'})` in the page, returning
-/// the status only (0 on error) — used for the baseline.
-async fn fetch_status(ctx: &ToolContext, url: &str) -> u64 {
+/// the status only (0 when the fetch fails), used for the baseline. `Err` when the page gave no
+/// answer.
+async fn fetch_status(ctx: &ToolContext, url: &str) -> Result<u64, String> {
     let expr = format!(
         "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});await r.arrayBuffer();return r.status}}catch(e){{return 0}}}})()",
         json_str(url)
     );
-    match ctx.browser.evaluate(&expr).await {
-        Ok(value) => value.as_u64().unwrap_or(0),
-        Err(_) => 0,
-    }
+    let value = ctx.browser.evaluate(&expr).await?;
+    Ok(value.as_u64().unwrap_or(0))
 }
 
-/// `fetch` in the page returning `{status, length, ct}`.
-async fn fetch_probe(ctx: &ToolContext, url: &str) -> (u64, u64, String) {
+/// `fetch` in the page returning `{status, length, ct}`. `Err` when the page gave no answer.
+async fn fetch_probe(ctx: &ToolContext, url: &str) -> Result<(u64, u64, String), String> {
     let expr = format!(
         "(async()=>{{try{{const r=await fetch({},{{credentials:'include',redirect:'manual'}});const buf=await r.arrayBuffer();return {{status:r.status,length:buf.byteLength,ct:r.headers.get('content-type')||''}}}}catch(e){{return {{status:0,length:0,ct:''}}}}}})()",
         json_str(url)
     );
-    match ctx.browser.evaluate(&expr).await {
-        Ok(value) => (
-            value["status"].as_u64().unwrap_or(0),
-            value["length"].as_u64().unwrap_or(0),
-            value["ct"].as_str().unwrap_or_default().to_owned(),
-        ),
-        Err(_) => (0, 0, String::new()),
-    }
+    let value = ctx.browser.evaluate(&expr).await?;
+    Ok((
+        value["status"].as_u64().unwrap_or(0),
+        value["length"].as_u64().unwrap_or(0),
+        value["ct"].as_str().unwrap_or_default().to_owned(),
+    ))
 }
 
 /// `JSON.stringify(s)` for embedding a string literal in an evaluated expression.
@@ -257,7 +273,31 @@ impl Tool for LfiProbe {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rever_tools_api::tool::Browser;
+
     use super::*;
+
+    /// A page that is left after it ran so many scripts, and how many it was asked to run.
+    struct Page(usize, AtomicUsize);
+
+    impl Browser for Page {
+        fn evaluate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+            let ran = self.1.fetch_add(1, Ordering::Relaxed) < self.0;
+            Box::pin(async move {
+                let answer = json!({ "status": 404, "length": 1, "ct": "text/html" });
+                ran.then_some(answer)
+                    .ok_or_else(|| "the tab is closed".to_owned())
+            })
+        }
+    }
+
+    fn with_page(scripts: usize) -> ToolContext {
+        let page = Page(scripts, AtomicUsize::new(0));
+        ToolContext::new(Arc::default(), Arc::new(page), std::env::temp_dir())
+    }
 
     /// The sweep also asks the base for a path that is not there, to compare the others with.
     #[tokio::test]
@@ -277,6 +317,27 @@ mod tests {
         clear_rules();
         let text = format!("{:?}", answer.content);
         assert!(answer.is_error && text.contains("Out of scope"), "{text}");
+    }
+
+    /// A path that was never asked for must not read as one that is not there.
+    #[tokio::test]
+    async fn a_sweep_says_how_many_paths_it_left_out() {
+        let queue =
+            [".git/HEAD", ".env", "server-status"].map(|path| format!("https://a.test/{path}"));
+        let ctx = with_page(100);
+        let cut = sweep(&ctx, "https://a.test/", &queue, 404, Duration::ZERO).await;
+        let count = |answer: &Value, key: &str| answer[key].as_u64().unwrap();
+        assert!(count(&cut, "skipped") > 0, "{cut}");
+        assert_eq!(count(&cut, "probed") + count(&cut, "skipped"), 3);
+        let whole = sweep(&ctx, "https://a.test/", &queue, 404, SWEEP_BUDGET).await;
+        assert_eq!((count(&whole, "probed"), count(&whole, "skipped")), (3, 0));
+        // The page is left after the first path.
+        let left = sweep(&with_page(1), "https://a.test/", &queue, 404, SWEEP_BUDGET).await;
+        assert_eq!((count(&left, "probed"), count(&left, "skipped")), (1, 2));
+        // Without a page there is nothing to say.
+        let args = json!({ "baseUrl": "https://a.test/" });
+        let none = PathProbe.call(&ToolContext::for_tests(), args).await;
+        assert!(none.is_error, "{:?}", none.content);
     }
 
     #[test]

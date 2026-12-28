@@ -220,6 +220,7 @@ pub const WRITE_TOOLS: &[&str] = &[
     // Red Team.
     "finding_add",
     "finding_remove",
+    "finding_update",
     "lab_target",
     "redteam_start",
     "scope_add",
@@ -264,6 +265,9 @@ pub const WRITE_TOOLS: &[&str] = &[
     "pickle_gadget",
     "race_probe",
     "redteam_alt_session_set",
+    "refused_path_probe",
+    "script_runs",
+    "shown_where",
     "sqli_probe",
     "ssrf_probe",
     "ssti_probe",

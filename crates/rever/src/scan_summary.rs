@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rever_chat_core::format_error::{TurnTrouble, turn_trouble};
 use rever_cli_spec::cli_spec::{CliParam, Record};
 use rever_cli_spec::shelf::ShelfSite;
 #[cfg(test)]
@@ -31,7 +32,8 @@ use crate::scan_report::scrub;
 use rever_ui_kit::i18n::Lang;
 
 /// Endpoints in one model call. With [`LINE_CHARS`] a call holds at most 24,000
-/// characters of endpoint lines, about 6,000 tokens.
+/// characters of endpoint lines, about 6,000 tokens. A row with names behind it has up to 450
+/// more ([`Item::told`]).
 pub(crate) const BATCH: usize = 40;
 /// Time of one model call. A call with no answer by then ends the step.
 pub(crate) const CALL_TIME: Duration = Duration::from_secs(4 * 60);
@@ -77,13 +79,35 @@ pub(crate) fn key(host: &str, method: &str, path: &str) -> Key {
 }
 
 /// One endpoint as the model reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub(crate) struct Item {
     pub(crate) key: Key,
     /// Masked. Names, statuses and the response shape: never a captured value.
     pub(crate) line: String,
     /// Last seen in an earlier session: the scan did not call it.
     pub(crate) earlier: bool,
+    /// The names that its slot stands for ([`crate::scan_items::Names`]).
+    pub(crate) names: (String, usize),
+}
+
+/// One more name behind it makes no other endpoint: nobody is asked about it again.
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.key, &self.line, self.earlier) == (&other.key, &other.line, other.earlier)
+    }
+}
+
+impl Item {
+    /// The line with the names that the row stands for, as an agent reads it.
+    pub(crate) fn told(&self) -> String {
+        let line = &self.line;
+        match (&*self.names.0, self.names.1) {
+            ("", 0) => line.clone(),
+            ("", left) => format!("{line} | names it stands for: {left}"),
+            (names, 0) => format!("{line} | stands for: {names}"),
+            (names, left) => format!("{line} | stands for: {names} and {left} more"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +168,7 @@ pub(crate) fn report_items(rows: &mut [EndpointRow], captured: &[StoredRequest])
             key: key(&row.host, &row.method, &row.path),
             line: line(row, captured, &masked),
             earlier: row.earlier_session,
+            names: Default::default(),
         })
         .collect()
 }
@@ -421,13 +446,15 @@ impl Outcome {
     }
 
     /// Why the report has no summary at all, when it has none.
-    pub(crate) fn missing(&self) -> Option<String> {
+    pub(crate) fn missing(&self, lang: Lang) -> Option<String> {
         if !self.summaries.is_empty() || self.asked == 0 {
             return None;
         }
         Some(match &self.failed {
-            Some(why) => format!("The summary step ended without one: {why}."),
-            None => "The summary bound was reached before the first call.".to_owned(),
+            Some(why) => lang
+                .t("report.endpoints.failed")
+                .replace("{why}", &reason(why, lang)),
+            None => lang.t("report.endpoints.bound").to_owned(),
         })
     }
 }
@@ -625,20 +652,19 @@ pub(crate) fn prompt(batch: &[Item], lang: Lang) -> String {
     };
     let mut out = format!("{PROMPT}{rule}\n\nEndpoints:\n");
     for (at, item) in batch.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", at + 1, item.line));
+        out.push_str(&format!("{}. {}\n", at + 1, item.told()));
     }
     out
 }
 
 /// The summaries of an answer by the index of their item in the batch of `len` items.
 pub(crate) fn parse(text: &str, len: usize) -> Result<Vec<(usize, Summary)>, String> {
-    const WRONG: &str = "the answer was not the JSON list asked for";
     let list = text
         .find('[')
         .zip(text.rfind(']'))
         .filter(|(start, end)| start < end)
         .and_then(|(start, end)| serde_json::from_str::<Vec<Value>>(&text[start..=end]).ok())
-        .ok_or(WRONG)?;
+        .ok_or_else(|| ended("report.ended.badAnswer", ""))?;
     let found: Vec<(usize, Summary)> = list
         .iter()
         .filter_map(|entry| {
@@ -651,10 +677,55 @@ pub(crate) fn parse(text: &str, len: usize) -> Result<Vec<(usize, Summary)>, Str
         })
         .collect();
     if found.is_empty() {
-        Err(WRONG.to_owned())
+        Err(ended("report.ended.badAnswer", ""))
     } else {
         Ok(found)
     }
+}
+
+/// Why a summary or an analyst session ended without a result, when the app itself says so: the
+/// `key` in the text table. The log has it in English, and a report in its language ([`reason`]).
+pub(crate) fn ended(key: &'static str, what: &str) -> String {
+    Lang::En.t(key).replace("{what}", what)
+}
+
+/// `why` a step ended, in `lang`: one of [`ended`], or a trouble of the agent that is known.
+/// Anything else stays as the agent said it.
+fn reason(why: &str, lang: Lang) -> String {
+    const OWN: [&str; 7] = [
+        "report.ended.badAnswer",
+        "report.ended.broke",
+        "report.ended.permission",
+        "report.ended.stopped",
+        "report.ended.timedOut",
+        "report.ended.tool",
+        "report.ended.unanswered",
+    ];
+    let own = OWN.into_iter().find_map(|key| {
+        let text = Lang::En.t(key);
+        let (before, after) = text.split_once("{what}").unwrap_or((text, ""));
+        // An agent can leave out the name of its tool.
+        let what = why.strip_prefix(before.trim_end())?.strip_suffix(after)?;
+        Some(sentence(&lang.t(key).replace("{what}", what.trim())))
+    });
+    own.unwrap_or_else(|| {
+        let key = match turn_trouble(why) {
+            TurnTrouble::SignIn => "report.ended.signIn",
+            TurnTrouble::Credit => "report.ended.credit",
+            TurnTrouble::Limit(None) => "report.ended.limit",
+            TurnTrouble::Limit(Some(when)) => {
+                return lang.t("report.ended.limitUntil").replace("{when}", &when);
+            }
+            TurnTrouble::TooLong => "report.ended.tooLong",
+            TurnTrouble::Cut => "report.ended.cut",
+            TurnTrouble::Steps => "report.ended.steps",
+            TurnTrouble::Refused => "report.ended.refused",
+            TurnTrouble::Busy => "report.ended.busy",
+            TurnTrouble::Connection => "report.ended.connection",
+            TurnTrouble::Other => return why.to_owned(),
+        };
+        lang.t(key).to_owned()
+    })
 }
 
 /// Model-written text as one line of at most [`SENTENCE_CHARS`] characters.
@@ -681,7 +752,7 @@ fn thousands(n: u64) -> String {
 }
 
 /// Put the summaries on the report's rows. A report left with none says why.
-pub(crate) fn apply(input: &mut ReportInput, outcome: &Outcome) {
+pub(crate) fn apply(input: &mut ReportInput, outcome: &Outcome, lang: Lang) {
     for row in input.endpoints.iter_mut().filter(|row| !row.framework) {
         row.summary = outcome
             .summaries
@@ -691,7 +762,7 @@ pub(crate) fn apply(input: &mut ReportInput, outcome: &Outcome) {
     if input.endpoints.iter().any(|row| row.summary.is_some()) {
         input.meta.summary_model = outcome.model.clone();
     } else {
-        input.summary_missing = outcome.missing();
+        input.summary_missing = outcome.missing(lang);
     }
 }
 
@@ -760,17 +831,20 @@ where
                     }
                     AgentEvent::Unfinished(why) | AgentEvent::Failed(why) => return Err(why),
                     AgentEvent::ToolCall(name, _) => {
-                        return Err(format!("the model tried to run the tool {name}"));
+                        return Err(ended("report.ended.tool", &name));
                     }
                     AgentEvent::Permission(_) => {
-                        return Err("the model asked to run a tool".to_owned());
+                        return Err(ended("report.ended.permission", ""));
                     }
                     AgentEvent::ToolResult(..) | AgentEvent::Refusal(_) => {}
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(format!("no answer within {} seconds", within.as_secs()));
+                return Err(ended(
+                    "report.ended.timedOut",
+                    &within.as_secs().to_string(),
+                ));
             }
             // A wake, or a second at most: a wake that came before the drain is not lost.
             let _ = rx.recv_timeout(left.min(Duration::from_secs(1)));
@@ -896,7 +970,7 @@ impl Job {
             let watchdog = wake.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(limit);
-                let why = format!("no answer within {} seconds", limit.as_secs());
+                let why = ended("report.ended.timedOut", &limit.as_secs().to_string());
                 end(&result, &progress, &stop, &why);
                 watchdog();
             });
@@ -914,7 +988,7 @@ impl Job {
             }))
             .unwrap_or_else(|_| Outcome {
                 asked: items.len(),
-                failed: Some("the summary step stopped on an internal error".to_owned()),
+                failed: Some(ended("report.ended.broke", "")),
                 ..Outcome::default()
             });
             // Only the summaries of the calls that answered whole. A store that cannot
@@ -1048,6 +1122,7 @@ mod tests {
             statuses: vec![200],
             shelf: Some(structure(method, path)),
             summary: None,
+            named_in: None,
             earlier_session: earlier,
             framework: false,
             params: Vec::new(),
@@ -1191,7 +1266,7 @@ mod tests {
         assert_eq!(second.summaries, first.summaries);
         assert_eq!((second.asked, second.calls, second.reused), (0, 0, 2));
         let mut input = report(rows.to_vec());
-        apply(&mut input, &second);
+        apply(&mut input, &second, Lang::En);
         assert!(input.endpoints.iter().all(|row| row.summary.is_some()));
         assert_eq!(input.summary_missing, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1603,7 +1678,7 @@ mod tests {
         );
         outcome.model = Some("made-up-model".to_owned());
         let mut input = report(rows);
-        apply(&mut input, &outcome);
+        apply(&mut input, &outcome, Lang::En);
         let html = rever_scan_report::render(&input);
         assert!(html.contains("Reads the cart of the user."), "{html}");
         assert!(html.contains("Returns items and total."));
@@ -1624,7 +1699,7 @@ mod tests {
             &mut |_| (),
         );
         let mut input = report(rows);
-        apply(&mut input, &outcome);
+        apply(&mut input, &outcome, Lang::En);
         let html = rever_scan_report::render(&input);
         assert!(!html.contains("Endpoints summarized"));
         assert!(html.contains("/api/cart") && html.contains("/api/me"));
@@ -1746,6 +1821,65 @@ mod tests {
                 .as_deref(),
             Some("no CLI")
         );
+    }
+
+    #[test]
+    fn the_report_says_in_its_language_why_there_is_no_summary() {
+        let ask = |events: Vec<AgentEvent>| {
+            let answer = agent(vec![events]).ask("p", Duration::ZERO, &AtomicBool::new(false));
+            answer.unwrap_err()
+        };
+        let tool = |name: &str| ask(vec![AgentEvent::ToolCall(name.to_owned(), Value::Null)]);
+        let agents = [
+            "max_tokens",
+            "max_turn_requests",
+            "refusal",
+            "network_error",
+        ];
+        let agents = agents.map(|stop| rever_chat_core::format_error::unfinished(stop).unwrap());
+        let told = |why: &str| {
+            let outcome = Outcome {
+                asked: 1,
+                failed: Some(sentence(why)),
+                ..Outcome::default()
+            };
+            outcome.missing(Lang::Ko).unwrap()
+        };
+        let own = [
+            tool("Bash"),
+            tool(""),
+            ask(Vec::new()),
+            parse("no list", 1).unwrap_err(),
+            STOPPED.to_owned(),
+            ended("report.ended.broke", ""),
+            ended("report.ended.permission", ""),
+            ended("report.ended.unanswered", ""),
+            "You've hit your usage limit".to_owned(),
+        ];
+        for why in own.iter().map(String::as_str).chain(agents) {
+            let text = told(why).replace("Bash", "").replace("JSON", "");
+            assert!(!text.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+        }
+        assert!(told(&tool("Bash")).contains("Bash"));
+        assert!(!told(&tool("")).contains("  "));
+        assert!(told("some words of its own").contains("some words of its own"));
+    }
+
+    #[test]
+    fn the_report_names_the_time_a_limit_resets() {
+        let outcome = Outcome {
+            asked: 1,
+            failed: Some("You've hit your usage limit · resets 3:45pm".to_owned()),
+            ..Outcome::default()
+        };
+        let [en, ko] = [Lang::En, Lang::Ko].map(|lang| outcome.missing(lang).unwrap());
+        assert_eq!(
+            en,
+            "The summary step ended without one: the model reached its usage limit (resets 3:45pm)."
+        );
+        assert!(ko.contains("3:45pm"), "{ko}");
+        let rest = ko.replace("3:45pm", "");
+        assert!(!rest.contains(|c: char| c.is_ascii_alphabetic()), "{ko}");
     }
 
     #[test]
@@ -2049,7 +2183,7 @@ mod tests {
         assert_eq!((outcome.calls, outcome.asked), (0, 2));
         assert_eq!(outcome.failed.as_deref(), Some(STOPPED));
         let mut input = report(rows.to_vec());
-        apply(&mut input, &outcome);
+        apply(&mut input, &outcome, Lang::En);
         let html = rever_scan_report::render(&input);
         assert!(!html.contains("Endpoints summarized"), "{html}");
     }

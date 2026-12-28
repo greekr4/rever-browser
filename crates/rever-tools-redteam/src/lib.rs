@@ -9,6 +9,7 @@ mod args;
 pub mod findings;
 pub mod fix_hints;
 pub mod kept;
+pub mod proof;
 pub mod robots;
 pub mod scan;
 pub mod scope;
@@ -224,6 +225,7 @@ mod tests {
                 "finding_list",
                 "finding_export",
                 "finding_remove",
+                "finding_update",
                 "redteam_start",
                 "scope_status",
                 "scope_set",

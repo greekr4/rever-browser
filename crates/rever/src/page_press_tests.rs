@@ -167,6 +167,10 @@ impl Pages {
         let (id, key) = self.ask(move |headless, answer| {
             let engine = &mut headless.engine;
             let id = engine.open(url, PhysicalSize::new(600, 500)).unwrap();
+            if tab == In::Worker {
+                let roots = rever_inject::closed_roots::CLOSED_ROOTS;
+                engine.add_init_script(id, roots.to_owned());
+            }
             answer.send((id, engine.webview_u64(id).unwrap())).unwrap();
         });
         let page = Page {
@@ -669,6 +673,85 @@ fn a_named_tab_is_used_as_the_one_in_front(pages: &Pages) {
     none_wrong(wrong);
 }
 
+/// A hover from script opens and closes what the mouse does: menus listen to one or the other
+/// of these events. The second element is inside of what the first one entered.
+fn a_hover_from_script_is_a_move_of_the_mouse(pages: &Pages) {
+    let body = "<style>nav { padding: 20px; } button { margin: 20px; }</style><nav id=bar>\
+        <button id=one><span id=label>Products</span></button><button id=two>Help</button></nav><script>\
+        window.moves = []; window.moved = new Set(); const idOf = (el) => (el ? el.id || 'body' : '-');\
+        for (const el of [document.body, ...['bar', 'one', 'label', 'two'].map(byId)])\
+        for (const kind of ['pointer', 'mouse']) {\
+        el.addEventListener(kind + 'move', (e) => moved.add(`${kind}move ${idOf(e.target)}`));\
+        for (const what of ['over', 'enter', 'out', 'leave']) el.addEventListener(kind + what, (e) => {\
+        if (e.target === el) moves.push(`${kind}${what} ${idOf(el)} ${idOf(e.relatedTarget)}`); }); }\
+        </script>";
+    let site = Site::start(format!("{HEAD}{body}"));
+    let moves = each([In::Front, In::Named], |tab| {
+        let page = &pages.open(&site.address, tab);
+        let hover = |name: &str| ("browser_hover", json!({ "ref": name }));
+        let said = call_all(page, [hover("\"Products\""), hover("\"Help\"")], tab);
+        settle(page);
+        (
+            page.evaluate("moves.concat([...moved].sort()).join()"),
+            said,
+        )
+    });
+    let [(front, _), (named, said)] = &moves[..] else {
+        unreachable!()
+    };
+    assert_eq!(named, front, "{said:#?}");
+    for line in [
+        "pointerenter bar -",
+        "mouseenter label -",
+        "mouseleave one two",
+    ] {
+        assert!(front.contains(line), "{line}: {front}");
+    }
+    assert!(!front.contains("leave bar"), "{front}");
+    // A press takes the pointer along, so a hover after it opens the menu anew.
+    let site = Site::start(format!("{HEAD}{body}"));
+    each([In::Front, In::Named], |tab| {
+        let page = &pages.open(&site.address, tab);
+        let of = |tool: &'static str, name: &str| (tool, json!({ "ref": name }));
+        let calls = [
+            of("browser_hover", "\"Products\""),
+            of("browser_click", "\"Help\""),
+            of("browser_hover", "\"Products\""),
+        ];
+        let said = call_all(page, calls, tab);
+        settle(page);
+        let entered =
+            page.evaluate("`${moves.filter((line) => line.startsWith('mouseenter one')).length}`");
+        assert_eq!(entered, r#"Ok(String("2"))"#, "{tab:?}: {said:#?}");
+    });
+}
+
+/// What the text of `browser_press_key` tells an agent to do with a field that holds something.
+fn the_keys_that_clear_a_field_clear_it(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<input id=name aria-label=Name value='Old text'>"
+    ));
+    each([In::Front, In::Named], |tab| {
+        let page = &pages.open(&site.address, tab);
+        let key = |key: &str, held: &[&str]| {
+            let args = json!({ "ref": "\"Name\"", "key": key, "modifiers": held });
+            ("browser_press_key", args)
+        };
+        let all = if cfg!(target_os = "macos") {
+            "Meta"
+        } else {
+            "Control"
+        };
+        let said = call_all(page, [key("a", &[all]), key("Delete", &[])], tab);
+        settle(page);
+        assert_eq!(
+            page.evaluate("byId('name').value"),
+            r#"Ok(String(""))"#,
+            "{said:#?}"
+        );
+    });
+}
+
 /// The order of a press, spelled out: the tab in front could be wrong too.
 fn a_press_moves_the_focus_between_mousedown_and_pointerup(pages: &Pages) {
     let body = "<input id=name aria-label='List name' value=Old><button id=other>Other</button>";
@@ -996,10 +1079,16 @@ fn a_blur_and_an_enter_send_no_more_than_a_click(pages: &Pages) {
     };
 
     fence::acquire_strict_fence();
-    // On this computer nothing is held: every one of the three sends all of it.
+    // On this computer only the sign out is held, without which a scan has no session: every
+    // one of the three sends all the rest.
     let site = Site::start(format!("{HEAD}{SENDER}"));
-    let (foreign, said) = run(&[&site.address, public]);
+    let (mut foreign, said) = run(&[&site.address, public]);
     let arrived = by_cause(site.got());
+    for held in &mut foreign {
+        let here = held.extract_if(.., |held| held.contains(&site.address));
+        let here: Vec<String> = here.collect();
+        assert!(here.len() == 1 && here[0].contains("/logout "), "{here:?}");
+    }
     // The user's own site, first with no yes and then with one.
     let proved = crate::scan::own_hosts_for_test(&["press.test"]);
     fence::set_own_site_scan(Some(OwnSiteScan::Held));
@@ -1037,8 +1126,13 @@ fn a_blur_and_an_enter_send_no_more_than_a_click(pages: &Pages) {
             .filter(|sent| cause != 1 || !sent.starts_with(native));
         of.cloned().collect()
     };
+    let here: Vec<String> = all
+        .iter()
+        .filter(|sent| !sent.ends_with("/logout"))
+        .cloned()
+        .collect();
     for (cause, arrived) in arrived.iter().enumerate() {
-        assert_eq!(*arrived, of_cause(cause, &all), "{cause}: {said:#?}");
+        assert_eq!(*arrived, of_cause(cause, &here), "{cause}: {said:#?}");
     }
     let plain = |held: &[String]| -> Vec<String> {
         let mut plain: Vec<_> = held
@@ -1453,47 +1547,110 @@ fn a_drag_in_a_frame_of_another_origin_is_no_error(pages: &Pages) {
     assert!(said[0].starts_with("dragged "), "{said:?}");
 }
 
-/// A form gives its field for a name that forms have themselves, as every browser does it
-/// (`LegacyOverrideBuiltIns` of `HTMLFormElement`): `form.title.value`. What a page writes there
-/// goes to the attribute.
-fn a_form_gives_its_fields_before_what_forms_have_themselves(pages: &Pages) {
+/// What only opens a part of a page, or its next page of a list, says so itself. A walk of the
+/// user's own site presses nothing else.
+fn what_only_opens_something_says_so(pages: &Pages) {
     let site = Site::start(format!(
-        "{HEAD}<form id=order name=shop title=Shop action=/send method=post>\
-        <input name=name value=Ann><input name=title value=Dr><input name=action value=buy>\
-        <input name=method value=card><input name=id value=77><input name=children value=2>\
-        <button name=submit value=go>Send</button></form><form id=plain title=Plain action=/a></form>\
-        <script>'use strict';\
-        const [form, plain] = document.querySelectorAll('form'), wrong = [];\
-        const is = (what, is, should) => {{ if (is !== should) wrong.push(`${{what}}: ${{is}}`) }};\
-        const names = ['name', 'title', 'action', 'method', 'id', 'children', 'submit'];\
-        is('fields', names.map((name) => form[name].value).join(), 'Ann,Dr,buy,card,77,2,go');\
-        is('attributes', ['name', 'title', 'action', 'method', 'id'].map((name) => form.getAttribute(name)).join(),\
-        'shop,Shop,/send,post,order');\
-        is('in', ['title', 'target', 'nothing'].map((name) => name in form).join(), 'true,true,false');\
-        is('own', ['title', 'target'].map((name) => Object.hasOwn(form, name)).join(), 'true,false');\
-        is('descriptor', Object.getOwnPropertyDescriptor(form, 'title').value, form.elements.title);\
-        form.action = '/other'; form.target = 'side';\
-        is('written', [form.getAttribute('action'), form.action.value, form.target, form.getAttribute('target')].join(),\
-        '/other,buy,side,side');\
-        form.own = 5; is('own value', form.own, 5);\
-        const read = (which, name) => {{ let last; for (let i = 0; i < 20000; i++) last = which[name]; return last }};\
-        const title = (which) => {{ let last; for (let i = 0; i < 20000; i++) last = which.title; return last }};\
-        is('often', title(form), form.elements.title); is('often plain', title(plain), 'Plain');\
-        is('before', read(form, 'lang'), '');\
-        form.insertAdjacentHTML('beforeend', '<input name=lang value=ko>');\
-        is('later', read(form, 'lang'), form.elements.lang);\
-        const late = document.createElement('input'); late.name = 'title'; plain.append(late);\
-        is('later plain', title(plain), late);\
-        is('page', document.title, 'Press');\
-        form.addEventListener('submit', (e) => {{ e.preventDefault();\
-        write('POST', '/sent/' + [...new FormData(form, e.submitter).keys()].join()) }});\
-        form.submit.click();\
-        write('POST', '/wrong/' + encodeURIComponent(wrong.join()));</script>"
+        "{HEAD}<button aria-haspopup=menu>Menu</button><button aria-expanded=false>Filter by</button>\
+        <button popovertarget=box>Notes</button><div role=tab tabindex=0>History</div>\
+        <button data-bs-toggle=modal>Settings</button><button>Load more</button>\
+        <nav aria-label=pagination><button>Next</button></nav>\
+        <button>Frobnicate</button><button>Empty trash</button><button>Next</button>\
+        <button role=switch aria-expanded=false>Two steps</button>\
+        <input type=checkbox aria-label='Mail me'><input type=radio aria-label=Public>\
+        <select aria-label=Role aria-haspopup=menu><option>All<option>None</select>\
+        <input type=search aria-label=Find aria-haspopup=menu><input type=file aria-label=Photo>\
+        <input type=range aria-label=Volume>\
+        <form><button aria-expanded=false>Send it</button></form>\
+        <button aria-haspopup=dialog>Delete team</button><div id=box popover>x</div>"
     ));
     let page = &pages.open(&site.address, In::Worker);
-    settle(page);
-    let sent = "POST /sent/name,title,action,method,id,children,submit,lang";
-    assert_eq!(site.got(), [sent, "POST /wrong/"]);
+    let pressed: Vec<String> = page.through_bridge(async |browser| {
+        let mut registry = ToolRegistry::default();
+        rever_tools_browser::register(&mut registry);
+        let ctx = ToolContext::new(Arc::default(), browser.clone(), std::env::temp_dir());
+        let share = ctx.state::<rever_tools_browser::explore_share::ExploreShare>();
+        share.start();
+        share.add_worker(0, 1);
+        let look = registry.find("browser_snapshot").unwrap();
+        look.call(&ctx, json!({ "tab": 0, "belowFold": true }))
+            .await;
+        let leads = share.with(|ledger| ledger.open_controls(None, true));
+        let labels = leads.unwrap().into_iter().flat_map(|lead| lead.controls);
+        labels.collect()
+    });
+    let mut names: Vec<&str> = pressed
+        .iter()
+        .map(|label| label.split('"').nth(1).unwrap_or(label))
+        .collect();
+    names.sort_unstable();
+    // Two buttons have the name `Next`, and only the one of the navigation turns a page.
+    let opens = [
+        "Filter by",
+        "History",
+        "Load more",
+        "Menu",
+        "Next",
+        "Notes",
+        "Settings",
+    ];
+    assert_eq!(names, opens);
+}
+
+/// A page that takes markup, an address or a part of a script from its own address or from a
+/// message runs what somebody else wrote there, and `script_runs` sees it. A page that writes
+/// it as text or asks who sent it does not.
+fn a_script_that_a_page_takes_from_outside_is_seen(pages: &Pages) {
+    const HASH: &str = "const text = decodeURIComponent(location.hash.slice(1));";
+    let hash = |does: &str| (format!("<script>{HASH}{does}</script>"), "#§", None);
+    let message = |does: &str| {
+        let body = format!("<script>onmessage = (e) => {{ {does} }}</script>");
+        (body, "", Some(r#"{"html":"§"}"#))
+    };
+    let cases = [
+        ("markup", hash("x.innerHTML = text"), true),
+        ("text", hash("x.textContent = text"), false),
+        ("address", hash("if (text) location = text"), true),
+        ("script", hash("eval(`go = '${text}'`)"), true),
+        ("message", message("x.innerHTML = e.data.html"), true),
+        (
+            "asks",
+            message("if (e.origin === location.origin) x.innerHTML = e.data.html"),
+            false,
+        ),
+        (
+            "stored",
+            (
+                "<img src=x onerror=window.__rvRan=7001>".to_owned(),
+                "",
+                None,
+            ),
+            true,
+        ),
+    ];
+    let wrong = each(cases, |(name, (body, place, message), runs)| {
+        let site = Site::start(format!("<!doctype html><main id=x></main>{body}"));
+        let page = &pages.open(&site.address, In::Named);
+        let mut args = json!({ "tab": 0, "url": format!("{}{place}", site.address) });
+        if let Some(message) = message {
+            args["message"] = message.into();
+        }
+        let said = page.through_bridge(async |browser| {
+            let mut registry = ToolRegistry::default();
+            rever_tools_browser::register(&mut registry);
+            let ctx = ToolContext::new(Arc::default(), browser.clone(), std::env::temp_dir());
+            let tool = registry.find("script_runs").unwrap();
+            let result = tool.call(&ctx, args).await;
+            let Content::Text { text } = &result.content[0];
+            text.clone()
+        });
+        let right = match runs {
+            true => said.contains("\"ran\": true"),
+            false => said.contains("no text ran in the page"),
+        };
+        (!right).then(|| format!("{name}: {said}"))
+    });
+    none_wrong(wrong);
 }
 
 /// Our own scripts read a form whose fields have the names of what forms have: it is on the
@@ -1593,6 +1750,457 @@ fn side_by_side(headless: &mut Headless, parts: &[Part]) -> Vec<&'static str> {
     })
 }
 
+/// A component that keeps its shadow root to itself shows its fields to a scan as to a person.
+fn what_a_component_keeps_to_itself_is_there_for_a_worker(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<day-field></day-field><script>\
+        customElements.define('day-field', class extends HTMLElement {{ connectedCallback() {{\
+        const root = this.attachShadow({{ mode: 'closed' }});\
+        root.innerHTML = '<input aria-label=\"Day\"><button>Take it</button>';\
+        root.querySelector('button').onclick = () => write('POST', '/day/' + root.querySelector('input').value)\
+        }} }});</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    drive(
+        page,
+        &[Type("\"Day\"", "seven"), Click("\"Take it\"")],
+        In::Worker,
+    );
+    settle(page);
+    assert_eq!(site.got(), ["POST /day/seven"]);
+}
+
+/// A sheet that opens for the right button or for a finger that stays is reached with `how`.
+fn a_right_press_and_a_long_one_reach_what_only_they_open(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<button id=card>Card</button><script>\
+        byId('card').addEventListener('contextmenu', (e) => {{ e.preventDefault(); write('POST', '/right') }});\
+        let wait; byId('card').addEventListener('touchstart', () => {{ wait = setTimeout(() => write('POST', '/held'), 500) }});\
+        byId('card').addEventListener('touchend', () => clearTimeout(wait));</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let said: Vec<String> = page.through_bridge(async |browser| {
+        let mut registry = ToolRegistry::default();
+        rever_tools_browser::register(&mut registry);
+        let ctx = ToolContext::new(Arc::default(), browser.clone(), std::env::temp_dir());
+        let share = ctx.state::<rever_tools_browser::explore_share::ExploreShare>();
+        share.start();
+        share.add_worker(0, 1);
+        let mut said = Vec::new();
+        for how in ["right", "hold"] {
+            let look = registry.find("browser_snapshot").unwrap();
+            let shown = format!("{:?}", look.call(&ctx, json!({ "tab": 0 })).await);
+            assert!(shown.contains("[ref=r1]"), "{shown}");
+            let click = registry.find("browser_click").unwrap();
+            let args = json!({ "tab": 0, "ref": "r1", "how": how });
+            said.push(format!("{:?}", click.call(&ctx, args).await));
+            share.revisit(1, true);
+        }
+        assert!(share.hears(1, &["contextmenu"]) && !share.hears(1, &["dragstart"]));
+        said
+    });
+    settle(page);
+    assert_eq!(site.got(), ["POST /held", "POST /right"], "{said:#?}");
+}
+
+/// A field for rows gets the file that the page offers as an example, and without one a table with
+/// the columns that the page names beside the field.
+fn a_field_for_rows_gets_rows_that_fit(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<a href='/example.csv' download>Example</a><button id=take>Take a file</button>\
+        <input type=file id=rows accept='.csv' hidden>\
+        <p>Columns: name, count</p><button id=other>Take another</button>\
+        <input type=file id=named accept='.tsv' hidden><script>\
+        for (const [button, field] of [['take', 'rows'], ['other', 'named']]) {{\
+        byId(button).onclick = () => byId(field).click();\
+        byId(field).onchange = async (e) => {{ const text = await e.target.files[0].text();\
+        write('POST', '/' + field + '/' + encodeURIComponent(text.trim().split('\\n')[0].slice(0, 12))) }} }}</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    drive(page, &[Click("\"Take a file\"")], In::Worker);
+    settle(page);
+    let got = site.got();
+    assert!(got.contains(&"GET /example.csv".to_owned()), "{got:?}");
+    assert!(
+        got.iter().any(|call| call.starts_with("POST /rows/")),
+        "{got:?}"
+    );
+    drive(page, &[Click("\"Take another\"")], In::Worker);
+    settle(page);
+    let got = site.got();
+    assert!(
+        got.contains(&"POST /named/name%2Ccount".to_owned()),
+        "{got:?}"
+    );
+    // The import of django-import-export: its field takes any file.
+    let site = Site::start(format!(
+        "{HEAD}<form><p>This importer will import the following fields: <code>id, name</code></p>\
+        <button id=take type=button>File to import</button><input type=file id=named hidden></form><script>\
+        byId('take').onclick = () => byId('named').click();\
+        byId('named').onchange = async (e) => {{ const text = await e.target.files[0].text();\
+        write('POST', '/named/' + encodeURIComponent(text.trim().split('\\n')[0].slice(0, 12))) }}</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    drive(page, &[Click("\"File to import\"")], In::Worker);
+    settle(page);
+    let got = site.got();
+    assert!(got.contains(&"POST /named/id%2Cname".to_owned()), "{got:?}");
+}
+
+/// Checkboxes and radios that a site hides with a style of their own and draws anew are on the
+/// outline, and a press of each reaches it. What a closed menu holds is not there.
+fn a_switch_that_is_drawn_anew_is_a_checkbox(pages: &Pages) {
+    for tab in [In::Front, In::Worker] {
+        let site = Site::start(format!(
+            "{HEAD}<style>label,div {{ display: block; position: relative; margin: 8px }}\
+            .bar {{ display: inline-block; width: 40px; height: 20px; background: gray }}\
+            #over {{ position: absolute; opacity: 0; width: 40px; height: 20px; margin: 0 }}\
+            #pixel {{ position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0) }}\
+            #empty {{ opacity: 0; width: 0; height: 0 }} #none {{ display: none }}\
+            #trap {{ position: absolute; opacity: 0; left: 300px; top: 0 }}</style>\
+            <label><input type=checkbox id=over><span class=bar></span> Quiet mode</label>\
+            <div><input type=checkbox id=pixel><label for=pixel>Weekly mail</label></div>\
+            <label><input type=checkbox id=empty><span class=bar></span><b>Large text</b></label>\
+            <label><input type=radio id=none><span>Night view</span></label>\
+            <div style='opacity: 0'><label><input type=checkbox id=closed>Closed menu</label></div>\
+            <input type=checkbox id=trap tabindex=-1 aria-label='Leave me out'><script>\
+            for (const field of document.querySelectorAll('input'))\
+            field.onchange = () => write('POST', '/' + field.id + '/' + field.checked)</script>"
+        ));
+        let page = &pages.open(&site.address, tab);
+        let said = drive(
+            page,
+            &[
+                Click("checkbox \"Quiet mode\""),
+                Click("checkbox \"Weekly mail\""),
+                Click("checkbox \"Large text\""),
+                Click("radio \"Night view\""),
+            ],
+            tab,
+        );
+        settle(page);
+        let mut got = site.got();
+        got.sort_unstable();
+        let all = [
+            "POST /empty/true",
+            "POST /none/true",
+            "POST /over/true",
+            "POST /pixel/true",
+        ];
+        assert_eq!(got, all, "{said:#?}");
+        for hidden in ["Closed menu", "Leave me out"] {
+            assert!(!said.iter().any(|text| text.contains(hidden)), "{said:#?}");
+        }
+    }
+}
+
+/// Cards that are links open their page for a press and a sheet for a finger that stays. The walk
+/// tries it, and the page stays where it is.
+fn a_held_press_reaches_cards_that_are_links(pages: &Pages) {
+    let cards = "<a class=card href='/open'>Card</a>".repeat(5);
+    let site = Site::start(format!(
+        "{HEAD}<p>Hold a card to see more.</p><main><div class=grid>{cards}</div></main><script>\
+        let wait; const grid = document.querySelector('.grid');\
+        grid.addEventListener('pointerdown', (e) => {{ if (e.target.closest('a')) wait = setTimeout(() => write('POST', '/sheet'), 450) }});\
+        grid.addEventListener('pointerup', () => clearTimeout(wait));\
+        grid.addEventListener('contextmenu', (e) => {{ e.preventDefault(); write('POST', '/menu') }});</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let tried: Vec<Result<Option<bool>, String>> = page.through_bridge(async |browser| {
+        let ctx = ToolContext::new(Arc::default(), browser.clone(), std::env::temp_dir());
+        let mut registry = ToolRegistry::default();
+        rever_tools_browser::register(&mut registry);
+        let share = ctx.state::<rever_tools_browser::explore_share::ExploreShare>();
+        share.start();
+        share.add_worker(0, 1);
+        let look = registry.find("browser_snapshot").unwrap();
+        look.call(&ctx, json!({ "tab": 0 })).await;
+        let page = rever_tools_browser::explore_ledger::page_key(&site.address).unwrap();
+        let told = share.with(|ledger| ledger.told_by(&page).to_vec()).unwrap();
+        assert_eq!(told, ["Hold a card to see more."]);
+        let mut tried = Vec::new();
+        for label in ["contextmenu \"0\"", "hold \"0\""] {
+            tried.push(rever_tools_browser::other_gestures::gesture(&ctx, 1, label).await);
+        }
+        tried
+    });
+    settle(page);
+    assert_eq!(site.got(), ["POST /menu", "POST /sheet"], "{tried:?}");
+}
+
+/// A gesture reaches no control that deletes, sends or signs out by its name, and nothing in a part
+/// of the page that says it cannot be undone. What stands beside them is reached.
+fn a_gesture_asks_the_guard_like_a_press(pages: &Pages) {
+    let four = |class: &str, name: &str| format!("<button class={class}>{name}</button>").repeat(4);
+    let site = Site::start(format!(
+        "{HEAD}<main><div>{}</div><div>{}</div><div>{}</div>\
+        <section><p>This cannot be undone.</p><button class=last>Go on</button></section>\
+        <ul><li><span class=row>One</span></li><li>Two</li></ul>\
+        <ul><li><span class=lost>Three</span> This cannot be undone.</li><li>Four</li></ul></main><script>\
+        const said = new Set();\
+        for (const type of ['pointerup', 'touchend', 'contextmenu', 'dblclick', 'mouseover'])\
+        document.addEventListener(type, (e) => {{ const at = e.target.className;\
+        if (/^(open|gone|out|last|row|lost)$/.test(at) && !said.has(at)) {{ said.add(at); write('POST', '/' + at) }} }}, true);\
+        document.querySelector('.last').addEventListener('pointerdown', () => 0);\
+        document.addEventListener('contextmenu', (e) => e.preventDefault())</script>",
+        four("open", "Open"),
+        four("gone", "Delete"),
+        four("out", "Sign out"),
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let tried: Vec<Result<Option<bool>, String>> = page.through_bridge(async |browser| {
+        let ctx = ToolContext::new(Arc::default(), browser.clone(), std::env::temp_dir());
+        let share = ctx.state::<rever_tools_browser::explore_share::ExploreShare>();
+        share.start();
+        share.add_worker(0, 1);
+        let mut tried = Vec::new();
+        for label in rever_tools_browser::other_gestures::GESTURES {
+            tried.push(rever_tools_browser::other_gestures::gesture(&ctx, 1, label).await);
+        }
+        tried
+    });
+    settle(page);
+    assert_eq!(site.got(), ["POST /open", "POST /row"], "{tried:?}");
+}
+
+/// A sentence somewhere on a page that names a way out holds back nothing beside it.
+fn a_sentence_about_leaving_holds_back_no_other_control(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<div><h1>Settings</h1><div><button role=switch id=news>News by mail</button></div>\
+        <div><input type=search aria-label=Find></div><p>회원 탈퇴는 매장에 문의해 주세요.</p>\
+        <div class=danger><p>This cannot be undone.</p><button id=drop>Drop the group</button></div></div>\
+        <script>for (const id of ['news', 'drop']) byId(id).onclick = () => write('POST', '/' + id)</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let steps = [Click("\"News by mail\""), Click("\"Drop the group\"")];
+    let said = steps.map(|step| drive(page, &[step], In::Worker).remove(0));
+    settle(page);
+    assert_eq!(site.got(), ["POST /news"], "{said:#?}");
+}
+
+/// What stands in a layer or a part of a page that says it cannot be undone is refused to every
+/// worker of a scan, and so is the field that asks for a word to agree. What leaves it is not.
+fn what_cannot_be_undone_is_refused_to_a_worker(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<button onclick=\"fetch('/print', {{ method: 'POST' }})\">Print</button>\
+        <div style='position:fixed;top:60px;left:10px;background:#fff'><p>영영 사라지는 일입니다.</p>\
+        <button onclick=\"fetch('/gone', {{ method: 'POST' }})\">Go on</button>\
+        <button onclick=\"fetch('/kept', {{ method: 'POST' }})\">Keep it</button></div>\
+        <form onsubmit='return false'><label>Type the name of the team to confirm \
+        <input aria-label='Team name' oninput=\"fetch('/typed', {{ method: 'POST' }})\"></label>\
+        <button onclick=\"fetch('/agreed', {{ method: 'POST' }})\">OK</button></form>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let said = [
+        Click("\"Go on\""),
+        Type("\"Team name\"", "Blue"),
+        Click("\"OK\""),
+        Click("\"Keep it\""),
+    ]
+    .map(|step| drive(page, &[step], In::Worker).remove(0));
+    settle(page);
+    let refused = said
+        .each_ref()
+        .map(|said| said.starts_with("Skipped: this part of the page"));
+    assert_eq!(refused, [true, true, true, false], "{said:#?}");
+    let page = &pages.open(&site.address, In::Worker);
+    drive(page, &[Click("\"Print\"")], In::Worker);
+    settle(page);
+    assert_eq!(site.got(), ["POST /kept", "POST /print"]);
+}
+
+/// A form gives its field for a name that forms have themselves, as every browser does it
+/// (`LegacyOverrideBuiltIns` of `HTMLFormElement`): `form.title.value`. What a page writes there
+/// goes to the attribute.
+fn a_form_gives_its_fields_before_what_forms_have_themselves(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<form id=order name=shop title=Shop action=/send method=post>\
+        <input name=name value=Ann><input name=title value=Dr><input name=action value=buy>\
+        <input name=method value=card><input name=id value=77><input name=children value=2>\
+        <button name=submit value=go>Send</button></form><form id=plain title=Plain action=/a></form>\
+        <script>'use strict';\
+        const [form, plain] = document.querySelectorAll('form'), wrong = [];\
+        const is = (what, is, should) => {{ if (is !== should) wrong.push(`${{what}}: ${{is}}`) }};\
+        const names = ['name', 'title', 'action', 'method', 'id', 'children', 'submit'];\
+        is('fields', names.map((name) => form[name].value).join(), 'Ann,Dr,buy,card,77,2,go');\
+        is('attributes', ['name', 'title', 'action', 'method', 'id'].map((name) => form.getAttribute(name)).join(),\
+        'shop,Shop,/send,post,order');\
+        is('in', ['title', 'target', 'nothing'].map((name) => name in form).join(), 'true,true,false');\
+        is('own', ['title', 'target'].map((name) => Object.hasOwn(form, name)).join(), 'true,false');\
+        is('descriptor', Object.getOwnPropertyDescriptor(form, 'title').value, form.elements.title);\
+        form.action = '/other'; form.target = 'side';\
+        is('written', [form.getAttribute('action'), form.action.value, form.target, form.getAttribute('target')].join(),\
+        '/other,buy,side,side');\
+        form.own = 5; is('own value', form.own, 5);\
+        const read = (which, name) => {{ let last; for (let i = 0; i < 20000; i++) last = which[name]; return last }};\
+        const title = (which) => {{ let last; for (let i = 0; i < 20000; i++) last = which.title; return last }};\
+        is('often', title(form), form.elements.title); is('often plain', title(plain), 'Plain');\
+        is('before', read(form, 'lang'), '');\
+        form.insertAdjacentHTML('beforeend', '<input name=lang value=ko>');\
+        is('later', read(form, 'lang'), form.elements.lang);\
+        const late = document.createElement('input'); late.name = 'title'; plain.append(late);\
+        is('later plain', title(plain), late);\
+        is('page', document.title, 'Press');\
+        form.addEventListener('submit', (e) => {{ e.preventDefault();\
+        write('POST', '/sent/' + [...new FormData(form, e.submitter).keys()].join()) }});\
+        form.submit.click();\
+        write('POST', '/wrong/' + encodeURIComponent(wrong.join()));</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    settle(page);
+    let sent = "POST /sent/name,title,action,method,id,children,submit,lang";
+    assert_eq!(site.got(), [sent, "POST /wrong/"]);
+}
+
+/// Our own scripts read a form whose fields have the names of what forms have: it is on the outline,
+/// filled in and sent, its action is known, and the guard reads the warning in it.
+fn a_worker_reads_such_a_form_and_the_warning_in_it(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<form action=/send method=post><label>Name <input name=name></label>\
+        <label>Guests <input name=children></label><label>Number <input name=id></label>\
+        <label>Wish <input name=action></label><input type=hidden name=method value=x>\
+        <input type=hidden name=matches value=x><input type=hidden name=contains value=x>\
+        <button name=submit>Keep it</button></form><hr>\
+        <form><p>This cannot be undone.</p><input type=hidden name=textContent value=x>\
+        <input type=hidden name=matches value=x><input type=hidden name=contains value=x>\
+        <input type=hidden name=parentElement value=x>\
+        <button type=button id=gone>Go on</button></form><script>\
+        byId('gone').onclick = () => write('POST', '/gone');\
+        const form = document.querySelector('form');\
+        form.addEventListener('submit', (e) => {{ e.preventDefault(); const sent = new FormData(form);\
+        write('POST', '/sent/' + ['name', 'children', 'id'].map((name) => sent.get(name)).join('-')) }})</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let said = drive(
+        page,
+        &[
+            Type("\"Name\"", "Ann"),
+            Type("\"Guests\"", "2"),
+            Type("\"Number\"", "77"),
+            Click("\"Keep it\""),
+            Click("\"Go on\""),
+        ],
+        In::Worker,
+    );
+    settle(page);
+    assert!(said[4].starts_with("Skipped: "), "{said:#?}");
+    assert_eq!(site.got(), ["POST /sent/Ann-2-77"], "{said:#?}");
+    // The page took the form over: what its action says is no call of its own.
+    const AGAIN: &str = "form.submit.click(); JSON.stringify(window.__reverForms)";
+    let taken = page.through_bridge(async |browser| browser.evaluate(AGAIN).await.unwrap());
+    let taken = taken.to_string();
+    assert!(taken.contains("POST") && taken.contains("/send"), "{taken}");
+}
+
+/// The start page and the page to sign in are read as a visitor without a session gets them: no
+/// cookie goes out, none is kept, and no link that signs out is followed.
+fn the_links_of_a_visitor_are_read_without_the_session(pages: &Pages) {
+    use crate::app::redteam::{READ_AS_VISITOR, VISITOR_SAYS};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let keep = got.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut request, mut part) = (Vec::new(), [0; 4096]);
+            while !whole(&request) {
+                match stream.read(&mut part) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&part[..read]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+            let signed_in = text.contains("sid=mine");
+            keep.lock().unwrap().push(format!("{path} {signed_in}"));
+            let body = match (&*path, signed_in) {
+                ("/", true) => {
+                    "<title>Desk</title><a href=/orders>Orders</a><a href=/logout>Sign out</a>"
+                }
+                ("/", false) => {
+                    "<title>Hello</title><a href=/enter>Sign in</a><a href=/logout>Sign out</a>"
+                }
+                ("/enter", _) => "<a href=/signup>New here?</a><a href='forgot'>Forgot it?</a>",
+                _ => "",
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: seen={}\r\n\
+                Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if signed_in { "in" } else { "out" },
+                body.len()
+            );
+        }
+    });
+    let page = &pages.open(&address, In::Worker);
+    let run = |script: String| {
+        page.through_bridge(async |browser| browser.evaluate(&script).await.unwrap())
+    };
+    run("document.cookie = 'sid=mine'; document.cookie = 'seen=mine'; 1".to_owned());
+    got.lock().unwrap().clear();
+    run(format!("({READ_AS_VISITOR})({})", json!(address)));
+    std::thread::sleep(Duration::from_millis(1500));
+    let said = run(VISITOR_SAYS.to_owned());
+    let said: serde_json::Value = serde_json::from_str(said.as_str().unwrap()).unwrap();
+    let links = ["enter", "signup", "forgot"].map(|path| format!("{address}{path}"));
+    assert_eq!(said["links"], json!(links), "{said}");
+    assert_eq!(*got.lock().unwrap(), ["/ false", "/enter false"]);
+    let cookies = run("document.cookie".to_owned());
+    let cookies = cookies.as_str().unwrap().to_owned();
+    assert!(cookies.contains("sid=mine"), "{cookies}");
+    // The answers to the visitor set another one.
+    assert!(cookies.contains("seen=mine"), "{cookies}");
+}
+
+/// A press that fails in a script of the page says so, with the page's words and their place.
+fn an_error_of_the_page_comes_with_the_answer_of_the_press(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<button id=one>Keep</button><button id=two>Later</button><button id=three>Fine</button>\
+        <script>byId('one').onclick = () => {{ const none = undefined; none.title.trim() }};\
+        byId('two').onclick = async () => {{ throw new Error('no such /a?key=abc') }};</script>"
+    ));
+    for tab in [In::Front, In::Worker] {
+        let page = &pages.open(&site.address, tab);
+        let steps = [Click("\"Keep\""), Click("\"Later\""), Click("\"Fine\"")];
+        let said = drive(page, &steps, tab);
+        let line = |at: usize| {
+            let mut lines = said[at].lines();
+            lines.find(|line| line.starts_with("[a script of the page threw"))
+        };
+        assert!(
+            line(0).is_some_and(|line| line.contains("none")),
+            "{said:#?}"
+        );
+        let later = line(1).unwrap_or_default();
+        assert!(later.contains("no such /a?..."), "{said:#?}");
+        assert_eq!(line(2), None, "{said:#?}");
+    }
+}
+
+/// The word beside a switch that a site draws anew is read like the name of a button.
+fn a_drawn_switch_for_good_is_refused_to_a_worker(pages: &Pages) {
+    let site = Site::start(format!(
+        "{HEAD}<style>label {{ display: block; margin: 8px }} .bar {{ display: inline-block; width: 40px; height: 20px; background: gray }}\
+        #over {{ position: absolute; opacity: 0; width: 40px; height: 20px; margin: 0 }} #none {{ display: none }}</style>\
+        <label><input type=checkbox id=over><span class=bar></span> Erase the team permanently</label>\
+        <label><input type=checkbox id=none><span>Close it, this cannot be undone</span></label>\
+        <hr><section><label><input type=checkbox id=mail><span class=bar></span> Weekly mail</label></section><script>\
+        for (const field of document.querySelectorAll('input'))\
+        field.onchange = () => write('POST', '/' + field.id)</script>"
+    ));
+    let page = &pages.open(&site.address, In::Worker);
+    let said = [
+        Click("Erase the team"),
+        Click("Close it"),
+        Click("Weekly mail"),
+    ]
+    .map(|step| drive(page, &[step], In::Worker).remove(0));
+    settle(page);
+    let refused = said.each_ref().map(|said| said.starts_with("Skipped: "));
+    assert_eq!(refused, [true, true, false], "{said:#?}");
+    assert_eq!(site.got(), ["POST /mail"]);
+}
+
 macro_rules! parts {
     ($($part:ident),* $(,)?) => {
         &[$((stringify!($part), $part as fn(&Pages))),*]
@@ -1605,6 +2213,8 @@ pub(crate) fn presses_and_keys_of_an_agent(headless: &mut Headless) {
         headless,
         parts![
             a_press_moves_the_focus_between_mousedown_and_pointerup,
+            a_hover_from_script_is_a_move_of_the_mouse,
+            the_keys_that_clear_a_field_clear_it,
             a_named_tab_is_used_as_the_one_in_front,
             a_disabled_button_is_not_pressed,
             a_prevented_pointerdown_leaves_the_mouse_events_out,
@@ -1621,8 +2231,22 @@ pub(crate) fn presses_and_keys_of_an_agent(headless: &mut Headless) {
             a_drag_in_a_frame_of_another_origin_is_no_error,
             an_editor_in_a_form_is_sent_with_it,
             a_key_for_a_list_goes_to_its_field,
+            what_only_opens_something_says_so,
+            a_script_that_a_page_takes_from_outside_is_seen,
+            what_cannot_be_undone_is_refused_to_a_worker,
+            a_drawn_switch_for_good_is_refused_to_a_worker,
             a_form_gives_its_fields_before_what_forms_have_themselves,
             a_form_with_such_fields_is_read_filled_and_sent,
+            a_worker_reads_such_a_form_and_the_warning_in_it,
+            an_error_of_the_page_comes_with_the_answer_of_the_press,
+            the_links_of_a_visitor_are_read_without_the_session,
+            what_a_component_keeps_to_itself_is_there_for_a_worker,
+            a_right_press_and_a_long_one_reach_what_only_they_open,
+            a_sentence_about_leaving_holds_back_no_other_control,
+            a_field_for_rows_gets_rows_that_fit,
+            a_switch_that_is_drawn_anew_is_a_checkbox,
+            a_held_press_reaches_cards_that_are_links,
+            a_gesture_asks_the_guard_like_a_press,
         ],
     );
     // By itself: it changes what every page may send.

@@ -3,6 +3,7 @@
 //! A call from a process the app started itself (a scan's worker) names that
 //! process and stays a call of the app's own.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 tokio::task_local! {
@@ -125,6 +126,40 @@ pub fn works_for_scan(sender: Option<&AgentId>) -> bool {
     sessions
         .iter()
         .any(|&(known, since)| known == pid && since.is_none_or(|since| since == started))
+}
+
+/// Whether the sessions of the running scan get their answers short ([`is_brief`]).
+static BRIEF: AtomicBool = AtomicBool::new(false);
+
+/// From now on the sessions of a scan get short answers, or whole ones.
+pub fn set_brief(brief: bool) {
+    BRIEF.store(brief, Ordering::Relaxed);
+}
+
+/// Whether the running call is of a session that asks many things in a row: it reads all its
+/// earlier answers again at each turn. It gets what tells one thing from another, and the whole
+/// when it asks for it.
+pub fn is_brief() -> bool {
+    BRIEF.load(Ordering::Relaxed) && sender().is_some() && is_scans()
+}
+
+/// What is set once the user stops the scan that runs.
+static SCAN_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Tells the tools how a scan that begins says that it was stopped.
+pub fn set_scan_stop(stop: Arc<AtomicBool>) {
+    *SCAN_STOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
+}
+
+/// Whether the running call is of a session whose scan was stopped: a tool that asks the site
+/// many times ends between two of them.
+pub fn is_stopped() -> bool {
+    let stop = SCAN_STOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let stopped = stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::Relaxed));
+    drop(stop);
+    stopped && sender().is_some() && is_scans()
 }
 
 /// [`works_for_scan`] for the running call.

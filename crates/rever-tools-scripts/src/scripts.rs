@@ -269,6 +269,8 @@ struct ScriptMatches {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
     matches: Vec<GrepMatch>,
+    #[serde(skip)]
+    length: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     more_matches: Option<usize>,
 }
@@ -316,19 +318,20 @@ async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
     let pattern = args.opt_str("pattern")?;
     let host = args.opt_str("host")?;
     let shown = args.opt_int("maxScripts", 1, Some(100))?.unwrap_or(30);
+    // Asked here, as `show_held` below: the thread does not know who calls.
+    let brief = rever_tools_api::caller::is_brief();
     let opts = GrepOptions {
         max: args
             .opt_int("maxMatchesPerScript", 1, Some(50))?
             .unwrap_or(5),
-        before: 120,
-        after: 200,
+        before: if brief { 80 } else { 120 },
+        after: if brief { 120 } else { 200 },
     };
     let pattern = build_pattern(category, pattern)?;
     let (scripts, mut without_text) = scripts_to_search(ctx, host);
     let traffic = ctx.traffic.clone();
-    // Asked here: the thread below does not know who calls.
     let show_held = !rever_tools_api::caller::is_external();
-    let answer = blocking(move || {
+    blocking(move || {
         let mut results = Vec::new();
         let (mut scanned, mut matching, mut cut) = (0, 0, 0);
         for (request_id, url) in scripts {
@@ -351,25 +354,71 @@ async fn grep_all(ctx: &ToolContext, args: &Value) -> Result<ToolResult, String>
                     url,
                     truncated,
                     matches,
+                    length: body.chars().count(),
                     more_matches: (more > 0).then_some(more),
                 });
             }
         }
-        let mut answer = json!({
-            "scriptsScanned": scanned,
-            "scriptsWithMatches": matching,
-        });
         let counts = [
             ("matchingScriptsNotShown", matching - results.len()),
             ("scriptsWithoutText", without_text),
             ("scriptsCutAt8MiB", cut),
         ];
+        if brief {
+            return Ok(ok(brief_hits(scanned, &results, counts)));
+        }
+        let mut answer = json!({
+            "scriptsScanned": scanned,
+            "scriptsWithMatches": matching,
+        });
         add_left_out(&mut answer, counts);
         answer["results"] = json!(results);
-        Ok(answer)
+        Ok(ok_pretty(&answer))
     })
-    .await?;
-    Ok(ok_pretty(&answer))
+    .await
+}
+
+/// Hits that a session of a scan gets of one search.
+const HITS: usize = 40;
+
+/// The hits of a search in all scripts, a line for each, and what is left out.
+fn brief_hits(scanned: usize, results: &[ScriptMatches], left_out: [(&str, usize); 3]) -> String {
+    let all: usize = results.iter().map(|script| script.matches.len()).sum();
+    let mut text = format!(
+        "{all} hits in {} of {scanned} scripts. extract_context({{requestId, byteOffset}}) shows more around one\n",
+        results.len()
+    );
+    let mut left = HITS;
+    for script in results {
+        let shown = &script.matches[..script.matches.len().min(left)];
+        if shown.is_empty() {
+            break;
+        }
+        left -= shown.len();
+        text.push_str(&format!("{} {}\n", script.request_id, script.url));
+        for hit in shown {
+            let line = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.push_str(&format!("  @{}: {line}\n", hit.offset));
+        }
+    }
+    for script in results {
+        text.push_str(&format!(
+            "{} has {} letters. All of it: extract_context({{requestId: \"{}\", byteOffset: 0, after: 20000}})\n",
+            script.request_id, script.length, script.request_id
+        ));
+    }
+    let more: usize = results
+        .iter()
+        .filter_map(|script| script.more_matches)
+        .sum();
+    let more = more + all.saturating_sub(HITS);
+    if more > 0 {
+        text.push_str(&format!("{more} more. Search for something narrower\n"));
+    }
+    for (name, count) in left_out.into_iter().filter(|(_, count)| *count > 0) {
+        text.push_str(&format!("{name}: {count}\n"));
+    }
+    text
 }
 
 pub struct ExtractContext;

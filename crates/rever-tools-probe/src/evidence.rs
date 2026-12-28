@@ -799,10 +799,56 @@ async fn an_ended_session_is_no_refusal_of_an_origin_or_a_host() {
             let site = granting_site(alive, strict);
             let out = site.check(tool, json!({ "requestId": id })).await;
             let rows = out["findings"].as_array().unwrap();
-            // The capture alone shows that the cookie went over ws://.
+            // The page of the partner is https, so the plain socket is noted too.
             let rows = rows.iter().filter(|row| row["tag"] != "ws_cleartext");
             let found: Vec<&str> = rows.filter_map(|row| row["status"].as_str()).collect();
             assert_eq!(found, expected.as_slice(), "{tool} {alive} {strict}: {out}");
+        }
+    }
+}
+
+/// `origin: /garden\.test$/` of the `cors` package lets every name in that ends so, and a page
+/// of the site says the name. A site that compares the whole origin lets nobody in.
+#[tokio::test]
+async fn an_origin_that_looks_like_the_own_name_is_tried_too() {
+    type Rule = fn(&str) -> bool;
+    let rules: [(Rule, bool); 4] = [
+        (|origin| origin.ends_with("garden.test"), true),
+        (|origin| origin.starts_with("https://garden.test"), true),
+        (|origin| origin == "null", true),
+        (|origin| origin == "https://garden.test", false),
+    ];
+    for (lets_in, weak) in rules {
+        let site = Site::new(move |asked| {
+            let origin = asked.all("origin").concat();
+            let upgrade = !asked.all("upgrade").is_empty();
+            match lets_in(&origin) {
+                true => {
+                    let grant = format!(
+                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n\r\n{{}}"
+                    );
+                    (if upgrade { 101 } else { 200 }, grant)
+                }
+                false => (if upgrade { 403 } else { 200 }, "{}".to_owned()),
+            }
+        });
+        site.captured("home", "GET /", None, "<footer>help@garden.test</footer>");
+        let own = format!("127.0.0.1:{}", site.port);
+        for (id, scheme, status) in [("page", "http", 200), ("socket", "ws", 101)] {
+            let cookie = [("Cookie".to_owned(), "sid=1".to_owned())];
+            let patch = RequestPatch {
+                request_id: id.to_owned(),
+                url: Some(format!("{scheme}://{own}/me")),
+                method: Some("GET".to_owned()),
+                status: Some(status),
+                request_headers: Some(cookie.into_iter().collect()),
+                ..RequestPatch::default()
+            };
+            site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+        }
+        for (tool, id) in [("cors_probe", "page"), ("websocket_probe", "socket")] {
+            let out = site.check(tool, json!({ "requestId": id })).await;
+            assert_eq!(out["vulnerable"], weak, "{tool}: {out}");
         }
     }
 }
@@ -991,6 +1037,172 @@ async fn a_redirect_out_of_the_site_still_shows_what_the_site_did() {
     }
 }
 
+/// The text of a split header with a script, and the row of the check that sent only that.
+async fn split_script(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Value {
+    sent_alone("\r\n\r\n<script>alert(1)</script>", answer).await
+}
+
+/// A site answers with a list that the other checks write into at the same time. A script in it
+/// that no control has can be theirs, and one that the control does not get can be this one's own
+/// text in a list that is short or an answer that did not come. None of it says that the headers
+/// ended there.
+#[tokio::test]
+async fn a_script_in_a_list_that_others_write_into_is_no_split_header() {
+    const THEIRS: &str = "<script>alert(1)</script>";
+    let broken = |note: &str| note.contains('\n');
+    let safe = |note: &str| note.replace('<', "&lt;");
+    for (case, answer) in [
+        // The text of another check, gone when the control comes.
+        (
+            "theirs",
+            Box::new(move |note: &str| -> (u16, String) {
+                let other = if broken(note) { THEIRS } else { "tea" };
+                (200, json!([other, safe(note)]).to_string())
+            }) as Box<dyn Fn(&str) -> (u16, String) + Send + Sync>,
+        ),
+        // Its own text, and the entries of others pushed that of the control out.
+        (
+            "pushed out",
+            Box::new(move |note: &str| -> (u16, String) {
+                let last = if broken(note) { note } else { "tea" };
+                (200, json!(["milk", last]).to_string())
+            }),
+        ),
+        // The site says each text back, and is busy when the control comes.
+        (
+            "busy",
+            Box::new(move |note: &str| match broken(note) {
+                true => (200, note.trim().to_owned()),
+                false => (503, "busy".to_owned()),
+            }),
+        ),
+        // The site says the last text back, and another check wrote one before the control.
+        (
+            "last",
+            Box::new(move |note: &str| -> (u16, String) {
+                let last = if broken(note) { note.trim() } else { "tea" };
+                (200, last.to_owned())
+            }),
+        ),
+    ] {
+        let out = split_script(answer).await;
+        assert_eq!(out["vulnerable"], false, "{case}: {out}");
+        // Its own script begins the body, and nothing says that the text goes to a header.
+        let open = out["findings"][0]["status"] == "candidate";
+        assert_eq!(open, ["busy", "last"].contains(&case), "{case}: {out}");
+    }
+}
+
+/// The value is written into a header as it is, so what stands behind its empty line is the
+/// start of the body.
+#[tokio::test]
+async fn a_script_that_begins_the_body_behind_a_header_is_a_split_header() {
+    let out = split_script(|note| {
+        let rest = "X-Rest: y\r\n\r\n<p>Saved</p>";
+        (200, format!("X-Note: {note}\r\n{rest}"))
+    })
+    .await;
+    assert_eq!(out["vulnerable"], true, "{out}");
+    assert_eq!(out["results"][0]["bodyHasScript"], true, "{out}");
+}
+
+/// The result of the check with `payload` alone at a site that answers the text with `answer`.
+async fn sent_alone(
+    payload: &str,
+    answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> Value {
+    let site = Site::new(move |asked| answer(field(asked, "note").as_str().unwrap()));
+    site.captured("r", "POST /notes", Some(r#"{"note":"a"}"#), "[]");
+    let args = json!({ "requestId": "r", "param": "note", "payloads": [payload] });
+    let out = site.check("crlf_test", args).await;
+    assert_eq!(out["vulnerable"], out["results"][0]["injected"], "{out}");
+    out
+}
+
+/// What a server makes of the text before it writes it into a header: percent codes and the two
+/// letters that end in the bytes of a line break are one.
+fn written(note: &str) -> String {
+    let text = percent_encoding::percent_decode_str(note).decode_utf8_lossy();
+    text.replace("\u{560a}\u{560d}", "\r\n")
+}
+
+const HEADERS: [&str; 5] = [
+    "\r\nX-Injected: 1",
+    "%0d%0aX-Injected:%201",
+    "%0d%0aSet-Cookie:%20injected=1",
+    "%E5%98%8A%E5%98%8DX-Injected: 1",
+    "%0d%0aSet-Cookie:%20pwn=1",
+];
+
+/// A server or a proxy sets a header of that name by itself, another request left it, or the
+/// server writes a cookie of its own that repeats the text. None of it is the header of this
+/// request.
+#[tokio::test]
+async fn a_header_that_the_site_writes_itself_is_no_split_header() {
+    for payload in HEADERS {
+        for (case, head) in [
+            ("its own", "X-Injected: 1\r\nSet-Cookie: injected=1; Path=/"),
+            (
+                "of another request",
+                "X-Injected: 712345678\r\nSet-Cookie: pwn=712345678",
+            ),
+        ] {
+            let out = sent_alone(payload, move |_| (200, format!("{head}\r\n\r\nok"))).await;
+            assert_eq!(out["vulnerable"], false, "{case} {payload:?}: {out}");
+            assert_eq!(out["findings"], Value::Null, "{case} {payload:?}: {out}");
+        }
+        // The line breaks are gone, and the rest stands in a cookie and in a header of the site.
+        let out = sent_alone(payload, |note| {
+            let note = written(note).replace(['\r', '\n'], "");
+            let head = format!("Set-Cookie: last={note}; Path=/\r\nX-Injected: for {note}");
+            (200, format!("{head}\r\n\r\nok"))
+        })
+        .await;
+        assert_eq!(out["vulnerable"], false, "{payload:?}: {out}");
+        assert_eq!(out["findings"], Value::Null, "{payload:?}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn a_header_of_exactly_this_request_is_a_split_header() {
+    // The last ones are of a caller: two headers, and everything in percent codes.
+    let own = [
+        "\r\nX-One: 1\r\nSet-Cookie: a=1; Path=/",
+        "%0D%0ASet-Cookie%3A%20b%3D1",
+        "%250d%250aX-Injected:%201",
+    ];
+    for payload in HEADERS.into_iter().chain(own) {
+        let out = sent_alone(payload, |note| {
+            let note = written(&written(note));
+            (200, format!("X-Note: /go/{note}?from=app\r\n\r\nok"))
+        })
+        .await;
+        assert_eq!(out["vulnerable"], true, "{payload:?}: {out}");
+        assert!(out.get("findings").is_none(), "{payload:?}: {out}");
+    }
+}
+
+/// A payload of a caller that has no place for a number: the header came, and nobody can say that
+/// it is the one of this request.
+#[tokio::test]
+async fn a_header_without_a_number_is_a_candidate_and_says_so() {
+    for payload in ["\r\nX-Injected: yes", "%0d%0aSet-Cookie:%20sid=evil"] {
+        let out = sent_alone(payload, |note| {
+            (200, format!("X-Note: {}\r\n\r\nok", written(note)))
+        })
+        .await;
+        assert_eq!(out["vulnerable"], false, "{out}");
+        assert_eq!(out["findings"][0]["status"], "candidate", "{out}");
+        assert!(seen_by_a_scan(&out).contains("cannot be proven"), "{out}");
+        let out = sent_alone(payload, |_| {
+            let head = "X-Injected: no\r\nSet-Cookie: id=sid=evil";
+            (200, format!("{head}\r\n\r\nok"))
+        })
+        .await;
+        assert_eq!(out["findings"], Value::Null, "{out}");
+    }
+}
+
 /// The part of a result that a scan writes into its finding.
 fn seen_by_a_scan(out: &Value) -> String {
     let text = serde_json::to_string_pretty(out).unwrap();
@@ -1044,4 +1256,293 @@ async fn an_uploaded_file_is_read_back_from_the_site_and_from_no_other_host() {
             assert!(seen_by_a_scan(&out).contains(&address), "{out}");
         }
     }
+}
+
+// ── csrf: a stranger does not have the token ─────────────────────────────────
+
+/// What a site does with a form it refuses.
+type Refuses = fn(&Asked) -> Option<(u16, String)>;
+
+/// A form of a site that calls its token `k`, and what the site does with a wrong one.
+fn form_site(refuses: Refuses) -> Site {
+    let site = Site::new(move |asked| match asked.path.as_str() {
+        "/done" => (200, "<h1>Thank you</h1>".to_owned()),
+        "/form" => (200, "<h1>Pay</h1><p>Fill in the form</p>".to_owned()),
+        _ => refuses(asked).unwrap_or((303, "Location: /done\r\n\r\n".to_owned())),
+    });
+    let body = "k=k3Jq9ZtB7xVw2LmN&amount=5";
+    site.captured("r", "POST /pay", Some(body), "");
+    let patch = RequestPatch {
+        request_id: "r".to_owned(),
+        request_headers: Some(
+            [
+                (
+                    "Content-Type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                ),
+                ("Cookie".to_owned(), "sid=1".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        ..RequestPatch::default()
+    };
+    site.ctx.traffic.lock().unwrap().upsert(patch, 9);
+    site
+}
+
+/// An agent asks and no scan has the fence up: the text of both says that such a call is not sent.
+#[tokio::test]
+async fn a_call_that_writes_to_a_host_of_somebody_else_is_not_sent() {
+    for tool in ["csrf_probe", "cors_probe"] {
+        let site = form_site(|_| None);
+        let elsewhere = RequestPatch {
+            request_id: "r".to_owned(),
+            url: Some("https://pay.shop.test/pay".to_owned()),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(elsewhere, 9);
+        let before = rever_tools_http::sent_on_this_thread();
+        let out = site.check(tool, json!({ "requestId": "r" })).await;
+        assert_eq!(rever_tools_http::sent_on_this_thread(), before, "{tool}");
+        let note = out["active"]["note"].as_str().unwrap();
+        assert!(note.contains("recorded, not sent"), "{tool}: {out}");
+        assert_eq!(out["vulnerable"], false, "{tool}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn a_form_with_a_token_that_works_has_no_csrf() {
+    let wrong = |asked: &Asked| !asked.body.contains("k=k3Jq9ZtB7xVw2LmN");
+    // Refused, sent back to the form, and shown the form again with a line about it.
+    let answers: [Refuses; 3] = [
+        |asked| (!asked.body.contains("k=k3Jq9ZtB7xVw2LmN")).then(|| (403, "no".to_owned())),
+        |asked| {
+            let wrong = !asked.body.contains("k=k3Jq9ZtB7xVw2LmN");
+            wrong.then(|| (303, "Location: /form\r\n\r\n".to_owned()))
+        },
+        |asked| {
+            let wrong = !asked.body.contains("k=k3Jq9ZtB7xVw2LmN");
+            let line = if wrong { "The form is too old" } else { "Paid" };
+            Some((200, format!("<html><h1>Pay</h1><p>{line}</p></html>")))
+        },
+    ];
+    for answer in answers {
+        let site = form_site(answer);
+        let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+        assert_eq!(
+            (&out["vulnerable"], &out["findingsCount"]),
+            (&json!(false), &json!(0)),
+            "{out}"
+        );
+        assert_eq!(out["verdict"], "not_vulnerable");
+        assert!(site.seen.lock().unwrap().iter().any(wrong));
+    }
+    // The address does not take the method.
+    let site = form_site(|_| Some((405, "no".to_owned())));
+    let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(out["findingsCount"], json!(0), "{out}");
+}
+
+#[tokio::test]
+async fn a_token_that_nobody_checks_is_a_csrf() {
+    let site = form_site(|_| None);
+    let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    assert_eq!(out["active"]["without"], json!(["k"]));
+    let first = site.seen.lock().unwrap()[0].clone();
+    assert_eq!(first.body, "amount=5");
+    assert_eq!(first.all("origin"), ["https://evil.example"]);
+    // One that has to be there, and with any letters.
+    let site = form_site(|asked| (!asked.body.contains("k=")).then(|| (400, "no".to_owned())));
+    let out = site.check("csrf_probe", json!({ "requestId": "r" })).await;
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+}
+
+// ── refused_path: a rule that looks at the path as it was typed ──────────────
+
+/// A desk that is not for this user. `rule` says which typed paths are refused, and the router
+/// behind it takes a path in any case and with any slash.
+fn desk_site(rule: fn(&str) -> bool) -> Site {
+    let site = Site::new(move |asked| {
+        let typed = asked.path.split('?').next().unwrap_or_default();
+        if asked.cookie != "sid=1" {
+            return (302, "Location: /sign-in\r\n\r\n".to_owned());
+        }
+        if rule(typed) {
+            return (403, "<h1>Not for you</h1>".to_owned());
+        }
+        let known: Vec<String> = typed
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        match known.join("/").as_str() {
+            "desk/people" => (200, "<h1>People</h1><p>Ada Bee, Cy Dee</p>".to_owned()),
+            "home" => (200, "<h1>Home</h1>".to_owned()),
+            // Every other address gets the frame of the site.
+            _ => (200, "<h1>Garden</h1><p>Nothing here</p>".to_owned()),
+        }
+    });
+    let answered = |id: &str, path: &str, status: u16| {
+        let cookie = [("Cookie".to_owned(), "sid=1".to_owned())];
+        RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(format!("http://127.0.0.1:{}{path}", site.port)),
+            method: Some("GET".to_owned()),
+            status: Some(status),
+            request_headers: Some(cookie.into_iter().collect()),
+            started_at: Some(1),
+            ..RequestPatch::default()
+        }
+    };
+    let mut traffic = site.ctx.traffic.lock().unwrap();
+    traffic.upsert(answered("home", "/home", 200), 1);
+    traffic.upsert(answered("desk", "/desk/people?sort=a", 403), 2);
+    drop(traffic);
+    site
+}
+
+#[tokio::test]
+async fn an_address_that_is_refused_by_its_spelling_only_is_open() {
+    let site = desk_site(|typed| typed.starts_with("/desk"));
+    let base = format!("http://127.0.0.1:{}/", site.port);
+    let out = site
+        .check("refused_path_probe", json!({ "baseUrl": base }))
+        .await;
+    assert_eq!(
+        (&out["vulnerable"], &out["verdict"]),
+        (&json!(true), &json!("confirmed")),
+        "{out}"
+    );
+    assert_eq!(out["opened"][0]["opensAs"], "/Desk/people", "{out}");
+    assert_eq!(out["opened"][0]["refusedWith"], 403);
+    assert!(
+        out["opened"][0]["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Ada Bee")
+    );
+    assert!(
+        out["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/desk/people?sort=a"),
+        "{out}"
+    );
+    let seen = site.seen.lock().unwrap();
+    assert!(seen.iter().all(|asked| asked.method == "GET"));
+}
+
+#[tokio::test]
+async fn an_address_that_is_refused_in_every_spelling_is_not_open() {
+    // The rule knows the place and not the letters. What opens is the frame of the site.
+    let closed = |typed: &str| {
+        let typed = typed.to_ascii_lowercase();
+        typed.contains("desk") && (typed.contains("people") || typed.contains("%70eople"))
+    };
+    let site = desk_site(closed);
+    let base = format!("http://127.0.0.1:{}/", site.port);
+    let out = site
+        .check("refused_path_probe", json!({ "baseUrl": base }))
+        .await;
+    assert_eq!(
+        (&out["vulnerable"], &out["asked"]),
+        (&json!(false), &json!(1)),
+        "{out}"
+    );
+}
+
+// ── shown_where: a refusal does not show that nothing was written ────────────
+
+/// A closed order refuses a change and keeps it. Its sheet for printing shows it, and the
+/// order itself does not.
+#[tokio::test]
+async fn a_value_that_a_refused_write_left_is_found_on_the_page_that_shows_it() {
+    let site = Site::new(|asked| match asked.path.as_str() {
+        "/orders/7" => (200, r#"{"id":7,"note":"old"}"#.to_owned()),
+        "/orders/7/print" => (
+            200,
+            "<h1>Order 7</h1><p>zq-mark-1 &amp; more</p>".to_owned(),
+        ),
+        "/orders/7/label" => (200, "<b>&lt;i&gt;zq-mark-2&lt;/i&gt;</b>".to_owned()),
+        _ => (200, "<h1>Orders</h1>".to_owned()),
+    });
+    let traffic = |id: &str, method: &str, path: &str, status: u16, body: Option<&str>, at: u64| {
+        let patch = RequestPatch {
+            request_id: id.to_owned(),
+            url: Some(format!("http://127.0.0.1:{}{path}", site.port)),
+            method: Some(method.to_owned()),
+            status: Some(status),
+            mime_type: Some("text/html".to_owned()),
+            request_post_data: body.map(str::to_owned),
+            started_at: Some(at),
+            ..RequestPatch::default()
+        };
+        site.ctx.traffic.lock().unwrap().upsert(patch, at);
+    };
+    traffic("list", "GET", "/orders?page=1", 200, None, 1);
+    traffic("one", "GET", "/orders/3", 200, None, 2);
+    traffic("print", "GET", "/orders/3/print", 200, None, 3);
+    traffic("label", "GET", "/orders/3/label", 200, None, 4);
+    traffic("bye", "GET", "/logout", 200, None, 5);
+    let sent = r#"{"note":"zq-mark-1","tag":"<i>zq-mark-2</i>"}"#;
+    traffic("write", "PATCH", "/orders/7", 409, Some(sent), 6);
+    let values = json!({ "values": ["zq-mark-1", "<i>zq-mark-2</i>", "zq-mark-3"] });
+    let out = site.check("shown_where", values).await;
+    let address = |path: &str| format!("http://127.0.0.1:{}{path}", site.port);
+    let found: Vec<(&str, &str, &str)> = out["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            let text = |key: &str| hit[key].as_str().unwrap();
+            (text("value"), text("address"), text("as"))
+        })
+        .collect();
+    let (print, label) = (address("/orders/7/print"), address("/orders/7/label"));
+    assert_eq!(
+        found,
+        [
+            ("<i>zq-mark-2</i>", label.as_str(), "escaped"),
+            ("zq-mark-1", print.as_str(), "as it was sent"),
+        ],
+        "{out}"
+    );
+    assert_eq!(out["nowhere"], json!(["zq-mark-3"]));
+    assert_eq!((&out["item"], &out["asked"]), (&json!("7"), &json!(4)));
+    let asked = site.seen.lock().unwrap();
+    assert!(
+        asked
+            .iter()
+            .all(|asked| asked.method == "GET" && asked.path != "/logout")
+    );
+}
+
+#[tokio::test]
+async fn a_header_that_the_site_believes_opens_an_address() {
+    let site = Site::new(|asked| {
+        let inside = asked.all("x-real-ip") == ["127.0.0.1"];
+        match asked.path.as_str() {
+            path if path.to_ascii_lowercase().contains("office") && !inside => {
+                (403, "<h1>From inside only</h1>".to_owned())
+            }
+            "/office" => (200, "<h1>Keys</h1><p>Door seven</p>".to_owned()),
+            _ => (404, "<h1>Nothing</h1>".to_owned()),
+        }
+    });
+    let patch = RequestPatch {
+        request_id: "r".to_owned(),
+        url: Some(format!("http://127.0.0.1:{}/office", site.port)),
+        method: Some("GET".to_owned()),
+        status: Some(403),
+        ..RequestPatch::default()
+    };
+    site.ctx.traffic.lock().unwrap().upsert(patch, 1);
+    let base = format!("http://127.0.0.1:{}/", site.port);
+    let out = site
+        .check("refused_path_probe", json!({ "baseUrl": base }))
+        .await;
+    assert_eq!(out["verdict"], "confirmed", "{out}");
+    assert_eq!(out["opened"][0]["header"], "X-Real-IP: 127.0.0.1", "{out}");
 }

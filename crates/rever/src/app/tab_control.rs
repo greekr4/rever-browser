@@ -121,10 +121,12 @@ pub(crate) fn sender(
             worker: None,
         };
     }
-    let works = scan
-        .filter(|scan| scan.running())
-        .zip(rever_control::agent::pid_of(id.as_str()))
-        .is_some_and(|(scan, (pid, _))| scan.is_worker(pid));
+    let works = scan.filter(|scan| scan.running()).is_some_and(|scan| {
+        match rever_control::agent::pid_of(id.as_str()) {
+            Some((pid, _)) => scan.is_worker(pid),
+            None => scan.is_presser(id),
+        }
+    });
     let worker = works
         .then(|| agent_slot(id, agents, tabs, closed))
         // A full list gives the slot outside agents share. That one is no worker's.

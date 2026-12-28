@@ -91,6 +91,8 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("scope_clear", CORE),
     ("lab_target", CORE),
     ("finding_add", CORE),
+    // Added in this build: two findings are one weakness, or a finding is proven.
+    ("finding_update", CORE),
     ("finding_list", CORE),
     // Export belongs with add/list: an agent that can record findings in any
     // profile must be able to write the report in that profile too — gating it to
@@ -165,7 +167,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("cli_run", BROWSE_REVERSE),
     ("cli_writes", BROWSE_REVERSE),
     ("cli_export", BROWSE_REVERSE),
-    // reverse, not browse (63). The four shared with probe are listed next.
+    // reverse, not browse (61). The four shared with probe are listed next.
     ("get_request_initiator", REVERSE),
     // Red Team exhaustive-click crawler — the deterministic UI sweep that feeds
     // discovered endpoints into the probe phase.
@@ -210,8 +212,6 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("override_add", REVERSE),
     ("override_list", REVERSE),
     ("override_remove", REVERSE),
-    ("header_preset_list", REVERSE),
-    ("header_preset_save", REVERSE),
     ("list_websockets", REVERSE),
     ("get_ws_frames", REVERSE),
     ("ws_capture_enable", REVERSE),
@@ -234,7 +234,7 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("repeater_send", REVERSE_PROBE),
     ("scan_secrets", REVERSE_PROBE),
     ("security_inspect", REVERSE_PROBE),
-    // probe only (6) — ALWAYS_RISKY_TOOLS
+    // probe only: they send attacks or build them
     ("intruder_run", PROBE),
     ("burst_send", PROBE),
     ("payload_probe", PROBE),
@@ -267,13 +267,18 @@ pub const TOOL_BUCKETS: &[(&str, BucketSpec)] = &[
     ("xxe_probe", PROBE),
     ("websocket_probe", PROBE),
     ("http_smuggling_probe", PROBE),
+    ("refused_path_probe", PROBE),
+    ("shown_where", PROBE),
+    ("script_runs", PROBE),
     // Commits a whole text in one step (Korean, rich editors).
     ("browser_insert_text", BROWSE),
-    // hidden (15) — external catalog only. No profile offers these: each one
+    // hidden (17) — external catalog only. No profile offers these: each one
     // answers an error or is a no-op in this build.
     ("console_exceptions", HIDDEN),
     ("console_get_props", HIDDEN),
     ("exec_trace", HIDDEN),
+    ("header_preset_list", HIDDEN),
+    ("header_preset_save", HIDDEN),
     ("header_preset_apply", HIDDEN),
     ("header_preset_disable", HIDDEN),
     ("inspect_listeners", HIDDEN),
@@ -399,7 +404,7 @@ pub fn read_tool_profile(json: &str) -> Option<ToolProfile> {
 pub const TOOL_PROFILE_SET_DESCRIPTION: &str = "Switch the in-app tool profile, or omit profile to read it.\n\
 browse (default): drive the page, read the DOM, and use the site CLI (cli_compile / cli_run / cli_export).\n\
 reverse: scripts, source maps, deobfuscation, wasm, crypto_trace, intercept/replay, codegen (export_python_client / export_client), site CLI, websockets.\n\
-probe: intruder_run, burst_send, payload_probe, crlf_test, ssti_probe, path_probe, lfi_probe. You cannot select probe; ask the user to set Tools → Access.\n\
+probe: attack requests: every *_probe (sqli, idor, cors, jwt ...), crlf_test, intruder_run, burst_send, raw_http, grpc_call, pickle_gadget, shown_where, script_runs. You cannot select probe; ask the user to set Tools → Access.\n\
 bp_* breakpoints are not available in any profile.";
 
 pub fn tool_profile_read_text(profile: ToolProfile, advertised: usize) -> String {
@@ -457,7 +462,11 @@ mod tests {
     /// an error or does nothing here, so offering it only burns the agent's
     /// turns. They stay registered for external clients.
     /// Tools this build adds: the TypeScript app never had them.
-    const ADDED_IN_RUST: [&str; 20] = [
+    const ADDED_IN_RUST: [&str; 24] = [
+        "finding_update",
+        "refused_path_probe",
+        "shown_where",
+        "script_runs",
         "cors_probe",
         "csrf_probe",
         "jwt_probe",
@@ -480,19 +489,23 @@ mod tests {
         "clear_site_data",
     ];
 
-    const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 6] = [
+    const HIDDEN_BECAUSE_UNSUPPORTED: [&str; 8] = [
         "console_exceptions",
         "console_get_props",
         "exec_trace",
+        "header_preset_list",
+        "header_preset_save",
         "header_preset_apply",
         "header_preset_disable",
         "inspect_listeners",
     ];
 
-    const HIDDEN_NAMES: [&str; 15] = [
+    const HIDDEN_NAMES: [&str; 17] = [
         "console_exceptions",
         "console_get_props",
         "exec_trace",
+        "header_preset_list",
+        "header_preset_save",
         "header_preset_apply",
         "header_preset_disable",
         "inspect_listeners",
@@ -602,11 +615,11 @@ mod tests {
     }
 
     #[test]
-    fn browse_87_reverse_118_probe_65_within_budget_120() {
+    fn browse_88_reverse_117_probe_69_within_budget_120() {
         assert_eq!(PROFILE_TOOL_BUDGET, 120);
-        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 87);
-        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 118);
-        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 65);
+        assert_eq!(advertised_names(ToolProfile::Browse, []).len(), 88);
+        assert_eq!(advertised_names(ToolProfile::Reverse, []).len(), 117);
+        assert_eq!(advertised_names(ToolProfile::Probe, []).len(), 69);
         // A scan worker (probe) never hands a tab to the user.
         for name in ["browser_hand_off", "browser_wait_for_user"] {
             assert!(!is_advertised(name, ToolProfile::Probe), "{name}");
@@ -651,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_15_tools_are_hidden_and_not_advertised_in_any_profile() {
+    fn hidden_17_tools_are_hidden_and_not_advertised_in_any_profile() {
         let hidden = TOOL_BUCKETS
             .iter()
             .filter(|(_, spec)| spec.is_hidden())
@@ -713,7 +726,7 @@ mod tests {
             1
         );
         assert_eq!(names.iter().filter(|n| **n == "grep_scripts").count(), 1);
-        assert_eq!(names.len(), 88);
+        assert_eq!(names.len(), 89);
     }
 
     #[test]
@@ -866,6 +879,22 @@ mod tests {
             source.trim_end_matches(['\n', '\r'])
         );
         assert_eq!(TOOL_PROFILE_SET_DESCRIPTION.lines().count(), 5);
+    }
+
+    /// The user alone can turn the probe profile on, so an agent has to learn from this
+    /// line what it would open.
+    #[test]
+    fn the_probe_line_covers_every_tool_that_only_probe_has() {
+        let line = TOOL_PROFILE_SET_DESCRIPTION
+            .lines()
+            .find_map(|line| line.strip_prefix("probe: "))
+            .unwrap();
+        assert!(line.contains("*_probe"), "{line}");
+        for (name, spec) in TOOL_BUCKETS {
+            if *spec == PROBE && !name.ends_with("_probe") {
+                assert!(line.contains(name), "{name} is not in: {line}");
+            }
+        }
     }
 
     #[test]

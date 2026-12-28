@@ -12,6 +12,7 @@ use gpui::{
     transparent_black, uniform_list,
 };
 use rever_tools_browser::action_marks::{ActionMark, MarkKind};
+use rever_ui_kit::i18n::Lang;
 
 use super::redteam::{
     CRT_BG, CRT_DIM, CRT_EDGE, CRT_FG, CRT_GREEN, CRT_HOVER, CRT_INFO, CRT_PANEL, CRT_PANEL_2,
@@ -761,12 +762,12 @@ pub(super) fn agent_color(number: u32) -> u32 {
 
 /// How a page chip reads: its mark and colour, and whether it still waits (dashed).
 /// A page an agent is on wears that agent's number and colour.
-fn chip_look(status: TabStatus, agent: Option<u32>) -> (String, u32, bool) {
+fn chip_look(status: TabStatus, agent: Option<u32>, lang: Lang) -> (String, u32, bool) {
     match (status, agent) {
         (TabStatus::Done, _) => ("✓".to_owned(), CRT_GREEN, false),
         (TabStatus::Failed, _) => ("✕".to_owned(), CRT_VULN, false),
         (TabStatus::Inspecting, Some(number)) => (format!("A{number}"), agent_color(number), false),
-        (TabStatus::Skipped, _) => ("skipped".to_owned(), CRT_DIM, false),
+        (TabStatus::Skipped, _) => (lang.t("scan.view.skipped").to_owned(), CRT_DIM, false),
         (TabStatus::Inspecting | TabStatus::Opening, _) => (String::new(), CRT_DIM, true),
     }
 }
@@ -774,9 +775,19 @@ fn chip_look(status: TabStatus, agent: Option<u32>) -> (String, u32, bool) {
 /// A bar of the agent's page actions in a row that found no new endpoint, out of
 /// the [`FRUITLESS_ACTIONS`] that end its worker, in `color`, with its action and
 /// endpoint counts beside it. In a narrow card the counts wrap under the bar.
-fn progress(agent: &ScanAgent, endpoints: u32, color: gpui::Rgba, width: f32) -> gpui::Div {
+fn progress(
+    agent: &ScanAgent,
+    endpoints: u32,
+    color: gpui::Rgba,
+    width: f32,
+    lang: Lang,
+) -> gpui::Div {
     let done = (f32::from(agent.fruitless) / f32::from(FRUITLESS_ACTIONS)).min(1.0);
-    let count = |n: u32, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let count = |n: u32, one, more| {
+        let key = if n == 1 { one } else { more };
+        lang.t(key).replace("{n}", &n.to_string())
+    };
+    let actions = u32::from(agent.actions);
     div()
         .flex()
         .flex_wrap()
@@ -792,16 +803,16 @@ fn progress(agent: &ScanAgent, endpoints: u32, color: gpui::Rgba, width: f32) ->
                 .child(div().h_full().w(relative(done)).rounded(px(2.0)).bg(color)),
         )
         // two pieces, so a narrow card breaks the sentence after "and" (text has no min-content width)
-        .child(
-            div()
-                .text_color(rgb(CRT_DIM))
-                .child(format!("{} and", count(u32::from(agent.actions), "action"))),
-        )
-        .child(
-            div()
-                .text_color(rgb(CRT_DIM))
-                .child(count(endpoints, "endpoint")),
-        )
+        .child(div().text_color(rgb(CRT_DIM)).child(count(
+            actions,
+            "scan.view.action",
+            "scan.view.actions",
+        )))
+        .child(div().text_color(rgb(CRT_DIM)).child(count(
+            endpoints,
+            "apimap.endpoint",
+            "apimap.endpoints",
+        )))
 }
 
 /// A rail picture as a frame to draw.
@@ -911,7 +922,7 @@ impl Browser {
                 .bg(rgb(CRT_BG))
                 .into_any_element();
         };
-        let running = self.redteam_running;
+        let (running, lang) = (self.redteam_running, self.lang);
         let api = scan.purpose() == ScanPurpose::ApiScan;
         let agents = &self.scan_agents;
         let agent = shown_agent(agents, self.scan_view_agent);
@@ -936,9 +947,9 @@ impl Browser {
                 )
         };
         let (count_label, count) = if api {
-            ("Endpoints", scan.site_endpoints() as u32)
+            ("scan.view.endpoints", scan.site_endpoints() as u32)
         } else {
-            ("Findings", scan.findings)
+            ("scan.view.findings", scan.findings)
         };
         let button = div()
             .id("scan-view-button")
@@ -953,24 +964,25 @@ impl Browser {
                 .border_color(rgb(CRT_VULN))
                 .text_color(rgb(CRT_VULN))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop_redteam(cx)))
-                .child("Stop")
+                .child(lang.t("common.stop"))
         } else {
             button
                 .border_color(rgb(CRT_EDGE))
                 .text_color(rgb(CRT_FG))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_scan_tab(cx)))
-                .child("Results")
+                .child(lang.t("scan.view.results"))
         };
         // The start: the target tab is read for pages before any agent starts.
         let found = scan.pages_found().filter(|_| running);
         let pill = if found.is_some() {
-            "Finding pages".to_owned()
+            lang.t("scan.view.finding").to_owned()
         } else if running && working > 0 {
-            format!("{working} working")
+            lang.t("scan.view.working")
+                .replace("{n}", &working.to_string())
         } else if running {
-            "Starting".to_owned()
+            lang.t("scan.view.starting").to_owned()
         } else {
-            "Done".to_owned()
+            lang.t("scan.view.done").to_owned()
         };
         let header = div()
             .flex()
@@ -1007,13 +1019,17 @@ impl Browser {
             .when(scan.fenced(), |row| row.child(self.fence_badge(theme)))
             .child(div().flex_1())
             .child(stat(
-                "Pages",
+                lang.t("scan.view.pages"),
                 match &found {
-                    Some(found) => format!("{} found", found.len()),
+                    Some(found) => lang
+                        .t("scan.view.found")
+                        .replace("{n}", &found.len().to_string()),
+                    // `12 of 57`
+                    None if lang == Lang::Ko => scan.pages_progress().replace(" of ", "/"),
                     None => scan.pages_progress(),
                 },
             ))
-            .child(stat(count_label, count.to_string()))
+            .child(stat(lang.t(count_label), count.to_string()))
             .child(
                 div()
                     .text_color(rgb(CRT_DIM))
@@ -1057,7 +1073,7 @@ impl Browser {
                     div()
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("TARGET TAB"),
+                        .child(lang.t("scan.view.target")),
                 )
                 .child(
                     div()
@@ -1069,7 +1085,7 @@ impl Browser {
                 .child(
                     div()
                         .text_color(rgb(CRT_DIM))
-                        .child("Reading links. No clicks."),
+                        .child(lang.t("scan.view.links")),
                 ),
             Some(agent) => div()
                 .flex()
@@ -1088,7 +1104,10 @@ impl Browser {
                     div()
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("AGENT {}", agent.number)),
+                        .child(
+                            lang.t("scan.view.agent")
+                                .replace("{n}", &agent.number.to_string()),
+                        ),
                 )
                 .child(
                     div()
@@ -1097,19 +1116,21 @@ impl Browser {
                         .text_color(rgb(CRT_FG))
                         .child(path_of(&agent.page)),
                 )
-                .child(div().text_color(rgb(CRT_DIM)).child(format!(
-                    "watching agent {} of {}",
-                    agent.number,
-                    agents.len()
-                ))),
+                .child(
+                    div().text_color(rgb(CRT_DIM)).child(
+                        lang.t("scan.view.watching")
+                            .replace("{n}", &agent.number.to_string())
+                            .replace("{total}", &agents.len().to_string()),
+                    ),
+                ),
             None => div()
                 .text_color(rgb(CRT_DIM))
-                .child("No agent has a page yet"),
+                .child(lang.t("scan.view.noAgent")),
         };
         let action = agent.filter(|_| found.is_none()).map(|agent| {
             let bar = agent
                 .endpoints
-                .map(|endpoints| progress(agent, endpoints, color, 120.0));
+                .map(|endpoints| progress(agent, endpoints, color, 120.0, lang));
             div()
                 .flex()
                 .items_center()
@@ -1123,17 +1144,25 @@ impl Browser {
                         .map(|label| {
                             if thinking {
                                 let areas = self.watch_areas.clone();
-                                label.flex().items_center().child("thinking").child(
-                                    canvas(
-                                        move |bounds, _, _| areas.dots.set(bounds),
-                                        |_, _, _, _| {},
-                                    )
-                                    .w(px(24.))
-                                    .h(px(16.)),
-                                )
-                            } else {
                                 label
-                                    .child(agent.action.clone().unwrap_or_else(|| "Waiting".into()))
+                                    .flex()
+                                    .items_center()
+                                    .child(lang.t("scan.view.thinking"))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| areas.dots.set(bounds),
+                                            |_, _, _, _| {},
+                                        )
+                                        .w(px(24.))
+                                        .h(px(16.)),
+                                    )
+                            } else {
+                                label.child(
+                                    agent
+                                        .action
+                                        .clone()
+                                        .unwrap_or_else(|| lang.t("scan.view.waiting").into()),
+                                )
                             }
                         }),
                 )
@@ -1163,7 +1192,7 @@ impl Browser {
             )
             .children(action);
 
-        let log = self.activity_log(scan, cx);
+        let log = self.activity_log(scan, *theme, cx);
         let (full, share) = (self.scan_log_full, self.scan_log_share);
         let handle = div()
             .id("scan-log-handle")
@@ -1218,6 +1247,7 @@ impl Browser {
                         Some(found) => start_rail(
                             &found,
                             starting(found.len(), scan.agent_slots(), scan.explores()),
+                            lang,
                         ),
                         None => self.scan_rail(scan, agents, agent.map(|agent| agent.number), cx),
                     }),
@@ -1233,9 +1263,10 @@ impl Browser {
     fn activity_log(
         &self,
         scan: &crate::scan::ScanRun,
+        theme: super::Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let live = !self.scan_log_full;
+        let (live, lang) = (!self.scan_log_full, self.lang);
         let lines = scan.activity.lines();
         let removed = scan.activity.total - lines.len();
         let filtered = self.scan_log_agent.map(|agent| {
@@ -1264,7 +1295,10 @@ impl Browser {
                 .text_color(rgb(CRT_BG))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .child(format!("A{agent} only (show all)"))
+                .child(
+                    lang.t("scan.view.onlyAgent")
+                        .replace("{n}", &agent.to_string()),
+                )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.scan_log_agent = None;
                     cx.notify();
@@ -1279,11 +1313,11 @@ impl Browser {
             .text_color(rgb(CRT_DIM))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(if self.scan_log_full {
-                "Show live view"
+            .child(lang.t(if self.scan_log_full {
+                "scan.view.live"
             } else {
-                "Full log"
-            })
+                "scan.view.fullLog"
+            }))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.scan_log_full = !this.scan_log_full;
                 cx.notify();
@@ -1299,7 +1333,7 @@ impl Browser {
                 div()
                     .text_color(rgb(CRT_DIM))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("ACTIVITY"),
+                    .child(lang.t("scan.view.activity")),
             )
             .children(filter)
             .child(div().flex_1())
@@ -1361,7 +1395,7 @@ impl Browser {
                             scan.ui_shot_time.is_some(),
                         ))
                     });
-                    activity_row(index, line, api, picture, cx)
+                    activity_row(index, line, api, picture, theme, cx.weak_entity())
                 }),
             )
             .flex_1()
@@ -1380,7 +1414,8 @@ impl Browser {
                     range
                         .filter_map(|row| {
                             let index = filtered.as_ref().map_or(row, |indices| indices[row]);
-                            Some(activity_row(index, lines.get(index)?, None, None, cx))
+                            let (line, browser) = (lines.get(index)?, cx.weak_entity());
+                            Some(activity_row(index, line, None, None, theme, browser))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -1417,7 +1452,7 @@ impl Browser {
                     div()
                         .px(px(12.0))
                         .text_color(rgb(CRT_DIM))
-                        .child("No activity yet"),
+                        .child(lang.t("scan.view.noActivity")),
                 )
             })
             .child(rows)
@@ -1476,17 +1511,32 @@ fn discovery_text(api: &crate::app::discoveries::Card) -> gpui::Div {
 }
 
 /// One line of the activity log, on one row: time, tag, agent and text. The text
-/// is the scan's own, already scrubbed, shown as plain text. A click on the agent
+/// is the scan's own, already scrubbed, shown as plain text. One that is too long for
+/// the row ends in an ellipsis and is whole in the tooltip. A click on the agent
 /// shows that agent's lines alone.
 fn activity_row(
     index: usize,
     line: &Activity,
     api: Option<&crate::app::discoveries::Card>,
     picture: Option<gpui::Canvas<()>>,
-    cx: &mut Context<Browser>,
+    theme: super::Theme,
+    browser: gpui::WeakEntity<Browser>,
 ) -> AnyElement {
     let agent = api.map_or(line.agent, |card| card.number);
+    let whole = api.map_or_else(
+        || line.text.clone(),
+        |api| {
+            let shape = api.shape.as_deref().unwrap_or_default();
+            format!("{}{} {} {shape}", api.endpoint, api.query, api.status_text)
+        },
+    );
+    let text = div()
+        .id(("scan-log-text", index))
+        .debug_selector(|| "scan-log-text".to_owned())
+        .tooltip(super::text_tip(whole, theme));
     div()
+        // A list gives its row no width: a long text would make it wider than the list.
+        .w_full()
         .flex()
         .when_else(
             picture.is_some(),
@@ -1523,10 +1573,12 @@ fn activity_row(
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .child(format!("A{agent}"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.scan_log_agent = Some(agent);
-                        cx.notify();
-                    })),
+                    .on_click(move |_, _, cx| {
+                        let _ = browser.update(cx, |this, cx| {
+                            this.scan_log_agent = Some(agent);
+                            cx.notify();
+                        });
+                    }),
             )
         })
         .child(if let Some(api) = api {
@@ -1535,15 +1587,16 @@ fn activity_row(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(discovery_text(api))
+                .child(text.w_full().child(discovery_text(api)))
                 .children(picture)
+                .into_any_element()
         } else {
-            div()
-                .flex_1()
+            text.flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(rgb(CRT_FG))
                 .child(line.text.clone())
+                .into_any_element()
         })
         .into_any_element()
 }
@@ -1581,7 +1634,7 @@ fn rail() -> gpui::Stateful<gpui::Div> {
 
 /// The rail while the target is read: an empty card per agent to come, then the
 /// pages found so far with the agent each goes to.
-fn start_rail(found: &[String], starts: usize) -> gpui::Stateful<gpui::Div> {
+fn start_rail(found: &[String], starts: usize, lang: Lang) -> gpui::Stateful<gpui::Div> {
     // Numbers are given in the order the tabs answer, so none is promised here.
     let empty = (0..starts).map(|_| {
         div()
@@ -1593,7 +1646,11 @@ fn start_rail(found: &[String], starts: usize) -> gpui::Stateful<gpui::Div> {
             .border_1()
             .border_dashed()
             .border_color(rgb(CRT_EDGE))
-            .child(div().text_color(rgb(CRT_DIM)).child("Waiting for pages"))
+            .child(
+                div()
+                    .text_color(rgb(CRT_DIM))
+                    .child(lang.t("scan.view.waitsForPages")),
+            )
     });
     let rows = found.iter().enumerate().map(|(index, page)| {
         div()
@@ -1608,21 +1665,25 @@ fn start_rail(found: &[String], starts: usize) -> gpui::Stateful<gpui::Div> {
                     .child(path_of(page)),
             )
             .child(if index < starts {
-                div().text_color(rgb(CRT_GREEN)).child("starts")
+                div()
+                    .text_color(rgb(CRT_GREEN))
+                    .child(lang.t("scan.view.starts"))
             } else {
-                div().text_color(rgb(CRT_DIM)).child("waiting")
+                div()
+                    .text_color(rgb(CRT_DIM))
+                    .child(lang.t("scan.view.waits"))
             })
     });
     rail()
-        .child(heading("AGENTS"))
+        .child(heading(lang.t("scan.view.agents")))
         .children(empty)
-        .child(heading("PAGES FOUND"))
+        .child(heading(lang.t("scan.view.pagesFound")))
         .children(rows)
         .child(
             div()
                 .text_size(px(11.0))
                 .text_color(rgb(CRT_DIM))
-                .child("The first pages start together. The rest wait in the queue."),
+                .child(lang.t("scan.view.queue")),
         )
 }
 
@@ -1636,7 +1697,7 @@ impl Browser {
         shown: Option<u32>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let hover = rgb(CRT_HOVER);
+        let (hover, lang) = (rgb(CRT_HOVER), self.lang);
         let cards = agents.iter().map(|agent| {
             let number = agent.number;
             let color = rgb(agent_color(number));
@@ -1715,14 +1776,16 @@ impl Browser {
                                 .text_color(rgb(if agent.working { CRT_FG } else { CRT_DIM }))
                                 .child(match &agent.action {
                                     Some(action) => format!("❯ {action}"),
-                                    None if agent.working => "❯ Starting".to_owned(),
-                                    None => "Waiting".to_owned(),
+                                    None if agent.working => {
+                                        format!("❯ {}", lang.t("scan.view.starting"))
+                                    }
+                                    None => lang.t("scan.view.waiting").to_owned(),
                                 }),
                         )
                         .children(
                             agent
                                 .endpoints
-                                .map(|endpoints| progress(agent, endpoints, color, 80.0)),
+                                .map(|endpoints| progress(agent, endpoints, color, 80.0, lang)),
                         ),
                 )
         });
@@ -1731,7 +1794,7 @@ impl Browser {
                 .iter()
                 .find(|agent| agent.working && agent.page == page.url)
                 .map(|agent| agent.number);
-            let (mark, color, waiting) = chip_look(page.status, on);
+            let (mark, color, waiting) = chip_look(page.status, on, lang);
             div()
                 .flex()
                 .items_center()
@@ -1755,9 +1818,9 @@ impl Browser {
                 )
         });
         rail()
-            .child(heading("AGENTS"))
+            .child(heading(lang.t("scan.view.agents")))
             .children(cards)
-            .child(heading("PAGES"))
+            .child(heading(lang.t("scan.view.pagesHeading")))
             .child(div().flex().flex_wrap().gap(px(4.0)).children(chips))
     }
 }
@@ -2070,6 +2133,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_long_line_of_the_log_ends_inside_its_row(cx: &mut gpui::TestAppContext) {
+        struct Log;
+        impl Render for Log {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                let line = Activity {
+                    at: 0,
+                    tag: ActivityTag::Phase,
+                    agent: None,
+                    text: "a line that goes on ".repeat(20),
+                };
+                let rows = uniform_list("log", 1, move |_, _, _| {
+                    let (theme, browser) = (
+                        super::super::Theme::light(),
+                        gpui::WeakEntity::new_invalid(),
+                    );
+                    vec![activity_row(0, &line, None, None, theme, browser)]
+                });
+                div()
+                    .w(px(400.0))
+                    .h(px(40.0))
+                    .flex()
+                    .child(rows.size_full())
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Log);
+        cx.run_until_parked();
+        let text = cx.debug_bounds("scan-log-text").unwrap();
+        assert_eq!(f32::from(text.right()), 388.0);
+    }
+
+    #[gpui::test]
     fn paste_frames_reuse_the_browser_and_stop_after_the_glow(cx: &mut gpui::TestAppContext) {
         use std::{rc::Rc, sync::Arc};
         struct Base {
@@ -2312,17 +2406,17 @@ mod tests {
     fn a_page_chip_reads_as_done_failed_skipped_waiting_or_its_agent() {
         assert_eq!(
             [
-                chip_look(TabStatus::Done, None),
-                chip_look(TabStatus::Failed, None),
-                chip_look(TabStatus::Inspecting, Some(3)),
-                chip_look(TabStatus::Skipped, None),
-                chip_look(TabStatus::Opening, None),
+                chip_look(TabStatus::Done, None, Lang::En),
+                chip_look(TabStatus::Failed, None, Lang::En),
+                chip_look(TabStatus::Inspecting, Some(3), Lang::En),
+                chip_look(TabStatus::Skipped, None, Lang::Ko),
+                chip_look(TabStatus::Opening, None, Lang::En),
             ],
             [
                 ("✓".to_owned(), CRT_GREEN, false),
                 ("✕".to_owned(), CRT_VULN, false),
                 ("A3".to_owned(), 0xe0_a3_3e, false),
-                ("skipped".to_owned(), CRT_DIM, false),
+                ("건너뜀".to_owned(), CRT_DIM, false),
                 (String::new(), CRT_DIM, true),
             ]
         );

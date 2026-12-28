@@ -2,7 +2,7 @@
 //! walked ([`super::SHAPE_REPEATS`]). Only names and structure go into a key, never
 //! values.
 
-use rever_analysis::endpoint_template::is_id;
+use rever_analysis::endpoint_template::{is_id, is_item_code};
 use rever_scope::fence::is_loopback_host;
 use rever_scope::scope::scope_key;
 use serde_json::Value;
@@ -24,10 +24,35 @@ fn names_a_value(name: &str) -> bool {
         || name.contains(|c: char| c.is_ascii_digit())
 }
 
-/// The key that tells an answered call from the ones the scan saw: method, origin and
-/// path with ids, item names and the calling page's own last segment folded, the
-/// query's names, the GraphQL operation or JSON-RPC method, and the field names of the
-/// request and the response. `None` for a call off the sites of `targets` (the target
+/// What the address of a page calls its item: the last segment of its path, and that of a
+/// hash route.
+fn own_names(page: &str) -> Vec<String> {
+    let Ok(page) = url::Url::parse(page) else {
+        return Vec::new();
+    };
+    let route = page.fragment().map(|route| route.trim_start_matches('!'));
+    let route = route.filter(|route| route.starts_with('/'));
+    let route = route.map(|route| route.split('?').next().unwrap_or(route));
+    [Some(page.path()), route]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.rsplit('/').find(|segment| !segment.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What tells an answered call from the ones the scan saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CallKey {
+    /// Its method, its origin and path with ids, item names and the calling page's own last
+    /// segment folded, and what it does at its address (`operation`,
+    /// [`rever_analysis::operation`]).
+    pub(super) call: String,
+    /// That with the names in its query and the field names of the request and the response.
+    pub(super) whole: String,
+}
+
+/// The keys of an answered call. `None` for a call off the sites of `targets` (the target
 /// as typed and where it landed): an ad, analytics or RUM host says nothing about the
 /// site's pages.
 pub(super) fn novelty_key(
@@ -37,7 +62,8 @@ pub(super) fn novelty_key(
     url: &str,
     body: Option<&str>,
     response: Option<&str>,
-) -> Option<String> {
+    operation: &str,
+) -> Option<CallKey> {
     let parsed = url::Url::parse(url).ok()?;
     let same_site = targets.iter().any(|target| {
         scope_key(url).is_some() && scope_key(url) == scope_key(target)
@@ -46,21 +72,18 @@ pub(super) fn novelty_key(
     if !same_site {
         return None;
     }
-    let own = page
-        .and_then(|page| url::Url::parse(page).ok())
-        .and_then(|page| {
-            page.path_segments()?
-                .rfind(|segment| !segment.is_empty())
-                .map(str::to_owned)
-        });
-    let path: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .map(|segment| {
+    let own = page.map(own_names).unwrap_or_default();
+    let parts: Vec<&str> = parsed.path().split('/').collect();
+    let path: Vec<&str> = parts
+        .iter()
+        .enumerate()
+        .map(|(at, &segment)| {
+            let before = at.checked_sub(1).map_or("", |at| parts[at]);
             let folded = !segment.is_empty()
                 && (is_id(segment)
+                    || is_item_code(before, segment)
                     || super::names_an_item(segment)
-                    || Some(segment) == own.as_deref());
+                    || own.iter().any(|name| name.eq_ignore_ascii_case(segment)));
             if folded { ":id" } else { segment }
         })
         .collect();
@@ -78,7 +101,6 @@ pub(super) fn novelty_key(
     query.dedup();
     let body = body.filter(|body| body.len() <= NAME_BYTES);
     let request = body.and_then(|body| serde_json::from_str::<Value>(body).ok());
-    let operation = operation(&parsed, request.as_ref());
     let request_names = match &request {
         Some(value) => names(value),
         None => body.map(super::probes::body_params).unwrap_or_default(),
@@ -88,38 +110,20 @@ pub(super) fn novelty_key(
         .and_then(|body| serde_json::from_str::<Value>(body).ok())
         .map(|value| names(&value))
         .unwrap_or_default();
-    Some(format!(
-        "{} {}{}?{} op={} req={} res={}",
+    let call = format!(
+        "{} {}{}{}{operation}",
         method.to_ascii_uppercase(),
         parsed.origin().ascii_serialization(),
         path.join("/"),
+        if operation.is_empty() { "" } else { " " },
+    );
+    let whole = format!(
+        "{call} ?{} req={} res={}",
         query.join("&"),
-        operation,
         request_names.join(","),
         response_names.join(",")
-    ))
-}
-
-/// The GraphQL `operationName` (in the query or the body, each of a batch) or the
-/// JSON-RPC `method` of a call. Empty without one.
-pub(super) fn operation(url: &url::Url, body: Option<&Value>) -> String {
-    let of = |value: &Value| {
-        let field = |name: &str| value.get(name).and_then(Value::as_str);
-        field("operationName")
-            .or_else(|| value.get("jsonrpc").and(field("method")))
-            .map(str::to_owned)
-    };
-    let mut names: Vec<String> = match body {
-        Some(Value::Array(batch)) => batch.iter().filter_map(of).collect(),
-        Some(value) => of(value).into_iter().collect(),
-        None => Vec::new(),
-    };
-    names.extend(
-        url.query_pairs()
-            .filter(|(name, _)| name == "operationName")
-            .map(|(_, value)| value.into_owned()),
     );
-    names.join("+")
+    Some(CallKey { call, whole })
 }
 
 /// The field names of a JSON value to [`NAME_DEPTH`], sorted: an array stands for its
@@ -159,7 +163,43 @@ mod tests {
     const SITE: &str = "https://www.shop.test/";
 
     fn key(page: &str, method: &str, url: &str, body: Option<&str>, response: &str) -> String {
-        novelty_key(&[SITE], Some(page), method, url, body, Some(response)).unwrap()
+        let does = rever_analysis::operation::operation(url, body);
+        let key = novelty_key(
+            &[SITE],
+            Some(page),
+            method,
+            url,
+            body,
+            Some(response),
+            &does,
+        );
+        key.unwrap().whole
+    }
+
+    #[test]
+    fn a_call_with_other_fields_is_the_same_call() {
+        let of = |url: &str, body: &str, response: &str| {
+            let does = rever_analysis::operation::operation(url, Some(body));
+            let page = Some(SITE);
+            novelty_key(
+                &[SITE],
+                page,
+                "POST",
+                url,
+                Some(body),
+                Some(response),
+                &does,
+            )
+            .unwrap()
+        };
+        let url = "https://www.shop.test/api/baskets/7";
+        let (empty, full) = (
+            of(url, "{}", r#"{"lines":[]}"#),
+            of(url, r#"{"voucher":"x"}"#, r#"{"lines":[{"id":1}],"off":2}"#),
+        );
+        assert_ne!(empty.whole, full.whole);
+        assert_eq!(empty.call, full.call);
+        assert_eq!(empty.call, "POST https://www.shop.test/api/baskets/:id");
     }
 
     /// The key of a GET of `url` from the site's root that answered `response`.
@@ -183,6 +223,26 @@ mod tests {
     }
 
     #[test]
+    fn the_item_of_a_page_is_one_in_a_hash_route_and_in_small_letters_too() {
+        let response = r#"{"id":1,"name":"x"}"#;
+        let call = |page: &str, item: &str| {
+            let url = format!("https://api.shop.test/api/coins/{item}/history");
+            key(
+                &format!("https://www.shop.test/{page}"),
+                "GET",
+                &url,
+                None,
+                response,
+            )
+        };
+        let first = call("#/coin/bitcoin", "bitcoin");
+        assert_eq!(first, call("#/coin/ether?tab=2", "ether"));
+        assert_eq!(first, call("coin/dash", "DASH"));
+        assert_eq!(first, call("", "EUR"));
+        assert_ne!(first, call("", "latest"));
+    }
+
+    #[test]
     fn a_call_off_the_site_has_no_key() {
         let rum = |n: u32| {
             novelty_key(
@@ -192,6 +252,7 @@ mod tests {
                 &format!("https://rum.datadoghq.test/api/v2/rum/{n}a"),
                 None,
                 None,
+                "",
             )
         };
         assert_eq!((rum(1), rum(2)), (None, None));
@@ -233,6 +294,21 @@ mod tests {
             )
         };
         assert_ne!(call("jobs.list"), call("billing.get"));
+    }
+
+    #[test]
+    fn what_a_call_does_tells_calls_to_one_address_apart() {
+        let call = |action: &str| {
+            let url = format!("https://www.shop.test/ajax?action={action}");
+            key(SITE, "GET", &url, None, "{}")
+        };
+        assert_ne!(call("list"), call("close"));
+        let call = |action: &str| {
+            let body = format!("action={action}");
+            let url = "https://www.shop.test/ajax";
+            key(SITE, "POST", url, Some(&body), "{}")
+        };
+        assert_ne!(call("list"), call("close"));
     }
 
     #[test]
@@ -306,6 +382,7 @@ mod tests {
                 "https://api.shop-store.test/v1/cart",
                 None,
                 Some("{}"),
+                "",
             )
         };
         assert_eq!(call(&[SITE]), None);

@@ -320,7 +320,7 @@ impl Tool for LabTarget {
     fn def(&self) -> ToolDef {
         ToolDef::new(
             "lab_target",
-            "Mark EXTRA (non-loopback) hosts as disposable LAB targets so the capture-not-send fence steps aside for them: POST/PUT/PATCH/DELETE pass through to the real server instead of being answered with a synthetic 204, letting the red team CONFIRM mutation-only vulns (SSTI, SQLi/cmd-injection via POST) instead of stopping at \"candidate\". Loopback (localhost / 127.x / ::1) is ALREADY a lab target by default, so you only need this for a non-loopback host the user owns and lets you mutate (e.g. an authorized staging domain). The user is asked on the pill each time, and no host is marked unless they press Allow. Name at most 3 hosts. Pass no hosts to use the current tab; pass clear:true to drop the extra hosts.",
+            "Mark hosts the user owns and lets you change, such as a staging domain, as LAB targets. The probes that send only to loopback / lab hosts then run there, and ui_crawl and an API scan let POST/PUT/PATCH/DELETE reach the server instead of answering them with a synthetic 204. A name opens its whole site: staging.example.com opens example.com with every subdomain. Loopback (localhost / 127.x / ::1) is a lab target already. Each call replaces the list: name the hosts to keep as well. The user is asked about new ones, at most 3 at once, and nothing is marked unless they press Allow. No hosts = the current tab; clear:true drops them all.",
             schema(
                 json!({
                     "hosts": {

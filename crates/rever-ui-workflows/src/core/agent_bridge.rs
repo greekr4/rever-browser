@@ -7,6 +7,7 @@
 use std::future::Future;
 
 use rever_cli_spec::cli_spec::{CliData, CliEffect, parse_extract};
+use rever_ui_kit::i18n::Lang;
 use serde_json::{Map, Value, json};
 
 use super::store::WorkflowsStore;
@@ -305,7 +306,7 @@ fn store_op(
             let workflow = find_macro(store, &text(p, "id"))?;
             let data = MacroData::from_value(&workflow.data);
             let vars = present(p, "vars").map_or(data.vars, |vars| js_string(Some(vars)));
-            let steps = resolve_steps(&data.steps, &vars)?;
+            let steps = resolve_steps(&data.steps, &vars, Lang::En)?;
             if steps.is_empty() {
                 return Err(format!("Macro \"{}\" has no steps", workflow.name));
             }

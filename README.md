@@ -122,6 +122,8 @@ Some things are blocked or left to you.
 
 ## Build from source
 
+If Rever is open, quit it first. Otherwise the open window takes the address and your build does not start.
+
 Paste this into Claude Code or any coding agent that can run a shell:
 
 ```text

@@ -14,7 +14,8 @@ mod markdown;
 mod source;
 mod svg;
 
-pub use source::location;
+pub use analysis::check_name;
+pub use source::{location, place_in};
 
 use rever_analysis::source_scan::{SourceEndpoint, SourceFindings};
 use rever_cli_spec::cli_spec::CliCommand;
@@ -24,6 +25,7 @@ use rever_scope::findings_dedupe::DedupableFinding;
 use rever_tools_redteam::findings::{
     Finding, ReportBucket, merge_reported, report_bucket, reported,
 };
+use rever_ui_kit::i18n::Lang;
 
 /// What the header shows about the scan.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,6 +69,8 @@ pub struct EndpointRow {
     pub summary: Option<Summary>,
     /// Last seen before the scan started: a call of an earlier session.
     pub earlier_session: bool,
+    /// No page called it, and a script or an answer names it here: `/assets/app.js line 12`.
+    pub named_in: Option<String>,
     /// A framework or static file or a preflight: a plain row the report keeps
     /// out of its counts, map and exports and shows only when its switch is on.
     pub framework: bool,
@@ -149,7 +153,7 @@ pub struct ReportInput {
     /// sentence each in the report's language, shown under the overview.
     pub notes: Vec<String>,
     /// The label of the switch that shows the framework rows, in the report's
-    /// language, with `{n}` for their count. Empty means "Static files and preflights ({n})".
+    /// language, with `{n}` for their count. Empty means `apiScan.report.frameworkFiles`.
     pub framework_label: String,
     /// An API scan's Credentials part, after the endpoints. A Red Team report ignores it.
     pub credentials: Option<CredentialsPart>,
@@ -169,10 +173,32 @@ pub(crate) struct Badge {
     pub(crate) issues: usize,
 }
 
-const NO_ENDPOINTS: &str = "No API endpoint was seen during the scan.";
+/// The text of `key` with a value for each `{name}` in it.
+pub(crate) fn say(lang: Lang, key: &'static str, values: &[(&str, &str)]) -> String {
+    values
+        .iter()
+        .fold(lang.t(key).to_owned(), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        })
+}
 
-/// The whole report as one HTML document.
+/// [`say`] for `n` things: the key for one of them, or the key for more.
+pub(crate) fn count(lang: Lang, n: usize, [one, more]: [&'static str; 2]) -> String {
+    say(
+        lang,
+        if n == 1 { one } else { more },
+        &[("n", &n.to_string())],
+    )
+}
+
+/// The whole report as one HTML document, in English.
 pub fn render(input: &ReportInput) -> String {
+    render_in(input, Lang::En)
+}
+
+/// The whole report as one HTML document, with its frame in `lang`. What the scan found and
+/// what `input` brings as report text stays as it is.
+pub fn render_in(input: &ReportInput, lang: Lang) -> String {
     let records = reported(&input.findings);
     // Each weakness once, as the Markdown report lists and counts it.
     let findings = merge_reported(records.clone()).merged;
@@ -182,7 +208,11 @@ pub fn render(input: &ReportInput) -> String {
         .map(|ep| badge(ep, &findings, &records))
         .collect();
     let target = esc(&input.meta.target);
-    let name = report_name(input.kind);
+    let name = report_name(input.kind, lang);
+    let code = match lang {
+        Lang::En => "en",
+        Lang::Ko => "ko",
+    };
     // Only a report with the export sections carries their style rules.
     let export_css = match input.kind {
         ReportKind::RedTeam => "",
@@ -195,7 +225,7 @@ pub fn render(input: &ReportInput) -> String {
     let source_css = if source.is_some() { source::CSS } else { "" };
     let mut out = String::with_capacity(16_384 + input.endpoints.len() * 2_048);
     out.push_str(&format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"{code}\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n\
          <title>{name} {target}</title>\n<style>{CSS}{export_css}{source_css}</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
@@ -206,29 +236,39 @@ pub fn render(input: &ReportInput) -> String {
         input.kind,
         source.is_some(),
         analysis::has_section(&input.analysis),
+        lang,
     );
     if let Some(notice) = &input.notice {
         out.push_str(&format!("<p class=\"note\">{}</p>\n", esc(notice)));
     }
-    framework_switch(&mut out, input);
+    framework_switch(&mut out, input, lang);
     let repeats = records.len() - findings.len();
-    overview(&mut out, input, &findings, repeats);
-    out.push_str(
-        "<section id=\"map\">\n<h2>API map</h2>\n<p class=\"note\">Site and host on the left. \
-         Path branches in the middle. One row per endpoint on the right. A thicker line means \
-         more calls. Click a method to jump to the endpoint.</p>\n",
-    );
+    overview(&mut out, input, &findings, repeats, lang);
+    out.push_str(&format!(
+        "<section id=\"map\">\n<h2>{}</h2>\n<p class=\"note\">{}</p>\n",
+        lang.t("report.map.title"),
+        lang.t("report.map.note"),
+    ));
     if input.endpoints.iter().all(|ep| ep.framework) {
-        out.push_str(&format!("<p class=\"note\">{NO_ENDPOINTS}</p>\n"));
+        out.push_str(&format!(
+            "<p class=\"note\">{}</p>\n",
+            lang.t("report.endpoints.none")
+        ));
     } else {
         out.push_str("<figure class=\"map\">\n");
-        svg::map(&mut out, &input.meta.target, &input.endpoints, &badges);
+        svg::map(
+            &mut out,
+            &input.meta.target,
+            &input.endpoints,
+            &badges,
+            lang,
+        );
         out.push_str("</figure>\n");
     }
     out.push_str("</section>\n");
-    endpoints(&mut out, input, &badges);
+    endpoints(&mut out, input, &badges, lang);
     match input.kind {
-        ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown),
+        ReportKind::RedTeam => findings_section(&mut out, &input.findings_markdown, lang),
         ReportKind::ApiScan => {
             if let Some((heading, tables)) = &input.sent {
                 sent_section(&mut out, heading, tables);
@@ -237,13 +277,13 @@ pub fn render(input: &ReportInput) -> String {
                 credentials_section(&mut out, part);
             }
             if let Some(found) = source {
-                source::section(&mut out, found);
+                source::section(&mut out, found, lang);
             }
-            analysis::section(&mut out, &input.analysis);
-            export::sections(&mut out, input);
+            analysis::section(&mut out, &input.analysis, lang);
+            export::sections(&mut out, input, lang);
         }
     }
-    footer(&mut out, input, source.is_some());
+    footer(&mut out, input, source.is_some(), lang);
     out
 }
 
@@ -276,14 +316,15 @@ fn credentials_section(out: &mut String, part: &CredentialsPart) {
 
 /// The last section of a Red Team report: the Markdown findings as the scan wrote them,
 /// without their line of counts, which the overview has.
-fn findings_section(out: &mut String, markdown: &str) {
-    out.push_str(
-        "<section id=\"findings\" class=\"findings\">\n<h2>Security findings</h2>\n\
-         <p class=\"note\">This part is the Markdown report the scan already writes. \
-         Its counts are in the overview.</p>\n<div class=\"md\">\n",
-    );
+fn findings_section(out: &mut String, markdown: &str, lang: Lang) {
+    out.push_str(&format!(
+        "<section id=\"findings\" class=\"findings\">\n<h2>{}</h2>\n\
+         <p class=\"note\">{}</p>\n<div class=\"md\">\n",
+        lang.t("report.findings.title"),
+        lang.t("report.findings.note"),
+    ));
     if markdown.trim().is_empty() {
-        out.push_str("<p>No findings were recorded.</p>\n");
+        out.push_str(&format!("<p>{}</p>\n", lang.t("report.findings.none")));
     } else {
         let counts = |line: &str| {
             line.starts_with("**") && line.contains(" confirmed · ") && line.contains(" recon**")
@@ -297,103 +338,125 @@ fn findings_section(out: &mut String, markdown: &str) {
     out.push_str("</div>\n</section>\n");
 }
 
-fn footer(out: &mut String, input: &ReportInput, source: bool) {
-    let when = match input.kind {
-        ReportKind::RedTeam => "before the scan or during it",
-        ReportKind::ApiScan => "during the scan",
-    };
-    let findings = match input.kind {
-        ReportKind::RedTeam => " Findings come from the scan store.",
-        ReportKind::ApiScan if source => {
-            " Found in source lists what the page's scripts name, with every secret masked."
-        }
-        ReportKind::ApiScan => "",
-    };
-    let summaries = if input
+fn footer(out: &mut String, input: &ReportInput, source: bool, lang: Lang) {
+    let red_team = input.kind == ReportKind::RedTeam;
+    let summaries = input
         .endpoints
         .iter()
-        .any(|ep| !ep.framework && ep.summary.is_some())
-    {
-        " Summaries are model inferences from path and field names."
+        .any(|ep| !ep.framework && ep.summary.is_some());
+    let from = if red_team {
+        "report.footer.redTeam"
     } else {
-        ""
+        "report.footer.api"
     };
-    let notice = match input.kind {
-        ReportKind::RedTeam => "No captured value is in this file.",
-        ReportKind::ApiScan => input.notice.as_deref().unwrap_or(
-            "Parameter tables may contain captured examples. Review them before sharing.",
-        ),
-    };
+    let mut says = vec![lang.t(from).to_owned()];
+    if source && !red_team {
+        says.push(lang.t("report.footer.source").to_owned());
+    }
+    if summaries {
+        says.push(lang.t("report.footer.summaries").to_owned());
+    }
+    says.push(match &input.notice {
+        _ if red_team => lang.t("report.footer.noValue").to_owned(),
+        Some(notice) => esc(notice),
+        None => lang.t("report.footer.examples").to_owned(),
+    });
     out.push_str(&format!(
-        "<footer>\n<p>Generated by rever. The API map and the endpoint table come from what the \
-         pages called {when}.{findings}{summaries} {}</p>\n</footer>\n</div>\n</body>\n</html>\n",
-        esc(notice)
+        "<footer>\n<p>{}</p>\n</footer>\n</div>\n</body>\n</html>\n",
+        says.join(" ")
     ));
 }
 
 /// What the page calls itself: its title and its heading.
-fn report_name(kind: ReportKind) -> &'static str {
-    match kind {
-        ReportKind::RedTeam => "rever scan report",
-        ReportKind::ApiScan => "rever API scan report",
-    }
+fn report_name(kind: ReportKind, lang: Lang) -> &'static str {
+    lang.t(match kind {
+        ReportKind::RedTeam => "report.name.redTeam",
+        ReportKind::ApiScan => "report.name.api",
+    })
 }
 
-fn header(out: &mut String, meta: &ReportMeta, kind: ReportKind, source: bool, suspected: bool) {
+fn header(
+    out: &mut String,
+    meta: &ReportMeta,
+    kind: ReportKind,
+    source: bool,
+    suspected: bool,
+    lang: Lang,
+) {
     let secs = meta.duration_secs;
     let duration = match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),
         h => format!("{h}:{:02}:{:02}", secs / 60 % 60, secs % 60),
     };
-    let fence = if meta.fenced { "on" } else { "off" };
-    // An API scan has one purpose of its own; a Red Team scan has a level.
-    let kind_line = match kind {
-        ReportKind::RedTeam => format!("Intensity {}", esc(&meta.intensity)),
-        ReportKind::ApiScan => "Purpose API Scan".to_owned(),
+    let one = |key, name, value: &str| say(lang, key, &[(name, &esc(value))]);
+    let fence = if meta.fenced {
+        "report.head.fenceOn"
+    } else {
+        "report.head.fenceOff"
     };
-    let last_links: String = match kind {
-        ReportKind::RedTeam => "<a href=\"#findings\">Findings</a>".to_owned(),
-        ReportKind::ApiScan => [
-            (source, "<a href=\"#source\">Source</a>"),
-            (suspected, "<a href=\"#suspected\">Suspected</a>"),
-            (true, "<a href=\"#cli\">CLI export</a>"),
-        ]
+    let mut facts = vec![
+        format!("Rever {}", esc(&meta.version)),
+        one("report.head.generated", "when", &meta.generated_at),
+        // An API scan has one purpose of its own; a Red Team scan has a level.
+        match kind {
+            ReportKind::RedTeam => one("report.head.intensity", "level", &meta.intensity),
+            ReportKind::ApiScan => lang.t("report.head.purpose").to_owned(),
+        },
+        one("report.head.pages", "n", &meta.pages.to_string()),
+        one("report.head.duration", "time", &duration),
+        lang.t(fence).to_owned(),
+    ];
+    let model = meta.model.iter();
+    facts.extend(model.map(|model| one("report.head.model", "name", model)));
+    let by = meta.summary_model.iter();
+    facts.extend(by.map(|model| one("report.head.summaries", "name", model)));
+    let facts: String = facts
         .iter()
-        .filter_map(|(there, link)| there.then_some(*link))
-        .collect(),
-    };
+        .map(|fact| format!("<span>{fact}</span>"))
+        .collect();
+    let links: String = [
+        (true, "overview", "report.overview.title"),
+        (true, "map", "report.map.title"),
+        (true, "endpoints", "report.endpoints.title"),
+        (
+            kind == ReportKind::RedTeam,
+            "findings",
+            "report.nav.findings",
+        ),
+        (
+            kind == ReportKind::ApiScan && source,
+            "source",
+            "report.nav.source",
+        ),
+        (
+            kind == ReportKind::ApiScan && suspected,
+            "suspected",
+            "report.nav.suspected",
+        ),
+        (kind == ReportKind::ApiScan, "cli", "report.cli.title"),
+    ]
+    .iter()
+    .filter(|(there, ..)| *there)
+    .map(|(_, id, key)| format!("<a href=\"#{id}\">{}</a>", lang.t(key)))
+    .collect();
     out.push_str(&format!(
         "<header class=\"top\">\n<h1>{} <span class=\"mono\">{}</span></h1>\n\
-         <div class=\"meta\"><span>Rever {}</span><span>Generated {}</span><span>{kind_line}</span>\
-         <span>Pages {}</span><span>Duration {duration}</span><span>Safety fence {fence}</span>",
-        report_name(kind),
+         <div class=\"meta\">{facts}</div>\n<nav class=\"toc\">{links}</nav>\n</header>\n",
+        report_name(kind, lang),
         esc(&meta.target),
-        esc(&meta.version),
-        esc(&meta.generated_at),
-        meta.pages,
-    ));
-    if let Some(model) = &meta.model {
-        out.push_str(&format!("<span>Model {}</span>", esc(model)));
-    }
-    if let Some(model) = &meta.summary_model {
-        out.push_str(&format!("<span>Summaries by {}</span>", esc(model)));
-    }
-    out.push_str(&format!(
-        "</div>\n<nav class=\"toc\"><a href=\"#overview\">Overview</a><a href=\"#map\">API map</a>\
-         <a href=\"#endpoints\">Endpoints</a>{last_links}</nav>\n</header>\n"
     ));
 }
 
 /// The switch that shows the framework rows: a checkbox that starts off every time the
 /// file opens, and a CSS rule, since the page runs no script. It sits before the
 /// sections, so the rule reaches them as its later siblings.
-fn framework_switch(out: &mut String, input: &ReportInput) {
+fn framework_switch(out: &mut String, input: &ReportInput, lang: Lang) {
     let n = input.endpoints.iter().filter(|ep| ep.framework).count();
     if n == 0 {
         return;
     }
     let label = match input.framework_label.as_str() {
-        "" => "Static files and preflights ({n})",
+        "" => lang.t("apiScan.report.frameworkFiles"),
         label => label,
     };
     out.push_str(&format!(
@@ -405,7 +468,13 @@ fn framework_switch(out: &mut String, input: &ReportInput) {
 }
 
 /// `repeats` is how many records of the store say the same as one of `findings`.
-fn overview(out: &mut String, input: &ReportInput, findings: &[DedupableFinding], repeats: usize) {
+fn overview(
+    out: &mut String,
+    input: &ReportInput,
+    findings: &[DedupableFinding],
+    repeats: usize,
+    lang: Lang,
+) {
     let shown: Vec<EndpointRow> = input
         .endpoints
         .iter()
@@ -417,8 +486,8 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[DedupableFinding]
     let mut hosts: Vec<&str> = eps.iter().map(|e| e.host.as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();
-    let host_count = format!("{} {}", hosts.len(), plural(hosts.len(), "host", "hosts"));
-    let (note, middle): (String, Vec<(String, &str)>) = match input.kind {
+    let host_count = count(lang, hosts.len(), ["apimap.host", "apimap.hosts"]);
+    let (note, middle): (String, Vec<(usize, &'static str)>) = match input.kind {
         ReportKind::RedTeam => {
             let (mut confirmed, mut candidate, mut recon) = (0, 0, 0);
             for f in findings {
@@ -428,56 +497,60 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[DedupableFinding]
                     ReportBucket::Recon => recon += 1,
                 }
             }
-            let repeats = match repeats {
-                0 => String::new(),
-                1 => " 1 record repeats a finding and is not counted.".to_owned(),
-                n => format!(" {n} records repeat a finding and are not counted."),
-            };
+            let listed = count(lang, eps.len(), ["apimap.endpoint", "apimap.endpoints"]);
+            let times = ["report.overview.time", "report.overview.times"];
+            let mut note = say(
+                lang,
+                "report.overview.redTeam",
+                &[
+                    ("endpoints", &listed),
+                    ("hosts", &host_count),
+                    ("times", &count(lang, calls, times)),
+                ],
+            );
+            if repeats > 0 {
+                let keys = ["report.overview.repeat", "report.overview.repeats"];
+                note = format!("{note} {}", count(lang, repeats, keys));
+            }
             (
-                format!(
-                    "The report lists {} {} of {host_count}. The pages called them {calls} {}, \
-                     before the scan or during it.{repeats}",
-                    eps.len(),
-                    plural(eps.len(), "endpoint", "endpoints"),
-                    plural(calls, "time", "times"),
-                ),
+                note,
                 vec![
-                    (confirmed.to_string(), "Confirmed"),
-                    (candidate.to_string(), "To verify"),
-                    (recon.to_string(), "Recon"),
+                    (confirmed, "report.tile.confirmed"),
+                    (candidate, "report.tile.toVerify"),
+                    (recon, "report.tile.recon"),
                 ],
             )
         }
         ReportKind::ApiScan => {
             let (reads, writes) = export::effect_counts(eps);
+            let keys = ["report.overview.apiOne", "report.overview.api"];
             (
-                format!(
-                    "The site made {calls} API {} to {host_count}.",
-                    plural(calls, "call", "calls")
-                ),
-                vec![(reads.to_string(), "Reads"), (writes.to_string(), "Writes")],
+                count(lang, calls, keys).replace("{hosts}", &host_count),
+                vec![(reads, "report.tile.reads"), (writes, "report.tile.writes")],
             )
         }
     };
     let summarized = eps.iter().filter(|e| e.summary.is_some()).count();
     out.push_str(&format!(
-        "<section id=\"overview\">\n<h2>Overview</h2>\n<p class=\"note\">{note}</p>\n\
-         <div class=\"tiles\">\n"
+        "<section id=\"overview\">\n<h2>{}</h2>\n<p class=\"note\">{note}</p>\n\
+         <div class=\"tiles\">\n",
+        lang.t("report.overview.title")
     ));
     let mut tiles = vec![
-        (eps.len().to_string(), "Endpoints"),
-        (calls.to_string(), "Calls"),
+        (eps.len().to_string(), "report.endpoints.title"),
+        (calls.to_string(), "report.tile.calls"),
     ];
-    tiles.extend(middle);
+    tiles.extend(middle.iter().map(|(n, key)| (n.to_string(), *key)));
     if summarized > 0 {
         tiles.push((
             format!("{summarized} / {}", eps.len()),
-            "Endpoints summarized",
+            "report.tile.summarized",
         ));
     }
     for (value, label) in tiles {
         out.push_str(&format!(
-            "<div class=\"tile\"><b>{value}</b><span>{label}</span></div>\n"
+            "<div class=\"tile\"><b>{value}</b><span>{}</span></div>\n",
+            lang.t(label)
         ));
     }
     out.push_str("</div>\n");
@@ -487,39 +560,42 @@ fn overview(out: &mut String, input: &ReportInput, findings: &[DedupableFinding]
     out.push_str("</section>\n");
 }
 
-fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge]) {
+fn endpoints(out: &mut String, input: &ReportInput, badges: &[Badge], lang: Lang) {
     let eps = &input.endpoints;
-    out.push_str("<section id=\"endpoints\">\n<h2>Endpoints</h2>\n");
-    let note = if eps.iter().all(|ep| ep.framework) {
+    out.push_str(&format!(
+        "<section id=\"endpoints\">\n<h2>{}</h2>\n",
+        lang.t("report.endpoints.title")
+    ));
+    let mut note = if eps.iter().all(|ep| ep.framework) {
         // Framework rows alone, behind the switch, are not an endpoint the scan saw.
-        NO_ENDPOINTS.to_owned()
+        lang.t("report.endpoints.none").to_owned()
     } else if eps.iter().any(|e| e.summary.is_some()) {
-        "A summary is what the model read from the path and the field names. It is an \
-         inference and not a fact read from the site."
-            .to_owned()
+        lang.t("report.endpoints.summary").to_owned()
     } else {
         match &input.summary_missing {
-            Some(reason) => format!("No summaries. {}", esc(reason)),
-            None => "No summaries were made.".to_owned(),
+            Some(reason) => say(
+                lang,
+                "report.endpoints.noSummaries",
+                &[("reason", &esc(reason))],
+            ),
+            None => lang.t("report.endpoints.notMade").to_owned(),
         }
     };
-    let names_note = if input.kind == ReportKind::ApiScan && eps.iter().any(|e| e.shelf.is_some()) {
-        " The blue name is the command in the CLI export."
-    } else {
-        ""
-    };
-    out.push_str(&format!("<p class=\"note\">{note}{names_note}</p>\n"));
-    cards(out, input, badges, false);
+    if input.kind == ReportKind::ApiScan && eps.iter().any(|e| e.shelf.is_some()) {
+        note = format!("{note} {}", lang.t("report.endpoints.name"));
+    }
+    out.push_str(&format!("<p class=\"note\">{note}</p>\n"));
+    cards(out, input, badges, false, lang);
     if eps.iter().any(|ep| ep.framework) {
         out.push_str("<div class=\"fw\" id=\"fw-rows\">\n");
-        cards(out, input, badges, true);
+        cards(out, input, badges, true, lang);
         out.push_str("</div>\n");
     }
     out.push_str("</section>\n");
 }
 
 /// The cards of the framework rows (`framework`) or of the others, host by host.
-fn cards(out: &mut String, input: &ReportInput, badges: &[Badge], framework: bool) {
+fn cards(out: &mut String, input: &ReportInput, badges: &[Badge], framework: bool, lang: Lang) {
     let eps = &input.endpoints;
     let mut order: Vec<usize> = (0..eps.len())
         .filter(|&i| eps[i].framework == framework)
@@ -541,10 +617,14 @@ fn cards(out: &mut String, input: &ReportInput, badges: &[Badge], framework: boo
             ));
         }
         if last != Some(group) {
-            out.push_str(&format!("<div class=\"tag\">{}</div>\n", esc(group.1)));
+            let heading = match ep.shelf {
+                Some(_) => esc(group.1),
+                None => lang.t("report.card.other").to_owned(),
+            };
+            out.push_str(&format!("<div class=\"tag\">{heading}</div>\n"));
         }
         last = Some(group);
-        card(out, i, ep, badges[i], input.kind);
+        card(out, i, ep, badges[i], input.kind, lang);
     }
     out.push_str("</div>\n");
 }
@@ -553,7 +633,7 @@ fn tag(e: &EndpointRow) -> &str {
     e.shelf.as_ref().map_or("other", |s| s.tag.as_str())
 }
 
-fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: ReportKind) {
+fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: ReportKind, lang: Lang) {
     let method = esc(&ep.method);
     out.push_str(&format!(
         "<article class=\"ep\" id=\"ep-{i}\">\n<div>\n<div class=\"line\">\
@@ -561,12 +641,15 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
         esc(&ep.path)
     ));
     if !ep.kind.is_call() {
-        out.push_str(&format!("<span class=\"effect\">{}</span>", ep.kind));
+        out.push_str(&format!(
+            "<span class=\"effect\">{}</span>",
+            lang.t(ep.kind.text_key())
+        ));
     }
     if let Some(shelf) = &ep.shelf {
         out.push_str(&format!(
             "<span class=\"effect\">{}</span>",
-            shelf.command.effect
+            lang.t(shelf.command.effect.text_key())
         ));
     }
     if let Some(sev) = badge.severity {
@@ -576,16 +659,24 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
         Some(shelf) => Some(shelf.last_status),
         None => ep.statuses.last().copied(),
     };
-    out.push_str(&format!(
-        "</div>\n<div class=\"kv\">{} {}.",
-        ep.calls,
-        plural(ep.calls, "call", "calls")
-    ));
+    let calls = match &ep.named_in {
+        Some(place) => {
+            let place = source::place_in(place, lang);
+            esc(&say(lang, "apiScan.map.namedIn", &[("place", &place)]))
+        }
+        None => count(lang, ep.calls, ["apimap.call", "apimap.calls"]),
+    };
+    out.push_str(&format!("</div>\n<div class=\"kv\">{calls}."));
     if let Some(status) = last_status.filter(|s| *s > 0) {
-        out.push_str(&format!(" Last status {status}."));
+        let last = say(
+            lang,
+            "report.card.lastStatus",
+            &[("n", &status.to_string())],
+        );
+        out.push_str(&format!(" {last}"));
     }
     if ep.earlier_session {
-        out.push_str(" Seen in an earlier session.");
+        out.push_str(&format!(" {}", lang.t("report.card.earlier")));
     }
     out.push_str("</div>\n");
     if let Some(shelf) = &ep.shelf {
@@ -596,7 +687,7 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
                 esc(&shelf.command.name)
             ));
         }
-        params(out, shelf);
+        params(out, shelf, lang);
     }
     out.push_str("</div>\n");
     match (&ep.summary, &ep.shelf) {
@@ -610,11 +701,12 @@ fn card(out: &mut String, i: usize, ep: &EndpointRow, badge: Badge, kind: Report
             }
             out.push_str("</div>\n");
         }
-        (None, Some(shelf)) => out.push_str(&format!(
+        // It says in English what the line under the address says already.
+        (None, Some(shelf)) if lang == Lang::En => out.push_str(&format!(
             "<div class=\"summary\"><p class=\"detail\">{}</p></div>\n",
             esc(&shelf.command.desc)
         )),
-        (None, None) => {}
+        (None, _) => {}
     }
     for table in &ep.params {
         param_table(out, table);
@@ -645,18 +737,20 @@ fn param_table(out: &mut String, table: &Table) {
     out.push_str("</tbody></table></div>\n");
 }
 
-fn params(out: &mut String, shelf: &ShelfEndpoint) {
+fn params(out: &mut String, shelf: &ShelfEndpoint, lang: Lang) {
     let c = &shelf.command;
-    let mut chips = flag_chips(c);
+    let mut chips = flag_chips(c, lang);
     for name in &c.session_headers {
         chips.push(format!(
-            "<span class=\"chip\"><b>session</b>{}</span>",
+            "<span class=\"chip\"><b>{}</b>{}</span>",
+            lang.t("report.chip.session"),
             esc(name)
         ));
     }
     for key in &c.response_pointers {
         chips.push(format!(
-            "<span class=\"chip out\"><b>returns</b>{}</span>",
+            "<span class=\"chip out\"><b>{}</b>{}</span>",
+            lang.t("report.chip.returns"),
             esc(key)
         ));
     }
@@ -667,12 +761,17 @@ fn params(out: &mut String, shelf: &ShelfEndpoint) {
 
 /// The flags of a command as chips: path then query then body. A card shows them next
 /// to its session headers and response keys. The export tables show them alone.
-pub(crate) fn flag_chips(c: &CliCommand) -> Vec<String> {
+pub(crate) fn flag_chips(c: &CliCommand, lang: Lang) -> Vec<String> {
     let body = c.body.iter().flat_map(|b| [&b.json, &b.form]);
-    [("path", Some(&c.params)), ("query", Some(&c.query))]
+    let flags = [
+        ("apiScan.params.path", Some(&c.params)),
+        ("apiScan.params.query", Some(&c.query)),
+    ];
+    flags
         .into_iter()
-        .chain(body.map(|fields| ("body", fields.as_ref())))
+        .chain(body.map(|fields| ("apiScan.params.body", fields.as_ref())))
         .flat_map(|(kind, fields)| {
+            let kind = lang.t(kind);
             fields.into_iter().flatten().map(move |(name, param)| {
                 format!(
                     "<span class=\"chip\"><b>{kind}</b>{} {}</span>",
@@ -756,10 +855,6 @@ fn path_matches(template: &str, path: &str) -> bool {
         && t.iter()
             .zip(&p)
             .all(|(t, p)| t == p || ending(t).is_some_and(|end| p.ends_with(end)))
-}
-
-fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
-    if n == 1 { one } else { many }
 }
 
 /// Escapes text for an HTML element or a quoted attribute.
